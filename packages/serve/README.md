@@ -305,6 +305,14 @@ line (`runner_gauge`) is a record at INFO, one a minute per runner, and `AGENTRU
 of the records as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line
 on stdout stays as written. Records are sent in the background, so no line waits on the collector; a server or runner
 that stops waits at most 2 s to send what is left, and a process that exits at once (a fatal error) loses what it held.
+A runner's close also waits up to 1.5 s for its stdout and stderr when they are pipes or terminals; bytes their reader
+has not taken by then, or held when the reader went away, are said in one record at WARN (`agentrun-serve runner: up to
+<n> bytes of stderr unwritten at the close are let go: ...`, or `about <n> bytes ... are lost: its reader went away ...`). With logs
+off (or when no collector took its record within the bound: not sent in time, dropped by a full queue, or refused) that note is written once to the other stream instead, when that
+stream is a file with nothing still being written, a pipe or a socket. When both hold bytes, the other is a terminal (a
+write to a paused one waits) or a file with a write that has not returned, it is said nowhere: there is no channel left,
+and the exit code is the same either way. A file's note is waited for at least 100 ms, past the bound if a record that
+was not sent took the rest of it. The template eval's runner never writes it to stdout, which is the eval's report.
 The first log line says that logs are on and where they go (`[otel] logs are on: records export to
 https://collector.example:4318`, the origin alone). A collector that is down costs the dropped records and the same
 lines as a trace export's (`[otel] a log export to ... failed at ...; its records were dropped: ...`, then at most one a
@@ -1882,9 +1890,20 @@ agentrun computers release "$ID"
   in, its named `types`, its `gpus` with what comes with one GPU, or why it takes no size) and the `size` it gives. A
   range gives exactly what is asked, named sizes the smallest that holds it, and a provider that can't is skipped saying
   why. `GET /v2/computers/providers?kind=sandbox&cpus=8&memory_gb=16` lists the providers that give 8 CPUs and 16 GB.
+- **Live capacity.** Try `GET /v2/computers/providers?kind=sandbox&live=true&gpu_type=H100&gpu_count=1`
+  or `computers_providers` with `live: true`. Ordinary discovery reads no vendor capacity.
+  Eligible picks and skips include `availability` with a source, evidence, read time and rows.
+  A row with `startable: false` describes a vendor shape this adapter cannot launch. Ordered
+  starts skip it. An omitted flag means the shape is supported.
+  Only `vendor` observations with `capacity` evidence describe current supply. A declared shape,
+  catalog or quota supplies no stock information. Empty regions mean none observed, null means
+  unknown. Reads run in parallel with 2.5 seconds per vendor and 3 seconds overall. A failed or
+  expired check leaves other results intact. A successful check reserves nothing.
 - **GPU preferences.** Pass one GPU request or an ordered list to `needs.gpu` on a held start
   (the `gpu` argument of `computers_start`). For example, `[{"type":"H100","count":8},{"type":"H100","count":1}]`
-  tries eight first. Within each choice the usual provider ranking applies. Unsupported choices and
+  tries eight first. A list checks capacity again for this start, skipping failed checks and
+  shapes with no capacity. Providers without live checks stay eligible from their declarations.
+  Within each choice the usual provider ranking applies with any observed prices. Unsupported choices and
   duplicates make no extra run. A named provider stays fixed, as does the home of a volume.
   Retry the same list in the same order with the same key. The order and matching providers must fit
   the saved run labels (256 characters each). Each attempted run requests just one
@@ -6139,8 +6158,12 @@ key for it and hands the operator no compute provider key.
      `!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f`.
 
    This holds for the native bash tool and the `exec` of a host tool, a CLI harness's shell, a pane's tool commands
-   (pi's and Claude Code's, through the pane bridge), Archil's serverless exec and a computer's `process.start` and
-   `exec.run` (computerd puts a call's environment over the image's). A computer with no shell gets nothing. A kept or
+   (pi's and Claude Code's, through the pane bridge; Codex's, through the runner's relay to its exec server, and a
+   person's own `!command` in a Codex pane), Archil's serverless exec and a computer's `process.start` and `exec.run`
+   (computerd puts a call's environment over the image's). In a Codex pane the variables are added to each
+   `process/start` on its way from Codex to the exec server, after any keys the command asked for with
+   `agentrun-secret`, so Codex, its rollout and the TUI never see them, and what each command prints reaches them cut of
+   the token. A computer with no shell gets nothing. A kept or
    persistent computer, and a persistent workspace disk, keep nothing of it: the token is never written to the agent's
    command line, a file, `/etc/agentrun/image.env`, the run's disk, `$HOME`, `/tmp`, a repository's `.git/config` or a
    remote URL. One exception is how Archil's serverless exec takes an environment: as every variable of such an exec
@@ -6150,6 +6173,33 @@ key for it and hands the operator no compute provider key.
    it, and the server's secret list while it is live. When the claim lets the run go, the runner revokes every token
    it was handed, best effort (`DELETE https://api.github.com/installation/token` with `Authorization: token <token>`).
    So hand each run a token of its own: a token shared between runs stops working when the first of them is let go.
+7. **A pane's repository, in a workspace.** EXPERIMENTAL (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`). A pane run that names a
+   repository (its start's `repo`, or its agent's one) has the server clone it, push its branches (the agentrun MCP tool
+   `push_branch`) and open its pull requests (`open_pull_request`). Those use the server's GitHub App, which a run in a
+   workspace is never given: the App is the server operator's, not a workspace's. A workspace's pane run started with
+   `github: "operator"` uses its operator token for them instead, on the server's side alone. The clone's and the push's
+   git read it from their stdin, the pull request sends it in its `Authorization` header, and nothing of it goes to the
+   pane's CLI process, argv, a file or the workspace. Any pane whose commands run through the pane's tool bridge (today
+   pi, Claude Code and agy) has each command handed the token in its own environment, as a headless run's commands are
+   (items 1 to 6). A Codex pane's commands don't run through the bridge: each is handed the token on its way to Codex's
+   exec server instead, and Codex's own process holds none. Where the region runs
+   no command on its own, the clone runs in a sandbox the claim starts from the run's own computer, and that sandbox's
+   git is handed the token for the clone. It is the same token the run's commands would be handed, held and revoked the
+   same way: once, when the claim lets the run go, not after each use. Its permissions are whatever the hook's host
+   minted. What the server does with it stays narrow: the run's one repository, a push never to the repository's default
+   branch, and a pull request only from a branch the pane pushed. A pane's clone borrows the workspace's mirror of the
+   repository only when the run's own keep of it just fetched with the run's token; a keep that fails, a run with no
+   token among them, borrows no older generation, and the clone goes to GitHub with whatever access the run has. On
+   Archil, a mirror fetch already sent runs on to its own deadline after the pane ends (Archil's exec can't be stopped
+   once sent), but its token is revoked when the claim lets the run go. The revoke stops the fetch's new requests to
+   GitHub, not a transfer already authenticated, which may finish after it; a fetch cut short updates no ref, and the
+   next keep removes what it left half written. On Archil the token also rides in the exec's line, which holds at most
+   1024 bytes: an operator token past about 750 characters doesn't fit, and its clone and mirror keep are refused, never
+   staged on the disk. A checkout made without a mirror is partial (`blob:none`): history it lacks is fetched only by a
+   command that holds a credential. A repository a run clones, with an operator
+   token or otherwise, and its mirror are readable by every pane on that workspace's disk, so put a private repository
+   only in a workspace whose members may read it. A workspace's pane run without `github: "operator"`, or one whose hook
+   gives no token, clones only a public repository, and its pushes and pull requests are refused in words that say why.
 
 **Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
 prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a
@@ -6163,14 +6213,15 @@ once read; a background process's log) is not cut, and holds a token that stops 
 - A background process (`process.start`) keeps the token it started with: one that runs past that token's expiry, or
   past its claim (a park that keeps the computer revokes the claim's tokens), loses GitHub access. Start it again to
   give it a fresh token.
-- A background process and a computer's shell op are given their entries counted from the call's own environment, not
-  the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries replaced for those calls.
+- A background process, a computer's shell op and a Codex pane's command are given their entries counted from the
+  call's own environment, not the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries
+  replaced for those calls.
 - A token the run never takes (one whose answer arrived after its 10 s bound, or one that is not token-shaped) is not
   revoked by AgentRun; it lapses at its expiry.
 - A run under a bash policy (`tool_settings.bash.policy`, today only `read-only`) is handed no token: the read-only
   policy turns git's network transports off, and a policy is never loosened.
-- Codex's experimental TUI pane (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`) runs its commands through Codex's own exec server,
-  which is handed no token.
+- A Codex pane's command that names a 1Password key `GH_TOKEN` with `agentrun-secret` gets the operator's token in that
+  variable instead, as a pi or Claude Code pane's does.
 
 ## Uploads
 
@@ -7617,9 +7668,12 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
   paid call was acknowledged with an amount or receipt other than the provider amount this server's runner recorded for
   it (a charge mismatch, logged `charge_mismatch`), that call's `tools` line carries the runner's amount and `total`
   follows it. `cost.usd`, `cost.tools_usd` and `cost.billable_usd` keep the journal's booking, the acknowledged amount.
-  The runner's own check against the cap does not: it counts the runner's amount at the run's rate, so after a mismatch
-  the room it leaves can differ from what those fields show. Only acknowledgements written after this server records
-  mismatches are corrected.
+  An acknowledgement on another receipt is refused: the run books nothing on that receipt, and the run's cap and the
+  runner's own check against it both keep the call at its hold, while its `tools` line carries the runner's amount. A
+  runner's amount above the hold is billed but counted at the hold, so a run can pass its cap by at most that
+  difference. An acknowledgement on the call's own receipt at another amount is booked at that amount on the run's cap;
+  the runner's own check counts the runner's amount at the run's rate. Only acknowledgements written after this server
+  records mismatches are corrected.
 - For a host that meters the run's model key itself, the off-key `tools` lines are the run's paid tools when this read
   serves them. With no lines (a run the server cannot split), `cost.tools_usd` on the run read is the fallback. The
   figure for a run with no meter of its own on the host and the learning split (`cost.learning_spend`) read `cost.usd`:

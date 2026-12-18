@@ -39,6 +39,8 @@ import { paneHarnessOf } from "../attach-clis.js";
 import { sealedKeyNames } from "../server-keys.js";
 import { toolingOf } from "../tools.js";
 import { held } from "./held.js";
+import { monidWebOf, parseToolName } from "../tool-names.js";
+import { builtInWebOn } from "./monid-run.js";
 import { requiredCarriers } from "./tool-routes.js";
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
@@ -177,9 +179,15 @@ const directToolsOf = (deps: AdapterSpecDeps) =>
 /** Check the effective revision before handing a claim to its process and
  * when choosing a loop. Only the parent needs a direct sender and seal key. */
 export async function checkProtectedRoutes(deps: AdapterSpecDeps, launch: RunLaunch, revision: Revision) {
-  const required = requiredCarriers(launch, await toolingOf(revision));
+  const tooling = await toolingOf(revision);
+  const on = builtInWebOn(tooling.tools, launch.plane);
+  const required = requiredCarriers(launch, { ...tooling, tools: tooling.tools.filter(name => {
+    const tool = parseToolName(name);
+    const web = !tooling.workflow && tool?.kind === "monid" && monidWebOf(tool.provider, tool.endpoint);
+    return !web || !on.includes(web.tool);
+  }) });
   const isolated = deps.sealKey === undefined && held() !== undefined;
-  if (required.some(c => c === "web" || c === "monid") && !directToolsOf(deps) && !isolated) {
+  if (required.includes("monid") || (required.includes("web") && !directToolsOf(deps) && !isolated)) {
     throw new Error("Protected direct tool route is unavailable.");
   }
 }

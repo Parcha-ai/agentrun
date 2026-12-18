@@ -1796,6 +1796,19 @@ const HELD_NETWORK = {
   ],
   description: "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot.",
 };
+const HELD_CAPACITY_ROW = closedWith({
+  type: { type: "string" },
+  regions_with_capacity: { type: ["array", "null"], items: { type: "string" }, description: "Null when unknown. An empty list means a successful check found none." },
+}, {
+  startable: { type: "boolean", description: "False for a vendor shape this adapter cannot launch. Omitted means startable." },
+  gpu: HELD_GPU, aliases: { type: "array", items: { type: "string" } },
+  cpus: { type: "number" }, memory_gb: { type: "number" }, arch: { enum: ["amd64", "arm64"] },
+  usd_per_hour: { type: "number" }, billing: { type: "string" }, observed_at: { type: "string" },
+});
+const HELD_AVAILABILITY = closedWith({
+  source: { enum: ["vendor", "declared"] }, evidence: { enum: ["capacity", "catalog", "quota", "unknown"] },
+  read_at: { type: "string", format: "date-time" }, rows: { type: "array", items: HELD_CAPACITY_ROW },
+}, { error: { type: "string" } });
 const HELD_PICK = closedWith({
   network: HELD_NETWORK,
   provider: { type: "string", description: "The provider's id, as GET /computers lists it." },
@@ -1817,8 +1830,8 @@ const HELD_PICK = closedWith({
   size: HELD_SIZE,
   volumes: { type: ["string", "null"], description: "The named volumes it mounts (`needs.volumes`), in words: Modal's Volumes. Null: none (or none here: a provider whose machines dial this server mounts none, its skip saying why), and a start that names volumes skips it." },
   ports: { enum: ["provider_token", null], description: "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none." },
-}, { billing: { type: "string", description: "The unit and starting point of the provider’s hourly rate." } });
-const HELD_SKIPPED =closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
+}, { availability: HELD_AVAILABILITY, billing: { type: "string", description: "The unit and starting point of the provider’s hourly rate." } });
+const HELD_SKIPPED = closedWith({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } }, { availability: HELD_AVAILABILITY });
 const HELD_ROUTED = closed({ kind: HELD_KIND, picks: { type: "array", items: HELD_PICK, description: "The providers to try, best first." }, skipped: { type: "array", items: HELD_SKIPPED, description: "Every other provider of the kind, with why." } });
 /** What came of one provider a start tried. */
 const HELD_TRIED = {
@@ -2384,6 +2397,7 @@ const RUN_LEARNING = {
         promoted: { type: ["boolean", "null"], description: "Whether the kept draft serves the agent's runs, from its promotion records (GET /agents/{agent_id}/learning/promotions): true once promoted, false while held, null while it is checked, before its first claim decides it, or when no attempt passed." },
       }, {
         stopped: { const: "learning_bound", description: "Present only when a request of the turn was refused at learning's safety bound for the run (its cap and max($2, 2x the cap) past it), by the run's model key, or at its free-request limit: its last attempt's error says so in the refusal's words. Never the run's cap alone, which bounds the agent's work and not its learning." },
+        repick: { ...closedWith({ outcome: { enum: ["rewritten", "unreached", "refused"] } }, { rules: { type: "array", items: { type: "string" }, description: "With `refused`: the rules the checks refused the rewrite by (`too_large`, `workflow`, ...)." } }), description: "Present only when the agent's `learning.repick` was on and the kept draft has an answer re-pick loop: what became of that loop. `rewritten`: committed with its second pass reading the run's fetched pages. `unreached`: the loop is not one the rewrite reaches (its body is not one model step writing the answer, or a name the rewrite adds is taken). `refused`: the rewrite failed the checks the draft passed. With `unreached` and `refused` the draft is committed as compiled, and its re-pick reads its own facts alone.", "x-agentrun-serve": "repickstatus/1" },
       }), { type: "null" }], description: "The run's compile turn, when its end-of-run step wrote the agent's job as a learned workflow (the agent has its `draft_after` completed runs, its `serve_after` when that is left out, and no learned workflow yet, or its workflow's promotion held it, once per hold); null when the run compiled nothing." },
       draft_errors: { type: "array", items: { type: "string" }, description: "What the checks refused of a compiled draft that never passed after its retries, cut of the host's secrets; empty when none." },
       compile: { oneOf: [
@@ -3307,6 +3321,21 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       responses: { "200": json(RUN_TRACE, "The run's spans as they stand."), ...errors(401, 403, 404, 429, 500) },
     },
   },
+  "/agents/{agent_id}/panes": {
+    get: {
+      operationId: "listAgentPanes", tags: ["agents"], summary: "EXPERIMENTAL: the agent's panes that have not ended",
+      description: "The agent's panes that have not ended, newest first: each one's name (`pane_name` at its start; `main` for one started with none while no other was live), its run, its CLI, its run's state, whether a stop or a cancel was asked of it (`stopping`: no start joins it; a start of its name ends it when no runner ever claimed it, and is otherwise 409 `agent_not_runnable` with `details.reason` `pane_stopping` until it has ended), and the folder it mounts, from the workspace disk's root. `max_panes` is how many of the agent's panes may be live at once (POST /agents/{agent_id}/runs `pane_name`), null for no maximum. Until each pane mounts a folder of its own, every pane mounts the agent's one workspace folder and `max_panes` is 1.",
+      parameters: [ref("parameters/AgentId")],
+      responses: {
+        "200": json(closed({
+          panes: { type: "array", items: closed({ name: { type: "string" }, run_id: { type: "string" }, cli: { type: ["string", "null"], description: "The pane's CLI (codex, pi, claude, agy); null when its launch can't be read." }, state: { type: "string" }, stopping: { type: "boolean" }, folder: { type: "string" } }) },
+          max_panes: { type: ["integer", "null"], minimum: 1 },
+        }), "The agent's live panes, newest first."),
+        ...errors(401, 404, 429, 500),
+      },
+      "x-agentrun-serve": "panes/1",
+    },
+  },
   "/rollouts": {
     get: {
       operationId: "listRollouts", tags: ["runs"], summary: "EXPERIMENTAL: the pane runs whose session files can be read",
@@ -3559,6 +3588,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         { name: "region", in: "query", required: false, description: "Where the caller is: rows measured there rank first.", schema: { type: "string", minLength: 1 } },
         { name: "image", in: "query", required: false, description: "An image the computer starts from: only providers that may start it are picked (a pick's `images`).", schema: { type: "string", minLength: 1 } },
         { name: "isolation", in: "query", required: false, schema: HELD_ISOLATION },
+        { name: "live", in: "query", required: false, description: "Read current vendor capacity where supported. This reserves nothing.", schema: { type: "boolean", default: false } },
         { name: "gpu_type", in: "query", required: false, description: "With gpu_count: a GPU type a provider declares.", schema: { type: "string", minLength: 1 } },
         { name: "gpu_count", in: "query", required: false, description: "With gpu_type: how many.", schema: { type: "integer", minimum: 1 } },
         { name: "size", in: "query", required: false, description: "A sandbox's size by name: only providers that have one of that name are picked.", schema: HELD_SIZE_NAME },
@@ -5531,7 +5561,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: `The run's own denies, for this run alone: a settings key (a tool's own name, \`mcp:<server>/<tool>\`, \`mcp:<server>/*\`, \`monid:<provider>/<endpoint>\` or \`monid:<provider>/*\`) to \`{"permission": "deny"}\`, at most ${MAX_RUN_TOOL_SETTINGS}. The run reads each as if its definition's \`tool_settings\` set that key's permission to deny (anything else that key holds kept): a tool on by default (the browser) is left out, its launch saying why (GET /runs/{run_id}/browser \`reason\`); a tool its definition names is refused by its gate at each call, as a definition's deny refuses it; a computer every tool of which is denied is not started; a workflow whose call node calls a tool it denies is refused at its start (409 \`agent_not_runnable\`), as under its definition's deny, since a call node can't wait past a refusal. A run's deny always wins: a wildcard it denies covers each key of the definition's own under it too (an exact allow there no longer stands). Kept on the run, so every claim of it reads the same; the stored definition is never changed and no revision is made. Only \`permission: "deny"\` is taken: another permission, another field or another shape is 422 under \`tool_settings\` or \`tool_settings.<key>[.<field>]\`. A native job takes none (422). Absent or \`{}\`: none. While a runner of an earlier build that does not know the field is there (a release before ${RUN_TOOL_DENIES_FLOOR}, other than a canary of this server's own build), a start that denies anything is 503 \`unavailable\`, nothing written. With \`pane\`, the agent's live pane is joined only when it already denies each of them, by its own start's denies or its revision's \`tool_settings\` (409 \`agent_not_runnable\` otherwise). A run that denies anything is outside learning, as on a server with learning off: it is served and audited by no learned workflow, starts no check, learns and compiles nothing, and no check, compile or serve_after count reads it. Served on the run read (Run.tool_settings). \`capabilities.features.run_tool_denies\` says a server takes it.`,
       "x-agentrun-serve": "runtooldenies/1",
     },
-    pane: { type: "string", enum: ["codex", "pi", "claude", "agy"], description: "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits` and `cap_pricing`. A pane prices requests at their worst case against `max_cost_usd`. If `capabilities.budgets.pane_ceiling` is true, `ceiling_usd` can bound future raises of that cap. Joining an existing pane keeps its budget.", "x-agentrun-serve": "pane/1" },
+    pane: { type: "string", enum: ["codex", "pi", "claude", "agy"], description: "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). A start joins the agent's live pane of the name it asks (`pane_name`; none, its newest live pane): of its CLI it answers that run (`existing`), and of the other CLI it is 409 `agent_not_runnable`. An agent has at most one live pane unless the server says more (`AGENTRUN_PANES_PER_AGENT`), and a start past that is 409 `pane_limit`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits` and `cap_pricing`. A pane prices requests at their worst case against `max_cost_usd`. If `capabilities.budgets.pane_ceiling` is true, `ceiling_usd` can bound future raises of that cap. Joining an existing pane keeps its budget.", "x-agentrun-serve": "pane/1" },
+    pane_name: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,31}$", description: "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it ends that pane when no runner ever claimed it (queued: it holds nothing) and takes its place. Claimed once, that pane is still stopping: the start is 409 `agent_not_runnable`, retryable, with `details.reason` `pane_stopping` and `details.run_id` naming it, nothing made, and the pane stays listed, and counts against the maximum, until it ends. A start of a new name while the panes filling the maximum are all stopping is refused the same way.", "x-agentrun-serve": "panes/1" },
     mcp_grants: {
       type: "array",
       items: {
@@ -6422,7 +6453,24 @@ const ARCHIVED_DETAILS = {
   type: "object", additionalProperties: false, required: ["archived_at"],
   properties: { archived_at: { type: "string", format: "date-time", description: "When the agent was archived: unarchive it to run it." } },
 };
-const NOT_RUNNABLE_DETAILS = { oneOf: [BLOCKED_DETAILS, ARCHIVED_DETAILS] };
+/** EXPERIMENTAL: a pane start (POST /agents/{agent_id}/runs with `pane`) refused while a pane it would replace or pass the
+ *  maximum beside is stopping and has not ended (runs-over-store.ts PaneStopping): retryable, once that pane has ended. */
+const PANE_STOPPING_DETAILS = {
+  type: "object", additionalProperties: false, required: ["reason", "run_id"],
+  properties: {
+    reason: { const: "pane_stopping", description: "A pane of the name asked, or every pane filling the agent's maximum, has a stop or a cancel asked of it and has not ended. Start again once it has: `retryable` is true." },
+    run_id: { type: "string", description: "The stopping pane's run (GET /agents/{agent_id}/panes lists it, `stopping: true`)." },
+  },
+};
+const NOT_RUNNABLE_DETAILS = { oneOf: [BLOCKED_DETAILS, ARCHIVED_DETAILS, PANE_STOPPING_DETAILS] };
+/** EXPERIMENTAL: what a pane start refused `409 pane_limit` holds in `error.details` (runs-over-store.ts PaneLimit). */
+const PANE_LIMIT_DETAILS = {
+  type: "object", additionalProperties: false, required: ["max_panes", "panes"],
+  properties: {
+    max_panes: { type: "integer", minimum: 1, description: "How many of the agent's panes may be live at once here." },
+    panes: { type: "array", items: { type: "object", additionalProperties: false, required: ["name", "run_id"], properties: { name: { type: "string" }, run_id: { type: "string" } } }, description: "Each of the agent's panes that has not ended: a start with its `pane_name` joins it." },
+  },
+};
 /** What a file refused `403 system_file_forbidden` holds in `error.details` here, when it holds any (a dot-name holds none). */
 const FORBIDDEN_DETAILS = {
   type: "object", additionalProperties: false, required: ["reason"],
@@ -6849,7 +6897,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // pane/2 (EXPERIMENTAL, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): one live pane per agent. A pane start while the agent has a
   // pane that has not ended answers that pane: 200, the run as the 202 sends it, with `existing: true` (Run.existing).
   (createRun.responses as Record<string, Json>)["200"] = {
-    description: "EXPERIMENTAL, a start with `pane` on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1: the agent already has a pane that has not ended (an agent has at most one live pane, held in the store against starts at once from any server or runner sharing it), so nothing is started and that pane is answered, as the 202 sends a run, with `existing: true`. A run started with no `pane` never answers this.",
+    description: "EXPERIMENTAL, a start with `pane` on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1: the agent already has a pane of the name asked (none: its newest pane) that has not ended (held in the store against starts at once from any server or runner sharing it), so nothing is started and that pane is answered, as the 202 sends a run, with `existing: true`. A run started with no `pane` never answers this.",
     headers: { Location: ref("headers/Location") },
     content: { "application/json": { schema: ref("schemas/Run") } },
   };
@@ -7028,7 +7076,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   }
   const details = ((schemas.ErrorBody as Json).properties as Record<string, Json>).details!;
   details["x-agentrun-serve-details"] = {
-    agent_not_runnable: NOT_RUNNABLE_DETAILS, system_file_forbidden: FORBIDDEN_DETAILS,
+    agent_not_runnable: NOT_RUNNABLE_DETAILS, system_file_forbidden: FORBIDDEN_DETAILS, pane_limit: PANE_LIMIT_DETAILS,
     external_body_conflict: closed({ external: closed({ source: { type: "string" }, kind: { type: "string" }, id: { type: "string" }, version: { type: "string", description: "The version already run with another definition, as text." } }, "The reference and version POST /runs named.") }),
     auth_required: closedWith({
       auth: { enum: ["bearer", "oauth"], description: "What the MCP server asks for: `oauth` when it names protected-resource metadata, else `bearer`." },

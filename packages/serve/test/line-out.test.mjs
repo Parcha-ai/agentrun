@@ -324,6 +324,260 @@ test("a runner stopped with its stderr a pipe no one reads and its stdout a file
   assert.match(notes[0].body, /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
 });
 
+/** A runner's close as runner/main.ts makes it (flushLines within LINES_FLUSH_MS, then process.exit), its stdout and stderr
+ *  each a pipe: 22,000 lines (more than the kernel's pipe buffer holds) handed to stderr, and to stdout too when
+ *  `stdout` is "held", then SIGTERM. Its log records go to `endpoint` over OTLP, or nowhere when there is none (records
+ *  off). Each pipe's reader: "read" reads from the start; "held" reads only once the child exited; "cut" (stderr) reads
+ *  until 64 KiB came once the child says it is stopping, then closes its end, a reader that goes away partway through
+ *  the close. Returns the exit code, how long the flush took and what it answered, and every line read of each. */
+async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint, file, keepOff, fileDelayMs = 100, logsLoadMs = 0, records = 0, boundMs = LINES_FLUSH_MS }) {
+  const lineOut = pathToFileURL(join(import.meta.dirname, "../dist/line-out.js")).href;
+  // `logsLoadMs`: the logs module (otel/logs.js) loads that much later, so its records wait in line-out's queue meanwhile;
+  // `records`: that many records (shipLine, no line on a stream) shipped before the close; `boundMs`: the close's bound.
+  // A module in its place that waits that long at its top, then is the real one: an import that waits, never the thread.
+  const logsUrl = pathToFileURL(join(import.meta.dirname, "../dist/otel/logs.js")).href;
+  const slowLogs = `data:text/javascript,${encodeURIComponent(`await new Promise((resolve) => setTimeout(resolve, ${logsLoadMs})); export * from ${JSON.stringify(logsUrl)};`)}`;
+  const script = `
+    if (${logsLoadMs > 0}) (await import("node:module")).registerHooks({ resolve: (specifier, context, next) => (specifier === "./otel/logs.js" ? { url: ${JSON.stringify(slowLogs)}, shortCircuit: true } : next(specifier, context)) });
+    // Each fd a write of the fd's own was made to (fs.writeSync), said with the flush's answer.
+    const fs = (await import("node:fs")).default;
+    const wrote = [];
+    const writeSync = fs.writeSync;
+    fs.writeSync = (fd, ...rest) => (wrote.push(fd), writeSync(fd, ...rest));
+    if (${stdout === "file"}) {
+      const write = fs.write;
+      fs.write = (fd, ...rest) => (fd === 1 ? setTimeout(() => write(fd, ...rest), ${fileDelayMs}) : write(fd, ...rest));
+    }
+    if (${stdout === "stalled"}) {
+      const write = fs.write;
+      fs.write = (fd, ...rest) => (fd === 1 ? undefined : write(fd, ...rest));
+    }
+    const { errLine, flushLines, outLine, shipLine } = await import(${JSON.stringify(lineOut)});
+    for (let n = 0; n < ${records}; n++) shipLine("agentrun-serve runner: record " + n, "info");
+    for (let n = 0; n < 22000; n++) {
+      errLine("line " + String(n).padStart(5, "0") + " " + "x".repeat(84), null);
+      if (${stdout === "held"}) outLine("line " + String(n).padStart(5, "0") + " " + "y".repeat(84), null);
+    }
+    if (${stdout === "stalled"}) outLine("before the close", null);
+    process.on("SIGTERM", async () => {
+      process.send({ stopping: process.stderr.writableLength });
+      const started = Date.now();
+      const flushed = await flushLines(${boundMs}, ${JSON.stringify(keepOff ? { keepOff } : {})});
+      process.send({ flushed, ms: Date.now() - started, wrote }, () => process.exit(0));
+    });
+    process.send({ queued: process.stderr.writableLength });
+    setInterval(() => {}, 1 << 30);
+  `;
+  // None of this shell's OpenTelemetry or Sentry settings: records go to `endpoint` alone, or are off.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OTEL_") && !name.startsWith("SENTRY_") && name !== "AGENTRUN_OTLP_LOGS_ENDPOINT" && name !== "NODE_TEST_CONTEXT"));
+  if (endpoint) env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = `${endpoint}/v1/logs`;
+  if (logsEndpoint) env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = logsEndpoint;
+  // "device": stdout is /dev/null, a character device standing in for a terminal; "file": the regular file `file`, each
+  // write to it answered `fileDelayMs` late, so a note still in flight at the exit is lost; "stalled": the regular file `file`,
+  // its one line before the close a write that never returns (a disk that stalls). `keepOff`: flushLines'.
+  const device = stdout === "device" ? openSync("/dev/null", "w") : stdout === "file" || stdout === "stalled" ? openSync(file, "w") : undefined;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", device ?? "pipe", "pipe", "ipc"], env });
+  if (device !== undefined) closeSync(device);
+  const read = { stdout: [], stderr: [] };
+  const reading = (name) => child[name].on("data", (chunk) => void read[name].push(chunk)).resume();
+  const closed = Promise.all(["stdout", "stderr"].filter((name) => child[name]).map((name) => new Promise((resolve) => child[name].on("close", resolve))));
+  child.stdout?.pause();
+  child.stderr.pause();
+  if (stdout === "read") reading("stdout");
+  const said = {};
+  child.on("message", (message) => {
+    Object.assign(said, message);
+    if ("queued" in message) child.kill("SIGTERM");
+    if ("stopping" in message && stderr === "cut") {
+      let taken = 0;
+      child.stderr.on("data", (chunk) => {
+        taken += chunk.length;
+        if (taken >= 64 * 1024) child.stderr.destroy();
+      });
+      child.stderr.resume();
+    }
+  });
+  const exit = await new Promise((resolve) => child.on("exit", resolve));
+  if (stdout === "held") reading("stdout");
+  if (stderr === "held") reading("stderr");
+  await closed;
+  const lines = (name) => Buffer.concat(read[name]).toString().split("\n").filter(Boolean);
+  return { exit, said, stdout: lines("stdout"), stderr: lines("stderr") };
+}
+
+const notes = (lines) => lines.filter((line) => line.startsWith("agentrun-serve runner:"));
+
+test("with records off, a close that lets stderr's held bytes go says so once on stdout, within the close's bound", { timeout: 60_000 }, async () => {
+  const { exit, said, stdout } = await closedWithPipes({ stdout: "read", stderr: "held" });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  assert.ok(said.ms < LINES_FLUSH_MS, String(said.ms));
+  // Nothing else is on stdout, so the note is the one line its reader got.
+  assert.equal(stdout.length, 1, JSON.stringify(stdout));
+  assert.match(stdout[0], /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go: its reader had not taken them within 1500 ms/);
+  assert.deepEqual(said.wrote, [1]);
+});
+
+test("with records off and both stdout and stderr holding bytes at the close, there is nowhere to say it: no note, and the close still ends within its bound", { timeout: 60_000 }, async () => {
+  const { exit, said, stdout, stderr } = await closedWithPipes({ stdout: "held", stderr: "held" });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  assert.ok(said.ms < LINES_FLUSH_MS, String(said.ms));
+  assert.deepEqual([notes(stdout), notes(stderr)], [[], []]);
+  // Each pipe got what its buffer took before the exit, and the rest went with the process.
+  assert.ok(stdout.length > 0 && stdout.length < 22000 && stderr.length > 0 && stderr.length < 22000, `${stdout.length} ${stderr.length}`);
+});
+
+test("with records off, a reader of stderr that goes away partway through the close is said once on stdout, with the bytes it left", { timeout: 60_000 }, async () => {
+  const { exit, said, stdout } = await closedWithPipes({ stdout: "read", stderr: "cut" });
+  assert.equal(exit, 0);
+  assert.ok(said.ms < LINES_FLUSH_MS, String(said.ms));
+  assert.equal(stdout.length, 1, JSON.stringify(stdout));
+  assert.match(stdout[0], /^agentrun-serve runner: about \d+ bytes of stderr unwritten at the close are lost: its reader went away before it took them$/);
+  const bytes = Number(/about (\d+) bytes/.exec(stdout[0])[1]);
+  assert.ok(bytes > 0, stdout[0]);
+});
+
+test("with records on, a reader of stderr that goes away partway through the close is said in a log record, and nothing is written to stdout", { timeout: 60_000 }, async (t) => {
+  const logs = await collector(t);
+  const { exit, stdout } = await closedWithPipes({ stdout: "read", stderr: "cut", endpoint: logs.endpoint });
+  assert.equal(exit, 0);
+  const lost = logs.bodies.filter(({ body }) => body?.includes("are lost"));
+  assert.equal(lost.length, 1, JSON.stringify(logs.bodies));
+  assert.match(lost[0].body, /^agentrun-serve runner: about \d+ bytes of stderr unwritten at the close are lost: its reader went away before it took them$/);
+  assert.equal(lost[0].severity, "WARN");
+  assert.deepEqual(notes(stdout), []);
+});
+
+test("with records off and stdout a character device (a terminal's kind), the note is not written there: a write to one can wait, and the close keeps its bound", { timeout: 60_000 }, async () => {
+  const { exit, said } = await closedWithPipes({ stdout: "device", stderr: "held" });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  assert.ok(said.ms < LINES_FLUSH_MS, String(said.ms));
+  assert.deepEqual(said.wrote, []);
+});
+
+test("with records asked for but every endpoint refused, the close's note, the first record, is written to stdout once its module says there is no shipper", { timeout: 60_000 }, async () => {
+  // A query in the URL is refused (the key goes to it), so logs end up off only once their module loads, at the note.
+  const { exit, said, stdout } = await closedWithPipes({ stdout: "read", stderr: "held", logsEndpoint: "http://127.0.0.1:1/v1/logs?refused=1" });
+  assert.equal(exit, 0);
+  // No bound on the flush here: the records' module loads at this first record, and its import holds the thread longer
+  // than the close's last quarter on a busy host (a runner's first line loads it as the runner starts, not at its close).
+  assert.equal(notes(stdout).length, 1, JSON.stringify(stdout));
+  assert.match(notes(stdout)[0], /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
+  assert.deepEqual(said.wrote, [1]);
+});
+
+test("with records off and stdout a regular file, the note goes to its queue and is written before the exit, though the file's write is slow", { timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "line-out-note-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "out.log");
+  const { exit, said } = await closedWithPipes({ stdout: "file", stderr: "held", file });
+  assert.equal(exit, 0);
+  assert.ok(said.ms < LINES_FLUSH_MS, String(said.ms));
+  const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+  assert.equal(notes(lines).length, 1, JSON.stringify(lines));
+  assert.match(notes(lines)[0], /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
+});
+
+test("with records off and stdout a file whose write never returns, the note is not queued behind it: the exit writes nothing to it, and the close ends within its bound", { timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "line-out-stalled-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "stdout");
+  const { exit, said } = await closedWithPipes({ stdout: "stalled", stderr: "held", file });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  // The file's queue takes the whole bound (flushLines), and no more.
+  assert.ok(said.ms < LINES_FLUSH_MS + 500, String(said.ms));
+  // Queued behind the stalled write, the note would be written at once by the exit (drainSync), on the process's thread.
+  assert.equal(readFileSync(file, "utf8"), "");
+  assert.deepEqual(said.wrote, []);
+});
+
+test("with records on and a collector that never answers, the note's record leaves the file its share: the note is in stdout's file after the exit", { timeout: 60_000 }, async (t) => {
+  // Takes each export and never answers it, so the note's record waits out whatever it is given.
+  const silent = createServer(() => {});
+  await new Promise((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    silent.closeAllConnections();
+    silent.close();
+  });
+  const dir = mkdtempSync(join(tmpdir(), "line-out-silent-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "stdout");
+  const { exit, said } = await closedWithPipes({ stdout: "file", stderr: "held", file, fileDelayMs: 30, logsEndpoint: `http://127.0.0.1:${silent.address().port}/v1/logs` });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  // No bound asserted: the logs module's first load and the export of 22,000 records hold the event loop, so its timers
+  // fire late here (the refused endpoint's row says the same). What it checks is the share the file's write is left.
+  const lines = notes(readFileSync(file, "utf8").split("\n"));
+  assert.equal(lines.length, 1, JSON.stringify(lines));
+  assert.match(lines[0], /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
+});
+
+test("with records on and a collector that refuses every export at once, the note's record was never taken: it is written to stdout too", { timeout: 60_000 }, async (t) => {
+  const refusing = createServer((req, res) => req.resume().on("end", () => res.writeHead(400).end()));
+  await new Promise((resolve) => refusing.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    refusing.closeAllConnections();
+    refusing.close();
+  });
+  // Records before the close load the module during it, so the note's export is answered (refused) within the bound.
+  const { exit, said, stdout } = await closedWithPipes({ stdout: "read", stderr: "held", records: 5, logsEndpoint: `http://127.0.0.1:${refusing.address().port}/v1/logs` });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  assert.equal(notes(stdout).length, 1, JSON.stringify(stdout));
+  assert.match(notes(stdout)[0], /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
+});
+
+test("with records on and the logs module still loading once its queue is full, the note left out of that queue is written to stdout, though the module loads within the bound", { timeout: 60_000 }, async (t) => {
+  const logs = await collector(t);
+  // A 12 s bound: the note is shipped at its 9 s mark (stderr's share), past the queue's 1,000 records, and the module,
+  // 9.8 s late, loads after it and before the bound, so its shipper sends what it had and answers true.
+  const { exit, said, stdout } = await closedWithPipes({ stdout: "read", stderr: "held", endpoint: logs.endpoint, logsLoadMs: 9_800, records: 1_100, boundMs: 12_000 });
+  assert.equal(exit, 0);
+  assert.ok(said.ms < 12_000 + 500, String(said.ms));
+  assert.ok(logs.bodies.some(({ body }) => body === "agentrun-serve runner: record 0"), "the module loaded within the bound");
+  assert.deepEqual(logs.bodies.filter(({ body }) => body?.includes("unwritten at the close")), []);
+  assert.equal(notes(stdout).length, 1, JSON.stringify(stdout));
+  assert.match(notes(stdout)[0], /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
+});
+
+test("a close told to keep its note off stdout (a stdout that carries a report) writes nothing there, with records off and stderr letting bytes go", { timeout: 60_000 }, async () => {
+  const { exit, said, stdout } = await closedWithPipes({ stdout: "read", stderr: "held", keepOff: [1] });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  assert.ok(said.ms < LINES_FLUSH_MS, String(said.ms));
+  assert.deepEqual(stdout, []);
+  assert.deepEqual(said.wrote, []);
+});
+
+test("a stream that closes while it holds bytes tells its wait up to how many it held; one that empties, or holds none, tells nothing", async () => {
+  const held = () => {
+    const pending = [];
+    const stream = new Writable({ highWaterMark: 1024 * 1024, write: (chunk, encoding, done) => void pending.push(done) });
+    return { stream, pending };
+  };
+  const told = [];
+  const closed = held();
+  closed.stream.write("twelve bytes");
+  const closing = streamWritten(closed.stream, 10_000, (bytes) => told.push(["closed", bytes]));
+  closed.stream.destroy();
+  assert.equal(await closing, true);
+  const emptied = held();
+  emptied.stream.write("a few bytes");
+  const emptying = streamWritten(emptied.stream, 10_000, (bytes) => told.push(["emptied", bytes]));
+  emptied.pending.shift()();
+  assert.equal(await emptying, true);
+  assert.equal(await streamWritten(held().stream, 0, (bytes) => told.push(["empty", bytes])), true);
+  const gone = held();
+  gone.stream.write("already gone");
+  gone.stream.destroy();
+  assert.equal(await streamWritten(gone.stream, 0, (bytes) => told.push(["gone", bytes])), true);
+  assert.deepEqual(told.map(([name]) => name), ["closed", "gone"]);
+  assert.equal(told[0][1], 12);
+});
+
 test("a stream's buffer is waited for until it is empty though it never says drain, until it closes, or false at the bound", async () => {
   const held = () => {
     const pending = [];
