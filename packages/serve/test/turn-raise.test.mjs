@@ -15,7 +15,7 @@ async function setup(t) {
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     input: { content: "Start." }, title: "First", place: { mode: "runner" }, max_cost_usd: 5,
-    host_scope: scope, turn_id: "one", features: { turn_budget_v1: true },
+    host_scope: scope, turn_id: "one", turn_rates: { "*": 1 }, features: { turn_budget_v1: true },
   } });
   const claim = await store.claim(id, "runner", { leaseMs: 30000 });
   const first = await evidence(store, id, 19);
@@ -93,7 +93,7 @@ test("pre-send room follows applied raises, independent stops and unmatched hold
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     input: { content: "Start." }, title: "First", place: { mode: "runner" }, max_cost_usd: 5,
-    host_scope: scope, turn_id: "one", features: { turn_budget_v1: true },
+    host_scope: scope, turn_id: "one", turn_rates: { "*": 1 }, features: { turn_budget_v1: true },
   } });
   const claim = await store.claim(id, "runner", { leaseMs: 30000 });
   const cut = await evidence(store, id, 19);

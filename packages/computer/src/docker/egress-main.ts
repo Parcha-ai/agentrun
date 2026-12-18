@@ -4,16 +4,14 @@
 //
 // `--open public` is every public host (a computer whose network is open); `--allow` a list. It refuses to start, exit 2
 // and why on stdout, with neither or both, an empty list or a bad entry (no list never means open: only `--open public`
-// does), with no socket, or with no deadline it can read. Started, it logs "egress cap tunnels=<n>", the cap in force, and
+// does), with no socket, or with no deadline it can read. Started, it logs "egress cap tunnels=<n> connections=<n>", the cap and the budget in force (the budget larger under
+// `--open public`), and
 // "egress ready allow=<list>" (or "egress ready open") once its socket listens, then one line per decision. It ends, exit 0 and its socket removed, on SIGTERM or SIGINT and at
 // the deadline, the computer's own: an orphaned proxy forwards nothing past its computer's end. `--local` is the Docker
 // host's own addresses, refused as this host's. `--max-tunnels` is the operator's cap on connections open at once, 1 to
 // MAX_TUNNELS_CEILING, default DEFAULT_MAX_TUNNELS; any other value refuses the start. It imports only node: modules and
 // the proxy: it runs in a bare Node image.
-import { DEFAULT_MAX_TUNNELS, EGRESS_READY, MAX_TUNNELS_CEILING, maxTunnelsOf, parseAllow, startEgressProxy } from "./egress-proxy.js";
-
-/** Connections in all through one computer's proxy, for its life: serve's, for one run's box. */
-const MAX_CONNECTIONS = 20_000;
+import { DEFAULT_MAX_TUNNELS, EGRESS_READY, MAX_CONNECTIONS, MAX_TUNNELS_CEILING, maxTunnelsOf, OPEN_MAX_CONNECTIONS, parseAllow, startEgressProxy } from "./egress-proxy.js";
 /** The longest a Node timer holds; a later deadline is waited for in steps of it. */
 const MAX_TIMER_MS = 2_147_483_647;
 const FLAGS = new Set(["--socket", "--deadline", "--allow", "--open", "--local", "--hint", "--max-tunnels"]);
@@ -52,10 +50,12 @@ const capped = given.get("--max-tunnels");
 const maxTunnels = capped === undefined ? DEFAULT_MAX_TUNNELS : maxTunnelsOf(capped);
 if (maxTunnels === undefined) refuse(`--max-tunnels takes a whole number from 1 to ${MAX_TUNNELS_CEILING}, not ${JSON.stringify(capped)}`);
 
+// Connections in all for the box's life: more when it is open, where a long session reaches many hosts.
+const maxConnections = allow === undefined ? OPEN_MAX_CONNECTIONS : MAX_CONNECTIONS;
 const proxy = await startEgressProxy({
 	socketPath,
 	maxTunnels: maxTunnels!,
-	maxConnections: MAX_CONNECTIONS,
+	maxConnections,
 	log: say,
 	...(allow === undefined ? {} : { allow }),
 	alsoLocal: () => local,
@@ -67,7 +67,7 @@ const end = (why: string) => {
 };
 // The stop handlers come before the ready line: a caller that stops the proxy as soon as it reads ready gets exit 0.
 for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => end(`${signal} came`));
-say(`egress cap tunnels=${maxTunnels}`);
+say(`egress cap tunnels=${maxTunnels} connections=${maxConnections}`);
 say(allow === undefined ? `${EGRESS_READY} open` : `${EGRESS_READY} allow=${allow.join(",")}`);
 const wait = () => {
 	const left = deadline - Date.now();

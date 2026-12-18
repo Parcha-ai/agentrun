@@ -6,7 +6,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, withFailureReason } from "./end-evidence.js";
-import { CAPS, type EntryLike, isMessageRow, type TimelineEvent } from "./timeline/index.js";
+import { CAPS, type EntryLike, isMessageRow, rootAnswerRow, type TimelineEvent } from "./timeline/index.js";
 import { runLink } from "./console-links.js";
 import { redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
 import { structuredAnswer } from "./answer-json.js";
@@ -61,6 +61,7 @@ import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
 import { absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { idleBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, keyMeteredOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
@@ -257,15 +258,16 @@ const withheldWhenNotRead = (error: unknown): "unreadable" => {
 /** Whether a run's stored title was cut at its cap (runs-over-store.ts: clip, its last character an ellipsis). */
 const titleClipped = (title: string): boolean => title.length >= RUN_TITLE_CHARS - 1 && title.endsWith("…");
 
-/** A run's whole answer as answerOfRun read it from the rows: its newest final-answer row, never the learning turn's, and
+/** A run's whole answer as answerOfRun read it from the rows: its root's newest final-answer row (rootAnswerRow: a
+ *  subagent's prompt and answer are its own, never the run's), never the learning turn's, and
  *  never an earlier turn's: a final answer row before the person's last message belongs to the turn that message
  *  followed, so a follow-up whose own stop said nothing (no text block: a thinking-only stop) has no answer, null, not
  *  the answer before it. Read on the job's turns (withoutFeedbackRounds): a grade's feedback round asks no turn of the
  *  job's, so its words never cut the answer off. */
 export const answerOf = (timeline: readonly TimelineEvent[]): string | null => {
   const rows = withoutFeedbackRounds(timeline);
-  const asked = rows.findLastIndex((r) => isMessageRow(r) && r.agent_label === null && r.text !== null);
-  const row = rows.findLast((r) => r.kind === "final_answer" && r.agent_label !== LEARNING_LABEL);
+  const asked = rows.findLastIndex((r) => isMessageRow(r) && r.agent_label === null && r.text !== null && !r.parent_tool_use_id);
+  const row = rootAnswerRow(rows, (r) => r.agent_label !== LEARNING_LABEL);
   return row && rows.lastIndexOf(row) > asked ? row.text ?? null : null;
 };
 
@@ -793,7 +795,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // workflow's end stores it by the same rule (workflow-spec.ts); a native run's end reads its own, so it keeps the
   // reading below.
   // A pane's too while it goes on: its turns are its session's, so it has no usage row to read its cost from.
-  const bookedCost = bookedCostOf(row, native !== undefined, records.entries, launch?.pane !== undefined);
+  const idleCost = idleBooking(records.entries as never, model, !lookingBack && stoppedByPerson(runRow, row.kind));
+  const bookedCost = idleCost ?? bookedCostOf(row, native !== undefined, records.entries, launch?.pane !== undefined);
   const endCost = bookedCost?.requests ? bookedCost : undefined;
   const endSaid = (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.costUsd;
   // A run looking back has no end of its own stored yet (its job's is kept apart): its cost is its booking so far, by the
@@ -802,7 +805,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const endUnread = !lookingBack && bookedCost !== undefined && !endCost && endSaid === null;
   // The requests its end booked cut, read where its cost is its booking's (endCost).
   const endCuts = endCost ? endCutsOf(records.entries as never) : 0;
-  const heal = lookingBack ? undefined : healOf(endCost, runRow);
+  // A stopped turn is resumable. Its read must never repair the run's stored end.
+  const heal = lookingBack || idleCost ? undefined : healOf(endCost, runRow);
   const factory: StoreRun["factory"] = deps.factory ? {
     lifecycle_version: await store.runs.changesHead(),
     ...factorySource(launch, harness),
@@ -1337,6 +1341,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // Whether its start asked its operator's launch hook for its shell commands' GitHub token (RunCreate `github`);
     // absent when it did not. Never the token.
     ...(launch?.github ? { github: launch.github } : {}),
+    // Whether its start opened its computer's egress (RunCreate `egress`, a server token's alone); absent when it did not.
+    ...(launch?.egress ? { egress: launch.egress } : {}),
     // Cut by the run's one cut (the pointers it was handed among them), and none for a withheld run, as its words.
     learning: unshown ? null : learningViewOf(run.learningEnd, secretsShown(values)),
     // Its screen recordings (computer.record), from the files on this machine, where its read asks for them; none for a

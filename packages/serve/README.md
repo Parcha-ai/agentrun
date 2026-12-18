@@ -2312,6 +2312,29 @@ refuses private, link-local and metadata addresses. A phone and a hosted browser
 whatever the list says. Under
 `AGENTRUN_BOX_ALLOW=none`, each of these is refused at the run's start, in words that name the setting.
 
+**One run's open egress.** A run started with `egress: "open"` reaches the public internet in place of the list, where
+its computer's provider makes an open network through its egress proxy; a provider that makes none keeps the list, and
+`AGENTRUN_BOX_ALLOW=none` still means no network. Only a server token sends it: the host decides which runs get it, and any other
+credential is refused 403 (`details.reason: "server_token_only"`). The proxy still refuses private, CGNAT, link-local and
+metadata addresses and the machine's own, and refuses mail's ports 25, 465, 587 and 2525 under any network. An open
+computer's proxy allows 100,000 connections over its life, where a list's allows 20,000. A trigger's run is open only when the
+launch hook's host sends the field on the firing's start. A pane start that asks for open joins only a live pane whose
+launch recorded open (409 otherwise), and a pane that is open is joined, attached to (`/v2/runs/{id}/attach/{cli}`, every
+CLI) and replayed under an idempotency key (a replay-only read too) by a server token alone: a console key or session gets 409, and nothing is
+made or joined. So is every route that drives such a run: a follow-up message, a resume, start or raise, a take-over
+or viewer (and the live view's socket), and a call into its computer. Answering its approvals, reading, stopping and
+releasing it are not. An approval's answer with a note on such a run is refused 409 (`not_continuable`, reason `open_egress`) and
+nothing is written: notes aren't passed to its agent, so answer again without one, and a deny then reaches the model as
+the default refusal. While its launch can't be read, an answer with a note is a retryable 503, nothing written. A grade with a label
+(whose feedback round would reopen the run for a turn on it) is the server token's alone on such a run: any other
+caller gets 409 (`not_continuable`, reason `open_egress`) and nothing is written, or a retryable 503 while the launch
+can't be read; a grade without one goes through. A learning replay of such a run that the server starts (a claim's check) carries its egress, on its own
+run's list; one the owner asks for runs on that list without it. A replay reserved before this version runs without open egress. A pane with open egress is told the workspace disk's `desk/AGENTS.md` and agent `AGENTS.md` as its start read them at every later claim (a wake, a move), so a file written there after its start doesn't reach it. Its first claim keeps them whole or not at all: when one can't be read in time, the claim starts no CLI and a later claim reads them again, up to four claims, after which the run fails saying its instruction layers could not be read. The same goes when a key granted to the agent in 1Password can't be read in time to cut it from them, and the run then fails saying the keys could not be read. A folder with no AGENTS.md is no layer, and a pane that starts on no workspace disk keeps none, so a disk made later isn't read for it. It is told them as kept, cut of what the run carries, as a wake is. An open Codex pane reads no project doc (AGENTS.md, AGENTS.override.md or a nested or fallback one) and loads no `.codex/config.toml` from its working folder, at its start or after a wake: its folder is untrusted and `project_doc_max_bytes` is 0, as Claude Code, pi and agy panes read none there. A listed Codex pane is unchanged. A `message_run` trigger, whose firings are its own, targets no such run. A launch that does not read just now, or does not read as one, is a
+retryable 503 for such a caller, never taken for a launch without egress. A run whose computer resolves to none (and a native job or workflow run) is refused the field,
+422. `capabilities.features.egress_open` is true only where the list is not `none` and a provider set up here, with no
+run refused it, makes an open network through its proxy for a computer the list would not leave open already (a sandbox
+under any list; a desktop or Local Chrome only under a list the operator set).
+
 **Docker.** A Docker computer runs where this server's Docker answers. With `AGENTRUN_BOXES` not set at all (a plain
 `npx @parcha/agentrun`), the server probes `docker` at its start (within 5 s) and offers it when Docker answers
 (`ready`); `AGENTRUN_BOXES`,
@@ -3130,7 +3153,10 @@ is used in its place.
   alone, read-only, and takes no price. On the gateway and on a server's own `FAL_KEY` alike it is a short featured order, then fal's public catalog of image, video and audio models
   (read with no key, searched with `q`, narrowed by `category`, paged by `cursor`), of models serve can price: each
   marked `priced_by` `length` (the input that sets the length fal bills is known) or `count` (priced only where fal bills
-  it per image, megapixel, audio or 1000 characters). A video model with no known length input is not listed. Each job
+  it per image, megapixel, audio or 1000 characters). A video model with no known length input is not listed.
+  On a server's own fal key, the listing checks up to six uncached video schemas per page for a duration field.
+  If a check fails or more models await a check, the response includes a `note`. Repeat the same query and cursor
+  to retry that page, even if it was empty. The `next_cursor` continues to the next catalog page. Each job
   is priced at fal's list price for its input when it is made, so no price is shown. On the gateway, while the operator
   sets `AGENT_FAL_PRICES`, a model it names carries its price of one job and its other models follow on a first page; a
   list that does not read offers none and says why, and a catalog fal does not answer leaves the operator's models alone.
@@ -3386,7 +3412,8 @@ With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESH
 the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
 `gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
 The `page_guard` log records `would_withhold` or `withhold` with `url_host`, `url_path`, score and character count
-for a positive verdict. Failed checks log their reason. In `shadow` or `warn`, fetches and browser reads
+for a positive verdict. Failed checks, and checks with no page judge, log their reason as `guard_error`
+(`unavailable` with no judge). In `shadow` or `warn`, fetches and browser reads
 log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
 All modes delimit the model's page text as untrusted content, including when Jev is disabled.
 
@@ -6151,6 +6178,33 @@ key for it and hands the operator no compute provider key.
    it, and the server's secret list while it is live. When the claim lets the run go, the runner revokes every token
    it was handed, best effort (`DELETE https://api.github.com/installation/token` with `Authorization: token <token>`).
    So hand each run a token of its own: a token shared between runs stops working when the first of them is let go.
+7. **A pane's repository, in a workspace.** EXPERIMENTAL (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`). A pane run that names a
+   repository (its start's `repo`, or its agent's one) has the server clone it, push its branches (the agentrun MCP tool
+   `push_branch`) and open its pull requests (`open_pull_request`). Those use the server's GitHub App, which a run in a
+   workspace is never given: the App is the server operator's, not a workspace's. A workspace's pane run started with
+   `github: "operator"` uses its operator token for them instead, on the server's side alone. The clone's and the push's
+   git read it from their stdin, the pull request sends it in its `Authorization` header, and nothing of it goes to the
+   pane's CLI process, argv, a file or the workspace. Any pane whose commands run through the pane's tool bridge (today
+   pi, Claude Code and agy) has each command handed the token in its own environment, as a headless run's commands are
+   (items 1 to 6). A Codex pane's commands don't run through the bridge: each is handed the token on its way to Codex's
+   exec server instead, and Codex's own process holds none. Where the region runs
+   no command on its own, the clone runs in a sandbox the claim starts from the run's own computer, and that sandbox's
+   git is handed the token for the clone. It is the same token the run's commands would be handed, held and revoked the
+   same way: once, when the claim lets the run go, not after each use. Its permissions are whatever the hook's host
+   minted. What the server does with it stays narrow: the run's one repository, a push never to the repository's default
+   branch, and a pull request only from a branch the pane pushed. A pane's clone borrows the workspace's mirror of the
+   repository only when the run's own keep of it just fetched with the run's token; a keep that fails, a run with no
+   token among them, borrows no older generation, and the clone goes to GitHub with whatever access the run has. On
+   Archil, a mirror fetch already sent runs on to its own deadline after the pane ends (Archil's exec can't be stopped
+   once sent), but its token is revoked when the claim lets the run go. The revoke stops the fetch's new requests to
+   GitHub, not a transfer already authenticated, which may finish after it; a fetch cut short updates no ref, and the
+   next keep removes what it left half written. On Archil the token also rides in the exec's line, which holds at most
+   1024 bytes: an operator token past about 750 characters doesn't fit, and its clone and mirror keep are refused, never
+   staged on the disk. A checkout made without a mirror is partial (`blob:none`): history it lacks is fetched only by a
+   command that holds a credential. A repository a run clones, with an operator
+   token or otherwise, and its mirror are readable by every pane on that workspace's disk, so put a private repository
+   only in a workspace whose members may read it. A workspace's pane run without `github: "operator"`, or one whose hook
+   gives no token, clones only a public repository, and its pushes and pull requests are refused in words that say why.
 
 **Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
 prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a

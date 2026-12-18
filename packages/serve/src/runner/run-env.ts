@@ -82,6 +82,9 @@ export const AGENTRUN_ENV: readonly string[] = [
   "AGENTRUN_SERVE_FAUX_VENDOR_API", "AGENTRUN_SERVE_FAUX_WEB", "AGENTRUN_SERVE_HARNESSES", "AGENTRUN_SERVE_LEARNING",
   "AGENTRUN_SERVE_OPEN", "AGENTRUN_SERVE_OPENCODE_STANDIN", "AGENTRUN_SERVE_PORT", "AGENTRUN_SERVE_TOOL_PLANE",
   "AGENTRUN_SERVE_WEB_HOLDS", "AGENTRUN_SHARE_HOST",
+  // The operator's sub-agents default (subagents-setting.ts SUBAGENTS_DEFAULT_ENV): a pane's claim resolves its run's
+  // setting over it, as the server's capabilities say it.
+  "AGENTRUN_SUBAGENTS_DEFAULT",
   "AGENTRUN_WEBHOOK_PRIVATE_TARGETS", "AGENTRUN_WEB_JEV_OFF", "AGENTRUN_WORKSPACE_TOKENS",
   // The run's model: its name, route, gateway and price, never its key.
   "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_CODEX", "AGENT_MODEL_CODEX_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_FAST_PRICE",
@@ -176,7 +179,7 @@ export function forRun(name: string, value: string | undefined, faux = false): b
  *  setting (SENTRY_*: SENTRY_DSN holds the operator's key, sentry.ts), so a Sentry SDK in a run never reports to the
  *  operator's project. And the second logs endpoint (otel/logs-on.ts SECOND_LOGS_ENDPOINT), the operator's own collector:
  *  a run neither learns its address nor sends it anything. */
-const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === EMAIL_HOOK_SECRET_ENV || name === WEBHOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name === SECOND_LOGS_ENDPOINT || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
+const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_EMBEDDED_GRANT" || name === "AGENTRUN_EMBEDDED_GRANTS" || name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === EMAIL_HOOK_SECRET_ENV || name === WEBHOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name === SECOND_LOGS_ENDPOINT || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
 
 /** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
  *  secrets, with every other secret the launcher's pipe handed it (a model key, a tool key, a box key) readable by name

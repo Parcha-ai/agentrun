@@ -17,6 +17,17 @@ import type { KeyMeteredMark } from "./metrics.js";
  *  one of a live pane (store-view.ts): working while busy, between turns once idle. */
 export const PANE_TURN = "agentrun.pane.turn";
 
+/** The workspace disk's instruction layers an open-egress pane started with (pane-loop.ts): `{workspace?, agent?}` as
+ *  its first claim read them (workspace/pane-folder.ts instructionLayers). Every later claim of that pane (a wake, a move)
+ *  is told these, never the disk's files again, so nothing written there after its start reaches it. */
+export const PANE_LAYERS = "agentrun.pane.layers";
+
+/** A claim of an open-egress pane whose start could not read a workspace disk instruction layer, or not in time, or
+ *  could not read a key granted to its agent to cut from them (pane-loop.ts): `{unread, keys?}`, the folders and the keys
+ *  it missed. The pane keeps no layers and starts no CLI on that claim; its count bounds the claims handed back so
+ *  (LAYER_READ_RETRIES). */
+export const PANE_LAYERS_UNREAD = "agentrun.pane.layers_unread";
+
 /** The session (sessions.ts journalSessions) a workflow run's call nodes log their effects on (KINDS.nodeEffect). */
 export const NODE_LOG_SESSION = "node-log";
 

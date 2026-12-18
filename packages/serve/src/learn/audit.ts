@@ -9,7 +9,7 @@
 // row's domain: only whether an answer is right against the known one (runner/promotion.ts answerJudged) and what each
 // run cost.
 import { createHash } from "node:crypto";
-import { COMPUTER_TOOLS } from "@parcha/agentrun-kernel/kernel";
+import { computerToolDefs } from "@parcha/agentrun-kernel/kernel";
 import { type LearningRecord, LearningRecordRefused, type LearningRecordWrite, type Store } from "../store/store.js";
 import type { AuditLoop } from "../learning-setting.js";
 import type { McpPin } from "../mcp-gateway.js";
@@ -105,10 +105,10 @@ export const shadowRunId = (runId: string): string => {
 /** Whether `runId` is a shadow run's. */
 export const isShadowRun = (runId: string): boolean => runId.startsWith(SHADOW_PREFIX);
 
-/** The tools an agent's computer brings beside its grants (a browser's one tool, a desktop's or a phone's kernel tools). */
+/** The tools an agent's computer brings beside its grants (a browser's one tool or the kernel's computer tools). */
 const broughtBy = (computer: unknown): readonly string[] => {
   const kind = (computer as { kind?: unknown } | null | undefined)?.kind;
-  return kind === "browser" ? ["browser"] : kind === "desktop" || kind === "phone" ? COMPUTER_TOOLS : [];
+  return kind === "browser" ? ["browser"] : kind === "desktop" || kind === "phone" || kind === "embedded" ? computerToolDefs(kind, []).map((def) => def.name) : [];
 };
 
 /** The built-ins a shadow may call with nothing changed outside its own run: the audit's own list, by what each tool does

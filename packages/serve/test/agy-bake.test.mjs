@@ -14,7 +14,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -59,9 +60,29 @@ function fetchOf(bytes) {
   return { fetch, asked };
 }
 
+/** The first folder that `dir`, or a folder above it (as named, and as its real path), fails the rule an install's
+ *  look holds them to (harness-install.ts, aboveHeld): held by root or this user, and no group or other write unless
+ *  sticky. None: undefined. */
+function notHeld(dir) {
+  for (const start of [dir, realpathSync(dir)]) {
+    for (let at = start; ; at = dirname(at)) {
+      const st = statSync(at);
+      if (!st.isDirectory() || (st.uid !== 0 && st.uid !== process.getuid()) || ((st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0)) return `${at} (${(st.mode & 0o7777).toString(8)}, uid ${st.uid})`;
+      if (dirname(at) === at) break;
+    }
+  }
+  return undefined;
+}
+
+// A temp folder made under umask 0o002 (a regular Ubuntu user's default) is group-writable, and a look refuses an
+// install below it, as it should: the fixtures go under the first temp root a look accepts (/tmp, sticky, at worst).
+const TEMP_ROOTS = [...new Set([process.env.TMPDIR, tmpdir(), "/tmp"].filter(Boolean))];
+const HELD_TEMP = TEMP_ROOTS.find((dir) => existsSync(dir) && notHeld(dir) === undefined);
+if (HELD_TEMP === undefined) throw new Error(`no temp root an install's look accepts: ${TEMP_ROOTS.map((dir) => (existsSync(dir) ? notHeld(dir) : `${dir} (missing)`)).join("; ")}`);
+
 /** A scratch folder with an archive of the probe, the image's root `h` and the data's root `data` (empty). */
 async function fixture(t, files = { probe: { bytes: BINARY, mode: 0o755 } }) {
-  const top = await scratch(t);
+  const top = await scratch(t, HELD_TEMP);
   const bytes = archiveOf(join(top, "src"), files);
   const root = join(top, "h");
   const data = join(top, "data");

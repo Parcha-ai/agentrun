@@ -113,7 +113,8 @@ export class DaemonClient implements ComputerClient {
 		const id = this.#nextId++;
 		const line = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
 		if (Buffer.byteLength(line) - 1 > MAX_LINE_BYTES) return fail("limit", `the ${method} request is over the 1 MiB line limit`);
-		const bound = boundOf(params);
+		// A Wasm call can include timed effects and playback. Its wire format carries no timeout.
+		const bound = method === "wasm.run" ? { ms: 30_000, own: undefined } : boundOf(params);
 		return new Promise((resolve) => {
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const giveUp = (result: Result<never>) => {
@@ -133,7 +134,8 @@ export class DaemonClient implements ComputerClient {
 			if (bound !== undefined) {
 				const s = (ms: number) => `${ms / 1000} s`;
 				timer = setTimeout(() => {
-					const timedOut = fail("timeout", `${method} had no answer within ${s(bound.ms)} (its own timeout of ${s(bound.own)}, and ${s(ANSWER_SLACK_MS)} for the answer to come)`);
+					const detail = bound.own === undefined ? "" : ` (its own timeout of ${s(bound.own)}, and ${s(ANSWER_SLACK_MS)} for the answer to come)`;
+					const timedOut = fail("timeout", `${method} had no answer within ${s(bound.ms)}${detail}`);
 					if (!timedOut.ok) UNANSWERED.add(timedOut.error);
 					giveUp(timedOut);
 				}, bound.ms);
