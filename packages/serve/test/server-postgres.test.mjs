@@ -477,12 +477,17 @@ test("two servers on one Postgres schema: the same key at once does one effect a
   await admin(`CREATE FUNCTION ${schema}.refuse_answer() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'answer refused'; END $$`);
   await admin(`CREATE TRIGGER refuse_answer BEFORE UPDATE ON ${schema}.idempotency FOR EACH ROW WHEN (NEW.scope = 'replay' AND NEW.response::json ->> 'state' = 'answered') EXECUTE FUNCTION ${schema}.refuse_answer()`);
   const refused = { "idempotency-key": "trigger-refused" };
+  const sent = Date.now();
   const once = await a.api("POST", "/triggers", listening({ name: "refused" }), refused);
+  const answered = Date.now();
   assert.deepEqual([once.status, once.headers.get("idempotent-replayed")], [201, null], JSON.stringify(once.body));
   await admin(`DROP TRIGGER refuse_answer ON ${schema}.idempotency`);
   await new Promise((resolve) => setTimeout(resolve, 2_000)); // past the pending row's 1.5 s lease, which nothing renews
   const retried = await a.api("POST", "/triggers", listening({ name: "refused" }), refused);
   assert.deepEqual([retried.status, retried.headers.get("idempotent-replayed"), retried.body.id], [201, "true", once.body.id], JSON.stringify(retried.body));
+  // Saved late, the answer keeps its own request's start, so its window ends when it would have.
+  const saved = (await replayRows(schema)).find((one) => one.scope === "replay" && one.key === replayRow("/triggers", "trigger-refused"));
+  assert.ok(saved && saved.at >= sent && saved.at <= answered, JSON.stringify({ sent, answered, at: saved?.at }));
   const elsewhere = await b.api("POST", "/triggers", listening({ name: "refused" }), refused);
   assert.deepEqual([elsewhere.status, elsewhere.headers.get("idempotent-replayed"), elsewhere.body.id], [201, "true", once.body.id], JSON.stringify(elsewhere.body));
   assert.deepEqual((await b.api("GET", "/triggers")).body.triggers.map((one) => one.name).sort(), ["nightly", "raced", "refused"], "one trigger per key");

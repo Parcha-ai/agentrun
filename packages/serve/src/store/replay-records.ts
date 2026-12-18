@@ -144,10 +144,11 @@ export function replayRecords(db: StoreConnection, now: () => number) {
       });
     },
 
-    /** Keeps `answer` in `owner`'s pending row, from the request's start, with a row per name it names; in one transaction
-     *  that holds the slot's lock and its names' locks. "forgotten" (the pending row removed, nothing kept) when a delete
+    /** Keeps `answer` in `owner`'s pending row, from the request's start (or `since`, an answer's own earlier start that a
+     *  retry saves late, so its window ends when it would have), with a row per name it names; in one transaction that
+     *  holds the slot's lock and its names' locks. "forgotten" (the pending row removed, nothing kept) when a delete
      *  forgot one of the names while the request worked; "lost" when the row is no longer this owner's. */
-    async answer(slot: string, owner: string, kept: { readonly answer: ReplayAnswer; readonly names: readonly string[] }, window: ReplayWindow): Promise<ReplayKept> {
+    async answer(slot: string, owner: string, kept: { readonly answer: ReplayAnswer; readonly names: readonly string[] }, window: ReplayWindow, since?: number): Promise<ReplayKept> {
       return db.transaction(async (tx) => {
         await lockSlot(tx, slot);
         await lockNames(tx, kept.names);
@@ -159,8 +160,9 @@ export function replayRecords(db: StoreConnection, now: () => number) {
           return "forgotten";
         }
         const response = JSON.stringify({ state: "answered", path: record.path, fingerprint: record.fingerprint, answer: kept.answer, names: kept.names });
-        await tx.run("UPDATE idempotency SET response = ?, at = ? WHERE scope = ? AND key = ?", response, record.started, REPLAY_SCOPE, slot);
-        await putNames(tx, slot, kept.names, record.started);
+        const at = since ?? record.started;
+        await tx.run("UPDATE idempotency SET response = ?, at = ? WHERE scope = ? AND key = ?", response, at, REPLAY_SCOPE, slot);
+        await putNames(tx, slot, kept.names, at);
         return "kept";
       });
     },
