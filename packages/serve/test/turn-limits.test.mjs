@@ -840,3 +840,86 @@ for (const retry of [false, true]) test("the replacement claim prices a handed-o
   assert.ok((await ask(0.160001)).refuse);
   assert.ok((await ask(0.16)).id, "the next step can spend exactly the remaining room");
 });
+
+for (const fold of [false, true]) test("a paid receipt lowers the host reservation once, prior fold attempted: " + fold, async () => {
+  const { claim, turn, read, store } = sharedRoom(0.2, { "*": 3, "a/tools": 1 });
+  const sessions = memorySessionStore();
+  const open = async epoch => runCap({ ...claim(epoch), sessions, capUsd: () => 0.2, modelOf: () => model })
+    .tools(await sessions.open(TOOL_SESSION));
+  const first = await open(1);
+  await first.admit({ ...job("lookup", 0.1), chargedBy: "a" });
+  const [id] = Object.keys(read().open);
+  await first.settle("lookup", 0.1, { awaitingCharge: { key: "receipt", ceilingUsd: 0.1 } });
+  assert.equal(read().settled, 100_000);
+  const sample = async micros => {
+    const entry = { entry: 1, id, turnId: turn.turnId, provider: "a", providerMicros: micros };
+    const { ledgerProof } = await journalBookings(store, "r", [entry]);
+    Object.assign(turn, { spentUsd: micros / 1e6, ledgerProof, ledgerCharges: { [id]: { turnId: turn.turnId, micros } } });
+  };
+  const ask = async (epoch, holdUsd) => (await claim(epoch).turnBudget()).reserve({ holdUsd, meter: "tools", provider: "a" });
+  if (fold) {
+    await sample(100_000);
+    await (await ask(1, 0.01)).settle(0);
+    assert.equal(read().charges[id]?.micros, 100_000, "a receipt keeps its exact booking addressable");
+  }
+  const epoch = fold ? 2 : 1;
+  const paid = fold ? await open(epoch) : first;
+  assert.equal(await paid.amend("receipt", () => 0.04), 0.04);
+  assert.equal(read().settled, 40_000);
+  assert.equal(read().turn.settled, 40_000);
+  assert.equal(read().charges[id].micros, 40_000);
+  const corrected = read();
+  assert.equal(await paid.amend("receipt", () => 0.01), undefined);
+  await claim(epoch).amendReservation(id, 0.04);
+  await claim(epoch).amendReservation(id, 0.11);
+  assert.equal(read(), corrected, "a replay or a larger report cannot move spend");
+  assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
+  await sample(40_000);
+  assert.ok((await ask(epoch, 0.160001)).refuse);
+  assert.ok((await ask(epoch, 0.16)).id);
+  assert.equal(read().charges[id], undefined, "the corrected charge can fold");
+});
+
+test("a trusted rated booking keeps its rating on amendment and logs once", async () => {
+  const { turn, store, read } = sharedRoom(1, { "*": 2 });
+  const logs = [];
+  const ledger = runnerLedger(store, { runId: "r", epoch: 1 }, 1, line => logs.push(line), () => 2, async () => turn);
+  const child = { admit: async () => ({}), settle: async (_, usd) => usd, amend: (key, price) => price(undefined, key) };
+  const booking = ledger.over(child, new Map([["fixed", 250_000]]));
+  await booking.admit(job("fixed", 0.1));
+  const id = read().open.fixed.ledgerId;
+  await booking.settle("fixed", 0.1, { awaitingCharge: { key: "priced", ceilingUsd: 0.1 } });
+  assert.equal(await booking.amend("priced", () => 0.04), 0.04);
+  assert.equal(await booking.amend("priced", () => 0.04), undefined);
+  assert.equal(read().settled, 250_000);
+  assert.equal(read().turn.settled, 250_000);
+  assert.equal(read().charges[id].micros, 250_000);
+  assert.equal(logs.filter(line => line.includes("event=kept_rating")).length, 1);
+});
+
+test("a synced receipt retries the host correction after a lost write without pricing twice", async () => {
+  const { claim, store, read, turn } = sharedRoom(0.5, { "*": 1, "a/tools": 2 });
+  const sessions = memorySessionStore();
+  const open = async epoch => runCap({ ...claim(epoch), sessions, capUsd: () => 0.5, modelOf: () => model })
+    .tools(await sessions.open(TOOL_SESSION));
+  const first = await open(1);
+  await first.admit({ ...job("lookup", 0.1), chargedBy: "a" });
+  const [id] = Object.keys(read().open);
+  await first.settle("lookup", 0.1, { awaitingCharge: { key: "receipt", ceilingUsd: 0.1 } });
+  const replace = store.settings.replaceIf;
+  store.settings.replaceIf = async (...args) => {
+    if (args[2].settled === 80_000) throw new Error("ledger offline");
+    return replace(...args);
+  };
+  await assert.rejects(first.amend("receipt", () => 0.04), /ledger offline/);
+  assert.equal(read().settled, 200_000);
+  store.settings.replaceIf = replace;
+  turn.turnId = "second";
+  const second = await open(2);
+  await (await (await claim(2).turnBudget()).reserve({ holdUsd: 0.01, provider: "a", meter: "tokens" })).settle(0.01);
+  assert.equal(await second.amend("receipt", () => assert.fail("already priced")), undefined);
+  assert.equal(read().charges[id].micros, 80_000);
+  assert.equal(read().settled, 90_000);
+  assert.equal(read().turn.settled, 10_000);
+  assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
+});
