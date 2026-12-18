@@ -19,7 +19,7 @@ export function jevOperatorLimit(env: NodeJS.ProcessEnv): number {
   throw new Error("AGENTRUN_JEV_OPERATOR_RUN_USD must be a non-negative decimal USD amount representable in safe integer microdollars.");
 }
 
-function jevCeilingError(retryable = false) {
+export function jevCeilingError(retryable = false) {
   return Object.assign(new Error("The operator Jev spending ceiling for this run has been reached."), { code: "operator_jev_ceiling", retryable, unsent: true });
 }
 

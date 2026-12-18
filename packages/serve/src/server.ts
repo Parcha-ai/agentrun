@@ -65,6 +65,7 @@ import { mcpRevisionPins } from "./mcp-revision-pins.js";
 import { uuidv7 } from "./ids.js";
 import { agentEdits, defaultToolsAt } from "./agent-edits.js";
 import { type AgentEntry, type AgentLearningView, agentRevision, agentView, createAgent, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, type SaveCheck, type SaveStamp, setAgentArchived } from "./agents-store.js";
+import { jevOperatorLimit } from "./runner/jev-allowance.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, pageGuardStatus, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
@@ -957,7 +958,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     backend: "local",
     contract: CONTRACT,
     page_guard: pageGuardStatus(env),
-    result_guard: { mode: "off", injection: "off" } as { mode: "off" | "shadow" | "gate"; injection: "off" | "direct" | "unavailable" },
+    result_guard: { mode: "off", injection: "off" } as { mode: "off" | "shadow" | "gate"; injection: "off" | "direct" | "operator_gateway" | "unavailable" },
     server: { name: "@parcha/agentrun-serve", version: VERSION, platform: process.platform },
     /** What runs a run here (the contract's `runtimes`, informational): this server's runners, over its one store. */
     runtimes: ["runner"],
@@ -1225,6 +1226,7 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   if (options.apiOnly) options = { ...options, accounts: false, openSetup: false };
   // A list of the harnesses it offers that names none refuses the start (harness-allow.ts), before anything opens.
   listedHarnesses(process.env);
+  jevOperatorLimit(process.env);
   // Where this server listens, and whether that is loopback alone (serves-others.ts loopbackBind: a name counts only when
   // every address it resolves to is loopback), decided once here.
   const lookup = keptLookup(options.hostLookup ?? systemLookup);
@@ -5124,7 +5126,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
   attachLog("page_guard_config", caps.page_guard);
   attachLog("result_guard_config", {
-    mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: caps.result_guard.injection === "direct" ? "yes" : "no",
+    mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: ["direct", "operator_gateway"].includes(caps.result_guard.injection) ? "yes" : "no",
     hook: options.launchHook ? "configured" : "absent",
   });
   if (!options.launchHook && env.AGENTRUN_RESULT_GUARD?.trim() === "gate") {

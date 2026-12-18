@@ -153,11 +153,11 @@ export interface components {
     limits: components["Limits"];
     result_guard: {
       mode: "off" | "shadow" | "gate";
-      injection: "off" | "direct" | "unavailable";
+      injection: "off" | "direct" | "operator_gateway" | "unavailable";
     };
     page_guard: {
       mode: "off" | "warn" | "shadow" | "gate";
-      route: "direct" | "unavailable";
+      route: "direct" | "operator_gateway" | "unavailable";
     };
     hosted?: boolean;
     deployments?: boolean;

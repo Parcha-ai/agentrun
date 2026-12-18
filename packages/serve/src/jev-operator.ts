@@ -1,5 +1,59 @@
-import { DecisionProviderError, type DecisionProvider } from "@parcha/agentrun-dsl";
-import type { WebDecider } from "@parcha/agentrun-web";
+import { type DecisionProvider, DecisionProviderError } from "@parcha/agentrun-dsl";
+import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
+import { JEV_MODEL, jevWebDecider, type WebDecider } from "@parcha/agentrun-web";
+import { FAUX_ENV } from "./model.js";
+import { savedGatewayIn } from "./model-gateway.js";
+import { gatewayBase } from "./provider.js";
+import { jevCeilingError, jevOperatorLimit } from "./runner/jev-allowance.js";
+import { savedIn } from "./secrets.js";
+
+/** The path of TypeSafe's API on a model gateway (LiteLLM's pass-through): `<gateway>/typesafe/v1/systemone`. */
+export const JEV_GATEWAY_PATH = "/typesafe";
+
+/** Jev's base on the model gateway at AGENT_MODEL_BASE_URL: that gateway's base by the one rule a run's model key goes by
+ *  (provider.ts gatewayBase: https, or http on loopback; no user, query or fragment; a trailing /v1 dropped, so
+ *  `https://gw.example/v1` and `https://gw.example` are one gateway) with JEV_GATEWAY_PATH after it. Undefined where no
+ *  gateway is named, where it is not one a key may go to, and on openrouter.ai, which serves no TypeSafe pass-through
+ *  (Jev's OpenRouter route is its own). The run's own model key is bound to this gateway's origin (run-model-key.ts
+ *  runModelOrigin), so on this route the key goes nowhere it was not handed for. */
+export function jevGatewayBase(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env.AGENT_MODEL_BASE_URL?.trim();
+  if (!value) return undefined;
+  try {
+    const base = gatewayBase("AGENT_MODEL_BASE_URL", value);
+    return new URL(base).hostname === "openrouter.ai" ? undefined : `${base}${JEV_GATEWAY_PATH}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether `response` is a model gateway's refusal of a key whose budget is spent: LiteLLM answers one with a 400 (or 429)
+ *  whose body's error type is `budget_exceeded`, before any upstream call. Read from a clone: the body stays the SDK's. */
+async function budgetSpent(response: Response): Promise<boolean> {
+  if (response.status !== 400 && response.status !== 429) return false;
+  const body = (await response.clone().json().catch(() => undefined)) as { error?: { type?: unknown } } | undefined;
+  return body?.error?.type === "budget_exceeded";
+}
+
+/** Keep the gateway's budget refusal local to one decision, including any retry the SDK requests. */
+export async function gatewayDecision<T>(fetcher: typeof fetch, message: string, ask: (send: typeof fetch) => Promise<T>): Promise<T> {
+  let spent: number | undefined;
+  const send: typeof fetch = async (input, init) => {
+    if (spent !== undefined) throw new DecisionProviderError("payment_required", message, { status: spent });
+    const response = await fetcher(input, { ...init, redirect: "error" });
+    if (await budgetSpent(response)) spent = response.status;
+    return response;
+  };
+  try {
+    return await ask(send);
+  } catch (error) {
+    if (spent !== undefined) throw new DecisionProviderError("payment_required", message, { status: spent, attempts: 1, cause: error,
+      ...(error instanceof DecisionProviderError && error.stateSent ? { stateSent: error.stateSent } : {}) });
+    throw error;
+  }
+}
+
+export const OPERATOR_KEY = "AGENTRUN_JEV_OPERATOR_KEY";
 
 /** One host-issued admission tag and the only decision that may settle under it. */
 export type Ranking = { tag: string; decide: DecisionProvider["decide"] };
@@ -25,8 +79,47 @@ export function bindJev(env: NodeJS.ProcessEnv, binding: HostedJev | undefined):
   return env;
 }
 
-/** Only an explicitly bound host can provide this route. */
-export const hostedJev = (env: NodeJS.ProcessEnv) => (env as Bound)[BOUND];
+/** Explicit selection is sticky, even on bad configuration. Only the startup base may receive the operator key. */
+export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | undefined {
+  const bound = (env as Bound)[BOUND];
+  if (bound) return bound;
+  const route = env.AGENTRUN_JEV_ROUTE;
+  if (route === undefined) return undefined;
+  const base = savedGatewayIn(env) ? undefined : jevGatewayBase(env);
+  if (!base || new URL(base).hostname === "api.typesafe.ai" || (route !== "operator_gateway" && route !== "run_gateway")) return { route: "unavailable" };
+  const key = ownKey ?? (savedIn(env).has(OPERATOR_KEY) ? undefined : env[OPERATOR_KEY]);
+  if (!key?.trim()) return route === "run_gateway" ? { route, base } : { route: "unavailable" };
+  const transport = (send: typeof fetch) => jevProvider({
+    provider: "typesafe", apiKey: key, baseURL: base, longContext: false, fetch: send,
+  });
+  const fetcher: typeof fetch = async (url, init) => {
+    const send = env[FAUX_ENV] ? await import("./decisions.js").then(d => d.fauxFetch(env, d.FAUX_JEV_ENV)) : undefined;
+    if (env[FAUX_ENV] && !send) throw new Error("No faux Jev transport configured.");
+    return (send ?? fetch)(url, init);
+  };
+  // Zero also turns off operator calls made in process, outside an isolated run's reservation.
+  const disabled = jevOperatorLimit(env) === 0;
+  const shape = transport(fetcher);
+  const provider: DecisionProvider = {
+    ...shape, capabilities: { ...shape.capabilities, models: [JEV_MODEL] },
+    async decide(request, ctx) {
+      if (request.model !== undefined && request.model !== JEV_MODEL) {
+        throw new DecisionProviderError("invalid_request", `The Jev operator route serves only ${JEV_MODEL}. Omit model or name that version.`, { unsent: true });
+      }
+      if (disabled) throw Object.assign(new DecisionProviderError("payment_required", jevCeilingError().message, { unsent: true }), { retryable: false });
+      return gatewayDecision(fetcher, "The Jev operator account has no budget left at the model gateway.",
+        send => transport(send).decide({ ...request, model: JEV_MODEL }, ctx));
+    },
+  };
+  const { decider } = jevWebDecider({ key, jevProvider: () => provider, price: JEV_PUBLISHED_PRICING });
+  return {
+    route, base, ...(route === "operator_gateway" ? { provider } : {}),
+    async guard(url, status, text, { signal, deadlineMs }) {
+      if (disabled) throw jevCeilingError();
+      return decider.guard(url, status, text, { signal, deadlineMs });
+    },
+  };
+}
 
 /** The run channel preserves error fields, but a provider failure on a different process loses its prototype. */
 export function childJev(env: NodeJS.ProcessEnv, binding: HostedJev | undefined): NodeJS.ProcessEnv {

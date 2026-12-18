@@ -199,7 +199,7 @@ function operatorGuard(guard?: WebDecider["guard"]): WebDecider["guard"] {
   };
 }
 
-function hostedGuard(env: NodeJS.ProcessEnv): Pick<WebDecider, "guard"> | undefined {
+export function hostedGuard(env: NodeJS.ProcessEnv): Pick<WebDecider, "guard"> | undefined {
   const binding = hostedJev(env);
   if (!binding || planeOf(env).jev === "off" || webJevOff(env)) return undefined;
   return { guard: binding.relayed && binding.guard ? binding.guard : operatorGuard(binding.guard) };

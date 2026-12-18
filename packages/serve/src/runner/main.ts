@@ -38,7 +38,7 @@ import { RENEW_KEEPER_ENV, type RenewKeeper, startRenewKeeper } from "./renew-ke
 import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
-import { handedSecret, secret, withSecrets } from "../secrets.js";
+import { copyEnv, handedSecret, secret, withSecrets } from "../secrets.js";
 import { AppliedMigrationChanged, migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
 import { warnSchemaUnread } from "../store-schema-warning.js";
@@ -195,6 +195,7 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
 
 // The run environment (runEnv, RUNNER_ONLY) lives in run-env.ts, so a run's own process reads it without loading this
 // module: re-exported here for the runner and its callers.
+import { jevOperatorLimit } from "./jev-allowance.js";
 import { runEnv } from "./run-env.js";
 export { runEnv };
 
@@ -211,12 +212,11 @@ export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own:
 /** The beside-runner's environment (the CLI start's server-and-runner): runEnv of `env` with every test switch this
  *  process inherited taken out (AGENTRUN_SERVE_FAUX*, the harness table: a leftover in a shell would otherwise reach a
  *  run without --faux, as the server's own withoutFaux keeps it from the server), then `switches`, the ones this start
- *  enabled (server.ts fauxEnvOf). Deleted from runEnv's result, never spread: its secrets are non-enumerable and a spread
- *  drops them. */
+ *  enabled (server.ts fauxEnvOf). Apply them before runEnv captures the operator transport. */
 export function besideRunEnv(env: NodeJS.ProcessEnv, switches: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const out = runEnv(env);
+  const out = copyEnv(env);
   for (const name of Object.keys(out)) if (name.startsWith(FAUX_PREFIX) || name === HARNESS_TABLE_ENV || name === HARNESS_MODULES_ENV || name === HARNESS_RECIPES_ENV) delete out[name];
-  return Object.assign(out, switches);
+  return runEnv(Object.assign(out, switches));
 }
 
 /** The runner's loop for every run: the dispatch over the store (createDispatchLoop), each run's harness loop picked by
@@ -344,6 +344,7 @@ const runnerWarn = (message: string) => void process.stderr.write(`agentrun-serv
 export async function startRunnerProcess(options: RunnerProcessOptions): Promise<RunnerProcess> {
   const warn = options.warn ?? runnerWarn;
   const env = options.env ?? process.env;
+  jevOperatorLimit(env);
   const { store, kind, schema, schemaName, postgres } = await openRunnerStore(options.dataDir, env, warn, options.storeUrl);
   // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs. The
   // Postgres store's open says it, naming the migrations this runner does not know (store/postgres/store.ts).
