@@ -187,7 +187,7 @@ test("the CLI keeps its pairing while the server takes six seconds to admit it",
     socket.once("message", () => {
       const admission = setTimeout(() => {
         socket.send(JSON.stringify({ jsonrpc: "2.0", id: "ready", method: "ping" }));
-        socket.once("message", () => socket.close(1000));
+        socket.once("message", () => child.kill("SIGTERM"));
       }, 6000);
       socket.once("close", () => clearTimeout(admission));
     });
@@ -201,7 +201,7 @@ test("the CLI keeps its pairing while the server takes six seconds to admit it",
   assert.deepEqual(JSON.parse(output), { kind: "embedded", provider: computer });
 });
 
-test("the CLI pairs once, prints one selection and reattaches on each runner handoff", { timeout: 5000 }, async (t) => {
+test("the CLI pairs once, prints one selection and reattaches on each runner handoff", { timeout: 15_000 }, async (t) => {
   const { server, ws, computer, token, http } = await endpoints(t);
   let pairs = 0, sockets = 0;
   http.on("request", () => pairs++);
@@ -211,7 +211,7 @@ test("the CLI pairs once, prints one selection and reattaches on each runner han
     socket.send(JSON.stringify({ jsonrpc: "2.0", id: "cli", method: "hello" }));
     socket.once("message", () => {
       socket.send(JSON.stringify({ jsonrpc: "2.0", id: "ready", method: "ping", params: {} }));
-      socket.once("message", () => socket.close(sockets < 3 ? 1001 : 1000));
+      socket.once("message", () => sockets < 3 ? socket.close(1001) : child.kill("SIGTERM"));
     });
   });
   const child = spawn(process.execPath, [fileURLToPath(new URL("./virtual.mjs", import.meta.url)), server]);
@@ -224,6 +224,69 @@ test("the CLI pairs once, prints one selection and reattaches on each runner han
   assert.deepEqual({ pairs, sockets }, { pairs: 1, sockets: 3 });
   assert.deepEqual(JSON.parse(output), { kind: "embedded", provider: computer });
   assert.ok(!errors.includes(token) && !errors.includes(code));
+});
+
+test("admission is bounded and the deadline ends on acceptance", { timeout: 5000 }, async (t) => {
+  const host = await endpoints(t);
+  const enrolled = await enrollVirtualBoard({ server: host.server, code });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const connection = once(host.ws, "connection");
+  const stalled = assert.rejects(enrolled.connect(), /before hello/);
+  await connection;
+  t.mock.timers.tick(15_001);
+  await stalled;
+  const { call } = await connected(t, host, enrolled.connect);
+  t.mock.timers.tick(15_001);
+  assert.deepEqual((await call("ping")).result, {});
+});
+
+test("the CLI backs off on a lost socket and an idle close, then stops on revocation", { timeout: 15_000 }, async (t) => {
+  const { server, ws, computer, token, http } = await endpoints(t);
+  const times = [];
+  let pairs = 0;
+  http.on("request", () => pairs++);
+  ws.on("connection", (socket, req) => {
+    assert.equal(req.headers.authorization, `Bearer ${token}`);
+    times.push(performance.now());
+    if (times.length === 3) return socket.close(4401);
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello" }));
+    socket.once("message", () => {
+      socket.send(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }));
+      socket.once("message", () => times.length === 1 ? socket.terminate() : socket.close(4408));
+    });
+  });
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./virtual.mjs", import.meta.url)), server]);
+  t.after(() => child.kill());
+  let output = "", errors = "";
+  child.stdout.on("data", chunk => output += chunk);
+  child.stderr.on("data", chunk => errors += chunk);
+  child.stdin.end(code + "\n");
+  assert.equal((await once(child, "close"))[0], 1);
+  assert.equal(times.length, 3);
+  assert.ok(times[1] - times[0] >= 750 && times[2] - times[1] >= 1550);
+  assert.equal(pairs, 1);
+  assert.match(errors, /4401/);
+  assert.deepEqual(JSON.parse(output), { kind: "embedded", provider: computer });
+});
+
+test("a refused upgrade stops the CLI instead of retrying the pairing", { timeout: 8000 }, async (t) => {
+  for (const [status, codeExpected] of [[401, 4401], [426, 4426]]) {
+    const { http, server } = await endpoints(t);
+    http.removeAllListeners("upgrade");
+    let attempts = 0;
+    http.on("upgrade", (_req, socket) => {
+      attempts++;
+      socket.end(`HTTP/1.1 ${status} Refused\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    });
+    const child = spawn(process.execPath, [fileURLToPath(new URL("./virtual.mjs", import.meta.url)), server]);
+    t.after(() => child.kill());
+    let errors = "";
+    child.stderr.on("data", chunk => errors += chunk);
+    child.stdin.end(code + "\n");
+    assert.equal((await once(child, "close"))[0], 1);
+    assert.ok(errors.includes(String(codeExpected)));
+    assert.equal(attempts, 1);
+  }
 });
 
 test("startup waits for the server to accept the hello reply", async (t) => {
@@ -362,7 +425,11 @@ test("a refusal or redirect consumes the gesture, exposes no peak and never rese
 test("a started subscription keeps its own reading when the next delivery fails", async (t) => {
   for (const dropped of [false, true]) {
     const started = Promise.withResolvers();
-    const { board, call } = await paired(t, (_body, res) => started.resolve(res));
+    let posts = 0;
+    const { board, call } = await paired(t, (_body, res) => {
+      if (++posts === 1) started.resolve(res);
+      else res.writeHead(500).end();
+    });
     board.arm();
     const sent = board.doubleClap(clap);
     const response = await started.promise;
@@ -375,6 +442,7 @@ test("a started subscription keeps its own reading when the next delivery fails"
       assert.equal((await sent).status, 500);
     }
     assert.equal(await first, clap.peak);
+    assert.equal(posts, 1, "a lost reply must never cause a resend");
     assert.equal(await readPeak(call), 0, "no unscoped reading without an acknowledgement");
     assert.equal(await readPeak(call, "a".repeat(32)), 0);
     board.arm();

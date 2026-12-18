@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { request } from "node:http";
+import { setTimeout as wait } from "node:timers/promises";
 import WebSocket from "ws";
 
 const hello = {
@@ -150,13 +151,14 @@ export async function enrollVirtualBoard({ server, code }) {
   const { computer, token } = await pair(endpoint, code);
   // A runner handoff replaces the socket, but keeps the same microphone and event history.
   const state = { seen: new Set(), snapshot: undefined, sequence: 0 };
-  return { computer, connect: () => connect(endpoint, computer, token, state) };
+  return { computer, connect: (signal) => connect(endpoint, computer, token, state, signal) };
 }
 
 // A store writer can hold up admission for ten seconds. Bound the whole attach, including the upgrade.
 const attachTimeoutMs = 15_000;
 
-async function connect(endpoint, computer, token, state) {
+async function connect(endpoint, computer, token, state, signal) {
+  signal?.throwIfAborted();
   const ws = new WebSocket(endpoint + "/attach", "agentrun.computer.0.3", {
     agent: false, headers: { authorization: `Bearer ${token}` },
     maxPayload: 4 * Math.ceil(maxBytes / 3) + 511, perMessageDeflate: false, handshakeTimeout: attachTimeoutMs,
@@ -213,11 +215,22 @@ async function connect(endpoint, computer, token, state) {
   }, 20_000);
   ws.on("ping", heard);
   ws.on("pong", heard);
-  ws.on("error", ready.reject);
+  const stop = () => ws.close(1001);
+  signal?.addEventListener("abort", stop, { once: true });
+  let refused;
+  ws.once("unexpected-response", (_request, response) => {
+    if (response.statusCode === 401) refused = 4401;
+    if (response.statusCode === 426) refused = 4426;
+    response.destroy();
+    ws.terminate();
+  });
+  ws.on("error", () => ws.terminate()); // The close event settles both promises.
   ws.once("close", (code) => {
+    signal?.removeEventListener("abort", stop);
     clearInterval(heartbeat);
     clearTimeout(timeout);
-    ready.reject(new Error(`Board disconnected before hello was accepted (${code})`));
+    const closeCode = refused ?? code;
+    ready.reject(Object.assign(new Error(`Board disconnected before hello was accepted (${closeCode})`), { closeCode }));
     closed.resolve(code);
   });
   ws.on("message", async (data, binary) => {
@@ -282,22 +295,34 @@ async function main(server = "http://127.0.0.1:7340") {
     break;
   }
   const enrolled = await enrollVirtualBoard({ server, code });
-  let board = await enrolled.connect();
-  console.log(JSON.stringify({ kind: "embedded", provider: board.computer }));
-  let stopping = false;
-  function stop() {
-    stopping = true;
-    board.close();
-  }
+  const controller = new AbortController();
+  const { signal } = controller;
+  const stop = () => controller.abort();
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
-  for (;;) {
-    const status = await board.closed;
-    if (stopping || status === 1000) return;
-    if (status !== 1001) throw new Error(`Virtual Board disconnected (${status})`);
-    // The server releases the socket when a separate runner takes ownership.
-    board = await enrolled.connect();
-    if (stopping) return board.close();
+  let announced = false, attempt = 0;
+  while (!signal.aborted) {
+    let status;
+    try {
+      const board = await enrolled.connect(signal);
+      const since = performance.now();
+      if (!announced) {
+        console.log(JSON.stringify({ kind: "embedded", provider: board.computer }));
+        announced = true;
+      }
+      status = await board.closed;
+      if (performance.now() - since >= 60_000) attempt = 0;
+    } catch (error) {
+      if (signal.aborted) return;
+      if (!error.closeCode) throw error;
+      status = error.closeCode;
+    }
+    if (signal.aborted) return;
+    if ([4400, 4401, 4426].includes(status)) throw new Error(`Virtual Board disconnected (${status})`);
+    // Only the socket redials. Never replay pairing, an event or a guest call.
+    const delay = Math.min(60_000, 1000 * 2 ** Math.min(attempt++, 6));
+    await wait(Math.round(delay * (1 - Math.random() / 5)), undefined, { signal })
+      .catch(error => { if (!signal.aborted) throw error; });
   }
 }
 
