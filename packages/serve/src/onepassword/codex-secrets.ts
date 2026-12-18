@@ -45,6 +45,8 @@ const parse = (frame: string): Json | undefined => {
 export const GRANT_MS = 30_000;
 
 const expiredMessage = (ms: number) => `${SECRET_PROGRAM}: this pane's keys did not answer in ${ms < 1000 ? `${ms} ms` : `${ms / 1000} s`}; run the command again`;
+/** A recheck at handoff that ran past the claim transaction's budget, well before the command's own deadline. */
+const OUT_OF_TIME = `${SECRET_PROGRAM}: the 1Password check did not finish in time; run the command again`;
 
 /** Where a shell command's script is in `argv` (`<shell> -c <script>`: `bash -lc` where the sandbox's shell is bash,
  *  `/bin/sh -c` where it is sh, as a hosted box's is; after `env -u NAME …`, as the front runs a view's command that
@@ -236,14 +238,17 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       }
       const started = JSON.stringify({ ...message, params: { ...params, argv: got.argv, env: got.env } });
       let recheckTimedOut = false;
+      let outOfTime = false;
       return {
         async check(readKey, settings, budget) {
           const remaining = Math.ceil(deadline - performance.now());
           if (!got.recheck || remaining <= 0) return () => true; // deliver checks the clock again.
-          const timeout = budget ? AbortSignal.any([AbortSignal.timeout(remaining), budget]) : AbortSignal.timeout(remaining);
+          const expiry = AbortSignal.timeout(remaining);
+          const timeout = budget ? AbortSignal.any([expiry, budget]) : expiry;
           return until(got.recheck(readKey, settings), timeout).catch((error: unknown) => {
             // The timer can fire just before the deadline on the performance clock.
             recheckTimedOut = timeout.aborted && error === timeout.reason;
+            outOfTime = recheckTimedOut && !expiry.aborted;
             return () => false;
           });
         },
@@ -258,7 +263,7 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
           const withdrawal = typeof current === "object" ? current : undefined;
           if (withdrawal && inTime) withdrawal.audit();
           else got.audit?.(undefined, retryable ? undefined : STALE_CONNECTION);
-          const reason = retryable ? expired.refused : withdrawal?.refused ?? `${SECRET_PROGRAM}: ${STALE_CONNECTION}. Reconnect in ${GRANTS_PAGE}.`;
+          const reason = retryable ? (outOfTime ? OUT_OF_TIME : expired.refused) : withdrawal?.refused ?? `${SECRET_PROGRAM}: ${STALE_CONNECTION}. Reconnect in ${GRANTS_PAGE}.`;
           const processId = params.processId;
           if (current === true || !reply) return refuse(reason);
           const masked = streamMask(values)(reason);

@@ -40,8 +40,9 @@ function formsOf(values: readonly string[], encode: (form: string) => string = (
 
 const lowerHex = (text: string) => text.replace(/[A-F]/g, (c) => c.toLowerCase());
 
-/** Where a stream's scan is between chunks: in an escape sequence or not, and just past a line break. */
-type Scan = { mode: "text" | "esc" | "esc1" | "csi" | "osc" | "oscEsc"; afterBreak: boolean };
+/** Where a stream's scan is between chunks: in an escape sequence or not, and just past a line break. `sequencesOnly`
+ *  passes over escape sequences alone, keeping every other character. */
+type Scan = { mode: "text" | "esc" | "esc1" | "csi" | "osc" | "oscEsc"; afterBreak: boolean; sequencesOnly?: boolean };
 
 /** The characters of `chunk` a person sees, and the index of each in it. */
 function visible(chunk: string, scan: Scan): { text: string; at: number[] } {
@@ -68,6 +69,10 @@ function visible(chunk: string, scan: Scan): { text: string; at: number[] } {
         break;
     }
     if (c === "\x1b") scan.mode = "esc";
+    else if (scan.sequencesOnly) {
+      text += c;
+      at.push(i);
+    }
     else if (c === "\r" || c === "\n") scan.afterBreak = true;
     else if (c < " " || c === "\x7f" || (scan.afterBreak && c === " ")) continue;
     else {
@@ -212,20 +217,35 @@ export function completedMask(values: readonly string[], stdout: string, stderr:
   const left = shown(out, forward, reverse.subarray(err.length));
   const right = shown(err, reverse, forward.subarray(out.length));
   const forms = formsOf(values, (form) => Buffer.from(form).toString("latin1"));
-  const a = out.toString("latin1"), b = err.toString("latin1");
-  const both = (x: string, y: string, needles: readonly string[]) =>
+  // Each stream as it is, and as a terminal shows it: a colour code between fragments must not hide them. A match in
+  // the shown text covers the raw bytes from its first character to its last, the codes between them too.
+  const raw = (bytes: Buffer): Seen => ({ text: bytes.toString("latin1"), at: (i) => i });
+  const coloured = (bytes: Buffer): Seen => {
+    const { text, at } = visible(bytes.toString("latin1"), { mode: "text", afterBreak: false, sequencesOnly: true });
+    return { text, at: (i) => at[i]! };
+  };
+  const both = (x: Seen, y: Seen, needles: readonly string[]) =>
     alternating(x, y, left, right, needles) && alternating(y, x, right, left, needles);
-  if (!both(a, b, forms.exact) || !both(lowerHex(a), lowerHex(b), forms.hex)) {
+  const hex = ({ text, at }: Seen) => ({ text: lowerHex(text), at });
+  if (![raw, coloured].every((view) => {
+    const a = view(out), b = view(err);
+    return both(a, b, forms.exact) && both(hex(a), hex(b), forms.hex);
+  })) {
     left.fill(0x2a);
     right.fill(0x2a);
   }
   return { stdout: left.toString(), stderr: right.toString() };
 }
 
+/** A stream's text as searched, and where each of its characters is in the stream's bytes. */
+type Seen = { text: string; at: (i: number) => number };
+
 /** For a value ABC, one completed stream can contain AC and the other B. Look for a prefix
  *  immediately followed by a suffix, then check for the missing middle in the other stream.
  *  Bound the cache and the bytes searched. If repetition exhausts the budget, withhold both streams. */
-function alternating(outer: string, inner: string, cut: Buffer, middle: Buffer, forms: readonly string[]): boolean {
+function alternating(outerSeen: Seen, innerSeen: Seen, cut: Buffer, middle: Buffer, forms: readonly string[]): boolean {
+  const { text: outer } = outerSeen, { text: inner } = innerSeen;
+  const mark = (bytes: Buffer, { at }: Seen, from: number, to: number) => bytes.fill(0x2a, at(from), at(to - 1) + 1);
   let budget = 8_000_000 + 32 * (outer.length + inner.length);
   for (const form of forms) {
     if (form.length > outer.length + inner.length || !outer.includes(form.at(-1)!)) continue;
@@ -245,7 +265,7 @@ function alternating(outer: string, inner: string, cut: Buffer, middle: Buffer, 
       const first = inner.indexOf(missing);
       for (let pos = first; pos !== -1; pos = inner.indexOf(missing, pos + 1)) {
         if ((budget -= missing.length) < 0) return undefined;
-        middle.fill(0x2a, pos, pos + missing.length);
+        mark(middle, innerSeen, pos, pos + missing.length);
       }
       if (checked.size < 256) checked.set(key, first !== -1);
       return first !== -1;
@@ -263,7 +283,7 @@ function alternating(outer: string, inner: string, cut: Buffer, middle: Buffer, 
           if (!outer.startsWith(form.slice(j), at + i)) continue;
           const found = markMiddle(i, j);
           if (found === undefined) return false;
-          if (found) cut.fill(0x2a, at, end);
+          if (found) mark(cut, outerSeen, at, end);
         }
       }
     }

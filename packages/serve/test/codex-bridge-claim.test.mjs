@@ -258,7 +258,7 @@ test("a Codex grant recheck still waiting near the claim transaction's deadline 
   start(2);
   await until(() => replies.some((reply) => reply.method === "process/closed"));
   assert.equal(ws.readyState, ws.OPEN, "the exec-server connection stays open");
-  assert.match(Buffer.from(replies.find((reply) => reply.method === "process/output").params.chunk, "base64").toString(), /keys did not answer in .*run the command again/);
+  assert.match(Buffer.from(replies.find((reply) => reply.method === "process/output").params.chunk, "base64").toString(), /^agentrun-secret: the 1Password check did not finish in time; run the command again\n$/);
   assert.equal(replies.find((reply) => reply.method === "process/exited").params.retryable, true);
   stall = false;
   start(3);

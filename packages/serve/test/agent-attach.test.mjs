@@ -610,6 +610,30 @@ for (const outer of ["stdout", "stderr"]) {
   });
 }
 
+for (const split of ["across streams", "on one stream"]) {
+  test(`the Codex front masks a terminal-coloured value ${split} in exec output and the injected thread`, { timeout: 15_000 }, async (t) => {
+    const colour = "\x1b[31m";
+    const { client, app, release, ran } = await heldConnectionFront(t, (value) => split === "across streams"
+      ? { stdout: `before ${value.slice(0, 7)}${colour}${value.slice(15)} after`, stderr: `other ${value.slice(7, 15)} stream` }
+      : { stdout: `before ${value.slice(0, 9)}${colour}${value.slice(9)} after`, stderr: "other stream" });
+    release();
+    client.send({ id: 1, method: "command/exec", params: { command: ["pwd"] } });
+    await client.until(() => client.got.some((m) => m.id === 1));
+    client.send({ id: 2, method: "thread/shellCommand", params: { command: "pwd", threadId: "th-1" } });
+    const record = () => app.got.find((m) => m.method === "thread/inject_items" && m.params.items[0].type === "message");
+    await client.until(() => record() && client.got.some((m) => m.method === "turn/completed"));
+    const length = ran[0].env[TOKEN_ENV].length;
+    // Split across streams, the mask covers the colour code between the fragments; on one stream, only the value.
+    const expected = split === "across streams"
+      ? { stdout: `before ${"*".repeat(length - 8 + colour.length)} after`, stderr: "other ******** stream" }
+      : { stdout: `before *********${colour}${"*".repeat(length - 9)} after`, stderr: "other stream" };
+    const text = expected.stdout + expected.stderr;
+    assert.deepEqual(client.got.find((m) => m.id === 1).result, { exitCode: 0, ...expected });
+    assert.equal(client.got.find((m) => m.method === "item/completed").params.item.aggregatedOutput, text);
+    assert.ok(record().params.items[0].content[0].text.includes(`Output:\n${text}\n</result>`));
+  });
+}
+
 test("command/exec spends its timeout on a stalled 1Password lookup and a later command gets only the rotated token", { timeout: 15_000 }, async (t) => {
   const { client, started, release, ran, audit, grant, save } = await heldConnectionFront(t);
   const at = performance.now();
