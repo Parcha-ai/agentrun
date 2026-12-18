@@ -5,9 +5,10 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import initWabt from "wabt";
 import { WebSocketServer } from "ws";
-import { startVirtualBoard } from "./virtual.mjs";
+import { enrollVirtualBoard, startVirtualBoard } from "./virtual.mjs";
 
 // Compile the source afresh so a change to the dance or compiler must still pass the device's byte check.
 const wabt = await initWabt();
@@ -75,9 +76,13 @@ async function endpoints(t, onEvent) {
 }
 
 async function paired(t, onEvent) {
-  const { server, ws, computer, token, hello } = await endpoints(t, onEvent);
+  const host = await endpoints(t, onEvent);
+  return connected(t, host, () => startVirtualBoard({ server: host.server, code }));
+}
+
+async function connected(t, { ws, computer, token, hello }, connect) {
   const connection = once(ws, "connection");
-  const device = startVirtualBoard({ server, code });
+  const device = connect();
   const [socket, req] = await Promise.race([connection, device.then(() => assert.fail("ready before hello"))]);
   assert.equal(socket.protocol, "agentrun.computer.0.3");
   assert.equal(req.url, "/v2/computers/attach");
@@ -94,6 +99,7 @@ async function paired(t, onEvent) {
     return reply;
   }
   assert.deepEqual((await call("hello")).result, hello);
+  assert.deepEqual((await call("ping")).result, {});
   const board = await device;
   t.after(board.close);
   assert.equal(board.computer, computer);
@@ -169,9 +175,12 @@ test("the CLI reads a one-time code from stdin and prints only the virtual compu
   const { server, ws, computer, token } = await endpoints(t);
   ws.on("connection", (socket) => {
     socket.send(JSON.stringify({ jsonrpc: "2.0", id: "cli", method: "hello" }));
-    socket.once("message", () => socket.close(1000));
+    socket.once("message", () => {
+      socket.send(JSON.stringify({ jsonrpc: "2.0", id: "ready", method: "ping", params: {} }));
+      socket.once("message", () => socket.close(1000));
+    });
   });
-  const child = spawn(process.execPath, [new URL("./virtual.mjs", import.meta.url).pathname, server]);
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./virtual.mjs", import.meta.url)), server]);
   t.after(() => child.kill());
   let output = "", errors = "";
   child.stdout.on("data", (chunk) => { output += chunk; });
@@ -180,6 +189,15 @@ test("the CLI reads a one-time code from stdin and prints only the virtual compu
   assert.equal((await once(child, "close"))[0], 0, errors);
   assert.deepEqual(JSON.parse(output), { kind: "embedded", provider: computer });
   assert.ok(!errors.includes(token) && !errors.includes(code));
+});
+
+test("startup waits for the server to accept the hello reply", async (t) => {
+  const { server, ws } = await endpoints(t);
+  ws.on("connection", (socket) => {
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello" }));
+    socket.once("message", () => socket.close(4426));
+  });
+  await assert.rejects(startVirtualBoard({ server, code }), /4426/);
 });
 
 test("a refused hello rejects startup with the socket close code", async (t) => {
@@ -237,6 +255,46 @@ test("one arm sends one firmware event and the reviewed guest reads only a fresh
   now += 89_999;
   assert.equal(await readPeak(call, clap.id), clap.peak);
   now++;
+  assert.equal(await readPeak(call, clap.id), 0);
+  assert.equal(await readPeak(call), 0);
+});
+
+test("a runner handoff preserves the pending reading and its original expiry", async (t) => {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const delayed = Promise.withResolvers();
+  const host = await endpoints(t, (_, res) => delayed.resolve(res));
+  const enrolled = await enrollVirtualBoard({ server: host.server, code });
+  const first = await connected(t, host, enrolled.connect);
+  first.board.arm();
+  const sent = first.board.doubleClap(clap);
+  const response = await delayed.promise;
+  first.socket.close(1001);
+  assert.equal(await first.board.closed, 1001);
+  now += 10_000;
+  const { call, socket } = await connected(t, host, enrolled.connect);
+  const pending = readPeak(call, clap.id);
+  socket.ping();
+  await once(socket, "pong");
+  response.writeHead(202).end(JSON.stringify(accepted));
+  await sent;
+  assert.equal(await pending, clap.peak);
+  now += 80_000;
+  assert.equal(await readPeak(call, clap.id), 0);
+});
+
+test("a replayed event can return its firing but cannot refresh an expired peak", async (t) => {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const { board, call } = await paired(t, (_, res) => res.writeHead(202).end(JSON.stringify(accepted)));
+  board.arm();
+  await board.doubleClap(clap);
+  now += 90_000;
+  assert.equal(await readPeak(call, clap.id), 0);
+  board.arm();
+  await board.doubleClap({ ...clap, id: "b".repeat(32) });
+  board.arm();
+  assert.deepEqual(await board.doubleClap(clap), { status: 202, body: accepted });
   assert.equal(await readPeak(call, clap.id), 0);
   assert.equal(await readPeak(call), 0);
 });

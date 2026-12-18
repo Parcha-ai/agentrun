@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { agent, client, follow, printed, serve } from "./support.mjs";
 import { lab, board as reservation } from "./device-support.mjs";
 import { hookServer, until } from "./trigger-support.mjs";
@@ -18,7 +19,7 @@ test("the virtual board pairs, attaches and starts a clap firing through reserve
   assert.equal(enrolled.computer, reservation.computer);
   const board = await enrolled.connect();
   t.after(board.close);
-  await until(async () => (await status(reservation)).body.online, 5000, "virtual board attached");
+  assert.equal((await status(reservation)).body.online, true);
   assert.equal((await owner("POST", "/agents", agent("monitor"))).status, 201);
   const trigger = await owner("POST", "/triggers", {
     name: "Clap", source: { kind: "device", computer: reservation.computer, event: "board.double_clap" },
@@ -45,8 +46,8 @@ for (const apart of [false, true]) test(`a pre-enrolled device runs a scoped job
 
   const workspace = "team:studio";
   const backend = randomBytes(32).toString("hex");
-  const model = new URL("./fixtures/faux-board-dance.mjs", import.meta.url).pathname;
-  const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+  const model = fileURLToPath(new URL("./fixtures/faux-board-dance.mjs", import.meta.url));
+  const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
   const grant = JSON.stringify({ workspace, computer });
   const child = spawn(process.execPath, [cli, "--data", data, "--port", new URL(baseUrl).port, "--faux", model, ...(apart ? ["--no-runner"] : [])], {
     env: {

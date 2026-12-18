@@ -5,12 +5,12 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { agent, client, launchFor, printed, scratch } from "./support.mjs";
-import { until } from "./trigger-support.mjs";
 import { startVirtualBoard } from "../../../examples/board/virtual.mjs";
 
-const CLI = new URL("../dist/cli.js", import.meta.url).pathname;
-const MODEL = new URL("./fixtures/faux-board-dance.mjs", import.meta.url).pathname;
+const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+const MODEL = fileURLToPath(new URL("./fixtures/faux-board-dance.mjs", import.meta.url));
 
 export async function pairedBoard(t) {
   const data = join(await scratch(t), "agents");
@@ -32,7 +32,7 @@ export async function pairedBoard(t) {
   assert.equal(issued.status, 201);
   const board = await startVirtualBoard({ server: launch.origin, code: issued.body.code });
   t.after(() => board.close());
-  await until(async () => (await api("GET", "/computers")).body.paired.find((p) => p.id === board.computer && p.online));
+  assert.equal((await api("GET", "/computers")).body.paired.find((p) => p.id === board.computer)?.online, true);
   const saved = await api("POST", "/agents", agent("responder", {
     computer: { kind: "embedded", provider: board.computer }, tool_settings: { embedded: { permission: "allow" } },
   }));

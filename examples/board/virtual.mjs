@@ -133,7 +133,7 @@ async function pair(endpoint, code) {
   return { computer, token };
 }
 
-/** Trade an operator's local pairing code and answer the server's hello. No reconnect or token storage. */
+/** Trade an operator's local pairing code and wait for the server to accept the socket. No reconnect or token storage. */
 export async function startVirtualBoard({ server, code }) {
   const enrolled = await enrollVirtualBoard({ server, code });
   return enrolled.connect();
@@ -144,19 +144,20 @@ export async function enrollVirtualBoard({ server, code }) {
   const endpoint = endpointOf(server);
   if (typeof code !== "string" || !code.trim()) throw new Error("A pairing code is required");
   const { computer, token } = await pair(endpoint, code);
-  return { computer, connect: () => connect(endpoint, computer, token) };
+  // A runner handoff replaces the socket, but keeps the same microphone and event history.
+  const mic = { seen: new Set(), snapshot: undefined };
+  return { computer, connect: () => connect(endpoint, computer, token, mic) };
 }
 
-async function connect(endpoint, computer, token) {
+async function connect(endpoint, computer, token, mic) {
   const ws = new WebSocket(endpoint + "/attach", "agentrun.computer.0.3", {
     agent: false, headers: { authorization: `Bearer ${token}` },
     maxPayload: 4 * Math.ceil(maxBytes / 3) + 511, perMessageDeflate: false, handshakeTimeout: 5000,
   });
   let armedUntil = 0;
-  let snapshot;
   function arm() {
     if (ws.readyState !== WebSocket.OPEN) throw new Error("Board disconnected");
-    snapshot = undefined;
+    mic.snapshot = undefined;
     armedUntil = performance.now() + 12_000;
   }
   async function doubleClap(input) {
@@ -172,7 +173,12 @@ async function connect(endpoint, computer, token) {
     armedUntil = 0;
     // Only this gesture can receive its peak. A new arm detaches the old reading even mid-POST.
     const reading = { id, peak: 0, expires: now + 90_000 };
-    snapshot = reading;
+    // A replay can also return 202. Never renew its reading or evict IDs to make room.
+    if (!mic.seen.has(id)) {
+      if (mic.seen.size >= 4096) throw new Error("Pair again to send more virtual events");
+      mic.seen.add(id);
+      mic.snapshot = reading;
+    }
     reading.delivery = post(endpoint, "/events", { id, type: "board.double_clap", gap_ms, peak }, token).then(reply => {
       if (reply.status === 202) reading.peak = peak;
       return reply;
@@ -180,6 +186,7 @@ async function connect(endpoint, computer, token) {
     return reading.delivery;
   }
   function peakFor(event) {
+    const { snapshot } = mic;
     if (!snapshot || performance.now() >= snapshot.expires) return 0;
     return event === undefined || event === snapshot.id ? snapshot.peak : 0;
   }
@@ -202,7 +209,7 @@ async function connect(endpoint, computer, token) {
   ws.once("close", (code) => {
     clearInterval(heartbeat);
     clearTimeout(timeout);
-    ready.reject(new Error(`Board disconnected before hello (${code})`));
+    ready.reject(new Error(`Board disconnected before hello was accepted (${code})`));
     closed.resolve(code);
   });
   ws.on("message", async (data, binary) => {
@@ -219,17 +226,18 @@ async function connect(endpoint, computer, token) {
     else if (method === "ping") result = {};
     else if (method === "wasm.run" && online) {
       // The job can reach the socket before its event POST returns. Never borrow a later arm's reading.
-      const reading = snapshot;
+      const reading = mic.snapshot;
       if (reading && params?.event === reading.id) await reading.delivery.catch(() => {});
       if (ws.readyState !== WebSocket.OPEN) return;
-      result = run(params, sequence + 1, event => reading === snapshot ? peakFor(event) : 0);
+      result = run(params, sequence + 1, event => reading === mic.snapshot ? peakFor(event) : 0);
       if (result) sequence++;
       else code = -32602;
     }
     const reply = result ? { result } : { error: { code, message: "Board could not accept that request." } };
     ws.send(JSON.stringify({ jsonrpc, id, ...reply }));
-    if (method === "hello" && !online) {
-      online = true;
+    if (method === "hello") online = true;
+    // Sending hello alone does not mean the server accepted it. Its RPC ping crosses runner relays too.
+    if (method === "ping" && online) {
       clearTimeout(timeout);
       ready.resolve();
     }

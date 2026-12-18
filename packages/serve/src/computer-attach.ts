@@ -915,6 +915,11 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           // runner beside this server stays, its note alone gone.
           if (routed !== undefined && routed.route.refused !== null) await replaceRoute(settings!, computer.id, routed.seen, { ...routed.route, refused: null }).catch(() => undefined);
           log(`${event}_attached`, { [field]: computer.id, driver: said.value.version });
+          // Let a virtual board wait for admission. Unlike a WebSocket ping this reaches the driver across a relay.
+          if (said.value.kind === "embedded" && said.value.features?.["wasm.simulated"] === true && hub.hello(computer.id) === said.value) {
+            const connection = hub.connection(computer.id);
+            if (connection) await connection.client.call("ping", {}, { signal: AbortSignal.timeout(5000) }).finally(() => connection.close());
+          }
         }).catch((error: unknown) => {
           log(`${event}_refused`, { [field]: computer.id, why: error instanceof Error ? error.message : String(error), level: "error" });
           attach.close(ATTACH_CLOSE.going, "the server could not take this socket");
