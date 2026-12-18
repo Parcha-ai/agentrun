@@ -117,6 +117,7 @@ import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { networkPolicy, savedNetwork } from "./computer-network.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
+import { egressOpenHere, RUN_EGRESS_OPEN, runEgressIssues } from "./run-egress.js";
 import { dockerLimitsOf } from "./workspace/computer-deps.js";
 import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
@@ -153,7 +154,7 @@ import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, mediaRunnersReady, messageFieldsKnown, offersRunnersRun, operatorSystemKnown, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { archiveRun, cancel, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { archiveRun, cancel, heldEgressOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -333,7 +334,7 @@ import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.
 import { agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
-import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
+import { type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
 import { computerHttpRoutes } from "./routes/computers.js";
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
@@ -347,6 +348,16 @@ import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
 import { BODY_FIELDS, hasExactFields, RUN_FIELDS } from "./body-fields.js";
+
+/** The routes that drive a run (its agent's next turn, a raise that resumes it, its computer): on a run whose computer has
+ *  open egress, a server token's alone (routeOf). An approval's answer is not one: it answers a call the run's agent asked,
+ *  and adds none, and it takes the owner's session alone, so the run would wait on it for good. An answer with a
+ *  note, words the model would read, is refused on such a run (routes/run-commands.ts answerApproval). */
+/** Why a grade with words is refused on a run whose computer has open egress from any caller but a server token: its
+ *  feedback round would reopen the run for another turn on them (runner/feedback-round.ts). */
+const OPEN_RUN_LABEL = "This run's computer has open egress, and a grade's label would reopen it for another turn on the open network, which only this server's token drives. Nothing was graded: grade it again without a label, or send the label from the host.";
+
+const OPEN_RUN_DRIVES: ReadonlySet<string> = new Set(["sendMessage", "resumeRun", "startRun", "raiseRunCap", "takeOverRunComputer", "createRunComputerViewer", "callRunComputer"]);
 
 export const CONTRACT = "agentrun.v2/0";
 
@@ -1081,6 +1092,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
       operator_system: true as boolean,
+      /** Whether a run's `egress: "open"` from a server token (runegress/1, run-egress.ts) can open its computer here: this
+       *  server's list is a list, not none, and a provider set up here makes an open network through its egress proxy. The
+       *  capabilities route answers it (egressOpenHere); false here, where no server's options are read. A runner from before
+       *  it ignores the field and holds the run to the list, which reaches less. */
+      egress_open: false as boolean,
       run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
@@ -3940,6 +3956,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Its GitHub token from the launch hook's host (githuboperator/1): only where there is a host to ask.
     if (body.github !== undefined && body.github !== GITHUB_OPERATOR) issues.push({ field: "github", reason: "not_an_option", message: `github is "${GITHUB_OPERATOR}": each shell command of the run is handed a GitHub installation token the launch hook's host gives for the run. Absent: no command is handed one.` });
     else if (body.github === GITHUB_OPERATOR && !options.launchHook) issues.push({ field: "github", reason: "not_allowed", message: `github "${GITHUB_OPERATOR}" asks the launch hook's host for the run's GitHub token, and this server has no launch hook (${LAUNCH_HOOK_URL_ENV} and ${LAUNCH_HOOK_SECRET_ENV}).`, fix: `Remove github, or start the run on a server with a launch hook (capabilities.features.github_operator).` });
+    // Open egress for its computer (runegress/1): "open" alone; who may send it is the route's check (run-create.ts).
+    issues.push(...runEgressIssues(body.egress));
     // Whether the run's harness may start sub-agents, over its revision's and the server's (subagents-setting.ts).
     if (body.subagents !== undefined) issues.push(...subagentsIssues(body.subagents, "subagents"));
     if (body.raises !== undefined && body.raises !== "never") issues.push({ field: "raises", reason: "not_an_option", message: `raises is "never": the run's host never raises its budget while it is paused at its cap, so a paid tool call its cap refuses answers the agent and the run goes on. Absent: such a call pauses the run for a raise.` });
@@ -4032,6 +4050,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, lister, MAX_BODY, needAgent, learningShown, learningValues, agentWrite, learnedDraftToolsOf, send,
     bodyOf, runWrite,
     lookingBack: (row) => lookingBackEnd(store, row),
+    refuseOpenLabel: async (req, runId) => {
+      if (byServerToken(req)) return;
+      if ((await heldEgressOf(store.runs, runId, `Run ${runId}'s launch could not be read just now, so whether its computer has open egress is unknown. Nothing was graded: send it again.`)) === RUN_EGRESS_OPEN) {
+        throw new ApiError("not_continuable", OPEN_RUN_LABEL, { details: { reason: "open_egress" } });
+      }
+    },
     saveGrade: (agentId, grade, label) => keepGrade(store, agentId, grade, label, (launch) => !serverKeyMissing(env, { kind: "agentic", model: launch.model, native: Boolean(launch.native) })),
     auditGrade: (row, grade) => {
       const said = (line: string, level?: "error") => log?.(logLine("audit", { run: row.id, said: line, ...(level ? { level } : {}) }));
@@ -4208,12 +4232,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // first (learning-judge.ts learningKeptOf).
       // features.tool_quota_check: whether a tool quota's `check` has a host to ask (the launch hook).
       // features.github_operator: whether a run's `github: "operator"` has a host to ask for its token (the launch hook).
+      // features.egress_open: whether a run's `egress: "open"` can open its computer here (egressOpenHere).
       // workflows.decisions: openrouter's models, from the catalog this server last read, never waited on.
       // learning_model: narrowed to the kinds of agent this server serves (servesConnectedLearning): on an API-only server,
       // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, ...(scopedFeatures ? await scopedFeatures().catch(() => ({})) : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
+      // One read of the computers' view: the kinds offered (computers.ts computerCapabilities) and the providers ready here.
+      const computerView = await computersOf().view({ scoped: workspaceNow() !== undefined });
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, ...(scopedFeatures ? await scopedFeatures().catch(() => ({})) : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -4401,6 +4428,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (found.pattern.source.startsWith("^\\/agents\\/([^/]+)") && (await agentOutOfScope(id))) throw new ApiError("not_found", `no agent ${id}`);
       if (found.pattern.source.startsWith("^\\/triggers\\/([^/]+)") && (await triggerOutOfScope(id))) throw new ApiError("not_found", `no trigger ${id}`);
     }
+    // A run whose computer has open egress (RunCreate `egress`) is driven by a server token alone: a follow-up, a resume,
+    // start or raise, a take-over or viewer, or a call into its computer from any other caller is refused 409, as its start
+    // and join are (runs-over-store.ts refuseOpenRun). Reading it, answering its approvals, stopping it and releasing its
+    // computer are not.
+    if (OPEN_RUN_DRIVES.has(found.name) && id && ID.test(id) && !byServerToken(req)) await refuseOpenRun(store.runs, id);
     // The live read uses the retained cut even after purge. Never share a cached answer.
     if (found.name === "getLiveRunUsage") {
       const usage = ID.test(id) && await servedLiveUsage({ serverSecrets, signIns, sealKey }, store, id);
@@ -4504,6 +4536,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await agentWrites.forgetSignIn(res, id, second);
       case "createRun": {
         const answer = await keyedCreate(req, `/agents/${id}/runs`, () => startCreatedRun(req, id, embeddedBackend(req)));
+        // A replayed answer naming a run with open egress is a server token's alone (refuseReplayedOpenRun).
+        if (!byServerToken(req)) await refuseReplayedOpenRun(store.runs, answer);
         return send(res, answer.status, answer.body, answer.headers);
       }
       case "createMediaRun": {
@@ -4513,6 +4547,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "createInlineRun": {
         const answer = await keyedCreate(req, inlinePath(req), () => startInlineRun(req));
+        // A replayed answer naming a run with open egress is a server token's alone (refuseReplayedOpenRun).
+        if (!byServerToken(req)) await refuseReplayedOpenRun(store.runs, answer);
         return send(res, answer.status, answer.body, answer.headers);
       }
       case "listRuns":
@@ -5169,6 +5205,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ownerSignedIn: (req) => !!owner && signedIn(req, owner),
     sessionValid: (value) => owner!.valid(value),
     runOver: (id) => runOver(store, id),
+    openRunStatus: (id) => openRunStatus(store.runs, id),
     moment: (id) => momentOverStore(store, id, viewDepsFor(ownOriginOf())),
     viewerFor: (id, rest) => liveViewerFor(store, sealKey, id, rest),
     viewerById: (id, viewer) => liveViewerById(store, sealKey, id, viewer),
@@ -5205,7 +5242,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const workspaceRequired = (req: IncomingMessage) =>
     workspaceTokens.size > 0 && workspaceTokens.has(tokenUsed.get(req) ?? bearerOf(req.headers.authorization) ?? "");
   const upgrades = attachUpgradeRoutes({
-    attach, viewers, stopping, bearer, authFailed, runs: store.runs,
+    attach, viewers, stopping, bearer, authFailed, runs: store.runs, serverToken: (req) => byServerToken(req),
     get closing() { return closing; },
     workspaceRequired,
     canNameWorkspace: (req) => options.apiOnly === true && byServerToken(req),

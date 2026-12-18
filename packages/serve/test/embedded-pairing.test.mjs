@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { DEFAULT_SHED } from "../dist/load-shed.js";
 import { mintSecret, verify } from "../dist/standard-webhooks.js";
-import { fakeClock, hookServer, until } from "./trigger-support.mjs";
+import { fakeClock, firings, hookServer, until } from "./trigger-support.mjs";
 import { lab, other as neighbor, board, second, sensor, thermometer } from "./device-support.mjs";
 import { agent, client, follow, printed, scratch, serve, withEnv } from "./support.mjs";
 
@@ -490,7 +490,10 @@ test("only the workspace backend can publish an initially disabled clap subscrip
   assert.equal((await owner("PATCH", path, { max_active_runs: 1 })).status, 200);
   assert.equal((await owner("PATCH", path, { enabled: true })).status, 200);
   assert.equal((await report()).status, 202);
-  await until(() => hook.got.length === 1, 5000, "one launch after publication");
+  // Receiving the POST precedes the store setting the start deadline. Keep the clock fixed until it does.
+  const [first] = await firings(owner, made.body.id, 1);
+  assert.equal(first.status, "sent");
+  assert.equal(hook.got.length, 1);
   assert.equal((await owner("PATCH", path, { enabled: false })).status, 200);
   const launch = (event) => owner("POST", "/agents/clapper/runs", { input: event.input, max_cost_usd: 0.5,
     trigger_firing: { trigger_id: event.trigger_id, firing_id: event.firing_id } });
