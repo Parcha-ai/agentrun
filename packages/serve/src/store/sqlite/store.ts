@@ -2054,6 +2054,7 @@ class SqliteStore implements Store, LeaseStore {
         return "taken" as const;
       }),
       releasePane: async (agentId, name) => void (await db.transaction((tx) => tx.run("DELETE FROM agent_named_panes WHERE agent_id = ? AND name = ? AND run_id = ''", agentId, name))),
+      restorePane: async (agentId, name, runId) => void (await db.transaction((tx) => tx.run("UPDATE agent_named_panes SET run_id = ? WHERE agent_id = ? AND name = ? AND run_id = ''", runId, agentId, name))),
       removingPanes: async (agentId) => (await db.all<{ name: string }>("SELECT name FROM agent_named_panes WHERE agent_id = ? AND run_id = '' ORDER BY name", agentId)).map((row) => row.name),
       reseedLearning: (runId, learning, epoch) => db.transaction((tx) => writeLaunchLearning(tx, runId, learning, epoch, d.shareLock, clock())),
       recensus: (runId, census, over) => db.transaction((tx) => writeRecensus(tx, runId, census, over)),

@@ -1433,6 +1433,10 @@ export interface Runs {
   /** EXPERIMENTAL: the mark forgetPane left on agent `agentId`'s pane `name` dropped, once its folder is removed: a start of
    *  the name makes a new pane again. A pane of the name is never dropped here. */
   releasePane(agentId: string, name: string): Promise<void>;
+  /** EXPERIMENTAL: the mark forgetPane left on agent `agentId`'s pane `name` turned back into run `runId`'s row, the one it
+   *  replaced, for a removal that changed nothing of the folder: the name is kept as it was (its ended pane listed, its
+   *  folder kept as long as before). Only a mark is turned back; anything else of the name stays. */
+  restorePane(agentId: string, name: string, runId: string): Promise<void>;
   /** EXPERIMENTAL: the names of agent `agentId`'s panes forgetPane took and releasePane has not let go yet: folders whose
    *  removal has not finished (the janitor finishes them). */
   removingPanes(agentId: string): Promise<string[]>;
