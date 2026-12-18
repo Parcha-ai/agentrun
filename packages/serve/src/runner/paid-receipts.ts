@@ -96,7 +96,8 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
     // Only an unambiguous estimate cut during handoff proves that the
     // current collector cannot reach its child. An active write can finish.
     if (turn.usd === null && !link && charge && charge.turnId === row.turn?.id &&
-        request.pending && request.pendingEstimate && request.tool === "fal.submit_jobs" &&
+        request.pending && request.pendingEstimate &&
+        (request.tool === "fal.submit_jobs" || request.tool === "fal.submit_jobs.single" || request.tool === "fal.submit_job.single") &&
         tools.length === 1 && (tools[0]!.data as { conversation: number }).conversation === Number(start.conversationId) &&
         !group.some(e => e.kind === "runner.pending" || e.kind === "runner.charge") && store.runAttempts) {
       const attempts = await store.runAttempts.forRun(runId);

@@ -168,8 +168,7 @@ async function setup(t, { booking, omitCallId, resultGuard, redact = keepText, s
     } }),
   });
   let calls = 0;
-  const call = (tool, args, sending) => {
-    const callId = omitCallId ? undefined : `c${(calls += 1)}`;
+  const call = (tool, args, sending, callId = omitCallId ? undefined : `c${(calls += 1)}`) => {
     const send = () => gateway.call("fal", tool, args, { signal: new AbortController().signal, callId, sending });
     return ledger ? bookedIn({ call: callId, paid: booking ?? paid }, send) : send();
   };
@@ -3322,8 +3321,11 @@ test("a lowering-only ceiling alone permits work and leaves stale usage retryabl
   await assert.rejects(run.policy.turnBudget(), { name: "UsageCutUnavailable" });
 });
 
-for (const [earlier, phase] of [["ceiling", "neither"], ["ceiling", "runner"], ["pending", "neither"]]) for (const ended of (onPostgres ? [false] : [false, true])) {
-  test(`an earlier fal ${earlier} cannot hide a later lost batch member (${phase}, ended=${ended})`, async t => {
+const singleTools = ["submit_jobs", "submit_job"];
+const losses = [["ceiling", "neither"], ["ceiling", "runner"], ["pending", "neither"],
+  ...singleTools.flatMap(tool => ["neither", "runner"].map(phase => ["ceiling", phase, tool]))];
+for (const [earlier, phase, single] of losses) for (const ended of (onPostgres ? [false] : [false, true])) {
+  test(`an earlier fal ${earlier} cannot hide a later lost batch member (${phase}, ended=${ended}, route=${single ?? "batch"})`, async t => {
     const old = await protectedRun(t, 10);
     if (earlier === "ceiling") await pricedFirst(old.paid);
     const cut = Promise.withResolvers(), resume = Promise.withResolvers();
@@ -3339,11 +3341,12 @@ for (const [earlier, phase] of [["ceiling", "neither"], ["ceiling", "runner"], [
       return side.rememberCharge(...args);
     } });
     const booking = phase === "runner" ? old.ledger.over(pauseBefore(old.child)) : pauseBefore(old.paid);
-    const requests = [0, 1].map(index => ({ ...unknownJob, index }));
-    const mcp = await setup(t, { booking, runId, capUsd: 10, run: () => earlier === "ceiling" ? acceptedBatch() : asText({
+    const requests = (single ? [0] : [0, 1]).map(index => ({ ...unknownJob, index }));
+    const mixed = earlier === "ceiling" && !single;
+    const mcp = await setup(t, { booking, runId, capUsd: 10, run: () => single === "submit_job" ? submittedReply(jobId, whisper) : mixed ? acceptedBatch() : asText({
       results: requests.map(({ index }) => ({ index, endpoint_id: whisper, request_id: jobId.slice(0, -1) + index, status: "submitted", submission_replayed: false })),
     }) });
-    const sent = mcp.call("submit_jobs", earlier === "ceiling" ? jobs() : { requests });
+    const sent = mcp.call(single ?? "submit_jobs", single === "submit_job" ? unknownJob : mixed ? jobs() : { requests });
     try {
       await Promise.race([cut.promise, sent.then(reply => assert.fail(textOf(reply)))]);
       old.clock.now += 251;
@@ -3356,18 +3359,50 @@ for (const [earlier, phase] of [["ceiling", "neither"], ["ceiling", "runner"], [
       const { row } = await next.snapshot(false);
       assert.equal(Object.keys(row.awaiting).length, phase === "runner" ? 2 : 1);
       assert.equal(row.awaiting.priced?.ceilingUsd, earlier === "ceiling" ? 0.25 : undefined);
-      assert.equal(row.settled, earlier === "ceiling" ? 3280000 : 6000000);
+      assert.equal(row.settled, single ? 3250000 : mixed ? 3280000 : 6000000);
       const records = await next.writer.read();
       const turns = records.filter(e => e.kind === "runner.turn" && e.data.usd === null);
       assert.deepEqual(turns.map(e => !!e.data.awaitingCharge), earlier === "ceiling" ? [false] : [true, false]);
       const lost = records.find(r => r.kind === "runner.request" && r.data.turn === turns.at(-1).data.turn);
-      assert.equal(lost.data.tool, "fal.submit_jobs");
       assert.equal(row.charges[lost.data.ledgerId].micros, 3000000);
       assert.equal(Object.values(row.awaiting).some(r => r.ledgerId === lost.data.ledgerId), phase === "runner");
       if (ended) return await endedReceipt(t, old, owner, phase, store);
       old.clock.now += 16000;
       await assert.rejects(next.policy.turnBudget(), { message: "This run can’t confirm the cost of a fal job. Start a new run to continue." });
       await assert.rejects(spend(next.paid, 1), /Start a new run/);
+      assert.equal(lost.data.tool, single ? `fal.${single}.single` : "fal.submit_jobs");
     } finally { resume.resolve(); }
   });
 }
+
+for (const tool of singleTools) test(`an outstanding single ${tool} member stays collectible and only pauses paid work`, async t => {
+  const run = await protectedRun(t);
+  const mcp = await setup(t, { booking: run.paid, runId, capUsd: 5, run: () => tool === "submit_job" ? submittedReply(jobId, whisper) : asText({ results: [
+    { index: 0, endpoint_id: whisper, request_id: jobId, status: "submitted", submission_replayed: false },
+  ] }), ends: () => waitedReply({ ...completedEntry(jobId, 0), endpoint_id: whisper, result: { usage: { cost: 4 } } }) });
+  const reply = await mcp.call(tool, tool === "submit_job" ? unknownJob : { requests: [{ ...unknownJob, index: 0 }] });
+  assert.ok(!reply.isError, textOf(reply));
+  await mcp.settleOpen();
+  await assert.rejects(spend(run.paid, 1), /still unknown/);
+  assert.equal(await lostFalReceipt(run.store, runId), false);
+  await mcp.call("wait_for_jobs", { request_ids: [jobId] });
+  assert.equal((await run.snapshot(true)).row.settled, 4000000);
+  await spend(run.paid, 1);
+});
+
+for (const tool of singleTools) for (const n of [1, 2]) test(`a single ${tool} counts separately from a second call sharing its id (jobs=${n})`, async t => {
+  const run = await setup(t, { run: args => args.requests ? submittedBatch(args) : submittedReply(jobId, smallJob.endpoint_id) });
+  for (const length of [1, n]) {
+    const requests = Array.from({ length }, (_, index) => ({ ...smallJob, index }));
+    const reply = length === 1 && tool === "submit_job" ? await run.call(tool, smallJob, undefined, "c1")
+      : await run.call("submit_jobs", { requests }, undefined, "c1");
+    assert.ok(!reply.isError, textOf(reply));
+    await run.settleOpen();
+  }
+  const calls = (await run.records()).filter(e => e.kind === "runner.request" && !e.data.hold);
+  assert.deepEqual(calls.map(e => e.data.call), Array(n + 1).fill("c1"));
+  const line = await batchUsage(run);
+  assert.equal(line.quantity, 2);
+  assert.equal(line.usd, n === 1 ? 0.06 : 0.09);
+  assert.equal(run.spent(), line.usd);
+});
