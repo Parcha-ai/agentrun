@@ -1,8 +1,11 @@
 import { UsageCutUnavailable } from "../turn-rates.js";
 import { createHash, randomUUID } from "node:crypto";
-import { acknowledgeTime, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
+import { acknowledgeTime, pending as pendingTimeKey, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
 import { usageWritten } from "./usage-wake.js";
-import { canonical } from "./agent-body.js";
+import type { StoreNow } from "./fence.js";
+import { usageDrift } from "./usage-drift.js";
+import { FINAL_SQL } from "./run-states.js";
+import { canonical, sha256 } from "./agent-body.js";
 import { hostScopeOf, type HostScope } from "../host-scope.js";
 import type { RunUsageLine } from "../run-usage.js";
 import type { SqliteExecutor, StoreConnection, Tx } from "./sqlite/connection.js";
@@ -155,6 +158,9 @@ type Proof = { bookings: Booking[]; revision: number; digest: string; ids: reado
 type Sample = UsageTimeSample | UsageSourceSample;
 type Result = "stored" | "duplicate" | "stale";
 type Evidence = {
+  // An incomplete observation cannot replace a measured subtotal. Keep its
+  // unresolved identities privately so the operator can still account for them.
+  gaps?: UsageGap[];
   openBrowsers?: number;
   /** The latest journal observation can be incomplete even while its lines retain an earlier measurement. */
   falCostUnknown?: boolean;
@@ -295,6 +301,23 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   if (lines.some(l => !l.sourceLineId || !amount(l.providerMicros)) ||
       unmatched.some(u => !u.callId || !amount(u.reservedProviderMicros))) throw new Error("Invalid usage amount or identity.");
   const keep = !sample.complete && previous;
+  // Partial observations can still settle individual lines. A new amount
+  // replaces the previous observation of that line, never adds to it.
+  let measured = lines;
+  let gaps: UsageGap[] | undefined;
+  if (keep) {
+    const previousLines = new Map(keep.lines.map(line => [identity(line), line]));
+    const observed = new Set(lines.map(identity));
+    const priced = new Set(lines.filter(l => l.providerMicros !== null)
+      .map(l => identity({ turnId: l.turnId, sourceLineId: sha256(l.sourceLineId) })));
+    measured = [
+      ...keep.lines.filter(line => !observed.has(identity(line))),
+      ...lines.map(line => line.providerMicros === null ? previousLines.get(identity(line)) ?? line : line),
+    ];
+    const prior = (keep.gaps ?? []).filter(g => g.reason === "unmatched" || !g.turnId || !g.lineHash ||
+      !priced.has(identity({ turnId: g.turnId, sourceLineId: g.lineHash })));
+    gaps = distinctGaps(prior, unresolved(sample.source, lines, unmatched));
+  }
   const journalThrough = keep ? keep.journalThrough : sample.source === "journal" ? sample.journalThrough : undefined;
   const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
   const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
@@ -302,12 +325,13 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
     ...(sample.source === "browser_time" && sample.openBrowsers && { openBrowsers: sample.openBrowsers }),
+    ...(gaps && { gaps }),
     ...(journalThrough && { journalThrough }),
     ...(ledgerProof && { ledgerProof }),
     ...(ledgerCharges?.length && { ledgerCharges }),
     // Preserve the reason separately. Never replace a measured subtotal with an incomplete observation.
     ...(keep && sample.source === "journal" && { falCostUnknown: lines.some(missingFalCost) }),
-    lines: keep ? keep.lines : lines, unmatched: keep ? keep.unmatched : unmatched,
+    lines: measured, unmatched: keep ? keep.unmatched : unmatched,
   };
 }
 
@@ -552,7 +576,95 @@ export async function requireFinalUsage(tx: Tx, ids: readonly string[], apiOnly 
   if (runs.length) throw new UsageNotFinal(runs, sources.filter(source => missing.has(source)));
 }
 
-export function usageSnapshots(db: StoreConnection) {
+export interface UsageGap {
+  source: Source;
+  reason: "missing" | "incomplete" | "stale" | "open" | "unpriced" | "unmatched" | "create_race";
+  turnId?: string;
+  lineHash?: string;
+  heldMicros?: number | null;
+  providerMicros?: number | null;
+}
+
+function distinctGaps(...sets: UsageGap[][]) {
+  return [...new Map(sets.flat().map(gap => [canonical([gap.turnId, gap.lineHash, gap.reason]), gap])).values()];
+}
+
+function unresolved(source: Source, lines: readonly UsageCutLine[], unmatched: readonly UsageExposure[],
+  corrected?: Map<string, number | null>): UsageGap[] {
+  const gaps: UsageGap[] = [];
+  for (const line of lines) {
+    const providerMicros = corrected?.get(identity(line)) ?? line.providerMicros;
+    if (!line.open_computers && !(providerMicros === null && (line.billable || line.absorbed === "create_race"))) continue;
+    gaps.push({ source, turnId: line.turnId, lineHash: sha256(line.sourceLineId), providerMicros,
+      reason: line.open_computers ? "open" : line.absorbed === "create_race" ? "create_race" : "unpriced" });
+  }
+  for (const hold of unmatched) {
+    gaps.push({ source, reason: "unmatched", turnId: hold.turnId,
+      lineHash: sha256(hold.callId), heldMicros: hold.reservedProviderMicros });
+  }
+  return gaps;
+}
+
+type End = { id: string; epoch: number; ended_at: number };
+
+/** Include absent producers. A run can lack even the first resource observation.
+ * Only opaque identities and accounting evidence go into the operator record. */
+async function driftCandidate(tx: Tx, run: End) {
+  const value = await saved(tx, run.id);
+  if (!value?.live) return;
+  const cut = pinned(value);
+  const { epoch, ended_at: endedAt } = run;
+  if (isUsageFinal({ epoch, endedAt }, cut, value.completedTurn)) return;
+
+  const gaps: UsageGap[] = [];
+  const latest = Math.max(...Object.values(value.evidence).map(p => Date.parse(p.observedThrough)));
+  const corrected = new Map(cut.lines.map(line => [identity(line), line.providerMicros]));
+  for (const source of sources) {
+    if (nonparticipant(value, source)) continue;
+    const part = value.evidence[source];
+    if (!part) { gaps.push({ source, reason: "missing" }); continue; }
+    const start = gaps.length;
+    gaps.push(...distinctGaps(part.gaps ?? [], unresolved(source, part.lines, part.unmatched, corrected)));
+    if (part.openBrowsers) gaps.push({ source, reason: "open" });
+    if (start !== gaps.length) continue;
+    if (!part.complete) gaps.push({ source, reason: "incomplete" });
+    else if (Date.parse(part.observedThrough) < endedAt || (!cut.complete && Date.parse(part.validUntil) <= latest) ||
+      (source === "journal" && value.completedTurn !== epoch + "." + endedAt)) gaps.push({ source, reason: "stale" });
+  }
+  if (!gaps.length) throw new UsageCutUnavailable(run.id);
+  const { runId, turnId, sequence, hostScope } = cut;
+  const pin = { runId, epoch, endedAt, turnId, sequence, hostScope, gaps };
+  // A close is durable before its time sample. Invalidate an approval of
+  // the open interval even while the sampler has yet to advance the cut.
+  const releases = await tx.all<{ key: string; value: string }>(
+    "SELECT key, value FROM settings WHERE key IN (?, ?) ORDER BY key",
+    pendingTimeKey(runId, "compute_time"), pendingTimeKey(runId, "browser_time"));
+  return { ...pin, digest: sha256(canonical({ pin, value, releases })) };
+}
+
+export type UsageDrift = NonNullable<Awaited<ReturnType<typeof driftCandidate>>>;
+
+export async function inspectDrift(tx: Tx, id: string) {
+  const run = await tx.get<End>(`SELECT id, epoch, ended_at FROM runs WHERE id = ? AND state IN (${FINAL_SQL})
+    AND ended_at IS NOT NULL AND runner IS NULL AND purged_at IS NULL`, id);
+  return run && driftCandidate(tx, run);
+}
+
+async function driftPage(tx: Tx, after: string, clock: StoreNow) {
+  // This age is for the operator alert only. It never closes or prices a cut.
+  const rows = await tx.all<End>(`SELECT id, epoch, ended_at FROM runs
+    WHERE id > ? AND state IN (${FINAL_SQL}) AND runner IS NULL AND purged_at IS NULL
+      AND ended_at <= ${clock.sql} - 86400000 AND EXISTS (SELECT 1 FROM usage_cuts WHERE run_id = runs.id)
+    ORDER BY id LIMIT 100`, after, ...clock.params);
+  const items: UsageDrift[] = [];
+  for (const row of rows) {
+    const item = await driftCandidate(tx, row);
+    if (item) items.push(item);
+  }
+  return { items, next: rows.length === 100 ? rows[99]!.id : null };
+}
+
+export function usageSnapshots(db: StoreConnection, clock: () => StoreNow) {
   const publish = (sample: Sample, pending?: string) => db.transaction(async tx => {
     await tx.dialect.lockRow(tx, "runs", "id", sample.runId, "update");
     const result = await recordUsageSample(tx, sample);
@@ -564,6 +676,8 @@ export function usageSnapshots(db: StoreConnection) {
   }, { full: true });
   return {
     ...timeEvidence(db),
+    ...usageDrift(db, clock, inspectDrift),
+    driftPage: (after: string) => db.transaction(tx => driftPage(tx, after, clock()), { read: true }),
     checkPurge: (ids: readonly string[], apiOnly = false) =>
       db.transaction(tx => requireFinalUsage(tx, ids, apiOnly), { read: true }),
     reportCoverage: (owner: CoverageOwner, report: CoverageReport) => db.transaction(async tx => {

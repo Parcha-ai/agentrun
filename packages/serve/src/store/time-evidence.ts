@@ -8,7 +8,7 @@ import type { SqliteExecutor, StoreConnection } from "./sqlite/connection.js";
 import type { TimeSource } from "./usage-snapshots.js";
 
 const runKey = (runId: string) => createHash("sha256").update(runId).digest("hex");
-const pending = (runId: string, source: TimeSource) => `usage-release.${runKey(runId)}.${source}`;
+export const pending = (runId: string, source: TimeSource) => `usage-release.${runKey(runId)}.${source}`;
 const prefix = (runId: string) => `usage-entry.${runKey(runId)}.`;
 // Bound the whole hexadecimal suffix for both reads and purge.
 function custodyRange(runId: string) {

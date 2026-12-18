@@ -404,6 +404,17 @@ export interface PurgeKept {
   readonly usage?: unknown;
 }
 
+/** A purge can be refused until commit. Keep the folder locator with
+ * the commit until the host has removed the files, even on a lost response. */
+export interface PurgeCleanup {
+  readonly key: string;
+  readonly runId: string;
+  readonly agentId: string;
+  readonly alone: boolean;
+  readonly localOnly?: true;
+  readonly disk?: import("../run-launch.js").LaunchDisk;
+}
+
 /** A run's metrics as its tombstone keeps them (Runs.purge): what the totals and the analytics read of them, never a
  *  call's arguments or results, a prompt, a URL or a grader's words. Each number (or an unknown one's null) at the top;
  *  each tool's calls and errors by its name (GET /stats' top tools); the effort (its analytics group) and the cost basis
@@ -1566,7 +1577,7 @@ export interface Runs {
    *  connection holds back keeps the marker for the next start's scrub. Postgres keeps old row versions until its
    *  VACUUM. The run's learning rows go in the same transaction (Learning.purgeRun): its saves' words, its notes and
    *  workflow files, its records. */
-  purge(runId: string, kept: PurgeKept, apiOnly?: boolean): Promise<void>;
+  purge(runId: string, kept: PurgeKept, apiOnly?: boolean, driftDigest?: string, cleanup?: PurgeCleanup): Promise<void>;
   /** The run's rows gone, in one transaction: its journal, commands, origin, launch, live view and viewers, its channel
    *  posts with their tries and what each channel was told of it, its kept learning, its changes in the run-change feed,
    *  a trigger's conversation that names it, and the run (a firing or trigger that names it keeps no run: ON DELETE SET

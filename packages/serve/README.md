@@ -6769,6 +6769,29 @@ stays in every total.
   still arrive. Retry the DELETE when `GET /v2/runs/{id}/usage/live` reports `final: true`.
   On an API-only server, erasing an externally owned run can still proceed immediately. A host that needs
   the final bill should wait for it before erasing the run or deleting the external agent.
+- An embedding host can opt into an in-process operator action by supplying
+  `usageOperator.acknowledge(item)` to `startServe`. Only give this capability to the trusted operator service.
+  It has no HTTP route and is unavailable on a share host. No caller can opt in through a DELETE field.
+  - Poll `server.usageOperator.list(after)` for alerts. Start with no cursor and follow `next` until null, even on
+    empty pages. The list includes incomplete live runs that ended at least 24 hours ago on the store clock,
+    including those missing every time observation. The threshold only filters alerts.
+  - `inspect(runId)` returns the current unresolved evidence or undefined. Review each gap against the provider
+    records. A reserved amount is separate from a measured price. A missing browser duration stays unknown.
+    If a vendor reports it, publish the measurement through normal accounting before considering a purge.
+  - For one ended, unclaimed run, `purge(runId, item.digest)` calls the host with the pinned scope, epoch,
+    end, turn, sequence and gaps. Resolve descendants separately first. Authenticate the operator and durably
+    accept responsibility for every gap before answering. Use the digest as an idempotency key across lost
+    replies. Return the same `digest`, opaque `operator`, `acknowledgement` and `evidence` references
+    (1–128 ASCII letters, digits, underscores or hyphens, starting with a letter or digit), and `custody`
+    set to `"stopped"` or `"transferred"`. The host attests that resources have stopped or that it has taken
+    over reconciliation. Never include run content, personal data or credentials. Throw to refuse.
+  - The server records the acknowledgement before cleanup and checks the evidence again when writing the
+    tombstone. A new charge, a resource release awaiting measurement or a reopened run invalidates the
+    old approval. `audit(runId, digest)` returns the recorded decision. Its `purgedAt` confirms the
+    tombstone commit. File removal follows that commit. Retry interrupted cleanup with
+    the same digest if the evidence is unchanged. Purging this way neither certifies a final price nor releases
+    a host reservation. The host remains responsible for settling known charges and reconciling the difference.
+    Deleting the external agent removes the run and its audit, so the host must keep its own acknowledgement record.
 - A live run (queued, working, waiting on a person or an approval, or held by a runner), or a live run made from it,
   is `409 run_not_final` (`details.runs`), nothing purged: cancel it first. A run that ended and takes a follow-up
   (idle), or that a person stopped, is not live. Such a run reads idle a moment before its runner writes it ended: a
@@ -6781,8 +6804,9 @@ stays in every total.
   operator to verify disk ownership and correct the workspace assignment before resuming the deletion.
   An older launch that named a disk by ID alone uses a current owner's region in preference to a removed
   owner's record. A removed owner's record still identifies the account when no current owner remains.
-- `503 unavailable` while its folder on an Archil disk is not deleted there yet: the run is not purged, and the next
-  `DELETE` finishes it, as it finishes a purge that stopped part way (its purge time is set last).
+- A `503 unavailable` while removing an Archil folder means the next `DELETE` must finish cleanup. On runs
+  with live usage the tombstone can already be committed. The server keeps the folder location for the retry.
+  Other runs keep the launch record until the folder is gone.
 - On disk. On both stores the purge deletes or blanks the rows above; what the database files keep differs.
   - **SQLite:** every store connection writes with `secure_delete` on, which zeroes the bytes a write frees, and a run's
     or an agent's purge checkpoints the WAL once it commits. So the purged content is in neither `store.sqlite` nor

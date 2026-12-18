@@ -572,20 +572,23 @@ test("a console session that is no owner's (accounts off on a server bound off l
   assert.equal((await server.store.runs.get(run)).purgedAt, null, "nothing purged");
 });
 
-for (const pinned of [false, true]) {
-  test(`a stale first disk row cannot hide a live owner in another workspace from a ${pinned ? "region-pinned" : "legacy"} launch purge`, async t => {
+for (const [pinned, live] of [[false, false], [true, false], [true, true]]) {
+  test(`a stale first disk row cannot hide a live owner in another workspace from a ${live ? "live usage" : pinned ? "region-pinned" : "legacy"} launch purge`, async t => {
     const disk = new FakeArchilDisk(), region = "aws-us-east-1", other = "aws-us-west-2";
     const homeKey = "fake-home-account", eastKey = "fake-east-account";
     withEnv(t, { AGENTRUN_ARCHIL_REGION: other, ARCHIL_API_KEY: homeKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey },
       ["AGENTRUN_ARCHIL_PLACEMENT", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
     const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
     const opened = [];
-    const { api, store } = await serve(t, { runner: false, archilControl: {
-      fetch: control.fetch, makeDisk: options => { opened.push(options.region); return disk; },
-    } });
+    const { api, store, usageOperator } = await serve(t, { runner: false,
+      ...(live && { usageOperator: { acknowledge: ({ digest }) => ({ digest, operator: "op", acknowledgement: "ack",
+        evidence: "receipt", custody: "stopped" }) } }),
+      archilControl: { fetch: control.fetch, makeDisk: options => { opened.push(options.region); return disk; } },
+    });
     for (const id of ["notes", "owner"]) assert.equal((await api("POST", "/agents", agent(id))).status, 201);
     const run = "run-1";
     await storedRun(store, "notes", run, { state: "ended" }, { input: {}, title: "Test", place: { mode: "runner" },
+      ...(live && { features: { live_usage_v1: true }, host_scope: { source: "example", kind: "session", id: "opaque", version: "1" } }),
       archil_disk: { disk_id: disk.id, kind: "launch", ...(pinned ? { region } : {}) } });
     await storeAgentDisk(store, "former", { diskId: disk.id, region: other }, true);
     await storeAgentDisk(store, "owner", { diskId: disk.id, region }, true);
@@ -593,17 +596,26 @@ for (const pinned of [false, true]) {
     assert.deepEqual(await agentsOnDisk(store, disk.id), ["former", "owner"]);
     const file = `agents/${agentDirOf("notes")}/runs/${run}/work/keep.txt`;
     await disk.putObject(file, Buffer.from("data"));
-    const refused = await api("DELETE", `/runs/${run}`);
-    assert.equal(refused.status, 403, JSON.stringify(refused.body));
-    assert.equal(refused.body.error.retryable, false);
-    assert.match(refused.body.error.message, /another workspace/);
+    const purge = async () => {
+      if (!live) return api("DELETE", `/runs/${run}`);
+      const { digest } = await usageOperator.inspect(run);
+      return usageOperator.purge(run, digest);
+    };
+    if (live) await assert.rejects(purge(), /another workspace/);
+    else {
+      const refused = await purge();
+      assert.equal(refused.status, 403, JSON.stringify(refused.body));
+      assert.equal(refused.body.error.retryable, false);
+      assert.match(refused.body.error.message, /another workspace/);
+    }
     assert.deepEqual(opened, []);
     assert.equal(control.requests.length, 0);
     assert.ok(disk.files.has(file));
     assert.equal((await store.runs.get(run)).purgedAt, null);
     // Once the workspace is correct, only the live owner's account can authorize cleanup.
     await store.agents.adoptWorkspace("notes", "east");
-    assert.equal((await api("DELETE", `/runs/${run}`)).status, 204);
+    if (live) assert.ok((await purge()).purgedAt);
+    else assert.equal((await purge()).status, 204);
     assert.deepEqual(opened, [region]);
     assert.equal(disk.files.has(file), false);
   });
