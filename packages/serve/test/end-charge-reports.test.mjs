@@ -444,9 +444,10 @@ async function retryEnd(t, live, mode, end = "stop", heal) {
           const first = await read();
           assert.deepEqual([first, (await store.runs.get(runId)).costUsd], [heal === "sweep" ? false : null, null]);
           unavailable.mock.restore();
-          assert.equal(await read(), heal === "sweep" ? true : 1.5);
-          assert.equal((await viewOverStore(store, runId, { origin: "", serverSecrets: () => [] })).cost.usd, 1.5);
-          assert.equal((await store.runs.get(runId)).costUsd, 1.5);
+          const recovered = mode === "above" ? 2.6 : 1.5;
+          assert.equal(await read(), heal === "sweep" ? true : recovered);
+          assert.equal((await viewOverStore(store, runId, { origin: "", serverSecrets: () => [] })).cost.usd, recovered);
+          assert.equal((await store.runs.get(runId)).costUsd, recovered);
         }
         assert.deepEqual(turns.map(turn => turn.data.usd), [2.6]);
         assert.equal((await records(store)).filter(e => e.kind === "runner.charge").length, 0);
@@ -514,6 +515,8 @@ for (const end of ["stop", "failure"]) {
 test("a failed loop leaves cost unknown when the committed report cannot be read",
   t => retryEnd(t, false, "report", "unread report"));
 for (const heal of ["view", "sweep"]) {
+  test("the " + heal + " ignores a report above the receipt ceiling when healing",
+    t => retryEnd(t, false, "above", "unread report", heal));
   test("the " + heal + " defers healing a lost amendment until its lower report can be read",
     t => retryEnd(t, false, "report", "unread report", heal));
 }
