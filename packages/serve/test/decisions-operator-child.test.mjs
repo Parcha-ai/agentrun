@@ -893,3 +893,12 @@ for (const path of ["decision", "rank", "guard"]) for (const [name, options, usd
   assert.equal((await f.operator()).spent, usd === null ? reserved : Math.ceil(usd * 1e6));
   assert.equal(f.gw.requests.length, 1);
 });
+
+test("a child cannot reserve a decision on jev-1.15.0 even when the transport can send it", async t => {
+  const f = await fixture(t);
+  const refusal = await f.start(({ decide, outcome }) => outcome(decide({ model: "jev-1.15.0" })));
+  assert.equal(refusal.code, "invalid_request");
+  assert.equal(refusal.unsent, true);
+  assert.deepEqual(f.gw.requests, []);
+  assert.equal(await f.operator(), undefined);
+});
