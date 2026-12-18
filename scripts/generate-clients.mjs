@@ -383,7 +383,7 @@ export function commandsOf(ops, map) {
 export const consoleTypesText = (doc) => typesText(typesOf(doc));
 
 /** The skill's guides written by hand, by their path under its folder: never generated, and held to the CLI as SKILL.md is. */
-const GUIDES = ['references/scheduled-report.md'];
+const GUIDES = ['references/limits.md', 'references/scheduled-report.md'];
 
 /** The skill's files, by their path under its folder, and what its text and its guides name that the CLI does not have. */
 export function skillFiles(ops, map) {

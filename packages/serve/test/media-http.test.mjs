@@ -458,3 +458,26 @@ for (const { name, code, answer, kind, says, retryable = true } of [
     assert.equal(run.cost.usd, 0);
   });
 }
+
+test("an unavailable input check returns the media hold and a retryable run error", async (t) => {
+  const original = globalThis.fetch;
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+  const posts = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+    const { pathname, searchParams } = new URL(url);
+    if (init?.method === "POST") posts.push([pathname, searchParams.has("media_step")]);
+    if (pathname === "/fal-submit/demo/edit") return Response.json({
+      error: { type: "moderation_unavailable", code: "moderation_unavailable", message: "private" },
+    }, { status: 503, headers: { "Retry-After": "30", "x-litellm-response-cost": "0" } });
+    return listed(pathname) ?? new Response(null, { status: 404 });
+  });
+  const { run, rows } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed" });
+  assert.deepEqual(posts, [["/fal-submit/demo/edit", true]]);
+  assert.deepEqual(jobsOf(rows), [{ index: 1, model: "demo/edit", status: "refused", reason: "submission", meter: "none" }]);
+  assert.equal(run.cost.usd, 0);
+  assert.equal(run.error.retryable, true);
+  assert.match(run.error.message, /Try again in a minute/);
+  assert.doesNotMatch(run.error.message, /private/);
+});

@@ -7,6 +7,8 @@ import { test } from "node:test";
 import { PaneJoinOnly, PaneLimit, PaneLive, PaneStopping } from "../dist/store/index.js";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 import { raw } from "./store-target.mjs";
+import { servedTimelineRows } from "../dist/run-timeline-served.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 const pane = (store, id, agentId = "agent-1", revisionId = "rev-1", paneStart = true) => store.runs.create({ id, agentId, revisionId, pane: paneStart }, { body: { input: { content: "" }, pane: "codex" } });
 /** A pane named `name` (none: the store names it) of agent-1, of at most `max` live at once. */
@@ -135,6 +137,41 @@ test("a pane no runner ever claimed, ended by a start of its name, books a known
   await named(store, "held-2", "feat-y", 2);
   assert.equal((await store.runs.get("held-1")).state, "stopped", "ended all the same");
   assert.deepEqual(await bookedCost(store, file, "held-1"), { costUsd: null, ledger: { job_usd: null, look_back_usd: 0, cost: "unknown" } }, "unknown, not $0");
+});
+
+/** Run `runId`'s served timeline: its phase rows' summaries, and the "Run cancelled" row's time. */
+async function phasesOf(store, runId) {
+  const rows = await servedTimelineRows({ serverSecrets: () => [], keyEnv: () => ({}) }, store, runId, BACKGROUND_CONTEXT);
+  const cancelled = rows.filter((row) => row.kind === "phase" && row.summary === "Run cancelled");
+  return { phases: rows.filter((row) => row.kind === "phase").map((row) => row.summary), cancelledAt: cancelled.map((row) => row.timestamp) };
+}
+
+test("a pane no runner ever claimed, ended by a start of its name, shows \"Run cancelled\" on its timeline once, at its end, as a cancelled pane's does; its journal's one end entry holds the pane's end", async (t) => {
+  const { store, file } = await storeOn(t);
+  await agentWithRevision(store);
+  for (const [kind, summary] of [["stop", "stopped by a person"], ["cancel", "cancelled"]]) {
+    const old = `${kind}-1`;
+    await named(store, old, `feat-${kind}`, 2);
+    assert.deepEqual((await phasesOf(store, old)).cancelledAt, [], "no phase before it ends");
+    await store.command(old, { kind, body: {} });
+    await named(store, `${kind}-2`, `feat-${kind}`, 2);
+    const run = await store.runs.get(old);
+    assert.deepEqual([run.state, run.outcome, run.summary], ["stopped", "cancelled", summary]);
+    assert.deepEqual((await phasesOf(store, old)).cancelledAt, [new Date(run.endedAt).toISOString()], `${kind}: one "Run cancelled" row, at the run's end`);
+    const db = await raw(file, { readOnly: true });
+    try {
+      const entries = (await db.all("SELECT id, conversation_id, commit_seq, record FROM pi_entries WHERE run_id = ? ORDER BY id", old)).map((row) => ({ id: Number(row.id), conversation: Number(row.conversation_id), seq: Number(row.commit_seq), record: JSON.parse(row.record) }));
+      assert.deepEqual(entries, [{ id: 2, conversation: 1, seq: 1, record: { id: 2, conversationId: 1, kind: "agentrun.end", data: { state: "stopped", summary, outcome: "cancelled", cancelPhase: true } } }]);
+      const meta = await db.get("SELECT next_id, next_seq FROM pi_metadata WHERE run_id = ?", old);
+      assert.deepEqual([String(meta.next_id), Number(meta.next_seq)], ["3", 2], "the journal's next id and seq after them");
+    } finally {
+      await db.close();
+    }
+  }
+  // Its cost is still the known $0 the transaction books (nothing held).
+  assert.equal((await store.runs.get("stop-1")).costUsd, 0);
+  // The pane that replaced it, not ended, shows no such phase.
+  assert.deepEqual((await phasesOf(store, "stop-2")).cancelledAt, []);
 });
 
 test("a stopping pane counts against the maximum until it has ended: with max 1 a start of another name beside a queued or parked stopping pane is refused (PaneStopping), the listing never past max; with room, another name starts beside it", async (t) => {

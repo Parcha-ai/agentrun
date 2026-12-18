@@ -66,6 +66,12 @@ export type HarnessInstallEntry = {
   finish?(dir: string, pins: HarnessPins): void;
 };
 
+/** The mode of every folder an install makes on the way to its tree (the harnesses folder, the hold's folder, the folder
+ *  a shared install's link sits in): no group or other write, whatever the process's umask (a regular user's 0o002 leaves
+ *  group write on), since each look at an install refuses a folder another user could write (heldWalk, bakeLocation, a
+ *  Codex's walk). A umask only takes bits away, so 0o755 holds under 0o002 and 0o022 alike. */
+export const HELD_FOLDER_MODE = 0o755;
+
 /** The data's harnesses directory, and the one a harness installs into. */
 export const harnessesOf = (data: string): string => join(data, HARNESSES_DIR);
 export const installDirOf = (data: string, harness: string): string => join(harnessesOf(data), harness);
@@ -1099,7 +1105,7 @@ export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: 
   if (!alone(root?.dependencies) || !alone(named)) throw fail(`its lock (${lock}) is not for ${entry.package}@${version} alone`);
   const parent = dirname(dir);
   checkInstallParent(parent);
-  await mkdir(parent, { recursive: true });
+  await mkdir(parent, { recursive: true, mode: HELD_FOLDER_MODE });
   // What an earlier install left part way: never read, removed now if it can be (this install works in a fresh directory
   // of its own, so one that can't be stays for a later sweep: HarnessInstall's look at an installed harness).
   await sweepLeftovers(dir);
@@ -1447,7 +1453,7 @@ async function readHold(at: string, releasing = false): Promise<Partial<Hold> | 
  *  file, so a hold another taker made meanwhile is never removed. */
 export async function takeHold(dir: string, { isAlive = alive, identity = processIdentity, host = hostname(), pidns = pidNamespace(), timeoutMs = INSTALL_TIMEOUT_MS, holdPath = installHoldOf(dir), recoverUnknownOwner = true }: { isAlive?: (pid: number) => boolean; identity?: (pid: number) => string | undefined; host?: string; pidns?: string; timeoutMs?: number; holdPath?: string; recoverUnknownOwner?: boolean } = {}): Promise<string | undefined> {
   const at = holdPath;
-  await mkdir(dirname(at), { recursive: true });
+  await mkdir(dirname(at), { recursive: true, mode: HELD_FOLDER_MODE });
   const token = randomUUID();
   const draft = `${at}.${token}`;
   const own = identity(process.pid);
@@ -1715,7 +1721,7 @@ export function sharedInstaller(root: string, install?: HarnessInstaller): Harne
     await installForClaim(entry, shared, async () => pins, { signal, ...(install ? { install } : {}) });
     // The link made beside `dir`, then renamed over it, so a look at `dir` finds the install or nothing.
     checkInstallParent(dirname(dir));
-    await mkdir(dirname(dir), { recursive: true });
+    await mkdir(dirname(dir), { recursive: true, mode: HELD_FOLDER_MODE });
     const next = `${dir}.link-${randomUUID()}`;
     await symlink(shared, next, "dir");
     await rename(next, dir).catch(async (error: unknown) => {

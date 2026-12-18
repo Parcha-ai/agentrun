@@ -332,6 +332,78 @@ test("Orgo Windows input: each action as Orgo's Windows calls take it; a down an
 	assert.match(answered.failed.message, /400/);
 });
 
+for (const os of ["windows", "macos"]) {
+	test(`Orgo ${os} keeps queued keys, coordinates and drag points as submitted`, async () => {
+		const { provider, fake } = setup(os);
+		const { ref } = seeded({ fake }, os);
+		const { client } = (await provider.connect(ref)).value;
+		const act = (...actions) => client.call("input.actions", { actions });
+		const first = act({ type: "move", at: [1, 1] });
+		const at = [2, 3];
+		const path = [[4, 5], [6, 7]];
+		const keys = ["a"];
+		const queued = act({ type: "move", at }, { type: "drag", path }, { type: "key", keys });
+		at[0] = 8;
+		path[0][0] = 9;
+		path[1] = [10, 11];
+		keys.length = 0;
+		assert.deepEqual((await first).value, { done: 1 });
+		assert.deepEqual((await queued).value, { done: 3 });
+		assert.deepEqual(fake.boxOf(ref.id).inputs.slice(1), [
+			{ path: "mouse-move", body: { x: 2, y: 3 } },
+			{ path: "drag", body: { start_x: 4, start_y: 5, end_x: 6, end_y: 7, ...(os === "windows" ? { button: "left" } : {}) } },
+			{ path: "key", body: { key: "a" } },
+		]);
+	});
+
+	test(`Orgo ${os} checks the whole scroll batch before sending input`, async () => {
+		const { provider, fake } = setup(os);
+		const { ref } = seeded({ fake }, os);
+		const { client } = (await provider.connect(ref)).value;
+		const box = fake.boxOf(ref.id);
+		const act = async (...actions) => (await client.call("input.actions", { actions })).value;
+		const scroll = (dy) => ({ type: "scroll", at: [5, 6], dy, unit: "clicks" });
+		for (const actions of [[{ type: "move", at: [1, 2] }, scroll(5001)], [scroll(-4951), scroll(1)]]) {
+			const { done, failed } = await act(...actions);
+			assert.equal(done, 0);
+			assert.equal(failed.index, 1);
+			assert.equal(failed.kind, "limit");
+			assert.match(failed.message, /scroll/);
+		}
+		assert.deepEqual(box.inputs, []);
+		assert.deepEqual(await act(scroll(-5000)), { done: 1 });
+		const calls = box.inputs.filter(({ path }) => path === "scroll");
+		assert.equal(calls.length, 100);
+		assert.ok(calls.every(({ body }) => body.direction === "up" && body.amount === 50));
+	});
+}
+
+test("Orgo scroll capacity belongs to one connection and returns when a batch ends", { timeout: 5000 }, async (t) => {
+	const { provider, fake } = setup();
+	const { ref } = seeded({ fake });
+	const { client } = (await provider.connect(ref)).value;
+	const other = (await provider.connect(ref)).value.client;
+	const scroll = { type: "scroll", dy: 1, unit: "clicks" };
+	const cancel = new AbortController();
+	t.after(() => cancel.abort());
+	const busy = client.call("input.actions", { actions: [{ type: "wait", ms: 10_000 }, { ...scroll, dy: 4950 }] }, { signal: cancel.signal });
+	const waiting = new AbortController();
+	const queued = client.call("input.actions", { actions: [scroll] }, { signal: waiting.signal });
+	const next = (connection) => connection.call("input.actions", { actions: [scroll] });
+	const refused = (await next(client)).value;
+	assert.equal(refused.done, 0);
+	assert.equal(refused.failed.kind, "limit");
+	assert.deepEqual((await next(other)).value, { done: 1 });
+	waiting.abort();
+	assert.equal((await queued).value.failed.kind, "aborted");
+	const replacement = next(client);
+	cancel.abort();
+	assert.equal((await busy).value.failed.kind, "aborted");
+	assert.deepEqual((await replacement).value, { done: 1 });
+	assert.equal(fake.boxOf(ref.id).inputs.length, 2);
+	assert.deepEqual((await client.call("input.actions", { actions: [{ ...scroll, dy: 5000 }] })).value, { done: 1 });
+});
+
 test("Orgo macOS input: Linux's calls, with modifiers and a triple click; X key names (Page_Up); a scroll at the pointer's place", async () => {
 	const { provider, fake } = setup("macos");
 	const { ref } = seeded({ fake }, "macos");

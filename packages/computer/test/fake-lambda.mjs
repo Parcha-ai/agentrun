@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { connect } from "node:net";
 import ssh2 from "ssh2";
@@ -70,6 +71,38 @@ export function fakeLambda() {
 	return f;
 }
 
+// A guest that upgrades and echoes one short masked WebSocket text frame.
+function echo(channel, log) {
+	let pending = Buffer.alloc(0);
+	let upgraded = false;
+	channel.on("data", (chunk) => {
+		pending = Buffer.concat([pending, chunk]);
+		if (!upgraded) {
+			const end = pending.indexOf("\r\n\r\n");
+			if (end < 0) return;
+			log.request = pending.toString("latin1", 0, end);
+			const key = /\r\nsec-websocket-key: *(\S+)/i.exec(log.request)?.[1];
+			if (!key || !/\r\nupgrade: *websocket/i.test(log.request) || !/\r\nconnection: *upgrade/i.test(log.request)) {
+				return channel.end("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+			}
+			const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+			const headers = Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+			// Send the first frame in the same write as the handshake.
+			channel.write(Buffer.concat([headers, Buffer.from([0x81, 5]), Buffer.from("ready")]));
+			pending = pending.subarray(end + 4);
+			upgraded = true;
+		}
+		if (pending.length < 6) return;
+		const length = pending[1] & 127;
+		if (pending[0] !== 0x81 || !(pending[1] & 128) || length > 125) return channel.end();
+		if (pending.length < 6 + length) return;
+		const text = pending.subarray(6, 6 + length).map((byte, i) => byte ^ pending[2 + i % 4]);
+		channel.write(Buffer.concat([Buffer.from([0x81, length]), text]));
+		pending = pending.subarray(6 + length);
+	});
+}
+
+
 export async function listen(t, hostKey, log) {
 	const server = new ssh2.Server({ hostKeys: [hostKey] }, (client) => {
 		client.on("error", () => {});
@@ -88,6 +121,7 @@ export async function listen(t, hostKey, log) {
 		client.on("tcpip", (accept, _no, info) => {
 			log.destinations.push([info.destIP, info.destPort]);
 			const channel = accept();
+			if (log.echo) return echo(channel, log);
 			channel.once("data", (request) => {
 				log.request = request.toString();
 				channel.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");

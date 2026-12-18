@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -63,22 +64,42 @@ def _validate_native_id(native_id):
 
 
 # What a remote turn may do when nobody is watching it, unless the user connected with --remote-tools own-config. Each
-# pin names the tools the harness may offer at all, so a user's allow rule, saved approval or MCP server cannot add one:
-# - Claude: plan mode with only Read, Glob and Grep, and no MCP server. Web tools stay out too: a turn that can read
-#   files and reach the network can send what it read anywhere.
-# - Codex: its read-only sandbox, with web search, every MCP server and every ChatGPT app turned off. Codex runs MCP
+# pin names the tools the harness may offer at all and disables hooks and MCP servers, so a user's allow rule, saved
+# approval, hook, plugin, or MCP server cannot widen a read-only turn:
+# - Claude: restricted and safe mode with empty setting sources, plan mode with only Read, Glob, and Grep, and no MCP
+#   server. No user, project, or local settings, hooks, or plugins load, file tools stay inside the session's project
+#   directory, and web tools stay off. Verified against `claude --help`; turns fail closed if any flag is unsupported.
+# - Codex: its read-only sandbox, with web search, every MCP server, and every ChatGPT app turned off. Codex runs MCP
 #   servers outside its sandbox, and a user's per-tool approval would let one write; its sandbox keeps the shell off the
 #   network but not its web search tool, which the user may have set to live.
-# - pi: only its read, grep, find and ls tools, with no extension loaded (an extension runs code when it loads).
-# - Copilot: only its view, grep and glob tools, with its built-in MCP servers off and allow-all forced off.
-# - Goose: chat mode, with no tools.
-# opencode, Cursor and Antigravity have no read-only mode a user's own settings cannot widen, so their remote turns are
+# - pi: only its read, grep, find, and ls tools, with no extension loaded (an extension runs code when it loads).
+# - Copilot: only its view, grep, and glob tools, with built-in MCP servers off, temp-dir access off, every listed
+#   user/workspace/plugin MCP server disabled via --disable-mcp-server, automatic plugin discovery off, child process
+#   spawning off, resume auto-cd off, and allow-all forced off. Verified against `copilot --help` and
+#   `copilot mcp list --json`; turns fail closed if flags are missing, MCP listing fails, or any user or repository hook
+#   is configured (or unreadable).
+# - Goose: chat mode with no tools and --no-profile so default profile extensions do not load. Verified against
+#   `goose run --help`; turns fail closed if --no-profile is unsupported.
+# opencode, Cursor, and Antigravity have no read-only mode a user's own settings cannot widen, so their remote turns are
 # refused unless the user chose own-config.
 CLAUDE_UNATTENDED = (
+    "--restricted",
+    "--safe-mode",
+    "--setting-sources", "",
     "--permission-mode", "plan",
     "--tools", "Read,Glob,Grep",
     "--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch",
     "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+)
+CLAUDE_REQUIRED_FLAGS = (
+    "--restricted",
+    "--safe-mode",
+    "--setting-sources",
+    "--permission-mode",
+    "--tools",
+    "--disallowedTools",
+    "--strict-mcp-config",
+    "--mcp-config",
 )
 CODEX_UNATTENDED = ("-c", 'sandbox_mode="read-only"', "-c", 'web_search="disabled"', "--disable", "apps")
 PI_UNATTENDED = ("--tools", "read,grep,find,ls", "--no-extensions")
@@ -86,18 +107,60 @@ COPILOT_UNATTENDED = (
     "--available-tools=view,grep,glob",
     "--deny-tool=shell", "--deny-tool=write", "--deny-tool=memory", "--deny-tool=url",
     "--disable-builtin-mcps",
+    "--disallow-temp-dir",
 )
-UNATTENDED_ENV = {"goose": {"GOOSE_MODE": "chat"}, "copilot": {"COPILOT_ALLOW_ALL": "false"}}
+COPILOT_REQUIRED_FLAGS = (
+    "--available-tools",
+    "--deny-tool",
+    "--disable-builtin-mcps",
+    "--disable-mcp-server",
+    "--disallow-temp-dir",
+)
+COPILOT_REQUIRED_ENV_VARS = (
+    "COPILOT_ALLOW_PROCESS_SPAWN",
+    "COPILOT_PLUGIN_DIR_ONLY",
+    "COPILOT_DISABLE_RESUME_AUTO_CD",
+)
+GOOSE_UNATTENDED = ("--no-profile",)
+GOOSE_REQUIRED_FLAGS = ("--no-profile",)
+UNATTENDED_ENV = {
+    "goose": {"GOOSE_MODE": "chat"},
+    "copilot": {
+        "COPILOT_ALLOW_ALL": "false",
+        "COPILOT_ALLOW_PROCESS_SPAWN": "false",
+        "COPILOT_PLUGIN_DIR_ONLY": "true",
+        "COPILOT_DISABLE_RESUME_AUTO_CD": "true",
+        "COPILOT_ASSISTED_APPROVAL": "false",
+        "GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS": "false",
+    },
+}
 UNATTENDED_PINNED = frozenset({"claude", "codex", "pi", "copilot", "goose"})
 UNPINNED_REFUSAL = (
     "Remote turns on {harness} would run its tools with its own settings, unattended, and AgentRun has no read-only "
     "mode to pin for it. To allow that, reconnect with: agentrun connect --allow-remote-commands --remote-tools own-config"
 )
 CODEX_MCP_LIST_TIMEOUT = 15
+CLI_PROBE_TIMEOUT = 15
+_MAX_HOOK_FILE_BYTES = 2 * 1024 * 1024
 CODEX_MCP_REFUSAL = (
     "Remote turns on codex run read-only with your MCP servers turned off, and AgentRun could not list them ({reason}), "
     "so the turn did not run. To run it with your own settings, reconnect with: agentrun connect "
     "--allow-remote-commands --remote-tools own-config"
+)
+CLAUDE_ISOLATION_REFUSAL = (
+    "Remote turns on claude run read-only without settings, hooks, or MCP servers and stay inside the project "
+    "directory, and AgentRun could not verify that support on the installed CLI ({reason}), so the turn did not run. "
+    "Upgrade Claude Code, or reconnect with: agentrun connect --allow-remote-commands --remote-tools own-config"
+)
+COPILOT_ISOLATION_REFUSAL = (
+    "Remote turns on copilot run read-only without hooks or MCP servers, and AgentRun could not isolate this "
+    "environment ({reason}), so the turn did not run. Upgrade Copilot CLI or disable configured hooks, or reconnect "
+    "with: agentrun connect --allow-remote-commands --remote-tools own-config"
+)
+GOOSE_ISOLATION_REFUSAL = (
+    "Remote turns on goose run read-only without default profile extensions, and AgentRun could not verify "
+    "--no-profile support on the installed CLI ({reason}), so the turn did not run. Upgrade Goose, or reconnect with: "
+    "agentrun connect --allow-remote-commands --remote-tools own-config"
 )
 _CODEX_SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -108,20 +171,18 @@ def unattended_env(harness, *, own_permissions=False):
 
 
 class ListingStopped(Exception):
-    """The daemon asked the turn to stop while Codex's MCP servers were being listed."""
+    """The daemon asked the turn to stop while a pre-turn isolation check was running."""
 
 
-def codex_mcp_servers(binary, cwd, env, *, timeout=None, halt=None):
-    """Names of the MCP servers Codex would start in ``cwd`` (the user's and a trusted project's), from Codex's own
-    listing. Raises ValueError with a short reason when the listing fails, times out, does not parse, or names a server
-    that cannot be passed back to Codex as a config key; the turn is then refused rather than run with a server on.
-    Raises ListingStopped as soon as ``halt()`` is true. The listing holds each server's environment, so none of it is
-    kept or reported."""
-    timeout = CODEX_MCP_LIST_TIMEOUT if timeout is None else timeout
+def _run_probe(argv, cwd, env, *, label, timeout=None, halt=None):
+    """Run a bounded read-only CLI probe (help or MCP listing) and return stdout. Stderr is discarded so credentials
+    in CLI diagnostics never enter error messages. Raises ListingStopped if ``halt()`` becomes true, or ValueError on
+    launch failure, timeout, or non-zero exit."""
+    timeout = CLI_PROBE_TIMEOUT if timeout is None else timeout
     deadline = time.monotonic() + timeout
     try:
         process = subprocess.Popen(
-            [binary, "mcp", "list", "--json"],
+            argv,
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -133,7 +194,7 @@ def codex_mcp_servers(binary, cwd, env, *, timeout=None, halt=None):
             start_new_session=True,
         )
     except OSError:
-        raise ValueError("codex mcp list could not start") from None
+        raise ValueError(f"{label} could not start") from None
     try:
         while True:
             try:
@@ -143,16 +204,325 @@ def codex_mcp_servers(binary, cwd, env, *, timeout=None, halt=None):
                 if halt is not None and halt():
                     raise ListingStopped() from None
                 if time.monotonic() >= deadline:
-                    raise ValueError(f"codex mcp list timed out after {int(timeout)}s") from None
+                    raise ValueError(f"{label} timed out after {int(timeout)}s") from None
     finally:
         _terminate_process(process)
         if process.stdout is not None:
             process.stdout.close()
     if process.returncode != 0:
-        raise ValueError(f"codex mcp list exited with status {process.returncode}")
+        raise ValueError(f"{label} exited with status {process.returncode}")
+    return stdout
+
+
+def _verify_cli_flags(binary, probe_args, required_flags, cwd, env, *, label, timeout=None, halt=None):
+    """Confirm that the installed CLI advertises every required isolation flag or variable in its help output."""
+    stdout = _run_probe([binary, *probe_args], cwd, env, label=label, timeout=timeout, halt=halt)
+    missing = [
+        flag for flag in required_flags
+        if not re.search(r"(?:^|[\s,`])" + re.escape(flag) + r"(?:[\s,=<`:]|$)", stdout, re.MULTILINE)
+    ]
+    if missing:
+        raise ValueError(f"{label} does not support {', '.join(missing)}")
+
+
+def _strip_jsonc(text):
+    """Strip // and /* */ comments and trailing commas outside JSON strings so JSONC config files parse safely."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in ("\n", "\r", "\u2028", "\u2029"):
+                i += 1
+            if i < n and text[i] in ("\u2028", "\u2029"):
+                out.append("\n")
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                raise ValueError("unterminated comment in JSONC config")
+            i = end + 2
+        else:
+            out.append(ch)
+            i += 1
+    no_comments = "".join(out)
+    cleaned = []
+    i = 0
+    n = len(no_comments)
+    in_str = False
+    while i < n:
+        ch = no_comments[i]
+        if in_str:
+            cleaned.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cleaned.append(no_comments[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            cleaned.append(ch)
+            i += 1
+        elif ch == ",":
+            j = i + 1
+            while j < n and no_comments[j] in " \t\r\n":
+                j += 1
+            if j < n and no_comments[j] in "]}":
+                i += 1
+                continue
+            cleaned.append(ch)
+            i += 1
+        else:
+            cleaned.append(ch)
+            i += 1
+    return "".join(cleaned)
+
+
+def _read_jsonc_file(path, *, label):
+    """Read and parse a bounded JSON/JSONC file without blocking on non-regular files. Fails closed on read, size, or
+    parse errors."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        raise ValueError(f"{label} could not be read") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_HOOK_FILE_BYTES:
+            raise ValueError(f"{label} is not a readable regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = None
+            raw_bytes = handle.read(_MAX_HOOK_FILE_BYTES + 1)
+    except OSError:
+        raise ValueError(f"{label} could not be read") from None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw_bytes) > _MAX_HOOK_FILE_BYTES:
+        raise ValueError(f"{label} is not a readable regular file")
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise ValueError(f"{label} could not be read") from None
+    try:
+        parsed = json.loads(_strip_jsonc(raw))
+    except (ValueError, RecursionError):
+        raise ValueError(f"{label} could not be parsed") from None
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{label} is not a JSON object")
+    return parsed
+
+
+def _has_hooks_config(data):
+    """Return True if a parsed Copilot/Claude hook or settings object defines any hook."""
+    if not isinstance(data, dict):
+        return True
+    hooks = data.get("hooks")
+    if hooks is None:
+        return False
+    if isinstance(hooks, dict):
+        return any(bool(v) for v in hooks.values())
+    return bool(hooks)
+
+
+def _copilot_repo_dirs(cwd):
+    """Directories from ``cwd`` up to the enclosing Git root (inclusive), or ``[cwd]`` outside Git."""
+    current = Path(cwd).resolve()
+    dirs = [current]
+    probe = current
+    while True:
+        if (probe / ".git").exists():
+            return dirs
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+        dirs.append(probe)
+    return [current]
+
+
+def _resolve_copilot_path(raw, cwd):
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        return Path(cwd).resolve() / path
+    return path
+
+
+def _copilot_user_homes(cwd, env):
+    """User Copilot configuration directories checked by Copilot CLI."""
+    copilot_home = (env.get("COPILOT_HOME") or "").strip()
+    if copilot_home:
+        return [_resolve_copilot_path(copilot_home, cwd)]
+    home_env = (env.get("HOME") or "").strip()
+    base_home = Path(home_env) if home_env else Path.home()
+    roots = [base_home / ".copilot"]
+    xdg_cfg = (env.get("XDG_CONFIG_HOME") or "").strip()
+    legacy = (_resolve_copilot_path(xdg_cfg, cwd) if xdg_cfg else base_home / ".config") / ".copilot"
+    if legacy != roots[0]:
+        roots.append(legacy)
+    return roots
+
+
+def _path_exists_fail_closed(path, *, label):
+    """Return True if ``path`` exists, False only when absent; fail closed on permission or loop errors."""
+    try:
+        os.lstat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        raise ValueError(f"{label} could not be inspected") from None
+
+
+def _check_hook_dir(hooks_dir, *, label):
+    """Fail closed if ``hooks_dir`` exists and is unreadable or defines any hook."""
+    if not _path_exists_fail_closed(hooks_dir, label=label):
+        return
+    if not hooks_dir.is_dir():
+        raise ValueError(f"{label} is not a readable directory")
+    try:
+        entries = sorted(hooks_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        raise ValueError(f"{label} could not be listed") from None
+    for entry in entries:
+        if entry.name.lower().endswith(".json"):
+            data = _read_jsonc_file(entry, label=label)
+            if _has_hooks_config(data):
+                raise ValueError(f"{label} are configured")
+
+
+def _check_settings_hooks(settings_path, *, label):
+    """Fail closed if ``settings_path`` exists and is unreadable, unparseable, or defines hooks."""
+    if not _path_exists_fail_closed(settings_path, label=label):
+        return
+    data = _read_jsonc_file(settings_path, label=label)
+    if _has_hooks_config(data):
+        raise ValueError(f"{label} configure hooks")
+
+
+def check_copilot_no_hooks(cwd, env):
+    """Verify no user or repository hooks can run under Copilot CLI in ``cwd``. Copilot has no CLI flag that
+    disables HTTP hooks, so read-only turns refuse to start when any user or repository hook is configured or when a
+    hook or settings file cannot be read or parsed."""
+    for user_root in _copilot_user_homes(cwd, env):
+        _check_hook_dir(user_root / "hooks", label="user Copilot hooks")
+        _check_settings_hooks(user_root / "settings.json", label="user Copilot settings")
+    for repo_dir in _copilot_repo_dirs(cwd):
+        _check_hook_dir(repo_dir / ".github" / "hooks", label="repository Copilot hooks")
+        for rel in (
+            (".github", "copilot", "settings.json"),
+            (".github", "copilot", "settings.local.json"),
+            (".claude", "settings.json"),
+            (".claude", "settings.local.json"),
+        ):
+            _check_settings_hooks(repo_dir.joinpath(*rel), label="repository settings")
+
+
+def _validate_copilot_server_name(name):
+    if (
+        not isinstance(name, str)
+        or not name
+        or len(name) > 256
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+    ):
+        raise ValueError("invalid_copilot_mcp_server")
+    return name
+
+
+def _copilot_workspace_mcp_names(cwd):
+    """Server names declared in workspace .mcp.json or .github/mcp.json files along ``cwd`` to the repo root."""
+    names = set()
+    for repo_dir in _copilot_repo_dirs(cwd):
+        for rel in ((".mcp.json",), (".github", "mcp.json")):
+            cfg_path = repo_dir.joinpath(*rel)
+            if not _path_exists_fail_closed(cfg_path, label="workspace MCP configuration"):
+                continue
+            data = _read_jsonc_file(cfg_path, label="workspace MCP configuration")
+            servers = data.get("mcpServers")
+            if servers is None:
+                continue
+            if not isinstance(servers, dict):
+                raise ValueError("workspace MCP configuration has an invalid mcpServers field")
+            for name in servers:
+                try:
+                    names.add(_validate_copilot_server_name(name))
+                except ValueError:
+                    raise ValueError(
+                        "workspace MCP configuration named a server AgentRun cannot pass back to Copilot"
+                    ) from None
+    return names
+
+
+def copilot_mcp_servers(binary, cwd, env, *, timeout=None, halt=None):
+    """Names of all MCP servers configured for Copilot (from `copilot mcp list --json` plus any workspace MCP config
+    files along ``cwd``). Fails closed when listing fails, times out, does not parse, or contains an unusable server
+    name so no user, workspace, or plugin MCP server can load during a read-only turn."""
+    stdout = _run_probe(
+        [binary, "mcp", "list", "--json"],
+        cwd,
+        env,
+        label="copilot mcp list",
+        timeout=timeout,
+        halt=halt,
+    )
+    try:
+        data = json.loads(stdout)
+    except (ValueError, RecursionError):
+        raise ValueError("copilot mcp list did not print JSON") from None
+    if not isinstance(data, dict) or not isinstance(data.get("mcpServers"), dict):
+        raise ValueError("copilot mcp list did not print an mcpServers object")
+    names = set()
+    for name in data["mcpServers"]:
+        try:
+            names.add(_validate_copilot_server_name(name))
+        except ValueError:
+            raise ValueError("copilot mcp list named a server AgentRun cannot pass back to Copilot") from None
+    names.update(_copilot_workspace_mcp_names(cwd))
+    return sorted(names)
+
+
+def codex_mcp_servers(binary, cwd, env, *, timeout=None, halt=None):
+    """Names of the MCP servers Codex would start in ``cwd`` (the user's and a trusted project's), from Codex's own
+    listing. Raises ValueError with a short reason when the listing fails, times out, does not parse, or names a server
+    that cannot be passed back to Codex as a config key; the turn is then refused rather than run with a server on.
+    Raises ListingStopped as soon as ``halt()`` is true. The listing holds each server's environment, so none of it is
+    kept or reported."""
+    stdout = _run_probe(
+        [binary, "mcp", "list", "--json"],
+        cwd,
+        env,
+        label="codex mcp list",
+        timeout=CODEX_MCP_LIST_TIMEOUT if timeout is None else timeout,
+        halt=halt,
+    )
     try:
         rows = json.loads(stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ValueError("codex mcp list did not print JSON") from None
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ValueError("codex mcp list printed something other than a list of servers")
@@ -166,11 +536,19 @@ def codex_mcp_servers(binary, cwd, env, *, timeout=None, halt=None):
 
 
 def _build_command(
-    harness, binary, prompt, *, native_id=None, usage_path=None, own_permissions=False, codex_mcp_servers=None
+    harness,
+    binary,
+    prompt,
+    *,
+    native_id=None,
+    usage_path=None,
+    own_permissions=False,
+    codex_mcp_servers=None,
+    copilot_mcp_servers=None,
 ):
     """Build (argv, stdin_text) for resuming or starting a session in the given harness. A pinned harness runs in its
-    read-only unattended mode unless ``own_permissions`` (the user's own CLI settings) was chosen at connect. A pinned
-    Codex turn needs ``codex_mcp_servers``, the names its listing gave, so each of those servers is turned off."""
+    read-only unattended mode unless ``own_permissions`` (the user's own CLI settings) was chosen at connect. Pinned
+    Codex and Copilot turns require their listed MCP server names so each server is turned off."""
     if not isinstance(prompt, str) or "\x00" in prompt:
         raise ValueError("invalid_prompt")
     native_id = _validate_native_id(native_id)
@@ -218,6 +596,8 @@ def _build_command(
         return cmd, None
     if harness == "goose":
         cmd = [binary, "run"]
+        if not own_permissions:
+            cmd.extend(GOOSE_UNATTENDED)
         if native_id:
             cmd.extend(["--name", native_id, "--resume"])
         cmd.append(f"--text={prompt}")
@@ -237,7 +617,12 @@ def _build_command(
     if harness == "copilot":
         cmd = [binary]
         if not own_permissions:
+            if copilot_mcp_servers is None:
+                raise ValueError("copilot_mcp_servers_not_listed")
             cmd.extend(COPILOT_UNATTENDED)
+            for name in copilot_mcp_servers:
+                _validate_copilot_server_name(name)
+                cmd.append(f"--disable-mcp-server={name}")
         if native_id:
             cmd.extend(["--resume", native_id])
         cmd.append(f"--prompt={prompt}")
@@ -450,25 +835,107 @@ def execute_reply(
     deadline = started + run_timeout
     cancelled_result = {"status": "failed", "error": f"{canonical} reply cancelled by daemon stop.", "cancelled": True}
     mcp_servers = None
-    if canonical == "codex" and not own_permissions:
-        # Listed inside the turn's own time and stop checks: a slow listing neither outlives the turn nor holds up a stop.
-        def halt():
-            return (stopping is not None and stopping()) or (on_tick is not None and on_tick() is True)
+    copilot_servers = None
 
-        try:
-            mcp_servers = codex_mcp_servers(
-                binary, cwd, env, timeout=min(CODEX_MCP_LIST_TIMEOUT, max(0.0, deadline - time.monotonic())), halt=halt
-            )
-        except ListingStopped:
-            return cancelled_result
-        except ValueError as exc:
-            return {"status": "failed", "error": CODEX_MCP_REFUSAL.format(reason=exc)}
-        if stopping is not None and stopping():
-            return cancelled_result
+    def halt():
+        return (stopping is not None and stopping()) or (on_tick is not None and on_tick() is True)
+
+    if not own_permissions:
+        # Pre-turn probes run inside the turn's own deadline and stop checks so a slow CLI neither outlives the turn
+        # nor delays shutdown, and missing isolation support always fails closed before the harness runs.
+        if canonical == "claude":
+            try:
+                _verify_cli_flags(
+                    binary,
+                    ["--help"],
+                    CLAUDE_REQUIRED_FLAGS,
+                    cwd,
+                    env,
+                    label="claude --help",
+                    timeout=min(CLI_PROBE_TIMEOUT, max(0.0, deadline - time.monotonic())),
+                    halt=halt,
+                )
+            except ListingStopped:
+                return cancelled_result
+            except ValueError as exc:
+                return {"status": "failed", "error": CLAUDE_ISOLATION_REFUSAL.format(reason=exc)}
+            if stopping is not None and stopping():
+                return cancelled_result
+        elif canonical == "codex":
+            try:
+                mcp_servers = codex_mcp_servers(
+                    binary, cwd, env, timeout=min(CODEX_MCP_LIST_TIMEOUT, max(0.0, deadline - time.monotonic())), halt=halt
+                )
+            except ListingStopped:
+                return cancelled_result
+            except ValueError as exc:
+                return {"status": "failed", "error": CODEX_MCP_REFUSAL.format(reason=exc)}
+            if stopping is not None and stopping():
+                return cancelled_result
+        elif canonical == "copilot":
+            try:
+                check_copilot_no_hooks(cwd, env)
+                _verify_cli_flags(
+                    binary,
+                    ["--help"],
+                    COPILOT_REQUIRED_FLAGS,
+                    cwd,
+                    env,
+                    label="copilot --help",
+                    timeout=min(CLI_PROBE_TIMEOUT, max(0.0, deadline - time.monotonic())),
+                    halt=halt,
+                )
+                if stopping is not None and stopping():
+                    return cancelled_result
+                _verify_cli_flags(
+                    binary,
+                    ["help", "environment"],
+                    COPILOT_REQUIRED_ENV_VARS,
+                    cwd,
+                    env,
+                    label="copilot help environment",
+                    timeout=min(CLI_PROBE_TIMEOUT, max(0.0, deadline - time.monotonic())),
+                    halt=halt,
+                )
+                if stopping is not None and stopping():
+                    return cancelled_result
+                copilot_servers = copilot_mcp_servers(
+                    binary, cwd, env, timeout=min(CLI_PROBE_TIMEOUT, max(0.0, deadline - time.monotonic())), halt=halt
+                )
+            except ListingStopped:
+                return cancelled_result
+            except ValueError as exc:
+                return {"status": "failed", "error": COPILOT_ISOLATION_REFUSAL.format(reason=exc)}
+            if stopping is not None and stopping():
+                return cancelled_result
+        elif canonical == "goose":
+            try:
+                _verify_cli_flags(
+                    binary,
+                    ["run", "--help"],
+                    GOOSE_REQUIRED_FLAGS,
+                    cwd,
+                    env,
+                    label="goose run --help",
+                    timeout=min(CLI_PROBE_TIMEOUT, max(0.0, deadline - time.monotonic())),
+                    halt=halt,
+                )
+            except ListingStopped:
+                return cancelled_result
+            except ValueError as exc:
+                return {"status": "failed", "error": GOOSE_ISOLATION_REFUSAL.format(reason=exc)}
+            if stopping is not None and stopping():
+                return cancelled_result
     try:
         argv, stdin_text = _build_command(
-            canonical, binary, prompt, native_id=native_id, usage_path=usage_path, own_permissions=own_permissions,
+            canonical,
+            binary,
+            prompt,
+            native_id=native_id,
+            usage_path=usage_path,
+            own_permissions=own_permissions,
             codex_mcp_servers=mcp_servers,
+            copilot_mcp_servers=copilot_servers,
         )
     except ValueError as exc:
         return {"status": "failed", "error": str(exc)}
