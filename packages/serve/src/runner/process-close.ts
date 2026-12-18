@@ -19,6 +19,7 @@ export class ProcessClose {
   private phase: "open" | "closing" | "draining" | "killed" = "open";
   private recoveryLimit = Infinity;
   private releaseLimit: number | undefined;
+  private stopLimit: number | undefined;
 
   get closed(): boolean { return this.phase !== "open"; }
   get killed(): boolean { return this.phase === "killed"; }
@@ -26,6 +27,9 @@ export class ProcessClose {
   get delivering(): boolean { return !this.closed || this.draining; }
   get recoverBy(): number { return this.recoveryLimit; }
   get releaseBy(): number | undefined { return this.releaseLimit; }
+  /** The end of the stop's window (beginStop), once it began: the one deadline a cut release's booking and the claim's
+   *  ledger flush after it share. Undefined before. */
+  get stopBy(): number | undefined { return this.stopLimit; }
 
   /** Repeated calls return immediately, including a close after a crash. */
   begin(): boolean {
@@ -50,6 +54,7 @@ export class ProcessClose {
     const stopBy = runnerStopBy(closedAt, stopFrom, leaseMs, stopMarginMs, cleanupMs, releaseMarginMs);
     this.recoveryLimit = stopBy;
     this.releaseLimit = stopBy - runnerReserveMs(stopMarginMs, releaseMarginMs);
+    this.stopLimit = stopBy;
     return stopBy;
   }
 

@@ -987,7 +987,17 @@ interface ClaimReads {
   /** How long the claim's release waits for its ledger's writes (RunnerLedger.flush): the release's margin for booking
    *  what it could not let go (LoopDeps.releaseMarginMs). None: RELEASE_MARGIN_MS. */
   readonly ledgerFlushMs?: number;
+  /** While the runner closes: the end of its close's window (LoopDeps.stopBy), when the claim's release waits for its
+   *  ledger's writes until then instead of `ledgerFlushMs`. None, or undefined: `ledgerFlushMs`. */
+  readonly ledgerFlushBy?: () => number | undefined;
 }
+
+/** How long a claim's release waits for its ledger's writes (ClaimReads.ledgerFlushMs, .ledgerFlushBy), from its loop's
+ *  deps: the release's margin, and, once the runner closes, until the end of its close's window (LoopDeps.stopBy). */
+export const claimFlushBounds = (loopDeps: Pick<LoopDeps, "releaseMarginMs" | "stopBy">): Pick<ClaimReads, "ledgerFlushMs" | "ledgerFlushBy"> => ({
+  ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS,
+  ...(loopDeps.stopBy ? { ledgerFlushBy: loopDeps.stopBy } : {}),
+});
 
 interface EarlyArchilClaim {
   readonly claim: Promise<ArchilClaim | undefined>;
@@ -1693,7 +1703,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         // release, a park, a hand-back, a lost claim), after every release above, which may settle a computer's time on
         // it: the next claim's first read then sees this claim's last settle. A run its process ends itself (ended,
         // stopped, failed) flushed before that end's commit too (journalTarget's `beforeFinal`).
-        await ledger.flush(reads.ledgerFlushMs ?? RELEASE_MARGIN_MS);
+        // In a close the flush shares the close's one deadline with a cut release's booking before it: it waits until the
+        // window's end (stopBy), never past it, where the claim is no longer renewed, however long the booking took.
+        const flushBy = reads.ledgerFlushBy?.();
+        await ledger.flush(flushBy === undefined ? reads.ledgerFlushMs ?? RELEASE_MARGIN_MS : Math.max(0, flushBy - Date.now()));
       }
     })(),
     ...(projectGate ? { projectEnd: async () => {
@@ -2400,7 +2413,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
-        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS }, cut, log, bigs);
+        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on

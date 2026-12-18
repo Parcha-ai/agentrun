@@ -153,6 +153,8 @@ test("a slow release keeps renewing until the original close bound and invalidat
   await tick(1_000);
   // The cleanup and its margin run from close, with one more second reserved for booking the cut.
   assert.equal(deps.releaseBy(), start + 7_000);
+  // The claim's ledger flush waits until the close's end, the second reserved for the cut's booking included.
+  assert.equal(deps.stopBy(), start + 8_000);
   for (let i = 0; i < 5; i++) await tick(1_000);
   await tick(999);
   assert.equal(deps.stillHolds(), true);

@@ -1909,6 +1909,7 @@ export function startRunner(options: RunnerOptions): Runner {
       releaseBoundMs: releaseBoundMs(cleanupMs, releaseMarginMs),
       releaseMarginMs,
       releaseBy: () => shutdown.releaseBy,
+      stopBy: () => shutdown.stopBy,
       // Only in a close, and once (every reader that asks meanwhile waits on the one answer): a stop or cancel a person
       // sent that no delivery has handed on yet is the run's end, read as the close reads it (closingEnds), since a loop
       // stopping is handed no more rows and the close reads none for it. Else, or past it (a stop that keeps the run's
