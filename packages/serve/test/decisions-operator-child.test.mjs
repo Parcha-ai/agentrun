@@ -583,7 +583,9 @@ test("the host counts unmirrored child tools and model holds without counting mi
   hold(2, 1, 0.3, "search");
   hold(2, 2, 0.4, "other", "host");
   hold(2, 3, 0.5, "sponsored");
-  assert.equal(besideHostSpend(entries, new Set(["sponsored"])), 0.5);
+  assert.equal(besideHostSpend(entries, new Set(["sponsored"]), undefined, { booked: new Set(["host"]) }), 0.5);
+  // A ledger id the host holds nothing under is no mirror: its tool counts beside the host.
+  assert.equal(Math.round(besideHostSpend(entries, new Set(["sponsored"]), undefined, { booked: new Set() }) * 1e6), 900_000);
 });
 
 for (const [why, options, settings] of [
@@ -818,4 +820,111 @@ test("an operator ranking without a host handle refuses before admission and can
     code: "operator_jev_unavailable", unsent: true, retryable: true,
   });
   assert.deepEqual(events, []);
+});
+
+for (const related of [true, false]) test("ordinary paid tool overlap requires the host booking id, related: " + related, async t => {
+  const { besideHostSpend } = await import("../dist/runner/metrics.js");
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const f = await fixture(t);
+  const claim = await f.firstClaim();
+  const { sessions, paid, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  const beside = async by => {
+    const journal = f.store.readJournal("run");
+    try { return besideHostSpend(await journalEntries(journal, BACKGROUND_CONTEXT), new Set(), undefined, by); }
+    finally { await journal.close(BACKGROUND_CONTEXT); }
+  };
+  const ledger = runnerLedger(f.store, claim, 1, undefined, undefined, undefined, undefined, beside);
+  let hostId;
+  const parent = ledger.over({
+    async admit(request) {
+      hostId = request.ledgerId;
+      // Inject the mismatch at the child boundary. Use the kernel's real paid-tools writer.
+      return paid.admit(related ? request : { ...request, ledgerId: "unrelated" });
+    },
+    settle: (...args) => paid.settle(...args),
+  });
+  await parent.admit(toolStep("lookup", 0.4));
+  await parent.settle("lookup", 0.4);
+  assert.ok(hostId);
+  const records = await sessions.read(TOOL_SESSION);
+  assert.equal(records.find(r => r.kind === "runner.request").data.ledgerId, related ? hostId : "unrelated");
+  const room = related ? 0.6 : 0.2;
+  const operator = ledger.over(undefined);
+  await assert.rejects(operator.admit({ id: "above", name: "Jev decision", tag: "operator_jev",
+    chargedBy: "typesafe", holdUsd: room + 0.000001, basis: "test" }), { name: "CapRefusal" });
+  await operator.admit({ id: "fits", name: "Jev decision", tag: "operator_jev",
+    chargedBy: "typesafe", holdUsd: room, basis: "test" });
+});
+
+// One ordinary paid tool (0.4 of a 1.0 cap) booked by the host and written by the child under `childId`, then the
+// operator's room read beside it. `bound`: the cap reads the child's spend beside the host (a hosted Jev binding).
+// `reclaims`: claims taken after the tool, each with a fresh ledger, before the read (`settle` false leaves it open).
+// `listed`: the row already lists the open step's id in `booked` when the reclaims start (a write retried after it landed).
+// `given`: the step carries its own booking id, as a turn's child asks do (runner-ledger.ts take), on any run.
+async function paidToolThenRoom(t, { childId = id => id, bound = true, settle = true, reclaims = 0, listed = false, given } = {}) {
+  const { besideHostSpend } = await import("../dist/runner/metrics.js");
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const f = await fixture(t);
+  let claim = await f.firstClaim();
+  const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  const beside = async host => {
+    const journal = f.store.readJournal("run");
+    try { return besideHostSpend(await journalEntries(journal, BACKGROUND_CONTEXT), new Set(), undefined, host); }
+    finally { await journal.close(BACKGROUND_CONTEXT); }
+  };
+  const ledgerOf = at => runnerLedger(f.store, at, 1, undefined, undefined, undefined, undefined, bound ? beside : undefined);
+  let ledger = ledgerOf(claim);
+  let hostId;
+  const parent = ledger.over({
+    async admit(request) {
+      hostId = request.ledgerId;
+      const id = childId(request.ledgerId);
+      const { ledgerId: _, ...rest } = request;
+      return paid.admit(id === undefined ? rest : { ...rest, ledgerId: id });
+    },
+    settle: (...args) => paid.settle(...args),
+  });
+  await parent.admit({ ...toolStep("lookup", 0.4), ...(given && { ledgerId: given }) });
+  if (settle) await parent.settle("lookup", 0.4);
+  // The host names a paid tool's booking only for a cap that reads the child's spend beside it.
+  assert.equal(hostId !== undefined, bound || given !== undefined);
+  if (listed) await f.store.settings.put(runnerLedgerKey("run"), { ...(await f.ledger()), booked: [hostId] });
+  for (let i = 0; i < reclaims; i++) {
+    await ledger.flush(5000);
+    await f.store.release(claim);
+    claim = await f.store.claim("run", "runner", { leaseMs: 180_000 });
+    ledger = ledgerOf(claim);
+    // Its first read takes over the row: the earlier claim's open step closed at its hold, written under this claim.
+    assert.equal(await ledger.spentUsd(), 0.4);
+  }
+  const operator = ledger.over(undefined);
+  // The operator's room is `usd`: a hold a micro above it is refused, one at it is taken.
+  const room = async usd => {
+    const ask = holdUsd => operator.admit({ id: `room ${holdUsd}`, name: "Jev decision", tag: "operator_jev",
+      chargedBy: "typesafe", holdUsd, basis: "test" });
+    await assert.rejects(ask(usd + 0.000001), { name: "CapRefusal" });
+    await ask(usd);
+  };
+  return { f, hostId, room, row: () => f.ledger() };
+}
+
+test("an ordinary paid tool the child wrote with no ledger id counts beside the host", async t => {
+  const { room, row } = await paidToolThenRoom(t, { childId: () => undefined });
+  await room(0.2);
+  assert.equal((await row()).booked?.length, 1);
+});
+
+for (const given of [undefined, "given"]) test("a run whose cap reads no child spend keeps no booked ids, and its operator room is the host's alone, step id: " + given, async t => {
+  const { room, row } = await paidToolThenRoom(t, { bound: false, given });
+  assert.equal("booked" in (await row()), false);
+  await room(0.6);
+});
+
+for (const [why, options] of [["settled before them", { settle: true }], ["open at the first", { settle: false }],
+  ["open at the first and already listed", { settle: false, listed: true }]]) test("a host booking id is kept once across reclaims, " + why, async t => {
+  const { hostId, room, row } = await paidToolThenRoom(t, { ...options, reclaims: 2 });
+  await room(0.6);
+  assert.deepEqual((await row()).booked, [hostId]);
 });
