@@ -127,7 +127,7 @@ import { FalCostLost } from "./paid-receipts.js";
 import { bookedIn, type PaidBooking, type PaidCallRefused, pendingToolSteps, stopRunWith } from "../paid-calls.js";
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
-import { CODEMODE, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from "@parcha/agentrun-kernel";
+import { CODEMODE, CONTENT_FILTERED, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from "@parcha/agentrun-kernel";
 import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
 import { storeFault } from "../store/fault.js";
@@ -624,6 +624,16 @@ const PI_ASSISTANT = "pi.assistant";
 const piModelError = (entries: readonly unknown[]): string | undefined => {
   const answer = (entries as readonly { kind?: string; model?: readonly unknown[] }[]).filter((entry) => entry.kind === PI_ASSISTANT).map((entry) => entry.model?.[0] as { stopReason?: unknown; errorMessage?: unknown } | undefined).at(-1);
   return answer?.stopReason === "error" && typeof answer.errorMessage === "string" ? answer.errorMessage : undefined;
+};
+
+/** Whether pi's newest answer in `entries` is its provider's refusal of the answer: pi-ai's error stop on the provider's
+ *  own `refusal` (Anthropic's Messages API, `stop_reason: "refusal"`), read from that stop, never from the words, which
+ *  are the provider's explanation and have no fixed form. Such a turn ends in the kernel's CONTENT_FILTERED, as a CLI
+ *  harness's does once its model proxy reads the same stop, so every reader of the run's end reads it moderated; the
+ *  provider's words stay on the Timeline's error row. */
+const piRefused = (entries: readonly unknown[]): boolean => {
+  const answer = (entries as readonly { kind?: string; model?: readonly unknown[] }[]).filter((entry) => entry.kind === PI_ASSISTANT).map((entry) => entry.model?.[0] as { stopReason?: unknown; rawStopReason?: unknown } | undefined).at(-1);
+  return answer?.stopReason === "error" && answer.rawStopReason === "refusal";
 };
 
 /** A CLI turn's error as pi's own error answer, the one main's harness writes for it (harness-app.ts assistantMessage):
@@ -3505,7 +3515,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // own where that answer is a request its model's window kept from being sent (port-models.ts
             // refusedForItsWindow). Neither limit asked a provider.
             const cause = spec.record === "loop" ? (said && spec.facts?.refusedForItsWindow?.(said) ? "limit" : providerStatus(said) !== undefined ? "model_error" : "harness_error") : refusedForItsWindow(settledEntries as never) ? "limit" : "model_error";
-            data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : noAnswerEnd(outcome.status), cause };
+            data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : spec.record !== "loop" && piRefused(settledEntries) ? CONTENT_FILTERED : noAnswerEnd(outcome.status), cause };
             // pi's: the newest answer's error, the one the run read serves (store-view.ts endErrorOf), held for the trace.
             if (!said && spec.record !== "loop") modelError = piModelError(settledEntries);
             // A CLI's turn (record "loop"; pi journals its own): its error is also main's error row, pi's error answer in the
