@@ -54,7 +54,10 @@ const FROZEN_P = {
 };
 const withoutDeadlines = ({ "agentrun.computer.deadline": _, "agentrun.computer.max-deadline": __, ...rest }) => rest;
 
-test("a plain machine an old server stored and a dictionary machine side by side are each listed, converged on and swept by a fresh provider; a foreign machine and a broken packed one never are", async () => {
+test("a plain machine an old server stored and a dictionary machine side by side are each listed, converged on and swept by a fresh provider; a foreign machine and a broken packed one never are", async (t) => {
+	// The clock stands at the frozen deadlines' day for the whole row: a create's convergence and the janitor both read
+	// deadlines against it, so the row never depends on the real date.
+	t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2030-01-01T00:00:00.000Z") });
 	const fake = fakeHost();
 	const roomy = { count: 10, bytes: 1 << 20, packed: { unpacked: true } };
 	const maker = new HostedProvider(packedHost(fake, roomy), { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
@@ -94,11 +97,12 @@ test("a plain machine an old server stored and a dictionary machine side by side
 	assert.equal(host.requests.length, 0, "no create reached the host");
 
 	// Swept only past their deadlines, and then both; the foreign and the broken machine never. Both sweeps are given their
-	// time (a deadline past now and its cap reads as unreadable and is swept, failing closed), so the clock decides nothing.
+	// time (a deadline past now and its cap reads as unreadable and is swept, failing closed), and neither filters by a
+	// label: the foreign and the broken machine are left because the provider never reads them as its own.
 	const before = new Date("2030-01-01T00:00:00.000Z");
 	const past = new Date("2030-01-01T01:00:00.000Z");
-	assert.deepEqual(made(await sweep(fresh, { labels: { team: "fleet" }, now: before })).deleted, [], "nothing before a deadline");
-	made(await sweep(new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }), { labels: { team: "fleet" }, now: past }));
+	assert.deepEqual(made(await sweep(fresh, { now: before })).deleted, [], "nothing before a deadline");
+	made(await sweep(new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }), { now: past }));
 	const live = new Set(fake.live().map((machine) => machine.id));
 	assert.equal(live.has(refA.id), false, "the plain machine is swept past its deadline");
 	assert.equal(live.has(refB.id), false, "the dictionary machine is swept past its deadline");
