@@ -290,8 +290,8 @@ test("a start whose listing's check runs past its ceiling once is listed again, 
   source.list = async () => (trace.length === 1 ? await slow() : undefined, listing());
   const reply = await request("POST", "/runs", 202, INLINE([add]));
   assert.equal(trace.length, 2, "listed again after the first check ran out");
-  const run = await request("GET", "/runs/" + reply.json.run_id, 200);
-  const made = await request("GET", "/agents/" + run.json.agent_id, 200);
+  const started = await request("GET", "/runs/" + reply.json.run_id, 200);
+  const made = await request("GET", "/agents/" + started.json.agent_id, 200);
   assert.deepEqual((await pin(made.json.revision)).math.tools, [bound("add")]);
 });
 
