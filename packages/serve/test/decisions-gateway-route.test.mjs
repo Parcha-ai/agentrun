@@ -124,7 +124,7 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, tr
   for (const run of runs) {
     for (;;) {
       const row = await server.runs.get(run.id);
-      if (["ended", "failed", "stopped"].includes(row.state) && row.runner === null) {
+      if (["ended", "failed", "stopped", "parked"].includes(row.state) && row.runner === null) {
         rows[run.id] = row;
         break;
       }
@@ -825,8 +825,8 @@ async function absorbedWorkflow(t, { gateway, run, triple, ceiling } = {}) {
 
 for (const run of [
   { cap: 0.000001 },
-  { limits: { time_usd: 0, other_usd: 0.000001, allowances: [{ provider: "typesafe", usd: 0.000001 }] } },
-]) test(`absorbed local decisions leave the next request its full ${run.cap ? "cap" : "allowance"}`, async t => {
+  { cap: 0.000002, limits: { time_usd: 0, other_usd: 0.000001, allowances: [{ provider: "typesafe", usd: 0.000001 }] } },
+]) test(`absorbed local decisions leave the next request its full ${run.limits ? "allowance" : "cap"}`, async t => {
   const { row, gw, journal } = await absorbedWorkflow(t, { run, triple: true });
   assert.equal(gw.requests.length, 3, row.summary);
   assert.equal(row.state, "ended");
@@ -835,7 +835,7 @@ for (const run of [
   assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0, 0, 0]);
 });
 
-// A syntactically valid response with a missing answer is still priced by the gateway.
+// Answer validation precedes usage validation. A missing answer leaves the operator price unknown.
 const rejectedAnswer = { observe: body => { body.questions = {}; } };
 
 for (const [status, gateway] of [["answered", {}], ["failed", rejectedAnswer]]) {
@@ -861,8 +861,9 @@ for (const [name, gateway] of [
   const { gw, allowance, row } = await absorbedWorkflow(t, { gateway });
   assert.equal(gw.requests.length, 1, row.summary);
   assert.equal(row.state, gateway === rejectedAnswer ? "failed" : "ended");
-  if (gateway.omitUsage) assert.ok(allowance.spent > 0 && allowance.spent < 10000, "keep the original hold");
-  else assert.equal(allowance.spent, 10000);
+  const unknown = gateway.omitUsage || gateway === rejectedAnswer;
+  assert.equal(allowance.spent, unknown ? 6 : 10000);
+  assert.deepEqual(allowance.local.map(r => r.operatorUsd), [unknown ? null : 0.01]);
   assert.equal(allowance.decisions, undefined, "the journal is the only source of run usage");
   assert.deepEqual(allowance.local.map(r => r.usd), [0]);
 });

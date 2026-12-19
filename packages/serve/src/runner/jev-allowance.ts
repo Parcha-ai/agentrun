@@ -90,15 +90,23 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
     const hold = micros(usd);
     if (!Number.isSafeInteger(hold) || hold <= 0) throw new Error("Invalid operator Jev hold");
     await change(hold, true);
-    return async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string, ticket?: DecisionTicket) => {
+    return async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string, local?: { ticket: DecisionTicket; operatorPaid: boolean }) => {
+      // Recovery uses the original run share even if the next claim has a different payer.
+      const receipt = (usd: number | null): LocalReceipt | undefined => {
+        if (!local) return;
+        const identity = { ...local.ticket, runId: claim.runId, epoch: claim.epoch };
+        if (local.operatorPaid) return { ...identity, usd: 0, operatorUsd: usd };
+        return usd === null ? undefined : { ...identity, usd };
+      };
       if (actual === null || !Number.isFinite(actual) || actual < 0) {
         // Leave the reservation intact. Only decisions, never page guards, contribute to run usage.
+        if (local?.operatorPaid) return change(0, false, undefined, receipt(null));
         return billable === undefined ? change(null, false) : change(0, false, { usd: null, billable, rankTag });
       }
       const reported = micros(actual);
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
       await change(reported - hold, false, billable !== undefined ? { usd: actual, billable, ledgerId, rankTag } : undefined,
-        ticket && { ...ticket, runId: claim.runId, epoch: claim.epoch, usd: actual });
+        receipt(actual));
     };
   };
 }

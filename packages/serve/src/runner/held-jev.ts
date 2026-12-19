@@ -23,6 +23,8 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
   const charger = "typesafe";
   const absorbed = absorbedProviders(env).has(charger);
   const paid = ledger === "journal" || absorbed ? undefined : ledger.over(undefined);
+  const operatorPaysLocal = (rankTag?: string) =>
+    ledger === "journal" && binding?.route === "operator_gateway" && absorbed && rankTag === undefined;
   let blocked = false;
   async function send<T>(holdUsd: number, guard: boolean, signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null, rankTag?: string) {
     if (blocked) throw refusal("The operator Jev account refused this run.");
@@ -67,8 +69,11 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
           if (admitted) await booking?.settle(id, actual, actual === 0 ? { givenBack: true } : {});
         } finally {
           const record = ledger !== "journal" && !guard && sent && (!failure || actual !== 0);
-          const local = ledger === "journal" && !guard && !rankTag && sent && (!failure || actual !== 0);
-          await settle(actual, record ? !!paid : undefined, ledgerId, rankTag, local ? admittingDecision.getStore()?.ticket : undefined);
+          const operatorPaid = operatorPaysLocal(rankTag);
+          const local = ledger === "journal" && !guard && !rankTag && sent &&
+            (!failure || actual !== 0 || (operatorPaid && !failure.unsent));
+          const ticket = local ? admittingDecision.getStore()?.ticket : undefined;
+          await settle(actual, record ? !!paid : undefined, ledgerId, rankTag, ticket && { ticket, operatorPaid });
         }
       } catch (error) {
         if (guard || !sent) throw error;
@@ -93,9 +98,6 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       if (!raw || !await authorized(rankTag ? tool : "decision") || !OPERATOR_JEV_MODELS.includes(model)) {
         throw new DecisionProviderError("invalid_request", "This decision is unavailable on the operator route.", { unsent: true });
       }
-      if (!rankTag && ledger === "journal" && binding?.route === "operator_gateway" && absorbed) {
-        throw refusal("Not sent: this decision runs in process, and the operator route can't record its payer there.");
-      }
       const asked = structuredClone({ label, kind, state, questions, ...(images && { images }), model });
       if (rankTag) {
         const first = Number(Object.keys(asked.questions)[0]?.slice(1));
@@ -109,7 +111,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       const deadline = AbortSignal.timeout(30_000);
       const signal = combined(ctx.signal, deadline);
       const deadlineMs = ctx.deadlineMs === null ? 30_000 : Math.min(ctx.deadlineMs, 30_000);
-      return send(jevHoldUsd(asked), false, signal, async () => {
+      const pending = send(jevHoldUsd(asked), false, signal, async () => {
         try {
           return await raw.decide(asked, { decisionId: randomUUID(), signal, deadlineMs });
         } catch (error) {
@@ -121,6 +123,15 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
           throw error;
         }
       }, r => r.cost_usd, rankTag);
+      if (!operatorPaysLocal(rankTag)) return pending;
+      // The operator settles the provider price inside send. Only the run's
+      // share crosses into the workflow, including on a lost or rejected answer.
+      try {
+        return { ...await pending, cost_usd: 0, cost_basis: "reported" };
+      } catch (error) {
+        if (!(error instanceof DecisionProviderError) || error.unsent || unbilled.has(error.code)) throw error;
+        throw new DecisionProviderError(error.code, error.message, { ...error, cause: error, costUsd: 0, costBasis: "reported" });
+      }
     };
   };
   const provider = raw && { id: raw.id, capabilities: raw.capabilities, needs: raw.needs, decide: decide() };

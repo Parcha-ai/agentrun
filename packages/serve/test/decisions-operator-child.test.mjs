@@ -1088,7 +1088,7 @@ for (const arm of ["absorbed", "absorbed rejected", "absorbed unknown", "absorbe
     if (absorbed) {
       assert.equal(f.gw.requests.length, 1);
       assert.deepEqual(receipt.local.map(r => r.usd), [0]);
-      if (arm === "absorbed unknown") assert.ok(receipt.spent > 0);
+      if (arm === "absorbed unknown" || arm === "absorbed rejected") assert.equal(receipt.spent, hold);
       else assert.equal(receipt.spent, 30000);
     }
     if (arm === "unrelated receipt") {
@@ -1234,8 +1234,12 @@ test("an operator-paid decision without a charged_by field keeps its payer on th
   assert.equal(billableOfRead(usage.total.usd, null, read.absorbed_usd).billable_usd, 0);
 });
 
-test("an absorbed ranking keeps the running bill unknown until its booking settles", async t => {
+async function rankingRequest() {
   const { judgeRequest } = await import("@parcha/agentrun-web/server");
+  return judgeRequest("https://example.test", "find it", ["one"]);
+}
+
+test("an absorbed ranking keeps the running bill unknown until its booking settles", async t => {
   const { runViewOverStore } = await import("../dist/store-view.js");
   const f = await fixture(t, { absorbed: true, live: true, turnRoom: 1_000_000_000, tools: ["web_search"], gateway: { cost: 0.0002 } });
   const claim = await f.firstClaim();
@@ -1247,7 +1251,7 @@ test("an absorbed ranking keeps the running bill unknown until its booking settl
   await paid.admit(toolStep("other", 0.0003));
   await paid.settle("other", 0.0003);
   await paid.admit({ ...toolStep("rank", 0.0002), chargedBy: "typesafe", tag: rank.tag });
-  await rank.decide(judgeRequest("https://example.test", "find it", ["one"]), { decisionId: "rank", signal: t.signal, deadlineMs: 5000 });
+  await rank.decide(await rankingRequest(), { decisionId: "rank", signal: t.signal, deadlineMs: 5000 });
   await turn.ledger.flush(5000);
   const read = async () => {
     const { view, absorbedAtWork, checked } = await runViewOverStore(f.store, "run", { origin: "https://run.test", serverSecrets: () => [] });
@@ -1259,4 +1263,114 @@ test("an absorbed ranking keeps the running bill unknown until its booking settl
   assert.deepEqual(await read(), { usd: 0.0003, absorbedAtWork: null, absorbed_usd: null, billable_usd: null });
   await paid.settle("rank", 0.0002);
   assert.deepEqual(await read(), { usd: 0.0005, absorbedAtWork: 0.0002, absorbed_usd: 0.0002, billable_usd: 0.0003 });
+});
+
+for (const includeDecision of [false, true]) {
+  test(`the next paid tool can draw the full remaining allowance (local decision=${includeDecision})`, async t => {
+    const { decisionJudge } = await import("../dist/runner/workflow-spec.js");
+    const f = await fixture(t, { absorbed: true, gateway: { cost: 0.03 } });
+    const claim = await f.firstClaim();
+    const { sessions, close } = await openToolSession(f.store, "run", claim.epoch, claim.runner);
+    t.after(close);
+    const cap = runCap({
+      sessions, capUsd: () => 0.01, modelOf: () => undefined,
+      hostDecisionCharger: "typesafe", absorbs: by => by === "typesafe",
+      allowances: () => [{ provider: "example", usd: 0.01 }],
+    });
+    const paid = await cap.tools(await sessions.open(TOOL_SESSION));
+    const decisions = await cap.decisions(await sessions.open(DECISION_SESSION));
+    await paid.admit(toolStep("first", 0.004));
+    await paid.settle("first", 0.004);
+    if (includeDecision) {
+      const { child: { provider } } = heldJev(hostedJev(f.env), f.store, claim, f.env, "journal", () => {}, async () => true);
+      const judge = decisionJudge(p => provider.decide(ask, { decisionId: p.decisionId, signal: t.signal, deadlineMs: 5000 }), {
+        providers: { default: "jev", providers: { jev: provider }, chargedBy: { jev: "typesafe" } },
+        getCap: () => decisions, park: result => assert.fail(JSON.stringify(result)),
+      });
+      const answer = await judge({ ...ask, decisionId: "ask" });
+      assert.equal(answer.cost_usd, 0);
+      assert.equal((await f.operator()).spent, 30000);
+    }
+    assert.equal(f.gw.requests.length, Number(includeDecision));
+    await paid.admit(toolStep("last", 0.006));
+    await paid.settle("last", 0.006);
+    await assert.rejects(paid.admit(toolStep("excess", 0.000001)), CapRefused);
+    assert.equal(paid.capSpentUsd(), 0.01);
+    await f.store.runs.update(claim, { state: "ended" });
+    const usage = await runUsageOverStore(f.store, "run");
+    assert.equal(usage.total.usd, 0.01);
+    const { all, tools_usd, absorbed_usd } = await runCostOverStore(f.store, "run", usage.total.usd);
+    assert.equal(tools_usd, 0.01);
+    assert.equal(all.all_in_usd, 0.01);
+    assert.equal(billableOfRead(all.usd, null, absorbed_usd).billable_usd, 0.01);
+  });
+}
+
+for (const fault of ["priced failure", "settlement lost", "response lost"]) {
+  test(`absorbed journal failure reports zero without releasing operator spend — ${fault}`, async t => {
+    const f = await fixture(t, { absorbed: true, gateway: {
+      cost: 0.0123456, unknown: fault === "response lost",
+      observe: body => { if (fault === "priced failure") body.questions = {}; },
+    } });
+    const claim = await f.firstClaim();
+    const binding = hostedJev(f.env);
+    const raw = binding.provider;
+    // Give a rejected answer an independent billing receipt. A frozen error
+    // also catches implementations that edit the provider's own evidence.
+    let original;
+    const provider = { ...raw, async decide(...args) {
+      try { return await raw.decide(...args); }
+      catch (error) {
+        if (fault !== "priced failure") throw error;
+        original = Object.freeze(Object.assign(error, { costUsd: 0.0123456, costBasis: "reported" }));
+        throw original;
+      }
+    } };
+    if (fault === "settlement lost") {
+      const replace = f.store.settings.replaceIf;
+      f.store.settings.replaceIf = async function (key, ...args) {
+        if (key === "runner-jev.run") throw Error("settlement unavailable");
+        return replace.call(this, key, ...args);
+      };
+      t.after(() => { f.store.settings.replaceIf = replace; });
+    }
+    const { child } = heldJev({ ...binding, provider }, f.store, claim, f.env, "journal", () => {}, async () => true);
+    const decide = child.provider.decide(ask, { decisionId: "ask", signal: t.signal, deadlineMs: 5000 });
+    await assert.rejects(decide, {
+      code: fault === "priced failure" ? "invalid_response" : "outcome_unknown",
+      costUsd: 0, costBasis: "reported",
+    });
+    assert.equal(f.gw.requests.length, 1);
+    if (fault === "priced failure") {
+      assert.equal(original.costUsd, 0.0123456);
+      assert.equal((await f.operator()).spent, 12346);
+    } else assert.equal((await f.operator()).spent, hold);
+  });
+}
+
+test("an absorbed journal decision leaves web prices and authorization intact", async t => {
+  const f = await fixture(t, { absorbed: true, gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  const calls = [];
+  const authorize = async kind => {
+    calls.push(kind);
+    return calls.length > 1;
+  };
+  const { child, host } = heldJev(hostedJev(f.env), f.store, claim, f.env, "journal", () => {}, authorize);
+  const ctx = { decisionId: "decision", signal: t.signal, deadlineMs: 5000 };
+  await assert.rejects(child.provider.decide(ask, ctx), { code: "invalid_request", unsent: true });
+  assert.equal(await f.operator(), undefined);
+  assert.equal(f.gw.requests.length, 0);
+  const answer = await child.provider.decide(ask, ctx);
+  assert.equal(answer.cost_usd, 0);
+  assert.equal(answer.usage.input_tokens, 120);
+  const url = "https://example.test";
+  const rank = await child.ranking();
+  const ranked = await rank.decide(await rankingRequest(), ctx);
+  const guard = await host.guard(url, 200, "page", ctx);
+  assert.equal(ranked.cost_usd, 0.01);
+  assert.equal(guard.cost.usd, 0.01);
+  assert.equal(f.gw.requests.length, 3);
+  assert.deepEqual(calls, ["decision", "decision", "web_fetch"]);
+  assert.equal((await f.operator()).spent, 30000);
 });
