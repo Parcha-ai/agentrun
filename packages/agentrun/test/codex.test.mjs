@@ -1117,4 +1117,14 @@ test("agentrun codex --pane NAME: the start names the pane, joined or made, and 
   assert.equal(refused.code, 1);
   assert.match(refused.err, /agentrun codex: --pane feat-x: named panes are off on this server/);
   assert.deepEqual(off.seen.runs, []);
+  const main = await cli(env, ["codex", "--pane", "main", "--base-url", off.base, "--codex", codex], { cwd });
+  assert.equal(main.code, 0, main.err);
+  assert.equal(off.seen.runs[0].body.pane_name, "main");
+
+  // With no binding, the server's setting is checked before the checkout's agent is made.
+  const unbound = await projectServer(t, { agents: [{ agent_id: "codex", definition: { id: "codex" } }], panes: { panes: [], max_panes: 4 } });
+  const made = await cli(env, ["codex", "--pane", "feat-x", "--base-url", unbound.base, "--codex", codex], { cwd });
+  assert.equal(made.code, 0, made.err);
+  assert.deepEqual(unbound.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/codex/panes", "POST /v2/agents", "GET /v2/agents/widget/panes", "POST /v2/agents/widget/runs"]);
+  assert.equal(unbound.seen.runs[0].body.pane_name, "feat-x");
 });

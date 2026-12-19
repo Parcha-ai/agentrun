@@ -1240,21 +1240,6 @@ Route: `DELETE /agents/{agent_id}/panes/{name}`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose panes these are (default: the agent bound to this checkout's GitHub repo)
 
-## pi
-
-### `agentrun pi`
-
-EXPERIMENTAL: pi's TUI on a run whose agent loop runs in AgentRun and whose tools run in the agent's sandbox.
-
-Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/pi, PATCH /runs/{run_id} (the TUI's /raise-cap)`.
-
-- `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi)
-- `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its session as it was left
-- `--pane NAME` (string, this CLI's own): the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one
-- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "pi · " and the checkout's GitHub repo, else this folder's name)
-- `--max-cost-usd USD` (string, this CLI's own): the run's cap
-- `--effort LEVEL` (string, this CLI's own): low, medium or high: pi's thinking level at the session's start (default: the agent's)
-
 ## race
 
 ### `agentrun race show LABEL`

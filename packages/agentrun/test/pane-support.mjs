@@ -1,4 +1,4 @@
-// What the pane CLIs' tests (pi.test.mjs, claude.test.mjs) share: a stand-in server for a pane's start, a command that
+// What the pane CLIs' tests (agy.test.mjs, claude.test.mjs) share: a stand-in server for a pane's start, a command that
 // runs a pane's choice as a command of this CLI's, and a git checkout whose origin names a repo.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -70,7 +70,7 @@ export async function projectServer(t, token, { agents = [], existing = false, m
   return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
 }
 
-/** `choose` (a pane CLI's choice of its run: piPane, claudePane) run as a command of this CLI's, its flags as that CLI
+/** `choose` (a pane CLI's choice of its run: agyPane, claudePane) run as a command of this CLI's, its flags as that CLI
  *  takes them and `token` its key, in the git checkout `gitDir` (its GIT_DIR) or none: `{ code, pane, said }`. */
 export async function paneOf(choose, token, base, argv, env, gitDir) {
   const said = [];
@@ -120,5 +120,5 @@ export async function silentServer(t, { cap, run = {} } = {}) {
     for (const socket of held) socket.destroy();
     server.close();
   });
-  return { url: `ws://127.0.0.1:${server.address().port}/v2/runs/run-7/attach/pi`, held, patches };
+  return { url: `ws://127.0.0.1:${server.address().port}/v2/runs/run-7/attach/claude`, held, patches };
 }

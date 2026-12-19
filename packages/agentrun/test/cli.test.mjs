@@ -278,6 +278,11 @@ test("help: agentrun help lists the commands, a noun lists its verbs, a command'
   const help = cli(["help"]);
   assert.equal(help.code, 0);
   assert.match(help.out, /^ {2}runs +.*\bstart\b/m);
+  assert.match(help.out, /^ {2}codex +/m);
+  assert.doesNotMatch(help.out, /^ {2}pi +/m);
+  const removed = cli(["pi", "--help"], { extra: { PATH: "" } });
+  assert.equal(removed.code, 2, removed.err);
+  assert.match(removed.err, /^agentrun has no command pi\./);
   assert.match(cli(["runs"]).out, /agentrun runs start AGENT_ID/);
   const start = cli(["runs", "start", "--help"]);
   assert.equal(start.code, 0);

@@ -16,7 +16,7 @@
 // resumes one by its id or picks it from Claude Code's own list. Each terminal of the pane is a conversation of its own,
 // side by side.
 //
-// The agent is the project, as for `agentrun codex` and `agentrun pi` (pane.mjs repoAgent): in a checkout whose origin is
+// The agent is the project, as for `agentrun codex` (pane.mjs repoAgent): in a checkout whose origin is
 // on GitHub, the agent bound to that repo, made when there is none. The server answers a pane start of an agent with a
 // live Claude Code pane with that pane (`existing: true`), so `agentrun claude` in the same checkout joins it.
 import { ptyCommand, ptyHello, ptyPane } from "./pty-cli.mjs";
