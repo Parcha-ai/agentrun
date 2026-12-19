@@ -110,6 +110,7 @@ const NO_NESTED = (caller: string) => `${caller} can't run here: this harness gi
 const answered = (result: NestedResult) => ({ text: result.text, ...(result.isError ? { isError: true } : {}), ...(result.images?.length ? { images: result.images } : {}), ...(result.structured !== undefined ? { structured: result.structured } : {}), ...(result.refused ? { refused: true as const } : {}) });
 
 export interface MetaToolsOptions {
+  runImages?: import("../run-images.js").RunImages;
   /** The run's tools as the session gives them, the three left out (each call reads them now). */
   tools: () => readonly HostTool[];
   /** Whether a tool is granted to search: its setting is not deny. */
@@ -236,8 +237,11 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
       if (language !== undefined && !CODEMODE_LANGUAGES.includes(language as (typeof CODEMODE_LANGUAGES)[number])) return { text: `${CODEMODE}'s language is javascript (the default) or python. Nothing was run.`, isError: true };
       if (typeof script !== "string" || script.trim() === "") return { text: `${CODEMODE} needs a script: ${language === "python" ? "Python" : "the body of an async function"}.`, isError: true };
       if (!context.nested) return { text: NO_NESTED(CODEMODE), isError: true };
-      if (language === "python") return (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { ...(options.computer ? { computer: options.computer } : {}) });
-      return runScript(script, own(), context.nested, context.signal, { ...(options.hostName ? { hostName: options.hostName } : {}), ...(options.computer ? { computer: options.computer } : {}) });
+      const answer = language === "python"
+        ? await (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { ...(options.computer ? { computer: options.computer } : {}) })
+        : await runScript(script, own(), context.nested, context.signal, { ...(options.hostName ? { hostName: options.hostName } : {}), ...(options.computer ? { computer: options.computer } : {}) });
+      if (answer.images?.length) options.runImages?.uncovered(language === "python" ? "python" : "javascript", answer.images.length);
+      return answer;
     },
   };
   return [...(options.discovery.search ? [search] : []), ...(options.discovery.call ? [call] : []), ...(options.codemode ? [codemode] : [])];

@@ -166,6 +166,8 @@ export type ToolHost = {
   /** The run's one redactor (the runner's: every secret value the runner and the claim hold, in every form): what the
    *  browser's answers pass through before pi stores them or the model reads them. */
   redact: (text: string) => string;
+  /** Counts browser images outside the read and computer screenshot observer. */
+  browserImages?: (count: number) => void;
   /** The run's own Workspace (on the runner: the run's local folder in Mode 1, its folder on the run's disk in Mode 2),
    *  where a tool files what the run's read finds later (monid's whole answer past the model's cut). Absent, the local
    *  folder at `where.work`. */
@@ -516,7 +518,7 @@ function joinCut(joined: string, parts: readonly string[], cut: (text: string) =
 /** `tool` whose answer, and a throw's message, pass `cut` inside its execute: before pi stores the result or the model
  *  reads it. A web call's JSON is cut as the agentic specs' answersCut cuts it (webAnswerCut), so it still parses and
  *  keeps its links, and a held value split across its strings withholds it whole. */
-export function answersCutInside(tool: ToolRegistration, cut: Redact): ToolRegistration {
+export function answersCutInside(tool: ToolRegistration, cut: Redact, countImages?: (count: number) => void): ToolRegistration {
   // Fail closed and loud: a host with no redactor would only throw inside each call, an error a model may read past.
   if (typeof cut !== "function") throw new TypeError(`${tool.name}: the run's redactor (host.redact) is required to cut its answers`);
   return {
@@ -525,7 +527,12 @@ export function answersCutInside(tool: ToolRegistration, cut: Redact): ToolRegis
       try {
         const web = webAnswerCut(cut);
         const textCut = (text: string) => web(tool.name, text) ?? cut(text);
-        return cutAnswer(await (tool.execute as (...a: unknown[]) => Promise<unknown>)(...args), textCut);
+        const answer = cutAnswer(await (tool.execute as (...a: unknown[]) => Promise<unknown>)(...args), textCut);
+        if (countImages) {
+          const output = (answer as { output?: unknown } | null)?.output;
+          if (Array.isArray(output)) countImages(output.filter(block => block?.type === "image").length);
+        }
+        return answer;
       } catch (error) {
         if (error instanceof Error) {
           error.message = cut(error.message);
@@ -831,7 +838,7 @@ const browserTool: ToolEntry = {
     }, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere, page: host.redact }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
-    const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));
+    const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact, host.browserImages));
     const extension = { ...(browser.extension as unknown as Extension), tools } as Extension;
     host.install(extension);
     host.onConversation(async (tx, conversationId) => {

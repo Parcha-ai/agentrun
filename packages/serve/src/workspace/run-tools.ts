@@ -586,7 +586,7 @@ const writesOnComputer = (name: string, args: unknown): boolean => name === COMP
  * answers that the file is on the computer's own disk, not in the run's files, and what the run should do instead,
  * by `writes` (own-disk.ts ownDiskWords): the file stays where it went.
  */
-export function bindTools(run: RunHands, registry: RunRegistry, names: readonly string[], options: { readonly results?: ToolResults; readonly writes?: boolean; readonly opsRefused?: readonly string[] } = {}): HostTool[] {
+export function bindTools(run: RunHands, registry: RunRegistry, names: readonly string[], options: { readonly results?: ToolResults; readonly runImages?: import("../run-images.js").RunImages | undefined; readonly writes?: boolean; readonly opsRefused?: readonly string[] } = {}): HostTool[] {
   const defs = new Map(registry.list().map((def) => [def.name, def] as const));
   const works = [...new Set(run.names.flatMap((name) => [name, realOf(name)]))];
   return names.flatMap((name): HostTool[] => {
@@ -615,6 +615,7 @@ export function bindTools(run: RunHands, registry: RunRegistry, names: readonly 
         // A file written on a desktop or a phone the run's folder is not mounted in is on its own disk: its answer says
         // so, and what the run should do instead (own-disk.ts), as the run's files note does.
         const answer = { text: run.apart && !isError && writesOnComputer(name, args) ? ownDiskWords({ kind: run.apart, said: text, screenshot: defs.has("computer_screenshot"), writes: options.writes === true }) : text, isError };
+        if (given.images?.length) options.runImages?.observe(name, given.images);
         options.results?.set(callId, answer);
         // A computer tool's value beside its words: what a script's nested call reads (Codex's code mode), and an MCP
         // client's structuredContent.
@@ -654,7 +655,7 @@ export type RunTools = {
    *  session takes, each call through the run's gate decided before its intent, each answer kept in `results`;
    *  `writes`, the gate lets the run write a file, so
    *  computer_screenshot offers save_as; `opsRefused`, the ops computer_op leaves out (bindTools). */
-  hostTools(names: readonly string[], options?: { readonly results?: ToolResults; readonly writes?: boolean; readonly opsRefused?: readonly string[] }): HostTool[];
+  hostTools(names: readonly string[], options?: { readonly results?: ToolResults; readonly runImages?: import("../run-images.js").RunImages | undefined; readonly writes?: boolean; readonly opsRefused?: readonly string[] }): HostTool[];
   /** The run's end, before the computer is let go: its background processes ended (TERM, then KILL 3 s later; none with
    *  no computer), then bash's full outputs and TMPDIR swept, only where `sweep`, asked once they are ended and again
    *  before each delete, answers true that the claim still holds the run's folder (a lost claim's may be a later claim's by now). Not given, an answer

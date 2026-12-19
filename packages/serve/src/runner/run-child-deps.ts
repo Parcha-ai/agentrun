@@ -36,6 +36,7 @@ export interface ChildInit {
   readonly where?: unknown;
   readonly mcpLoopback?: true;
   readonly resultCheck?: true;
+  readonly runImages?: import("../run-images.js").RunImages["channel"];
   readonly jev?: Omit<HostedJev, "guard">;
   readonly mcpOwn?: readonly string[];
   readonly githubApi?: string;
@@ -236,6 +237,9 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     // writes are the server's, which this process may not read. A channel that fails leaves the call unchecked, unrun.
     toolCheck: (question) =>
       (channel.call("runner", "toolCheck", [{ tool: question.tool, arguments: question.arguments }]) as Promise<HostVerdict>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
+    ...(init.runImages ? {
+      imageChannel: init.runImages === "available" ? (tool, image) => channel.call("runner", "runImage", [tool, image]) : init.runImages,
+    } : {}),
     // An absent hook leaves the check disabled. Never consult the runner's relay rows through the child store.
     resultCheck: init.resultCheck ? ({ tool, arguments: args, result_text }, signal) =>
       channel.call("runner", "resultCheck", [{ tool, arguments: args, result_text }, ...(signal ? [signal] : [])]) as Promise<ConnectorResultAnswer> : undefined,
