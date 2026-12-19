@@ -1,25 +1,18 @@
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type EntryRecord as Entry } from "@earendil-works/pi-durable";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import type { UsageTurnBoundary } from "../store/usage-snapshots.js";
-import type { JournalReads, RunAttemptRow, Store } from "../store/store.js";
-import { journalEntries } from "./journal-reader.js";
+import type { JournalReads, Store } from "../store/store.js";
+import { falSubmit, isFalBooking, readReceiptJournal } from "./receipt-journal.js";
 import { UsageCutUnavailable } from "../turn-rates.js";
 
 // A member may pass the still-open siblings reserved by this invocation.
 // Keep this out of both the child protocol and the persistent ledger.
 export const batchMembers = new AsyncLocalStorage<ReadonlySet<string>>();
 
-const falSubmit = (tool?: string) => tool === "fal.submit_jobs" || tool === "fal.submit_jobs.single" || tool === "fal.submit_job.single";
+export { isFalBooking };
 
-// Built-in and host-rated steps name their provider. A metered MCP submit
-// keeps its server's own billing name and carries the meter's tool marker.
-export function isFalBooking(chargedBy?: string, tool?: string) {
-  return chargedBy === "fal" || falSubmit(tool);
-}
-
-type Entry = Awaited<ReturnType<typeof journalEntries>>[number];
 type Data = {
   turn?: number; ledgerId?: string; paid?: boolean; pendingEstimate?: boolean; pending?: boolean;
   charged_by?: string; tool?: string; usd?: number | null; hold?: boolean; givenBack?: boolean;
@@ -57,36 +50,21 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
     if (pending || [...awaiting].some(([, a]) => a.fal)) throw pendingCost(runId);
     return;
   }
-  const position = (await store.runs.timelineActivity(runId))?.[0];
-  if (position === undefined) throw pendingCost(runId);
-  const entries = await journalEntries(store.readJournal(runId, { light: true, keep: 256 }), BACKGROUND_CONTEXT);
+  const view = await readReceiptJournal(store, runId);
+  if (!view) throw pendingCost(runId);
+  const { entries, position, attemptFor: attempt } = view;
   const tools = entries.filter(e => e.conversationId === ROOT_CONVERSATION_ID && e.kind === "agentrun.session.key" && (e.data as { key?: string })?.key === TOOL_SESSION);
   const steps = new Map<string, Entry[]>();
-  const ids = new Set<string>();
   const falIds = new Set<string>();
-  const duplicate = new Set<string>();
   for (const e of entries) {
     const d = data(e);
-    if (e.kind === "runner.request" && d.ledgerId) {
-      if (ids.has(d.ledgerId)) duplicate.add(d.ledgerId);
-      ids.add(d.ledgerId);
-    }
     if (d.turn === undefined || !e.kind.startsWith("runner.")) continue;
     const key = e.conversationId + ":" + d.turn;
     const group = steps.get(key) ?? [];
     group.push(e);
     steps.set(key, group);
   }
-  // The ledger's current turn can change between take and binding. Attribute
-  // each journal entry to the claim that wrote it, even after a follow-up.
-  let attempts: RunAttemptRow[] | undefined;
   let boundaries: readonly UsageTurnBoundary[] | undefined;
-  const attempt = async (entry: Entry) => {
-    const id = Number(entry.id);
-    if (!store.runAttempts || !Number.isSafeInteger(id) || id <= 0) return;
-    attempts ??= await store.runAttempts.forRun(runId); // ordered by epoch, including empty claims
-    return attempts.findLast(a => a.journalFrom <= id);
-  };
   const owner = async (entry: Entry) => {
     const claim = await attempt(entry);
     if (!claim || !store.usageSnapshots) return;
@@ -106,7 +84,7 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
     falTurns.add(turnKey);
     const request = data(start);
     const id = request.ledgerId;
-    if (starts.length !== 1 || typeof id !== "string" || !id || duplicate.has(id)) { pending = true; continue; }
+    if (starts.length !== 1 || typeof id !== "string" || !id || view.startsByLedger(id).length !== 1) { pending = true; continue; }
     falIds.add(id);
     if (skipped.has(id)) continue;
     const turns = group.filter(e => e.kind === "runner.turn");

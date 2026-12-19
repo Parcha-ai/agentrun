@@ -61,7 +61,7 @@ import { GrepPatternRefused } from "./archil-grep.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, skipSegments } from "./paths.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
-import { archilAnswer, archilSaid } from "./archil-again.js";
+import { archilAnswer, archilSaid, markPassing } from "./archil-again.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX, GREP_TIME_MS,
@@ -219,7 +219,7 @@ function failed(error: unknown, path: string, what: string, tell: ProviderTell):
   tell.log(providerErrorLine(tell.runId, DISK_AT.site, said.class, `${what} ${show(path)}: ${archilAnswer(error)}`, tell.secrets));
   const why = asOwnWords(new WorkspaceError("UNAVAILABLE", `${what} ${show(path)}: ${said.words}`, at));
   sortedAs.set(why, said.class);
-  return why;
+  return markPassing(why, error);
 }
 
 const bytesOf = (data: Uint8Array | string): Uint8Array => {
