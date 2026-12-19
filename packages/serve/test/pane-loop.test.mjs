@@ -1147,7 +1147,7 @@ async function retriesBusyPublication(t, requests) {
           }
           const firstReceipt = batches.flat().some((write) => write.type === "entry" && write.value.kind === RUNNER_RECORDS.turn && write.value.data?.turn === 1);
           if (requests === 2 && firstReceipt) {
-            await until(() => started === 2, "the second request starts before the first receipt commits", 5_000);
+            await until(() => started >= 2, "the second request starts before the first receipt commits", 5_000);
             overlapped = true;
           }
           return target.commit(batches, ...rest);
@@ -1166,7 +1166,7 @@ async function retriesBusyPublication(t, requests) {
       storeOpen,
       journalOf,
       turnSettleMs: 200,
-      instructions: `Code. [fake: ${requests} requests together]`,
+      instructions: `Code. [fake: model requests only] [fake: ${requests} requests together]`,
       async answer(_res, n) {
         if (n === requests) {
           active.resolve(true);
@@ -1189,9 +1189,10 @@ async function retriesBusyPublication(t, requests) {
     const timer = setTimeout(() => reject(new Error(`the held request did not start: ${said()}`)), 10_000);
     t.after(() => clearTimeout(timer));
   })]);
-  assert.equal(overlapped, requests === 2, "the first receipt was held across the second admission in the overlap case");
+  if (requests === 2) await until(() => overlapped, "the first receipt reached the second admission");
   assert.equal(failed, 1, "the first busy write was refused once");
   assert.equal(pane.requests.length, requests);
+  assert.equal(started, requests, "only model requests contribute to the admission count");
   assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "the held request reads busy", 5_000).catch(statusOf), "working/working");
   held.resolve();
   assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "the settled turn reads idle").catch(statusOf), "working/idle");
