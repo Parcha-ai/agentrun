@@ -63,7 +63,8 @@ import { wrappedHome } from "@parcha/agentrun-import";
 const year = await wrappedHome(homedir(), 2026); // the same options as parseHome, but `state`
 ```
 
-`wrappedHome(home, year)` buckets by each request's time, in the machine's local zone, so a session that spans New Year
+`wrappedHome(home, year)` buckets by each request's time in `options.timezone` (an IANA name), or the machine's local zone
+when it is absent, so a session that spans New Year
 splits: `tokens`, `requests`, `days` (`{day, requests, tokens}`), `hours` (24) and `weekdays` (7, Sunday first),
 `activeMs` (the gaps between a session's requests of the year, each counted when under 15 minutes), `models`,
 `harnesses` and `sources`. A session counts in `sessions` (and its prompts in `turns`) for the year its first request is in.
@@ -73,6 +74,10 @@ built on: each session's totals and its requests, as they are totalled. With it,
 tokens and time) until its session is totalled; without it, each request is priced as its file is read and only its
 cost is kept. Each call reads with a pool of its own, at the defaults unless `threads` or `readAhead` is passed: two
 calls at once hold two pools' memory.
+
+When `sourceTimeoutMs` is set, it is a stall limit, not a whole-source deadline. Discovery and each file read must
+finish inside the limit. The limit starts again after every finished file, so a large source that keeps making progress
+reads to its end. A stalled or unavailable source is recorded in `coverage`, and the other sources still finish.
 
 ## Known answer
 

@@ -20,11 +20,15 @@ export function readerOf(source: string, readers: Readers = READERS): Reader<str
 }
 
 /** The locators of `source` under `home`, by path, never through a link (a file that is not a regular file is dropped). */
-export async function sessionLocators(home: string, source: string, { env, readers }: { env?: Env; readers?: Readers } = {}): Promise<Locator[]> {
+export async function sessionLocators(home: string, source: string, { env, readers, progress }: { env?: Env; readers?: Readers; progress?: () => void } = {}): Promise<Locator[]> {
   // A home whose source directory is itself a link is read as found (the person's own), but no file is a link.
   const out: Locator[] = [];
-  const found = (await readerOf(source, readers).discover(home, env)).sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : (a.id ?? "").localeCompare(b.id ?? "")));
-  for (const locator of found) if ((await lstat(locator.file).catch(() => null))?.isFile()) out.push(locator);
+  const found = (await readerOf(source, readers).discover(home, env, progress)).sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : (a.id ?? "").localeCompare(b.id ?? "")));
+  progress?.();
+  for (const locator of found) {
+    if ((await lstat(locator.file).catch(() => null))?.isFile()) out.push(locator);
+    progress?.();
+  }
   return out;
 }
 
@@ -53,14 +57,18 @@ export async function locatorParent(locator: Locator, source: string, readers?: 
  *  passed over), in the import's order: the reader's (Claude Code's by project folder, oldest written first: the first
  *  file holding a copied record keeps it), else as they were listed. One whose size cannot be had is kept, `failed` with
  *  why and its file's size: the caller reads it (its read fails as it did) or says it is left out, never drops it unsaid. */
-export async function inOrder(locators: readonly Locator[], source: string, readers?: Readers): Promise<{ locator: Locator; stats: Stats; size: LocatorSize; failed?: unknown }[]> {
+export async function inOrder(locators: readonly Locator[], source: string, readers?: Readers, progress?: () => void): Promise<{ locator: Locator; stats: Stats; size: LocatorSize; failed?: unknown }[]> {
   const out: { locator: Locator; stats: Stats; size: LocatorSize; failed?: unknown }[] = [];
   for (const locator of locators) {
     const stats = await stat(locator.file).catch(() => null);
-    if (!stats) continue;
+    if (!stats) {
+      progress?.();
+      continue;
+    }
     const file = { bytes: stats.size, mtimeMs: stats.mtimeMs };
     if (!readerOf(source, readers).stat) {
       out.push({ locator, stats, size: file });
+      progress?.();
       continue;
     }
     const size = await locatorSize(locator, source, readers).then(
@@ -68,6 +76,7 @@ export async function inOrder(locators: readonly Locator[], source: string, read
       (failed: unknown) => ({ size: file, failed }),
     );
     if (size) out.push({ locator, stats, ...size });
+    progress?.();
   }
   const order = readerOf(source, readers).order;
   const key = ({ locator, stats, size }: (typeof out)[number]) => ({ file: locator.file, mtimeMs: stats.mtimeMs, ...(locator.id !== undefined ? { id: locator.id } : {}), ...(size.created !== undefined ? { created: size.created } : {}) });

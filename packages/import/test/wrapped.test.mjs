@@ -5,8 +5,9 @@ import { test } from "node:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { catalogOf } from "../dist/index.js";
-import { anthropicUsage, at, claudeAnswer, claudeFile, claudeUser, piFile, piMeta, piUser, tempHome, wrappedHome, writeJsonl } from "./fixtures.mjs";
+import { anthropicUsage, at, claudeAnswer, claudeFile, claudeUser, codexAnswer, codexContext, codexFile, codexTokens, codexUser, openaiUsage, piFile, piMeta, piUser, tempHome, wrappedHome, writeJsonl } from "./fixtures.mjs";
 import { buildChat } from "./fixtures/cursor/fixture.mjs";
+import { writeMixedHarnessWrappedHome } from "./fixtures/wrapped-home.mjs";
 
 const WORDS = "Fixture prompt, never reported.";
 const answer = (n, i, usage = anthropicUsage(100, 10, 50, 5), model = "claude-fixture-1") => claudeAnswer({ uuid: `a${n}`, msg: `m${n}`, req: `r${n}`, usage, i, model });
@@ -22,29 +23,67 @@ test("a session across New Year splits by request: tokens, requests and days to 
   assert.deepEqual([now.sessions, now.requests, now.tokens.input, now.tokens.cacheRead, now.days.map((d) => [d.day, d.requests, d.tokens])], [0, 2, 200, 100, [["2026-01-01", 2, 330]]]);
   assert.equal(now.turns, 0, "the session's prompts count with the session, in 2025");
   assert.equal(was.turns, 1);
+  assert.deepEqual([was.qualifyingRequests, now.qualifyingRequests], [3, 0], "the role ratio uses every request from the same qualifying session as its prompts");
+  assert.deepEqual(was.sessionPromptBuckets, { zero: 0, one: 1, two: 0, three: 0, four: 0, five: 0, six: 0, sevenPlus: 0 });
+  assert.deepEqual(was.sessionActiveMinuteBuckets, { under15: 1, from15To59: 0, from60To239: 0, from240: 0 }, "the qualifying session's whole length counts in the year it began");
+  assert.deepEqual(now.sessionActiveMinuteBuckets, { under15: 0, from15To59: 0, from60To239: 0, from240: 0 });
   assert.equal((await wrappedHome(home, 2024, nothing)).requests, 0);
+  assert.deepEqual(now.months.find(({ month }) => month === "2026-01"), { month: "2026-01", sessions: 0, requests: 2, activeDays: 1 });
 });
 
-test("hours and weekdays follow the machine's local zone", async (t) => {
+test("a session copied under a renamed workspace counts once through the import lineage", async (t) => {
+  const home = await tempHome(t);
+  const records = [claudeUser({ uuid: "u1", text: WORDS, i: 0 }), answer(1, 10)];
+  await writeJsonl(claudeFile(home), records);
+  await writeJsonl(claudeFile(home, "00000000-0000-4000-8000-000000000001", "-work-renamed"), records);
+  const wrapped = await wrappedHome(home, 2026, nothing);
+  assert.deepEqual([wrapped.sessions, wrapped.requests], [1, 1]);
+});
+
+test("a forked Codex transcript counts copied history once through the import lineage", async (t) => {
+  const home = await tempHome(t);
+  const parent = "019b76da-a800-7000-8000-00000000000a";
+  const fork = "019b76da-a800-7000-8000-00000000000b";
+  const meta = (id, i, extra = {}) => ({ type: "session_meta", timestamp: at(i), payload: { id, cwd: "/work/fixture", model_provider: "openai", ...extra } });
+  const parentUse = openaiUsage(100, 40, 10);
+  const ownUse = openaiUsage(7, 0, 3);
+  const parentTurn = [codexContext(1), codexUser("Parent question.", 2), codexAnswer("Parent answer.", 3), codexTokens(parentUse, parentUse, 4)];
+  await writeJsonl(codexFile(home, `rollout-2026-01-01T00-00-00-${parent}.jsonl`), [meta(parent, 0), ...parentTurn]);
+  await writeJsonl(codexFile(home, `rollout-2026-01-01T00-00-01-${fork}.jsonl`), [
+    meta(fork, 20, { forked_from_id: parent }),
+    ...parentTurn.map((line) => ({ ...line, timestamp: at(20) })),
+    codexContext(30), codexUser("Fork question.", 31), codexAnswer("Fork answer.", 32),
+    codexTokens(ownUse, openaiUsage(107, 40, 13), 33),
+  ]);
+  const wrapped = await wrappedHome(home, 2026, nothing);
+  assert.deepEqual([wrapped.sessions, wrapped.requests], [2, 2], "the parent's request and the fork's own request");
+});
+
+test("hours, weekdays and year boundaries follow an explicit IANA zone, or the machine zone by default", async (t) => {
   const home = await tempHome(t);
   await writeJsonl(claudeFile(home), [claudeUser({ uuid: "u1", text: WORDS, i: 0 }), answer(1, 5 * 3600), answer(2, 5 * 3600 + 30)]);
   const utc = await wrappedHome(home, 2026, nothing);
   assert.deepEqual([utc.hours[5], utc.weekdays[4]], [2, 2], "05:00 UTC, Thursday 2026-01-01");
-  process.env.TZ = "America/Los_Angeles";
-  try {
-    const la = await wrappedHome(home, 2026, nothing);
-    assert.equal(la.requests, 0, "21:00 on Dec 31 there: 2025");
-    const was = await wrappedHome(home, 2025, nothing);
-    assert.deepEqual([was.requests, was.hours[21], was.weekdays[3], was.days[0].day], [2, 2, 2, "2025-12-31"]);
-  } finally {
-    process.env.TZ = "UTC";
-  }
+  assert.deepEqual([utc.timedHours[5], utc.timedWeekdays[4]], [2, 2], "both requests have their own time");
+  const la = await wrappedHome(home, 2026, { ...nothing, timezone: "America/Los_Angeles" });
+  assert.equal(la.requests, 0, "21:00 on Dec 31 there: 2025");
+  const was = await wrappedHome(home, 2025, { ...nothing, timezone: "America/Los_Angeles" });
+  assert.deepEqual([was.timezone, was.requests, was.hours[21], was.weekdays[3], was.days[0].day], ["America/Los_Angeles", 2, 2, 2, "2025-12-31"]);
+  await assert.rejects(wrappedHome(home, 2026, { ...nothing, timezone: "Mars/Olympus" }), /timezone: an IANA time zone/);
 });
 
-test("time at work counts the gaps under the idle limit and none past it", async (t) => {
+test("time at work and session-length buckets count the gaps under the idle limit and none past it", async (t) => {
   const home = await tempHome(t);
   await writeJsonl(claudeFile(home), [claudeUser({ uuid: "u1", text: WORDS, i: 0 }), answer(1, 10), answer(2, 70), answer(3, 70 + 20 * 60), answer(4, 70 + 20 * 60 + 30)]);
-  assert.equal((await wrappedHome(home, 2026, nothing)).activeMs, 60_000 + 30_000);
+  const longSession = "00000000-0000-4000-8000-000000000002";
+  await writeJsonl(claudeFile(home, longSession, "-work-fixture"), [
+    claudeUser({ uuid: "u2", text: WORDS, i: 0, session: longSession }),
+    ...Array.from({ length: 7 }, (_, index) => claudeAnswer({ uuid: `long-a${index}`, msg: `long-m${index}`, req: `long-r${index}`, usage: anthropicUsage(100, 10, 50, 5), i: 100 + index * 10 * 60, session: longSession })),
+  ]);
+  const wrapped = await wrappedHome(home, 2026, nothing);
+  assert.equal(wrapped.activeMs, 60_000 + 30_000 + 60 * 60_000);
+  assert.deepEqual(wrapped.sessionPromptBuckets, { zero: 0, one: 2, two: 0, three: 0, four: 0, five: 0, six: 0, sevenPlus: 0 });
+  assert.deepEqual(wrapped.sessionActiveMinuteBuckets, { under15: 1, from15To59: 0, from60To239: 1, from240: 0 });
 });
 
 test("models, harnesses and sources: tokens by the request's model, sessions by the reader's harness", async (t) => {
@@ -140,11 +179,16 @@ test("a request whose time is only its session's start (Cursor keeps no message 
   assert.ok(cursorOnly.requests > 0, "the chat's answers are requests");
   assert.equal(cursorOnly.timeUnknownRequests, cursorOnly.requests, "a Cursor-only year: every request's time is unknown");
   assert.equal(cursorOnly.activeMs, 0);
+  assert.equal(cursorOnly.timedHours.reduce((sum, value) => sum + value, 0), 0);
+  assert.equal(cursorOnly.timedWeekdays.reduce((sum, value) => sum + value, 0), 0);
+  assert.equal(cursorOnly.sessionActiveMinuteBuckets, null);
   // A pi session beside it: its requests carry their own times, so they are not counted, and its time at work is.
   await writeJsonl(piFile(home), [piMeta(), piUser(WORDS, 1), piAnswer(30)]);
   const both = await wrappedHome(home, 2026, { catalog: false });
   assert.equal(both.timeUnknownRequests, cursorOnly.requests);
   assert.equal(both.requests, cursorOnly.requests + 1);
+  assert.equal(both.timedHours.reduce((sum, value) => sum + value, 0), 1);
+  assert.equal(both.sessionActiveMinuteBuckets, null, "one unknown session makes the complete histogram unknown");
 });
 
 test("a model the catalog does not list leaves its requests with tokens unpriced, and its zero-token requests are not counted as unpriced", async (t) => {
@@ -175,6 +219,61 @@ test("harnesses are the ones of the readers it is given, not only the built-in o
   };
   const wrapped = await wrappedHome(home, 2026, { sources: ["own"], readers: { own }, catalog: false });
   assert.deepEqual(wrapped.harnesses, [{ harness: "own-harness", sessions: 1, requests: 1, tokens: 10, tokensUnknownRequests: 0 }]);
+});
+
+test("one timed-out or unavailable source does not block a finished source, and coverage names each result", async (t) => {
+  const home = await tempHome(t);
+  const files = [join(home, "session-1.jsonl"), join(home, "session-2.jsonl")];
+  await Promise.all(files.map((file) => writeFile(file, "fixture")));
+  const session = (source, file = files[0]) => ({
+    sessions: [{ locator: { file }, session: { source, id: `${source}-${file.endsWith("1.jsonl") ? 1 : 2}`, file, state: "completed", child: false, turns: [], users: 1, activeMs: 0, copies: 0 }, requests: [{ role: "assistant", text: "", calls: [], at: Date.parse(at(10)), usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0 } }] }],
+    cursor: 0, read: 1, resumed: false,
+  });
+  const progressing = [];
+  const readers = {
+    progressing: { source: "progressing", name: "Progressing", harness: "progressing", discover: async () => files.map((file) => ({ file })), read: async (locator) => new Promise((resolve) => progressing.push(() => resolve(session("progressing", locator.file)))) },
+    stalled: { source: "stalled", name: "Stalled", harness: "stalled", discover: async () => [{ file: files[0] }], read: async () => new Promise(() => {}) },
+    unavailable: { source: "unavailable", name: "Unavailable", harness: "unavailable", discover: async () => { throw new Error("reader unavailable"); }, read: async () => session("unavailable") },
+    finished: { source: "finished", name: "Finished", harness: "finished", discover: async () => [{ file: files[0] }], read: async () => session("finished") },
+  };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const reading = wrappedHome(home, 2026, { sources: ["progressing", "stalled", "unavailable", "finished"], readers, sourceTimeoutMs: 10, catalog: false });
+  while (progressing.length < 1) await new Promise(setImmediate);
+  t.mock.timers.tick(9);
+  progressing[0]();
+  while (progressing.length < 2) await new Promise(setImmediate);
+  t.mock.timers.tick(9);
+  progressing[1]();
+  await new Promise(setImmediate);
+  t.mock.timers.tick(10);
+  const wrapped = await reading;
+  assert.deepEqual([wrapped.sessions, wrapped.requests], [3, 3], "a source whose files make progress for longer than one stall window finishes");
+  assert.deepEqual(wrapped.coverage.map(({ source, status, sessions, requests }) => [source, status, sessions, requests]), [
+    ["progressing", "read", 2, 2],
+    ["stalled", "timed_out", 0, 0],
+    ["unavailable", "unavailable", 0, 0],
+    ["finished", "read", 1, 1],
+  ]);
+});
+
+test("a built-in history folder that cannot be listed is unavailable, never a complete empty source", async (t) => {
+  const home = await tempHome(t);
+  await mkdir(join(home, ".claude"), { recursive: true });
+  await writeFile(join(home, ".claude", "projects"), "not a directory");
+
+  const wrapped = await wrappedHome(home, 2026, { ...nothing, threads: 2 });
+  const claude = wrapped.coverage.find(({ source }) => source === "claude-code");
+  assert.deepEqual([claude.status, claude.sessions, claude.requests], ["unavailable", 0, 0]);
+});
+
+test("the exported mixed-harness fixture produces stable Claude Code and pi counts", async (t) => {
+  const home = await tempHome(t);
+  await writeMixedHarnessWrappedHome(home);
+  const wrapped = await wrappedHome(home, 2026, nothing);
+  assert.deepEqual(wrapped.harnesses.map(({ harness, sessions, requests }) => [harness, sessions, requests]).sort(), [
+    ["claude-agent", 1, 1],
+    ["pi", 1, 1],
+  ]);
 });
 
 test("the report holds no prompt, path or project, only numbers and names", async (t) => {

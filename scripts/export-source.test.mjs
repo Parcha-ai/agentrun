@@ -18,7 +18,7 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const pnpmLockReader = await readFile(new URL('./pnpm-lock.mjs', import.meta.url));
 const npmCommand = await readFile(new URL('./npm-command.mjs', import.meta.url));
 const publishedText = await Promise.all(['published-text.mjs', 'published-text.denylist', 'published-text.allowlist'].map(async (name) => [name, await readFile(new URL(`./${name}`, import.meta.url))]));
-const WORKSPACES = ['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'];
+const WORKSPACES = ['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'wrapped', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'];
 
 // The fixture's dependencies, written as pnpm writes them (JSON is YAML): `importers` maps a directory to its manifest's
 // dependency fields, `{ field: { name: version } }`, each resolved as written; `packages` maps `name@version` to its own
