@@ -190,7 +190,9 @@ jobs:
     needs: [gate, verify]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Two 20-minute waits for the launcher's pins, 40 for the older launchers, 20 for the verification, 5 for the read-back, and
+    # the uploads (scripts/release-cut-workflow.test.mjs).
+    timeout-minutes: 110
     environment: npm-release
     permissions:
       actions: read
@@ -358,6 +360,7 @@ jobs:
           mkdir -p .release/publish
           : > .release/publish/published
           : > .release/publish/refused
+          : > .release/publish/unlisted
           : > .release/publish/held
           # When npm accepted each upload, for the lag before npm listed it (scripts/release-listing-lag.mjs, in the verification).
           : > .release/publish/uploaded
@@ -435,8 +438,8 @@ jobs:
       # read count) it goes up only once npm serves its pins (--pins), so a pin that never comes leaves no launcher on npm that
       # names it. workflow-ui, refused from beta.581 for want of a trusted publisher, is not a pin, and the launcher waited for
       # serve before its upload anyway: its own listing, about 3 minutes, ran after serve's in beta.601 and beta.602. A tag moved
-      # later carries no README, so npm's page keeps the README of the last launcher uploaded as latest. Pins npm never serves hold its tag back, as a refused
-      # publish; a package npm refused above that it does not pin does not. Then it waits until every older release's launcher step has ended
+      # later carries no README, so npm's page keeps the README of the last launcher uploaded as latest. Pins npm never serves, after two waits,
+      # hold its tag back (unlisted, which fails the job as a refused publish does); a package npm refused above that it does not pin does not. Then it waits until every older release's launcher step has ended
       # (release-cut.mjs --wait-for-older-launchers): npm lists an upload minutes after accepting it, so only GitHub's steps can say
       # that an older launcher's tag is still to move, and an older launcher's move after this one would move latest back. The
       # holding tag goes once the move is made: nothing installs from it.
@@ -467,7 +470,7 @@ jobs:
               bash scripts/npm-publish-signed.sh ".release/packages/$archive" --ignore-scripts --access public --tag "$hold" --provenance --registry=https://registry.npmjs.org/ || return
               echo "$1 $(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" >> .release/publish/uploaded
             fi
-            node scripts/verify-published.mjs --package "$1" --pins --self || return
+            listed "$1" || return
             out="$(node scripts/release-cut.mjs --wait-for-older-launchers --tag "$(cat "$dir/tag")")" || return
             tag="${out%%$'\n'*}"
             if [ "$tag" != "$(cat "$dir/tag")" ]; then
@@ -482,6 +485,19 @@ jobs:
             npm dist-tag rm "${spec%@*}" "$hold" --registry=https://registry.npmjs.org/ || echo "::warning::The holding tag $hold stays on ${spec%@*}: npm did not remove it. Nothing installs from it."
             # The record a re-run reads back from this attempt's log (release-cut.mjs --earlier-launcher-tag): the tag it went out under.
             echo "The launcher $1 went out under $tag."
+          }
+          # The wait for the launcher and its pins, given a second budget when the first ends on registry visibility (verify-published
+          # exits 4): npm accepted every upload, and took longer than 20 minutes to list one (beta.1046: serve; beta.1053: computer;
+          # both listed before the verification below ended). A second timeout records the launcher in unlisted, not refused: it is
+          # on npm under the holding tag, and a re-run moves its tag once npm lists the rest.
+          listed() {
+            local status
+            node scripts/verify-published.mjs --package "$1" --pins --self && return 0 || status=$?
+            [ "$status" = 4 ] || return "$status"
+            echo "npm does not list every release package $1 needs after one wait; waiting once more."
+            node scripts/verify-published.mjs --package "$1" --pins --self && return 0 || status=$?
+            [ "$status" != 4 ] || echo "$1" >> .release/publish/unlisted
+            return "$status"
           }
           # npm leaves latest behind on a version it lists while a newer upload waits (serve: beta.617 through beta.623). With the launcher
           # on latest, each package this attempt published as latest moves there while npm's latest, read just before, is older; only warns.
@@ -505,7 +521,7 @@ jobs:
             if launch "$package" "$action" > ".release/publish-$package.log" 2>&1; then
               echo "$package" >> .release/publish/published
               [ "$(cat ".release/check/$package/tag")" = latest ] || { cat ".release/check/$package/note"; echo; } >> .release/publish/held
-            else
+            elif ! grep -qx "$package" .release/publish/unlisted; then
               echo "$package" >> .release/publish/refused
             fi
             cat ".release/publish-$package.log"
@@ -523,6 +539,7 @@ jobs:
           set -euo pipefail
           mapfile -t published < .release/publish/published
           mapfile -t refused < .release/publish/refused
+          mapfile -t unlisted < .release/publish/unlisted
           mapfile -t held_lines < <(grep -v '^$' .release/publish/held || true)
           # Each verification writes its own receipt (.release/published-<package>.json), so they run side by side.
           pids=()
@@ -576,9 +593,12 @@ jobs:
           # .release/listing-lag.json in the release's evidence. It only measures: a release it could not measure is a warning, never
           # a failed step.
           node scripts/release-listing-lag.mjs >> "$GITHUB_STEP_SUMMARY" || echo "::warning::npm's listing lag could not be measured."
+          # Said before the failures below, which end the step, and failing it after them.
+          [ "${#unlisted[@]}" -eq 0 ] || echo "registry visibility timeout: npm accepted ${unlisted[*]} but did not list every release package it needs within two waits, so its tag did not move (the launcher step names the versions); a re-run of this job moves it" >&2
           [ "${#refused[@]}" -eq 0 ] || { echo "npm refused publishing ${refused[*]}; every package published was verified" >&2; exit 1; }
           [ "${#bad[@]}" -eq 0 ] || { echo "a published package failed verification against the registry: ${bad[*]}" >&2; exit 1; }
           [ "${#behind[@]}" -eq 0 ] || { echo "npm's latest names an older version than ${behind[*]} published as latest" >&2; exit 1; }
+          [ "${#unlisted[@]}" -eq 0 ] || exit 1
       - name: Retain exact release archives and evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
