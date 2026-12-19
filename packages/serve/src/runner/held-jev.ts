@@ -36,8 +36,9 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
         if (ledger === "journal" && jevOperatorLimit(env) > 0) throw jevCeilingError(true);
         throw error;
       }
-      if (error.code === "operator_jev_ceiling" && error.retryable === true) {
-        throw Object.assign(new DecisionProviderError("operator_jev_ceiling", error.message, { unsent: true }), { retryable: true });
+      // An oversized ranking says nothing about the account's ability to pay for a smaller one.
+      if (error.code === "operator_jev_ceiling" && (rankTag !== undefined || error.retryable === true)) {
+        throw Object.assign(new DecisionProviderError("operator_jev_ceiling", error.message, { unsent: true }), { retryable: error.retryable === true });
       }
       throw refusal(error.code === "operator_jev_ceiling" ? error.message : "Operator Jev spend is unavailable.");
     });
