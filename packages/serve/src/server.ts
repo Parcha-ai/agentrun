@@ -1132,6 +1132,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  run is handed a GitHub installation token the launch hook's host gives for the run, in that command's environment
        *  alone. Only on a server with a launch hook, which its answer says (the capabilities route); false here. */
       github_operator: false as boolean,
+      /** A run's start and a message take `onepassword_token` (runonepassword/1, onepassword/run-token.ts): the run's own
+       *  1Password service account token, sealed with its launch and handed to each of its shell commands as
+       *  OP_SERVICE_ACCOUNT_TOKEN. */
+      run_onepassword: true,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_settings` (runtooldenies/1, run-tool-settings.ts): a deny
        *  per settings key for that run alone, read as if its definition denied each (an on-by-default tool it names is left
        *  out, with why; its gate refuses a named one's calls). The stored definition is never changed. The capabilities

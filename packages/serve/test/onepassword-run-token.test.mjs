@@ -1,0 +1,406 @@
+// A run's own 1Password service account token (onepassword_token, runonepassword/1, src/onepassword/run-token.ts): the
+// start's intake (taken off the body, sealed with the launch, refused by field without its value, outside the
+// Idempotency-Key's fingerprint); each shell command's environment (OP_SERVICE_ACCOUNT_TOKEN, set last, none under a bash
+// policy, a pane's commands too, cut from what the pane is shown); the claim's 1Password lease, which reads with the
+// run's token over the runner's own; and end to end in Mode 2 with a runner apart, in its process and in a run's own:
+// the command gets the run's token while the runner's environment sets another, and nothing the run kept (its timeline,
+// every store row, the disk) holds the token, its base64 or its hex. Every token here is made at random.
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { after, test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { agent, client, FAUX, follow, launchOf, serve, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { archilControlFetch } from "./archil-control-fake.mjs";
+import { onePasswordFixture } from "./fixtures/onepassword.mjs";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { realProcesses } from "./workspace-fake-processes.mjs";
+
+const { localWorkspace } = await import("../dist/workspace/index.js");
+const { answerText } = await import("../dist/workspace/executors.js");
+const { runHands } = await import("../dist/workspace/run-tools.js");
+const { withRunToken, openRunOnePassword } = await import("../dist/onepassword/run-token.js");
+const { operatorGithubTokens } = await import("../dist/runner/operator-github.js");
+const { VaultLease, NO_RUN_TOKEN } = await import("../dist/onepassword/lease.js");
+const { API_ONLY_MCP_ORIGINS_KEY } = await import("../dist/mcp-api-only-origins.js");
+const { fakeMaker } = await import("../dist/onepassword/fake.js");
+const { openRunLaunch, sealRunLaunch } = await import("../dist/store/seal.js");
+const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
+const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
+const { saveArchilSettings } = await import("../dist/archil-settings.js");
+
+const token = () => `ops_${randomBytes(48).toString("base64url")}`;
+const sha = (text) => createHash("sha256").update(text).digest("hex");
+/** The token and the encoded forms a command could print it in. */
+const forms = (value) => [value, Buffer.from(value).toString("base64"), Buffer.from(value).toString("base64url"), Buffer.from(value).toString("hex")];
+
+const dirs = [];
+after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
+function scratchDir(prefix = "agentrun-run-op-") {
+  const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), prefix)));
+  dirs.push(dir);
+  return dir;
+}
+/** Every file under `root`, read as latin1. */
+function filesUnder(root) {
+  const out = [];
+  for (const name of readdirSync(root)) {
+    const path = join(root, name);
+    if (statSync(path).isDirectory()) out.push(...filesUnder(path));
+    else out.push([path, readFileSync(path).toString("latin1")]);
+  }
+  return out;
+}
+const bash = async (hands, command) => answerText(await hands.executors.bash({ command }, {}));
+const PRINT = 'echo "op=$(printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | sha256sum | cut -c1-64) gh=${GH_TOKEN:-none}"';
+
+test("the start takes onepassword_token off the body: sealed with the launch, in no read, refused by field without its value, and outside the key's fingerprint", { timeout: 120_000 }, async (t) => {
+  const sealKey = randomBytes(32);
+  withEnv(t, { AGENTRUN_SEAL_KEY: sealKey.toString("base64") }, ["OP_SERVICE_ACCOUNT_TOKEN"]);
+  const server = await serve(t, { runner: false });
+  assert.equal((await server.api("GET", "/capabilities")).body.features.run_onepassword, true);
+  assert.equal((await server.api("POST", "/agents", agent("builder", { harness: "pi" }))).status, 201);
+  for (const wrong of ["x7Kq2v", "has a space in it, so no header", 42, { token: "x" }]) {
+    const refused = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: wrong });
+    assert.equal(refused.status, 422, JSON.stringify(refused.body));
+    assert.deepEqual(refused.body.error.fields.map((field) => field.field), ["onepassword_token"]);
+    if (typeof wrong === "string") assert.ok(!JSON.stringify(refused.body).includes(wrong), "the refusal never shows the value");
+  }
+  const first = token();
+  const key = { "idempotency-key": "run-op-1" };
+  const started = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: first }, key);
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  const view = await server.api("GET", `/runs/${runId}`);
+  for (const one of [started.body, view.body, launchOf(server.data, runId)]) assert.ok(!JSON.stringify(one).includes(first), "no read holds it");
+  const store = await openSqliteStore({ dataDir: server.data, role: "runner" });
+  t.after(() => store.close());
+  assert.equal(openRunLaunch(sealKey, runId, (await store.runs.launch(runId)).sealed)?.onepassword, first, "sealed with the run's launch");
+  assert.equal(await openRunOnePassword({ runs: store.runs, sealKey }, runId), first);
+  // Another token under the same key is the same request: the token is no part of its fingerprint.
+  const again = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: token() }, key);
+  assert.equal(again.body.run_id, runId);
+  // A run started without it carries none.
+  const plain = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" } });
+  assert.equal(await openRunOnePassword({ runs: store.runs, sealKey }, plain.body.run_id), undefined);
+});
+
+test("withRunToken: each command gets the run's token last, over GitHub's variables and any OP_SERVICE_ACCOUNT_TOKEN it had; no token, the inner environment as it is", async () => {
+  const run = token();
+  const github = operatorGithubTokens({ ask: async () => ({ token: "not-a-secret-github-token-0001", expiresAt: Date.now() + 3_600_000 }), hold: () => {} });
+  const env = await withRunToken(github.commandEnv, run)({ OP_SERVICE_ACCOUNT_TOKEN: "an-install-token-not-this-runs", PATH: "/bin" });
+  assert.equal(env.OP_SERVICE_ACCOUNT_TOKEN, run);
+  assert.equal(env.GH_TOKEN, "not-a-secret-github-token-0001");
+  assert.equal(env.PATH, "/bin");
+  assert.equal((await withRunToken(undefined, run)({}))?.OP_SERVICE_ACCOUNT_TOKEN, run);
+  assert.equal(withRunToken(github.commandEnv, undefined), github.commandEnv);
+  assert.equal(withRunToken(undefined, undefined), undefined);
+});
+
+test("the bash tool and a computer's process get the token in each command's environment, the disk holds none of it, and a bash policy hands it to none", async () => {
+  const run = token();
+  const redact = heldRedactor(secretRedactor([]));
+  redact.carry("run_1", [run]);
+  const root = join(scratchDir(), "work");
+  mkdirSync(root);
+  const local = await runHands(localWorkspace(root), undefined, { mode: 2, noExec: undefined, context: ctx, commandEnv: withRunToken(undefined, run) });
+  // A command uses the token as the 1Password CLI does (read from the environment), and prints it raw and encoded.
+  const out = await bash(local, `${PRINT}; printf %s "$OP_SERVICE_ACCOUNT_TOKEN"; echo; printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | base64 -w0; echo; printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | od -An -tx1 | tr -d ' \\n'`);
+  assert.match(out, new RegExp(`op=${sha(run)} gh=none`), out);
+  const cut = redact.carried("run_1")(out);
+  for (const form of forms(run)) assert.ok(!cut.includes(form), `the run's cut leaves a form of the token: ${cut}`);
+  for (const [path, text] of filesUnder(root)) for (const form of forms(run)) assert.ok(!text.includes(form), `${path} holds the token`);
+  const computer = { kind: "sandbox", computer: realProcesses(fakeComputer(root), root), check: { readBackOf } };
+  const boxed = await runHands(localWorkspace(root), computer, { mode: 1, noExec: undefined, context: ctx, commandEnv: withRunToken(undefined, run) });
+  assert.match(await bash(boxed, PRINT), new RegExp(`op=${sha(run)}`));
+  const policed = await runHands(localWorkspace(root), computer, { mode: 1, noExec: undefined, context: ctx, commandEnv: withRunToken(undefined, run), bashPolicy: "read-only" });
+  assert.match(await bash(policed, PRINT), new RegExp(`op=${sha("")}`), "a read-only shell is handed no token");
+  for (const [path, text] of filesUnder(root)) for (const form of forms(run)) assert.ok(!text.includes(form), `${path} holds the token`);
+});
+
+test("a pane's tool bridge: each command gets the run's token, and what the CLI is shown is cut of it", async (t) => {
+  const { startPaneBridge } = await import("../dist/runner/pane-bridge.js");
+  const { runInBox } = await import("../dist/runner/pane-sh.js");
+  const { sharedBox } = await import("../dist/runner/codex-attach.js");
+  const { activityClock } = await import("../dist/runner/activity-clock.js");
+  const run = token();
+  const root = scratchDir("pane-bridge-run-op-");
+  const dir = scratchDir("pane-bridge-run-op-private-");
+  const computer = realProcesses(fakeComputer(root), root);
+  const clock = activityClock();
+  const box = sharedBox(async () => ({ client: computer.client, release: async () => undefined }), 60_000, clock);
+  const bridge = await startPaneBridge({ box, dir, clock, github: { commandEnv: withRunToken(undefined, run), shown: () => [run] } });
+  t.after(async () => (await bridge.close(), await box.drop("the test's end")));
+  const out = [];
+  const code = await runInBox(`${PRINT}; printf %s "$OP_SERVICE_ACCOUNT_TOKEN"`, bridge.env, (data) => out.push(data), () => undefined, new AbortController().signal);
+  const text = Buffer.concat(out).toString("utf8");
+  assert.equal(code, 0, text);
+  assert.match(text, new RegExp(`op=${sha(run)}`), text);
+  assert.ok(!text.includes(run), `the CLI is shown no token: ${text}`);
+  for (const [path, body] of [...filesUnder(root), ...filesUnder(dir)]) assert.ok(!body.includes(run), `${path} holds the token`);
+});
+
+test("the claim opens the run's token and carries it into the run's redactor before it hands it on; a run that carries none, or a launch that does not open, hands none", async () => {
+  const { claimOnePasswordToken } = await import("../dist/runner/claim-secrets.js");
+  const sealKey = randomBytes(32);
+  const run = token();
+  const events = [];
+  const runs = { launch: async (id) => (events.push(["read", id]), { sealed: sealRunLaunch(sealKey, id, { onepassword: run }) }) };
+  const got = await claimOnePasswordToken({ store: { runs }, sealKey }, "run_1", (values) => events.push(["carry", ...values]));
+  events.push(["handed", got]);
+  assert.deepEqual(events, [["read", "run_1"], ["carry", run], ["handed", run]]);
+  const redact = heldRedactor(secretRedactor([]));
+  await claimOnePasswordToken({ store: { runs }, sealKey }, "run_2", (values) => redact.carry("run_2", values));
+  const printed = `raw=${run} b64=${Buffer.from(run).toString("base64")} hex=${Buffer.from(run).toString("hex")}`;
+  for (const form of forms(run)) assert.ok(!redact.carried("run_2")(printed).includes(form), "the run's cut holds it from its claim, raw and encoded");
+  const carried = [];
+  assert.equal(await claimOnePasswordToken({ store: { runs: { launch: async () => ({ sealed: null }) } }, sealKey }, "run_3", (values) => carried.push(...values)), undefined);
+  await assert.rejects(claimOnePasswordToken({ store: { runs }, sealKey: randomBytes(32) }, "run_4", (values) => carried.push(...values)), /do not open/);
+  assert.deepEqual(carried, []);
+});
+
+/** A lease over the fake 1Password whose fixture knows the workspace's token (fx.token: Panes and Shared) and an
+ *  install's (`install`: Ops alone), the runner's environment setting the install's, and run_1's launch as `sealed`. */
+async function leaseWithRun(t, sealed, sealKey) {
+  const fx = onePasswordFixture(scratchDir("run-op-lease-"));
+  const install = token();
+  fx.edit((fixture) => (fixture.tokens[install] = { vaults: ["Ops"], environments: [] }));
+  const store = { sealedKeys: { get: async () => undefined }, runs: { launch: async () => ({ sealed: sealed(fx.token) }) } };
+  return { fx, install, lease: new VaultLease({ store, sealKey, env: { OP_SERVICE_ACCOUNT_TOKEN: install }, runId: "run_1", maker: fakeMaker(fx.path) }) };
+}
+
+test("the claim's lease reads with the run's own token, never the runner's OP_SERVICE_ACCOUNT_TOKEN; a launch that does not open refuses, never falling back to it", async (t) => {
+  const sealKey = randomBytes(32);
+  const own = await leaseWithRun(t, (ws) => sealRunLaunch(sealKey, "run_1", { onepassword: ws }), sealKey);
+  const granted = await own.lease.grant(["op://Panes/Linear/credential", "op://Ops/Deploy Host/credential"]);
+  assert.equal(granted.get("op://Panes/Linear/credential").value, own.fx.values.linear, "read with the workspace's token");
+  assert.ok("refused" in granted.get("op://Ops/Deploy Host/credential"), "the install's vault is not the workspace's");
+  // Sealed under another key: the lease refuses everything, and reads nothing with the runner's token.
+  const other = await leaseWithRun(t, (ws) => sealRunLaunch(randomBytes(32), "run_1", { onepassword: ws }), sealKey);
+  const refused = await other.lease.grant(["op://Ops/Deploy Host/credential"]);
+  assert.ok("refused" in refused.get("op://Ops/Deploy Host/credential"), JSON.stringify([...refused]));
+  // A run that carries none reads with the runner's own, as before.
+  const none = await leaseWithRun(t, () => null, sealKey);
+  assert.equal((await none.lease.grant(["op://Ops/Deploy Host/credential"])).get("op://Ops/Deploy Host/credential").value, none.fx.values.ops);
+});
+
+/** A store's settings as an API-only server holds them for its runners (holdApiOnlyMcpOrigins), or a self-hosted one's. */
+const settingsOf = (apiOnly) => ({ get: async (key) => (apiOnly && key === API_ONLY_MCP_ORIGINS_KEY ? { origins: [] } : undefined) });
+
+test("on a server that hosts many workspaces (API-only), a run with no token of its own reads no 1Password: never with the runner's OP_SERVICE_ACCOUNT_TOKEN, and its commands get none", async (t) => {
+  const sealKey = randomBytes(32);
+  const hosted = await leaseWithRun(t, () => null, sealKey);
+  const lease = new VaultLease({ store: { sealedKeys: { get: async () => "sealed" }, runs: { launch: async () => ({ sealed: null }) }, settings: settingsOf(true) }, sealKey, env: { OP_SERVICE_ACCOUNT_TOKEN: hosted.install }, runId: "run_1", maker: fakeMaker(hosted.fx.path) });
+  const granted = await lease.grant(["op://Ops/Deploy Host/credential", "op://Panes/Linear/credential"]);
+  assert.deepEqual([...granted.values()], [{ refused: NO_RUN_TOKEN }, { refused: NO_RUN_TOKEN }], "neither the runner's token nor a saved one is read");
+  // A settings read that fails is taken as hosting many: still nothing read with the runner's token.
+  const unread = new VaultLease({ store: { sealedKeys: { get: async () => undefined }, settings: { get: async () => { throw new Error("store down"); } } }, sealKey, env: { OP_SERVICE_ACCOUNT_TOKEN: hosted.install }, runId: "run_1", maker: fakeMaker(hosted.fx.path) });
+  assert.deepEqual((await unread.grant(["op://Ops/Deploy Host/credential"])).get("op://Ops/Deploy Host/credential"), { refused: NO_RUN_TOKEN });
+  // The run's own token still reads there.
+  const own = new VaultLease({ store: { sealedKeys: { get: async () => undefined }, runs: { launch: async () => ({ sealed: sealRunLaunch(sealKey, "run_1", { onepassword: hosted.fx.token }) }) }, settings: settingsOf(true) }, sealKey, env: { OP_SERVICE_ACCOUNT_TOKEN: hosted.install }, runId: "run_1", maker: fakeMaker(hosted.fx.path) });
+  assert.equal((await own.grant(["op://Panes/Linear/credential"])).get("op://Panes/Linear/credential").value, hosted.fx.values.linear);
+  // Its commands: with the runner's environment setting the install's token, a run handed none gets none.
+  const prior = process.env.OP_SERVICE_ACCOUNT_TOKEN;
+  process.env.OP_SERVICE_ACCOUNT_TOKEN = hosted.install;
+  t.after(() => (prior === undefined ? delete process.env.OP_SERVICE_ACCOUNT_TOKEN : (process.env.OP_SERVICE_ACCOUNT_TOKEN = prior)));
+  const root = join(scratchDir(), "work");
+  mkdirSync(root);
+  const hands = await runHands(localWorkspace(root), undefined, { mode: 2, noExec: undefined, context: ctx, commandEnv: withRunToken(undefined, undefined) });
+  assert.match(await bash(hands, 'echo "op=${OP_SERVICE_ACCOUNT_TOKEN:-none}"'), /op=none/);
+});
+
+test("a self-hosted server (not API-only) keeps its own token for a run that carries none, as on a laptop", async (t) => {
+  const sealKey = randomBytes(32);
+  const base = await leaseWithRun(t, () => null, sealKey);
+  const lease = new VaultLease({ store: { sealedKeys: { get: async () => undefined }, runs: { launch: async () => ({ sealed: null }) }, settings: settingsOf(false) }, sealKey, env: { OP_SERVICE_ACCOUNT_TOKEN: base.install }, runId: "run_1", maker: fakeMaker(base.fx.path) });
+  assert.equal((await lease.grant(["op://Ops/Deploy Host/credential"])).get("op://Ops/Deploy Host/credential").value, base.fx.values.ops);
+});
+
+/** A maker over the fake 1Password that records the token each reader is made with. */
+function spyMaker(path) {
+  const made = [];
+  const inner = fakeMaker(path);
+  return { made, maker: async (tokenIn, ...rest) => (made.push(tokenIn), inner(tokenIn, ...rest)) };
+}
+
+test("on a server that hosts many workspaces, no reader is ever made with the runner's token: a held or unreadable setting, asked again, and a run's token that does not open", async () => {
+  const fx = onePasswordFixture(scratchDir("run-op-spy-"));
+  const install = token();
+  fx.edit((fixture) => (fixture.tokens[install] = { vaults: ["Ops"], environments: [] }));
+  const sealKey = randomBytes(32);
+  const ref = "op://Ops/Deploy Host/credential";
+  for (const settings of [settingsOf(true), { get: async () => { throw new Error("store down"); } }, { get: () => Promise.reject(new Error("timeout")) }]) {
+    const spy = spyMaker(fx.path);
+    const lease = new VaultLease({ store: { sealedKeys: { get: async () => "sealed" }, runs: { launch: async () => ({ sealed: null }) }, settings }, sealKey, env: { OP_SERVICE_ACCOUNT_TOKEN: install }, runId: "run_1", maker: spy.maker });
+    for (let ask = 0; ask < 2; ask++) assert.deepEqual((await lease.grant([ref])).get(ref), { refused: NO_RUN_TOKEN });
+    assert.deepEqual(spy.made, [], "no reader made at all");
+  }
+  // A run whose sealed token does not open under the runner's key: refused, and still no reader with the runner's token.
+  const spy = spyMaker(fx.path);
+  const broken = new VaultLease({ store: { sealedKeys: { get: async () => undefined }, runs: { launch: async () => ({ sealed: sealRunLaunch(randomBytes(32), "run_1", { onepassword: fx.token }) }) }, settings: settingsOf(true) }, sealKey, env: { OP_SERVICE_ACCOUNT_TOKEN: install }, runId: "run_1", maker: spy.maker });
+  assert.ok("refused" in (await broken.grant([ref])).get(ref));
+  assert.ok(!spy.made.includes(install));
+});
+
+test("on a server that hosts many workspaces, listing a saved MCP server never resolves its header's 1Password reference with the runner's token, and the server is never asked; self-hosted, it is", { timeout: 60_000 }, async (t) => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const { registryListing } = await import("../dist/mcp-pin-first.js");
+  const { sealMcpCredential } = await import("../dist/store/index.js");
+  const fx = onePasswordFixture(scratchDir("run-op-listing-"));
+  const key = randomBytes(32);
+  const { store } = await storeOn(t);
+  const fake = await startFakeMcp({ token: fx.values.github });
+  t.after(() => fake.close());
+  await store.mcp.put({ name: "echo", url: fake.url, auth: "headers", tools: [], sealed: sealMcpCredential(key, "echo", { type: "headers", headers: { authorization: "Bearer op://Panes/GitHub Token/password" } }, fake.url) });
+  await store.settings.put(API_ONLY_MCP_ORIGINS_KEY, { origins: [new URL(fake.url).origin] });
+  const runnerEnv = { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path };
+  const listed = () => fake.log.filter((entry) => entry.method === "tools/list").length;
+  await assert.rejects(registryListing(store, key, { loopback: true, vault: runnerEnv })("echo", []), /authorization/i);
+  assert.equal(listed(), 0, "never listed with a value the runner's token read");
+  await store.settings.remove(API_ONLY_MCP_ORIGINS_KEY);
+  await registryListing(store, key, { loopback: true, vault: runnerEnv })("echo", []);
+  assert.equal(listed(), 1, "listed with the runner's token once self-hosted");
+});
+
+test("the run's redactor, carried the token at its claim, cuts it raw, base64, base64url, hex in both cases, percent-encoded and JSON-escaped", () => {
+  // Every base64 symbol in it, so its percent-encoded and JSON forms differ from it.
+  const run = `ops_${randomBytes(48).toString("base64")}+/="x`;
+  const encoded = [...forms(run), Buffer.from(run).toString("hex").toUpperCase(), encodeURIComponent(run), encodeURI(run), JSON.stringify(run).slice(1, -1)];
+  assert.ok(new Set(encoded).size === encoded.length, "each form differs");
+  const redact = heldRedactor(secretRedactor([]));
+  redact.carry("run_1", [run]);
+  const cut = redact.carried("run_1")(encoded.map((form, i) => `f${i}=${form}`).join("\n"));
+  for (const form of encoded) assert.ok(!cut.includes(form), `a form survives: ${form.slice(0, 12)}`);
+});
+
+test("the claim carries the token into the run's redactor before it hands it on: a carry that fails hands nothing", async () => {
+  const { claimOnePasswordToken } = await import("../dist/runner/claim-secrets.js");
+  const sealKey = randomBytes(32);
+  const runs = { launch: async (id) => ({ sealed: sealRunLaunch(sealKey, id, { onepassword: token() }) }) };
+  // A carry that failed later, after the token was handed, would reach the process as an uncaught error: held here as one.
+  const late = [];
+  const held = process.listeners("uncaughtException");
+  process.removeAllListeners("uncaughtException");
+  process.on("uncaughtException", (error) => late.push(error));
+  try {
+    await assert.rejects(claimOnePasswordToken({ store: { runs }, sealKey }, "run_1", () => { throw new Error("the redactor refused"); }), /the redactor refused/);
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    process.removeAllListeners("uncaughtException");
+    for (const listener of held) process.on("uncaughtException", listener);
+  }
+  assert.deepEqual(late, [], "the carry ran before the claim answered");
+});
+
+test("a message's token replaces the run's from its next claim, the one it replaced kept sealed only to be cut; a message with none keeps the run's", { timeout: 60_000 }, async (t) => {
+  const { launchSecrets } = await import("../dist/runner/store-secrets.js");
+  const sealKey = randomBytes(32);
+  withEnv(t, { AGENTRUN_SEAL_KEY: sealKey.toString("base64") }, ["OP_SERVICE_ACCOUNT_TOKEN"]);
+  const server = await serve(t, { runner: false });
+  assert.equal((await server.api("POST", "/agents", agent("builder", { harness: "pi" }))).status, 201);
+  const first = token();
+  const started = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: first });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  const store = await openSqliteStore({ dataDir: server.data, role: "runner" });
+  t.after(() => store.close());
+  const sealed = async () => (await store.runs.launch(runId)).sealed;
+  const second = token();
+  const replaced = await server.api("POST", `/runs/${runId}/messages`, { content: "again", onepassword_token: second });
+  assert.equal(replaced.status, 202, JSON.stringify(replaced.body));
+  assert.ok(!JSON.stringify(replaced.body).includes(second), "the answer holds no token");
+  const after = openRunLaunch(sealKey, runId, await sealed());
+  assert.equal(after?.onepassword, second, "the message's token is the run's now");
+  assert.deepEqual(after?.retired, [first], "the one it replaced is kept to be cut");
+  // What a served read of the run cuts: the launch's values, the live token and the one it replaced.
+  const cut = launchSecrets(JSON.stringify(after));
+  assert.ok(cut.includes(second) && cut.includes(first), "both are cut from what the run is read as");
+  const none = await server.api("POST", `/runs/${runId}/messages`, { content: "and again" });
+  assert.equal(none.status, 202, JSON.stringify(none.body));
+  assert.equal(openRunLaunch(sealKey, runId, await sealed())?.onepassword, second, "a message with none keeps the run's");
+});
+
+const REGION = "aws-us-east-1";
+const UNSET = ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_UPLOAD_RETENTION"];
+const FAUX_CALLS = new URL("./fixtures/faux-email-each.mjs", import.meta.url).pathname;
+
+for (const [name, childRuns] of [["in the runner's process", undefined], ["in a run's own process", {}]]) {
+  test(`Mode 2, runner apart, ${name}: the bash command gets the run's token while the runner sets another; the timeline, every store row and the disk hold none of it, raw or encoded`, { timeout: 180_000 }, async (t) => {
+    const install = token();
+    withEnv(t, { ARCHIL_API_KEY: "fake-test-key-archil-run-op-01", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), OP_SERVICE_ACCOUNT_TOKEN: install }, ["ARCHIL_API_KEY", ...UNSET]);
+    const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-op-split-"));
+    const data = join(dir, "server");
+    const runnerData = join(dir, "runner");
+    mkdirSync(runnerData);
+    const disks = new Map();
+    const diskOf = ({ disk: id }) => {
+      if (!disks.has(id)) disks.set(id, Object.assign(new FakeArchilDisk(), { id }));
+      return disks.get(id);
+    };
+    const control = archilControlFetch({ region: REGION });
+    const archilControl = { baseUrl: control.baseUrl, fetch: control.fetch };
+    const server = await startServe({ data, port: 0, faux: FAUX_CALLS, runnerApart: true, mcpLoopback: true, drainTimeout: "5s", archilControl: { ...archilControl, makeDisk: diskOf } });
+    const store = await openSqliteStore({ dataDir: data, role: "runner" });
+    let runner;
+    t.after(async () => {
+      await runner?.();
+      await store.close().catch(() => {});
+      await server.close();
+      await writableTree(dir).then(() => rm(dir, { recursive: true, force: true }));
+    });
+    await saveArchilSettings(store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+    runner = await startInProcessRunner(data, { faux: FAUX_CALLS, mcpOwn: server.own, ownData: runnerData, archil: { makeDisk: diskOf, control: archilControl }, ...(childRuns ? { childRuns } : {}) });
+    const api = client(server.baseUrl, server.token);
+    assert.equal((await api("PUT", "/settings/tools", { bash: { permission: "allow" } })).status, 200);
+    assert.equal((await whenFree(() => api("POST", "/agents", agent("builder", { harness: "pi", tools: ["bash"] })))).status, 201);
+    const run = token();
+    const command = `${PRINT}; echo "raw=$OP_SERVICE_ACCOUNT_TOKEN"; echo "b64=$(printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | base64 -w0)"; echo "hex=$(printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | od -An -tx1 | tr -d ' \\n')"`;
+    const calls = [["bash", { command }]];
+    const started = await whenFree(() => api("POST", "/agents/builder/runs", { input: { content: `Email calls: ${JSON.stringify(calls)}` }, onepassword_token: run }));
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    const runId = started.body.run_id;
+    const { rows } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 120_000 });
+    const view = (await api("GET", `/runs/${runId}`)).body;
+    assert.equal(view.status, "completed", JSON.stringify(view));
+    const final = view.result?.final_answer ?? "";
+    assert.match(final, new RegExp(`op=${sha(run)}`), `the command ran with the run's token: ${final}`);
+    assert.ok(!final.includes(sha(install)), "never the runner's");
+    assert.match(final, /raw=\S/, final);
+    for (const form of forms(run)) {
+      assert.ok(!final.includes(form), "the model was never handed the token, raw or encoded");
+      assert.ok(!JSON.stringify(rows).includes(form), "the timeline");
+    }
+    const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true, timeout: 5_000 });
+    try {
+      for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()) {
+        for (const row of db.prepare(`SELECT * FROM "${name}"`).all()) {
+          const text = Object.values(row).map((value) => (value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : String(value))).join("\n");
+          for (const form of forms(run)) assert.ok(!text.includes(form), `a row of ${name} holds the token`);
+        }
+      }
+    } finally {
+      db.close();
+    }
+    for (const disk of disks.values()) for (const [key, bytes] of disk.files) for (const form of forms(run)) assert.ok(!Buffer.from(bytes).toString("latin1").includes(form), `${key} holds the token`);
+    for (const [path, text] of [...filesUnder(data), ...filesUnder(runnerData)]) for (const form of forms(run)) assert.ok(!text.includes(form), `${path} holds the token`);
+    // Its end erased the launch's secrets: nothing opens the token any more.
+    assert.equal((await store.runs.launch(runId)).sealed, null);
+    // A follow-up message that opens the ended run again hands it a token afresh: the reopened turn's command gets it,
+    // the runner's own still never, and its end erases it again.
+    const again = token();
+    const reopenCalls = [["bash", { command: PRINT }]];
+    const continued = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: `Email calls: ${JSON.stringify(reopenCalls)}`, onepassword_token: again }));
+    assert.ok(continued.status < 300, JSON.stringify(continued.body));
+    const reopened = await follow(api, runId, ["completed", "failed"], { deadlineMs: 120_000, done: (seen) => JSON.stringify(seen).includes(`op=${sha(again)}`) });
+    assert.ok(!JSON.stringify(reopened.rows).includes(`op=${sha(install)}`), "never the runner's");
+    for (const form of forms(again)) assert.ok(!JSON.stringify(reopened.rows).includes(form), "the reopened turn's timeline");
+    assert.equal((await store.runs.launch(runId)).sealed, null);
+  });
+}

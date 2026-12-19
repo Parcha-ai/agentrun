@@ -53,13 +53,14 @@ test("the Dockerfile's one build step is install.sh, with the helper beside it, 
   assert.deepEqual(INSTRUCTIONS.slice(1), [
     `COPY install.sh ${STAGE}/install.sh`,
     `COPY agentrun-archil ${STAGE}/agentrun-archil`,
+    `COPY op ${STAGE}/op`,
     `RUN sh ${STAGE}/install.sh && rm -rf ${STAGE}`,
     "USER root",
     CMD,
   ]);
   const { RECIPE } = await import("../box/recipe.mjs");
-  assert.deepEqual([...RECIPE], ["Dockerfile", "install.sh", "agentrun-archil"], "a change to install.sh is a new image");
-  assert.ok(read("build-daytona.py").includes('for name in ("Dockerfile", "install.sh", "agentrun-archil")'), "and a new Daytona snapshot");
+  assert.deepEqual([...RECIPE], ["Dockerfile", "install.sh", "agentrun-archil", "op"], "a change to install.sh is a new image");
+  assert.ok(read("build-daytona.py").includes('for name in ("Dockerfile", "install.sh", "agentrun-archil", "op")'), "and a new Daytona snapshot");
 });
 
 test("install.sh is POSIX shell that stops at the first failure, runs its steps in the Dockerfile's old order, and is safe to run twice: each step checks what it makes first", () => {
@@ -198,7 +199,7 @@ test("each build names what it made, and the Daytona snapshot's name covers ever
   assert.ok(daytona.includes('print(f"snapshot={name}")'));
   assert.ok(modal.includes('print(f"image={image.object_id}")'));
   const copied = INSTRUCTIONS.filter((line) => line.startsWith("COPY ")).map((line) => line.split(/\s+/)[1]);
-  assert.deepEqual(copied, ["install.sh", "agentrun-archil"]);
+  assert.deepEqual(copied, ["install.sh", "agentrun-archil", "op"]);
   const hashed = daytona.match(/for name in \(([^)]*)\)/)?.[1].split(",").map((name) => name.trim().replace(/^"|"$/g, "")).filter(Boolean);
   assert.deepEqual(hashed?.sort(), ["Dockerfile", ...copied].sort());
   // Daytona runs a snapshot's entrypoint, never the image's CMD: the snapshot names the CMD, under a name no snapshot
@@ -288,7 +289,7 @@ test("build-e2b.mjs --image --public builds from the image, makes the template p
   // A copy of box/ beside a fake e2b package, which the script finds by its name, as it finds the root's.
   const dir = mkdtempSync(join(tmpdir(), "box-e2b-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const name of ["Dockerfile", "install.sh", "agentrun-archil", "build-e2b.mjs", "recipe.mjs"]) copyFileSync(box(name), join(dir, name));
+  for (const name of ["Dockerfile", "install.sh", "agentrun-archil", "op", "build-e2b.mjs", "recipe.mjs"]) copyFileSync(box(name), join(dir, name));
   mkdirSync(join(dir, "node_modules", "e2b"), { recursive: true });
   writeFileSync(join(dir, "node_modules", "e2b", "package.json"), JSON.stringify({ name: "e2b", type: "module", exports: "./index.js" }));
   writeFileSync(join(dir, "node_modules", "e2b", "index.js"), FAKE_E2B);
@@ -362,11 +363,11 @@ const KEY_MATERIAL = [
 
 test("a build's context is box/, the files the npm package ships there, and the image takes install.sh and the helper alone from it", () => {
   const copied = INSTRUCTIONS.filter((line) => /^(COPY|ADD) /.test(line)).map((line) => line.split(/\s+/).slice(1, -1));
-  assert.deepEqual(copied, [["install.sh"], ["agentrun-archil"]], "a COPY of the build and one of the helper, with no flags (no --from, no remote ADD)");
+  assert.deepEqual(copied, [["install.sh"], ["agentrun-archil"], ["op"]], "a COPY of the build, one of the helper and one of the 1Password CLI's shim, with no flags (no --from, no remote ADD)");
   // No .dockerignore: everything here is public already (the package ships box/ whole), and the image copies install.sh
   // and the helper alone. A new file here is read for what it is before this list takes it.
   // The dev box image's recipe is dev/, its own build context (test/box-dev-recipe.test.mjs).
-  assert.deepEqual(BOX_FILES.sort(), ["Dockerfile", "README.md", "agentrun-archil", "build-daytona.py", "build-e2b.mjs", "build-modal.py", "dev/Dockerfile", "dev/agentrun-dev-services", "dev/install-dev.sh", "dev/licenses.json", "dev/op", "install.sh", "recipe.d.mts", "recipe.mjs"]);
+  assert.deepEqual(BOX_FILES.sort(), ["Dockerfile", "README.md", "agentrun-archil", "build-daytona.py", "build-e2b.mjs", "build-modal.py", "dev/Dockerfile", "dev/agentrun-dev-services", "dev/install-dev.sh", "dev/licenses.json", "install.sh", "op", "recipe.d.mts", "recipe.mjs"]);
 });
 
 test("box/ holds no file named like a key or a credential and no key material, and the Dockerfile takes no secret", () => {
@@ -482,10 +483,10 @@ test("the desktop step installs and checks every app the linux-desktop suite ope
   }
 });
 
-test("the default box recipe's hash is 864aa1f79834: a recipe change is a box bump, a new image and snapshot of that name", async () => {
+test("the default box recipe's hash is 5679979380c2: a recipe change is a box bump, a new image and snapshot of that name", async () => {
   // Another image (media/, documents/) is a recipe of its own; nothing it adds moves this one. A change here names a new
   // ghcr.io/parcha-ai/agentrun-box:<hash> (the release's box job publishes it), a new Daytona snapshot
   // agentrun-box-<hash> (box/build-daytona.py) for AGENTRUN_DAYTONA_SNAPSHOT, and relays/cloudflare/wrangler.json's image.
   const { recipeHash } = await import("../box/recipe.mjs");
-  assert.equal(recipeHash(), "864aa1f79834");
+  assert.equal(recipeHash(), "5679979380c2");
 });

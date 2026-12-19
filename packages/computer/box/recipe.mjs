@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Every file the image is made of: the Dockerfile and what it copies. */
-export const RECIPE = ["Dockerfile", "install.sh", "agentrun-archil"];
+export const RECIPE = ["Dockerfile", "install.sh", "agentrun-archil", "op"];
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -25,7 +25,7 @@ export function recipeHash(dir = here) {
 }
 
 /** Every file the dev image is made of (dev/Dockerfile and what it copies), from this folder. */
-export const DEV_RECIPE = ["dev/Dockerfile", "dev/install-dev.sh", "dev/agentrun-dev-services", "dev/op"];
+export const DEV_RECIPE = ["dev/Dockerfile", "dev/install-dev.sh", "dev/agentrun-dev-services"];
 
 /**
  * The dev image's hash, read from dir: 12 hex of the sha256 of the box recipe's hash (the box image the dev image is
