@@ -135,14 +135,16 @@ async function agentsOf(cli, target, io, { archived = false } = {}) {
 const harnessOf = (agent) => (typeof agent?.definition?.harness === "string" ? agent.definition.harness : "pi");
 
 /** Why agent `id` (its `definition`) is no agent for `agentrun codex`, in words, else undefined: it runs another harness,
- *  or its computer is no sandbox (its definition's computer, else its place's), where the TUI's every command runs. A
- *  definition that names neither takes the server's default place, which this does not judge. */
+ *  or it has no sandbox, where the TUI's every command runs: its computer's kind is not sandbox, or, naming no computer,
+ *  its place's mode is not. One that names neither takes the server's default place, which can be a runner with no
+ *  computer at all (place.ts defaultPlaceOf), so it is refused too: it fails closed. */
 export function codexAgentRefusal(id, definition) {
+  if (definition === null || typeof definition !== "object" || Array.isArray(definition)) return `agent ${printable(id)} has no definition to check (an agent with no revision answers none), so no run was started. Name an agent on Codex's harness with a sandbox with --agent AGENT_ID.`;
   const harness = harnessOf({ definition });
   if (harness !== "codex") return `agent ${printable(id)} runs the ${printable(harness)} harness, and a Codex TUI attaches only to a run on Codex's harness, so no run was started. Name an agent on Codex's harness with --agent AGENT_ID.`;
   const computer = typeof definition?.computer?.kind === "string" ? definition.computer.kind : undefined;
   const place = typeof definition?.place?.mode === "string" ? definition.place.mode : undefined;
-  const not = computer !== undefined ? (computer === "sandbox" ? undefined : `its computer is a ${computer}`) : place !== undefined && place !== "sandbox" ? `it runs in its ${place} place, with no computer` : undefined;
+  const not = computer !== undefined ? (computer === "sandbox" ? undefined : `its computer is a ${computer}`) : place === "sandbox" ? undefined : place !== undefined ? `it runs in its ${place} place, with no computer` : "it names no computer or place, so it takes the server's default, which may have no computer";
   if (not) return `agent ${printable(id)} has no sandbox (${printable(not)}), and a Codex TUI's commands run in the run's sandbox, so no run was started. Give it "computer": {"kind": "sandbox"}, or name another agent with --agent AGENT_ID.`;
   return undefined;
 }
@@ -150,6 +152,22 @@ export function codexAgentRefusal(id, definition) {
 /** The agents bound to `repo` (their definition's `repo`, as GitHub names compare: in any case), oldest first: the list
  *  is newest first. */
 const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definition?.repo === "string" && agent.definition.repo.toLowerCase() === repo.toLowerCase() && typeof agent.agent_id === "string").reverse();
+
+/** Agent `agent`, read before a run of it is started (`agentrun ${name}`), and refused in words unless its definition
+ *  passes codexAgentRefusal. Fails closed: any read that is not a 2xx with a definition refuses, and no run is started.
+ *  A 404 says what a start's 404 says (`missing`, the next step when the agent was the default one). */
+export async function checkCodexAgent({ cli, target, io, say, agent, missing }) {
+  const read = await call(cli, target, io, "GET", `/agents/${encodeURIComponent(agent)}`);
+  if (read.refused) {
+    const words = `${printable(read.refused.code)}: ${printable(read.refused.message)}`;
+    const end = /[.!?]$/.test(words) ? "" : ".";
+    if (read.refused.status === 404) throw cli.fail(1, `${say}: the run was not started: ${words}${missing ? `${end} ${missing}` : ""}`);
+    if (read.refused.status === 403) throw cli.fail(refusalExit(403), `${say}: this key can't read agent ${printable(agent)} (${words}), so its harness and sandbox can't be checked, and no run was started. Use a key that may read the agent.`);
+    throw cli.fail(refusalExit(read.refused.status), `${say}: agent ${printable(agent)} was not read (${words}), so its harness and sandbox can't be checked, and no run was started.`);
+  }
+  const refused = codexAgentRefusal(agent, read.answer?.definition);
+  if (refused) throw cli.fail(REFUSED, `${say}: ${refused}`);
+}
 
 /** The agent `repo` is, for the CLI `name`: the first made of those bound to it on `harness`, whichever CLI made it,
  *  else one made now. Agents bound to it on other harnesses alone refuse the start, in words, before any run: a run of
