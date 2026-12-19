@@ -16,12 +16,12 @@ import { toolKeysOverStore } from "./tool-keys-store.js";
 
 /** `secrets`: the server's own, cut out of everything the import writes and never put in an environment; the seal key
  *  among them, so the worker opens the saved tool keys the import cuts too (read over the port from the server's store). */
-export type ImportTask = { task: "plan" | "import" | "wrapped"; data: string; home: string; temp?: string; secrets?: Record<string, string>; projects?: readonly string[]; year?: number };
+export type ImportTask = { task: "plan" | "import" | "wrapped"; data: string; home: string; temp?: string; secrets?: Record<string, string>; projects?: readonly string[]; year?: number; timezone?: string };
 /** `took`: what this start's import took (stopped too: what it took before it stopped), its agents by id, so the server
  *  adds it to what earlier starts took. */
 export type ImportAnswer = { projects: number; sessions: number; candidates: ImportCandidate[] } | { took: { agents: string[]; runs: number; skipped: number }; stopped?: true } | { stopped: true } | WrappedRead;
 
-const { task, data, home, temp, secrets = {}, projects, year } = workerData as ImportTask;
+const { task, data, home, temp, secrets = {}, projects, year, timezone } = workerData as ImportTask;
 const stop = new AbortController();
 parentPort!.on("message", (message) => void (message === "stop" && stop.abort()));
 // The port does not keep the thread alive on its own: the task does (the proxy references it only while it waits for the
@@ -36,7 +36,9 @@ const answer = async (): Promise<ImportAnswer> => {
   if (task === "wrapped") {
     const failures: ReadFailure[] = [];
     const { wrappedHome, withRetired } = await import("@parcha/agentrun-import");
-    return { wrapped: await wrappedHome(home, year!, { failures, catalog: withRetired(await catalogPrices()), ...wrappedReading() }), unread: failures.length };
+    const wrapped = await wrappedHome(home, year!, { failures, catalog: withRetired(await catalogPrices()), ...wrappedReading(), ...(timezone ? { timezone } : {}) });
+    const coveredUnread = wrapped.coverage.reduce((sum, source) => sum + source.unreadFiles, 0);
+    return { wrapped, unread: Math.max(failures.length, coveredUnread) };
   }
   if (task === "plan") {
     // A count keeps no transcript: no key scan (a whole history read through secretlint at every start).

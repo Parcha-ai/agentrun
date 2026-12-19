@@ -196,6 +196,18 @@ with a Remove button, the log says it at the start, and `DELETE` with its id rem
 [API-only](#api-only) server has no owner and serves none of these routes, so it takes no key at all: only the tokens
 it was started with. Its capabilities say `features.api_keys.routes: false`.
 
+### Wrapped reads
+
+`GET /v2/wrapped` waits 15 seconds for its shared home-history read. If the read is still running, it answers retryable
+`503 unavailable`; the read continues, and a later request receives the complete snapshot. A source may run for any
+total time while discovery or one file finishes within each two-minute stall window. Directory listings, file checks and
+finished file reads each reset that window. A source that stops making progress
+is marked `timed_out`, and the other sources finish.
+
+A complete current-year snapshot is kept for 24 hours, separately for each year and time zone. Send `refresh=1` to start
+a new read after the cached one has completed. A refresh never duplicates a read that is still running. Failed or
+incomplete snapshots are kept for one minute before they can be retried.
+
 ## Sandbox in 60 seconds
 
 An agent with a shell, in a Docker container of its own: on a machine with Docker, in a checkout built as above, with

@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { request } from "node:http";
 import { once } from "node:events";
 import { keptReads, loggedReads, within, wrappedView } from "../dist/wrapped.js";
+import { serverReadRoutes } from "../dist/routes/server-reads.js";
 import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { zstdCompressSync } from "node:zlib";
@@ -59,6 +60,19 @@ test("GET /wrapped reads the year under the home: tokens, days, hours, models, h
   assert.deepEqual(body.sources, [{ source: "claude-code", sessions: 0, requests: 2 }]);
   assert.deepEqual(body.harnesses.map((h) => [h.harness, h.sources]), [["claude-agent", ["claude-code"]]], "each harness row names the sources behind it, for the console's links to their runs");
   assert.deepEqual(body.imported.map((g) => [g.source, g.runs]).sort(), [["claude-code", 2], ["codex", 1]]);
+  assert.deepEqual([body.summary.schema, body.summary.surface, body.summary.year, body.summary.timezone], ["wrapped-summary/1", "local", 2026, "UTC"]);
+  assert.deepEqual(body.summary.observed_window, { first_day: "2026-03-02", last_day: "2026-03-02" });
+  assert.equal(body.summary.metrics.tokens.value, 440);
+  assert.equal(body.summary.metrics.months.find((month) => month.month === "2026-03").requests.value, 2);
+  assert.ok(body.summary.metrics.harness_mix.some(({ harness }) => harness === "unknown"), "the mix always carries the unknown bucket");
+  assert.ok(body.summary.metrics.harness_mix.some(({ harness }) => harness === "claude-code"), "the summary mix identifies the tool, not serve's claude-agent harness");
+  assert.deepEqual(body.summary.coverage.sources.find(({ source }) => source === "claude-code"), {
+    source: "claude-code", harness: "claude-code", status: "read", qualifying_sessions: 0, requests: 2, unread_files: 0,
+    observed_window: { first_day: "2026-03-02", last_day: "2026-03-02" },
+  });
+  const tokyo = (await api("GET", "/wrapped?year=2026&timezone=Asia%2FTokyo")).body;
+  assert.equal(tokyo.summary.timezone, "Asia/Tokyo");
+  assert.deepEqual([tokyo.sessions, tokyo.requests, tokyo.hours[8], tokyo.days[0].day], [1, 3, 1, "2026-01-01"], "the same year has its own cached read and calendar boundaries for this zone");
   const was = (await api("GET", "/wrapped?year=2025")).body;
   assert.deepEqual([was.sessions, was.turns, was.requests], [1, 1, 1]);
   const text = JSON.stringify(body) + JSON.stringify(was);
@@ -77,6 +91,7 @@ test("GET /wrapped says a Cursor-only year's tokens are unknown, not zero: token
   assert.equal(body.tokens_unknown_requests, body.requests, "every request's tokens unknown");
   assert.deepEqual(body.harnesses.map((h) => [h.harness, h.requests, h.tokens_unknown_requests]), [["cursor", body.requests, body.requests]]);
   assert.deepEqual(body.models.map((m) => [m.requests, m.tokens_unknown_requests]), [[body.requests, body.requests]]);
+  assert.equal(body.summary.metrics.tokens.value, null, "unknown tokens are null in wrapped-summary/1");
 });
 
 test("GET /wrapped says a Cursor-only year's time is unknown, not zero: time_unknown_requests on the year", { timeout: 120_000 }, async (t) => {
@@ -130,13 +145,19 @@ test("GET /wrapped sums the keys and tokens the import cut from the year's runs:
   assert.deepEqual(body.secrets, { runs: 3, runs_holding: 2, removed: 4 }, "the year's three counted runs, of any source: one imported before the count, and one of 2025, are in no figure");
 });
 
-test("a year that is not four digits, or is after this one, is 400; no year is the current one", { timeout: 120_000 }, async (t) => {
+test("an invalid year or IANA timezone is 400; no year uses the current year in the selected zone", { timeout: 120_000 }, async (t) => {
   const home = await homeWith(t);
   const { api } = await serve(t, { sessionsHome: { home } });
   for (const year of ["26", "2026x", "-2026", "20260", "", "0050", "0000", String(new Date().getFullYear() + 1)]) {
     const refused = await api("GET", `/wrapped?year=${year}`);
     assert.deepEqual([refused.status, refused.body.error?.code], [400, "bad_request"], `${year}: ${JSON.stringify(refused.body)}`);
   }
+  for (const timezone of ["Mars/Olympus", "", "Los_Angeles"]) {
+    const refused = await api("GET", `/wrapped?timezone=${encodeURIComponent(timezone)}`);
+    assert.deepEqual([refused.status, refused.body.error?.code], [400, "bad_request"], `${timezone}: ${JSON.stringify(refused.body)}`);
+  }
+  const badRefresh = await api("GET", "/wrapped?refresh=0");
+  assert.deepEqual([badRefresh.status, badRefresh.body.error?.code], [400, "bad_request"], JSON.stringify(badRefresh.body));
   const now = await api("GET", "/wrapped");
   assert.equal(now.status, 200);
   assert.equal(now.body.year, new Date().getFullYear());
@@ -176,6 +197,22 @@ test("a Host that is not a loopback name is 403 here even where the server's own
   const other = await asked(`127.0.0.1:${port}`);
   assert.equal(other.status, 200, JSON.stringify(other.body));
   assert.equal((await api("GET", "/wrapped")).status, 200);
+});
+
+test("the owner and loopback checks run before any history read", async () => {
+  let reads = 0;
+  const routes = (ownershipIssues) => serverReadRoutes({
+    store: {},
+    ownershipIssues,
+    readWrapped: async () => { reads += 1; return { wrapped: {}, unread: 0 }; },
+    wrappedWaitMs: () => 0,
+    runningViews: () => async () => undefined,
+    byHost: () => true,
+    bodyOf: async () => ({}),
+  });
+  await assert.rejects(routes(() => ["is not an owner's server"]).getWrapped({ headers: { host: "127.0.0.1" } }, {}, new URL("http://127.0.0.1/wrapped")), (error) => error?.code === "forbidden");
+  await assert.rejects(routes(() => []).getWrapped({ headers: { host: "tunnel.example.test" } }, {}, new URL("http://tunnel.example.test/wrapped")), (error) => error?.code === "forbidden");
+  assert.equal(reads, 0);
 });
 
 test("the API-only profile refuses it in its own words: 403, not an unknown address", { timeout: 120_000 }, async (t) => {
@@ -225,25 +262,25 @@ test("a Codex rollout Codex compressed (rollout-*.jsonl.zst) counts in the year;
   assert.equal(JSON.stringify(body).includes(spoilt), false, "no path or id");
 });
 
-test("the import worker's Wrapped read names its threads and read-ahead: the cores less one, at most 8, and a quarter of the import heap", { timeout: 120_000 }, async (t) => {
+test("the import worker's Wrapped read names its bounds and counts timed-out files as unread", { timeout: 120_000 }, async (t) => {
   const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wrapped-worker-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   // The worker's own import of the import package, and only that one, is a stub that hands back the options it was called with.
   const stub = join(dir, "stub.mjs");
-  await writeFile(stub, "export const wrappedHome = async (_home, _year, { threads, readAhead }) => ({ threads, readAhead });\nexport const withRetired = (catalog) => catalog;\n");
+  await writeFile(stub, "export const wrappedHome = async (_home, _year, { threads, readAhead, sourceTimeoutMs, timezone }) => ({ threads, readAhead, sourceTimeoutMs, timezone, coverage: [{ unreadFiles: 3 }] });\nexport const withRetired = (catalog) => catalog;\n");
   const hooks = join(dir, "hooks.mjs");
   await writeFile(hooks, `import { registerHooks } from "node:module";
 registerHooks({ resolve: (specifier, context, next) => (specifier === "@parcha/agentrun-import" && context.parentURL?.endsWith("/import-worker.js") ? { url: ${JSON.stringify(pathToFileURL(stub).href)}, shortCircuit: true } : next(specifier, context)) });
 `);
-  const worker = new Worker(new URL("../dist/import-worker.js", import.meta.url), { workerData: { task: "wrapped", data: dir, home: dir, year: 2026 }, execArgv: ["--import", pathToFileURL(hooks).href] });
+  const worker = new Worker(new URL("../dist/import-worker.js", import.meta.url), { workerData: { task: "wrapped", data: dir, home: dir, year: 2026, timezone: "America/Los_Angeles" }, execArgv: ["--import", pathToFileURL(hooks).href] });
   const [answer] = await once(worker, "message");
-  assert.deepEqual(answer, { wrapped: { threads: Math.max(1, Math.min(availableParallelism() - 1, 8)), readAhead: 512 * 2 ** 20 }, unread: 0 });
+  assert.deepEqual(answer, { wrapped: { threads: Math.max(1, Math.min(availableParallelism() - 1, 8)), readAhead: 512 * 2 ** 20, sourceTimeoutMs: 120_000, timezone: "America/Los_Angeles", coverage: [{ unreadFiles: 3 }] }, unread: 3 });
 });
 
 test("a harness row lists the source behind it, a source of a reader outside the table standing for itself", () => {
   const row = (harness) => ({ harness, sessions: 1, requests: 1, tokens: 1 });
   const src = (source) => ({ source, sessions: 1, requests: 1 });
-  const body = wrappedView({ year: 2026, sessions: 3, turns: 0, requests: 3, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, unpricedRequests: 0, days: [], hours: [], weekdays: [], activeMs: 0, harnesses: [row("pi"), row("claude-agent"), row("own-harness")], models: [], sources: [src("pi"), src("claude-code"), src("own-harness")] }, []);
+  const body = wrappedView({ year: 2026, timezone: "UTC", sessions: 3, turns: 0, qualifyingRequests: 3, requests: 3, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, unpricedRequests: 0, tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], months: [], hours: [], weekdays: [], timedHours: new Array(24).fill(0), timedWeekdays: new Array(7).fill(0), sessionPromptBuckets: { zero: 3, one: 0, two: 0, three: 0, four: 0, five: 0, six: 0, sevenPlus: 0 }, sessionActiveMinuteBuckets: { under15: 3, from15To59: 0, from60To239: 0, from240: 0 }, activeMs: 0, harnesses: [row("pi"), row("claude-agent"), row("own-harness")], models: [], sources: [src("pi"), src("claude-code"), src("own-harness")], coverage: [] }, [], 0, undefined, undefined, new Date("2026-06-01T00:00:00.000Z"));
   assert.deepEqual(body.harnesses.map((h) => [h.harness, h.sources]), [["pi", ["pi"]], ["claude-agent", ["claude-code"]], ["own-harness", ["own-harness"]]]);
 });
 
@@ -327,7 +364,7 @@ function keptOver() {
 const READ = { wrapped: {}, unread: 0 };
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
-test("keptReads shares a read still going however long it takes, keeps the current year a minute after it ends, then reads again", async (t) => {
+test("keptReads shares an active read, keeps a complete current year for a day, and refreshes explicitly", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 5, 1).getTime() });
   const { calls, kept } = keptOver();
   const first = kept(2026);
@@ -337,11 +374,13 @@ test("keptReads shares a read still going however long it takes, keeps the curre
   calls[0].resolve(READ);
   await first;
   await settled();
-  t.mock.timers.tick(59_000);
-  assert.equal(kept(2026), first, "kept within the minute after it ended");
-  t.mock.timers.tick(2_000);
-  assert.notEqual(kept(2026), first, "read again past the minute");
+  t.mock.timers.tick(23 * 60 * 60_000);
+  assert.equal(kept(2026), first, "kept within the day after it ended");
+  const refreshed = kept(2026, true);
+  assert.notEqual(refreshed, first, "refresh starts a new completed read before the day ends");
   assert.deepEqual(calls.map((call) => call.year), [2026, 2026]);
+  calls[1].resolve(READ);
+  await refreshed;
 });
 
 test("keptReads keeps a year already over until the server stops, and reads each year once", async (t) => {
@@ -355,6 +394,20 @@ test("keptReads keeps a year already over until the server stops, and reads each
   assert.equal(kept(2025), past);
   kept(2024);
   assert.deepEqual(calls.map((call) => call.year), [2025, 2024]);
+});
+
+test("keptReads retries an incomplete past-year snapshot after a minute", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 5, 1).getTime() });
+  const { calls, kept } = keptOver();
+  const partial = kept(2025);
+  calls[0].resolve({ wrapped: { coverage: [{ status: "timed_out" }] }, unread: 3 });
+  await partial;
+  await settled();
+  t.mock.timers.tick(59_000);
+  assert.equal(kept(2025), partial, "the partial answer is shared within the retry window");
+  t.mock.timers.tick(2_000);
+  assert.notEqual(kept(2025), partial, "a transient source timeout cannot freeze an incomplete past year until restart");
+  assert.deepEqual(calls.map((call) => call.year), [2025, 2025]);
 });
 
 test("keptReads keeps a read that failed for a minute, as it keeps one that read: the next ask gets its failure, not a second read", async (t) => {

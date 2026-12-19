@@ -6,6 +6,7 @@ import { falModelOptions } from "../fal-catalog.js";
 import { falEstimating, publicMedia } from "../fal-price.js";
 import { FAL_QUOTE_MAX_BODY, FAL_QUOTE_OPERATOR_ONLY, quoteFalJob } from "../fal-quote.js";
 import { hostName, isLoopbackName } from "../host-check.js";
+import { ianaZone, serverZone } from "../calendar/parse.js";
 import { FAUX_ENV } from "../model.js";
 import { pricesInForce } from "../prices.js";
 import type { Status } from "../run-view.js";
@@ -17,12 +18,12 @@ import { stats as statsOverStore } from "../store-reads/stats.js";
 import { unifiedUsage } from "../unified-usage.js";
 import type { Json } from "../validate.js";
 import { fetchOptions } from "../web-run.js";
-import { within, type WrappedRead, WRAPPED_WAIT_MS, wrappedView } from "../wrapped.js";
+import { within, type WrappedRead, WRAPPED_WAIT_MS, wrappedView, wrappedYearBounds } from "../wrapped.js";
 
 interface ServerReadDeps {
   readonly store: Store;
   ownershipIssues(): string[];
-  readWrapped(year: number): Promise<WrappedRead>;
+  readWrapped(year: number, timezone: string, refresh?: boolean): Promise<WrappedRead>;
   wrappedWaitMs(): number | undefined;
   runningViews(shared?: Store): (id: string) => Promise<Json | undefined>;
   byHost(req: IncomingMessage): boolean;
@@ -43,17 +44,23 @@ export function serverReadRoutes({ store, ownershipIssues, readWrapped, wrappedW
     const notOwn = ownershipIssues();
     if (!isLoopbackName(hostName(req.headers.host))) notOwn.push("was reached at a name that is not this machine's own");
     if (notOwn.length) throw new ApiError("forbidden", `wrapped reads this machine's own session files, so only one owner's server on their own machine, reached by a loopback name, answers it. This one ${notOwn.join("; ")}.`);
+    const requestedTimezone = url.searchParams.get("timezone");
+    const timezone = requestedTimezone === null ? serverZone() : ianaZone(requestedTimezone);
+    if (!timezone) throw new ApiError("bad_request", "timezone is an IANA time zone, such as America/Los_Angeles");
+    const currentYear = Number(new Intl.DateTimeFormat("en-US", { timeZone: timezone, year: "numeric" }).format(new Date()));
     const given = url.searchParams.get("year");
-    const year = given === null ? new Date().getFullYear() : Number(given);
+    const year = given === null ? currentYear : Number(given);
     if (given !== null && !/^[1-9]\d{3}$/.test(given)) throw new ApiError("bad_request", "year is a four-digit year");
-    if (year > new Date().getFullYear()) throw new ApiError("bad_request", "year is this year or an earlier one");
+    if (year > currentYear) throw new ApiError("bad_request", "year is this year or an earlier one");
+    const requestedRefresh = url.searchParams.get("refresh");
+    if (requestedRefresh !== null && requestedRefresh !== "1") throw new ApiError("bad_request", "refresh is 1 when a new completed snapshot is required");
     // A long home is read on, shared, past the wait: the answer says when to ask again rather than hold the request.
     // A failed read is kept for its minute (keptReads): each ask in it is this 500, the reason in the server's log.
-    const read = await within(readWrapped(year), wrappedWaitMs() ?? WRAPPED_WAIT_MS).catch(() => {
+    const read = await within(readWrapped(year, timezone, requestedRefresh === "1"), wrappedWaitMs() ?? WRAPPED_WAIT_MS).catch(() => {
       throw new ApiError("internal", `This machine's session history for ${year} could not be read: the server's log says why. Ask again in a minute to read it again.`);
     });
     if (!read) throw new ApiError("unavailable", `This machine's session history for ${year} is still being read: ask again in a few seconds.`, { retry_after_ms: 5_000 });
-    const analytics = await analyticsOverStore(store, { from: new Date(year, 0, 1).toISOString(), to: new Date(year + 1, 0, 1).toISOString() });
+    const analytics = await analyticsOverStore(store, wrappedYearBounds(year, timezone));
     return send(res, 200, wrappedView(read.wrapped, analytics.bySource.filter((g) => g.source !== "live").map((g) => ({ source: g.source, runs: g.runs })), read.unread, analytics.cache, analytics.secrets));
   }
 

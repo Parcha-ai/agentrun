@@ -132,7 +132,7 @@ test("Wrapped keeps one read across retries and reports only imports in the year
   } finally {
     release.resolve();
   }
-  const answer = await read(path, 200, "6b23ccb711d5e6c732d2ab223c3782841ea4ce38680efab917a0de6b2832042d");
+  const answer = await read(path, 200, "e3fe50a596a8550de9d5f091840ecdff57d9b16ac34377290643249a32725fee");
   assert.deepEqual(answer.imported, [{ source: "codex", runs: 1 }]);
   assert.equal(workers.size, 1);
 });

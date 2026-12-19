@@ -13,6 +13,7 @@
     "run-adapters-acp",
     "computer",
     "client",
+    "wrapped",
     "serve"
   ],
   "companions": [
@@ -27,7 +28,8 @@
     "@parcha/agentrun-harness-codex",
     "@parcha/agentrun-harness-acp",
     "@parcha/agentrun-client",
-    "@parcha/agentrun-computer"
+    "@parcha/agentrun-computer",
+    "@parcha/agentrun-wrapped"
   ],
   "peers": [
     "@earendil-works/chord",

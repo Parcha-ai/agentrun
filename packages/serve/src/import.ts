@@ -208,11 +208,14 @@ export const MAX_CANDIDATES = 500;
 export const IMPORT_HEAP_MB = 2048;
 /** The most threads Wrapped's read of the home starts. */
 const WRAPPED_THREADS = 8;
+/** The longest Wrapped lets a source make no progress: discovery or one file read must finish inside it. The limit
+ *  starts again after each finished file, so a large source that keeps making progress reads to its end. */
+export const WRAPPED_SOURCE_TIMEOUT_MS = 120_000;
 
 /** How the import worker reads a year of the home for Wrapped (wrappedHome): on the cores less one, at most
  *  WRAPPED_THREADS, and with a quarter of the worker's heap for the reads waiting, which it holds. */
-export function wrappedReading(cores = availableParallelism()): { threads: number; readAhead: number } {
-  return { threads: Math.max(1, Math.min(cores - 1, WRAPPED_THREADS)), readAhead: (IMPORT_HEAP_MB / 4) * 2 ** 20 };
+export function wrappedReading(cores = availableParallelism()): { threads: number; readAhead: number; sourceTimeoutMs: number } {
+  return { threads: Math.max(1, Math.min(cores - 1, WRAPPED_THREADS)), readAhead: (IMPORT_HEAP_MB / 4) * 2 ** 20, sourceTimeoutMs: WRAPPED_SOURCE_TIMEOUT_MS };
 }
 /** The most of one instructions or skill file read, and of one agent's skill files together. */
 export const MAX_FILE_BYTES = 256 * 1024;

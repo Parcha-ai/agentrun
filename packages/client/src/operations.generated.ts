@@ -9668,6 +9668,8 @@ export type ValidateWorkflowResponse = {
 /** A year of the work under this machine's session files (GET /wrapped). */
 export interface GetWrappedParams {
   year?: number;
+  timezone?: string;
+  refresh?: 1;
 }
 export type GetWrappedResponse = {
   year: number;
@@ -9744,6 +9746,152 @@ export type GetWrappedResponse = {
     runs_holding: number;
     removed: number;
   } | null;
+  summary: {
+    schema: "wrapped-summary/1";
+    surface: "local" | "hosted";
+    year: number;
+    timezone: string;
+    cutoff: string;
+    observed_window: {
+      first_day: string;
+      last_day: string;
+    } | null;
+    coverage: {
+      sources: Array<{
+        source: string;
+        harness: string;
+        status: "read" | "partial" | "timed_out" | "unavailable" | "not_found";
+        qualifying_sessions: number;
+        requests: number;
+        unread_files: number;
+        observed_window: {
+          first_day: string;
+          last_day: string;
+        } | null;
+      }>;
+    };
+    metrics: {
+      active_days: {
+        value: number | null;
+        unit: "days";
+        denominator: number | null;
+      };
+      qualifying_sessions: {
+        value: number | null;
+        unit: string;
+        denominator: number | null;
+      };
+      requests: {
+        value: number | null;
+        unit: "requests";
+        denominator: number | null;
+      };
+      tokens: {
+        value: number | null;
+        unit: "tokens";
+        denominator: number | null;
+      };
+      months: Array<{
+        month: string;
+        qualifying_sessions: {
+          value: number | null;
+          unit: string;
+          denominator: number | null;
+        };
+        requests: {
+          value: number | null;
+          unit: "requests";
+          denominator: number | null;
+        };
+        active_days: {
+          value: number | null;
+          unit: "days";
+          denominator: number | null;
+        };
+      }>;
+      peak_month: {
+        month: string | null;
+        value: number | null;
+        unit: "requests";
+        denominator: number | null;
+      };
+      harness_mix: Array<{
+        harness: string;
+        value: number | null;
+        unit: string;
+        denominator: number | null;
+      }>;
+    };
+    work_style: {
+      shift: {
+        id: "night" | "early" | "weekend" | "burst" | "steady" | "day" | null;
+        reason: "eligible" | "not_enough_activity" | "time_unknown";
+        basis: {
+          qualifying_sessions: number;
+          active_days: number;
+          total_requests: number;
+          timed_requests: number | null;
+          weekday_timed_requests: number | null;
+          untimed_requests: number | null;
+          untimed_share: number | null;
+          night_requests: number | null;
+          night_share: number | null;
+          early_requests: number | null;
+          early_share: number | null;
+          weekend_requests: number | null;
+          weekend_share: number | null;
+          busiest_fifth_days: number;
+          busiest_fifth_requests: number;
+          busiest_fifth_share: number;
+          calendar_weeks: number;
+          active_weeks: number;
+          active_week_share: number;
+        };
+      };
+      role: {
+        id: "multi_harness" | "delegator" | "long_session" | "short_session" | "single_harness" | "general" | null;
+        reason: "eligible" | "not_enough_activity" | "time_unknown";
+        basis: {
+          qualifying_sessions: number;
+          active_days: number;
+          qualifying_harnesses: number;
+          dominant_harness_sessions: number;
+          dominant_harness_share: number;
+          total_prompts: number | null;
+          total_requests: number | null;
+          requests_per_prompt: number | null;
+          long_sessions: number | null;
+          long_session_share: number | null;
+          short_prompt_sessions: number | null;
+          short_prompt_session_share: number | null;
+          median_prompts_per_session: number | null;
+        };
+      };
+      rule_version: "work-style/2";
+      window: {
+        first_day: string;
+        last_day: string;
+      } | null;
+    };
+    cards: {
+      year: {
+        eligible: boolean;
+        reason: string;
+      };
+      toolkit: {
+        eligible: boolean;
+        reason: string;
+      };
+      work_style: {
+        eligible: boolean;
+        reason: string;
+      };
+      share: {
+        eligible: boolean;
+        reason: string;
+      };
+    };
+  };
 };
 
 /** Each operation as the runtime sends it, by operationId. */
@@ -10000,7 +10148,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   saveWebhook: {"method":"PUT","path":"/settings/webhook","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   testWebhook: {"method":"POST","path":"/settings/webhook/test","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   validateWorkflow: {"method":"POST","path":"/workflows/validate","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  getWrapped: {"method":"GET","path":"/wrapped","pathParams":[],"multiSegment":[],"query":["year"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getWrapped: {"method":"GET","path":"/wrapped","pathParams":[],"multiSegment":[],"query":["year","timezone","refresh"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
 };
 
 /** The second argument of an operation that took (path parameters, options) before it had parameters: its options when it
