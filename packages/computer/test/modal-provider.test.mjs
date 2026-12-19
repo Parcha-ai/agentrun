@@ -1454,7 +1454,8 @@ test("Modal's bake hook: the seed's snapshotFilesystem with a day's TTL, answere
 test("labels that pack past Modal's 512 bytes are refused as the spec's own (ComputerError.spec), before any SDK call, by check() and create alike; nothing past 512 bytes reaches Modal and nothing at 512 or less is refused", async (t) => {
 	t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 7) });
 	// A run's computer as a claim gives it: a UUIDv7 run, its server and start, an Archil mount for a long agent id, and a
-	// network list; `pad` moves its packed size a byte or two at a time.
+	// network list; `pad` moves its packed size a byte or two at a time, until the sweep has met both a fit and a refusal
+	// (where 512 bytes falls in it depends on the codec the packer settles on, plain or dictionary).
 	const scope = runLabels(RUN, 1, "a1d0b93e8b73", Date.UTC(2026, 11, 7));
 	const contents = Array.from({ length: 8 }, (_, i) => createHash("sha512").update(`pad${i}`).digest("base64url")).join("");
 	const shaped = (pad) => ({
@@ -1466,14 +1467,14 @@ test("labels that pack past Modal's 512 bytes are refused as the spec's own (Com
 	});
 	const reached = [];
 	const refused = [];
-	for (let length = 1; length <= 80; length++) {
+	for (let length = 1; length <= contents.length && (reached.length === 0 || refused.length < 8); length++) {
 		const { provider, rec } = setup();
 		const made = await create(provider, shaped(contents.slice(0, length)));
 		if (rec.names().includes("sandboxes.create")) reached.push(bytesOf(rec.params().tags));
 		else {
 			assert.equal(made.error?.code, "refused", JSON.stringify(made.error));
 			assert.equal(made.error.spec, true, "a refusal of the spec itself");
-			assert.match(made.error.message, /keeps its labels packed, and its labels pack into 2 labels of \d+ bytes in all, past the 10 labels and 512 bytes it keeps: give a shorter image, mount folder, network list or labels$/);
+			assert.match(made.error.message, /keeps its labels packed, and its labels pack into \d+ labels of \d+ bytes in all, past the 10 labels and 512 bytes it keeps: give a shorter image, mount folder, network list or labels$/);
 			assert.deepEqual(rec.calls, [], "no SDK call");
 			noToken(made.error, "the refusal");
 			refused.push(Number(made.error.message.match(/of (\d+) bytes in all/)[1]));
@@ -1485,7 +1486,7 @@ test("labels that pack past Modal's 512 bytes are refused as the spec's own (Com
 	t.diagnostic(`largest reached ${Math.max(...reached)} bytes, smallest refused ${Math.min(...refused)} bytes`);
 	// Far past the bound (a long image name beside the same run), check() refuses it in create's words, so a caller that
 	// checks a run's spec first meets the refusal before any create.
-	const long = { ...shaped(), image: `${BOX_IMAGE}-${contents.slice(0, 40)}` };
+	const long = { ...shaped(contents), image: `${BOX_IMAGE}-${contents.slice(0, 40)}` };
 	const checked = setup();
 	const refusals = checked.provider.check(long);
 	assert.deepEqual(refusals.map(({ field }) => field), ["mount"], JSON.stringify(refusals));
@@ -1498,17 +1499,30 @@ test("labels that pack past Modal's 512 bytes are refused as the spec's own (Com
 
 test("the packer Modal's labels go through: a map that packs to 512 bytes fits, one that packs to 513 is refused", () => {
 	const room = { count: 10, bytes: 512 };
+	const name = "computer-0123456789ab";
 	const contents = Array.from({ length: 8 }, (_, i) => createHash("sha512").update(`fill${i}`).digest("base64url")).join("");
+	const totalOf = (labels) => Object.entries(labels).reduce((sum, [key, value]) => sum + key.length + Buffer.byteLength(value), 0);
+	// The fewest bytes the packer can store a map in: plain, or any other form it settles on when plain is past a cap.
+	const leastOf = (labels) => {
+		const plain = totalOf(packLabels(labels, name, { count: 10 }).labels);
+		const other = packLabels(labels, name, { count: 10, bytes: plain - 1 });
+		return "labels" in other ? Math.min(plain, totalOf(other.labels)) : plain;
+	};
 	const totals = new Map();
-	for (let length = 200; length <= 420 && !(totals.has(512) && totals.has(513)); length++) {
+	for (let length = 1; length <= contents.length && !(totals.has(512) && totals.has(513)); length++) {
 		const labels = { "agentrun.run": RUN, fill: contents.slice(0, length) };
-		const open = packLabels(labels, "computer-0123456789ab", { count: 10 });
-		const total = Object.entries(open.labels).reduce((sum, [key, value]) => sum + key.length + Buffer.byteLength(value), 0);
-		if (!totals.has(total)) totals.set(total, labels);
+		const least = leastOf(labels);
+		if (!totals.has(least)) totals.set(least, labels);
 	}
-	assert.ok(totals.has(512) && totals.has(513), "maps that pack to 512 and to 513 bytes");
-	assert.equal("labels" in packLabels(totals.get(512), "computer-0123456789ab", room), true);
-	assert.match(packLabels(totals.get(513), "computer-0123456789ab", room).problem, /^its labels pack into 2 labels of 513 bytes in all, past the 10 labels and 512 bytes it keeps$/);
+	assert.ok(totals.has(512) && totals.has(513), "maps that pack to 512 and to 513 bytes at the least");
+	const fits = packLabels(totals.get(512), name, room);
+	assert.equal("labels" in fits, true, JSON.stringify(fits));
+	assert.equal(totalOf(fits.labels), 512);
+	const over = packLabels(totals.get(513), name, room);
+	assert.ok("problem" in over, `a map that packs to 513 bytes at the least was stored: ${JSON.stringify(over)}`);
+	const refused = over.problem;
+	assert.match(refused, /^its labels pack into \d+ labels of (\d+) bytes in all, past the 10 labels and 512 bytes it keeps$/);
+	assert.ok(Number(refused.match(/of (\d+) bytes/)[1]) >= 513, refused);
 });
 
 test("a refused create that is not the spec's (the vendor's own refusal) carries no spec mark", async () => {
