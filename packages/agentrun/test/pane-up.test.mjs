@@ -36,7 +36,7 @@ async function redeployed(t, gateway) {
 const wait = (patient) => ({
   command: ["wait"], pathParams: [], help: [], options: {}, summary: "", route: "",
   run: async ({ values, env, io, cli }) => {
-    await paneUp({ cli, target: cli.targetOf(values, env), io, runId: "run-9", path: "/v2/runs/run-9/attach/claude", name: "claude", label: "Claude Code session", patient });
+    await paneUp({ cli, target: cli.targetOf(values, env), io, runId: "run-9", path: "/v2/runs/run-9/attach/codex", name: "codex", label: "Codex session", patient });
     return 0;
   },
 });

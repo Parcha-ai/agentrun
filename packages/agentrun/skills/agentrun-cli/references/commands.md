@@ -219,23 +219,6 @@ Check native CLI and sign-in without a paid model call.
 
 Route: `POST /agents/{agent_id}/native/verify`.
 
-## agy
-
-### `agentrun agy`
-
-EXPERIMENTAL: agy on a run whose agent loop runs in AgentRun and whose tools run in the agent's sandbox.
-
-Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/agy`.
-
-- `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_AGY_AGENT, else the agent agy)
-- `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its last terminal as it was left
-- `--pane NAME` (string, this CLI's own): the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one
-- `--new` (boolean, this CLI's own): a new conversation, beside the others the pane has (the default only for a pane this starts)
-- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "agy · " and the checkout's GitHub repo, else this folder's name)
-- `--max-cost-usd USD` (string, this CLI's own): the run's cap
-- `--effort LEVEL` (string, this CLI's own): low, medium or high: agy's effort (default: the agent's)
-- `--stats` (boolean, this CLI's own): at the end, the session's numbers: the round trip to the runner, the time to the first screen, the bytes each way
-
 ## api-keys
 
 ### `agentrun api-keys list`
@@ -259,23 +242,6 @@ Route: `GET /capacity`.
 Whether this server's process is up and its event loop turns.
 
 Route: `GET /live`.
-
-## claude
-
-### `agentrun claude`
-
-EXPERIMENTAL: Claude Code on a run whose agent loop runs in AgentRun and whose tools run in the agent's sandbox.
-
-Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/claude`.
-
-- `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude)
-- `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its last terminal as it was left
-- `--pane NAME` (string, this CLI's own): the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one
-- `--new` (boolean, this CLI's own): a new conversation, beside the others the pane has (the default only for a pane this starts)
-- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Claude Code · " and the checkout's GitHub repo, else this folder's name)
-- `--max-cost-usd USD` (string, this CLI's own): the run's cap
-- `--effort LEVEL` (string, this CLI's own): low, medium or high: Claude Code's effort (default: the agent's)
-- `--stats` (boolean, this CLI's own): at the end, the session's numbers: the round trip to the runner, the time to the first screen, the bytes each way
 
 ## cli-learning
 
