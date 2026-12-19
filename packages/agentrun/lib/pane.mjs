@@ -220,43 +220,58 @@ const IN_FLIGHT_BUDGET_MS = 60_000;
  *  agent of the name. */
 export const ownInstructions = (name, label) => `You are ${label}, run by agentrun ${name}: you work in /workspace.`;
 
-/** The agents in `agents` that may be the pane CLI `name`'s own, by id: named `name`, its harness `harness`, its id
- *  `name` as the server reports it (`name` itself, or `name` behind the workspace's prefix), and, when `instructions`
- *  is given, those instructions. The plain id first, then the first made: the list is newest first. */
-const ownCandidates = (agents, name, harness, instructions) => {
-  const own = agents.filter((agent) => typeof agent?.agent_id === "string" && (agent.agent_id === name || agent.agent_id.endsWith(`-${name}`)) && agent.definition?.name === name && agent.definition?.harness === harness && (instructions === undefined || agent.definition?.instructions === instructions)).reverse();
-  return [...own.filter((agent) => agent.agent_id === name), ...own.filter((agent) => agent.agent_id !== name)].map((agent) => agent.agent_id);
+/** The agents in `agents` that may be the caller's own of a pane CLI's, by `id` (ownAgent's, the caller's alone): its id
+ *  `id` as the server reports it (`id` itself, or `id` behind the workspace's prefix), named `name`, its harness
+ *  `harness`, and, when `instructions` is given, those instructions. The plain id first, then the first made: the list
+ *  is newest first. */
+const ownCandidates = (agents, id, name, harness, instructions) => {
+  const own = agents.filter((agent) => typeof agent?.agent_id === "string" && (agent.agent_id === id || agent.agent_id.endsWith(`-${id}`)) && agent.definition?.name === name && agent.definition?.harness === harness && (instructions === undefined || agent.definition?.instructions === instructions)).reverse();
+  return [...own.filter((agent) => agent.agent_id === id), ...own.filter((agent) => agent.agent_id !== id)].map((agent) => agent.agent_id);
 };
 
-/** The pane CLI `name`'s own agent in `agents`, or undefined: the one it made (ownAgent), with the CLI's own
- *  `instructions` (ownCandidates). */
-export const ownAgentOf = (agents, name, harness, instructions) => ownCandidates(agents, name, harness, instructions)[0];
+/** The caller's own agent of a pane CLI's in `agents`, or undefined: the one it made (ownAgent) under `id`, with the
+ *  CLI's own `instructions` (ownCandidates). */
+export const ownAgentOf = (agents, id, name, harness, instructions) => ownCandidates(agents, id, name, harness, instructions)[0];
 
-/** The pane CLI `name`'s own agent on a server where the repo's agent and the default id are not the caller's
- *  (hostedCapabilities): the one listed (ownAgentOf), else one made now with `harness` (labelled `label`), on the box
- *  the server gives a new agent (capabilities.places.default_place) where it is a sandbox, else on PANE_BOX, the server's
- *  model for the harness (no model named), unattended, with read, write and bash. Its create carries an Idempotency-Key
- *  of its definition, so two terminals that race make one agent: the second is answered the first's, at once or once
- *  the first is made (idempotency_in_progress, waited out). An id taken by another agent of the name, one this CLI did not
- *  make, is refused, naming --agent. */
+/** The id a pane CLI `name`'s own agent takes for the caller `caller` (GET /caller's answer): `name` and a short hash of
+ *  its workspace and its key, which no other member's key shares, so a teammate's start never lands on this caller's
+ *  agent (and its live pane). Undefined where the caller names no key. */
+export const ownAgentId = (name, caller) => {
+  const key = caller?.key?.id;
+  if (typeof key !== "string" || key === "") return undefined;
+  return `${name}-${createHash("sha256").update(`${caller?.workspace?.id ?? ""}\n${key}`).digest("hex").slice(0, 12)}`;
+};
+
+/** The caller's own agent of the pane CLI `name` on a server where the repo's agent and the default id are not the
+ *  caller's (hostedCapabilities): one agent each member, never a workspace's shared one, since a start on an agent with a
+ *  live pane joins it. Its id is ownAgentId's, from GET /caller; a caller that names no key is refused, naming --agent.
+ *  The one listed (ownAgentOf), else one made now with `harness` (labelled `label`), on the box the server gives a new
+ *  agent (capabilities.places.default_place) where it is a sandbox, else on PANE_BOX, the server's model for the harness
+ *  (no model named), unattended, with read, write and bash. Its create carries an Idempotency-Key of its definition (the
+ *  caller's id in it), so two of the caller's terminals that race make one agent: the second is answered the first's, at
+ *  once or once the first is made (idempotency_in_progress, waited out). The id taken with none listed: the caller's
+ *  agent with its instructions edited since, when it is the one listed under the id; else refused, naming --agent. */
 export async function ownAgent({ cli, target, io, name, harness, label, capabilities }) {
   const say = `agentrun ${name}`;
+  const caller = await call(cli, target, io, "GET", "/caller");
+  const own = ownAgentId(name, caller.answer);
+  if (!own) throw cli.fail(1, `${say}: this server named no key for your credential (GET /caller${caller.refused ? `: ${printable(caller.refused.code)}` : ""}), so your own ${label} agent can't be told apart from a teammate's. Name one with --agent AGENT_ID.`);
   const given = capabilities?.places?.default_place;
   const place = given?.mode === "sandbox" && typeof given.box === "string" ? { mode: "sandbox", box: given.box } : { mode: "sandbox", box: PANE_BOX };
-  const definition = { id: name, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };
+  const definition = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };
   const key = `agentrun-${name}-${createHash("sha256").update(JSON.stringify(definition)).digest("hex").slice(0, 32)}`;
   let taken = false;
   for (const until = Date.now() + IN_FLIGHT_BUDGET_MS; ; ) {
     const agents = await agentsOf(cli, target, io);
-    const listed = ownAgentOf(agents, name, harness, definition.instructions);
+    const listed = ownAgentOf(agents, own, name, harness, definition.instructions);
     if (listed) {
-      io.stderr.write(`${say}: agent ${listed}, this workspace's own\n`);
+      io.stderr.write(`${say}: agent ${listed}, your own\n`);
       return listed;
     }
     const made = await call(cli, target, io, "POST", "/agents", { definition }, { headers: { "Idempotency-Key": key } });
     const id = made.answer?.agent_id;
     if (typeof id === "string" && AGENT_ID.test(id)) {
-      io.stderr.write(`${say}: made agent ${id}, this workspace's own\n`);
+      io.stderr.write(`${say}: made agent ${id}, your own\n`);
       return id;
     }
     if (made.refused?.code === "idempotency_in_progress" && Date.now() < until) {
@@ -272,13 +287,13 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     if (made.refused?.code === "agent_exists") {
       // Still taken, with none listed as made: the CLI's agent whose instructions were edited since, when it is the one
       // agent of the name and harness here; more than one, which is meant is not guessed.
-      const edited = ownCandidates(agents, name, harness);
+      const edited = ownCandidates(agents, own, name, harness);
       if (edited.length === 1 && AGENT_ID.test(edited[0])) {
-        io.stderr.write(`${say}: agent ${edited[0]}, this workspace's own (its instructions edited)\n`);
+        io.stderr.write(`${say}: agent ${edited[0]}, your own (its instructions edited)\n`);
         return edited[0];
       }
-      const which = edited.length > 1 ? ` (agents named ${name}: ${edited.map(printable).join(", ")})` : "";
-      throw cli.fail(1, `${say}: an agent ${name} is here that is not this CLI's ${label} agent${which}. Name one with --agent AGENT_ID.`);
+      const which = edited.length > 1 ? ` (agents under it: ${edited.map(printable).join(", ")})` : "";
+      throw cli.fail(1, `${say}: an agent ${own} is here that is not this CLI's ${label} agent${which}. Name one with --agent AGENT_ID.`);
     }
     if (made.refused) {
       const words = `${printable(made.refused.code)}: ${printable(made.refused.message)}`;
