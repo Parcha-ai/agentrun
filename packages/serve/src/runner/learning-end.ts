@@ -64,6 +64,7 @@ import { resolvedMcpKey } from "../mcp-workspace.js";
 import { readApprovers } from "../server-approvers.js";
 import { inLogOrder, isCliRecord, runEntries, runTimeline, withoutFeedbackRounds } from "../store-reads/journal.js";
 import { inReflect, type ReflectRange, reflectRanges } from "./end-of-run.js";
+import { storeFault } from "../store/fault.js";
 import { attemptTags, operatorExtra } from "../run-usage.js";
 import { journalEntries, journalSubmissions } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
@@ -173,7 +174,12 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     facts: async (runId) => {
       const journal = deps.store.readJournal(runId);
       const [entries, submissions] = await Promise.all([journalEntries(journal, BACKGROUND_CONTEXT).then(inLogOrder), journalSubmissions(journal, BACKGROUND_CONTEXT)]);
-      return { learns: true, ...stepCostOf(entries, submissions, await operatorExtra(deps.store, runId, entries)) };
+      const read = () => operatorExtra(deps.store, runId, entries);
+      const extra = await read().catch(error => {
+        if (storeFault(error) !== "transient") throw error;
+        return read();
+      });
+      return { learns: true, ...stepCostOf(entries, submissions, extra) };
     },
     // A grade's feedback round always has something new, the grade's words (feedback-round.ts), whatever the job did.
     nothingNew: async (runId) => !pendingFeedbackOf(await runEntries(deps.store, runId, BACKGROUND_CONTEXT)) && onlyLearnedWorkflows(await runTimeline(deps.store, runId, BACKGROUND_CONTEXT, { settled: false })),
