@@ -1377,6 +1377,8 @@ export function startRunner(options: RunnerOptions): Runner {
       if (mayWithdraw) throw new EndNotWithdrawn(claim.runId, error);
       if (error instanceof OperatorPricingUnreadable) {
         emit({ type: "error", runId: claim.runId, step: "end", message: error.message });
+        // Pricing rolled the commit back. A resumable stop needs its journal end, even without a price.
+        if (data.outcome === "stopped" && cost?.costUsd !== null) return endRun(claim, given, take, withdrawnAs, landed, costUnread);
         cost = costUnread;
       }
       await store.runs.update(claim, { state: data.state, summary: data.summary, ...(data.outcome === "cancelled" ? { outcome: data.outcome } : {}), ...cost, ...counted }, take.length ? { take } : undefined);
