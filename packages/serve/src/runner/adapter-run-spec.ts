@@ -73,7 +73,7 @@ import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { handedSignInReadsBack, signInReads } from "../sign-ins-store.js";
 import { UNREADABLE_SIGN_IN } from "../run-view.js";
 import { durableWait } from "../workflow/pi-versions.js";
-import { type ClaimModelKey, claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordToken, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, onClaimKey, keyedNow, hostDecisionKeys, layGatewayRunKey, layJevRunKey, learnedDecisionKeys, type PlanHandBack, subagentTierKeys, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
+import { type ClaimModelKey, claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, onClaimKey, keyedNow, hostDecisionKeys, layGatewayRunKey, layJevRunKey, learnedDecisionKeys, type PlanHandBack, subagentTierKeys, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd } from "../learning-work.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { agreeOnOf } from "../learning-setting.js";
@@ -811,6 +811,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // (a release, a workspace's end), the model route's translation and the session's model proxy. It holds the keys the
   // claim opens (below), too.
   const cut = run.redact;
+  // The run's own 1Password token (onepassword/run-token.ts), asked as the claim starts, before anything below awaits: a
+  // message that replaces it while the claim is set up reaches the run's next claim, never this one's commands.
+  const onepasswordAtClaim = launch.hold?.agent === false ? undefined : claimOnePasswordTokenAtStart(deps, claim, (values) => cut.carry(claim.runId, values));
   const log = (line: string) => (deps.log ?? (() => {}))(cut(line));
   // The spec's step marks (step-marks.ts), on its log: in a run's own process, posted to its runner's (run-child-deps.ts).
   const mark = stepMarks(claim.runId, log);
@@ -999,9 +1002,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // asked as the command starts, and every token the claim was handed is revoked at its release.
   const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => cut.carry(claim.runId, [token])) : undefined;
   holds.hold({ github });
-  // The run's own 1Password token (onepassword/run-token.ts): carried into the run's redactor before its tools exist, then
-  // handed to each shell command beside GitHub's, as OP_SERVICE_ACCOUNT_TOKEN.
-  const onepassword = agentless ? undefined : await claimOnePasswordToken(deps, claim, (values) => cut.carry(claim.runId, values));
+  // The run's own 1Password token as the claim started (onepasswordAtClaim): carried into the run's redactor before its
+  // tools exist, then handed to each shell command beside GitHub's, as OP_SERVICE_ACCOUNT_TOKEN.
+  const onepassword = await onepasswordAtClaim;
   const commandEnv = withRunToken(github?.commandEnv, onepassword);
   const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   mark("child.tools", at);

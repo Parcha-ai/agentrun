@@ -55,7 +55,7 @@ import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } fro
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
-import { claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordToken, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
@@ -246,6 +246,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
       },
       start(claim) {
         const work = async () => {
+          // The run's own 1Password token, asked as the claim starts, before anything below awaits: a message that replaces
+          // it while the pane is set up reaches the run's next claim, never this one's commands.
+          const onepasswordAtClaim = claimOnePasswordTokenAtStart({ store: host.store, sealKey: host.sealKey }, claim, (values) => deps.redact!.carry(claim.runId, values));
           const journal = deps.journal(claim);
           const ctx = withAbortSignal(deps.signal, BACKGROUND_CONTEXT);
           // What the journal's writes go under: the claim's signal, but for a runner's shutdown's last mirror (lastMirror).
@@ -635,7 +638,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The run's own 1Password token (onepassword/run-token.ts): carried into the run's redactor before the CLI starts,
             // and handed to each command the pane runs beside GitHub's token, cut from what the CLI is shown. Under a bash
             // policy, carried and handed to no command, as GitHub's token is not.
-            const onepassword = await claimOnePasswordToken({ store: host.store, sealKey: host.sealKey }, claim, (values) => deps.redact!.carry(claim.runId, values));
+            const onepassword = await onepasswordAtClaim;
             const paneToken = bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined ? onepassword : undefined;
             const paneCommandEnv = withRunToken(operatorGithub?.commandEnv, paneToken);
             const github = launch.repo === undefined ? undefined : await githubAppAccess(host.store, host.sealKey, launch.input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), repo: launch.repo });

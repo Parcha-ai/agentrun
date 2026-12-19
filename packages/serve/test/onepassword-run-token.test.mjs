@@ -21,6 +21,8 @@ import { archilControlFetch } from "./archil-control-fake.mjs";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
+import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 
 const { localWorkspace } = await import("../dist/workspace/index.js");
 const { answerText } = await import("../dist/workspace/executors.js");
@@ -284,6 +286,82 @@ test("a message sealed after the claim's commands opened the run's token and bef
   dropLease(claim);
   assert.deepEqual(spy.made, [firstToken], "WINDOW: the lease reads with the token the claim's commands hold, never the message's");
   assert.deepEqual(carried, [firstToken], "the redactor carries the one token the claim holds");
+});
+
+test("two stores in one process, each claiming a run of the same id at the same epoch: each claim's commands and lease read its own store's token, never the other's", async () => {
+  const { claimOnePasswordToken } = await import("../dist/runner/claim-secrets.js");
+  const fx = onePasswordFixture(scratchDir("run-op-stores-"));
+  const sealKey = randomBytes(32);
+  // The first store's run holds the fixture's token (Panes and Shared); the second store's, under the same id, one that reads Ops alone.
+  const theirs = token();
+  fx.edit((fixture) => (fixture.tokens[theirs] = { vaults: ["Ops"], environments: [] }));
+  const storeHolding = (held) => ({ sealedKeys: { get: async () => undefined }, runs: { launch: async (id) => ({ sealed: sealRunLaunch(sealKey, id, { onepassword: held }) }) }, settings: { get: async () => undefined } });
+  const one = storeHolding(fx.token);
+  const two = storeHolding(theirs);
+  const claim = { runId: "run_shared", epoch: 1 };
+  const [first, second] = await Promise.all([claimOnePasswordToken({ store: one, sealKey }, claim, () => {}), claimOnePasswordToken({ store: two, sealKey }, claim, () => {})]);
+  assert.equal(first, fx.token, "the first store's claim reads its own token");
+  assert.equal(second, theirs, "the second store's claim reads its own token, never the first store's");
+  const spy = spyMaker(fx.path);
+  const leaseOne = leaseFor(claim, { store: one, sealKey, env: {}, maker: spy.maker });
+  const leaseTwo = leaseFor(claim, { store: two, sealKey, env: {}, maker: spy.maker });
+  assert.notEqual(leaseOne, leaseTwo, "each store's claim has its own lease");
+  assert.equal((await leaseOne.grant(["op://Panes/Linear/credential"])).get("op://Panes/Linear/credential").value, fx.values.linear);
+  assert.equal((await leaseTwo.grant(["op://Ops/Deploy Host/credential"])).get("op://Ops/Deploy Host/credential").value, fx.values.ops);
+  assert.deepEqual(spy.made, [fx.token, theirs], "each lease's reader is made with its own store's token");
+  dropLease(claim);
+});
+
+test("a message that replaces the run's token while its claim's computer is set up reaches the next claim: this claim's commands carry the token it started with", { timeout: 60_000 }, async (t) => {
+  const { startRunner } = await import("../dist/runner/runner.js");
+  const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+  const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+  const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
+  const { runFolder } = await import("../dist/workspace/paths.js");
+  const dir = scratchDir("run-op-setup-");
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  let runner;
+  t.after(async () => {
+    await runner?.close().catch(() => {});
+    await closeOpenSessions();
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+  });
+  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Run it.", tools: ["bash"] } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Go." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } });
+  const folder = runFolder(dir, "agent-1", "run-1");
+  mkdirSync(folder, { recursive: true });
+  const sealKey = randomBytes(32);
+  const first = token();
+  const replacement = token();
+  // The run's launch as the store holds it at each read: its token is the one held when the read is asked.
+  let held = first;
+  const bound = (target, overrides) => new Proxy(target, { get: (object, key) => (key in overrides ? overrides[key] : typeof object[key] === "function" ? object[key].bind(object) : object[key]) });
+  const runs = bound(store.runs, { launch: async (id) => {
+    const now = held;
+    return { ...(await store.runs.launch(id)), sealed: sealRunLaunch(sealKey, id, { onepassword: now }) };
+  } });
+  const requests = [];
+  const route = {
+    model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => `not-a-secret-${"r"}` },
+    fetch: scriptedOrigin([{ call: "bash", args: { command: PRINT } }, { say: "done" }], requests), price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000,
+  };
+  // A message lands while the claim's computer is being set up: the launch holds the replacement from here on.
+  const computerForClaim = async () => {
+    held = replacement;
+    return streamingSandbox(folder);
+  };
+  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store: bound(store, { runs }), sealKey, routeOf: async () => route, computerForClaim };
+  runner = startRunner({ store, name: "runner-a", leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30,
+    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) }) });
+  for (const end = Date.now() + 30_000; requests.length < 2; await new Promise((resolve) => setTimeout(resolve, 20))) {
+    assert.ok(Date.now() < end, `the model was answered the bash call's result: ${JSON.stringify(await server.runs.get("run-1"))}`);
+  }
+  const result = JSON.stringify(requests[1].messages);
+  assert.equal(held, replacement, "the replacement landed during the claim's setup");
+  assert.ok(!result.includes(`op=${sha(replacement)}`), "SETUP: this claim's command never carries the replacement");
+  assert.match(result, new RegExp(`op=${sha(first)}`), "SETUP: this claim's command carries the token its claim started with");
 });
 
 test("a claim's lease never serves another run, an earlier epoch gets a dropped lease, a failed open is not kept, and an ask in flight when the claim ends is refused", async () => {

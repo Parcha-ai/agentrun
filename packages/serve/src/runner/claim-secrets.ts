@@ -381,6 +381,16 @@ export async function claimOnePasswordToken(deps: { readonly store: { readonly r
   return token;
 }
 
+/** claimOnePasswordToken asked as `claim` starts, before its setup awaits anything (its workspace, its MCP servers, its
+ *  computer): the claim uses the token its run held then, so a message that replaces it during the setup reaches the
+ *  run's next claim, as it does once the claim's commands have it. Returned unawaited for the step that hands it on; a
+ *  failure is that await's, never an unhandled rejection meanwhile. */
+export function claimOnePasswordTokenAtStart(deps: { readonly store: { readonly runs?: RunLaunchReader }; readonly sealKey: Buffer | undefined }, claim: { readonly runId: string; readonly epoch: number }, carry: (values: readonly string[]) => void): Promise<string | undefined> {
+  const asked = claimOnePasswordToken(deps, claim, carry);
+  asked.catch(() => undefined);
+  return asked;
+}
+
 /**
  * The run's own model key for claim `runId`, opened from its launch's sealed column under the runner's seal key (the
  * server sealed it there with mcp_auth, store/seal.ts). Undefined only where the server has no gateway and the run holds

@@ -290,32 +290,56 @@ export class VaultLease {
   }
 }
 
-/** The runner's leases, one per run it holds a claim of, each with its claim's epoch. */
-const leases = new Map<string, { epoch: number; lease: VaultLease }>();
+/** The store a claim is of, by its runs' launches where it has them, else by the store itself: one process may hold claims
+ *  of several stores (servers apart, a test's), and a run id and an epoch are only one store's. */
+type StoreScope = object;
 
-/** The run's own token per claim this runner holds, by run, with its claim's epoch (claimRunToken). */
-const runTokens = new Map<string, { epoch: number; read: Promise<string | undefined> }>();
+/** Each scope's entry for `runId` in `map`, made empty at the first ask. */
+function inScope<T>(map: Map<string, Map<StoreScope, T>>, runId: string): Map<StoreScope, T> {
+  let scoped = map.get(runId);
+  if (!scoped) map.set(runId, (scoped = new Map()));
+  return scoped;
+}
+
+/** `scope`'s entry for `runId` in `map` forgotten when it is still `entry`, and the run's emptied map with it. */
+function forget<T>(map: Map<string, Map<StoreScope, T>>, runId: string, scope: StoreScope, entry: T): void {
+  const scoped = map.get(runId);
+  if (scoped?.get(scope) !== entry) return;
+  scoped.delete(scope);
+  if (scoped.size === 0) map.delete(runId);
+}
+
+/** The runner's leases, one per run it holds a claim of in each store, each with its claim's epoch. */
+const leases = new Map<string, Map<StoreScope, { epoch: number; lease: VaultLease }>>();
+
+/** The run's own token per claim this runner holds, by run and store, with its claim's epoch (claimRunToken). */
+const runTokens = new Map<string, Map<StoreScope, { epoch: number; read: Promise<string | undefined> }>>();
 
 /** `claim`'s run's own token, opened from its launch once for the claim and shared by its commands
  *  (runner/claim-secrets.ts claimOnePasswordToken) and its lease: a message that replaces the token between the two
- *  reaches both at the run's next claim, never one of them in this one. An open that throws is not kept; an earlier
- *  claim's ask opens it unkept. Forgotten at the claim's release (dropLease). */
+ *  reaches both at the run's next claim, never one of them in this one. Kept by the store the launch is read from
+ *  (`deps.runs`): a claim of the same run id and epoch in another store opens its own. An open that throws is not kept;
+ *  an earlier claim's ask opens it unkept. Forgotten at the claim's release (dropLease). */
 export function claimRunToken(claim: { readonly runId: string; readonly epoch: number }, deps: { readonly runs: RunLaunchReader; readonly sealKey: Buffer }): Promise<string | undefined> {
-  const had = runTokens.get(claim.runId);
+  const scoped = inScope(runTokens, claim.runId);
+  const had = scoped.get(deps.runs);
   if (had?.epoch === claim.epoch) return had.read;
   if (had && had.epoch > claim.epoch) return openRunOnePassword(deps, claim.runId);
   const kept = { epoch: claim.epoch, read: openRunOnePassword(deps, claim.runId) };
-  kept.read.catch(() => runTokens.get(claim.runId) === kept && runTokens.delete(claim.runId));
-  runTokens.set(claim.runId, kept);
+  kept.read.catch(() => forget(runTokens, claim.runId, deps.runs, kept));
+  scoped.set(deps.runs, kept);
   return kept.read;
 }
 
 /** The lease of `claim` while this runner holds it: made at its first ask, shared by every consumer of the claim (an MCP
  *  server's headers, a pane's commands), so an Environment is read once for all of them. A claim of the run taken again
  *  (a later epoch) gets a new lease, and the earlier one is dropped: no value read for one claim serves another. An
- *  earlier claim still asking gets a lease that refuses everything. */
+ *  earlier claim still asking gets a lease that refuses everything. Kept by store (`deps.store`, by its runs' launches
+ *  where it has them): a claim of the same run id and epoch in another store gets its own lease. */
 export function leaseFor(claim: { readonly runId: string; readonly epoch: number }, deps: LeaseDeps): VaultLease {
-  const had = leases.get(claim.runId);
+  const scope: StoreScope = deps.store.runs ?? deps.store;
+  const scoped = inScope(leases, claim.runId);
+  const had = scoped.get(scope);
   if (had?.epoch === claim.epoch) return had.lease;
   const lease = new VaultLease({ ...deps, runId: claim.runId, epoch: claim.epoch });
   if (had && had.epoch > claim.epoch) {
@@ -323,16 +347,18 @@ export function leaseFor(claim: { readonly runId: string; readonly epoch: number
     return lease;
   }
   had?.lease.drop();
-  leases.set(claim.runId, { epoch: claim.epoch, lease });
+  scoped.set(scope, { epoch: claim.epoch, lease });
   return lease;
 }
 
 /** `claim` let go (runner.ts, beside its carried values): its lease forgets every value, and a consumer still holding it
- *  is refused from here on. A later claim's lease is not touched. */
+ *  is refused from here on. A later claim's lease is not touched. The release names no store, so a claim of the same run
+ *  id and epoch in another store of this process is let go too: what it read is forgotten, never served to this one. */
 export function dropLease(claim: { readonly runId: string; readonly epoch: number }): void {
-  if (runTokens.get(claim.runId)?.epoch === claim.epoch) runTokens.delete(claim.runId);
-  const had = leases.get(claim.runId);
-  if (had?.epoch !== claim.epoch) return;
-  had.lease.drop();
-  leases.delete(claim.runId);
+  for (const [scope, kept] of [...(runTokens.get(claim.runId) ?? [])]) if (kept.epoch === claim.epoch) forget(runTokens, claim.runId, scope, kept);
+  for (const [scope, had] of [...(leases.get(claim.runId) ?? [])]) {
+    if (had.epoch !== claim.epoch) continue;
+    had.lease.drop();
+    forget(leases, claim.runId, scope, had);
+  }
 }
