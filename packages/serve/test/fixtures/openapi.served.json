@@ -69236,6 +69236,10 @@
                 "type": "string",
                 "description": "With `model_error` or `harness_error`: the run's model as its start pinned it, `provider/model`. Absent on a run that pinned none."
               },
+              "spec": {
+                "const": true,
+                "description": "With `start_refused`: the computer's provider refused its spec itself, before any call to its vendor (an image, a network form, labels that don't fit what the vendor keeps), so no machine was made. Starting the run again gets the same answer until the agent's computer settings change. Absent on any other refusal."
+              },
               "provider": {
                 "type": "string",
                 "description": "With `rate_limited`: the computer provider whose rate limit refused the run's computer, by its id (`groundbox`). Absent for a provider that is not built in."
