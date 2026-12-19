@@ -197,11 +197,19 @@ export async function boundAgent({ cli, target, io, repo }) {
 }
 
 /** The server's capabilities when they say it is AgentRun cloud (`hosted: true`, hostedcaps/1), else undefined: a server
- *  of one's own, or one whose capabilities can't be read. Cloud binds no agent to a GitHub repository (it connects no
+ *  of one's own, or one whose capabilities can't be read (refused, unanswered in time, or the connection dropped). Cloud binds no agent to a GitHub repository (it connects no
  *  GitHub account) and keeps each workspace to agents of its own, under ids it scopes to the workspace, so neither the
  *  repo's agent nor the bare default id is the caller's there: a pane CLI with no --agent runs its own (ownAgent). */
 export async function hostedCapabilities({ cli, target, io }) {
-  const read = await call(cli, target, io, "GET", "/capabilities", undefined, { signal: AbortSignal.timeout(CAPABILITIES_READ_MS) });
+  let read;
+  try {
+    read = await call(cli, target, io, "GET", "/capabilities", undefined, { signal: AbortSignal.timeout(CAPABILITIES_READ_MS) });
+  } catch (error) {
+    // The read's connection dropped unanswered (exit 3, unreachable): a server of one's own, as one not answering is. A
+    // server truly out of reach is said by the agent's request that follows.
+    if (error?.code === 3) return undefined;
+    throw error;
+  }
   return read.answer?.hosted === true ? read.answer : undefined;
 }
 

@@ -342,7 +342,8 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
   let runs = 0;
   const listed = [...agents];
   const kept = new Map();
-  // Capabilities reads held unanswered (`capabilities: "hang"`), let go at the test's end.
+  // Capabilities reads held unanswered (`capabilities: "hang"`), let go at the test's end; or their connection dropped
+  // unanswered (`capabilities: "reset"`).
   const hung = [];
   const server = createServer(async (req, res) => {
     let body = "";
@@ -354,7 +355,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
     if (req.method === "GET" && url.pathname === "/v2/caller") return (seen.callers += 1), callerRefused ? json(callerRefused.status, { error: { code: callerRefused.code, message: callerRefused.message } }) : json(200, callers[token]);
     if (hosted && req.method === "GET" && /^\/v2\/runs\/run-\d+$/.test(url.pathname)) return json(200, { run_id: url.pathname.split("/").at(-1), status: "running" });
     if (req.method === "GET" && url.pathname === "/v2/runs/run-7") return json(200, { run_id: "run-7", status: "running", ...(cap === undefined ? {} : { cost: { usd: 0.1, ...(cap === null ? {} : { cap_usd: cap }) } }) });
-    if (req.method === "GET" && url.pathname === "/v2/capabilities") return (seen.capabilities += 1), capabilities === "hang" ? void hung.push(res) : capabilities === null ? res.writeHead(404).end() : json(200, capabilities);
+    if (req.method === "GET" && url.pathname === "/v2/capabilities") return (seen.capabilities += 1), capabilities === "hang" ? void hung.push(res) : capabilities === "reset" ? void req.socket.destroy() : capabilities === null ? res.writeHead(404).end() : json(200, capabilities);
     seen.requests.push(`${req.method} ${req.url}`);
     if (req.method === "GET" && url.pathname === "/v2/agents" && url.searchParams.get("archived") === "true") return json(200, { agents: archived, next_cursor: null });
     if (req.method === "GET" && url.pathname === "/v2/agents") {
@@ -785,8 +786,8 @@ test("on AgentRun cloud, two agentrun codex the same member starts at once make 
   assert.deepEqual(seen.runs.map((run) => run.agent), [A_AGENT, A_AGENT]);
 });
 
-test("a server of one's own (capabilities without hosted, none at all, or a read not answered within its bound): agentrun codex with no --agent picks its agent as before", { timeout: 60_000 }, async (t) => {
-  for (const capabilities of [LOCAL_CAPABILITIES, null, "hang"]) {
+test("a server of one's own (capabilities without hosted, none at all, a read not answered within its bound, or its connection dropped): agentrun codex with no --agent picks its agent as before", { timeout: 60_000 }, async (t) => {
+  for (const capabilities of [LOCAL_CAPABILITIES, null, "hang", "reset"]) {
     const { dir, env: base0 } = scratch("codex-local-same");
     const { seen, base } = await projectServer(t, { capabilities, agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }] });
     const { codex, env } = codexIn(dir, base0);
@@ -799,6 +800,18 @@ test("a server of one's own (capabilities without hosted, none at all, or a read
     assert.deepEqual(seen.agents, []);
     assert.deepEqual([seen.capabilities, seen.callers], [2, 0]);
   }
+  // No server at the address at all: the capabilities read is no answer, and the request after it says so, exit 3.
+  const gone = createServer();
+  gone.listen(0, "127.0.0.1");
+  await once(gone, "listening");
+  const port = gone.address().port;
+  await new Promise((resolve) => gone.close(resolve));
+  const { dir, env: base0 } = scratch("codex-local-gone");
+  mkdirSync(join(dir, "plain"));
+  const { codex, env } = codexIn(dir, base0);
+  const out = await cli(env, ["codex", "--base-url", `http://127.0.0.1:${port}/v2`, "--codex", codex], { cwd: join(dir, "plain") });
+  assert.equal(out.code, 3, out.err);
+  assert.match(out.err, /Cannot reach the server at http:\/\/127\.0\.0\.1:\d+\/v2/);
 });
 
 test("the caller's own pane agent: its id an HMAC keyed by the key's secret over its workspace, never one from the key's id; in a list, the one under that id (plain or behind the workspace's prefix) with its name, harness and instructions; the plain id first, else the first made", async () => {
