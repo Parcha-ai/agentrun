@@ -5,10 +5,10 @@
 import { DEFAULT_HARNESS } from "./harness.js";
 import { widestForm } from "./held-form.js";
 import { harnessOf } from "./harness-table.js";
-import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./redact/secrets.js";
+import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, MIN_SECRET, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./redact/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
-import { holds, type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, type Span } from "./redact/match.js";
+import { holds, holdsPropertyName, type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, squeeze, type Span } from "./redact/match.js";
 import { savedGatewayIn } from "./model-gateway.js";
 
 /** The key a run's model requests carry, and who reads it: a provider's (saved in Settings → Model keys, or set where
@@ -249,7 +249,7 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
       // tail (tailOf: `hold` characters the matcher sees, at most a piece), covered too, for the head of a value whose
       // rest comes after it. One read, the two joined by a line break, as each piece is one.
       const outside = marks();
-      const head = counted(() => peek(text, start, hold, fold, outside));
+      const head = counted(() => peek(text, start, hold, fold, outside, secrets));
       const tail = head === undefined ? undefined : counted(() => tailOf(text, start, to, hold, fold, outside));
       if (head === undefined || tail === undefined) unread = true;
       else {
@@ -280,7 +280,7 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
     scanned.chars += space < 0 ? Math.min(ANSWER_PIECE, text.length - from) : space + 1;
     const runTo = from + (space < 0 ? ANSWER_PIECE : space);
     const outside = marks();
-    const ahead = counted(() => peek(text, from, hold, fold, outside));
+    const ahead = counted(() => peek(text, from, hold, fold, outside, secrets));
     if (ahead === undefined) unread = true;
     else {
       const rest = runTo > from + ahead.length ? text.slice(from, runTo) : ahead;
@@ -322,10 +322,15 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
  *  Undefined, so the caller withholds the text, where a view shows fewer than `count` in a piece of text (a run of
  *  whitespace written short): no redaction pass reads more than a piece; where a backspace in it strikes out what
  *  stands before `from`; and where the read has visited more than READ_BUDGET characters. */
-function peek(text: string, from: number, count: number, fold: boolean, marks: Marks): string | undefined {
+function peek(text: string, from: number, count: number, fold: boolean, marks: Marks, secrets: readonly string[]): string | undefined {
   let spent = scanned.chars + READ_BUDGET;
   count += marks.backspacesFrom(from);
   const open = marks.openAt(from);
+  // Look through the whitespace the widest read can shorten: a long run may stand before the name that needs this pass.
+  const beforeNames = scanned.chars;
+  const names = holdsPropertyName(collapsed(text, from, ANSWER_PIECE, marks).stretch);
+  const heldForms = names ? heldNeedles(secrets).forms.map(squeeze).filter(Boolean) : [];
+  spent += scanned.chars - beforeNames;
   for (const size of widths(count)) {
     const before = scanned.chars;
     const { stretch, whole } = collapsed(text, from, size, marks);
@@ -333,7 +338,8 @@ function peek(text: string, from: number, count: number, fold: boolean, marks: M
     spent += scanned.chars - before;
     if (whole) return stretch;
     let end = 0;
-    for (const ends of shownIn(stretch, fold, undefined, count, open)) {
+    const nameReach = { end: 0, texts: [] as string[] };
+    for (const ends of shownIn(stretch, fold, undefined, count, open, undefined, names, nameReach)) {
       if (scanned.chars > spent || ends === undefined) return undefined;
       if (ends.length < count) {
         end = -1;
@@ -341,7 +347,17 @@ function peek(text: string, from: number, count: number, fold: boolean, marks: M
       }
       end = Math.max(end, ends[count - 1]!);
     }
-    if (end >= 0) return stretch.slice(0, end);
+    // Names alone may already show the head of a held value while the bounded stretch ends in a long intervening value.
+    // The next name could complete it beyond this read, so fail closed rather than return a shorter visible prefix.
+    if (names && size === ANSWER_PIECE && !whole
+      && nameReach.texts.some((reading) => {
+        const head = squeeze(reading);
+        return [...head].length >= MIN_SECRET && heldForms.some((form) => form.startsWith(head));
+      })) return undefined;
+    if (end >= 0) end = Math.max(end, nameReach.end);
+    // A property-name pass may reach a name past the shortest stretch. Read the widest stretch before fixing the end,
+    // so a short one cannot hide a later name.
+    if (end >= 0 && (!names || size === ANSWER_PIECE)) return stretch.slice(0, end);
   }
   return undefined;
 }
