@@ -214,10 +214,10 @@ export interface RevisionRow {
 }
 
 /** How a run ended, beside its state. An ended run (state 'ended'): 'escalated' (it finished its work and waits for a
- *  person, which the v2 status reads as completed with a review) or 'completed'. A stopped run (state 'stopped'): 'stopped'
- *  when a person stopped it (its turn ended, never the run: an agentic run reads input_required and idle, as main's
- *  statusOf reads a stopped run, and a person's message reopens it), 'cancelled' when it was cancelled (over for good). A
- *  failed run says so in its state. */
+ *  person, which the v2 status reads as completed with a review) or 'completed'; null is a plain completion. A stopped
+ *  run (state 'stopped'): 'stopped' when a person stopped it (its turn ended, never the run: an agentic run reads
+ *  input_required and idle, as main's statusOf reads a stopped run, and a person's message reopens it), 'cancelled'
+ *  when it was cancelled (over for good). A failed run says so in its state. */
 export type RunOutcome = "completed" | "escalated" | "stopped" | "cancelled";
 
 /** A pane run as Runs.paneRuns reads it: its row's few fields and its pane's CLI (its launch's `pane`). */
