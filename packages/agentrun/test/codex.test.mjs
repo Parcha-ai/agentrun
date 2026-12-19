@@ -335,7 +335,7 @@ const CLOUD_CAPABILITIES = { backend: "hosted", hosted: true, places: { modes: [
  *  Idempotency-Key (`seen.keys`) answers a create made under it again (409 idempotency_in_progress while it is made, which
  *  takes `hosted.createMs`), and a start of an agent not listed is 403, as an id of another workspace's is. `seen.created`:
  *  the agents a create made. */
-async function projectServer(t, { agents = [], page = 2, taken = [], existing = false, missing = [], cap, panes, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [] } = {}) {
+async function projectServer(t, { agents = [], page = 2, taken = [], existing = false, missing = [], cap, panes, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused } = {}) {
   const seen = { requests: [], agents: [], runs: [], capabilities: 0, keys: [], created: [], callers: 0, starts: [] };
   // On a hosted server, each agent's live pane, by its run: a start on an agent with one joins it (existing: true).
   const live = new Map();
@@ -365,6 +365,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
     if (req.method === "POST" && url.pathname === "/v2/agents") {
       const made = JSON.parse(body);
       seen.agents.push(made);
+      if (createRefused) return json(createRefused.status, { error: { code: createRefused.code, message: createRefused.message, ...(createRefused.details ? { details: createRefused.details } : {}) } });
       if (hosted) {
         const key = req.headers["idempotency-key"];
         seen.keys.push(key ?? null);
@@ -695,6 +696,27 @@ test("on AgentRun cloud outside a checkout, agentrun codex runs the caller's own
     assert.deepEqual([refusing.seen.requests, refusing.seen.agents], [[], []]);
   }
 
+  // A member whose role can't deploy agents: the create refused 403, reason role_denied (in details.reason, as the hosted
+  // API sends it). What it needs and who can give it, with --agent, and the server's own words after; exit 4. A 403 for
+  // anything else (a key without the deploy scope): the server's words alone, never the role line; exit 4 too. Nothing
+  // started either way.
+  {
+    const { dir: dir5, env: env5 } = scratch("codex-cloud-no-deploy");
+    const five = codexIn(dir5, env5);
+    const role = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, createRefused: { status: 403, code: "forbidden", message: "Your role in this workspace cannot do this.", details: { reason: "role_denied" } } });
+    const out = await cli(five.env, ["codex", "--base-url", role.base, "--codex", five.codex], { cwd: dir5 });
+    assert.equal(out.code, 4, out.err);
+    assert.ok(out.err.includes("agentrun codex: making the Codex agent for you needs a workspace role that can deploy agents; ask a workspace admin for one, or name an agent with --agent AGENT_ID. The server answered forbidden: Your role in this workspace cannot do this.\n"), out.err);
+    assert.doesNotMatch(out.err, /no agent was made|GitHub/);
+    assert.deepEqual(role.seen.runs, []);
+    const scope = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, createRefused: { status: 403, code: "forbidden", message: "This key cannot deploy agents. Sign in with `agentrun login --to cloud`.", details: { reason: "scope_denied", required_scope: "agentrun:deploy" } } });
+    const keyed = await cli(five.env, ["codex", "--base-url", scope.base, "--codex", five.codex], { cwd: dir5 });
+    assert.equal(keyed.code, 4, keyed.err);
+    assert.ok(keyed.err.includes("agentrun codex: no agent was made: forbidden: This key cannot deploy agents. Sign in with `agentrun login --to cloud`. Name one with --agent AGENT_ID.\n"), keyed.err);
+    assert.doesNotMatch(keyed.err, /workspace role|workspace admin/);
+    assert.deepEqual(scope.seen.runs, []);
+  }
+
   // A create the server refuses: its words, and --agent, never the GitHub hint.
   const { dir: dir2, env: env2 } = scratch("codex-cloud-refused");
   const refusing = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, taken: [A_AGENT] });
@@ -743,7 +765,7 @@ test("on AgentRun cloud, the caller's own agent archived: said, with how to unar
   const { codex, env } = codexIn(dir, base0);
   const out = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
   assert.equal(out.code, 1, out.err);
-  assert.ok(out.err.includes(`agentrun codex: the Codex agent made for you, ${A_AGENT}, is archived. Unarchive it with \`agentrun agents unarchive ${A_AGENT} --base-url ${base}\`, or name another with --agent AGENT_ID.`), out.err);
+  assert.ok(out.err.includes(`agentrun codex: the Codex agent made for you, ${A_AGENT}, is archived. A workspace admin can unarchive it with \`agentrun agents unarchive ${A_AGENT} --base-url ${base}\`, or name another with --agent AGENT_ID.`), out.err);
   assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&archived=true"], "nothing posted");
   assert.deepEqual(seen.agents, []);
 
