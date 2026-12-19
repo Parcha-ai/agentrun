@@ -2,13 +2,13 @@
 // requests through the session's real proxy to a scripted provider. One session is one run: a client's turn is the
 // session's own submission, any client sees every turn, and the session's booking pays for all of them.
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { foldSession } from '@parcha/agentrun-kernel/kernel';
-import { transcriptOf } from '@parcha/agentrun-kernel/process';
+import { foldSession, openDrive } from '@parcha/agentrun-kernel/kernel';
+import { NativeJournal, transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter, NEW_RUN } from '@parcha/agentrun-harness-codex';
 import { CodexAttachHub, DRIVE_DOWN, NOT_RUNNING } from '../dist/attach.js';
@@ -111,6 +111,38 @@ test("a client's turn is the session's own submission: placed and journaled as a
   // Paid on the session's own booking, as a console's turn is.
   assert.equal(s.booked.length, paidBefore + 1);
   assert.ok(s.booked.at(-1) > 0);
+});
+
+test("an attached session's first turn, a client's, reaches the model on the drive's own key; its app-server runs on the harness's one config, with the shared shell policy, which a client cannot change", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { script: ['shell env'], env: { SESSION_LOOPBACK_TOKEN: 'loopback-secret' } });
+  const tui = client(s.session, s.door);
+  // Config writes are not the client's: refused, never sent to app-server.
+  for (const method of ['config/value/write', 'config/batchWrite']) {
+    const wrote = await tui.ask(method, { keyPath: 'shell_environment_policy.inherit', value: 'all', edits: [{ keyPath: 'shell_environment_policy.inherit', value: 'all' }] });
+    assert.ok(wrote.error && !wrote.result, `${method}: ${JSON.stringify(wrote)}`);
+  }
+  const started = await tui.ask('turn/start', { clientUserMessageId: 'tui-first', input: [{ type: 'text', text: 'list the env' }] });
+  assert.equal(typeof started.result?.turn?.id, 'string', JSON.stringify(started));
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  // The model was reached through the drive's gateway on the key app-server was given (KEY_ENV), and booked.
+  assert.ok(s.booked.length >= 1 && s.booked.every((usd) => usd > 0), JSON.stringify(s.booked));
+  // The one config the harness writes for every drive: core variables only for any command, less HARNESS_* (the model
+  // key) and *TOKEN*. Codex's own shell is off in a run's session, so a command it asks for is declined, never run.
+  const configs = readdirSync(s.dir, { recursive: true }).filter((f) => String(f).endsWith('config.toml')).map((f) => readFileSync(join(s.dir, String(f)), 'utf8'));
+  assert.ok(configs.length >= 1);
+  for (const config of configs) {
+    const table = (name) => config.split('\n\n').find((block) => block.startsWith(`[${name}]\n`)) ?? '';
+    const policy = table('shell_environment_policy');
+    assert.match(policy, /^inherit = "core"$/m, config);
+    assert.ok(policy.split('\n').includes('exclude = ["HARNESS_*", "*TOKEN*"]'), config);
+    assert.match(config, /^env_key = "HARNESS_CODEX_GATEWAY_KEY"$/m);
+    // A `*TOKEN*` variable given for the box is not set for its commands.
+    assert.ok(!table('shell_environment_policy.set').includes('TOKEN'), config);
+  }
+  const said = JSON.stringify(await s.transcript());
+  assert.match(said, /shell declined/);
+  assert.ok(!said.includes('loopback-secret'));
+  tui.close();
 });
 
 test('a follow-up through the session continues the same thread, and a client that attaches again sees it', { timeout: 30_000 }, async (t) => {
@@ -578,7 +610,9 @@ test("a subscribed client that resumes again and leaves before the answer is not
   assert.equal(h.got.length, before, 'nothing is sent to a client that left');
 });
 
-test("a client attaching after a stopped turn's call never started runs no call: the attach is no turn", { timeout: 60_000 }, async (t) => {
+/** A session whose first claim's turn the gate parked on a `lookup` call before its intent, then let go; its next claim
+ *  open with the stopped turn settled. `ran`: the call's runs. `rollout()`: the lines the next Codex resumes from. */
+async function stoppedOnUnstartedCall(t) {
   const dir = mkdtempSync(join(ROOT, 'unstarted-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(['call lookup {"q":"x"}']));
@@ -595,7 +629,6 @@ test("a client attaching after a stopped turn's call never started runs no call:
   const spec = { key: 'u1', label: 'root', system: [], tools: [lookup], context: 'fresh' };
   const store = memorySessionStore();
   const models = { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} };
-  // The first claim: the gate parks the call before its intent, and the claim lets the session go.
   const first = new AbortController();
   let parked;
   const wasParked = new Promise((resolve) => (parked = resolve));
@@ -605,20 +638,49 @@ test("a client attaching after a stopped turn's call never started runs no call:
   first.abort();
   await a.turnEnd().catch(() => undefined);
   await a.close();
-  // The next claim settles the stopped turn, and a client attaches with no turn of its own.
+  const callId = JSON.stringify(await store.read('u1')).match(/call_[A-Za-z0-9_-]+/)?.[0];
   const b = await adapter.open(spec, { writer: await store.open('u1'), models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
   t.after(() => b.close());
   assert.equal(b.state, 'open_turn');
   await b.settleOpenTurn();
-  const tui = client(b, { submit: (text, id) => b.send(text, { id }), interrupt: async () => {} });
-  const read = await tui.ask('thread/read', {});
-  assert.ok(read.result?.thread, JSON.stringify(read));
+  const rollout = async () => {
+    const drive = await openDrive({ writer: await store.open('u1'), signal: new AbortController().signal });
+    const journal = new NativeJournal(drive);
+    const thread = journal.records('codex.thread').at(-1)?.data;
+    return thread ? (await journal.read(`rollout:${thread.threadId}`)).map((record) => JSON.parse(record.data)) : [];
+  };
+  return { b, ran, rollout };
+}
+
+/** The calls in `lines` with no output line, and each call's outputs. */
+function callsIn(lines) {
+  const calls = lines.filter((l) => l.payload?.type === 'function_call').map((l) => l.payload.call_id);
+  const outputs = (id) => lines.filter((l) => l.payload?.type === 'function_call_output' && l.payload.call_id === id).map((l) => l.payload.output);
+  return { dangling: calls.filter((id) => outputs(id).length === 0), outputs: Object.fromEntries(calls.map((id) => [id, outputs(id)])) };
+}
+
+test("a stopped turn's unstarted call is settled the same way whether the next turn is a plain send or a client's after an attach: run once, its output in the rollout, nothing left dangling, and the attach alone runs nothing", { timeout: 90_000 }, async (t) => {
+  // (a) A plain send.
+  const plain = await stoppedOnUnstartedCall(t);
+  await plain.b.send('next');
+  assert.equal((await plain.b.turnEnd()).status, 'completed');
+  const a = callsIn(await plain.rollout());
+  // (b) A client attaches (no turn), then starts its own.
+  const attached = await stoppedOnUnstartedCall(t);
+  const tui = client(attached.b, { submit: (text, id) => attached.b.send(text, { id }), interrupt: async () => {} });
+  assert.ok((await tui.ask('thread/read', {})).result?.thread);
   await new Promise((r) => setTimeout(r, 500));
-  assert.deepEqual(ran, [], 'the attach ran no call');
-  // The client's own turn is a turn: the held drive takes it, and the stopped turn's call stays unrun.
-  const started = await tui.ask('turn/start', { input: [{ type: 'text', text: 'now' }] });
+  assert.deepEqual(attached.ran, [], 'the attach ran no call');
+  const started = await tui.ask('turn/start', { input: [{ type: 'text', text: 'next' }] });
   assert.ok(started.result?.turn?.id, JSON.stringify(started));
-  assert.equal((await b.turnEnd()).status, 'completed');
-  assert.deepEqual(ran, []);
+  assert.equal((await attached.b.turnEnd()).status, 'completed');
+  const b = callsIn(await attached.rollout());
   tui.close();
+  // The same outcome for the call on both paths.
+  assert.deepEqual(plain.ran, [{ q: 'x' }], 'a plain send runs it once');
+  assert.deepEqual(attached.ran, plain.ran, 'a client turn after an attach runs it the same');
+  assert.deepEqual(a.dangling, [], 'no call left without its output for the next request');
+  assert.deepEqual(b.dangling, []);
+  assert.deepEqual(Object.values(b.outputs), Object.values(a.outputs));
+  assert.deepEqual(Object.values(a.outputs), [['found']]);
 });

@@ -21,6 +21,9 @@ app-server.
    it does today, over stdio. Clients never get a connection to it. The adapter session holds a `CodexAttachHub`. A
    client (the host's WebSocket to the TUI) joins the hub, and the hub talks to whichever drive is live. The hub keeps
    the session's clients across drives, so an app-server restart or a new drive is a relink and the TUI does not see it.
+   An attached session's app-server is the drive's own, on the one config the harness writes for every drive: the shared
+   `shell_environment_policy` (core variables, less `HARNESS_*` and `*TOKEN*`), Codex's own shell off, and the model key
+   the drive mints for its proxy in its environment. A client cannot write config (`config/*` writes are refused).
 2. **Every turn has one door.** A client's `turn/start` and `turn/steer` are never forwarded raw. The hub hands their
    text to the host's door (the run's message queue, the same one the console posts to), under the client's
    `clientUserMessageId` (a fresh id when the session already holds that one). The host sends it to the session as a
@@ -48,7 +51,7 @@ app-server.
    waits for the next submission instead of exiting. It lets go when the last client has been gone for a grace period
    (default 30 s), or near the invocation's deadline, after which the hub relinks the next drive. A client that
    attaches to an idle session starts a drive with no turn: it rebuilds the home from the journal, resumes the thread
-   and holds. That drive runs nothing: a call a stopped turn left unstarted is not run for an attach. A fresh thread is given its rollout at once (an `other` item, which Codex keeps out of the model's input),
+   and holds. That drive runs nothing and tells nothing: a call a stopped turn left unstarted is neither run nor answered for an attach, and a drive that has such calls takes no turn. The next submission, a client's or a plain send, goes to a drive of its own, which settles them first (runs what it can, tells the rest), so the call's outcome is the same whether or not a client attached. A fresh thread is given its rollout at once (an `other` item, which Codex keeps out of the model's input),
    so the client can resume it before the first turn.
 6. **Detach and reattach.** Detaching drops a client and nothing else. A turn in flight goes on and is journaled. A
    client that reattaches, to the same drive or a later one, resumes the run's thread and sees every turn: its own, the

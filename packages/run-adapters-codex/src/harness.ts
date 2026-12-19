@@ -771,6 +771,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
 
   /** One drive on one attach of the session's VM. */
   async function driveOn(ctx: DriveContext, spec: CodexMachine, deadline: number, invocation: Invocation, held: { lost?: boolean }): Promise<void> {
+    /** Host calls this drive resumed with and did not settle (it was woken for clients alone): it holds, and takes no turn. */
+    let callsLeft = false;
     const journal = new NativeJournal(ctx);
     // The turn's budget kept on this drive's journal: a resume answers the calls it left on its answer's facts.
     journalTurn(options.resultBudget?.turn, journal);
@@ -856,9 +858,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // finished is answered with its recorded result; one with an intent and no outcome is left to the recovery below,
         // never run again. Each answer is its function_call_output line in the mirrored rollout, which Codex resumes from.
         // A call the gate parks rejects here, nothing written. A drive with nothing to do but hold for clients (an attach
-        // between turns: no submission waiting, no turn to recover) runs none: a client's attach is no turn, and a call its
-        // stopped turn left unstarted is the next turn's to settle, on that turn's own drive.
+        // between turns: no submission waiting, no turn to recover) runs none: a client's attach is no turn. Such a drive
+        // takes no turn either (its hold lets the next submission go to a drive of its own, `callsLeft`), so the next turn
+        // settles them first, as a turn with no client does.
         const forClientsOnly = ctx.pending().length === 0 && !recoveryNote(ctx.state());
+        callsLeft = forClientsOnly && danglingCalls(lines).length > 0;
         if (!forClientsOnly) await resumeUnstartedCalls(ctx, bridge, danglingCalls(lines), async (call, outcome) => {
           const settled = settleCall(lines, call.callId, outcome);
           journal.append(rolloutStream(resume.threadId), settled.at(-1));
@@ -1703,8 +1707,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       await driveFiles.catchUp();
       // A turn a crash cut off.
       const note = recoveryNote(ctx.state());
-      // With no recovery note, calls the rollout left unanswered still get their outputs before any turn is sent.
-      if (!note && resume) await code.repairUnnoted(lines);
+      // With no recovery note, calls the rollout left unanswered still get their outputs before any turn is sent. A drive
+      // for clients alone that left host calls unsettled (`callsLeft`) sends no turn: the next turn's drive runs what it
+      // can of them first and tells the rest, as a turn with no client does, so the outcome is the same either way.
+      if (!note && resume && !callsLeft) await code.repairUnnoted(lines);
       if (note) {
         const summary = summarizeRollout(lines);
         const owed = owedSubmissions(ctx.state(), note.turn.placed, summary.clientIds);
@@ -1762,7 +1768,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         for (;;) {
           if (Date.now() >= until) return false;
           await guard(ctx.refresh());
-          if (ctx.pending().length > 0) return true;
+          // A submission is a turn: this drive's, unless it left calls unsettled, which the turn's own drive settles first.
+          if (ctx.pending().length > 0) return !callsLeft;
           if (!point.wanted()) return false;
           const offs: (() => void)[] = [];
           await guard(
