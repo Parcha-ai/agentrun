@@ -4199,8 +4199,11 @@ header, a pane's grants) are read with the run's token too, never the server's o
 An API-only server (`AGENTRUN_API_ONLY=1`), which hosts many workspaces, never reads with its own token: a run there
 that brings none reads no 1Password, and its commands get no `OP_SERVICE_ACCOUNT_TOKEN`. Its runners learn it from the
 store, where the server holds it at start. A self-hosted server keeps its own token for runs that bring none.
-A message that brings a token replaces the run's from its next claim on; one that brings none keeps it. A run that
-ended has its token erased with its launch secrets, so a message that opens it again brings the token afresh.
+A message that brings a token replaces the run's from its next claim on, for its commands and its 1Password references
+alike; one that brings none keeps it. A run that ended has its token erased with its launch secrets, so a message that
+opens it again brings the token afresh. The runner that claims the run reads the token, so while a runner of a release
+that does not know it is there, a start or a message that brings one is 503 `unavailable` and
+`capabilities.features.run_onepassword` is false.
 
 ## MCP servers
 

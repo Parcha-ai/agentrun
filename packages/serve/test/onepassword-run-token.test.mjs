@@ -27,13 +27,15 @@ const { answerText } = await import("../dist/workspace/executors.js");
 const { runHands } = await import("../dist/workspace/run-tools.js");
 const { withRunToken, openRunOnePassword } = await import("../dist/onepassword/run-token.js");
 const { operatorGithubTokens } = await import("../dist/runner/operator-github.js");
-const { VaultLease, NO_RUN_TOKEN } = await import("../dist/onepassword/lease.js");
+const { VaultLease, NO_RUN_TOKEN, leaseFor, dropLease } = await import("../dist/onepassword/lease.js");
 const { API_ONLY_MCP_ORIGINS_KEY } = await import("../dist/mcp-api-only-origins.js");
 const { fakeMaker } = await import("../dist/onepassword/fake.js");
 const { openRunLaunch, sealRunLaunch } = await import("../dist/store/seal.js");
 const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
+const presence = await import("../dist/runner/presence.js");
+const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
 
 const token = () => `ops_${randomBytes(48).toString("base64url")}`;
 const sha = (text) => createHash("sha256").update(text).digest("hex");
@@ -190,6 +192,39 @@ test("the claim's lease reads with the run's own token, never the runner's OP_SE
   assert.equal((await none.lease.grant(["op://Ops/Deploy Host/credential"])).get("op://Ops/Deploy Host/credential").value, none.fx.values.ops);
 });
 
+test("a message's replacement token reaches the claim's lease at the run's next claim, as its commands' does: the lease keeps the token its claim first opened, and the launch is opened once", async () => {
+  const sealKey = randomBytes(32);
+  const fx = onePasswordFixture(scratchDir("run-op-swap-"));
+  // Token A reads Panes and Shared (the fixture's); token B, which a message hands mid-claim, reads Ops alone.
+  const replacement = token();
+  fx.edit((fixture) => (fixture.tokens[replacement] = { vaults: ["Ops"], environments: [] }));
+  let held = fx.token;
+  let opens = 0;
+  const runs = { launch: async () => ((opens += 1), { sealed: sealRunLaunch(sealKey, "run_1", { onepassword: held }) }) };
+  const store = { sealedKeys: { get: async () => undefined }, runs, settings: settingsOf(true) };
+  const claim = { runId: "run_1", epoch: 1 };
+  const clock = { at: 0 };
+  const deps = { store, sealKey, env: {}, maker: fakeMaker(fx.path), ttlMs: 1_000, now: () => clock.at };
+  const lease = leaseFor(claim, deps);
+  const linear = "op://Panes/Linear/credential";
+  const deploy = "op://Ops/Deploy Host/credential";
+  assert.equal((await lease.grant([linear])).get(linear).value, fx.values.linear, "read with A");
+  held = replacement;
+  // Past the TTL, every value is read again: still with A, never B, for the rest of this claim.
+  clock.at += 2_000;
+  const same = await lease.grant([linear, deploy]);
+  assert.equal(same.get(linear).value, fx.values.linear, "still A mid-claim");
+  assert.ok("refused" in same.get(deploy), "B's vault is not read mid-claim");
+  assert.equal(opens, 1, "the launch is opened once per claim");
+  // The next claim opens the launch again and reads with B.
+  const next = leaseFor({ runId: "run_1", epoch: 2 }, deps);
+  const after = await next.grant([deploy, linear]);
+  assert.equal(after.get(deploy).value, fx.values.ops, "B from the next claim");
+  assert.ok("refused" in after.get(linear), "A's vault is no longer read");
+  assert.deepEqual((await lease.grant([linear])).get(linear), { refused: "the run's claim has ended" }, "the earlier claim's lease was dropped");
+  dropLease({ runId: "run_1", epoch: 2 });
+});
+
 /** A store's settings as an API-only server holds them for its runners (holdApiOnlyMcpOrigins), or a self-hosted one's. */
 const settingsOf = (apiOnly) => ({ get: async (key) => (apiOnly && key === API_ONLY_MCP_ORIGINS_KEY ? { origins: [] } : undefined) });
 
@@ -327,6 +362,72 @@ test("a message's token replaces the run's from its next claim, the one it repla
   assert.equal(openRunLaunch(sealKey, runId, await sealed())?.onepassword, second, "a message with none keeps the run's");
 });
 
+test("a runner's build knows a run's own token from RUN_ONEPASSWORD_FLOOR, by tool_settings' rule", async () => {
+  const { RUN_ONEPASSWORD_FLOOR: FLOOR, knowsRunOnePassword, runOnePasswordKnown, refuseRunOnePasswordWhileEarlierRunner } = presence;
+  const before = FLOOR.replace(/\d+$/, (n) => String(Number(n) - 1));
+  assert.equal(knowsRunOnePassword(FLOOR, "0.1.0-beta.1"), true, "the floor");
+  assert.equal(knowsRunOnePassword(before, "0.1.0-beta.1"), false, "the release before it");
+  assert.equal(knowsRunOnePassword(null, "0.1.0-beta.1"), false, "no version");
+  assert.equal(knowsRunOnePassword("0.1.0-beta.83", "0.1.0-beta.83"), false, "a release number shared with the server is not its build");
+  assert.equal(knowsRunOnePassword("0.1.0-canary.7.gabc1234", "0.1.0-canary.7.gabc1234"), true, "a canary of the server's own build");
+  const runners = (...versions) => ({ live: async () => versions.map((version, i) => ({ runner: `runner-${i}`, version })) });
+  assert.equal(await runOnePasswordKnown(runners(), "0.1.0-beta.1"), true, "no runner");
+  assert.equal(await runOnePasswordKnown(runners(FLOOR, before), "0.1.0-beta.1"), false, "one earlier runner");
+  await refuseRunOnePasswordWhileEarlierRunner(runners(FLOOR), "0.1.0-beta.1");
+  await assert.rejects(refuseRunOnePasswordWhileEarlierRunner(runners(FLOOR, before), "0.1.0-beta.1"), (error) => error.code === "unavailable" && /runner-1/.test(error.message) && /onepassword_token/.test(error.message) && error.message.includes(FLOOR));
+});
+
+test("through the API: while a runner of an earlier build is there, a start or a message that hands a token is 503 unavailable and nothing is written, capabilities say false; one without a token is taken; once every runner knows it, it is taken", { timeout: 60_000 }, async (t) => {
+  const sealKey = randomBytes(32);
+  withEnv(t, { AGENTRUN_SEAL_KEY: sealKey.toString("base64") }, ["OP_SERVICE_ACCOUNT_TOKEN"]);
+  const server = await serve(t, { runner: false });
+  assert.equal((await server.api("POST", "/agents", agent("builder", { harness: "pi" }))).status, 201);
+  const store = await openSqliteStore({ dataDir: server.data, role: "runner" });
+  t.after(() => store.close());
+  const first = token();
+  const started = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: first });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 4 };
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1000" });
+  assert.equal((await server.api("GET", "/capabilities")).body.features.run_onepassword, false, "an earlier runner is there");
+  const refused = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: token() });
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "unavailable");
+  assert.match(refused.body.error.message, /runner-old at 0\.1\.0-beta\.1000/);
+  assert.equal((await server.api("GET", "/agents/builder/runs")).body.runs.length, 1, "no run was written");
+  const second = token();
+  const message = await server.api("POST", `/runs/${runId}/messages`, { content: "again", onepassword_token: second });
+  assert.equal(message.status, 503, JSON.stringify(message.body));
+  assert.ok(!JSON.stringify(message.body).includes(second), "the refusal holds no token");
+  assert.equal(await openRunOnePassword({ runs: store.runs, sealKey }, runId), first, "the run's token is the one it had");
+  // A start or a message without one is no token: taken as ever.
+  assert.equal((await server.api("POST", "/agents/builder/runs", { input: { content: "hi" } })).status, 202);
+  // The runner rolled to the floor.
+  await store.runners.put({ ...runner, version: presence.RUN_ONEPASSWORD_FLOOR });
+  assert.equal((await server.api("GET", "/capabilities")).body.features.run_onepassword, true, "every runner knows it");
+  assert.equal((await server.api("POST", `/runs/${runId}/messages`, { content: "again", onepassword_token: second })).status, 202);
+  assert.equal(await openRunOnePassword({ runs: store.runs, sealKey }, runId), second);
+  assert.equal((await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: token() })).status, 202);
+});
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** The runner apart says, on its row, a release at RUN_ONEPASSWORD_FLOOR: a build from main says main's package.json
+ *  version, a release below the floor, and a start that hands a token is refused (503) while it is there. Its renewals
+ *  touch only when it was seen, so its row keeps the version put here. */
+async function runnerAtFloor(store) {
+  for (let i = 0; ; i++) {
+    const [row] = await store.runners.live(RUNNER_STALE_MS);
+    if (row) {
+      await store.runners.put({ ...row, version: presence.RUN_ONEPASSWORD_FLOOR });
+      assert.ok((await store.runners.live(RUNNER_STALE_MS)).every((one) => one.version === presence.RUN_ONEPASSWORD_FLOOR), "the runner says the floor");
+      return;
+    }
+    assert.ok(i < 600, "the runner says it is there");
+    await sleep(50);
+  }
+}
+
 const REGION = "aws-us-east-1";
 const UNSET = ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_UPLOAD_RETENTION"];
 const FAUX_CALLS = new URL("./fixtures/faux-email-each.mjs", import.meta.url).pathname;
@@ -334,7 +435,7 @@ const FAUX_CALLS = new URL("./fixtures/faux-email-each.mjs", import.meta.url).pa
 for (const [name, childRuns] of [["in the runner's process", undefined], ["in a run's own process", {}]]) {
   test(`Mode 2, runner apart, ${name}: the bash command gets the run's token while the runner sets another; the timeline, every store row and the disk hold none of it, raw or encoded`, { timeout: 180_000 }, async (t) => {
     const install = token();
-    withEnv(t, { ARCHIL_API_KEY: "fake-test-key-archil-run-op-01", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), OP_SERVICE_ACCOUNT_TOKEN: install }, ["ARCHIL_API_KEY", ...UNSET]);
+    withEnv(t, { ARCHIL_API_KEY: "fake-test-key", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), OP_SERVICE_ACCOUNT_TOKEN: install }, ["ARCHIL_API_KEY", ...UNSET]);
     const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-op-split-"));
     const data = join(dir, "server");
     const runnerData = join(dir, "runner");
@@ -357,6 +458,7 @@ for (const [name, childRuns] of [["in the runner's process", undefined], ["in a 
     });
     await saveArchilSettings(store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
     runner = await startInProcessRunner(data, { faux: FAUX_CALLS, mcpOwn: server.own, ownData: runnerData, archil: { makeDisk: diskOf, control: archilControl }, ...(childRuns ? { childRuns } : {}) });
+    await runnerAtFloor(store);
     const api = client(server.baseUrl, server.token);
     assert.equal((await api("PUT", "/settings/tools", { bash: { permission: "allow" } })).status, 200);
     assert.equal((await whenFree(() => api("POST", "/agents", agent("builder", { harness: "pi", tools: ["bash"] })))).status, 201);

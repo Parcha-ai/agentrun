@@ -33,9 +33,12 @@ interface LaunchSecretDeps {
   readonly stopping: Pick<AbortController, "signal">;
   readonly sealKey: Buffer;
   getEnv(): NodeJS.ProcessEnv;
+  /** Refuses a start or a message that hands `onepassword_token` while a runner of an earlier build that does not know it
+   *  is there (runner/presence.ts refuseRunOnePasswordWhileEarlierRunner). 503 unavailable, retryable: nothing written. */
+  refuseRunOnePassword?(): Promise<void>;
 }
 
-export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stopping, sealKey, getEnv }: LaunchSecretDeps) {
+export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stopping, sealKey, getEnv, refuseRunOnePassword }: LaunchSecretDeps) {
   /** A run body's launch secrets taken out of it, before anything else reads the body: `mcp_auth`, the credentials a run's
    *  caller hands its per_run MCP servers for this run alone (mcp-probe.ts mcpAuthOf), and `model_key`, the run's own model
    *  key (run-model-key.ts), such as a LiteLLM virtual key minted for it. They never reach the run's saved body, its
@@ -94,6 +97,8 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
       const keys = given === undefined ? undefined : runKeysOf(given, issues);
       const onepassword = onepassword_token === undefined ? undefined : runTokenOf(onepassword_token, issues);
       if (issues.length) throw invalid(issues);
+      // A runner that does not know the token would claim the run without it: refused while one is there.
+      if (onepassword !== undefined) await refuseRunOnePassword?.();
       // Empty keys are kept: on a message they replace the run's keys with none (on a start, none is what it has).
       return { ...(mcp_auth !== undefined ? { mcp: auth } : {}), ...(model !== undefined ? { model } : {}), ...(keys !== undefined ? { keys } : {}), ...(onepassword !== undefined ? { onepassword } : {}) };
     };

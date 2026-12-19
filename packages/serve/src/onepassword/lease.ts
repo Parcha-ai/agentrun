@@ -5,10 +5,11 @@
 //     and every variable no reference of this claim names is dropped at once.
 //   - Refresh: a value older than the TTL is read again at its next ask; a reference not yet read is read at its ask.
 //     Concurrent asks share one read.
-//   - Connection: the token is the run's own when it carries one (onepassword/run-token.ts), else the server's
-//     (OP_SERVICE_ACCOUNT_TOKEN where it starts, else the one saved in Settings), read again at every ask. A run's own
-//     token wins over both: on a server that hosts many workspaces, the runner's token is the whole install's, and a
-//     run of one workspace reads with that workspace's alone. On an API-only server (AGENTRUN_API_ONLY=1, which the
+//   - Connection: the token is the run's own when it carries one (onepassword/run-token.ts), opened at the claim's
+//     first ask and kept for the claim, as its commands keep theirs; else the server's (OP_SERVICE_ACCOUNT_TOKEN where
+//     it starts, else the one saved in Settings), read again at every ask. A run's own token wins over both: on a
+//     server that hosts many workspaces, the runner's token is the whole install's, and a run of one workspace reads
+//     with that workspace's alone. On an API-only server (AGENTRUN_API_ONLY=1, which the
 //     store holds for its runners: mcp-api-only-origins.ts API_ONLY_MCP_ORIGINS_KEY) the server's token is never read:
 //     a run that carries none of its own reads no 1Password, and a listing reads none. A self-hosted server keeps its
 //     own. A run's launch that does not open is a failure of the connection, never a fallback to the server's. A token
@@ -217,8 +218,27 @@ export class VaultLease {
     return this.connecting;
   }
 
+  /** The claim's run's own token, opened once and kept for the claim (runToken). */
+  private runTokenRead: Promise<string | undefined> | undefined;
+
+  /** The run's own token as the claim first opened it from its launch, the same for every later ask of the claim. Its
+   *  commands are handed the token their claim opened at its start (runner/claim-secrets.ts claimOnePasswordToken) and
+   *  keep it for the claim, so the lease does too: a message that replaces the token takes effect for both from the
+   *  run's next claim, never for one of them in the middle of this one. A read that throws is not kept: the next ask
+   *  opens the launch again. */
+  private runToken(): Promise<string | undefined> {
+    const { runId, store, sealKey } = this.deps;
+    if (runId === undefined || !store.runs || !sealKey) return Promise.resolve(undefined);
+    const runs = store.runs;
+    this.runTokenRead ??= openRunOnePassword({ runs, sealKey }, runId).catch((error: unknown) => {
+      this.runTokenRead = undefined;
+      throw error;
+    });
+    return this.runTokenRead;
+  }
+
   private async connectOnce(): Promise<Connection | undefined> {
-    const carried = this.deps.runId !== undefined && this.deps.store.runs && this.deps.sealKey ? await openRunOnePassword({ runs: this.deps.store.runs, sealKey: this.deps.sealKey }, this.deps.runId) : undefined;
+    const carried = await this.runToken();
     if (!carried && (await hostsWorkspaces(this.deps.store))) {
       this.purge(undefined, NO_RUN_TOKEN);
       return undefined;
@@ -262,6 +282,7 @@ export class VaultLease {
   /** The claim's end: every value forgotten, and every later ask refused. */
   drop(): void {
     this.dropped = true;
+    this.runTokenRead = undefined;
     this.held.clear();
     this.refusals.clear();
     this.connection = undefined;
