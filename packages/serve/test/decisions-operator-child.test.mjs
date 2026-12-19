@@ -1024,20 +1024,23 @@ for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settle
   });
 }
 
-for (const arm of ["lost", "protected", "interrupted correction", "stale", "completed", "zero", "unknown", "ordinary", "other epoch", "other decision", "other ticket", "contradictory", "unrelated receipt", "different completed entry", "high hold", "low hold", "no crash", "different price"]) {
+for (const arm of ["absorbed", "absorbed rejected", "absorbed unknown", "absorbed correction", "lost", "protected", "interrupted correction", "stale", "completed", "zero", "unknown", "ordinary", "other epoch", "other decision", "other ticket", "contradictory", "unrelated receipt", "different completed entry", "high hold", "low hold", "no crash", "different price"]) {
   test(`local Jev recovery across runner claims — ${arm}`, async t => {
     const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
     const { decisionJudge } = await import("../dist/runner/workflow-spec.js");
     const { turnAdmission } = await import("../dist/runner/turn-limits.js");
     const { readLaunchBody } = await import("../dist/run-launch.js");
     const { sessionSpendOf } = await import("@parcha/agentrun-kernel");
+    const absorbed = arm.startsWith("absorbed");
+    const correction = arm === "interrupted correction" || arm === "absorbed correction";
     const mixed = arm === "contradictory";
     const sibling = arm === "unrelated receipt" || arm === "different completed entry";
     const journaled = ["high hold", "low hold", "no crash", "different price"].includes(arm);
     const held = arm === "low hold" ? 25 : 10000;
-    const protectedTurn = journaled || sibling || mixed || arm === "protected" || arm === "interrupted correction";
-    const f = await fixture(t, { turnRoom: journaled ? 15000 : sibling ? 20000 : protectedTurn ? 10000 : undefined,
-      gateway: arm === "unknown" ? { omitUsage: true } : { cost: journaled ? 0.003 : arm === "zero" ? 0 : 0.03 } });
+    const protectedTurn = journaled || sibling || mixed || arm === "protected" || correction;
+    const f = await fixture(t, { absorbed, turnRoom: journaled ? 15000 : sibling ? 20000 : protectedTurn ? 10000 : undefined,
+      gateway: arm === "absorbed rejected" ? { cost: 0.03, observe: body => { body.questions = {}; } }
+        : arm.endsWith("unknown") ? { omitUsage: true } : { cost: journaled ? 0.003 : arm === "zero" ? 0 : 0.03 } });
     const first = await f.firstClaim();
     const launch = readLaunchBody((await f.store.runs.launch("run")).body);
     const open = async claim => {
@@ -1082,6 +1085,12 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
     assert.equal(!!request.ledgerId, protectedTurn);
     await original.close();
     const receipt = await f.operator();
+    if (absorbed) {
+      assert.equal(f.gw.requests.length, 1);
+      assert.deepEqual(receipt.local.map(r => r.usd), [0]);
+      if (arm === "absorbed unknown") assert.ok(receipt.spent > 0);
+      else assert.equal(receipt.spent, 30000);
+    }
     if (arm === "unrelated receipt") {
       receipt.local[1].decisionId = "different";
       await f.store.settings.put("runner-jev.run", receipt);
@@ -1114,11 +1123,11 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
       next = await f.store.claim("run", "third", { leaseMs: 180000 });
       await assert.rejects(resume(stale, () => {}), /fenced|claim/i);
     }
-    const recovered = sibling || ["lost", "protected", "interrupted correction", "stale", "zero"].includes(arm);
-    if (arm === "interrupted correction") {
+    const recovered = absorbed || sibling || ["lost", "protected", "interrupted correction", "stale", "zero"].includes(arm);
+    if (correction) {
       const replace = f.store.settings.replaceIf;
       f.store.settings.replaceIf = async (key, prev, row, ...rest) => {
-        if (key === runnerLedgerKey("run") && row.settled === 30000) throw Error("lost reservation correction");
+        if (key === runnerLedgerKey("run") && row.charges?.[request.ledgerId]?.micros === (absorbed ? 0 : 30000)) throw Error("lost reservation correction");
         return replace.call(f.store.settings, key, prev, row, ...rest);
       };
       try { await assert.rejects(resume(next, () => {}), /lost reservation correction/); }
@@ -1182,12 +1191,13 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
           }
         } else {
           const reopened = await current.decisions();
-          const expected = recovered ? arm === "zero" ? 0 : 0.03 : arm === "completed" || arm === "other decision" ? 0.02 : 0.01;
+          const expected = recovered ? absorbed || arm === "zero" ? 0 : 0.03 : arm === "completed" || arm === "other decision" ? 0.02 : 0.01;
           assert.equal(reopened.spentUsd(), expected);
           const turns = (await current.writer.read()).filter(r => r.kind === "runner.turn").map(r => r.data);
           assert.deepEqual(turns.map(r => r.usd), recovered || arm === "completed" ? [expected] : arm === "other decision" ? [null, null] : [null]);
           if (!recovered && arm !== "completed") assert.ok(turns.every(r => r.cut && r.bookedUsd === 0.01));
-          if (protectedTurn) assert.equal((await f.ledger()).settled, 30000);
+          if (protectedTurn) assert.equal((await f.ledger()).settled, absorbed ? 0 : 30000);
+          if (absorbed) assert.equal(turns[0].recoveredEntry, receipt.local[0].entry);
           if (arm === "lost") await assert.rejects(reopened.admit({ kind: "decision", id: "next", model, inputTokens: 20000 }), CapRefused);
         }
         once = await current.writer.read();

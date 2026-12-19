@@ -876,3 +876,19 @@ test("operator allowance stops absorbed decisions independently of the run cap",
   assert.deepEqual(allowance.local.map(r => r.usd), [0]);
   assert.equal(row.costUsd, 0);
 });
+
+for (const [name, gateway] of [["answered", {}], ["failed", rejectedAnswer], ["unpriced", { omitUsage: true }]]) {
+  test(`absorbed local decision leaves aggregate tool and harness prices unchanged when ${name}`, async t => {
+    const { gw, row, store } = await absorbedWorkflow(t, { gateway });
+    assert.equal(gw.requests.length, 1, row.summary);
+    const cost = await readJobCost(store);
+    const { paidPartsOverStore } = await import("../dist/store-view.js");
+    const parts = await paidPartsOverStore(store, "run-1");
+    assert.equal(parts.tools_usd, 0);
+    assert.equal(cost.tools_usd, 0);
+    assert.equal(cost.all_in_usd, 0);
+    assert.equal(cost.billable_usd, 0);
+    assert.equal(cost.learning_spend.bill_usd, 0);
+    assert.equal(row.costUsd, 0);
+  });
+}
