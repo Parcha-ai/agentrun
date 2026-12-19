@@ -20,8 +20,8 @@
 // a server with named panes runs side by side, each on a box and a checkout of its own.
 //
 // AgentRun cloud (its capabilities' `hosted`) binds no agent to a repo and scopes agent ids to the workspace: there, with
-// no --agent, the command runs AGENTRUN_CODEX_AGENT, else the caller's own codex agent, one each member of the workspace
-// (a teammate's start never lands on it), made once (pane.mjs ownAgent).
+// no --agent, the command runs AGENTRUN_CODEX_AGENT, else the codex agent made for the caller, one each member of the
+// workspace (a teammate's plain start never lands on it, though they can name it as any agent), made once (pane.mjs ownAgent).
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -364,7 +364,7 @@ export const CODEX = {
   summary: "EXPERIMENTAL: your own Codex TUI on a run whose agent loop and tools run in AgentRun (its tools in the run's sandbox)",
   route: "POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex",
   help: [
-    ["--agent AGENT_ID", "the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex; on AgentRun cloud, AGENTRUN_CODEX_AGENT, else your own codex agent in the workspace (one each member, keyed by your key), made when there is none)"],
+    ["--agent AGENT_ID", "the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex; on AgentRun cloud, AGENTRUN_CODEX_AGENT, else the codex agent made for you in the workspace (one each member, keyed by your key), made when there is none; teammates in the workspace can run it like any agent)"],
     ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its latest conversation"],
     ["--pane NAME", "the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one"],
     ["--new", "with no arguments for Codex, a new conversation beside the others the session has, not its latest (the default only for a pane this starts); arguments given go to Codex as given"],

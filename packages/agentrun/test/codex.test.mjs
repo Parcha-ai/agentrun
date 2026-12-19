@@ -600,7 +600,7 @@ test("on AgentRun cloud in a GitHub checkout, agentrun codex with no --agent mak
   assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&cursor=2", "GET /v2/agents?limit=100&archived=true", "POST /v2/agents", `POST /v2/agents/${A_AGENT}/runs`], "listed, made once, started: no repo agent asked for");
   assert.deepEqual(seen.agents, [{ definition: cloudCodex({ mode: "sandbox", box: "archil" }) }], "no repo, no model (the harness's own on the server), the pane box where the server names no default");
   assert.match(seen.keys[0] ?? "", /^agentrun-codex-[0-9a-f]{32}$/, "the create carries an Idempotency-Key of its definition");
-  assert.ok(out.err.includes(`agentrun codex: made agent ${A_AGENT}, your own\n`), out.err);
+  assert.ok(out.err.includes(`agentrun codex: made agent ${A_AGENT} for you\n`), out.err);
   assert.deepEqual(seen.runs, [{ agent: A_AGENT, body: { input: { content: "Codex · acme/widget" }, pane: "codex" } }], "the run still titled by the checkout's repo");
 
   const before = seen.requests.length;
@@ -608,7 +608,7 @@ test("on AgentRun cloud in a GitHub checkout, agentrun codex with no --agent mak
   assert.equal(again.code, 0, again.err);
   assert.deepEqual(seen.requests.slice(before), ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&cursor=2", `POST /v2/agents/${A_AGENT}/runs`], "found under the caller's id, however the server reports it: none made");
   assert.deepEqual(seen.created, [A_AGENT]);
-  assert.ok(again.err.includes(`agentrun codex: agent ${A_AGENT}, your own\n`), again.err);
+  assert.ok(again.err.includes(`agentrun codex: agent ${A_AGENT}, made for you\n`), again.err);
 });
 
 test("on AgentRun cloud, a teammate's agentrun codex while the first member's pane is live gets an agent and a run of their own, never the first's session; the first, again, finds their own agent and never joins a live run on it", { timeout: 60_000 }, async (t) => {
@@ -630,7 +630,7 @@ test("on AgentRun cloud, a teammate's agentrun codex while the first member's pa
   assert.equal(b.code, 0, b.err);
   assert.deepEqual(seen.created, [A_AGENT, B_AGENT], "one agent each member, the copied one not taken for A's");
   assert.deepEqual(seen.starts.map(({ token, agent, run_id, existing }) => [token, agent, run_id, existing]), [[TOKEN, A_AGENT, "run-7", false], [TOKEN_B, B_AGENT, "run-8", false]], "B's start is a run of B's own agent, not A's live pane");
-  assert.ok(b.err.includes(`agentrun codex: made agent ${B_AGENT}, your own\n`), b.err);
+  assert.ok(b.err.includes(`agentrun codex: made agent ${B_AGENT} for you\n`), b.err);
   assert.doesNotMatch(b.err, /joining/);
   assert.deepEqual(saw().args.slice(2), ["-C", "/workspace"], "a new conversation, none of A's");
 
@@ -638,7 +638,7 @@ test("on AgentRun cloud, a teammate's agentrun codex while the first member's pa
   writeFileSync(join(dir, "saw.json"), "{}");
   const again = await run(TOKEN);
   assert.equal(again.code, 1, again.err);
-  assert.ok(again.err.includes(`agentrun codex: agent ${A_AGENT}, your own\n`), again.err);
+  assert.ok(again.err.includes(`agentrun codex: agent ${A_AGENT}, made for you\n`), again.err);
   assert.ok(again.err.includes(`agentrun codex: the server answered with run run-7, already live on agent ${A_AGENT}, not a new run. It was not attached: who started it can't be checked. If it is yours, attach with \`agentrun codex --run run-7 --base-url ${base}\``), again.err);
   assert.deepEqual(saw(), {}, "no TUI attached");
   assert.deepEqual(seen.created, [A_AGENT, B_AGENT], "A's own reused: none made");
@@ -701,7 +701,7 @@ test("on AgentRun cloud outside a checkout, agentrun codex runs the caller's own
   const two = codexIn(dir2, env2);
   const refused = await cli(two.env, ["codex", "--base-url", refusing.base, "--codex", two.codex], { cwd: dir2 });
   assert.equal(refused.code, 1, refused.err);
-  assert.ok(refused.err.includes(`agentrun codex: your Codex agent id ${A_ID} is reserved by a removed agent; name another with --agent AGENT_ID.`), refused.err);
+  assert.ok(refused.err.includes(`agentrun codex: the id of the Codex agent made for you, ${A_ID}, is reserved by a removed agent; name another with --agent AGENT_ID.`), refused.err);
   assert.deepEqual(refusing.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&archived=true", "POST /v2/agents", "GET /v2/agents?limit=100"], "the archived ones read once, the list read again once, never posted again, no other id tried");
   assert.deepEqual([refusing.seen.runs, refusing.seen.created], [[], []]);
 
@@ -724,7 +724,7 @@ test("on AgentRun cloud outside a checkout, agentrun codex runs the caller's own
   const three = codexIn(dir3, env3);
   const kept = await cli(three.env, ["codex", "--base-url", one.base, "--codex", three.codex], { cwd: dir3 });
   assert.equal(kept.code, 0, kept.err);
-  assert.ok(kept.err.includes(`agentrun codex: agent ${A_AGENT}, your own (its instructions edited)\n`), kept.err);
+  assert.ok(kept.err.includes(`agentrun codex: agent ${A_AGENT}, made for you (its instructions edited)\n`), kept.err);
   assert.deepEqual(one.seen.runs.map((run) => run.agent), [A_AGENT]);
   assert.deepEqual(one.seen.created, []);
   const other = `wabc-team-${A_ID}`;
@@ -743,7 +743,7 @@ test("on AgentRun cloud, the caller's own agent archived: said, with how to unar
   const { codex, env } = codexIn(dir, base0);
   const out = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
   assert.equal(out.code, 1, out.err);
-  assert.ok(out.err.includes(`agentrun codex: your Codex agent ${A_AGENT} is archived. Unarchive it with \`agentrun agents unarchive ${A_AGENT} --base-url ${base}\`, or name another with --agent AGENT_ID.`), out.err);
+  assert.ok(out.err.includes(`agentrun codex: the Codex agent made for you, ${A_AGENT}, is archived. Unarchive it with \`agentrun agents unarchive ${A_AGENT} --base-url ${base}\`, or name another with --agent AGENT_ID.`), out.err);
   assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&archived=true"], "nothing posted");
   assert.deepEqual(seen.agents, []);
 

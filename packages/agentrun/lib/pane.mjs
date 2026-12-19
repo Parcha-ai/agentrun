@@ -261,7 +261,7 @@ export const ownAgentId = (name, workspace, secret) => `${name}-${createHmac("sh
  *  made it, so that is not checked here: the start that follows refuses to join a live run (codex.mjs). */
 export async function ownAgent({ cli, target, io, name, harness, label, capabilities, flags = "" }) {
   const say = `agentrun ${name}`;
-  if (typeof target.token !== "string" || target.token === "") throw cli.fail(1, `${say}: no key to tell your own ${label} agent by. Name one with --agent AGENT_ID.`);
+  if (typeof target.token !== "string" || target.token === "") throw cli.fail(1, `${say}: no key to find the ${label} agent made for you by. Name one with --agent AGENT_ID.`);
   const caller = await call(cli, target, io, "GET", "/caller");
   if (caller.refused) throw cli.fail(refusalExit(caller.refused.status), `${say}: your credential was not read (GET /caller): ${printable(caller.refused.code)}: ${printable(caller.refused.message)}`);
   const workspace = caller.answer?.workspace?.id;
@@ -275,7 +275,7 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     const agents = await agentsOf(cli, target, io);
     const listed = ownAgentOf(agents, own, name, harness, definition.instructions);
     if (listed) {
-      io.stderr.write(`${say}: agent ${listed}, your own\n`);
+      io.stderr.write(`${say}: agent ${listed}, made for you\n`);
       return listed;
     }
     // The caller's agent archived (the list leaves it out): its id is held, and a create under the key would answer it
@@ -283,12 +283,12 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     if (archived === undefined) {
       archived = await agentsOf(cli, target, io, { archived: true });
       const mine = ownCandidates(archived, own, name, harness)[0];
-      if (mine) throw cli.fail(1, `${say}: your ${label} agent ${printable(mine)} is archived. Unarchive it with \`agentrun agents unarchive ${printable(mine)}${flags}\`, or name another with --agent AGENT_ID.`);
+      if (mine) throw cli.fail(1, `${say}: the ${label} agent made for you, ${printable(mine)}, is archived. Unarchive it with \`agentrun agents unarchive ${printable(mine)}${flags}\`, or name another with --agent AGENT_ID.`);
     }
     const made = await call(cli, target, io, "POST", "/agents", { definition }, { headers: { "Idempotency-Key": key } });
     const id = made.answer?.agent_id;
     if (typeof id === "string" && AGENT_ID.test(id)) {
-      io.stderr.write(`${say}: made agent ${id}, your own\n`);
+      io.stderr.write(`${say}: made agent ${id} for you\n`);
       return id;
     }
     if (made.refused?.code === "idempotency_in_progress" && Date.now() < until) {
@@ -302,20 +302,20 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
       const again = await agentsOf(cli, target, io);
       const listedNow = ownAgentOf(again, own, name, harness, definition.instructions);
       if (listedNow) {
-        io.stderr.write(`${say}: agent ${listedNow}, your own\n`);
+        io.stderr.write(`${say}: agent ${listedNow}, made for you\n`);
         return listedNow;
       }
       // Still taken, with none listed as made: the CLI's agent whose instructions were edited since, when it is the one
       // agent of the name and harness here; more than one, which is meant is not guessed.
       const edited = ownCandidates(again, own, name, harness);
       if (edited.length === 1 && AGENT_ID.test(edited[0])) {
-        io.stderr.write(`${say}: agent ${edited[0]}, your own (its instructions edited)\n`);
+        io.stderr.write(`${say}: agent ${edited[0]}, made for you (its instructions edited)\n`);
         return edited[0];
       }
       // No agent under the id in either list: one removed (archived, then purged) still holds it, and no create under it
       // can succeed. Said, never another id tried.
       const under = (agent) => typeof agent?.agent_id === "string" && (agent.agent_id === own || agent.agent_id.endsWith(`-${own}`));
-      if (!again.some(under) && !archived.some(under)) throw cli.fail(1, `${say}: your ${label} agent id ${own} is reserved by a removed agent; name another with --agent AGENT_ID.`);
+      if (!again.some(under) && !archived.some(under)) throw cli.fail(1, `${say}: the id of the ${label} agent made for you, ${own}, is reserved by a removed agent; name another with --agent AGENT_ID.`);
       const which = edited.length > 1 ? ` (agents under it: ${edited.map(printable).join(", ")})` : "";
       throw cli.fail(1, `${say}: an agent ${own} is here that is not this CLI's ${label} agent${which}. Name one with --agent AGENT_ID.`);
     }
