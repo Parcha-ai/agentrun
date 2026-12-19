@@ -2074,3 +2074,43 @@ test("partial provider figures cannot admit an unpriced decision or hold the MCP
   await decide();
   assert.deepEqual([reads, decisions], [2, 1]);
 });
+
+// The cap's read beside the host gives the host its booking ids and takes back the spend by provider, in one read.
+// An ordinary paid tool (0.4 of a 1.0 cap, its provider holding a 0.5 allowance) is booked by the host and written by
+// the child under the host's id (`related`) or another. Under the host's id the child's request is left out of both the
+// spend beside the host and its provider's figures: the host's own charge already draws that allowance. Under another
+// id it counts in both, so the allowance is used up and only what the pool keeps is room.
+for (const related of [true, false]) test("one read beside the host leaves out its own booking from the spend and the provider allowance, related: " + related, async t => {
+  const { besideHostSpend } = await import("../dist/runner/metrics.js");
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const f = await fixture(t);
+  const claim = await f.firstClaim();
+  const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  const reads = [];
+  const beside = async host => {
+    const journal = f.store.readJournal("run");
+    try {
+      const spent = besideHostSpend(await journalEntries(journal, BACKGROUND_CONTEXT), new Set(), () => 1, host);
+      reads.push({ booked: [...host.booked], byMicros: Object.fromEntries(host.byMicros) });
+      return spent;
+    } finally { await journal.close(BACKGROUND_CONTEXT); }
+  };
+  const ledger = runnerLedger(f.store, claim, 1, undefined, () => 1, undefined, providerLimits("example", 0.5), beside);
+  let hostId;
+  const parent = ledger.over({
+    async admit(request) {
+      hostId = request.ledgerId;
+      return paid.admit(related ? request : { ...request, ledgerId: "unrelated" });
+    },
+    settle: (...args) => paid.settle(...args),
+  });
+  await parent.admit(toolStep("lookup", 0.4));
+  await parent.settle("lookup", 0.4);
+  const operator = ledger.over(undefined);
+  const probe = async usd => operator.admit(jevStep("probe-" + usd, usd)).then(() => true, e => { if (e.name !== "CapRefusal") throw e; return false; });
+  const room = related ? 0.5 : 0.2;
+  assert.equal(await probe(room + 0.000001), false);
+  assert.deepEqual(reads.at(-1), { booked: [hostId], byMicros: related ? {} : { example: 400_000 } });
+  assert.equal(await probe(room), true);
+});
