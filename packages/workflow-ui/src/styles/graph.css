@@ -7,6 +7,7 @@ svg.wf { display: block; max-width: 100%; height: auto; margin: 0 auto; font-fam
 .wf .frame { fill: none; stroke: hsl(var(--border-strong) / 0.7); stroke-dasharray: 4 3; }
 .wf .box { fill: hsl(var(--card)); stroke: hsl(var(--border-strong) / 0.6); stroke-width: 1.2; transition: fill var(--duration-slow), stroke var(--duration-slow); }
 .wf .swatch { fill: hsl(var(--muted-foreground)); }
+.wf .who-exit .swatch { fill: hsl(var(--wf-exit)); }
 .wf .who-agent .swatch { fill: hsl(var(--primary)); }
 .wf .who-jev .swatch { fill: hsl(var(--wf-jev)); }
 .wf .who-parallel .swatch { fill: hsl(var(--wf-parallel)); }
@@ -18,7 +19,6 @@ svg.wf { display: block; max-width: 100%; height: auto; margin: 0 auto; font-fam
 .wf .branch-name { font: 600 10.5px "JetBrains Mono", monospace; fill: hsl(var(--muted-foreground)); }
 .wf .branch-name.taken { fill: hsl(var(--foreground)); }
 .wf .exit-box { fill: hsl(var(--wf-exit) / 0.12); stroke: hsl(var(--wf-exit)); stroke-width: 1; }
-.wf .exit-text { font: 10.5px "JetBrains Mono", monospace; fill: hsl(var(--foreground)); }
 .wf .tag-box { fill: hsl(var(--foreground)); }
 .wf .tag { font: 600 9px "JetBrains Mono", monospace; letter-spacing: .06em; fill: hsl(var(--background)); }
 .wf .badge-box { fill: none; stroke: hsl(var(--border-strong)); }
@@ -49,11 +49,10 @@ svg.wf { display: block; max-width: 100%; height: auto; margin: 0 auto; font-fam
 .wf .escalated > .state { fill: hsl(var(--wf-exit)); }
 .wf .stopped > .box, .wf .stopped > .exit-box { stroke: hsl(var(--muted-foreground)); stroke-width: 1.6; }
 .wf .fired > .exit-box { fill: hsl(var(--wf-exit)); }
-.wf .fired > .exit-text { fill: hsl(var(--background)); font-weight: 600; }
 .wf .not-run { opacity: .4; }
 .wf .pending > .box { stroke-dasharray: 3 3; }
 .wf .sel { fill: none; stroke: hsl(var(--primary)); stroke-width: 1.5; }
-.wf g.card, .wf g.exit, .wf .cell { cursor: pointer; }
+.wf g.card, .wf .cell { cursor: pointer; }
 .wf g.card:hover > .box { stroke: hsl(var(--foreground) / 0.8); }
 .wf .cell { fill: hsl(var(--card)); stroke: hsl(var(--border-strong) / 0.7); stroke-width: 1; transition: fill var(--duration-slow), stroke var(--duration-slow); }
 .wf .cell:hover { stroke: hsl(var(--foreground)); }

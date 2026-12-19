@@ -103,18 +103,19 @@ export type PaidBooking = {
    *  later call that names it), judged by the cap like any paid step and never waited on while open. `least`:
    *  the least it can be sent at (Fee.least): a cap that does not hold `holdUsd` but holds that holds what it has left,
    *  and its answer's `fitUsd` says what it held (Admission.fitUsd); absent, it was held at its price or not at all. */
-  admit(request: { id: string; ledgerId?: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; pendingReceiptKey?: string; ref?: string; under?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
+  admit(request: { id: string; ledgerId?: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; pendingReceiptKey?: string; ref?: string; under?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, source?: "metered_mcp"): Promise<unknown>;
   /** `givenBack`: the hold let go unused, nothing sent (RunTools.settle). */
   settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly webRatedMicros?: number; readonly awaitingCharge?: AwaitingCharge }): Promise<unknown>;
 };
 /** The provider can charge above its admission hold. Keep that excess on the
  *  original booking, including when a later poll settles the step. */
-export function trackOverage(paid: PaidBooking): PaidBooking {
+export function trackOverage(paid: PaidBooking, source?: "metered_mcp"): PaidBooking {
   return {
     ...(paid.queuedAmend && { queuedAmend: paid.queuedAmend }),
     amend: async (key, price, delivery) => paid.amend?.(key, price, delivery),
     rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
-    admit: (request) => paid.admit(request),
+    // Keep the gateway origin local to the runner, outside the request sent to the child.
+    admit: (request) => source ? paid.admit(request, source) : paid.admit(request),
     settle: (id, usd, options) => paid.settle(id, usd, { ...options, trackOverage: true }),
   };
 }
@@ -372,7 +373,7 @@ export async function recoverToolBooking(options: { journal: ToolAdmissions; pai
 
 /** Project one kernel decision into the runner's rated ledger and the run's provider
  * ledger. Both are local records. Only the admission journal can authorize dispatch. */
-export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking, c: Candidate, decision: ToolDecision) {
+export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking, c: Candidate, decision: ToolDecision, operatorRank?: string) {
   const items = itemsOf(c);
   const portions = "items" in decision ? decision.items : [decision];
   const rated = new Map<string, number>();
@@ -400,6 +401,7 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
       const siblings = new Set("items" in c && item.carrier === "mcp" ? open.values() : []);
       const answer = await batchMembers.run(siblings, () => paid.admit({
         id, call: item.call_id, name: item.operation, chargedBy: item.provider, basis: item.quote_basis,
+        ...(operatorRank && { tag: operatorRank }),
         holdUsd, pending: true, ...(item.route === "gateway" ? { onModelKey: true } : {}),
         // A price bounds admission. Only a receipt can turn a cut into a charge.
         pendingEstimate: true, pendingReceiptKey: toolReceiptKey(id),

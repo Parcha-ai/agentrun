@@ -65,6 +65,7 @@ import { mcpRevisionPins } from "./mcp-revision-pins.js";
 import { uuidv7 } from "./ids.js";
 import { agentEdits, defaultToolsAt } from "./agent-edits.js";
 import { type AgentEntry, type AgentLearningView, agentRevision, agentView, createAgent, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, type SaveCheck, type SaveStamp, setAgentArchived } from "./agents-store.js";
+import { jevOperatorLimit } from "./runner/jev-allowance.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, pageGuardStatus, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
@@ -991,7 +992,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     backend: "local",
     contract: CONTRACT,
     page_guard: pageGuardStatus(env),
-    result_guard: { mode: "off", injection: "off" } as { mode: "off" | "shadow" | "gate"; injection: "off" | "direct" | "unavailable" },
+    result_guard: { mode: "off", injection: "off" } as { mode: "off" | "shadow" | "gate"; injection: "off" | "direct" | "operator_gateway" | "unavailable" },
     server: { name: "@parcha/agentrun-serve", version: VERSION, platform: process.platform },
     /** What runs a run here (the contract's `runtimes`, informational): this server's runners, over its one store. */
     runtimes: ["runner"],
@@ -1099,7 +1100,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       learning,
       /** POST /agents/{agent_id}/runs takes `learning: { settings? }`: the run learns for its agent with those loop numbers
        *  whatever its revision says, on its own model_key, bounded by its own max_cost_usd and learning's runaway bound past
-       *  it (learning-work.ts learningOverCapOf; else 400 learning_needs_cap). Only
+       *  it (learning-work.ts learningOverCapOf), or, with no cap on a start held to a turn budget, by what its turn's
+       *  guard leaves (runner/learning-end.ts learningRoomOf); else 400 learning_needs_cap. Only
        *  while this server's learning is on: off, the object is 400 learning_off. */
       run_learning: learning !== "off",
       /** `subagents` on a definition and a run's start (subagents/1, subagents-setting.ts): whether the agent's harness may
@@ -1268,6 +1270,7 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   if (options.apiOnly) options = { ...options, accounts: false, openSetup: false };
   // A list of the harnesses it offers that names none refuses the start (harness-allow.ts), before anything opens.
   listedHarnesses(process.env);
+  jevOperatorLimit(process.env);
   // Where this server listens, and whether that is loopback alone (serves-others.ts loopbackBind: a name counts only when
   // every address it resolves to is loopback), decided once here.
   const lookup = keptLookup(options.hostLookup ?? systemLookup);
@@ -3936,7 +3939,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
     linkOrigin, viewDepsFor, settings,
     toolGateFor: (body) => harnessOf(env, harnessOfBody(body ?? {}))?.promises?.tool_gate,
-    learning, needRunnableAgent, triggers, targets, startRunOf,
+    learning, turnSwitch: runSwitches.turn_budget_v1, needRunnableAgent, triggers, targets, startRunOf,
   });
 
   /** A run of `entry`'s agent from a create's body, checked as POST /agents/{id}/runs checks it: that route's, and a
@@ -5333,7 +5336,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
   attachLog("page_guard_config", caps.page_guard);
   attachLog("result_guard_config", {
-    mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: caps.result_guard.injection === "direct" ? "yes" : "no",
+    mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: ["direct", "operator_gateway"].includes(caps.result_guard.injection) ? "yes" : "no",
     hook: options.launchHook ? "configured" : "absent",
   });
   if (!options.launchHook && env.AGENTRUN_RESULT_GUARD?.trim() === "gate") {

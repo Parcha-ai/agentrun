@@ -1140,7 +1140,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const fee = falAdmission(quote.holdUsd, quote.basis, options.capped === false ? 0 : quote.unpricedJobs);
     const unknown = (quote.unpricedJobs ?? 0) + (quote.estimates ?? 0);
     let receipt: AwaitingCharge | undefined;
-    const metered = trackOverage(onLedger);
+    const metered = trackOverage(onLedger, "metered_mcp");
     if (quote.batch) {
       const result = await sendFalBatch({
         items: quote.batch, args: leaving, paid: metered, name, by: server, call: callId ?? name, capped: options.capped !== false, fee,

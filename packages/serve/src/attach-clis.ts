@@ -87,6 +87,8 @@ export function paneIssues(body: Record<string, unknown>, env: NodeJS.ProcessEnv
   }
   if (body.limits !== undefined) issues.push({ field: "limits", reason: "not_an_option", message: "a pane's one budget is its cap: its model requests are judged by max_cost_usd alone, so allowances, rates and a split would be ignored", fix: "Remove limits, and send max_cost_usd." });
   if (body.cap_pricing !== undefined) issues.push({ field: "cap_pricing", reason: "not_an_option", message: "a pane prices every model request at its worst case", fix: "Remove cap_pricing." });
+  // A pane runs its own loop (harness-loops.ts), which has no end-of-run step: it would never learn.
+  if (body.learning !== undefined) issues.push({ field: "learning", reason: "not_an_option", message: "a pane's session runs no learning at its end", fix: "Remove learning." });
   return issues;
 }
 
