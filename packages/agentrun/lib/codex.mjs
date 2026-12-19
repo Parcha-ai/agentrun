@@ -27,6 +27,20 @@ import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.m
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, attachPath, call, checkCodexAgent, dial, ENDED, githubRepo, hostedCapabilities, ID, noAgentHint, originOf, ownAgent, paneUp, REFUSED, repoAgent, sayCapKept, startPane, targetFlags, WATCH_MS } from "./pane.mjs";
 
+/** Run `runId`, started with a task, ended (`status`) before its Codex session came up (a fast first turn): its answer on
+ *  stdout, its status and console link, and how to go on with it: a message opens it again (an ended run has no session
+ *  for `--run` to attach to). 0: the command did what it was asked, whatever the run's own end. */
+async function endedFirst({ cli, target, io, runId, status, flags }) {
+  const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`);
+  const run = read.answer ?? {};
+  const answer = run.result?.final_answer ?? (typeof run.result?.output === "string" ? run.result.output : undefined);
+  if (typeof answer === "string" && answer) io.stdout.write(answer.endsWith("\n") ? answer : `${answer}\n`);
+  const why = typeof run.error?.message === "string" && run.error.message ? `: ${printable(run.error.message)}` : "";
+  const link = typeof run.console_url === "string" ? ` ${printable(run.console_url)}` : "";
+  io.stderr.write(`agentrun codex: run ${runId} ${printable(run.status ?? status)} before the TUI attached${why}.${link}\n  To continue it: agentrun runs message ${runId} --content TEXT${flags}, or the console\n`);
+  return 0;
+}
+
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
 
@@ -366,10 +380,9 @@ export const CODEX = {
       // run. A read that fails refuses: no run starts unchecked.
       const repoChecked = values.agent === undefined && !hosted && Boolean(repo);
       if (!repoChecked) await checkCodexAgent({ cli, target, io, say: "agentrun codex", agent, missing });
-      // A regular run, a new one at each start, with no input: its first turn is the TUI's first message, or --task, sent
-      // once its session is up (below). Started with none, the run waits for its first client, so a fast first turn never
-      // ends it before the TUI attaches.
-      const body = { input: { content: "" }, ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
+      // A regular run, a new one at each start: its input the task, else none (its first turn the TUI's first message, which
+      // the run waits for). A run with a task may answer and end before the TUI attaches: said below, never an error.
+      const body = { input: { content: values.task ?? "" }, ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       const started = await startPane({ cli, target, io, say: "agentrun codex", agent, body, missing });
       runId = started.runId;
       io.stderr.write(`agentrun codex: run ${runId}\n`);
@@ -381,12 +394,11 @@ export const CODEX = {
 
     // Up when the server's route answers a handshake (the run's session handed over; the route waits for it); over when the
     // run ended first.
-    await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session" });
-    // --task: the run's first message, now that its session is up and holding for its first client.
-    if (values.task !== undefined && values.run === undefined) {
-      const sent = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content: values.task });
-      if (sent.refused) throw cli.fail(1, `agentrun codex: run ${runId} started, but --task was not sent: ${printable(sent.refused.code)}: ${printable(sent.refused.message)}`);
-    }
+    // A run this command started with a task that answered and ended before its session came up: its answer (else its
+    // status) and its link, and how to go on with it. Any other end before the session is the command's failure.
+    let over;
+    await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+    if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values) });
 
     // Not under a temp folder: Codex refuses to set its helper commands up in a CODEX_HOME there, and says so on screen.
     const cache = cacheOf(env);

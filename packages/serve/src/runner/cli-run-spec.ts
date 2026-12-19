@@ -942,6 +942,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       },
       listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
       redact,
+      // The values both redactors hold, read as each streamed delta comes (codex-run-front.ts streamScreen).
+      held: () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])],
       ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
       ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
       ...(bounds?.attachIdleMs ? { idleMs: bounds.attachIdleMs } : {}),

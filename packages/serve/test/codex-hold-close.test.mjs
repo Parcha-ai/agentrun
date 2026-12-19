@@ -62,3 +62,48 @@ test("the session closing under a hold with a message queued ends the run, and t
   const row = await store.runs.get("run-1");
   assert.notEqual(row.status, "completed", `a closed session is no answer: ${row.state}/${row.status}`);
 });
+
+test("a run started with no input that holds for its first client runs no learned workflow first: it waits for the client", { timeout: 30_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const sends = [];
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      return {
+        state: "new",
+        async send(text) {
+          sends.push(text);
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  const looks = [];
+  const ran = [];
+  const workflow = { name: "learned_workflow", description: "Run a learned workflow.", inputSchema: { type: "object" }, replay: "safe", call: async () => (ran.push("workflow"), { text: "Answered by the workflow." }) };
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [workflow], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf() {} },
+    // A promoted workflow that would fit, were there a job: a blank start has none until its client's message.
+    workflowFirst: { name: "answer", digest: "d1", revision: "r1", input: {} },
+    // The first look holds, the next lets go: no client comes.
+    attached: { held: () => (looks.push(Date.now()), looks.length === 1), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  await loop.start(claim);
+  assert.deepEqual(ran, [], "no learned workflow ran");
+  assert.ok(looks.length >= 1, "it held for its first client");
+  assert.deepEqual(sends, [], "nothing sent, no workflow's handback among it");
+  const kinds = (await journal.entries?.()) ?? [];
+  assert.equal(JSON.stringify(kinds).includes("workflow_first"), false);
+});

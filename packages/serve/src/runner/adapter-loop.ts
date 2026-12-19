@@ -3346,8 +3346,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }, context);
           }
         }
-        // Never again for a job whose end is kept (jobKept): what the workflow did is in that end.
-        if (firstToServe && !followedUp && !firstUnplaced && !jobKept && session!.state === "new") {
+        // Never again for a job whose end is kept (jobKept): what the workflow did is in that end. Nor for a run started with
+        // no input that holds for its first client (spec.attached): it has no job for a workflow until that client's message,
+        // which is its first turn's, the agent's.
+        const holdsForFirst = !spec.input.trim() && spec.attached !== undefined;
+        if (firstToServe && !followedUp && !firstUnplaced && !jobKept && !holdsForFirst && session!.state === "new") {
           const release = turnInput.beginWorkflow();
           try {
             const step = await serveFirst(firstToServe);

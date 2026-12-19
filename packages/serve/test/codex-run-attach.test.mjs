@@ -371,6 +371,33 @@ test("a hold over because its session closed ends the run as a closed session (a
   assert.equal(afterHold({ closed: false, fault: false, aborted: false }), "go-on", "a hold that lapsed or took a message goes on");
 });
 
+test("a held value split across streamed deltas (two, three) never reaches a client, in pieces or whole", async (t) => {
+  const SECRET = `not-a-secret-${"0123456789abcdef"}`;
+  for (const pieces of [["Here: not-a-secret-0123", "456789abcdef done."], ["Here: not-a-se", "cret-01234567", "89abcdef done."]]) {
+    const front = await startRunFront({
+      session: { attach: (client) => ({ receive: (m) => {
+        for (const delta of pieces) client.send({ method: "item/agentMessage/delta", params: { threadId: "th", turnId: "tu", itemId: "i1", delta } });
+        client.send({ method: "item/completed", params: { threadId: "th", turnId: "tu", item: { id: "i1", type: "agentMessage", text: pieces.join("") } } });
+        client.send({ id: m.id, result: { data: [] } });
+      }, close: () => {} }) },
+      door: { submit: async () => {}, interrupt: async () => {} },
+      listen: { bind: "127.0.0.1" },
+      redact: (text) => text.replaceAll(SECRET, "[redacted]"),
+      held: () => [SECRET],
+    });
+    t.after(() => front.close());
+    const { ws } = await dialFront(t, front, front.token);
+    const got = [];
+    ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+    ws.send(JSON.stringify({ id: 1, method: "model/list", params: {} }));
+    await until(() => got.some((m) => m.id === 1), "the answer", 5_000);
+    const streamed = got.filter((m) => m.method === "item/agentMessage/delta").map((m) => m.params.delta).join("");
+    assert.equal(streamed, "Here: [redacted] done.", `${pieces.length} deltas: ${JSON.stringify(got)}`);
+    assert.doesNotMatch(JSON.stringify(got), /0123456789abcdef|not-a-secret-0123|456789abcdef/, "no piece of it in any frame");
+    assert.ok(got.findIndex((m) => m.method === "item/agentMessage/delta") < got.findIndex((m) => m.method === "item/completed"), "the held-back text goes before the item's end");
+  }
+});
+
 test("a request id still unanswered is refused when sent again, so the first answer is still screened as what it asked", async (t) => {
   const front = await startRunFront({
     session: { attach: (client) => ({ receive: (m) => {
@@ -634,7 +661,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
   });
 }
 
-test("agentrun codex --task's flow: a run started with none, its task sent once its front is up, holds past that fast first turn for its TUI to attach", { timeout: 180_000 }, async (t) => {
+test("a run started with no input whose first turn is a console message sent once its front is up holds past that turn for its first client to attach", { timeout: 180_000 }, async (t) => {
   const { api, url, token, gw, store } = await codexServe(t);
   const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
   const id = run.body.run_id;

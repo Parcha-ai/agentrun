@@ -16,6 +16,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS } from "@parcha/agentrun-computer";
+import { widestForm } from "../held-form.js";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Store } from "../store/store.js";
 import { endClients, SESSION_GONE, type SessionEnd } from "./codex-front.js";
@@ -61,6 +62,9 @@ export interface RunFrontOptions {
   readonly listen: { readonly fd: number } | { readonly bind: string };
   /** The run's redactor, applied to every message a client is sent. */
   readonly redact: (text: string) => string;
+  /** The values `redact` holds, read as each delta comes: a streamed item's text is held back by the widest of them
+   *  (streamScreen), so one split across deltas is cut whole. Absent: deltas go as they come. */
+  readonly held?: () => readonly string[];
   /** A run started with no input: held this long for its first client. */
   readonly firstMs?: number;
   readonly graceMs?: number;
@@ -138,9 +142,12 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       if (backedUp(ws)) drop(ws, `that left over ${sendMax} bytes unread`);
     };
     const refuse = (id: unknown, message: string) => toClient({ id, error: { code: -32600, message: `agentrun: ${message}` } });
+    // Streamed text held back across its deltas (streamScreen), each client's own: one may join in the middle of an item.
+    const streams = opts.held ? streamScreen(opts.redact, opts.held) : undefined;
     const attached = opts.session.attach({ send: (message) => {
       const screened = screenOut(message, asked);
-      if (screened) toClient(screened);
+      if (!screened) return;
+      for (const one of streams ? streams(screened) : [screened]) toClient(one);
     } }, opts.door);
     let gone = false;
     const leave = () => {
@@ -280,6 +287,54 @@ export function screenOut(message: RpcMessage, asked: Map<unknown, string>): Rpc
   if (of === "initialize") return { id, result: picked(message.result, INIT_KEPT) };
   if (of === "config/read") return { id, result: { config: picked((message.result as { config?: unknown } | undefined)?.config, CONFIG_KEPT), origins: {}, layers: null } };
   return message;
+}
+
+/** A streamed item's text (an `item/.../delta` notification's `delta`) as a client is sent it: each delta joined to what
+ *  its item streamed before, redacted whole, less a tail as long as the widest spelling of a held value (held-form.ts
+ *  widestForm), so a value split across deltas, two or more, is found whole and never sent in pieces; only output that
+ *  comes from raw text before the tail goes (as key-refusal.ts redactedLive keeps it). What is held back goes, redacted
+ *  whole, before the item's end (`item/completed`) or the turn's (`turn/completed`). */
+export function streamScreen(redact: (text: string) => string, held: () => readonly string[]): (message: RpcMessage) => RpcMessage[] {
+  const streams = new Map<string, { message: RpcMessage; itemId: unknown; raw: string; sent: number }>();
+  const shown = (raw: string, whole: boolean): string => {
+    const out = redact(raw);
+    if (whole) return out;
+    const visible = raw.length - widestForm(held());
+    if (visible <= 0) return "";
+    const shift = raw.length - out.length + 2 * (out.split("[redacted]").length - 1);
+    return out.slice(0, Math.max(0, visible - shift));
+  };
+  const next = (stream: { message: RpcMessage; raw: string; sent: number }, whole: boolean): RpcMessage[] => {
+    const text = shown(stream.raw, whole);
+    if (text.length <= stream.sent) return [];
+    const delta = text.slice(stream.sent);
+    stream.sent = text.length;
+    return [{ ...stream.message, params: { ...(stream.message.params as Record<string, unknown>), delta } }];
+  };
+  const flush = (itemId?: unknown): RpcMessage[] => {
+    const out: RpcMessage[] = [];
+    for (const [key, stream] of streams) {
+      if (itemId !== undefined && stream.itemId !== itemId) continue;
+      out.push(...next(stream, true));
+      streams.delete(key);
+    }
+    return out;
+  };
+  return (message) => {
+    const { method } = message;
+    const params = (message.params ?? {}) as Record<string, unknown>;
+    if (typeof method === "string" && /^item\/.+[dD]elta$/.test(method) && typeof params.delta === "string") {
+      const key = JSON.stringify([method, params.itemId, params.contentIndex, params.summaryIndex]);
+      let stream = streams.get(key);
+      if (!stream) streams.set(key, (stream = { message, itemId: params.itemId, raw: "", sent: 0 }));
+      stream.message = message;
+      stream.raw += params.delta;
+      return next(stream, false);
+    }
+    if (method === "item/completed") return [...flush((params.item as { id?: unknown } | undefined)?.id), message];
+    if (method === "turn/completed") return [...flush(), message];
+    return [message];
+  };
 }
 
 /** A client's id, as the hub gives it: what the run's message is sent to the session under. */

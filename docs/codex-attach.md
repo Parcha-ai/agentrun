@@ -74,6 +74,9 @@ app-server.
   as before, and so does a pane run while panes (`AGENTRUN_EXPERIMENTAL_CODEX_TUI`) are off. The route serves
   Codex-harness runs with no experiment flag. An open attach is checked again every 2 s: once the caller's key is
   revoked, or the run is over, the socket closes.
+- **Streamed text.** Each delta of a streamed item is joined to what came before it and redacted whole, less a tail
+  as long as the widest spelling of a held value, so a value split across deltas never reaches a client in pieces;
+  the tail goes before the item's end.
 - **The door.** A client's turn is the run's next message, written the way the console writes one (the same checks and
   the same row), under the client's id, so the hub answers its `turn/start`. It passes a message's guards
   (`message-guards.ts`): its harness offered, written in its agent's delete turn, and cut of what the run holds.
@@ -83,8 +86,8 @@ app-server.
   leaves more than 8 MiB of what it is sent unread. It stops holding 30 s after the last client leaves, and then ends
   as any run does; a message opens it again. A run started with no input waits up to 120 s for its first client's
   message, and ends stopped if none comes.
-- **`agentrun codex`.** Each start creates a new regular run of the agent with no input, so it holds for its first
-  client, and attaches the TUI through the route; `--task` is sent as the run's first message once its session is up.
+- **`agentrun codex`.** Each start creates a new regular run of the agent (its input `--task`, else none) and attaches
+  the TUI through the route; a task run that ends before the TUI attaches is said with its answer and link.
   `--run RUN_ID` attaches to a run still going. There is no pane and no joining.
 
 ## Carry-over from the pane path (later steps, same shape)

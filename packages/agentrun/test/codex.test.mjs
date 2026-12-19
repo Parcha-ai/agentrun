@@ -52,7 +52,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -75,6 +75,8 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     // A server that answers nothing more once the session closed for the run's end (one restarting, say).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && readsHangAfterEnd && seen.endFrames) return void held.push(res);
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.reads <= startingReads) return res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "unavailable", message: "AgentRun is starting: its store is opening. Send the request again in 2 s.", retryable: true } }));
+    // A run that answered and ended before its session came up (`finished`, its read).
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && finished) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(finished));
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status }));
     seen.other.push(`${req.method} ${req.url}`);
     res.writeHead(404).end();
@@ -217,18 +219,31 @@ test("the TUI starts in the box's folder unless told another, and gets no sandbo
   assert.deepEqual(tuiArgs(["resume", "abc"]), ["-C", "/workspace", "resume", "abc"], "resume opens an earlier conversation");
 });
 
-test("--task is the run's first turn, sent once its session is up: the run starts with none and holds for its first client, so a fast first turn never ends it before the TUI attaches", { timeout: 60_000 }, async (t) => {
+test("--task is the run's input, its first turn", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-task");
-  const { seen, base } = await standIn(t, { readyAfter: 2 });
+  const { seen, base } = await standIn(t, { readyAfter: 0 });
   const codex = join(dir, "codex");
   writeFileSync(codex, FAKE_CODEX);
   chmodSync(codex, 0o755);
   const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--task", "Fix the login page"], { cwd: dir });
   assert.equal(out.code, 0, out.err);
-  assert.deepEqual(seen.creates, [{ input: { content: "" } }], "started with no input: it waits for its first client");
-  assert.equal(seen.messages.length, 1);
-  assert.deepEqual(seen.messages[0].body, { content: "Fix the login page" });
-  assert.ok(seen.messages[0].afterProbes >= 3, `sent once the session answered (after ${seen.messages[0].afterProbes} probes)`);
+  assert.deepEqual(seen.creates, [{ input: { content: "Fix the login page" } }]);
+  assert.deepEqual(seen.messages, [], "no message: the task is the input");
+});
+
+test("a task run that answered and ended before the TUI attached: its answer, its status and link, and how to go on, exit 0", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-task-ended");
+  const finished = { run_id: "run-7", status: "completed", console_url: "http://console.example/runs/run-7", result: { output: "The login page is fixed.", final_answer: "The login page is fixed." } };
+  const { seen, base } = await standIn(t, { readyAfter: 1_000, finished });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--task", "Fix the login page"], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  assert.equal(out.out, "The login page is fixed.\n");
+  assert.ok(out.err.includes(`agentrun codex: run run-7 completed before the TUI attached. http://console.example/runs/run-7\n  To continue it: agentrun runs message run-7 --content TEXT --base-url ${base}, or the console\n`), out.err);
+  assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
+  assert.deepEqual(seen.creates, [{ input: { content: "Fix the login page" } }]);
 });
 
 test("agentrun codex refuses when the agent can't be read and checked: no run starts on a refused, failed or empty read", { timeout: 60_000 }, async (t) => {
