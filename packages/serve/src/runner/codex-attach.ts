@@ -520,14 +520,18 @@ export const IMAGE_ENV_MAX_BYTES = 320 * 1024;
  *  command is also given. A name is taken only when it is a plain variable name, no exclude pattern or session key name
  *  matches it, and the box's own environment (`box`) holds the value the image declares: a name the platform sets over
  *  the image's (computerd lays HOME, USER, LOGNAME and the proxy variables after it) keeps the platform's value, which is
- *  not the image's to pass on. Each name dropped is told by name (`drop`), never with its value.
+ *  not the image's to pass on. Codex matches an include_only entry case-insensitively, so a name is dropped too when the
+ *  box holds another case of it that the image does not declare with the box's value. Each name dropped is told by name
+ *  (`drop`), never with its value.
  *
- *  image.env is written by the image's build as root (image-spec.ts imageEnvStep, under `USER root`), so a model
- *  command, which runs as the box's user, cannot rewrite it unless the box itself runs as root. A box that does can
- *  rewrite it before an exec-server restart: then the name check and the value check are what hold the line, as a
- *  rewritten name still has to be a plain name, not a credential's, and hold in the box's env the value the file says. */
+ *  image.env is written by the image's build as root (image-spec.ts imageEnvStep, under `USER root`), but that does not
+ *  keep a model command from rewriting it: the box's user may have passwordless sudo (boxd's exec user does: computer
+ *  boxd.ts). A rewrite counts from the next exec-server start, so the name check and the value checks are what hold the
+ *  line: a rewritten name still has to be a plain name, not a credential's, and hold in the box's env, in each of its
+ *  cases, the value the file says. */
 export function imageEnvNames(declared: string, box: Readonly<Record<string, string>>, drop: (name: string, why: string) => void = () => {}): string[] {
   const names: string[] = [];
+  const lines = new Set(declared.split("\n"));
   for (const line of declared.split("\n")) {
     const at = line.indexOf("=");
     if (at <= 0) continue;
@@ -535,6 +539,7 @@ export function imageEnvNames(declared: string, box: Readonly<Record<string, str
     if (!ENV_NAME.test(name)) drop(name, "not a plain variable name");
     else if (excludedName(name) || name.toUpperCase() === PANE_MODEL_KEY_ENV) drop(name, "a name the policy excludes");
     else if (box[name] !== line.slice(at + 1)) drop(name, "the box's value is not the one the image declares");
+    else if (Object.keys(box).some((other) => other !== name && other.toUpperCase() === name.toUpperCase() && !lines.has(`${other}=${box[other]}`))) drop(name, "the box holds another case of the name, which the image does not declare with the box's value");
     else if (!names.includes(name)) names.push(name);
   }
   return names;

@@ -62,14 +62,30 @@ test("the list is 18 exact names: Codex's 11 core names and computerd's 7 egress
   assert.ok(Object.isFrozen(PANE_COMMAND_ENV));
 });
 
-test("an image's declared names are taken only when plain, not a credential's, and held in the box with the value declared; each drop told by name", () => {
+test("an image's declared names are taken only when plain, not a credential's, and held in the box with the value declared; each drop told by name, never with a value", () => {
   const drops = [];
-  const declared = ["APP_MODE=eval", "*=x", "*TOKEN*=y", "A?B=1", "X[1]=2", "1BAD=3", "FOO_TOKEN=t", "harness_x=4", `${PANE_MODEL_KEY_ENV}=k`, "agentrun_session_model_key=k", "ZZ_PLATFORM_SECRET=imgval", "HOME=/img", "NOEQUALS", "=v", "WITH_EQ=a=b", "APP_MODE=eval", ""].join("\n");
-  const box = { APP_MODE: "eval", "*": "x", "*TOKEN*": "y", FOO_TOKEN: "t", harness_x: "4", [PANE_MODEL_KEY_ENV]: "k", ZZ_PLATFORM_SECRET: "platval", HOME: "/home/box", WITH_EQ: "a=b" };
+  // Each line its own value, so a reason that carries any of them is caught.
+  const lines = [["APP_MODE", "dv01"], ["*", "dv02"], ["*TOKEN*", "dv03"], ["A?B", "dv04"], ["X[1]", "dv05"], ["1BAD", "dv06"], ["FOO_TOKEN", `ghs_${"T".repeat(36)}`], ["harness_x", "dv08"], [PANE_MODEL_KEY_ENV, "dv09"], ["agentrun_session_model_key", "dv10"], ["ZZ_PLATFORM_SECRET", "dv11"], ["HOME", "dv12"], ["", "dv13"], ["WITH_EQ", "dv14=b"]];
+  const values = lines.map(([, value]) => value);
+  assert.equal(new Set(values).size, values.length, "every value distinct");
+  const declared = [...lines.map(([name, value]) => `${name}=${value}`), "NOEQUALS", "APP_MODE=dv01", ""].join("\n");
+  const box = { APP_MODE: "dv01", "*": "dv02", "*TOKEN*": "dv03", FOO_TOKEN: values[6], harness_x: "dv08", [PANE_MODEL_KEY_ENV]: "dv09", ZZ_PLATFORM_SECRET: "platval", HOME: "/home/box", WITH_EQ: "dv14=b" };
   assert.deepEqual(imageEnvNames(declared, box, (name, why) => drops.push([name, why])), ["APP_MODE", "WITH_EQ"]);
   assert.deepEqual(drops.map(([name]) => name), ["*", "*TOKEN*", "A?B", "X[1]", "1BAD", "FOO_TOKEN", "harness_x", PANE_MODEL_KEY_ENV, "agentrun_session_model_key", "ZZ_PLATFORM_SECRET", "HOME"]);
-  assert.ok(drops.every(([, why]) => !/imgval|platval|\/img/.test(why)), "no value in a reason");
+  for (const [name, why] of drops) for (const value of [...values, "platval", "/home/box"]) assert.ok(!why.includes(value), `${name}'s reason carries no value`);
   assert.ok(IMAGE_ENV_MAX_BYTES <= 512 * 1024, "one read of the computer's (MAX_CHUNK_BYTES)");
+});
+
+test("an image's name is dropped when the box holds another case of it the image does not declare with the box's value: Codex matches include_only case-insensitively", () => {
+  const drops = [];
+  // The image's lower-case name would let the platform's upper-case one through.
+  assert.deepEqual(imageEnvNames("zz_platform_secret=imgval\n", { zz_platform_secret: "imgval", ZZ_PLATFORM_SECRET: "platval" }, (name, why) => drops.push([name, why])), []);
+  assert.deepEqual(drops.map(([name]) => name), ["zz_platform_secret"]);
+  assert.ok(drops.every(([, why]) => !/imgval|platval/.test(why)), "no value in a reason");
+  // Both cases declared, each with the box's value: both are the image's.
+  assert.deepEqual(imageEnvNames("Mixed_Name=a1\nMIXED_NAME=b2\n", { Mixed_Name: "a1", MIXED_NAME: "b2" }), ["Mixed_Name", "MIXED_NAME"]);
+  // Declared in the other case, but with another value than the box's: still dropped.
+  assert.deepEqual(imageEnvNames("Mixed_Name=a1\nMIXED_NAME=b2\n", { Mixed_Name: "a1", MIXED_NAME: "other" }), []);
 });
 
 test("the relay adds the image's names to a process/start's include_only, and touches no other frame or a policy with no list", () => {
