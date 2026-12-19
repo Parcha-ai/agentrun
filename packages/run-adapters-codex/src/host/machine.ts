@@ -23,7 +23,7 @@ import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
 import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
-import { parentWatched, peerModeOf, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { CapCut } from "@parcha/agentrun-kernel";
 import { codexPolicy, withWebSearches } from "./policy.js";
 import type { TomlValue } from "../config.js";
@@ -167,7 +167,7 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
   const run = confined(parentWatched({ command: options.command, args: options.args ?? [] }, watch), confine);
   const child = spawnChild(run.command, run.args, {
     cwd: options.cwd ?? cwd,
-    env: { ...childEnv(from, options.env), GIT_CEILING_DIRECTORIES: ceiling },
+    env: watchedEnv({ ...childEnv(from, options.env), GIT_CEILING_DIRECTORIES: ceiling }, watch),
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });

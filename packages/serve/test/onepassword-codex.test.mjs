@@ -307,6 +307,55 @@ test("a file read whose content holds a value only in its JSON-escaped form (a q
   assert.equal(Buffer.from(plain.result.dataBase64, "base64").toString(), '{"token":"other"}');
 });
 
+/** The relay's answer to an `fs/readFile` whose file is `bytes`, as the Codex side gets it. */
+async function fileRead(relay, id, bytes) {
+  await relay.inbound(JSON.stringify({ id, method: "fs/readFile", params: { path: "/tmp/file" } }));
+  return JSON.parse(relay.outbound(JSON.stringify({ id, result: { dataBase64: Buffer.from(bytes).toString("base64") } })));
+}
+
+test("a file read holding a held value as written is refused, a value with a quote and a backslash in it too", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  for (const value of ["ghp_written0123456789abcdefghij", 'ghp_wr"itten\\0123456789abcdefg']) {
+    const held = await fileRead(codexRelay({ shown: () => [value] }), 1, `token=${value}\n`);
+    assert.equal(held.error?.code, -32000, value);
+    assert.equal(held.result, undefined);
+  }
+});
+
+const FORMED = "ghp_forms0123456789abcdefghij";
+for (const [i, file] of [
+  `token=${FORMED.slice(0, 12)}\n${FORMED.slice(12)}\n`,
+  `token=${FORMED.slice(0, 12)}\r\n    ${FORMED.slice(12)}\n`,
+  `token=${FORMED.slice(0, 12)}\x1b[1m${FORMED.slice(12)}\x1b[0m\n`,
+].entries()) {
+  test(`a file read holding a held value in a form command output masks is refused (form ${i + 1})`, async () => {
+    const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+    const { byteMask } = await import("../dist/onepassword/screen-mask.js");
+    assert.equal(file.includes(FORMED), false, "the file never holds the value as written");
+    assert.notEqual(byteMask(() => [FORMED])(Buffer.from(file)).toString(), file, "command output masks it");
+    const held = await fileRead(codexRelay({ shown: () => [FORMED] }), 1, file);
+    assert.equal(held.error?.code, -32000);
+    assert.equal(held.result, undefined);
+  });
+}
+
+test("a file read with no held value in it comes back byte for byte: text, binary bytes, an empty file and control bytes", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const value = "ghp_clean0123456789abcdefghij";
+  const relay = codexRelay({ shown: () => [value] });
+  const files = [
+    Buffer.from("plain text, with a line\nand another\n"),
+    Buffer.from(Array.from({ length: 256 }, (_, i) => 255 - i)),
+    Buffer.alloc(0),
+    Buffer.from(`\x1b[31mred\x1b[0m\r\n\x00\x07\x08\t${value.slice(0, 7)}\n`),
+  ];
+  for (const [i, file] of files.entries()) {
+    const back = await fileRead(relay, i + 1, file);
+    assert.equal(back.error, undefined, `file ${i + 1}: not refused`);
+    assert.deepEqual(Buffer.from(back.result.dataBase64, "base64"), file, `file ${i + 1}: byte for byte`);
+  }
+});
+
 test("a command whose grant the pane's keys don't answer in time is refused at the relay's deadline, so the frames after it go on; the late answer is not used", { timeout: 10_000 }, async () => {
   const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
   let granting = 0;

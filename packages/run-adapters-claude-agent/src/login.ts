@@ -19,7 +19,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { ModelPort, ModelUsage } from "@parcha/agentrun-kernel";
 import type { TurnBudget, TurnSpan } from "@parcha/agentrun-kernel/process";
-import { parentWatched, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, watchedEnv, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { loginUser } from "./login-user.js";
 
 /** Where the pinned CLI keeps a login: its credentials file's directory (`CLAUDE_SECURESTORAGE_CONFIG_DIR`) and its
@@ -654,7 +654,7 @@ export function startClaudeLogin(cli: string, login: ClaudeAgentLogin, options: 
     startable(cli, path);
     const run = parentWatched({ command: cli, args: ["auth", "login", "--claudeai"] }, options.watch, { termGraceMs: SIGN_IN_TERM_GRACE_MS });
     child = spawn(run.command, run.args, {
-      env: { PATH: path, HOME: personHome(login), ...loginUser(), ...display, ...signInEnv(login), DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" },
+      env: watchedEnv({ PATH: path, HOME: personHome(login), ...loginUser(), ...display, ...signInEnv(login), DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" }, options.watch),
       stdio: "ignore",
     });
   } catch (error) {

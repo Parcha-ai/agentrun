@@ -7,6 +7,7 @@ import { absorbedProviders } from "../absorbed.js";
 import { jevHoldUsd } from "../decision-cap.js";
 import { OPERATOR_JEV_MODELS, ranking as currentRanking, type HostedJev } from "../jev-operator.js";
 import type { Store } from "../store/store.js";
+import { isMcpName } from "../tool-names.js";
 import { admittingDecision } from "./decision-ticket.js";
 import { jevAllowance, jevCeilingError, jevOperatorLimit } from "./jev-allowance.js";
 import type { Claim } from "./loop-contract.js";
@@ -26,7 +27,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
   const operatorPaysLocal = (rankTag?: string) =>
     ledger === "journal" && binding?.route === "operator_gateway" && absorbed && rankTag === undefined;
   let blocked = false;
-  async function send<T>(holdUsd: number, guard: boolean, signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null, rankTag?: string) {
+  async function send<T>(holdUsd: number, guard: false | "page" | "mcp", signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null, rankTag?: string) {
     if (blocked) throw refusal("The operator Jev account refused this run.");
     signal.throwIfAborted();
     const id = randomUUID();
@@ -35,8 +36,13 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     const booking = guard || admittedRank ? undefined : paid;
     const settle = await reserve(holdUsd).catch(error => {
       if (guard && error.code === "operator_jev_ceiling") {
-        if (ledger === "journal" && jevOperatorLimit(env) > 0) throw jevCeilingError(true);
+        // Web can retry the page read. An MCP tool already ran, so only a live hold warrants retry advice.
+        if (guard === "page" && ledger === "journal" && jevOperatorLimit(env) > 0) throw jevCeilingError(true);
         throw error;
+      }
+      // An oversized ranking says nothing about the account's ability to pay for a smaller one.
+      if (error.code === "operator_jev_ceiling" && (rankTag !== undefined || error.retryable === true)) {
+        throw Object.assign(new DecisionProviderError("operator_jev_ceiling", error.message, { unsent: true }), { retryable: error.retryable === true });
       }
       throw refusal(error.code === "operator_jev_ceiling" ? error.message : "Operator Jev spend is unavailable.");
     });
@@ -142,7 +148,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
   const guard: WebDecider["guard"] | undefined = binding?.guard && (async (url, status, text, ctx) => {
     const signal = combined(ctx.signal);
     const ask = pageGuardRequest(url, status, text);
-    return send(jevHoldUsd(ask), true, signal, () => binding.guard!(url, status, text, { signal, deadlineMs: 30_000 }), r => r.cost.usd);
+    return send(jevHoldUsd(ask), isMcpName(url) ? "mcp" : "page", signal, () => binding.guard!(url, status, text, { signal, deadlineMs: 30_000 }), r => r.cost.usd);
   });
   return {
     child: binding && { route: binding.route, base: binding.base, ...(provider && { provider, ranking }) },
