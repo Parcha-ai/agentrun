@@ -1297,6 +1297,49 @@ test("an absorbed ranking keeps the running bill unknown until its booking settl
   assert.deepEqual(await read(), { usd: 0.0005, absorbedAtWork: 0.0002, absorbed_usd: 0.0002, billable_usd: 0.0003 });
 });
 
+test("an oversized ranking during a live hold leaves the same Web free to rank for $0.10", async t => {
+  const { judgeRequest } = await import("@parcha/agentrun-web/server");
+  const { heldOnRefusal } = await import("../../web/dist/decide/record.js");
+  const { ranking } = await import("../dist/jev-operator.js");
+  const { jevWebOf } = await import("../dist/web-run.js");
+  const entered = Promise.withResolvers();
+  const f = await fixture(t, { ceiling: "0.10", gateway: { cost: 0, hold() { entered.resolve(); return true; } } });
+  const claim = await f.firstClaim();
+  const ledger = runnerLedger(f.store, claim, 1);
+  const sent = [];
+  const provider = { id: "jev", async decide(request) {
+    sent.push(Math.ceil(jevHoldUsd(request) * 1e6));
+    return { answers: { p1: { type: "noul", noul: 0.9 } }, cost_usd: 0.10, cost_basis: "reported" };
+  } };
+  const held = heldJev({ ...hostedJev(f.env), provider }, f.store, claim, f.env, ledger, () => {}, async () => true);
+  const web = heldOnRefusal(jevWebOf(bindJev({}, held.child)).decider);
+  const url = "https://example.test";
+  const { state, questions } = judgeRequest(url, "read", [""]);
+  // One passage, priced at one input token per byte, including the question.
+  const bytes = Math.floor(0.10 / JEV_INPUT_USD) - Buffer.byteLength(JSON.stringify({ state, questions }));
+  const rank = async size => ranking.run(await held.child.ranking(), () =>
+    web.judge(url, "read", ["a".repeat(size)], { signal: t.signal, deadlineMs: 5000 }));
+  const guard = held.page("page", t.signal);
+  let refused;
+  try {
+    await Promise.race([entered.promise, guard]);
+    assert.ok((await f.operator()).spent > 0);
+    refused = await rank(bytes + 100).catch(error => error);
+    assert.deepEqual(sent, []);
+  } finally {
+    f.gw.release();
+    await guard;
+  }
+  assert.equal((await f.operator()).spent, 0);
+  await assert.doesNotReject(rank(bytes));
+  assert.equal(refused.name, "DecisionProviderError");
+  assert.equal(refused.code, "operator_jev_ceiling");
+  assert.equal(refused.unsent, true);
+  assert.equal(refused.retryable, false);
+  await ledger.flush(5000);
+  assert.deepEqual([sent, (await f.operator()).spent, await f.customer()], [[100000], 100000, 100000]);
+});
+
 test("a live guard holds the ceiling only until it settles, without latching Web ranking", async t => {
   const { heldOnRefusal } = await import("../../web/dist/decide/record.js");
   const text = "plain text ".repeat(500);
