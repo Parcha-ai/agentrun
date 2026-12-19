@@ -263,6 +263,76 @@ test("a message landing between the claim and the lease's first ask still reads 
   dropLease(next);
 });
 
+test("a message sealed after the claim's commands opened the run's token and before the lease's first ask: the lease's reader is made with the commands' token, never the message's", async () => {
+  const { claimOnePasswordToken } = await import("../dist/runner/claim-secrets.js");
+  const fx = onePasswordFixture(scratchDir("run-op-window-"));
+  const sealKey = randomBytes(32);
+  // The first token reads Panes and Shared (the fixture's); the replacement, which a message seals, reads Ops alone.
+  const firstToken = fx.token;
+  const replacement = token();
+  fx.edit((fixture) => (fixture.tokens[replacement] = { vaults: ["Ops"], environments: [] }));
+  let held = firstToken;
+  const runs = { launch: async () => ({ sealed: sealRunLaunch(sealKey, "run_window", { onepassword: held }) }) };
+  const spy = spyMaker(fx.path);
+  const deps = { store: { sealedKeys: { get: async () => undefined }, runs, settings: { get: async () => undefined } }, sealKey, env: {}, maker: spy.maker };
+  const claim = { runId: "run_window", epoch: 1 };
+  const carried = [];
+  const commands = await claimOnePasswordToken({ store: { runs }, sealKey }, claim, (values) => carried.push(...values));
+  assert.equal(commands, firstToken, "the claim's commands hold the first token");
+  held = replacement; // a message lands during the claim's setup
+  await leaseFor(claim, deps).grant(["op://Ops/Deploy Host/credential"]);
+  dropLease(claim);
+  assert.deepEqual(spy.made, [firstToken], "WINDOW: the lease reads with the token the claim's commands hold, never the message's");
+  assert.deepEqual(carried, [firstToken], "the redactor carries the one token the claim holds");
+});
+
+test("a claim's lease never serves another run, an earlier epoch gets a dropped lease, a failed open is not kept, and an ask in flight when the claim ends is refused", async () => {
+  const fx = onePasswordFixture(scratchDir("run-op-claims-"));
+  const sealKey = randomBytes(32);
+  const tokens = { run_open_a: fx.token, run_open_b: token() };
+  fx.edit((fixture) => (fixture.tokens[tokens.run_open_b] = { vaults: ["Ops"], environments: [] }));
+  let fail = 1;
+  let gate;
+  const runs = {
+    launch: async (runId) => {
+      if (gate) await gate;
+      if (runId === "run_open_a" && fail-- > 0) throw new Error("store down");
+      return { sealed: sealRunLaunch(sealKey, runId, { onepassword: tokens[runId] }) };
+    },
+  };
+  const spy = spyMaker(fx.path);
+  const deps = { store: { sealedKeys: { get: async () => undefined }, runs, settings: { get: async () => undefined } }, sealKey, env: {}, maker: spy.maker };
+  const linear = "op://Panes/Linear/credential";
+  const a = leaseFor({ runId: "run_open_a", epoch: 5 }, deps);
+  const b = leaseFor({ runId: "run_open_b", epoch: 5 }, deps);
+  assert.notEqual(a, b);
+  assert.ok("refused" in (await a.grant([linear])).get(linear), "the open failed: refused");
+  assert.equal((await a.grant([linear])).get(linear).value, fx.values.linear, "a failed open is not kept: the next ask opens again");
+  assert.ok("refused" in (await b.grant([linear])).get(linear), "run_open_b reads with its own token, never run_open_a's");
+  assert.deepEqual(spy.made, [tokens.run_open_a, tokens.run_open_b]);
+  const older = leaseFor({ runId: "run_open_a", epoch: 4 }, deps);
+  assert.deepEqual((await older.grant([linear])).get(linear), { refused: "the run's claim has ended" });
+  assert.equal(leaseFor({ runId: "run_open_a", epoch: 5 }, deps), a, "the live claim keeps its lease");
+
+  // An ask in flight across the claim's end.
+  const c = leaseFor({ runId: "run_open_a", epoch: 6 }, deps);
+  let open;
+  gate = new Promise((resolve) => (open = resolve));
+  const pending = c.grant([linear]);
+  dropLease({ runId: "run_open_a", epoch: 6 });
+  open();
+  gate = undefined;
+  assert.ok("refused" in (await pending).get(linear), "nothing is served after the claim ended");
+  assert.deepEqual((await c.grant([linear])).get(linear), { refused: "the run's claim has ended" });
+  dropLease({ runId: "run_open_b", epoch: 5 });
+
+  // A lease made apart from a claim opens the run's token itself: a failed open is not kept there either.
+  fail = 1;
+  const apart = new VaultLease({ ...deps, runId: "run_open_a" });
+  assert.ok("refused" in (await apart.grant([linear])).get(linear), "the open failed: refused");
+  assert.equal((await apart.grant([linear])).get(linear).value, fx.values.linear, "a failed open is not kept: the next ask opens again");
+});
+
 test("on a server that hosts many workspaces (API-only), a run with no token of its own reads no 1Password: never with the runner's OP_SERVICE_ACCOUNT_TOKEN, and its commands get none", async (t) => {
   const sealKey = randomBytes(32);
   const hosted = await leaseWithRun(t, () => null, sealKey);
