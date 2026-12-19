@@ -8,6 +8,7 @@
 // through the inner loop the moment it is chosen. A launch whose harness this runner does not run, or whose body cannot
 // be read, fails the run in words (the dispatch's start() throws, which the runner records as the run failing).
 import type { Store } from "../store/store.js";
+import { requireAttachCli } from "../attach-clis.js";
 import { harnessOfBody } from "../harness.js";
 import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import type { Claim, Command, CommandOutcome, Loop, LoopDeps, LoopEnd, LoopFactory, StopReason } from "./loop-contract.js";
@@ -99,6 +100,7 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     const read = readLaunchBody(row.body);
     const launch = read && launchOnItsDisk(read);
     if (!launch) throw new LaunchUnreadable(claim.runId);
+    if (launch.pane !== undefined) requireAttachCli(launch.pane);
     const harness = harnessOfBody(row.body as { harness?: string });
     if (deps.recoveryStore && claim.epoch > 1) {
       const { recoverLocalDecisions } = await import("./local-decisions.js");
