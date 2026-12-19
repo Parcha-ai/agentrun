@@ -1160,6 +1160,21 @@ export function receiptProjection(entries: readonly EntryLike[]) {
   };
 }
 
+/** Whether a confirmed redirect names one of the journal's unpriced paid calls as its source: the only redirect that
+ *  prices the call the raw journal lacks (reportedTools reads that source at the runner's amount). A pending redirect
+ *  prices nothing yet, a refused one wrote no copy, and a redirect from another receipt leaves this gap as it was. */
+export function redirectPricesGap(entries: readonly EntryLike[], reports: ReceiptReports): boolean {
+  const gap = unpricedPaidCalls(entries);
+  if (!gap.size) return false;
+  const sources = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind !== RUNNER_RECORDS.turn) continue;
+    const data = entry.data as { turn?: unknown; awaitingCharge?: AwaitingCharge } | undefined;
+    if (data?.awaitingCharge && gap.has(`${String(entry.conversationId)}:${String(data.turn)}`)) sources.add(receiptDigest(data.awaitingCharge.key));
+  }
+  return reports.mismatches.some(m => m.intended !== m.observed && !m.refused && sources.has(m.intended));
+}
+
 /** After a retry, a delivery on the original receipt can remove its ceiling
  *  without resolving an earlier delivery to another receipt. A unit-bound
  *  source can also redirect before it has a price. */

@@ -851,6 +851,23 @@ test("known lines reserve an absorbed browser charge once alongside an unpriced 
   assert.deepEqual(await store.snapshot(s => knownLinesOverStore(s, "run_1")), { usd: 0.03, billable_usd: 0.01 });
 });
 
+test("a redirect cannot establish a zero bill from known lines whose only priced charge is absorbed", async () => {
+  const { knownLinesOverStore } = await import("../dist/store-view.js");
+  const { receiptDigest } = await import("../dist/runner/runner-ledger.js");
+  const entries = [
+    ...keys(),
+    ...paid(1, "browser", "browserbase", 0.02, { tool: "browser", tag: "unheld:race" }),
+    e(1, "agentrun.browser_charged", { tool: "browser", charged_by: "browserbase", seconds: 600, tag: "unheld:race" }),
+    ...paid(2, "lookup", "tools", null),
+  ];
+  const elsewhere = { intended: receiptDigest("elsewhere-source"), observed: receiptDigest("elsewhere-destination"), usd: 0.1 };
+  const read = (run, mismatches) => snapshotStore(run, { entries, launch: {} }).store
+    .snapshot(s => knownLinesOverStore(s, "run_1", mismatches && { epoch: 1, reports: { committed: [], mismatches }, storedCeiling: false }));
+  assert.deepEqual(await read(ended({ epoch: 1, costUsd: 0.02 })), { usd: 0.02, billable_usd: 0 }, "no redirect: the journal's own gap keeps its known lines");
+  assert.equal(await read(ended({ epoch: 1, costUsd: 0.02 }), [elsewhere]), undefined, "the gross is 0.02, but the bill it leaves is 0");
+  assert.deepEqual(await read(ended({ epoch: 1, costUsd: null }), [elsewhere]), { usd: 0.02, billable_usd: 0 }, "a journal gap with no stored figure keeps its known lines");
+});
+
 test("a retry bound including learning keeps an acknowledged tool charge beside a redirect", async t => {
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
   const { commitWrites } = await import("@earendil-works/pi-durable/testing");
@@ -980,6 +997,25 @@ test("a job with an unpriced tool keeps its journal split for a same-receipt mis
   const parts = await store.snapshot(s => paidPartsOverStore(s, runId));
   assert.equal(parts.tools_usd, 0.125);
   assert.equal(parts.absorbed_usd, null, "a same-receipt amount cannot complete the journal's absorbed split");
+});
+
+for (const other of ["confirmed", "pending"]) test(`an unrelated ${other} redirect does not let a same-receipt amount complete an unpriced tool's split`, async t => {
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { store, runId } = await retryBill(t, 0.125, async (store, claim) => {
+    const tool = paid(1, "lookup", "tools", null);
+    tool[1].data.awaitingCharge = { key: "lookup" };
+    const id = receiptDigest("lookup");
+    const elsewhere = { intended: receiptDigest("elsewhere-source"), observed: receiptDigest("elsewhere-destination"), usd: 0.1 };
+    const row = other === "confirmed"
+      ? { mismatches: [{ intended: id, observed: id, usd: 0.125 }, elsewhere] }
+      : { mismatches: [{ intended: id, observed: id, usd: 0.125 }], pendingRedirects: [elsewhere] };
+    await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), row, undefined, claim);
+    return tool;
+  });
+  const parts = await store.snapshot(s => paidPartsOverStore(s, runId));
+  assert.equal(parts.tools_usd, 0.125);
+  assert.equal(parts.absorbed_usd, null, "only a redirect from the unpriced call itself prices it");
 });
 
 test("a retry bound priced by reports uses the same lookup price for the job and its tools", async t => {

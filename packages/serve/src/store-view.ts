@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { billAtBound, billedEntries, computeCovered, includeOperatorDecisions, infraUsdOf, paidForCost, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed, type OperatorOverlap, displayReceipts, mayHaveRedelivered, reportedEntries } from "./run-usage.js";
+import { billAtBound, billedEntries, computeCovered, includeOperatorDecisions, infraUsdOf, paidForCost, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed, type OperatorOverlap, displayReceipts, mayHaveRedelivered, redirectPricesGap, reportedEntries } from "./run-usage.js";
 import type { ReceiptReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { operatorDecisions } from "./runner/jev-allowance.js";
@@ -1007,9 +1007,10 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const tools = paid;
   // The host's ranked prices and its payer rule apply to the split; a pending report leaves it unknown.
   // The raw journal owns the non-billable sum: a call whose source price only a redirect report holds stays unknown there.
-  // A confirmed or pending redirect can price the last missing call: count non-billable time on those same lines so
-  // the original gap cannot hide a known bill. A refused redirect wrote no copy, so the raw journal owns that sum.
-  const raw = rawGap && reports && (reports.pendingRedirects?.length || reports.mismatches.some(m => m.intended !== m.observed && !m.refused)) ? paid : entries;
+  // A confirmed redirect from a call the raw journal has no price for prices that call: count non-billable time on the
+  // corrected lines so the original gap cannot hide a known bill. Otherwise (no redirect, a refused or pending one, or
+  // one from another receipt) the raw journal owns that sum.
+  const raw = rawGap && reports && redirectPricesGap(entries, reports) ? paid : entries;
   const cost = await paidForCost(store, runId, exactBill && fullGap ? job : tools, launch, { raw, attempts });
   const absorbed_usd = booked ? infraUsdOf(booked.lines) : cost.absorbed_usd;
   const billable = cost.billable;
