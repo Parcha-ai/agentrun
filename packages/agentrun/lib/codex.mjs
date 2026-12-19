@@ -410,7 +410,7 @@ export const CODEX = {
       const fallback = env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT;
       const hosted = values.agent === undefined && (repo || !env.AGENTRUN_CODEX_AGENT) ? await hostedCapabilities({ cli, target, io }) : undefined;
       own = values.agent === undefined && hosted !== undefined && !env.AGENTRUN_CODEX_AGENT;
-      agent = values.agent ?? (hosted ? env.AGENTRUN_CODEX_AGENT || (await ownAgent({ cli, target, io, name: "codex", harness: "codex", label: "Codex", capabilities: hosted })) : repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback, pane: values.pane }) : fallback);
+      agent = values.agent ?? (hosted ? env.AGENTRUN_CODEX_AGENT || (await ownAgent({ cli, target, io, name: "codex", harness: "codex", label: "Codex", capabilities: hosted, flags: targetFlags(values) })) : repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback, pane: values.pane }) : fallback);
       if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CODEX_AGENT ${agent}: not an id.`);
       const body = { input: { content: values.task ?? paneTitle("Codex", env) }, pane: "codex", ...paneNamed(values), ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       // The default agent, chosen with no checkout to go by: a server without it is told how to name one.

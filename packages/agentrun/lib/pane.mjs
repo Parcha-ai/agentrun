@@ -248,9 +248,10 @@ export const ownAgentId = (name, workspace, secret) => `${name}-${createHmac("sh
  *  write and bash. Its create carries an Idempotency-Key of its definition (the caller's id in it), so two of the
  *  caller's terminals that race make one agent: the second is answered the first's, at once or once the first is made
  *  (idempotency_in_progress, waited out). The id taken with none listed: the caller's agent with its instructions edited
- *  since, when it is the one listed under the id; else refused, naming --agent. Neither the list nor a run names who
+ *  since, when it is the one listed under the id; none under it in either list (a removed agent holds it), said so; else
+ *  refused, naming --agent. Its archived agent is said, with how to unarchive it on the server `flags` name. Neither the list nor a run names who
  *  made it, so that is not checked here: the start that follows refuses to join a live run (codex.mjs). */
-export async function ownAgent({ cli, target, io, name, harness, label, capabilities }) {
+export async function ownAgent({ cli, target, io, name, harness, label, capabilities, flags = "" }) {
   const say = `agentrun ${name}`;
   if (typeof target.token !== "string" || target.token === "") throw cli.fail(1, `${say}: no key to tell your own ${label} agent by. Name one with --agent AGENT_ID.`);
   const caller = await call(cli, target, io, "GET", "/caller");
@@ -261,8 +262,7 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
   const place = given?.mode === "sandbox" && typeof given.box === "string" ? { mode: "sandbox", box: given.box } : { mode: "sandbox", box: PANE_BOX };
   const definition = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };
   const key = `agentrun-${name}-${createHash("sha256").update(JSON.stringify(definition)).digest("hex").slice(0, 32)}`;
-  let taken = false;
-  let archivedRead = false;
+  let archived;
   for (const until = Date.now() + IN_FLIGHT_BUDGET_MS; ; ) {
     const agents = await agentsOf(cli, target, io);
     const listed = ownAgentOf(agents, own, name, harness, definition.instructions);
@@ -272,10 +272,10 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     }
     // The caller's agent archived (the list leaves it out): its id is held, and a create under the key would answer it
     // again. Said, with how to have it back, before anything is made.
-    if (!archivedRead) {
-      archivedRead = true;
-      const archived = ownCandidates(await agentsOf(cli, target, io, { archived: true }), own, name, harness)[0];
-      if (archived) throw cli.fail(1, `${say}: your ${label} agent ${printable(archived)} is archived. Unarchive it with \`agentrun agents unarchive ${printable(archived)}\`, or name another with --agent AGENT_ID.`);
+    if (archived === undefined) {
+      archived = await agentsOf(cli, target, io, { archived: true });
+      const mine = ownCandidates(archived, own, name, harness)[0];
+      if (mine) throw cli.fail(1, `${say}: your ${label} agent ${printable(mine)} is archived. Unarchive it with \`agentrun agents unarchive ${printable(mine)}${flags}\`, or name another with --agent AGENT_ID.`);
     }
     const made = await call(cli, target, io, "POST", "/agents", { definition }, { headers: { "Idempotency-Key": key } });
     const id = made.answer?.agent_id;
@@ -288,19 +288,26 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
       await sleep(Number.isFinite(ms) && ms > 0 ? Math.min(ms, 5_000) : IN_FLIGHT_MS);
       continue;
     }
-    // The id taken: another terminal made the agent past the key's window, so the list is read again, once.
-    if (made.refused?.code === "agent_exists" && !taken) {
-      taken = true;
-      continue;
-    }
     if (made.refused?.code === "agent_exists") {
+      // The id taken: another terminal made the agent past the key's window, so the list is read again, once, and the
+      // create is never sent again.
+      const again = await agentsOf(cli, target, io);
+      const listedNow = ownAgentOf(again, own, name, harness, definition.instructions);
+      if (listedNow) {
+        io.stderr.write(`${say}: agent ${listedNow}, your own\n`);
+        return listedNow;
+      }
       // Still taken, with none listed as made: the CLI's agent whose instructions were edited since, when it is the one
       // agent of the name and harness here; more than one, which is meant is not guessed.
-      const edited = ownCandidates(agents, own, name, harness);
+      const edited = ownCandidates(again, own, name, harness);
       if (edited.length === 1 && AGENT_ID.test(edited[0])) {
         io.stderr.write(`${say}: agent ${edited[0]}, your own (its instructions edited)\n`);
         return edited[0];
       }
+      // No agent under the id in either list: one removed (archived, then purged) still holds it, and no create under it
+      // can succeed. Said, never another id tried.
+      const under = (agent) => typeof agent?.agent_id === "string" && (agent.agent_id === own || agent.agent_id.endsWith(`-${own}`));
+      if (!again.some(under) && !archived.some(under)) throw cli.fail(1, `${say}: your ${label} agent id ${own} is reserved by a removed agent; name another with --agent AGENT_ID.`);
       const which = edited.length > 1 ? ` (agents under it: ${edited.map(printable).join(", ")})` : "";
       throw cli.fail(1, `${say}: an agent ${own} is here that is not this CLI's ${label} agent${which}. Name one with --agent AGENT_ID.`);
     }

@@ -373,7 +373,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
         if (key !== undefined) kept.set(key, "making");
         await new Promise((resolve) => setTimeout(resolve, hosted.createMs ?? 0));
         const id = `${hosted.prefix}${made.definition.id}`;
-        if (listed.some((agent) => agent.agent_id === id) || taken.includes(id)) return kept.delete(key), json(409, { error: { code: "agent_exists", message: `an agent ${id} exists here` } });
+        if ([...listed, ...archived].some((agent) => agent.agent_id === id) || taken.includes(id)) return kept.delete(key), json(409, { error: { code: "agent_exists", message: `an agent ${id} exists here` } });
         const answer = { agent_id: id, definition: { ...made.definition, id } };
         listed.unshift(answer);
         seen.created.push(id);
@@ -700,9 +700,20 @@ test("on AgentRun cloud outside a checkout, agentrun codex runs the caller's own
   const two = codexIn(dir2, env2);
   const refused = await cli(two.env, ["codex", "--base-url", refusing.base, "--codex", two.codex], { cwd: dir2 });
   assert.equal(refused.code, 1, refused.err);
-  assert.ok(refused.err.includes(`agentrun codex: an agent ${A_ID} is here that is not this CLI's Codex agent. Name one with --agent AGENT_ID.`), refused.err);
-  assert.deepEqual(refusing.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&archived=true", "POST /v2/agents", "GET /v2/agents?limit=100", "POST /v2/agents"], "the archived ones read once, the list read again once, then refused");
-  assert.deepEqual(refusing.seen.runs, []);
+  assert.ok(refused.err.includes(`agentrun codex: your Codex agent id ${A_ID} is reserved by a removed agent; name another with --agent AGENT_ID.`), refused.err);
+  assert.deepEqual(refusing.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&archived=true", "POST /v2/agents", "GET /v2/agents?limit=100"], "the archived ones read once, the list read again once, never posted again, no other id tried");
+  assert.deepEqual([refusing.seen.runs, refusing.seen.created], [[], []]);
+
+  // An agent under the caller's id that this CLI didn't make (another name), listed or archived: not the removed-agent
+  // line, the one naming it as not this CLI's.
+  for (const where of ["agents", "archived"]) {
+    const stranger = { agent_id: A_AGENT, definition: { id: A_AGENT, name: "notes", harness: "codex", instructions: "Notes." } };
+    const held = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, [where]: [stranger] });
+    const out = await cli(two.env, ["codex", "--base-url", held.base, "--codex", two.codex], { cwd: dir2 });
+    assert.equal(out.code, 1, out.err);
+    assert.ok(out.err.includes(`agentrun codex: an agent ${A_ID} is here that is not this CLI's Codex agent. Name one with --agent AGENT_ID.`), `${where}: ${out.err}`);
+    assert.deepEqual(held.seen.runs, []);
+  }
 
   // The caller's agent with its instructions edited since: its id still taken, it is the one agent under the id, so it
   // runs; two under it, which is meant is not guessed.
@@ -731,7 +742,7 @@ test("on AgentRun cloud, the caller's own agent archived: said, with how to unar
   const { codex, env } = codexIn(dir, base0);
   const out = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
   assert.equal(out.code, 1, out.err);
-  assert.ok(out.err.includes(`agentrun codex: your Codex agent ${A_AGENT} is archived. Unarchive it with \`agentrun agents unarchive ${A_AGENT}\`, or name another with --agent AGENT_ID.`), out.err);
+  assert.ok(out.err.includes(`agentrun codex: your Codex agent ${A_AGENT} is archived. Unarchive it with \`agentrun agents unarchive ${A_AGENT} --base-url ${base}\`, or name another with --agent AGENT_ID.`), out.err);
   assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&archived=true"], "nothing posted");
   assert.deepEqual(seen.agents, []);
 
