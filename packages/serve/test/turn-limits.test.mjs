@@ -651,6 +651,7 @@ test("a protected pane cannot read a budget at the public rate when its stamp is
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runCap, TOOL_SESSION, DECISION_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { ratedRecords } from "@parcha/agentrun-kernel";
+import { protectedLedger } from "../dist/runner/runner-ledger.js";
 import { turnAdmission } from "../dist/runner/turn-limits.js";
 
 function sharedRoom(maxCostUsd = 0.1, rates) {
@@ -758,7 +759,6 @@ test("shared rated model reservations follow the journal and the logical turn ac
 });
 
 test("shared rated parent and child share the exact booking only", async t => {
-  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
   const { turn, store, launch, claim, read } = sharedRoom(0.1);
   const parent = protectedLedger(store, { runId: "r", runner: "runner", epoch: 1, until: 30000 }, launch);
   const policy = claim(1);
@@ -791,6 +791,32 @@ test("a paid request in flight retains its tool rate beside the next request", a
   await child.admit({ ...job("pending", 0.02), chargedBy: "a", pending: true });
   await child.admit({ ...job("next", 0.08), chargedBy: "a" });
   assert.deepEqual(Object.values(read().open).map(o => o.usd), [20_000, 80_000]);
+});
+
+for (const [rate, price, cap, providers, sends] of [
+  [8, 1.26e-6, 21e-6, ["a", "a"], 1],
+  [8, 0.26e-6, 5e-6, ["a", "a"], 1],
+  [1, 1.25e-6, 5e-6, ["a", "b", "a", "b"], 2],
+]) test(`fractional MCP calls keep their rated room before sampling: ${price} at ${rate}x`, async t => {
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const { mcpGateway } = await import("../dist/mcp-gateway.js");
+  const { keepText } = await import("../dist/runner/redact.js");
+  const { bookedIn } = await import("../dist/paid-calls.js");
+  const fake = await startFakeMcp({ token: "fixture" });
+  t.after(() => fake.close());
+  const pin = { url: fake.url, tools: [{ name: "paid", inputSchema: { type: "object" } }], prices: { paid: price } };
+  const auth = { url: fake.url, headers: { authorization: "Bearer fixture" } };
+  const gateway = mcpGateway({ pin: { a: pin, b: pin }, credentials: { a: auth, b: auth }, redact: keepText, work: (await import("node:os")).tmpdir });
+  const { store, launch, claim } = sharedRoom(cap, { "*": rate });
+  const sessions = memorySessionStore();
+  const child = await runCap({ ...claim(1), sessions, capUsd: () => cap, modelOf: () => model }).tools(await sessions.open(TOOL_SESSION));
+  const paid = protectedLedger(store, { runId: "r", epoch: 1 }, launch).over(child);
+  for (const [i, provider] of providers.entries()) {
+    const callId = "call" + i;
+    const result = await bookedIn({ call: callId, paid }, () => gateway.call(provider, "paid", { query: "example" }, { signal: t.signal, callId }));
+    if (i >= sends) assert.match(result.content[0].text, /spend_cap_reached/);
+  }
+  assert.equal(fake.log.filter(entry => entry.method === "tools/call").length, sends);
 });
 
 test("concurrent channels cannot spend a positive fraction of a micro for free", async () => {
@@ -895,7 +921,6 @@ test("an isolated booking cannot acknowledge a report saved before delivery", as
 });
 
 test("concurrent MCP admissions only share their own parent booking once", { timeout: 10000 }, async () => {
-  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
   const { bookToolDecision } = await import("../dist/paid-calls.js");
   const { store, launch, claim, read } = sharedRoom(0.1, { "*": 1 });
   const owner = protectedLedger(store, { runId: "r", epoch: 1 }, launch);
@@ -937,7 +962,6 @@ test("the store owns the reservation queue even when its settings accessor wraps
   const second = await ask();
   await first.settle(0.04);
   await second.settle(0.04);
-  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
   const owner = protectedLedger(store, { runId: "r", epoch: 1 }, { turnRates: { "*": 1 }, maxCostUsd: 0.1 });
   await owner.flush(5000);
   assert.equal((await settings.get()).settled, 80000);

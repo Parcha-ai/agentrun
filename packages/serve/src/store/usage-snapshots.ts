@@ -98,7 +98,7 @@ export interface UsageExposure {
 }
 
 /** Private evidence attached only to the journal replacement that booked it. */
-export type LedgerProof = { count: number; hostCount?: number; hash: string; after?: string };
+export type LedgerProof = { count: number; hostCount?: number; hash: string; after?: string; mirroredBy?: Record<string, number> };
 /** Negative entry numbers belong to host settlements, in their own append order. */
 export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
 
@@ -267,7 +267,7 @@ function falCostUnknown(journal: Evidence | undefined): boolean {
 }
 
 // A source gap cannot erase the last usable evidence. The public live reader checks expiry again at read time.
-function pinned(value: Saved): PinnedUsageCut {
+function pinned(value: Saved, admissionLines?: UsageCutLine[]): PinnedUsageCut {
   const parts = Object.values(value.evidence);
   const corrections = new Map(parts.flatMap(p => p.proof?.corrections ?? []).map(c => [identity(c), c.providerMicros]));
   const through = parts.map(p => Date.parse(p.observedThrough));
@@ -281,7 +281,7 @@ function pinned(value: Saved): PinnedUsageCut {
     // Use the current observation, never the retained earlier subtotal.
     const replacement: Evidence = { revision: journal.revision, digest: journal.digest,
       observedThrough: journal.observedThrough, validUntil: journal.validUntil, ...current, unmatched: [], complete: true };
-    const view = pinned({ ...value, evidence: { ...value.evidence, journal: replacement } });
+    const view = pinned({ ...value, evidence: { ...value.evidence, journal: replacement } }, admissionLines);
     if (view.complete) admission = { ...view, reservations: { reserved, overlap } };
   }
   return {
@@ -291,10 +291,14 @@ function pinned(value: Saved): PinnedUsageCut {
     ...(falCostUnknown(value.evidence.journal) && { falCostUnknown: true as const }),
     observedThrough: new Date(through.length ? Math.min(...through) : 0).toISOString(),
     validUntil: new Date(complete ? until : 0).toISOString(),
-    lines: parts.flatMap(p => p.lines).map(line => {
+    lines: parts.flatMap(p => p.lines.map(line => {
       const corrected = corrections.get(identity(line));
-      return corrected === undefined ? line : { ...line, providerMicros: corrected };
-    }),
+      const priced = corrected === undefined ? line : { ...line, providerMicros: corrected };
+      // The selected admission projection supplies its own journal. The
+      // retained subtotal beside it is only for observational reads.
+      if (!admission && p === journal) admissionLines?.push(priced);
+      return priced;
+    })),
     unmatched: parts.flatMap(p => p.unmatched),
     ...(value.evidence.browser_time?.openBrowsers && { openBrowsers: value.evidence.browser_time.openBrowsers }),
     ...(value.evidence.journal?.journalThrough && { journalThrough: value.evidence.journal.journalThrough }),
@@ -303,8 +307,8 @@ function pinned(value: Saved): PinnedUsageCut {
   };
 }
 
-export async function readUsageCut(tx: Tx, runId: string, sequence: UsageSequence): Promise<PinnedUsageCut> {
-  return pinned(await requireSaved(tx, runId, sequence));
+export async function readUsageCut(tx: Tx, runId: string, sequence: UsageSequence, admissionLines?: UsageCutLine[]): Promise<PinnedUsageCut> {
+  return pinned(await requireSaved(tx, runId, sequence), admissionLines);
 }
 
 const identity = (line: { turnId: string; sourceLineId: string }) => JSON.stringify([line.turnId, line.sourceLineId]);

@@ -2818,9 +2818,13 @@ test("facts.labels.packed at the edge: check() answers a spec the same every tim
 	const roomy = packedHost(fakeHost(), { packed: {} });
 	made(await create(new HostedProvider(roomy, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }), spec));
 	const part = roomy.requests[0].labels["agentrun-0"].length;
-	// One name and one part: the part's room steps across the map's length, so some creates land on the edge.
+	// The same map's one part against the dictionary, which a part too short for it plain falls back to.
+	const dictionary = VALUES.packLabels(VALUES.unpackLabels(roomy.requests[0].labels), roomy.requests[0].name, { count: 2, packed: { valueBytes: part - 1 } }).labels["agentrun-0"].length;
+	assert.ok(dictionary < part, `${dictionary} < ${part}`);
+	// One name and one part: the part's room steps from below the dictionary's length to past the plain one, so some creates
+	// land on each edge.
 	const sizes = [];
-	for (let valueBytes = part - 10; valueBytes <= part + 10; valueBytes++) {
+	for (let valueBytes = dictionary - 10; valueBytes <= part + 10; valueBytes++) {
 		const fake = fakeHost();
 		const host = packedHost(fake, { count: 2, packed: { valueBytes } });
 		const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });

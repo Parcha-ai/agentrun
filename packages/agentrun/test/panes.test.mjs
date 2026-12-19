@@ -32,7 +32,8 @@ test("agentrun codex --pane refuses unavailable names before making an agent or 
       ["codex", "--pane", "feat-x", "--base-url", base, "--codex", process.execPath, ...args]);
     assert.equal(out.code, exit, out.err);
     assert.match(out.err, message);
-    const list = agent || gitDir !== git ? [] : ["GET /v2/agents?limit=100"];
+    // In a checkout with no --agent, the CLI first asks whether the server is AgentRun cloud (a 404 here: one's own).
+    const list = agent || gitDir !== git ? [] : ["GET /v2/capabilities", "GET /v2/agents?limit=100"];
     assert.deepEqual(seen, [...list, `GET /v2/agents/${options.id ?? "widget"}/panes`], "only reads");
   }
 

@@ -9,6 +9,9 @@
 //     next one to attach gets them;
 //   - `lineMask`: pi's RPC lines, from which a person's pi draws its screen (pi-attach.ts).
 //
+// `bytesHold` says whether a whole file holds a value in a form `byteMask` cuts, so a Codex pane's file read is refused
+// for the same forms (codex-secrets.ts).
+//
 // A stream comes in chunks, which may split a value. A stream mask remembers the head of a value a chunk ended on,
 // and masks its rest at the start of the next chunk. A head shorter than MIN_SECRET at a chunk's end is shown, as the
 // journal's own cut leaves one (redact.ts FRAGMENT_MIN), and the rest after it is masked. A terminal UI may also
@@ -17,15 +20,20 @@
 // masked, and never break a match.
 import { MIN_SECRET } from "../redact/secrets.js";
 
-/** The forms a value is written in, each as `encode` gives it: as is, and inside a JSON string. */
-const formsOf = (values: readonly string[], encode: (form: string) => string): string[] =>
-  [...new Set(values.filter((value) => value.length >= MIN_SECRET).flatMap((value) => [value, JSON.stringify(value).slice(1, -1)]))].map(encode);
+/** The forms a value is looked for in, each as `encode` gives it. `raw`: as is, and inside a JSON string, matched as the
+ *  text stands. `seen`: each of those as a person sees it (seenForm), matched in what a person sees of the text. A stream
+ *  mask and a whole file's check (bytesHold) both look for these. */
+function formsOf(values: readonly string[], encode: (form: string) => string): { raw: string[]; seen: string[] } {
+  const raw = [...new Set(values.filter((value) => value.length >= MIN_SECRET).flatMap((value) => [value, JSON.stringify(value).slice(1, -1)]))].map(encode);
+  const seen = [...new Set(raw.map(seenForm))].filter((form) => form.length >= MIN_SECRET);
+  return { raw, seen };
+}
 
 /** Where a stream's scan is between chunks: in an escape sequence or not, and just past a line break. */
 type Scan = { mode: "text" | "esc" | "esc1" | "csi" | "osc" | "oscEsc"; afterBreak: boolean };
 
-/** The characters of `chunk` a person sees, and the index of each in it. */
-function visible(chunk: string, scan: Scan): { text: string; at: number[] } {
+/** The characters of `chunk` a person sees, and the index of each in it (none kept with `keepAt` false). */
+function visible(chunk: string, scan: Scan, keepAt = true): { text: string; at: number[] } {
   let text = "";
   const at: number[] = [];
   for (let i = 0; i < chunk.length; i++) {
@@ -54,7 +62,7 @@ function visible(chunk: string, scan: Scan): { text: string; at: number[] } {
     else {
       scan.afterBreak = false;
       text += c;
-      at.push(i);
+      if (keepAt) at.push(i);
     }
   }
   return { text, at };
@@ -77,7 +85,7 @@ function wholes(text: string, forms: readonly string[], marks: Set<number>, at: 
 
 /** A form as a stream mask looks for it: what a person sees of it, so a value of many lines (a private key) is found
  *  as its output is, past its own line breaks and the spaces that start its lines. */
-const seenForm = (form: string) => visible(form, { mode: "text", afterBreak: false }).text;
+const seenForm = (form: string) => visible(form, { mode: "text", afterBreak: false }, false).text;
 
 /** Where a value a chunk ended in stands: its form, and how much of it came. */
 type Open = { form: string; at: number };
@@ -125,14 +133,13 @@ function chunks(values: () => readonly string[], encode: (form: string) => strin
   let seenMatch = matcher();
   let rawMatch = matcher();
   return (chunk) => {
-    const raw = formsOf(values(), encode);
+    const { raw, seen } = formsOf(values(), encode);
     const { text, at } = visible(chunk, scan);
     if (!raw.length) {
       seenMatch = matcher();
       rawMatch = matcher();
       return chunk;
     }
-    const seen = [...new Set(raw.map(seenForm))].filter((form) => form.length >= MIN_SECRET);
     // A line break or other control character inside a value is never put as `*`: a value of many lines keeps its lines.
     const marks = new Set([...rawMatch(chunk, raw)].filter((i) => chunk[i]! >= " " && chunk[i] !== "\x7f"));
     for (const i of seenMatch(text, seen)) marks.add(at[i]!);
@@ -145,16 +152,30 @@ export function streamMask(values: () => readonly string[]): (chunk: string) => 
   return chunks(values, (form) => form);
 }
 
+/** A form's UTF-8 bytes, one latin1 character each: latin1 is one character per byte, both ways, so no byte is lost or
+ *  changed. */
+const asBytes = (form: string) => Buffer.from(form, "utf8").toString("latin1");
+
 /** A command's output, as bytes, chunk by chunk: a value's UTF-8 bytes are each put as `*`. Bytes that are not text
  *  pass as they are. One per command. */
 export function byteMask(values: () => readonly string[]): (chunk: Buffer) => Buffer {
-  // latin1 is one character per byte, both ways: no byte is lost or changed.
-  const mask = chunks(values, (form) => Buffer.from(form, "utf8").toString("latin1"));
+  const mask = chunks(values, asBytes);
   return (chunk) => {
     const text = chunk.toString("latin1");
     const out = mask(text);
     return out === text ? chunk : Buffer.from(out, "latin1");
   };
+}
+
+/** Whether `bytes`, read whole, hold a value in any form byteMask cuts from a command's output: the same forms
+ *  (formsOf), as the bytes stand and as a person sees them. */
+export function bytesHold(values: readonly string[], bytes: Buffer): boolean {
+  const { raw, seen } = formsOf(values, asBytes);
+  if (!raw.length) return false;
+  const text = bytes.toString("latin1");
+  if (raw.some((form) => text.includes(form))) return true;
+  const shown = visible(text, { mode: "text", afterBreak: false }, false).text;
+  return seen.some((form) => shown.includes(form));
 }
 
 /** `text` with each whole occurrence of each of `forms` put as `*`s. */
@@ -244,7 +265,7 @@ export function lineMask(values: () => readonly string[]): (line: string) => str
     try {
       parsed = JSON.parse(line);
     } catch {
-      return masked(line, formsOf(given, (form) => form));
+      return masked(line, formsOf(given, (form) => form).raw);
     }
     let changed = false;
     const event = parsed as { type?: unknown; assistantMessageEvent?: { type?: unknown; contentIndex?: unknown; delta?: unknown } } | null;
