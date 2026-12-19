@@ -109,6 +109,8 @@ export class CodexAttachHub implements AttachPoint {
   /** Clients whose resume is still unanswered: what app-server says meanwhile is kept for each, and sent after its answer
    *  (a turn that starts and ends during the resume reaches it all the same). */
   private readonly resuming = new Map<AttachClient, RpcMessage[]>();
+  /** Each client's unsubscribes so far: a resume answered after one subscribes no one (the client said it was done). */
+  private readonly unsubscribes = new Map<AttachClient, number>();
   private readonly listeners = new Set<() => void>();
   private live: AttachLink | undefined;
   private linked: { promise: Promise<AttachLink>; resolve: (link: AttachLink) => void };
@@ -173,7 +175,8 @@ export class CodexAttachHub implements AttachPoint {
     else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
     const message = { method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) };
     for (const kept of this.resuming.values()) kept.push(message);
-    for (const client of this.subscribed) this.deliver(client, message);
+    // A client still resuming (one that started a turn before its resume was answered, too) gets these after the answer.
+    for (const client of this.subscribed) if (!this.resuming.has(client)) this.deliver(client, message);
   }
 
   /** A message to one client: one whose send throws loses it, and no other client or the session does. */
@@ -194,12 +197,15 @@ export class CodexAttachHub implements AttachPoint {
     resolve?.(answer);
   }
 
-  /** No turn will start for the clients still waiting (the turn failed or was stopped, its input settled, the session
-   *  closed): each is answered now, with an error. */
-  drop(): void {
-    const waiting = [...this.starts.values()];
-    this.starts.clear();
-    for (const resolve of waiting) resolve(undefined);
+  /** No turn will start for these clients' turns (the turn failed or was stopped, its input settled, the session closed):
+   *  each is answered now, with an error. `keep`: a turn still to come (its submission queued behind the one that ended,
+   *  or pending for the host to recover), whose client waits on. */
+  drop(keep: (id: string) => boolean = () => false): void {
+    for (const [id, resolve] of [...this.starts]) {
+      if (keep(id)) continue;
+      this.starts.delete(id);
+      resolve(undefined);
+    }
   }
 
   /** A client joins, its turns going through `door`. With no drive live, the host is asked for one (`wake`): a session
@@ -217,7 +223,12 @@ export class CodexAttachHub implements AttachPoint {
         const id = message.id;
         const method = message.method;
         if (method === 'turn/start' || method === 'turn/steer') this.subscribed.add(client);
-        if (method === 'thread/unsubscribe') this.subscribed.delete(client);
+        if (method === 'thread/unsubscribe') {
+          this.subscribed.delete(client);
+          this.resuming.delete(client);
+          this.unsubscribes.set(client, (this.unsubscribes.get(client) ?? 0) + 1);
+        }
+        const asOf = this.unsubscribes.get(client) ?? 0;
         if (method === 'thread/resume' && !this.subscribed.has(client)) this.resuming.set(client, []);
         void this.answer(method, message.params, door, own).then(
           (result) => {
@@ -225,7 +236,7 @@ export class CodexAttachHub implements AttachPoint {
             if (kept) this.resuming.delete(client);
             if (!open) return;
             this.deliver(client, { id, result });
-            if (method === 'thread/resume') {
+            if (method === 'thread/resume' && (this.unsubscribes.get(client) ?? 0) === asOf) {
               for (const one of kept ?? []) this.deliver(client, one);
               this.subscribed.add(client);
             }
@@ -243,6 +254,7 @@ export class CodexAttachHub implements AttachPoint {
         this.clients.delete(client);
         this.subscribed.delete(client);
         this.resuming.delete(client);
+        this.unsubscribes.delete(client);
         if (this.clients.size === 0) {
           this.leftAt = Date.now();
           // The grace's end is a change too: a holding drive looks again then.

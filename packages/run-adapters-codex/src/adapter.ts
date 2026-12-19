@@ -462,8 +462,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
               }
               // Halted by anything else: failed, naming why.
               else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
-              // The drive is gone (a rebuilt one would have left no outcome yet): no client's turn starts on it.
-              if (outcome) hub?.drop();
+              // The drive is gone (a rebuilt one would have left no outcome yet): a client whose submission it placed is
+              // answered now. One still queued, or pending for the host to recover, waits on.
+              if (outcome) hub?.drop((id) => !drive.state().placed.has(id));
             }
           }
           finish(next);
@@ -626,8 +627,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout).clientIds).map((s) => s.id);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
-          // Its input is carried into the next message, under that message's id: no client's turn starts under its own.
-          hub?.drop();
+          // Its input is carried into the next message, under that message's id: no client's turn starts under its own. A
+          // client whose send is still queued (not yet in the log) waits on.
+          hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
         },
         turnEnd: session.turnEnd,
         // As close: a held drive's cleanup is in before the interrupt returns (the drive it halted, not one a client wakes after).

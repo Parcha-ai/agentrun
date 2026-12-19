@@ -11,6 +11,7 @@ import { foldSession } from '@parcha/agentrun-kernel/kernel';
 import { transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter, NEW_RUN } from '@parcha/agentrun-harness-codex';
+import { CodexAttachHub } from '../dist/attach.js';
 
 process.env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -379,6 +380,69 @@ test("a folder a client names is not sent to app-server: the session's own are u
   assert.ok(asked.every((f) => !JSON.stringify(f.params).includes('/elsewhere')), JSON.stringify(asked));
   assert.equal(asked.find((f) => f.method === 'skills/list').params.forceReload, true);
   tui.close();
+});
+
+/** The hub alone, on a link whose resume is answered when the test says (`release`), and a door that starts each turn at once. */
+function bareHub() {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const hub = new CodexAttachHub({ wake: () => {} });
+  hub.link({ init: {}, threadId: 'run-thread', request: async (method) => (method === 'thread/resume' ? (await gate, { thread: { id: 'run-thread' } }) : {}) });
+  let n = 0;
+  const turn = () => {
+    const id = `turn-${++n}`;
+    hub.notify({ method: 'turn/started', params: { turn: { id } } });
+    hub.notify({ method: 'turn/completed', params: { turn: { id } } });
+    return id;
+  };
+  const door = { submit: async (_text, id) => void setTimeout(() => { const t = `turn-${n + 1}`; hub.started(id, { turn: { id: t } }); turn(); }, 0), interrupt: async () => {} };
+  const got = [];
+  const attached = hub.join({ send: (m) => got.push(m) }, door);
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  return { hub, release, door, got, attached, turn, tick };
+}
+
+test("a client that starts a turn before its resume is answered hears that turn once", async () => {
+  const h = bareHub();
+  h.attached.receive({ id: 1, method: 'thread/resume', params: {} });
+  h.attached.receive({ id: 2, method: 'turn/start', params: { input: [{ type: 'text', text: 'early' }] } });
+  await h.tick();
+  assert.ok(h.got.some((m) => m.id === 2 && m.result), 'the turn started before the resume was answered');
+  h.release();
+  await h.tick();
+  assert.ok(h.got.some((m) => m.id === 1 && m.result));
+  assert.equal(h.got.filter((m) => m.method === 'turn/completed').length, 1);
+  h.attached.close();
+});
+
+test("a client that unsubscribes while its resume is unanswered stays unsubscribed", async () => {
+  const h = bareHub();
+  h.attached.receive({ id: 1, method: 'thread/resume', params: {} });
+  h.attached.receive({ id: 2, method: 'thread/unsubscribe', params: {} });
+  await h.tick();
+  h.turn();
+  h.release();
+  await h.tick();
+  h.turn();
+  await h.tick();
+  assert.deepEqual(h.got.filter((m) => m.method), []);
+  h.attached.close();
+});
+
+test("a client's turn queued behind a turn that fails is still started, not answered with the failure", { timeout: 30_000 }, async (t) => {
+  // The first turn's app-server dies on each try, past its restarts: that turn fails. The second client's turn waits its
+  // admission meanwhile, then goes in with the recovery of the first, and is answered with that turn.
+  const s = await attachedSession(t, { script: ['die', 'die', 'die', 'after'] });
+  const a = client(s.session, s.door);
+  const b = client(s.session, s.door);
+  const first = a.ask('turn/start', { input: [{ type: 'text', text: 'x' }] });
+  await new Promise((r) => setTimeout(r, 100));
+  const second = b.ask('turn/start', { input: [{ type: 'text', text: 'queued' }], clientUserMessageId: 'queued-b' });
+  await first;
+  const answered = await second;
+  assert.ok(answered.result?.turn?.id, JSON.stringify(answered));
+  a.close();
+  b.close();
 });
 
 function alive(pid) {
