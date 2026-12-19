@@ -9,7 +9,10 @@
 //   answered with an error carries the status ("Archil answered with an error (HTTP 503)");
 // - a write that got no answer, or a 429 or 5xx, is made again on a backoff (archilAgain, againAfter): a start's copy
 //   until its 45 s deadline, letting its copy slot go while it waits; an upload's write for UPLOAD_WRITE_BUDGET_MS. A 4xx
-//   is never tried again.
+//   is never tried again. Its pauses double and are jittered (each its lower half and a random part of the rest);
+// - a start's copy that failed until its deadline names the file and its tries, never "Try again in a minute";
+// - a refused start's removal of its folder is tried again on the same backoff, and a folder it still can't remove is
+//   logged ("files: left:") with its disk and key.
 // Over a loopback S3 server (real SDK, real HTTP) and the Archil fake: nothing leaves this process.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -20,7 +23,9 @@ import { after, test } from "node:test";
 import { saveArchilSettings } from "../dist/archil-settings.js";
 import { ApiError } from "../dist/errors.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
-import { archilUploads } from "../dist/uploads-archil.js";
+import * as placing from "../dist/uploads-archil.js";
+
+const { archilUploads } = placing;
 import { archilDisk, archilWorkspace, WorkspaceError } from "../dist/workspace/index.js";
 import { ArchilDiskMissing } from "../dist/workspace/archil-disk.js";
 import { againAfter, archilAgain, archilAnswer } from "../dist/workspace/archil-again.js";
@@ -150,8 +155,9 @@ test("archilAgain: no answer, a 429 or a 5xx is tried again; a 4xx, a held folde
 });
 
 /** Mode 2's uploads over the Archil fake, each disk's putObject failing as `failing.fail(key, tries)` says, or as it
- *  resolves (`tries`: the puts of that key so far, this one counted), before it reaches the fake. */
-async function mode2(t, { backoff = { baseMs: 50, capMs: 50 }, placeTimeoutMs, uploadWriteBudgetMs } = {}) {
+ *  resolves (`tries`: the puts of that key so far, this one counted), before it reaches the fake; each deleteObject and
+ *  deleteObjects as `failing.remove(keys, tries)` says (`tries`: the deletes so far). Each put's time is kept by key. */
+async function mode2(t, { backoff = { baseMs: 50, capMs: 50 }, placeTimeoutMs, uploadWriteBudgetMs, undoBudgetMs } = {}) {
   const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "archil-write-again-"));
   const store = await openSqliteStore({ dataDir: dir });
   t.after(async () => { await store.close(); await rm(dir, { recursive: true, force: true }); });
@@ -159,7 +165,9 @@ async function mode2(t, { backoff = { baseMs: 50, capMs: 50 }, placeTimeoutMs, u
   const disks = new Map();
   const puts = new Map();
   const reads = new Map();
-  const failing = { fail: () => undefined };
+  const putTimes = new Map();
+  let deletes = 0;
+  const failing = { fail: () => undefined, remove: () => undefined };
   const wrap = (disk) => new Proxy(disk, {
     get(target, name) {
       const value = Reflect.get(target, name, target);
@@ -168,9 +176,15 @@ async function mode2(t, { backoff = { baseMs: 50, capMs: 50 }, placeTimeoutMs, u
         if (key.endsWith("/bytes")) reads.set(key, (reads.get(key) ?? 0) + 1);
         return value.call(target, key, ...rest);
       };
+      if (name === "deleteObject" || name === "deleteObjects") return async (keys) => {
+        const failure = await failing.remove([keys].flat(), ++deletes);
+        if (failure) throw failure;
+        return value.call(target, keys);
+      };
       if (name === "putObject") return async (key, body) => {
         const tries = (puts.get(key) ?? 0) + 1;
         puts.set(key, tries);
+        putTimes.set(key, [...(putTimes.get(key) ?? []), performance.now()]);
         const failure = await failing.fail(key, tries);
         if (failure) throw failure;
         return value.call(target, key, body);
@@ -183,7 +197,7 @@ async function mode2(t, { backoff = { baseMs: 50, capMs: 50 }, placeTimeoutMs, u
     return wrap(disks.get(id));
   };
   const control = archilControlFetch({ region: "aws-us-east-1" });
-  const files = archilUploads({ store, sealKey: undefined, env: { ARCHIL_API_KEY: FAKE_ARCHIL }, control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: ({ disk }) => diskOf(disk) }, backoff, ...(placeTimeoutMs ? { placeTimeoutMs } : {}), ...(uploadWriteBudgetMs ? { uploadWriteBudgetMs } : {}) });
+  const files = archilUploads({ store, sealKey: undefined, env: { ARCHIL_API_KEY: FAKE_ARCHIL }, control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: ({ disk }) => diskOf(disk) }, backoff, ...(placeTimeoutMs ? { placeTimeoutMs } : {}), ...(uploadWriteBudgetMs ? { uploadWriteBudgetMs } : {}), ...(undoBudgetMs ? { undoBudgetMs } : {}) });
   const uploads = await files.here(true);
   const send = async (name) => (await (await uploads.take(new URLSearchParams({ path: name }), "application/octet-stream", [Buffer.from(name)])).commit()).file.file_id;
   const ids = [await send("head-smoke3.tar"), await send("wheels/triton.whl.02.part")];
@@ -191,7 +205,8 @@ async function mode2(t, { backoff = { baseMs: 50, capMs: 50 }, placeTimeoutMs, u
   const inputs = (run) => [...disks.values()].flatMap((disk) => [...disk.files.keys()]).filter((key) => key.includes(`/runs/${run}/work/inputs/`)).sort();
   const putsOf = (suffix) => [...puts].filter(([key]) => key.endsWith(suffix)).reduce((sum, [, n]) => sum + n, 0);
   const readsOf = (id) => [...reads].filter(([key]) => key.endsWith(`${id}/bytes`)).reduce((sum, [, n]) => sum + n, 0);
-  return { files, uploads, failing, launch, inputs, putsOf, readsOf, ids };
+  const putTimesOf = (suffix) => [...putTimes].filter(([key]) => key.endsWith(suffix)).flatMap(([, times]) => times);
+  return { files, uploads, failing, launch, inputs, putsOf, readsOf, ids, putTimesOf, deletes: () => deletes };
 }
 
 const resetStream = () => new TypeError("fetch failed", { cause: Object.assign(new Error("Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM"), { code: "ERR_HTTP2_STREAM_ERROR" }) });
@@ -278,4 +293,77 @@ test("an upload whose bytes got no answer twice is written again on the backoff 
   await assert.rejects((await uploads.take(new URLSearchParams({ path: "never.bin" }), "application/octet-stream", [Buffer.from("x")])).commit(), (error) => error instanceof WorkspaceError && /Archil didn't answer: the connection failed before any reply \(ERR_HTTP2_STREAM_ERROR\)/.test(error.message));
   assert.ok(Date.now() - at < 1_000, `within its budget (${Date.now() - at} ms)`);
   assert.ok(putsOf("/bytes") - before >= 3, `tried again within the budget (${putsOf("/bytes") - before})`);
+});
+
+test("againAfter with a jitter: each pause is its step's lower half and a random part of the rest, so the pauses still grow until the cap; ARCHIL_BACKOFF has one", () => {
+  const calm = new WorkspaceError("UNAVAILABLE", "write \"x\": Archil didn't answer", { path: "x", cause: resetStream() });
+  const backoff = (draw) => ({ baseMs: 1_000, capMs: 16_000, jitter: () => draw });
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => againAfter(calm, n, backoff(0))), [500, 1_000, 2_000, 4_000, 8_000, 8_000], "the least draw: half of each step");
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => againAfter(calm, n, backoff(0.999_999))), [1_000, 2_000, 4_000, 8_000, 16_000, 16_000], "the most: the whole step");
+  for (let round = 0; round < 50; round++) {
+    const pauses = [1, 2, 3, 4, 5].map((n) => againAfter(calm, n, { baseMs: 1_000, capMs: 16_000, jitter: Math.random }));
+    for (let i = 1; i < pauses.length; i++) assert.ok(pauses[i] >= pauses[i - 1], `growing: ${pauses}`);
+  }
+  assert.equal(typeof placing.ARCHIL_BACKOFF.jitter, "function", "a start's copy and an upload's write are jittered");
+  assert.ok(placing.PLACE_TIMEOUT_MS + placing.UNDO_BUDGET_MS <= 90_000 && placing.PLACE_TIMEOUT_MS <= 60_000, "bounded, inside a client's read of a start");
+});
+
+test("a start whose file copy the gateway reset with ENHANCE_YOUR_CALM 4 times copies it on the 5th, after pauses that grow and are jittered", async (t) => {
+  runnerLines(t);
+  // The least draw: each pause is half its step (100, 200, 400, 800 ms of steps 200, 400, 800, 1600).
+  const { files, failing, launch, inputs, putTimesOf } = await mode2(t, { backoff: { baseMs: 200, capMs: 4_000, jitter: () => 0 } });
+  failing.fail = (key, tries) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") && tries <= 4 ? resetStream() : undefined);
+  const placed = await files.place("run-calm", "agent-calm", launch());
+  assert.equal(placed.launch.filesPlaced, true, "the start goes on");
+  assert.deepEqual(inputs("run-calm").map((key) => key.split("/work/")[1]), ["inputs/head-smoke3.tar", "inputs/wheels/triton.whl.02.part"]);
+  const times = putTimesOf("inputs/wheels/triton.whl.02.part");
+  assert.equal(times.length, 5, "4 reset, then the one that landed");
+  const gaps = times.slice(1).map((at, i) => at - times[i]);
+  const steps = [200, 400, 800, 1_600];
+  gaps.forEach((gap, i) => {
+    assert.ok(gap >= steps[i] / 2 - 5, `gap ${i + 1} waited at least half its step: ${gaps.map(Math.round)}`);
+    assert.ok(gap < steps[i], `gap ${i + 1} was jittered below its whole step: ${gaps.map(Math.round)}`);
+  });
+  for (let i = 1; i < gaps.length; i++) assert.ok(gaps[i] > gaps[i - 1], `the gaps grow: ${gaps.map(Math.round)}`);
+});
+
+test("a start whose file copy the gateway reset on every try is refused by its deadline, naming the file and its tries, without \"Try again in a minute\"", async (t) => {
+  runnerLines(t);
+  const { files, failing, launch, inputs, putsOf } = await mode2(t, { placeTimeoutMs: 1_500, backoff: { baseMs: 100, capMs: 400, jitter: Math.random } });
+  failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? resetStream() : undefined);
+  const at = Date.now();
+  const error = await files.place("run-never", "agent-never", launch()).then(() => undefined, (failure) => failure);
+  const took = Date.now() - at;
+  assert.ok(error instanceof ApiError && error.code === "upstream_failed", String(error));
+  assert.match(error.message, /^The run's files could not be copied into its folder on Archil, so it was not started: the file "inputs\/wheels\/triton\.whl\.02\.part" couldn't be written after (\d+) tries in \d+ (?:ms|s): Archil didn't answer: the connection failed before any reply \(ERR_HTTP2_STREAM_ERROR\)\.$/);
+  assert.doesNotMatch(error.message, /Try again/);
+  const tries = Number(/after (\d+) tries/.exec(error.message)[1]);
+  assert.equal(tries, putsOf("inputs/wheels/triton.whl.02.part"), "the tries said are the tries made");
+  assert.ok(tries >= 3, `tried again within the deadline (${tries})`);
+  assert.ok(took < 1_500 + 500, `bounded by the deadline (${took} ms)`);
+  assert.deepEqual(inputs("run-never"), [], "nothing left");
+});
+
+test("a refused start's removal of its folder the gateway reset twice is tried again on the backoff, and the folder is gone", async (t) => {
+  runnerLines(t);
+  const { files, failing, launch, inputs, deletes } = await mode2(t, { backoff: { baseMs: 50, capMs: 50, jitter: Math.random } });
+  failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? invalidPart() : undefined);
+  failing.remove = (keys, tries) => (keys.some((key) => key.includes("/runs/run-undo")) && tries <= 2 ? resetStream() : undefined);
+  await assert.rejects(files.place("run-undo", "agent-undo", launch()), (error) => error instanceof ApiError && error.code === "upstream_failed");
+  assert.ok(deletes() >= 3, `the removal tried again (${deletes()} deletes)`);
+  assert.deepEqual(inputs("run-undo"), [], "the run's copied file is gone");
+});
+
+test("a refused start's folder that still can't be removed once its removal's budget is spent is logged with its disk and key, for a later sweep", async (t) => {
+  const lines = runnerLines(t);
+  const { files, failing, launch, inputs } = await mode2(t, { backoff: { baseMs: 50, capMs: 50, jitter: Math.random }, undoBudgetMs: 300 });
+  failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? invalidPart() : undefined);
+  failing.remove = (keys) => (keys.some((key) => key.includes("/runs/run-left")) ? resetStream() : undefined);
+  const at = Date.now();
+  await assert.rejects(files.place("run-left", "agent-left", launch()), (error) => error instanceof ApiError && error.code === "upstream_failed" && /HTTP 400/.test(error.message));
+  assert.ok(Date.now() - at < 300 + 1_000, `the removal is bounded by its budget (${Date.now() - at} ms)`);
+  assert.notDeepEqual(inputs("run-left"), [], "the folder is still there");
+  const left = lines.find((line) => line.includes("run run-left files: left:"));
+  assert.ok(left, JSON.stringify(lines));
+  assert.match(left, /run run-left files: left: the run's folder agents\/[^ ]+\/runs\/run-left on Archil disk [^ ]+ was not removed after its start was refused: .*ENHANCE_YOUR_CALM/);
 });

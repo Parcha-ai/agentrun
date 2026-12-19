@@ -1,0 +1,147 @@
+// Archil's S3 gateway resets HTTP/2 streams with NGHTTP2_ENHANCE_YOUR_CALM when one session carries too much at once. A
+// refused start showed every try of a write (the SDK's own and serve's) landing on the session the gateway had told to
+// calm down. Here, over a loopback HTTP/2 gateway with a throwaway self-signed certificate (the real SDK, real TLS, the
+// session each call came on counted by the gateway):
+// - a write the gateway resets twice and then takes lands, each try after a reset on a new session
+//   (workspace/archil-disk.ts s3Session, renewS3Session);
+// - a write over 16 MiB is a multipart upload, its parts sent one at a time (PART_CONCURRENCY), never one PUT.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import http2 from "node:http2";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { archilDisk, archilWorkspace } from "../dist/workspace/index.js";
+
+// The gateway's certificate is a throwaway self-signed one, made for this process alone, which trusts it as no
+// production server is told to.
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+process.removeAllListeners("warning");
+const keepAlive = setInterval(() => {}, 1_000);
+after(() => clearInterval(keepAlive));
+
+const DISK = "dsk-00000000000000c1";
+const MiB = 1024 * 1024;
+
+/** A self-signed key and certificate in a fresh directory, or undefined when the openssl CLI can't make one. */
+async function certificate(t) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "archil-calm-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const key = join(dir, "key.pem");
+  const cert = join(dir, "cert.pem");
+  const made = spawnSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=127.0.0.1"], { stdio: "ignore" });
+  return made.status === 0 ? { key: await readFile(key), cert: await readFile(cert) } : undefined;
+}
+
+/** A loopback control plane (HTTP/1, disk DISK) and S3 gateway (HTTP/2 over TLS), in memory. `calm(call, n)`: whether
+ *  the n-th call (from 1) of its method and key is reset with ENHANCE_YOUR_CALM before any answer. Each call is kept
+ *  with the session it came on (1 for the first the gateway saw), and how many part uploads were in flight at most. */
+async function gateway(t, calm = () => false) {
+  const pem = await certificate(t);
+  if (pem === undefined) return undefined;
+  const control = createServer((request, response) => {
+    if (request.method === "GET" && request.url === `/api/disks/${DISK}`) {
+      response.writeHead(200, { "content-type": "application/json" });
+      return response.end(JSON.stringify({ success: true, data: { id: DISK, name: "dev", organization: "o", status: "ready", provider: "aws", region: "aws-us-east-1", createdAt: "2026-11-08T00:00:00Z" } }));
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  const sessions = new Map();
+  const calls = [];
+  const counts = new Map();
+  const objects = new Map();
+  const uploads = new Map();
+  let parts = 0;
+  let mostParts = 0;
+  const s3 = http2.createSecureServer(pem);
+  s3.on("session", (session) => {
+    sessions.set(session, sessions.size + 1);
+    session.on("error", () => {});
+  });
+  s3.on("stream", (stream, headers) => {
+    stream.on("error", () => {});
+    const url = new URL(headers[":path"], "https://loopback");
+    const method = headers[":method"];
+    const key = url.pathname.slice(DISK.length + 2).split("/").map(decodeURIComponent).join("/");
+    const n = (counts.get(`${method} ${key}`) ?? 0) + 1;
+    counts.set(`${method} ${key}`, n);
+    const call = { method, key, query: url.search, session: sessions.get(stream.session) };
+    calls.push(call);
+    if (calm(call, n)) return stream.close(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
+    const isPart = method === "PUT" && url.searchParams.has("partNumber");
+    if (isPart) mostParts = Math.max(mostParts, ++parts);
+    const chunks = [];
+    stream.on("data", (chunk) => chunks.push(chunk));
+    stream.on("end", async () => {
+      const body = Buffer.concat(chunks);
+      const answer = (status, extra = {}, text = "") => {
+        if (stream.closed) return;
+        stream.respond({ ":status": status, ...extra });
+        stream.end(text);
+      };
+      if (method === "POST" && url.searchParams.has("uploads")) {
+        const id = `up-${uploads.size + 1}`;
+        uploads.set(id, []);
+        return answer(200, { "content-type": "application/xml" }, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>${DISK}</Bucket><Key>${key}</Key><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
+      }
+      if (isPart) {
+        // Held a little, so parts sent together are in flight together.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        parts--;
+        uploads.get(url.searchParams.get("uploadId"))[Number(url.searchParams.get("partNumber")) - 1] = body;
+        return answer(200, { etag: `"p${url.searchParams.get("partNumber")}"` });
+      }
+      if (method === "POST" && url.searchParams.has("uploadId")) {
+        objects.set(key, Buffer.concat(uploads.get(url.searchParams.get("uploadId"))));
+        return answer(200, { "content-type": "application/xml" }, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Key>${key}</Key><ETag>"whole"</ETag></CompleteMultipartUploadResult>`);
+      }
+      if (method === "PUT") {
+        objects.set(key, body);
+        return answer(200, { etag: '"one"' });
+      }
+      answer(405);
+    });
+  });
+  await Promise.all([new Promise((resolve) => control.listen(0, "127.0.0.1", resolve)), new Promise((resolve) => s3.listen(0, "127.0.0.1", resolve))]);
+  t.after(async () => {
+    for (const session of sessions.keys()) session.destroy();
+    control.closeAllConnections();
+    await Promise.all([new Promise((resolve) => control.close(resolve)), new Promise((resolve) => s3.close(resolve))]);
+  });
+  const disk = archilDisk({ disk: DISK, region: "aws-us-east-1", key: async () => "loopback-dummy", baseUrl: `http://127.0.0.1:${control.address().port}`, s3BaseUrl: `https://127.0.0.1:${s3.address().port}/` });
+  return { disk, calls, objects, mostParts: () => mostParts };
+}
+
+test("a write the S3 gateway reset twice with ENHANCE_YOUR_CALM lands on the third try, each try after a reset on a new HTTP/2 session", async (t) => {
+  const at = "runs/r1/work/inputs/inputs_godot/godot472.xz.part00";
+  const gw = await gateway(t, (call, n) => call.method === "PUT" && call.key === at && n <= 2);
+  if (gw === undefined) return t.skip("the openssl CLI could not make a self-signed certificate");
+  t.mock.method(console, "error", () => {});
+  const bytes = Buffer.alloc(256 * 1024, 0x61);
+  const outcome = await archilWorkspace(gw.disk, "runs/r1/work").write("inputs/inputs_godot/godot472.xz.part00", bytes).then(() => "written", (error) => error);
+  assert.equal(outcome, "written");
+  const puts = gw.calls.filter((call) => call.method === "PUT" && call.key === at);
+  assert.equal(puts.length, 3, "2 reset, then the one that landed");
+  assert.notEqual(puts[1].session, puts[0].session, `the try after the first reset is on a new session (sessions ${puts.map((call) => call.session)})`);
+  assert.notEqual(puts[2].session, puts[1].session, `the try after the second reset is on a new session (sessions ${puts.map((call) => call.session)})`);
+  assert.ok(gw.objects.get(at)?.equals(bytes), "the bytes landed whole");
+});
+
+test("a write over 16 MiB is a multipart upload whose parts go one at a time, never one PUT of it all", async (t) => {
+  const at = "runs/r1/work/inputs/inputs_godot/godot472.xz.part01";
+  const gw = await gateway(t);
+  if (gw === undefined) return t.skip("the openssl CLI could not make a self-signed certificate");
+  const bytes = Buffer.alloc(40 * MiB);
+  for (let i = 0; i < bytes.length; i += 4096) bytes[i] = (i / 4096) % 251;
+  await archilWorkspace(gw.disk, "runs/r1/work").write("inputs/inputs_godot/godot472.xz.part01", bytes);
+  const ofIt = gw.calls.filter((call) => call.key === at);
+  assert.deepEqual(ofIt.filter((call) => call.method === "PUT" && call.query === ""), [], "no single PUT of the whole file");
+  assert.equal(ofIt.filter((call) => call.method === "POST" && call.query === "?uploads=").length, 1, "one multipart upload begun");
+  assert.deepEqual(ofIt.filter((call) => call.method === "PUT").map((call) => new URLSearchParams(call.query).get("partNumber")).sort(), ["1", "2", "3"], "16 MiB parts");
+  assert.equal(gw.mostParts(), 1, "one part in flight at a time");
+  assert.ok(gw.objects.get(at)?.equals(bytes), "assembled whole");
+});

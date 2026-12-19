@@ -16,8 +16,11 @@
 //   tried again: Archil refused that write and would again.
 // - markPassing / archilPassing: a disk failure in serve's words that may pass on its own (archilAgain's, but a 501, which
 //   no wait mends: the file API does not do that call), so a request that met it answers 503, never 500 (agents.ts).
-// - againAfter / writeAgain: the pause before try n (backoff from baseMs, doubling, at most capMs), and a write made
-//   again on those pauses until it lands, fails otherwise, or the next try would start past its deadline.
+// - againAfter / writeAgain: the pause before try n (backoff from baseMs, doubling, at most capMs, its lower half drawn
+//   at random when the backoff has a jitter), and a write made again on those pauses until it lands, fails otherwise, or
+//   the next try would start past its deadline.
+// - gaveUpWords: a write tried again until its deadline and still failing, said naming the file and how many tries it
+//   had, never "Try again in a minute" (it was, for as long as its caller allows).
 import { isWorkspaceError, WorkspaceError } from "./workspace.js";
 import { type ProviderAt, type ProviderSaid, providerErrorWords } from "./provider-error-words.js";
 import { ArchilDiskMissing } from "./archil-disk.js";
@@ -130,15 +133,18 @@ export function markPassing(why: WorkspaceError, error: unknown): WorkspaceError
 /** Whether `error` is a disk failure that may pass on its own (markPassing): its request may be sent again. */
 export const archilPassing = (error: unknown): error is WorkspaceError => error instanceof WorkspaceError && passing.has(error);
 
-/** The pauses between tries: from `baseMs`, doubling, at most `capMs`. */
-export type Backoff = { readonly baseMs: number; readonly capMs: number };
+/** The pauses between tries: from `baseMs`, doubling, at most `capMs`. With `jitter` (a draw in [0, 1): Math.random),
+ *  each pause is half its step and a random part of the other half, so writers that failed together do not come back
+ *  together, and each pause is still at least the one before it until the cap. */
+export type Backoff = { readonly baseMs: number; readonly capMs: number; readonly jitter?: () => number };
 
 /** How long to wait before try `tries + 1` after `error` failed try `tries`, or undefined when it is not tried again: the
  *  backoff's pause, or longer where Archil's answer had a Retry-After (only a call of this module family's own keeps
  *  one: the SDK's errors keep no headers, and a call with no answer has none). */
-export function againAfter(error: unknown, tries: number, { baseMs, capMs }: Backoff): number | undefined {
+export function againAfter(error: unknown, tries: number, { baseMs, capMs, jitter }: Backoff): number | undefined {
   if (!archilAgain(error)) return undefined;
-  const pause = Math.min(capMs, baseMs * 2 ** Math.max(0, tries - 1));
+  const step = Math.min(capMs, baseMs * 2 ** Math.max(0, tries - 1));
+  const pause = jitter === undefined ? step : Math.round(step / 2 + (step / 2) * Math.min(1, Math.max(0, jitter())));
   const asked = [...layers(error)].map((layer) => field(layer, "retryAfterMs")).find((ms): ms is number => typeof ms === "number");
   return asked === undefined ? pause : Math.max(pause, asked);
 }
@@ -158,11 +164,23 @@ export async function writeAgain<T>(write: () => Promise<T>, { deadlineAt, ...ba
 }
 
 /** What a call Archil never answered says: the connection failed before any reply, `code` naming how (undici's or the
- *  socket's: UND_ERR_SOCKET, ECONNRESET, UND_ERR_CONNECT_TIMEOUT...). */
-export const noAnswerWords = (code: string): string => `Archil didn't answer: the connection failed before any reply (${code}). Try again in a minute.`;
+ *  socket's: UND_ERR_SOCKET, ECONNRESET, UND_ERR_CONNECT_TIMEOUT...). `again`: whether to say to try again (gaveUpWords
+ *  does not: the write was). */
+export const noAnswerWords = (code: string, again = true): string => `Archil didn't answer: the connection failed before any reply (${code}).${again ? " Try again in a minute." : ""}`;
 
-/** What an answer Archil gave as an error says: its HTTP status, and for a 5xx to try again. */
-export const answeredWords = (status: number): string => `Archil answered with an error (HTTP ${status}).${status >= 500 ? " Try again in a minute." : ""} The server log has its answer.`;
+/** What an answer Archil gave as an error says: its HTTP status, and for a 5xx to try again (unless `again` is false). */
+export const answeredWords = (status: number, again = true): string => `Archil answered with an error (HTTP ${status}).${again && status >= 500 ? " Try again in a minute." : ""} The server log has its answer.`;
+
+/** A write of file `path` that failed with `error` on each of its `tries`, over `ms`, and was not tried again because the
+ *  next try would have started past its deadline: the file named, the tries counted, and what Archil did on the last,
+ *  with no "Try again in a minute". */
+export function gaveUpWords(path: string, error: unknown, tries: number, ms: number): string {
+  const silent = noAnswerCode(error);
+  const status = answeredStatus(error);
+  const why = silent !== undefined ? noAnswerWords(silent, false) : status !== undefined ? answeredWords(status, false) : String((error as Error)?.message ?? error);
+  const took = ms >= 1_000 ? `${Math.round(ms / 1_000)} s` : `${Math.max(0, Math.round(ms))} ms`;
+  return `the file ${JSON.stringify(path)} couldn't be written after ${tries} ${tries === 1 ? "try" : "tries"} in ${took}: ${why}`;
+}
 
 /** A failed Archil call sorted and said (provider-error-words.ts), with what Archil did in the words: a call it never
  *  answered says so and how (noAnswerWords), and one it answered with a 5xx or a status no class names carries that
