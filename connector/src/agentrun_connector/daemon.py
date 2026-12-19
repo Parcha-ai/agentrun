@@ -442,6 +442,21 @@ def _selection_can_authorize_capture(selections, harness, external_session_id):
     return any(source.get("harness") == harness for source in selections)
 
 
+def _selection_shares_project_name(selections, harness, external_session_id, project_id):
+    """Only share a folder-derived project name when the matching local selection opted in."""
+    for source in selections:
+        if source.get("harness") != harness or source.get("share_session_details") is not True:
+            continue
+        mode = source.get("mode")
+        if mode == "harness":
+            return True
+        if mode == "project" and source.get("source_id") == project_id:
+            return True
+        if mode == "session" and source.get("external_session_id") == external_session_id:
+            return True
+    return False
+
+
 def _resolve_subscribed_project_target(state, selections, harness, project_id=None):
     """Resolve an authorized project directory directly from --subscribe-project selections."""
     projects = state.data.get("projects", {})
@@ -637,13 +652,17 @@ def process_commands(state, queue, epoch, stopping=None):
                 continue
             active_ids.add(cmd_id)
             try:
+                share_project_name = _selection_shares_project_name(
+                    selections, harness, ext_session, target.get("project_id") or project_id
+                )
                 bundle = capture_setup(
                     harness,
                     project_path=target.get("project_path"),
                     fallback_model=target.get("model"),
-                    display_name=target.get("display_name"),
+                    display_name=target.get("display_name") if share_project_name else None,
                     secrets=secrets,
                     require_project_dir=True,
+                    share_project_name=share_project_name,
                 )
                 result_payload = {"status": "completed", "setup_bundle": bundle}
             except (ValueError, OSError) as exc:
