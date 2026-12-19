@@ -88,7 +88,7 @@ export function mcpRevisionPins(deps: PinDeps) {
     // A few servers at a time (inListingTurns), so a save that grants many never takes more of its workspace's listing
     // checks than that.
     await inListingTurns([...new Set(granted.map((tool) => mcpServerOf(tool)!))], async (server) => {
-      const list = () => deps.pinListingOf(server, deps.stopping.signal, workspace, granted);
+      const list = async () => deps.pinListingOf(server, deps.stopping.signal, workspace, granted);
       const at = tools.findIndex((tool) => mcpServerOf(tool) === server);
       try {
         // A check out of time is tried once more, where the previous pin can't stand in: the next may find the host less loaded.
