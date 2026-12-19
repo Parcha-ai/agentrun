@@ -62,7 +62,7 @@ export function runReadRoutes({
     const own = typeof cost.usd === "number" && cost.upper_bound !== true ? cost.usd : null;
     const unpriced = own === null && cost.upper_bound !== true && (cost as { repair?: unknown }).repair !== "pending" && typeof (cost as { unpriced?: unknown }).unpriced === "number";
     const bound = cost.upper_bound && typeof cost.usd === "number" && cost.repair !== "pending" ? { ...cost, usd: cost.usd } : undefined;
-    const { all, tools_usd, absorbed_usd, known_lines, exactBill } = await runCostOverStore(from, runId, own, atWork, unpriced, checked, bound);
+    const { all, tools_usd, absorbed_usd, known_lines, exactBill, exactKnownUsd } = await runCostOverStore(from, runId, own, atWork, unpriced, checked, bound);
     if (!all) return {};
     // Use the full bound to reserve room. Otherwise usd is the job's (its ledger row's, the same figure the cost series
     // gives): known as it answered even when its compile turn's cost is not; the row's while the run is at work.
@@ -91,6 +91,7 @@ export function runReadRoutes({
     if (exactBill !== undefined) {
       delete display.upper_bound;
       display.usd = null;
+      if (exactKnownUsd !== undefined) display.so_far_usd = exactKnownUsd;
     }
     return { cost: { ...display, ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };

@@ -945,7 +945,7 @@ export async function toolsUsdOverStore(store: Store, runId: string): Promise<nu
   return (await paidPartsOverStore(store, runId)).tools_usd;
 }
 
-type PaidParts = { tools_usd: number | null; absorbed_usd: number | null; exactBill?: { usd: number; billable_usd: number } };
+type PaidParts = { tools_usd: number | null; absorbed_usd: number | null; exactBill?: { usd: number; billable_usd: number }; exactKnownUsd?: number };
 
 /** The job's tool cost and its non-billable cost. The internal absorbed_usd includes every line
  *  with billable false, including retries without an absorbed tag. An unknown excluded cost makes
@@ -1014,7 +1014,9 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const billable = cost.billable;
   if (!billable) return { tools_usd: null, absorbed_usd };
   const words = costWordsOf([bookedSpend(withoutModelKeyed(billable), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
-  return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd, ...(exactBill !== undefined ? { exactBill } : {}) };
+  // The job's own known part: the view's subtotal also counts learning turns.
+  const exactKnownUsd = exactBill !== undefined ? booked?.total.so_far_usd : undefined;
+  return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd, ...(exactBill !== undefined ? { exactBill } : {}), ...(exactKnownUsd !== undefined ? { exactKnownUsd } : {}) };
 }
 
 /** A run's job and follow-up turns (each round's end-of-run turn left out), as its `usd` reads them (learn/ledger.ts

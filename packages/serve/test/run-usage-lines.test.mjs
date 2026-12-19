@@ -901,13 +901,13 @@ test("a retry bound including learning keeps an acknowledged tool charge beside 
 });
 
 // Keep the retry, the job's other bookings and a separate learning turn in one stored bound.
-async function retryBill(t, extra, prepare, learning = [], { streamed = false, duplicate = false } = {}) {
+async function retryBill(t, extra, prepare, learning = [], { streamed = false, duplicate = false, served } = {}) {
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
   const { commitWrites } = await import("@earendil-works/pi-durable/testing");
   const { queued, storeOn } = await import("./store-helpers.mjs");
   const { runCostOverStore } = await import("../dist/store-view.js");
   const { runUsageOverStore } = await import("../dist/run-usage.js");
-  const { store } = await storeOn(t);
+  const { store } = served ?? await storeOn(t);
   const runId = "retry";
   await queued(store, runId);
   const append = async (claim, records, writes = []) => {
@@ -935,6 +935,19 @@ async function retryBill(t, extra, prepare, learning = [], { streamed = false, d
   const parts = await runCostOverStore(store, runId, usd, undefined, false, undefined, bound);
   return { store, runId, parts, usage: await runUsageOverStore(store, runId) };
 }
+
+test("an exact retry bill beside a learning turn reports only the job's known part", async t => {
+  const { serve } = await import("./support.mjs");
+  const served = await serve(t, { runner: false });
+  const { runId, parts, usage } = await retryBill(t, 0, () => [], [], { served });
+  assert.deepEqual(parts.exactBill, { usd: 1.25, billable_usd: 0.25 });
+  assert.equal(usage.total.so_far_usd, 0.25, "usage reads the job alone");
+  const { cost } = (await served.api("GET", `/runs/${runId}`)).body;
+  assert.equal(cost.usd, null);
+  assert.equal(cost.billable_usd, 0.25);
+  assert.equal(cost.so_far_usd, 0.25, "the learning turn is not also part of the job");
+  assert.equal(cost.unpriced, 1);
+});
 
 test("a retry after a duplicate cut has just one hold to prove", async t => {
   const { parts, usage } = await retryBill(t, 0, () => [], [], { duplicate: true });
