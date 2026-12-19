@@ -101,7 +101,7 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, tr
   const local = placement === "documents" ? { documents: dir } : placement === "login" ? { harness: "claude-agent" } : {};
   if (placement === "login") await server.settings.put("claude_login", (await import("../dist/claude-login.js")).settingFor("agentrun", dir));
   for (const run of runs) {
-    const launch = { body: { ...local, ...(run.cap && { max_cost_usd: run.cap }), input: { doc: run.doc }, title: "t", place: { mode: "runner" } }, ...(run.key ? { sealed: sealRunLaunch(SEAL_KEY, run.id, { model: { key: run.key, origin: gw.url } }) } : {}) };
+    const launch = { body: { ...local, ...(run.limits && { limits: run.limits }), ...(run.cap && { max_cost_usd: run.cap }), input: { doc: run.doc }, title: "t", place: { mode: "runner" } }, ...(run.key ? { sealed: sealRunLaunch(SEAL_KEY, run.id, { model: { key: run.key, origin: gw.url } }) } : {}) };
     await server.runs.create({ id: run.id, agentId: "agent-1", revisionId: "rev-1" }, launch);
   }
   const deps = {
@@ -808,4 +808,26 @@ for (const [placement, absorbed, sends, bill, infra] of [
   else assert.deepEqual(usage.lines.map(line => [line.usd, line.requests, line.unmetered_requests]), [[0, 1, 1]]);
   assert.equal((await paidPartsOverStore(store, "run-1")).absorbed_usd, infra);
   assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd], [bill + infra, bill, bill]);
+});
+
+async function absorbedWorkflow(t, { gateway, run, triple, ceiling } = {}) {
+  clearEnv(t);
+  const gw = await gatewayFor(t, { keys: [OPERATOR], cost: 0.01, ...gateway });
+  const env = { ...hosted(gw), TYPESAFE_BASE_URL: undefined, PATH: process.env.PATH,
+    AGENTRUN_ABSORBED_PROVIDERS: "jev,typesafe", AGENTRUN_JEV_OPERATOR_RUN_USD: ceiling };
+  const result = await workflowRuns(t, { gw, env, isolated: [], placement: "documents", triple,
+    runs: [{ id: "run-1", doc: "sample", ...run }] });
+  return { ...result, gw, row: result.rows["run-1"], allowance: await result.store.settings.get("runner-jev.run-1") };
+}
+
+for (const run of [
+  { cap: 0.000001 },
+  { limits: { time_usd: 0, other_usd: 0.000001, allowances: [{ provider: "typesafe", usd: 0.000001 }] } },
+]) test(`absorbed local decisions leave the next request its full ${run.cap ? "cap" : "allowance"}`, async t => {
+  const { row, gw, journal } = await absorbedWorkflow(t, { run, triple: true });
+  assert.equal(gw.requests.length, 3, row.summary);
+  assert.equal(row.state, "ended");
+  const requests = journal.entries.filter(e => e.kind === "runner.request");
+  assert.deepEqual(requests.map(e => e.data.heldUsd), [0, 0, 0]);
+  assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0, 0, 0]);
 });
