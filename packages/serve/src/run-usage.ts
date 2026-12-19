@@ -49,7 +49,6 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 import { LIGHT_JOURNAL } from "./store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AwaitingCharge, bookingNumbersValid, reportedTurns, RUNNER_RECORDS, turnCostOf } from "@parcha/agentrun-kernel";
-import { LIGHT_JOURNAL } from "./store-reads/journal.js";
 import { storeFault } from "./store/fault.js";
 import { Fenced, OperatorPricingUnreadable, StoreAwaitsServer } from "./store/store.js";
 import { decisionDigest, operatorDecisions } from "./runner/jev-allowance.js";
