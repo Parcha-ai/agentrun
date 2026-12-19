@@ -126,6 +126,26 @@ test("a stale pin heals: a start whose pinned image the vendor no longer has dro
   assert.deepEqual({ ...kept, at: typeof kept?.at }, { at: "number", ok: false, words: "Modal answered with an error. The server log has the details.", class: "other" }, JSON.stringify(kept));
 });
 
+test("a start whose refused create left a machine it could not delete (left) never heals: no rebuild and no create from a new image beside it", async (t) => {
+  class Left extends ModalProvider {
+    async create(spec, context) {
+      const created = await super.create(spec, context);
+      return created.ok ? created : { ok: false, error: { ...created.error, left: true } };
+    }
+  }
+  const sdk = recorder();
+  const { claim, lines } = await claimer(t, sdk, Left);
+  await claim("01a1d0b9-3e8b-7352-9497-a407e2909f21");
+  assert.deepEqual([sdk.builds.length, sdk.opened], [1, ["im-built1"]]);
+  // The vendor lost the pinned image, and the refused create says a machine of it may still run: nothing built again.
+  sdk.gone.add("im-built1");
+  const opened = sdk.opened.length;
+  const refused = await claim("01a1d0b9-3e8b-7352-9497-a407e2909f22");
+  assert.equal(sdk.builds.length, 1, `no rebuild past a machine left: ${lines.join("\n")}`);
+  assert.deepEqual(sdk.opened.slice(opened).filter((id) => id !== "im-built1"), [], "no create from another image");
+  assert.match(refused, /Modal could not start a sandbox computer/, refused);
+});
+
 test("a held claim with no image asked keeps the provider's prepared image for the run", async (t) => {
   class Prepared extends ModalProvider {
     async prepareImage() { return { ok: true, value: "im-prepared" }; }

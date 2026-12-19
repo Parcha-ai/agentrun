@@ -421,6 +421,36 @@ test("a computer made while the run's spec is still built is never refused by th
   await assert.rejects(meter.before("daytona", FIGURES), ComputeRefused, "once the cap judges, a computer with no room is refused before it is made");
 });
 
+test("a computer's hold the run's process never answers is given up with the claim: the runner's own hold is let go at once, and the process's, if it lands later, is given back as it lands", async () => {
+  // The process's cap judges, so each computer's first stretch is held before its create: on the runner's own ledger at
+  // once, then on the process's across the channel, whose admit answers when `answer` is called, or never.
+  const settled = [];
+  let answer;
+  const answered = new Promise((resolve) => (answer = resolve));
+  const process = { paid: { admit: () => answered, settle: async (id, usd, options) => void settled.push({ id, usd, givenBack: options?.givenBack === true }) }, judged: async () => {} };
+  const ledger = runnerLedger(storeWith(), { runId: "run-own", epoch: 1 }, 1);
+  const { ledger: run, runner } = host.heldComputeLedgers(process, ledger);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const meterOn = (on) => computeMeter({ env: PRICES, ledger: on, now: () => 0, every: () => () => {}, log: () => {} });
+  const meter = teeMeter(meterOn(runner), meterOn(run));
+  const stop = new AbortController();
+  let outcome = "pending";
+  const holding = meter.before("daytona", FIGURES, stop.signal).then(() => "held", (error) => error);
+  void holding.then((said) => (outcome = said));
+  // Two vCPUs and 4 GiB: $0.012 a 300 s stretch, held on the runner's ledger while the process's admit is out.
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(Math.abs((await ledger.spentUsd()) - 300 * 0.00004) < 1e-6, `the runner's own stretch is held while the process's is out: ${await ledger.spentUsd()}`);
+  stop.abort();
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.notEqual(outcome, "pending", "the hold is given up with the claim, not left waiting on the process");
+  assert.notEqual(outcome, "held", "nothing is held for a computer the claim gave up");
+  assert.equal(await ledger.spentUsd(), 0, "the runner's own hold is let go: nothing stays counted against its cap");
+  // The process answers after all: its hold, which no create will use, is given back as it lands.
+  answer({});
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(settled.map(({ usd, givenBack }) => ({ usd, givenBack })), [{ usd: 0, givenBack: true }], "the process's late hold is given back once");
+});
+
 test("the runner's check: an approval its call gave back (known not to have run) is spent again by the call's next go, and only once", async () => {
   const shown = { callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } };
   const store = storeWith({ commands: [approve("c1", shown)], asks: [shown] });

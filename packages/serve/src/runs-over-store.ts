@@ -39,6 +39,7 @@ import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
 import { harnessOfBody } from "./harness.js";
 import { uuidv7 } from "./ids.js";
+import { importedAgentId } from "./workspace/disk-import.js";
 import { redacted, redactedOutput, redactedOutputWhole } from "./key-refusal.js";
 import { chooseWorkflows, learnedSection, type LearningMode, learnsOf, RUN_LEARNING_USE, type Seed, type Shown } from "./learning.js";
 import { thinkingLevel } from "./model.js";
@@ -1295,8 +1296,10 @@ export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "a
   // places its files (uploads-archil.ts place), under the id the agent is written with, whichever start's transaction
   // writes it (createInline writes the agent once per reference and reads it back). They run at once; none waits on
   // another. (One server writes a store: its owner lock.)
+  // A reference whose folder an import already copied (workspace/disk-import.ts) is made under the id it copied to.
+  const imported = await importedAgentId(store.settings, ref, options.agentless ? null : options.workspace);
   let tentative = tentativeAgents.get(ref);
-  if (!tentative) tentativeAgents.set(ref, (tentative = { id: uuidv7(), starts: 0 }));
+  if (!tentative) tentativeAgents.set(ref, (tentative = { id: imported ?? uuidv7(), starts: 0 }));
   tentative.starts += 1;
   let written = false;
   try {

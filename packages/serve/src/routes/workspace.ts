@@ -20,7 +20,11 @@ interface WorkspaceRouteDeps {
   jsonBody(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
   bytesOf(req: IncomingMessage): Promise<Buffer>;
+  /** The server's own token, sent for no person (server.ts byHost). */
+  byHost(req: IncomingMessage): boolean;
 }
+
+const IMPORT_SCOPED_ONLY = "An import takes this server's own token, sent in a workspace (AgentRun-Workspace) and for no person (no AgentRun-Caller).";
 
 function writablePath(first: string, verb: "written" | "removed") {
   const rel = diskFilePath(first, true, { verb });
@@ -28,7 +32,7 @@ function writablePath(first: string, verb: "written" | "removed") {
 }
 
 export function workspaceRoutes({
-  archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf,
+  archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf, byHost,
 }: WorkspaceRouteDeps) {
   async function agentDisk(req: IncomingMessage, res: ServerResponse, name: "getAgentArchil" | "deleteAgentArchil", id: string) {
     // The agent's Archil disk (archil-routes.ts): its rules are the handler's; the dispatch reads the agent (archived, or
@@ -139,5 +143,15 @@ export function workspaceRoutes({
     return void res.end();
   }
 
-  return { agentDisk, settings, workspaceDisk, listFilesOnDisk, readFile, writeFile, deleteFile };
+  async function importFolder(req: IncomingMessage, res: ServerResponse) {
+    // An agent's folder from another disk onto the workspace's own (archil-routes.ts importAgentFolder): the server's
+    // own token in a workspace alone, since the disk read from is named by the request. A key made in the console, a
+    // session, or a request for a person or in no workspace is refused before the body is read.
+    const workspace = workspaceNow();
+    if (!byHost(req) || workspace === undefined) throw new ApiError("forbidden", IMPORT_SCOPED_ONLY);
+    const body = await bodyOf(req);
+    return send(res, 200, await archil.importAgentFolder(workspace, body), { "cache-control": "no-store" });
+  }
+
+  return { agentDisk, settings, workspaceDisk, listFilesOnDisk, readFile, writeFile, deleteFile, importFolder };
 }

@@ -1,4 +1,4 @@
-// What `agentrun codex` and `agentrun pi` share (EXPERIMENTAL, the server's AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane is
+// What the pane commands share (EXPERIMENTAL, the server's AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane is
 // a run that is a live session of one CLI's, started with `pane: "<cli>"`, reached through the server's
 // GET /v2/runs/{run_id}/attach/<cli>, a WebSocket on this CLI's token. Here: the agent a GitHub checkout is (one agent a
 // repo, whichever CLI made it), the run's start or join, and the wait for its session (the run's claim, or its wake from
@@ -28,19 +28,9 @@ const READ_MS = 2_000;
 /** How often the run is read while a TUI is attached: its end ends the TUI, which would only try to reconnect. */
 export const WATCH_MS = 5_000;
 export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
-/** How long a pane's command, its TUI gone, leaves this process to end on its own before it exits with its code. */
-export const LEAVE_EXIT_MS = 1_000;
 /** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
 const CAP_READ_MS = 3_000;
 
-/** `code`, a pane's command's once its TUI is gone (a leave, the run's end), and with `io` the process's own an exit
- *  with it after `ms` unless the process ended first. Node's WebSocket waits for the server's answer to its close with
- *  no bound, and its socket holds the process open meanwhile: on a deployed server `agentrun pi` said how to attach again
- *  and then did not exit for 20 s and more. The timer holds nothing open; a test's io, which has no exit, is untouched. */
-export function leaveWith(io, code, ms = LEAVE_EXIT_MS) {
-  if (typeof io.exit === "function") setTimeout(() => io.exit(code), ms).unref();
-  return code;
-}
 /** A client's WebSocket close: final, masked (a zero mask), status 1000. */
 const CLOSE_FRAME = Buffer.from([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]);
 
@@ -82,7 +72,7 @@ export function agentIdOf(repo, taken) {
 }
 
 /** A pane run's title when --task names none: the TUI's name and where it was started, the GitHub repo of the
- *  checkout's origin (owner/name), else the folder's name ("Codex · acme/widget", "pi · notes"); "<TUI> session" where
+ *  checkout's origin (owner/name), else the folder's name ("Codex · acme/widget", "Codex · notes"); "<TUI> session" where
  *  neither is known. Read from this machine alone: the run's record names it, and its session is never told it. */
 export function paneTitle(label, env, cwd = process.cwd()) {
   const where = githubRepo(originOf(env)) ?? basename(cwd);
@@ -145,7 +135,7 @@ async function agentsOf(cli, target, io, { archived = false } = {}) {
  *  is newest first. */
 const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definition?.repo === "string" && agent.definition.repo.toLowerCase() === repo.toLowerCase() && typeof agent.agent_id === "string").reverse();
 
-/** The agent `repo` is, for the pane CLI `name` (codex, pi): the first made of those bound to it, whichever CLI made it,
+/** The agent `repo` is, for the pane CLI `name`: the first made of those bound to it, whichever CLI made it,
  *  else one made now. A new one runs `harness` on a sandbox with the repo bound (the pane checks it out in its workspace),
  *  on the computer and model of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is
  *  a sandbox (a pane needs both), else an E2B sandbox and the server's model. Its id is the repo's name, made unique
@@ -283,7 +273,7 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     if (archived === undefined) {
       archived = await agentsOf(cli, target, io, { archived: true });
       const mine = ownCandidates(archived, own, name, harness)[0];
-      if (mine) throw cli.fail(1, `${say}: the ${label} agent made for you, ${printable(mine)}, is archived. Unarchive it with \`agentrun agents unarchive ${printable(mine)}${flags}\`, or name another with --agent AGENT_ID.`);
+      if (mine) throw cli.fail(1, `${say}: the ${label} agent made for you, ${printable(mine)}, is archived. A workspace admin can unarchive it with \`agentrun agents unarchive ${printable(mine)}${flags}\`, or name another with --agent AGENT_ID.`);
     }
     const made = await call(cli, target, io, "POST", "/agents", { definition }, { headers: { "Idempotency-Key": key } });
     const id = made.answer?.agent_id;
@@ -321,6 +311,10 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     }
     if (made.refused) {
       const words = `${printable(made.refused.code)}: ${printable(made.refused.message)}`;
+      // Refused for the caller's role in the workspace (403, reason role_denied, as the hosted API sends it in
+      // details.reason): said with who can change that, and --agent, before the server's own words. Any other 403 (a key
+      // without the deploy scope, another workspace) keeps the server's words alone.
+      if (made.refused.status === 403 && (made.refused.code === "role_denied" || made.refused.details?.reason === "role_denied")) throw cli.fail(4, `${say}: making the ${label} agent for you needs a workspace role that can deploy agents; ask a workspace admin for one, or name an agent with --agent AGENT_ID. The server answered ${words}${/[.!?]$/.test(words) ? "" : "."}`);
       throw cli.fail(refusalExit(made.refused.status), `${say}: no agent was made: ${words}${/[.!?]$/.test(words) ? "" : "."} Name one with --agent AGENT_ID.`);
     }
     throw cli.fail(1, `${say}: the server made an agent and named no agent id.`);
@@ -399,7 +393,7 @@ const paneReadFailed = ({ cli, say, name, refused, missing }) => {
   return cli.fail(refusalExit(refused.status), `${say}: --pane ${name}: the server's panes were not read: ${words}${next}`);
 };
 
-/** What a pane CLI `name` (codex, pi) adds to a server's not_found for the agent it chose itself (no --agent, no GitHub
+/** What a pane CLI `name` adds to a server's not_found for the agent it chose itself (no --agent, no GitHub
  *  checkout): where the agent comes from instead. */
 export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkout whose origin is on GitHub (its agent is made for you), or name an agent with --agent AGENT_ID (or ${envName}).`;
 
@@ -407,8 +401,8 @@ export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkou
  *  with the agent's live pane (of the name `body.pane_name` asks; none, its newest), which this CLI joins. A name other
  *  than main is checked first against a server with named panes off (namedPaneCheck); a read of its panes refused
  *  otherwise (a 500, a 429) stops the start too, nothing posted (paneReadFailed). A refused start fails the command
- *  with the server's words (a live pane of the other CLI's says how to reach or stop it), on a line led by `say` (the
- *  command: "agentrun agy") as the command's other lines are; `missing`, said after them when the server has no such agent. */
+ *  with the server's words on a line led by `say` ("agentrun codex"). If the server has no such agent, the line ends
+ *  with `missing`. */
 export async function startPane({ cli, target, io, say, agent, body, missing }) {
   const unread = await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
   if (unread) throw paneReadFailed({ cli, say, name: body.pane_name, refused: unread, missing });
@@ -442,8 +436,7 @@ export function capKeptLine(say, runId, asked, kept) {
 
 /** Says capKeptLine for `runId`, a run this command attaches to without starting it, when --max-cost-usd `cap` was given:
  *  the run read for its cap (`cost.cap_usd`, absent when it has none), for CAP_READ_MS at most. No cap given: no read,
- *  nothing said. The line said, for the command to say again once its TUI is gone (a TUI clears the screen it starts on,
- *  as agy does), else undefined. */
+ *  nothing said. Returns the line to print again once the TUI is gone, else undefined. */
 export async function sayCapKept({ cli, target, io, say, runId, cap }) {
   if (cap === undefined) return;
   const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.timeout(CAP_READ_MS) }).catch(() => undefined);

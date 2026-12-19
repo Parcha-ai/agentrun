@@ -25,6 +25,8 @@ export interface RpcServerRequest extends RpcNotification {
 
 /** A JSON-RPC error app-server answered with. */
 export class RpcError extends Error {
+  /** app-server's own words, as it answered. */
+  readonly said: string;
   constructor(
     readonly method: string,
     readonly code: number,
@@ -32,6 +34,7 @@ export class RpcError extends Error {
     readonly data?: unknown
   ) {
     super(`codex app-server ${method}: ${message} (${code})`);
+    this.said = message;
   }
 }
 

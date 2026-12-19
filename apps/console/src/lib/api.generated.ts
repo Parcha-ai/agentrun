@@ -1067,7 +1067,7 @@ export interface components {
     poll_after_ms: number;
     completed_turn?: string;
     existing?: true;
-    pane?: "codex" | "pi" | "claude" | "agy";
+    pane?: string;
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;
@@ -1533,7 +1533,7 @@ export interface components {
     tool_settings?: Record<string, {
       permission: "deny";
     }>;
-    pane?: "codex" | "pi" | "claude" | "agy";
+    pane?: "codex";
     pane_name?: string;
     mcp_grants?: {
       server: string;
@@ -1612,7 +1612,7 @@ export interface components {
     tool_settings?: Record<string, {
       permission: "deny";
     }>;
-    pane?: "codex" | "pi" | "claude" | "agy";
+    pane?: "codex";
     pane_name?: string;
   };
   RunCreateMedia: {
@@ -1654,6 +1654,7 @@ export interface components {
     details?: {
       reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
       model?: string;
+      spec?: true;
       provider?: string;
       status?: number;
     };
@@ -5873,6 +5874,38 @@ export interface operations {
       stored: boolean;
       replaced: string | null;
       console_url: string;
+    };
+  };
+  importWorkspaceDiskFolder: {
+    body: {
+      from_disk: string;
+      from_region?: string;
+      from_agent_id: string;
+      runs: string[];
+      external: {
+        source: string;
+        kind: string;
+        id: string;
+      };
+    };
+    answer: {
+      agent_id: string;
+      disk_id: string;
+      files: {
+        path: string;
+        size: number;
+        source_etag: string | null;
+        md5: string;
+        written: {
+          size: number;
+          etag: string | null;
+          md5: string;
+        };
+      }[];
+      not_copied: {
+        path: string;
+        reason: string;
+      }[];
     };
   };
   listAgentPanes: {

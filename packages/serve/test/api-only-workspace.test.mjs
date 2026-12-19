@@ -228,6 +228,7 @@ const TABLE = {
   // make and layout, are tested in workspace-disk.test.mjs.
   getWorkspaceDisk: { method: "GET", path: "/v2/workspace/disk", served: true },
   ensureWorkspaceDisk: { apart: "workspace-disk.test.mjs" },
+  importWorkspaceDiskFolder: { apart: "workspace-disk-import.test.mjs" },
   ...Object.fromEntries(["listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile"].map((name) => [name, { apart: "workspace-disk-files.test.mjs" }])),
   // The held computers: a workspace's own alone, another's read as one no computer has (api-only-held.test.mjs).
   ...Object.fromEntries(
