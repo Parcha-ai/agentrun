@@ -554,7 +554,8 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: 
   await store.commands(runId, 0);
   if (withPauseRequest) await store.pauseRequest(runId);
   if (withRefused) await store.refusedMessages(runId);
-  if (!FINAL_STATES.includes(stored.state) && store.runAttempts) await store.runAttempts.forRun(runId);
+  // The at-work non-billable read (nonBillableOfRecords): its claims' attempts and the operator's decisions.
+  if (!FINAL_STATES.includes(stored.state)) await nonBillableOfRecords(store, runId, records);
   const launch = await launchOf(store, runId);
   await store.agents.revision(read.revision);
   await store.agents.revisions(read.agent);
@@ -1000,9 +1001,6 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
     ? billAtBound(bound, booked, whole) : undefined;
   const exactBill = bill !== undefined && booked && booked.total.usd !== null
     ? { usd: booked.total.usd, billable_usd: bill } : undefined;
-  // A redirect can price the last missing call. Count absorbed time on
-  // those same lines so the original gap cannot hide a known bill.
-  const reconciled = rawGap && reports && hasRedirect(reports) ? paid : entries;
   const parallel = parallelChargedDecisions(decisions);
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
@@ -1010,7 +1008,8 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // Check redirects for the bound above, but keep this split on the same basis as gross.
   const tools = !rawGap && reports && hasRedirect(reports) ? receiptProjection(entries)?.(reports) ?? entries : paid;
   // The host's ranked prices and its payer rule apply to the split; a pending report leaves it unknown.
-  const cost = await paidForCost(store, runId, exactBill && fullGap ? job : tools, launch, { raw: reconciled, attempts });
+  // The raw journal owns the non-billable sum: a call whose source price only a redirect report holds stays unknown there.
+  const cost = await paidForCost(store, runId, exactBill && fullGap ? job : tools, launch, { raw: entries, attempts });
   const absorbed_usd = booked ? infraUsdOf(booked.lines) : cost.absorbed_usd;
   const billable = cost.billable;
   if (!billable) return { tools_usd: null, absorbed_usd };
