@@ -1153,7 +1153,10 @@ test("a redirected estimate cannot prove a retry bill without the destination's 
   });
   assert.equal(usage.lines.find(l => l.meter === "tools").usd, null);
   assert.equal(parts.exactBill, undefined);
-  assert.equal(parts.tools_usd, 0.5, "the tool split follows the journal when both receipts have a price");
+  assert.deepEqual(usage.total, { usd: null, so_far_usd: 0.5, unpriced: 2 });
+  assert.equal(parts.absorbed_usd, null);
+  assert.equal(parts.all.usd, 2.25);
+  assert.equal(parts.tools_usd, 0.25, "the tool split undoes the confirmed copy on the destination, which has no price of its own");
 });
 
 test("each concurrent cut needs its own priced retry on a later attempt", async () => {
