@@ -542,3 +542,67 @@ test("a source project's start whose write answered another run's row ends only 
   assert.equal(row.id, "another-run");
   assert.deepEqual(state, { files: true, project: true }, "both removals ended before the start was answered");
 });
+
+// A key that straddles each place Archil's words are cut: every one is redacted before the cut.
+const STRADDLE_KEY = "kXq7Lr2Vw9Zt4Mn8Pb3Hj6Fd1Gs5Ac0Ye";
+/** No 8-character window of `key` in `line`. */
+const noWindow = (line, key) => {
+  for (let at = 0; at + 8 <= key.length; at++) assert.ok(!line.includes(key.slice(at, at + 8)), `key characters ${at}-${at + 8} reached the line: ${line}`);
+};
+/** `max` characters before the key starts at `max - 10`, so a cut at `max` splits it. */
+const across = (max, key) => `${"m".repeat(max - 10)}${key} was refused`;
+
+test("archilAnswer redacts a key that straddles a message's cut at 300 before the cut", () => {
+  const line = archilAnswer(new Error(across(300, STRADDLE_KEY)), [STRADDLE_KEY]);
+  noWindow(line, STRADDLE_KEY);
+  assert.match(line, /^Error: m+/);
+});
+
+test("archilAnswer redacts a key that straddles a request id's cut at 120 before the cut", () => {
+  const line = archilAnswer(Object.assign(new Error("refused"), { status: 400, requestId: across(120, STRADDLE_KEY) }), [STRADDLE_KEY]);
+  noWindow(line, STRADDLE_KEY);
+  assert.match(line, /request id m+/);
+});
+
+test("archilAnswer redacts a key that straddles a body's cut at 300 under a cause before the cut", () => {
+  const line = archilAnswer(new TypeError("fetch failed", { cause: Object.assign(new Error("refused"), { status: 400, body: across(300, STRADDLE_KEY) }) }), [STRADDLE_KEY]);
+  noWindow(line, STRADDLE_KEY);
+  assert.match(line, /body m+/);
+});
+
+test("archilAnswer redacts a key that straddles the cut of a layer that is not an object before the cut", () => {
+  const line = archilAnswer(across(300, STRADDLE_KEY), [STRADDLE_KEY]);
+  noWindow(line, STRADDLE_KEY);
+});
+
+test("a refused key of a folder's removal logs Archil's words with no 8 characters of a key that straddles their cut", async () => {
+  const lines = [];
+  const fake = new FakeArchilDisk();
+  const ws0 = archilWorkspace(fake, "runs");
+  await ws0.write("r9/work/a.bin", "x");
+  const disk = new Proxy(fake, {
+    get(target, name) {
+      const value = Reflect.get(target, name, target);
+      if (name === "deleteObjects") return async (keys) => keys.filter((key) => !key.endsWith("/")).map((key) => ({ key, code: "AccessDenied", message: "refused" }));
+      if (name === "deleteObject") return async (key) => { if (!key.endsWith("/")) throw Object.assign(new Error(across(300, STRADDLE_KEY)), { status: 403 }); return value.call(target, key); };
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const ws = archilWorkspace(disk, "runs", { tell: { runId: "r9", log: (line) => lines.push(line), secrets: [STRADDLE_KEY] } });
+  await assert.rejects(ws.remove("r9", { recursive: true, force: true }));
+  const line = lines.find((one) => one.includes("remove ") && one.includes("a.bin"));
+  assert.ok(line, JSON.stringify(lines));
+  noWindow(line, STRADDLE_KEY);
+});
+
+test("a refused start's files: left line has no 8 characters of an account key that straddles the cut of Archil's words", async (t) => {
+  const lines = runnerLines(t);
+  const { files, failing, launch } = await mode2(t, { backoff: { baseMs: 50, capMs: 50 }, undoBudgetMs: 200 });
+  failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? invalidPart() : undefined);
+  failing.remove = () => new TypeError("fetch failed", { cause: Object.assign(new Error(across(300, FAKE_ARCHIL)), { code: "ERR_HTTP2_STREAM_ERROR" }) });
+  await assert.rejects(files.place("run-cut", "agent-cut", launch()));
+  const left = lines.find((line) => line.includes("run run-cut files: left:"));
+  assert.ok(left, JSON.stringify(lines));
+  noWindow(left, FAKE_ARCHIL);
+  for (const line of lines) noWindow(line, FAKE_ARCHIL);
+});
