@@ -346,6 +346,8 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
   });
   front.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req)));
   await new Promise<void>((resolve, reject) => front.once("error", reject).listen(0, opts.bind ?? LOOPBACK, () => resolve()));
+  // An error once it listens (an accept that fails) is logged, and never thrown out of the runner for want of a listener.
+  front.on("error", (error) => log?.(`pty-host: the terminal host's server failed: ${error.message}`));
   const port = (front.address() as AddressInfo).port;
 
   wss.on("connection", (ws) => {
