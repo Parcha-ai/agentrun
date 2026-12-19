@@ -208,6 +208,33 @@ test("a value with a carriage return and a tab in it keeps them on every view, i
   assert.equal(lineMask(() => [value])(`out ${value} end`), `out ${shown} end`, "a pi line that is not JSON");
 });
 
+test("base64 written with its slashes escaped (\\/), as some JSON writers put it, is masked on every view, standalone and inside a longer blob", () => {
+  // ? is 0x3f: its base64 is full of slashes.
+  const value = `??????${made()}`;
+  const standalone = Buffer.from(value).toString("base64");
+  const blob = Buffer.from(`ab${value}cd`).toString("base64");
+  assert.ok(standalone.includes("/") && blob.includes("/"));
+  for (const [name, form] of [["standalone", standalone], ["in a blob", blob]]) {
+    const escaped = form.replaceAll("/", "\\/");
+    const line = `{"k":"${escaped}"}`;
+    // The value's bytes are in the middle of a blob's base64: none of that middle may come through.
+    const core = form.slice(4, -4).replaceAll("/", "\\/");
+    for (const [view, out] of [
+      ["screen", streamMask(() => [value])(line)],
+      ["bytes", byteMask(() => [value])(Buffer.from(line)).toString()],
+      ["a pi line that is not JSON", lineMask(() => [value])(`out ${line}`)],
+      ["pi result", JSON.parse(lineMask(() => [value])(JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text: line }] } }))).result.content[0].text],
+    ]) assert.equal(out.includes(core), false, `${name}: ${view}: ${out}`);
+  }
+  // A value with a slash in it, as such a writer puts it in a JSON string.
+  const path = `${made()}/${made()}`;
+  const json = `{"k":"${path.replace("/", "\\/")}"}`;
+  const shown = `{"k":"${stars(path.replace("/", "\\/"))}"}`;
+  assert.equal(streamMask(() => [path])(json), shown, "a value's own slash: screen");
+  assert.equal(byteMask(() => [path])(Buffer.from(json)).toString(), shown, "a value's own slash: bytes");
+  assert.equal(lineMask(() => [path])(`out ${json}`), `out ${shown}`, "a value's own slash: a pi line that is not JSON");
+});
+
 test("a split the longest head would miss: a value whose start repeats, ended part way twice, is still caught in the next chunk", () => {
   // The chunk ends in two heads of the value: "abcabc" (6) and "abc" (3). The next chunk completes the shorter one.
   const value = "abcabcXYZzz";
@@ -317,6 +344,21 @@ test("pi's editor: an answer whose runs of *s are the prefill's, in order, goes 
     const typed = { value: shown.split("\n").map((line) => (line ? "a=***" : line)).join("\n") };
     assert.equal(dialogAnswer(request, typed, [held]), typed, `${name}: runs of other lengths stay`);
   }
+});
+
+test("pi's editor: runs go back by their order only while the text between them is the prefill's; moved lines with values alike in length stay as *s", () => {
+  const one = made();
+  const two = made();
+  const prefill = `a=${one}\nb=${two}\n`;
+  const request = JSON.stringify({ type: "extension_ui_request", method: "editor", prefill });
+  const shown = JSON.parse(lineMask(() => [one, two])(request)).prefill;
+  assert.equal(shown, `a=${stars(one)}\nb=${stars(two)}\n`);
+  assert.equal(dialogAnswer(request, { value: shown }, [one, two]).value, prefill, "unchanged");
+  assert.equal(dialogAnswer(request, { value: `top\n${shown}more\n` }, [one, two]).value, `top\n${prefill}more\n`, "edited before the first run and after the last");
+  const swapped = { value: `b=${stars(two)}\na=${stars(one)}\n` };
+  assert.equal(dialogAnswer(request, swapped, [one, two]), swapped, "lines swapped: which value went where could not be told");
+  const between = { value: `a=${stars(one)}\nc=${stars(two)}\n` };
+  assert.equal(dialogAnswer(request, between, [one, two]), between, "text between the runs edited: alike in length, they stay");
 });
 
 test("a select's options that the mask makes alike stay apart: a later twin gets its count, past a text already offered, and a pick goes back as the option it was", () => {

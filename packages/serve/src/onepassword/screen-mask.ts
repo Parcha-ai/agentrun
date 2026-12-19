@@ -21,11 +21,11 @@
 import { base64Needles, MIN_SECRET } from "../redact/secrets.js";
 
 /** The forms a value is looked for in. `raw`: as is and inside a JSON string (each as `encode` gives it), its base64 and
- *  base64url, and the journal's base64 alignments for a value inside a longer blob, matched as the text stands. `seen`:
- *  each of those as a person sees it (seenForm), matched in what a person sees of the text, so an encoding a tool wraps
- *  (base64 at 76 characters, `xxd -p` at 60) is found whole. `hex`: lowercase, matched in the text with only ASCII A-F
- *  lowered, so byte indexes stay put, both as it stands and as a person sees it. Every mask here and a whole file's check
- *  (bytesHold) look for these. */
+ *  base64url, and the journal's base64 alignments for a value inside a longer blob, each JSON and base64 form with its
+ *  slashes escaped (`\/`) too, matched as the text stands. `seen`: each of those as a person sees it (seenForm),
+ *  matched in what a person sees of the text, so an encoding a tool wraps (base64 at 76 characters, `xxd -p` at 60) is
+ *  found whole. `hex`: lowercase, matched in the text with only ASCII A-F lowered, so byte indexes stay put, both as it
+ *  stands and as a person sees it. Every mask here and a whole file's check (bytesHold) look for these. */
 type Forms = { raw: string[]; seen: string[]; hex: string[] };
 
 const NO_FORMS: Forms = { raw: [], seen: [], hex: [] };
@@ -36,12 +36,13 @@ function formsOf(values: readonly string[], encode: (form: string) => string = (
   for (const value of values) {
     if (value.length < MIN_SECRET) continue;
     exact.add(encode(value));
-    // A decoded RPC string can itself contain JSON, for example a tool's output.
-    exact.add(encode(JSON.stringify(value).slice(1, -1)));
     const bytes = Buffer.from(value);
-    exact.add(bytes.toString("base64"));
-    exact.add(bytes.toString("base64url"));
-    for (const needle of base64Needles(bytes)) exact.add(needle);
+    // A decoded RPC string can itself contain JSON, for example a tool's output. Some JSON writers put a slash as `\/`:
+    // each JSON or base64 form with a slash is looked for that way too.
+    for (const form of [JSON.stringify(value).slice(1, -1), bytes.toString("base64"), bytes.toString("base64url"), ...base64Needles(bytes)]) {
+      exact.add(encode(form));
+      if (form.includes("/")) exact.add(encode(form.replaceAll("/", "\\/")));
+    }
     hex.push(bytes.toString("hex"));
   }
   const raw = [...exact];
@@ -267,11 +268,12 @@ function shownOptions(options: readonly string[], given: Forms): string[] {
  *  - `select`: a value pi offered as an option, picked by its masked text, goes back as pi offered it (pi finds the
  *    option it offered by its text). Two options the mask made alike were shown apart (shownOptions), and each goes
  *    back as its own.
- *  - `editor`: when the answer's runs of `*`s are the masked prefill's, in order and each as long, each goes back as
- *    the text it stood for there, whatever else was edited: two runs alike in length (a value's base64 and base64url,
- *    the rows of its wrapped hex) are told apart by their order. Otherwise a run goes back as the exact text it hid,
- *    when its length identifies that text unambiguously. A literal run of stars of the same length also makes the
- *    choice ambiguous.
+ *  - `editor`: when the answer's runs of `*`s are the masked prefill's, in order and each as long, with the same text
+ *    between them, each goes back as the text it stood for there, whatever was edited before the first or after the
+ *    last: two runs alike in length (a value's base64 and base64url, the rows of its wrapped hex) are told apart by
+ *    their order. Otherwise (lines moved, text between runs edited) a run goes back as the exact text it hid, when its
+ *    length identifies that text unambiguously, so two values alike in length are never swapped. A literal run of
+ *    stars of the same length also makes the choice ambiguous.
  *
  *  Anything else (an input's text, a confirm, a cancel) goes as the person sent it. `request`: the dialog's line, as pi
  *  wrote it. Never throws. */
@@ -294,10 +296,17 @@ export function dialogAnswer(request: string, answer: Record<string, unknown>, v
   }
   if (asked?.method === "editor" && typeof asked.prefill === "string") {
     const prefill = asked.prefill;
-    const hid = [...masked(prefill, formsOf(given)).matchAll(/\*+/g)].map((match) => prefill.slice(match.index, match.index + match[0].length));
+    const shown = masked(prefill, formsOf(given));
+    const hid = [...shown.matchAll(/\*+/g)].map((match) => prefill.slice(match.index, match.index + match[0].length));
     const sent = value.match(/\*+/g) ?? [];
+    const inner = (text: string) => text.split(/\*+/).slice(1, -1);
+    const shownInner = inner(shown);
     let out: string;
-    if (sent.length === hid.length && sent.every((stars, i) => stars.length === hid[i]!.length)) {
+    if (
+      sent.length === hid.length &&
+      sent.every((stars, i) => stars.length === hid[i]!.length) &&
+      inner(value).every((text, i) => text === shownInner[i])
+    ) {
       let at = 0;
       out = value.replace(/\*+/g, () => hid[at++]!);
     } else {

@@ -375,6 +375,19 @@ test("a file read holding a held value's hex only inside a terminal link's URL, 
   assert.equal(held.result, undefined);
 });
 
+test("a file read holding a held value's base64 with its slashes escaped (\\/) is refused, as command output masks it", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const { byteMask } = await import("../dist/onepassword/screen-mask.js");
+  // ? is 0x3f: its base64 is full of slashes.
+  const value = `??????${FORMED}`;
+  const escaped = Buffer.from(value).toString("base64").replaceAll("/", "\\/");
+  const file = `{"token":"${escaped}"}\n`;
+  assert.equal(byteMask(() => [value])(Buffer.from(file)).toString().includes(escaped), false, "command output masks it");
+  const held = await fileRead(codexRelay({ shown: () => [value] }), 1, file);
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+});
+
 test("a file read with no held value in it comes back byte for byte: text, binary bytes, an empty file and control bytes", async () => {
   const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
   const value = "ghp_clean0123456789abcdefghij";
