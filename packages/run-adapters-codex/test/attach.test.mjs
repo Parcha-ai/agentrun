@@ -610,6 +610,67 @@ test("a subscribed client that resumes again and leaves before the answer is not
   assert.equal(h.got.length, before, 'nothing is sent to a client that left');
 });
 
+/** A hub whose resumes are each answered when the test says (`answer(i)`, in order of asking), and two clients: `a`, the
+ *  one under test, and `b`, another client whose turns the session runs. */
+function heldResumesHub() {
+  const gates = [];
+  const hub = new CodexAttachHub({ wake: () => {} });
+  hub.link({ init: {}, threadId: 'run-thread', request: (method) => (method === 'thread/resume' ? new Promise((r) => gates.push(() => r({ thread: { id: 'run-thread', turns: [] } }))) : Promise.resolve({})) });
+  let n = 0;
+  const door = { submit: async (_text, id) => void setTimeout(() => { const turn = `turn-${++n}`; hub.started(id, { turn: { id: turn } }); hub.notify({ method: 'turn/started', params: { turn: { id: turn } } }); hub.notify({ method: 'turn/completed', params: { turn: { id: turn } } }); }, 0), interrupt: async () => {} };
+  const a = { got: [] };
+  a.attached = hub.join({ send: (m) => a.got.push(m) }, door);
+  const b = { got: [] };
+  b.attached = hub.join({ send: (m) => b.got.push(m) }, door);
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  return { hub, a, b, answer: (i) => gates[i](), tick };
+}
+
+test("a client on the thread that resumes again and unsubscribes before that answer stays unsubscribed: the late answer does not subscribe it, nor does another client's turn reach it", async () => {
+  const h = heldResumesHub();
+  h.a.attached.receive({ id: 1, method: 'thread/resume', params: {} });
+  await h.tick();
+  h.answer(0);
+  await h.tick();
+  assert.ok(h.a.got.some((m) => m.id === 1 && m.result), 'on the thread');
+  h.a.attached.receive({ id: 2, method: 'thread/resume', params: {} });
+  await h.tick();
+  h.a.attached.receive({ id: 3, method: 'thread/unsubscribe', params: {} });
+  await h.tick();
+  h.answer(1);
+  await h.tick();
+  const from = h.a.got.length;
+  // Another client's turn: the session's notifications go on, to it alone.
+  h.b.attached.receive({ id: 1, method: 'turn/start', params: { input: [{ type: 'text', text: 'b' }] } });
+  await h.tick();
+  assert.ok(h.b.got.some((m) => m.method === 'turn/completed'), 'the other client hears its turn');
+  assert.deepEqual(h.a.got.slice(from).filter((m) => m.method), [], 'nothing reaches the client that unsubscribed');
+  h.a.attached.close();
+  h.b.attached.close();
+});
+
+test("a client on the thread that resumes again and closes before that answer gets nothing more: the late answer does not subscribe it, and the hub keeps none of it", async () => {
+  const h = heldResumesHub();
+  h.a.attached.receive({ id: 1, method: 'thread/resume', params: {} });
+  await h.tick();
+  h.answer(0);
+  await h.tick();
+  assert.ok(h.a.got.some((m) => m.id === 1 && m.result), 'on the thread');
+  h.a.attached.receive({ id: 2, method: 'thread/resume', params: {} });
+  await h.tick();
+  h.a.attached.close();
+  const closedAt = h.a.got.length;
+  h.answer(1);
+  await h.tick();
+  h.b.attached.receive({ id: 1, method: 'turn/start', params: { input: [{ type: 'text', text: 'b' }] } });
+  await h.tick();
+  assert.ok(h.b.got.some((m) => m.method === 'turn/completed'), 'the other client hears its turn');
+  assert.deepEqual(h.a.got.slice(closedAt).map((m) => m.method ?? m.id), [], 'nothing is sent after close');
+  assert.equal(h.hub.size, 1, 'the closed client is not counted');
+  h.b.attached.close();
+  assert.equal(h.hub.size, 0);
+});
+
 /** A session whose first claim's turn the gate parked on a `lookup` call before its intent, then let go; its next claim
  *  open with the stopped turn settled. `ran`: the call's runs. `rollout()`: the lines the next Codex resumes from. */
 async function stoppedOnUnstartedCall(t) {
