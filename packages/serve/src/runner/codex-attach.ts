@@ -419,7 +419,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
       // DaemonClient would discard the reply and the only ID with which to stop the process.
       client = made.client;
       await guarded(async () => {
-        imageNames = await boxImageNames(made.client, log);
+        imageNames = await boxImageNames(made.client, stopped.signal, log);
       });
       await guarded(async () => {
         const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true });
@@ -540,22 +540,28 @@ export function imageEnvNames(declared: string, box: Readonly<Record<string, str
   return names;
 }
 
+/** How long the image's names may take to read, both calls together: inside the store's 3 s bound on the bridge's
+ *  transaction (withBridgeClaim), which the read runs under, so a daemon that never answers is let go here and the claim
+ *  with it. */
+export const IMAGE_ENV_READ_MS = 2_000;
+
 /** The image's names for a box's model commands (imageEnvNames), read once when its exec-server starts: the image's env
  *  file (one bounded read) and the box's own environment (`env -0`, which computerd starts with the same list it starts
- *  exec-server with). Unreadable, too long or absent: none, so a model command gets PANE_COMMAND_ENV alone, told in the
- *  log. No value is logged. */
-async function boxImageNames(client: ComputerClient, log?: (line: string) => void): Promise<string[]> {
+ *  exec-server with), both given up at the session's stop (`stop`) or IMAGE_ENV_READ_MS. Unreadable, too long, absent
+ *  or not answered in time: none, so a model command gets PANE_COMMAND_ENV alone, told in the log. No value is logged. */
+async function boxImageNames(client: ComputerClient, stop: AbortSignal, log?: (line: string) => void): Promise<string[]> {
   const none = (why: string) => (log?.(`codex-attach: model commands get none of the image's env: ${why}`), []);
+  const options = { signal: AbortSignal.any([stop, AbortSignal.timeout(IMAGE_ENV_READ_MS)]) };
   let declared: string;
   try {
-    const read = await call<{ data: string; eof: boolean; size: number }>(client, "files.read", { path: IMAGE_ENV_FILE, length: IMAGE_ENV_MAX_BYTES });
+    const read = await call<{ data: string; eof: boolean; size: number }>(client, "files.read", { path: IMAGE_ENV_FILE, length: IMAGE_ENV_MAX_BYTES }, options);
     if (!read.eof || read.size > IMAGE_ENV_MAX_BYTES) return none(`${IMAGE_ENV_FILE} is longer than ${IMAGE_ENV_MAX_BYTES} bytes`);
     declared = unb64(read.data);
   } catch (e) {
     return none(`${IMAGE_ENV_FILE} could not be read (${(e as Error).message.slice(0, 200)})`);
   }
   if (!declared.includes("=")) return [];
-  const ran = await call<{ exitCode: number | null; stdout: string; truncated: boolean }>(client, "exec.run", { argv: ["env", "-0"], timeoutMs: 10_000 }).catch(() => undefined);
+  const ran = await call<{ exitCode: number | null; stdout: string; truncated: boolean }>(client, "exec.run", { argv: ["env", "-0"], timeoutMs: IMAGE_ENV_READ_MS }, options).catch(() => undefined);
   if (!ran || ran.exitCode !== 0 || ran.truncated) return none("the box's environment could not be read");
   const box: Record<string, string> = {};
   for (const kv of unb64(ran.stdout).split("\0")) if (kv.indexOf("=") > 0) box[kv.slice(0, kv.indexOf("="))] = kv.slice(kv.indexOf("=") + 1);
