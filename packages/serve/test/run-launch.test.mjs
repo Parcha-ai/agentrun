@@ -8,12 +8,21 @@ import { test } from "node:test";
 const { launchBody, readLaunchBody, keepInputOrigin, learningStartOf } = await import("../dist/run-launch.js");
 
 test("a pane keeps the region checked before it had an Archil disk without inventing a disk pin", () => {
-  const launch = { input: { content: "" }, title: "Pane", place: { mode: "runner" }, pane: "pi" };
+  const launch = { input: { content: "" }, title: "Pane", place: { mode: "runner" }, pane: "codex" };
   const body = launchBody({ ...launch, paneDiskRegion: "aws-us-east-1" });
   assert.equal(body.archil_disk, undefined);
   assert.equal(body.pane_disk_region, "aws-us-east-1");
   assert.deepEqual(readLaunchBody(body), { ...launch, paneDiskRegion: "aws-us-east-1" });
   assert.deepEqual(readLaunchBody(launchBody(launch)), launch, "an old launch keeps the region absent");
+});
+
+test("a retired pane keeps its title, input and cap in the saved launch", () => {
+  const launch = { input: { content: "Check the plan" }, title: "Review", maxCostUsd: 1, place: { mode: "runner" } };
+  const body = launchBody(launch);
+  for (const pane of ["pi", "claude", "agy"]) {
+    assert.deepEqual(readLaunchBody({ ...body, pane }), { ...launch, pane }, pane);
+  }
+  for (const pane of [null, "", false]) assert.equal(readLaunchBody({ ...body, pane }), undefined);
 });
 
 test("mcp_grants keep the pane's exact tools and prices across a wake and reject a damaged or non-pane launch", () => {

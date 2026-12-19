@@ -234,16 +234,16 @@ test("pane waits watch socket close then end before lookup and also stop at shut
       return Promise.resolve(undefined);
     },
   });
-  const path = "/v2/runs/desk/attach/pi";
+  const path = "/v2/runs/desk/attach/codex";
   const refused = new EventEmitter();
-  paneUpgrade({ headers: {} }, refused, Buffer.alloc(0), path, [path, "", "pi"], (status) => {
+  paneUpgrade({ headers: {} }, refused, Buffer.alloc(0), path, [path, "", "codex"], (status) => {
     assert.equal(status, "404 Not Found");
   });
   assert.deepEqual(refused.eventNames(), []);
   const answers = sockets.map((socket) => {
     const req = Object.assign(new EventEmitter(), { headers: {} });
     const denied = Promise.withResolvers();
-    paneUpgrade(req, socket, Buffer.alloc(0), path, [path, "desk", "pi"], denied.resolve);
+    paneUpgrade(req, socket, Buffer.alloc(0), path, [path, "desk", "codex"], denied.resolve);
     req.emit("close");
     return denied.promise;
   });

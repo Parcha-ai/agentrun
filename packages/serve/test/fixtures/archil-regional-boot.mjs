@@ -1,7 +1,8 @@
 // Started by archil-box-region.test.mjs with the accounts already set before Serve loads.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agent, FAUX, follow, serve, startInProcessRunner, withEnv } from "../support.mjs";
+import { paneCodex, regionalAgent } from "./archil-codex.mjs";
+import { follow, serve, startInProcessRunner, withEnv } from "../support.mjs";
 import { archilControlFetch } from "../archil-control-fake.mjs";
 import { FakeArchilDisk } from "./archil-fake.mjs";
 import { archilRegionsEnabled, keepPaneDisk } from "../../dist/archil-settings.js";
@@ -18,8 +19,9 @@ async function boot(t, region = "gcp-us-central1") {
   const control = archilControlFetch({ region: east, strict: true, disks: [{ id: disk.id }] });
   const opened = [];
   const makeDisk = options => { opened.push([options.disk, options.region]); return disk; };
-  const server = await serve(t, { runner: false, archilControl: { fetch: control.fetch, makeDisk } });
-  const made = await server.api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
+  const definition = regionalAgent(t);
+  const server = await serve(t, { runner: false, faux: undefined, archilControl: { fetch: control.fetch, makeDisk } });
+  const made = await server.api("POST", "/agents", definition);
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const workspace = { diskId: disk.id, region: east, scope: { kind: "workspace", id: null } };
   return { ...server, workspace, disk, opened, archil: { makeDisk, control: { fetch: control.fetch } } };
@@ -29,12 +31,12 @@ for (const region of ["gcp-us-central1", "aws-us-west-2"]) {
   test(`a regional account held at boot puts an unnamed pane on its workspace disk with a ${region} default`, { timeout: 60_000 }, async t => {
     const { api, store, data, workspace, disk, opened, archil } = await boot(t, region);
     await store.settings.put("archil.workspace-disk", workspace);
-    const start = await api("POST", "/agents/notes/runs", { input: { content: "" }, pane: "pi" });
+    const start = await api("POST", "/agents/notes/runs", { input: { content: "" }, pane: "codex" });
     assert.equal(start.status, 202, JSON.stringify(start.body));
     const run = start.body.run_id;
     assert.deepEqual((await store.runs.launch(run)).body.archil_disk, { disk_id: disk.id, kind: "workspace", region: east });
     // The in-process test runner takes its own explicit environment instead of runEnv.
-    const close = await startInProcessRunner(data, { faux: FAUX, envWith: { ARCHIL_API_KEY_AWS_US_EAST_1: key }, archil });
+    const close = await startInProcessRunner(data, { paneCodex, envWith: { ARCHIL_API_KEY_AWS_US_EAST_1: key }, archil });
     try {
       const { last } = await follow(api, run, ["working", "failed"], {
         done: (_rows, page) => page.status === "failed" || (page.state === "idle" && disk.calls.length > 0),
@@ -58,7 +60,7 @@ test("a regional account held at boot keeps an agent disk's region on a headless
 test("a regional account held at boot keeps the checked region and uses the later workspace pin at purge", async t => {
   const { api, store, workspace, disk, opened } = await boot(t, east);
   await store.settings.put("archil.agent.notes", { diskId: "dsk-00000000000000ac" });
-  const start = await api("POST", "/agents/notes/runs", { input: { content: "" }, pane: "pi" });
+  const start = await api("POST", "/agents/notes/runs", { input: { content: "" }, pane: "codex" });
   assert.equal(start.status, 202, JSON.stringify(start.body));
   const run = start.body.run_id;
   const launch = (await store.runs.launch(run)).body;

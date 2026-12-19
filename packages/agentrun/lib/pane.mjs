@@ -283,7 +283,7 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     if (archived === undefined) {
       archived = await agentsOf(cli, target, io, { archived: true });
       const mine = ownCandidates(archived, own, name, harness)[0];
-      if (mine) throw cli.fail(1, `${say}: the ${label} agent made for you, ${printable(mine)}, is archived. Unarchive it with \`agentrun agents unarchive ${printable(mine)}${flags}\`, or name another with --agent AGENT_ID.`);
+      if (mine) throw cli.fail(1, `${say}: the ${label} agent made for you, ${printable(mine)}, is archived. A workspace admin can unarchive it with \`agentrun agents unarchive ${printable(mine)}${flags}\`, or name another with --agent AGENT_ID.`);
     }
     const made = await call(cli, target, io, "POST", "/agents", { definition }, { headers: { "Idempotency-Key": key } });
     const id = made.answer?.agent_id;
@@ -321,6 +321,10 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     }
     if (made.refused) {
       const words = `${printable(made.refused.code)}: ${printable(made.refused.message)}`;
+      // Refused for the caller's role in the workspace (403, reason role_denied, as the hosted API sends it in
+      // details.reason): said with who can change that, and --agent, before the server's own words. Any other 403 (a key
+      // without the deploy scope, another workspace) keeps the server's words alone.
+      if (made.refused.status === 403 && (made.refused.code === "role_denied" || made.refused.details?.reason === "role_denied")) throw cli.fail(4, `${say}: making the ${label} agent for you needs a workspace role that can deploy agents; ask a workspace admin for one, or name an agent with --agent AGENT_ID. The server answered ${words}${/[.!?]$/.test(words) ? "" : "."}`);
       throw cli.fail(refusalExit(made.refused.status), `${say}: no agent was made: ${words}${/[.!?]$/.test(words) ? "" : "."} Name one with --agent AGENT_ID.`);
     }
     throw cli.fail(1, `${say}: the server made an agent and named no agent id.`);

@@ -346,11 +346,8 @@ test("nor by another way in: attaching to an open pane's session, replaying a se
   const listed = await session("POST", "/agents/listed-pane/runs", paneBody, { ...keyHeaders, "idempotency-key": "listed-start" });
   assert.equal(listed.status, 202, JSON.stringify(listed.body));
 
-  // Attach: every attach CLI's route, refused the console key on the open pane before any wait; the server token and a
-  // listed pane wait for the session as ever.
-  for (const cli of ["codex", "claude", "pi", "agy"]) {
-    assert.equal(await attachOf(port, `/v2/runs/${open.body.run_id}/attach/${cli}`, keyHeaders), 409, `console key, open pane, ${cli}`);
-  }
+  // The console key cannot attach to an open pane, even before a session is available.
+  assert.equal(await attachOf(port, `/v2/runs/${open.body.run_id}/attach/codex`, keyHeaders), 409, "console key, open pane");
   assert.equal(await attachOf(port, `/v2/runs/${open.body.run_id}/attach/codex`, { authorization: `Bearer ${token}` }), "waiting", "server token, open pane");
   assert.equal(await attachOf(port, `/v2/runs/${listed.body.run_id}/attach/codex`, keyHeaders), "waiting", "console key, listed pane");
 
@@ -431,9 +428,6 @@ test("nor by another way in: attaching to an open pane's session, replaying a se
   // A server token's start that asks open is told so too, never that the pane recorded no open egress.
   const tokenOpen = await api("POST", "/agents/open-pane/runs", { ...paneBody, egress: "open" });
   assert.deepEqual([tokenOpen.status, tokenOpen.body.error?.code], [503, "unavailable"], JSON.stringify(tokenOpen.body));
-  // So is one for another CLI: the egress is checked before the CLI, whose read takes a failed read for no pane.
-  const otherCli = await api("POST", "/agents/open-pane/runs", { ...paneBody, pane: "pi", egress: "open" });
-  assert.deepEqual([otherCli.status, otherCli.body.error?.code], [503, "unavailable"], JSON.stringify(otherCli.body));
   const tokenJoin = await api("POST", "/agents/open-pane/runs", paneBody);
   assert.deepEqual([tokenJoin.status, tokenJoin.body.run_id], [200, open.body.run_id]);
   assert.deepEqual([await runsOf("open-pane"), await runsOf("listed-pane"), await runsOf("open-run")], [1, 1, 1], "nothing more was made");

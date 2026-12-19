@@ -7851,7 +7851,7 @@ class Run(_RunRequired, total=False):
     effort: Effort
     completed_turn: str
     existing: Literal[True]
-    pane: Literal["codex", "pi", "claude", "agy"]
+    pane: str
     sdk: RunSdk | RunSdk2
     cli_learning: RunCliLearning
     native: RunNative
@@ -10192,7 +10192,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     run_id: str
     tool_quotas: list[RunCreateInlineToolQuotasItem]
     tool_settings: dict[str, RunCreateInlineToolSettingsValue]
-    pane: Literal["codex", "pi", "claude", "agy"]
+    pane: Literal["codex"]
     pane_name: str
 
 
@@ -10878,7 +10878,7 @@ class RunCreate(_RunCreateRequired, total=False):
     run_id: str
     tool_quotas: list[RunCreateToolQuotasItem]
     tool_settings: dict[str, RunCreateToolSettingsValue]
-    pane: Literal["codex", "pi", "claude", "agy"]
+    pane: Literal["codex"]
     pane_name: str
     mcp_grants: list[RunCreateMcpGrantsItem]
     trigger_firing: RunCreateTriggerFiring
