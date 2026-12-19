@@ -779,33 +779,36 @@ for (const model of ["jev-1.14.0", undefined, "jev-1.15.0"]) test(`document judg
   assert.equal(allowance.decisions, undefined);
 });
 
-for (const [placement, absorbed, sends, bill, infra] of [
-  ["documents", "typesafe", 0, 0, 0],
-  ["documents", "parallel,typesafe", 0, 0, 0],
-  ["documents", "parallel", 1, 0.01, 0],
-  ["documents", "", 1, 0.01, 0],
-  ["child", "typesafe", 1, 0, 0.01],
+async function readJobCost(store) {
+  const { runReadRoutes } = await import("../dist/routes/run-read.js");
+  const { runRead } = runReadRoutes({ ctx: BACKGROUND_CONTEXT, readSources: { store }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+    learning: "off", learningShown: async () => ({ name: x => x }) });
+  return (await runRead("run-1", "")).cost;
+}
+
+for (const [placement, absorbed, bill, infra] of [
+  ["documents", "typesafe", 0, 0],
+  ["documents", "parallel,typesafe", 0, 0],
+  ["documents", "parallel", 0.01, 0],
+  ["documents", "", 0.01, 0],
+  ["child", "typesafe", 0, 0.01],
 ]) test(`operator decision payer on ${placement} (absorbed=${absorbed})`, async t => {
   clearEnv(t);
   const gw = await gatewayFor(t, { cost: 0.01, keys: [OPERATOR] });
   const env = { ...hosted(gw), TYPESAFE_BASE_URL: undefined, PATH: process.env.PATH, AGENTRUN_ABSORBED_PROVIDERS: absorbed };
   const { rows, store, journal } = await workflowRuns(t, { gw, env, isolated: [], placement, runs: [{ id: "run-1", doc: "sample", cap: 1 }] });
-  assert.equal(gw.requests.length, sends);
-  assert.equal(rows["run-1"].state, sends ? "ended" : "failed");
-  if (!sends) {
-    assert.ok(rows["run-1"].summary.endsWith("Not sent: this decision runs in process, and the operator route can't record its payer there."));
-    assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
-    assert.equal(await store.settings.get("runner-jev.run-1"), undefined);
+  assert.equal(gw.requests.length, 1, rows["run-1"].summary);
+  assert.equal(rows["run-1"].state, "ended");
+  if (placement === "documents") {
+    assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [bill]);
+    assert.equal(rows["run-1"].costUsd, bill);
   }
   const { runUsageOverStore } = await import("../dist/run-usage.js");
   const { paidPartsOverStore } = await import("../dist/store-view.js");
-  const { runReadRoutes } = await import("../dist/routes/run-read.js");
-  const { runRead } = runReadRoutes({ ctx: BACKGROUND_CONTEXT, readSources: { store }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
-    learning: "off", learningShown: async () => ({ name: x => x }) });
-  const { cost } = await runRead("run-1", "");
+  const cost = await readJobCost(store);
   const usage = await runUsageOverStore(store, "run-1");
-  if (sends) assert.deepEqual(usage.lines.map(line => [line.usd, line.billable]), [[0.01, bill > 0]]);
-  else assert.deepEqual(usage.lines.map(line => [line.usd, line.requests, line.unmetered_requests]), [[0, 1, 1]]);
+  assert.deepEqual(usage.lines.map(line => [line.usd, line.requests]), [[bill + infra, 1]]);
+  if (bill + infra > 0) assert.equal(usage.lines[0].billable, bill > 0);
   assert.equal((await paidPartsOverStore(store, "run-1")).absorbed_usd, infra);
   assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd], [bill + infra, bill, bill]);
 });
@@ -831,3 +834,21 @@ for (const run of [
   assert.deepEqual(requests.map(e => e.data.heldUsd), [0, 0, 0]);
   assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0, 0, 0]);
 });
+
+// A syntactically valid response with a missing answer is still priced by the gateway.
+const rejectedAnswer = { observe: body => { body.questions = {}; } };
+
+for (const [status, gateway] of [["answered", {}], ["failed", rejectedAnswer]]) {
+  test(`absorbed local receipt keeps an explicit zero when ${status}`, async t => {
+    const { row, store, journal, gw } = await absorbedWorkflow(t, { gateway });
+    const { decisionsOverStore } = await import("../dist/store-reads/decisions.js");
+    const receipts = await decisionsOverStore(store, "run-1", BACKGROUND_CONTEXT);
+    assert.deepEqual(receipts.map(r => [r.status, r.cost_usd]), [[status, 0]]);
+    assert.equal(gw.requests.length, 1);
+    assert.equal(row.state, status === "answered" ? "ended" : "failed");
+    assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
+    assert.equal(row.costUsd, 0);
+    const cost = await readJobCost(store);
+    assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd], [0, 0, 0]);
+  });
+}
