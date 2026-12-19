@@ -635,7 +635,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The run's own 1Password token (onepassword/run-token.ts): carried into the run's redactor before the CLI starts,
             // and handed to each command the pane runs beside GitHub's token, cut from what the CLI is shown. Under a bash
             // policy, carried and handed to no command, as GitHub's token is not.
-            const onepassword = await claimOnePasswordToken({ store: host.store, sealKey: host.sealKey }, claim.runId, (values) => deps.redact!.carry(claim.runId, values));
+            const onepassword = await claimOnePasswordToken({ store: host.store, sealKey: host.sealKey }, claim, (values) => deps.redact!.carry(claim.runId, values));
             const paneToken = bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined ? onepassword : undefined;
             const paneCommandEnv = withRunToken(operatorGithub?.commandEnv, paneToken);
             const github = launch.repo === undefined ? undefined : await githubAppAccess(host.store, host.sealKey, launch.input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), repo: launch.repo });

@@ -81,7 +81,7 @@ import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
-import { openRunOnePassword } from "../onepassword/run-token.js";
+import { claimRunToken } from "../onepassword/lease.js";
 import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
@@ -1602,7 +1602,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     runModelKey: () => openRunModelKey(keys, claim.runId),
     // The claim's own run's 1Password token alone, held in the runner's redactor for the run before the process gets it.
     runOnePassword: async () => {
-      const token = await openRunOnePassword({ runs: store.runs, sealKey }, claim.runId);
+      const token = await claimRunToken(claim, { runs: store.runs, sealKey });
       if (token !== undefined) cut.carry(claim.runId, [token]);
       return token;
     },

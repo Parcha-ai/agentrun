@@ -1001,7 +1001,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   holds.hold({ github });
   // The run's own 1Password token (onepassword/run-token.ts): carried into the run's redactor before its tools exist, then
   // handed to each shell command beside GitHub's, as OP_SERVICE_ACCOUNT_TOKEN.
-  const onepassword = agentless ? undefined : await claimOnePasswordToken(deps, claim.runId, (values) => cut.carry(claim.runId, values));
+  const onepassword = agentless ? undefined : await claimOnePasswordToken(deps, claim, (values) => cut.carry(claim.runId, values));
   const commandEnv = withRunToken(github?.commandEnv, onepassword);
   const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   mark("child.tools", at);

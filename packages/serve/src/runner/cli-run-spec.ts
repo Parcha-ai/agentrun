@@ -783,7 +783,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => { cut.hold([token]); run.redact.carry(claim.runId, [token]); }) : undefined;
   holds.hold({ github });
   // And its own 1Password token (onepassword/run-token.ts), held as GitHub's tokens are before any command gets it.
-  const onepassword = agentless ? undefined : await claimOnePasswordToken(deps, claim.runId, (values) => { cut.hold(values); run.redact.carry(claim.runId, values); });
+  const onepassword = agentless ? undefined : await claimOnePasswordToken(deps, claim, (values) => { cut.hold(values); run.redact.carry(claim.runId, values); });
   const commandEnv = withRunToken(github?.commandEnv, onepassword);
   const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   filedIn = tools.filed;

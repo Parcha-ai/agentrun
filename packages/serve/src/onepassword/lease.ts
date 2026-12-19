@@ -5,8 +5,8 @@
 //     and every variable no reference of this claim names is dropped at once.
 //   - Refresh: a value older than the TTL is read again at its next ask; a reference not yet read is read at its ask.
 //     Concurrent asks share one read.
-//   - Connection: the token is the run's own when it carries one (onepassword/run-token.ts), opened at the claim's
-//     first ask and kept for the claim, as its commands keep theirs; else the server's (OP_SERVICE_ACCOUNT_TOKEN where
+//   - Connection: the token is the run's own when it carries one (onepassword/run-token.ts), opened once per claim and
+//     shared with its commands (claimRunToken); else the server's (OP_SERVICE_ACCOUNT_TOKEN where
 //     it starts, else the one saved in Settings), read again at every ask. A run's own token wins over both: on a
 //     server that hosts many workspaces, the runner's token is the whole install's, and a run of one workspace reads
 //     with that workspace's alone. On an API-only server (AGENTRUN_API_ONLY=1, which the
@@ -42,6 +42,8 @@ export interface LeaseDeps {
   readonly env: NodeJS.ProcessEnv;
   /** The claim's run, whose own token (its launch's, run-token.ts) wins over the runner's and the saved one. */
   readonly runId?: string;
+  /** The claim's epoch (leaseFor's): the run's token is then the one its claim opened for its commands (claimRunToken). */
+  readonly epoch?: number;
   readonly ttlMs?: number;
   readonly now?: () => number;
   /** A test's client maker, in place of makerFor(env)'s. */
@@ -221,15 +223,14 @@ export class VaultLease {
   /** The claim's run's own token, opened once and kept for the claim (runToken). */
   private runTokenRead: Promise<string | undefined> | undefined;
 
-  /** The run's own token as the claim first opened it from its launch, the same for every later ask of the claim. Its
-   *  commands are handed the token their claim opened at its start (runner/claim-secrets.ts claimOnePasswordToken) and
-   *  keep it for the claim, so the lease does too: a message that replaces the token takes effect for both from the
-   *  run's next claim, never for one of them in the middle of this one. A read that throws is not kept: the next ask
-   *  opens the launch again. */
+  /** The run's own token as the claim first opened it from its launch, the same for every later ask of the claim. A
+   *  claim's lease (leaseFor) reads the one open its commands read (claimRunToken), whichever asks first; a lease made
+   *  apart opens it once itself. A read that throws is not kept: the next ask opens the launch again. */
   private runToken(): Promise<string | undefined> {
-    const { runId, store, sealKey } = this.deps;
+    const { runId, epoch, store, sealKey } = this.deps;
     if (runId === undefined || !store.runs || !sealKey) return Promise.resolve(undefined);
     const runs = store.runs;
+    if (epoch !== undefined) return claimRunToken({ runId, epoch }, { runs, sealKey });
     this.runTokenRead ??= openRunOnePassword({ runs, sealKey }, runId).catch((error: unknown) => {
       this.runTokenRead = undefined;
       throw error;
@@ -292,6 +293,23 @@ export class VaultLease {
 /** The runner's leases, one per run it holds a claim of, each with its claim's epoch. */
 const leases = new Map<string, { epoch: number; lease: VaultLease }>();
 
+/** The run's own token per claim this runner holds, by run, with its claim's epoch (claimRunToken). */
+const runTokens = new Map<string, { epoch: number; read: Promise<string | undefined> }>();
+
+/** `claim`'s run's own token, opened from its launch once for the claim and shared by its commands
+ *  (runner/claim-secrets.ts claimOnePasswordToken) and its lease: a message that replaces the token between the two
+ *  reaches both at the run's next claim, never one of them in this one. An open that throws is not kept; an earlier
+ *  claim's ask opens it unkept. Forgotten at the claim's release (dropLease). */
+export function claimRunToken(claim: { readonly runId: string; readonly epoch: number }, deps: { readonly runs: RunLaunchReader; readonly sealKey: Buffer }): Promise<string | undefined> {
+  const had = runTokens.get(claim.runId);
+  if (had?.epoch === claim.epoch) return had.read;
+  if (had && had.epoch > claim.epoch) return openRunOnePassword(deps, claim.runId);
+  const kept = { epoch: claim.epoch, read: openRunOnePassword(deps, claim.runId) };
+  kept.read.catch(() => runTokens.get(claim.runId) === kept && runTokens.delete(claim.runId));
+  runTokens.set(claim.runId, kept);
+  return kept.read;
+}
+
 /** The lease of `claim` while this runner holds it: made at its first ask, shared by every consumer of the claim (an MCP
  *  server's headers, a pane's commands), so an Environment is read once for all of them. A claim of the run taken again
  *  (a later epoch) gets a new lease, and the earlier one is dropped: no value read for one claim serves another. An
@@ -299,7 +317,7 @@ const leases = new Map<string, { epoch: number; lease: VaultLease }>();
 export function leaseFor(claim: { readonly runId: string; readonly epoch: number }, deps: LeaseDeps): VaultLease {
   const had = leases.get(claim.runId);
   if (had?.epoch === claim.epoch) return had.lease;
-  const lease = new VaultLease({ ...deps, runId: claim.runId });
+  const lease = new VaultLease({ ...deps, runId: claim.runId, epoch: claim.epoch });
   if (had && had.epoch > claim.epoch) {
     lease.drop();
     return lease;
@@ -312,6 +330,7 @@ export function leaseFor(claim: { readonly runId: string; readonly epoch: number
 /** `claim` let go (runner.ts, beside its carried values): its lease forgets every value, and a consumer still holding it
  *  is refused from here on. A later claim's lease is not touched. */
 export function dropLease(claim: { readonly runId: string; readonly epoch: number }): void {
+  if (runTokens.get(claim.runId)?.epoch === claim.epoch) runTokens.delete(claim.runId);
   const had = leases.get(claim.runId);
   if (had?.epoch !== claim.epoch) return;
   had.lease.drop();

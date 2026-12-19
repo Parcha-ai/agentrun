@@ -154,17 +154,18 @@ test("the claim opens the run's token and carries it into the run's redactor bef
   const run = token();
   const events = [];
   const runs = { launch: async (id) => (events.push(["read", id]), { sealed: sealRunLaunch(sealKey, id, { onepassword: run }) }) };
-  const got = await claimOnePasswordToken({ store: { runs }, sealKey }, "run_1", (values) => events.push(["carry", ...values]));
+  const got = await claimOnePasswordToken({ store: { runs }, sealKey }, { runId: "run_1", epoch: 1 }, (values) => events.push(["carry", ...values]));
   events.push(["handed", got]);
   assert.deepEqual(events, [["read", "run_1"], ["carry", run], ["handed", run]]);
   const redact = heldRedactor(secretRedactor([]));
-  await claimOnePasswordToken({ store: { runs }, sealKey }, "run_2", (values) => redact.carry("run_2", values));
+  await claimOnePasswordToken({ store: { runs }, sealKey }, { runId: "run_2", epoch: 1 }, (values) => redact.carry("run_2", values));
   const printed = `raw=${run} b64=${Buffer.from(run).toString("base64")} hex=${Buffer.from(run).toString("hex")}`;
   for (const form of forms(run)) assert.ok(!redact.carried("run_2")(printed).includes(form), "the run's cut holds it from its claim, raw and encoded");
   const carried = [];
-  assert.equal(await claimOnePasswordToken({ store: { runs: { launch: async () => ({ sealed: null }) } }, sealKey }, "run_3", (values) => carried.push(...values)), undefined);
-  await assert.rejects(claimOnePasswordToken({ store: { runs }, sealKey: randomBytes(32) }, "run_4", (values) => carried.push(...values)), /do not open/);
+  assert.equal(await claimOnePasswordToken({ store: { runs: { launch: async () => ({ sealed: null }) } }, sealKey }, { runId: "run_3", epoch: 1 }, (values) => carried.push(...values)), undefined);
+  await assert.rejects(claimOnePasswordToken({ store: { runs }, sealKey: randomBytes(32) }, { runId: "run_4", epoch: 1 }, (values) => carried.push(...values)), /do not open/);
   assert.deepEqual(carried, []);
+  for (const runId of ["run_1", "run_2", "run_3"]) dropLease({ runId, epoch: 1 });
 });
 
 /** A lease over the fake 1Password whose fixture knows the workspace's token (fx.token: Panes and Shared) and an
@@ -227,6 +228,40 @@ test("a message's replacement token reaches the claim's lease at the run's next 
 
 /** A store's settings as an API-only server holds them for its runners (holdApiOnlyMcpOrigins), or a self-hosted one's. */
 const settingsOf = (apiOnly) => ({ get: async (key) => (apiOnly && key === API_ONLY_MCP_ORIGINS_KEY ? { origins: [] } : undefined) });
+
+test("a message landing between the claim and the lease's first ask still reads the claim's token", async () => {
+  const { claimOnePasswordToken } = await import("../dist/runner/claim-secrets.js");
+  const sealKey = randomBytes(32);
+  const fx = onePasswordFixture(scratchDir("run-op-between-"));
+  // Token A reads Panes and Shared (the fixture's); token B, which a message hands after the claim opened A, reads Ops alone.
+  const replacement = token();
+  fx.edit((fixture) => (fixture.tokens[replacement] = { vaults: ["Ops"], environments: [] }));
+  let sealedNow = fx.token;
+  let opens = 0;
+  const runs = { launch: async (id) => ((opens += 1), { sealed: sealRunLaunch(sealKey, id, { onepassword: sealedNow }) }) };
+  const store = { sealedKeys: { get: async () => undefined }, runs, settings: settingsOf(true) };
+  const deps = { store, sealKey, env: {}, maker: fakeMaker(fx.path) };
+  const linear = "op://Panes/Linear/credential";
+  const deploy = "op://Ops/Deploy Host/credential";
+  /** The OP_SERVICE_ACCOUNT_TOKEN a command of `claim` gets: the token its claim opened at its start. */
+  const commandOf = async (claim) => (await withRunToken(undefined, await claimOnePasswordToken({ store, sealKey }, claim, () => {}))({})).OP_SERVICE_ACCOUNT_TOKEN;
+  const claim = { runId: "run_between", epoch: 1 };
+  const command = await commandOf(claim);
+  assert.ok(command === fx.token, "the claim's commands get A");
+  // A message replaces the token before the lease's first ask: the launch now holds B.
+  sealedNow = replacement;
+  const granted = await leaseFor(claim, deps).grant([linear, deploy]);
+  assert.equal(granted.get(linear).value, fx.values.linear, "the lease reads with A, the token its claim's commands got");
+  assert.ok("refused" in granted.get(deploy), "B's vault is not read in this claim");
+  assert.equal(opens, 1, "the claim opens the launch once, for its commands and its lease");
+  // The next claim: B for both.
+  const next = { runId: "run_between", epoch: 2 };
+  assert.ok((await commandOf(next)) === replacement, "the next claim's commands get B");
+  const after = await leaseFor(next, deps).grant([deploy, linear]);
+  assert.equal(after.get(deploy).value, fx.values.ops, "the next claim's lease reads with B");
+  assert.ok("refused" in after.get(linear), "A's vault is no longer read");
+  dropLease(next);
+});
 
 test("on a server that hosts many workspaces (API-only), a run with no token of its own reads no 1Password: never with the runner's OP_SERVICE_ACCOUNT_TOKEN, and its commands get none", async (t) => {
   const sealKey = randomBytes(32);
@@ -325,11 +360,12 @@ test("the claim carries the token into the run's redactor before it hands it on:
   process.removeAllListeners("uncaughtException");
   process.on("uncaughtException", (error) => late.push(error));
   try {
-    await assert.rejects(claimOnePasswordToken({ store: { runs }, sealKey }, "run_1", () => { throw new Error("the redactor refused"); }), /the redactor refused/);
+    await assert.rejects(claimOnePasswordToken({ store: { runs }, sealKey }, { runId: "run_carry", epoch: 1 }, () => { throw new Error("the redactor refused"); }), /the redactor refused/);
     await new Promise((resolve) => setImmediate(resolve));
   } finally {
     process.removeAllListeners("uncaughtException");
     for (const listener of held) process.on("uncaughtException", listener);
+    dropLease({ runId: "run_carry", epoch: 1 });
   }
   assert.deepEqual(late, [], "the carry ran before the claim answered");
 });
