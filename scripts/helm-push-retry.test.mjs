@@ -19,24 +19,26 @@ const ARGS = ['/tmp/chart/agentrun-0.1.0-beta.99.tgz', 'oci://ghcr.io/parcha-ai/
 const PUSH = ['push', ...ARGS].map(arg => `${arg}|`).join('');
 
 async function run(env, args = ARGS) {
-  const dir = await mkdtemp(join(tmpdir(), 'helm-push-retry-'));
+  const dir = await mkdtemp(join(tmpdir(), 'helm-push-retry-$x "q" '));
   try {
     await mkdir(join(dir, 'bin'));
-    // Stub helm: logs each call as its arguments, each ending in "|" so that two arguments never read as one, fails while fewer than FAILS calls came before (printing FAIL_WITH, exit FAIL_STATUS), then succeeds.
-    await writeFile(join(dir, 'bin/helm'), `#!/bin/sh
-printf '%s|' "$@" >> "${dir}/calls"; echo >> "${dir}/calls"
-n=$(wc -l < "${dir}/calls")
-if [ "$n" -le "\${FAILS:-0}" ]; then printf '%s\\n' "$FAIL_WITH" >&2; exit "\${FAIL_STATUS:-1}"; fi
-echo "Pushed: ghcr.io/parcha-ai/charts/agentrun:0.1.0-beta.99"
-`);
+    // The stubs find their log directory in STUB_DIR, so the temporary path never becomes shell source.
+    // Stub helm: logs each call as its arguments, each ending in "|" so that two arguments never read as one, fails while fewer than
+    // FAILS calls came before (printing FAIL_WITH, exit FAIL_STATUS), then succeeds.
+    await writeFile(join(dir, 'bin/helm'), [
+      '#!/bin/sh',
+      'printf \'%s|\' "$@" >> "$STUB_DIR/calls"; echo >> "$STUB_DIR/calls"',
+      'n=$(wc -l < "$STUB_DIR/calls")',
+      'if [ "$n" -le "${FAILS:-0}" ]; then printf \'%s\\n\' "$FAIL_WITH" >&2; exit "${FAIL_STATUS:-1}"; fi',
+      'echo "Pushed: ghcr.io/parcha-ai/charts/agentrun:0.1.0-beta.99"',
+      '',
+    ].join('\n'));
     await chmod(join(dir, 'bin/helm'), 0o755);
-    await writeFile(join(dir, 'bin/sleep'), `#!/bin/sh
-echo "$*" >> "${dir}/sleeps"
-`);
+    await writeFile(join(dir, 'bin/sleep'), '#!/bin/sh\necho "$*" >> "$STUB_DIR/sleeps"\n');
     await chmod(join(dir, 'bin/sleep'), 0o755);
     // Only PATH comes from the environment the tests run in, so no exported HELM_PUSH_* or stub control can change a case. An env
     // value of undefined leaves that variable unset, so the script's default applies.
-    const merged = { PATH: `${join(dir, 'bin')}:${process.env.PATH}`, HELM_PUSH_RETRY_SECONDS: '0', ...env };
+    const merged = { PATH: `${join(dir, 'bin')}:${process.env.PATH}`, STUB_DIR: dir, HELM_PUSH_RETRY_SECONDS: '0', ...env };
     for (const name of Object.keys(merged)) if (merged[name] === undefined) delete merged[name];
     const done = await exec('bash', [script, ...args], { env: merged })
       .then(out => ({ status: 0, ...out }), error => ({ status: error.code, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
