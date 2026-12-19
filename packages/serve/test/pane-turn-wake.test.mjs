@@ -11,7 +11,7 @@ import { readTurnLimits } from "../dist/store/turn-limits.js";
 import { TURN_GUARD_MICROS } from "../dist/turn-budget.js";
 import { openPostgresStore } from "../dist/store/index.js";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
-import { dropSchema, freshSchema, PG_URL, postgresOnly, raw } from "./store-target.mjs";
+import { client, dropSchema, freshSchema, PG_URL, postgresOnly, raw, sqliteOnly } from "./store-target.mjs";
 
 const RUN = "run-1";
 const scope = { source: "sample", kind: "session", id: "example", version: "1" };
@@ -189,20 +189,117 @@ test("the attach wakes the pane on its turn, nothing written to its usage, unles
   }
 });
 
-test("on Postgres, a server clock behind the database's still opens the turn on a cut observed after the park", postgresOnly("the database's deadlines clock beside the server's"), async (t) => {
-  // No test clock for the deadlines: left_running_at is the database's time, the samples' times this server's, 2 s behind.
+/** A pane run on a Postgres store of its own whose deadlines run on the database's clock (no test clock), and whose own
+ *  clock, the one its samples' times are on, is the database's shifted by `offset` ms and moving with it. */
+async function pgPaneRun(t, offset) {
   const schema = await freshSchema();
-  const clock = { now: Date.now() - 2_000 };
-  const store = await openPostgresStore({ url: PG_URL, schema, role: "server", now: () => clock.now });
+  const now = () => Date.now() + offset;
+  const store = await openPostgresStore({ url: PG_URL, schema, role: "server", now });
   t.after(async () => { await store.close(); await dropSchema(schema); });
   await agentWithRevision(store);
   await createRun(store, RUN);
+  return { store, schema, now };
+}
+
+/** Claimed and worked, every source observed a second before the park on the server's clock; parked and let go; then
+ *  every source but tools and the gateway observed again through the park. Tools' and the gateway's checkpoints predate it. */
+async function parkedBehindTools(store, now) {
+  const claim = await store.claim(RUN, "runner-a", { leaseMs: 30_000 });
+  await observe(store, now() - 1_000, { micros: 1_000_000 });
+  await store.runs.update(claim, { state: "parked" });
+  await store.release(claim);
+  await observe(store, now(), { micros: 1_000_000, sources: ["browser_time", "journal", "compute_time"] });
+}
+
+for (const [clocks, offset] of [["behind", -2_000], ["ahead of", 2_000]]) {
+  test(`on Postgres, with the server's clock ${clocks} the database's, the park is placed where it was: a checkpoint from before it keeps the turn, a cut through it opens the next`, postgresOnly("the database's deadlines clock beside the server's"), async (t) => {
+    const { store, now } = await pgPaneRun(t, offset);
+    await parkedBehindTools(store, now);
+    assert.deepEqual(await store.runs.wakeTurn(RUN), { woken: true, advanced: false }, "tools and the gateway a second before the park");
+    assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
+    await observe(store, now(), { micros: 1_000_000, sources: ["tools", "gateway"] });
+    assert.deepEqual(await store.runs.wakeTurn(RUN), { woken: true, advanced: true }, "every source through the park");
+    assert.notEqual((await store.usageSnapshots.head(RUN)).turnId, "one");
+  });
+}
+
+test("on Postgres, the server's clock is read after the database's: a turn's wake whose read waits places the park no earlier", postgresOnly("a SELECT held on a table lock"), async (t) => {
+  const { store, schema, now } = await pgPaneRun(t, 0);
+  await parkedBehindTools(store, now);
+  // Another session holds run_launch, so the turn's wake waits 1.5 s at its read: the database's time is taken after it.
+  const holder = await client(schema);
+  t.after(() => holder.end());
+  await holder.query("BEGIN");
+  await holder.query("LOCK TABLE run_launch IN ACCESS EXCLUSIVE MODE");
+  const woken = store.runs.wakeTurn(RUN);
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  await holder.query("COMMIT");
+  assert.deepEqual(await woken, { woken: true, advanced: false });
+  assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
+});
+
+test("a turn's wake whose attach gave up by the time it holds the run's locks wakes the pane on its turn, nothing written", async (t) => {
+  const { store, clock, tx } = await paneRun(t);
   await interaction(store, clock, 1_000_000);
-  // The person attaches a second after the park, and the wake observes the parked run again on the server's clock.
-  clock.now += 1_000;
-  await observe(store, clock.now, { micros: 1_000_000 });
+  const before = await cuts(tx);
+  assert.deepEqual(await store.runs.wakeTurn(RUN, AbortSignal.abort()), { woken: true, advanced: false });
+  assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
+  assert.deepEqual(await cuts(tx), before);
+  assert.deepEqual(await store.runs.wakeTurn(RUN, new AbortController().signal), { woken: true, advanced: true }, "a live signal");
+});
+
+test("a cut observed at the park opens the turn on SQLite, however far the store's clock moves between its reads", sqliteOnly("the store's own clock is the deadlines'"), async (t) => {
+  const { store, clock } = await paneRun(t);
+  await interaction(store, clock, 1_000_000);
+  // From here every read of the store's clock is 2 ms past the last: two reads of it in one wake would place the park later.
+  let at = clock.now;
+  Object.defineProperty(clock, "now", { get: () => (at += 2), configurable: true });
   assert.deepEqual(await store.runs.wakeTurn(RUN), { woken: true, advanced: true });
   assert.notEqual((await store.usageSnapshots.head(RUN)).turnId, "one");
+});
+
+const usageOf = async (store, tx, run) => [await store.usageSnapshots.head(run), await store.usageSnapshots.turns(run), await cuts(tx, run)];
+
+// (c) A wake that comes after the park, its cut observed at the park and still fresh, advances: the cut is checked
+// against when the run parked, never against the wake's own time.
+test("a cut observed through the park still opens the turn when the person attaches a second later", async (t) => {
+  const { store, clock } = await paneRun(t);
+  await interaction(store, clock, 1_000_000);
+  clock.now += 1_000;
+  assert.deepEqual(await store.runs.wakeTurn(RUN), { woken: true, advanced: true });
+  assert.notEqual((await store.usageSnapshots.head(RUN)).turnId, "one");
+});
+
+// (b) A parked run with no park time cannot show its cut reaches the park: it is woken on its turn, nothing written.
+test("a parked run with no park time is woken on its turn, nothing written to its usage", async (t) => {
+  const { store, clock, tx } = await paneRun(t);
+  await interaction(store, clock, 1_000_000);
+  assert.equal((await tx.run("UPDATE runs SET left_running_at = NULL WHERE id = ?", RUN)).changes, 1);
+  const kept = await usageOf(store, tx, RUN);
+  assert.deepEqual(await store.runs.wakeTurn(RUN), { woken: true, advanced: false });
+  assert.deepEqual(await usageOf(store, tx, RUN), kept);
+});
+
+// (b) and (c) across runs: each run is checked against its own park. Another run whose tools and gateway checkpoints
+// predate its park stays on its turn; this run, parked earlier with a cut through its park, advances a second later.
+test("each run's cut is checked against its own park: another run's pre-park checkpoint keeps its turn while this run's opens", async (t) => {
+  const { store, clock, tx } = await paneRun(t);
+  const OTHER = "run-2";
+  await createRun(store, OTHER);
+  await interaction(store, clock, 1_000_000);
+  const claim = await store.claim(OTHER, "runner-a", { leaseMs: 30_000 });
+  await observe(store, clock.now, { micros: 2_000_000, run: OTHER });
+  clock.now += 1_000;
+  await store.runs.update(claim, { state: "parked" });
+  await observe(store, clock.now, { micros: 2_000_000, run: OTHER, sources: ["browser_time", "journal", "compute_time"] });
+  await store.release(claim);
+  const other = await usageOf(store, tx, OTHER);
+  const mine = await usageOf(store, tx, RUN);
+  assert.deepEqual(await store.runs.wakeTurn(OTHER), { woken: true, advanced: false });
+  assert.deepEqual(await usageOf(store, tx, OTHER), other);
+  assert.deepEqual(await usageOf(store, tx, RUN), mine);
+  assert.deepEqual(await store.runs.wakeTurn(RUN), { woken: true, advanced: true });
+  assert.deepEqual(await usageOf(store, tx, OTHER), other);
 });
 
 test("only a protected pane advances: a protected run that is no pane, and a pane without turn budgets, keep their turn and their usage bytes", async (t) => {
@@ -449,6 +546,53 @@ test("a read of the run's head held past the bound still wakes the pane at the b
   assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
 });
 
+test("a turn's wake held on the run's commands past the bound wakes the pane at the bound, and opens no turn when it lands", async (t) => {
+  const { store, clock } = await paneRun(t);
+  await interaction(store, clock, 1_000_000);
+  clock.now += 60_000;
+  await observe(store, clock.now, { micros: 1_000_000, sources: ["tools", "gateway"] });
+  const calls = [];
+  let landed;
+  // As a command transaction holding the run's commands would hold it: the turn's wake goes on once the attach gave up.
+  const held = spied(store, calls, {}, { wakeTurn: (id, signal) => {
+    calls.push("wakeTurn");
+    landed = new Promise((resolve) => signal.addEventListener("abort", () => resolve(store.runs.wakeTurn(id, signal)), { once: true }));
+    return landed;
+  } });
+  const waiting = new Promise((resolve) => setTimeout(() => resolve("still waiting"), 2_000));
+  assert.equal(await Promise.race([paneWake(held, process.env, () => clock.now, 200)(RUN), waiting]), true, "woken at the bound");
+  assert.ok(calls.includes("time"), "observed first");
+  assert.deepEqual(calls.filter((call) => call !== "time"), ["wakeTurn", "wake"]);
+  assert.deepEqual(await landed, { woken: true, advanced: false }, "the held wake lands on its turn");
+  assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
+});
+
+test("an attach that gives up while its run's usage is observed wakes the pane on its turn: no turn's wake", async (t) => {
+  const { store, clock } = await paneRun(t);
+  await interaction(store, clock, 1_000_000);
+  clock.now += 60_000;
+  await observe(store, clock.now, { micros: 1_000_000, sources: ["tools", "gateway"] });
+  const calls = [];
+  const attach = new AbortController();
+  // The person closes the socket while the journal's sample is written.
+  const closing = spied(store, calls, { recordSource: async (sample) => {
+    attach.abort();
+    return store.usageSnapshots.recordSource(sample);
+  } });
+  assert.equal(await paneWake(closing, process.env, () => clock.now)(RUN, attach.signal), true);
+  assert.deepEqual(calls, ["wake"]);
+  assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
+});
+
+test("an attach's signal reaches its wake: paneAttach hands the route's signal to the person's wake", async (t) => {
+  const { store, clock } = await paneRun(t);
+  await interaction(store, clock, 1_000_000);
+  const attach = new AbortController();
+  const seen = [];
+  await paneAttach(store, Buffer.alloc(32), RUN, "codex", { signal: attach.signal, waitMs: 0, wake: async (id, signal) => (seen.push([id, signal]), true) });
+  assert.deepEqual(seen, [[RUN, attach.signal]]);
+});
+
 test("a journal sample another producer superseded opens no turn: no time sample, the pane woken on its turn", async (t) => {
   const { store, clock, tx } = await paneRun(t);
   await interaction(store, clock, 1_000_000);
@@ -493,13 +637,14 @@ test("a turn's wake the store refuses still wakes the pane, on its turn", async 
   assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
 });
 
-test("an attach takes the person's wake once and wakes plainly after: the run id alone reaches it", async () => {
+test("an attach takes the person's wake once and wakes plainly after: the run id and the attach's signal alone reach it", async () => {
   let state = "parked";
   const woken = [];
   const store = { agentAttaches: { of: async () => [] }, runs: { get: async () => ({ state }), launch: async () => ({ body: { pane: "codex" } }), wake: async (id) => (woken.push(["plain", id]), true) } };
   const wake = async (...args) => (woken.push(["person", ...args]), true);
   setTimeout(() => (state = "stopped"), 700);
   assert.equal(await paneAttach(store, Buffer.alloc(32), RUN, "codex", { waitMs: 5_000, wake }), undefined);
-  assert.deepEqual(woken[0], ["person", RUN]);
+  // No signal given: none reaches it, and nothing of the request does.
+  assert.deepEqual(woken[0], ["person", RUN, undefined]);
   assert.ok(woken.length > 1 && woken.slice(1).every(([kind]) => kind === "plain"), JSON.stringify(woken));
 });
