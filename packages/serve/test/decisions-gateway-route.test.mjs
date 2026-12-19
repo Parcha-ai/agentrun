@@ -852,3 +852,27 @@ for (const [status, gateway] of [["answered", {}], ["failed", rejectedAnswer]]) 
     assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd], [0, 0, 0]);
   });
 }
+
+for (const [name, gateway] of [
+  ["priced answer", {}],
+  ["rejected answer", rejectedAnswer],
+  ["missing price", { omitUsage: true }],
+]) test(`operator allowance retains the local cost for a ${name}`, async t => {
+  const { gw, allowance, row } = await absorbedWorkflow(t, { gateway });
+  assert.equal(gw.requests.length, 1, row.summary);
+  assert.equal(row.state, gateway === rejectedAnswer ? "failed" : "ended");
+  if (gateway.omitUsage) assert.ok(allowance.spent > 0 && allowance.spent < 10000, "keep the original hold");
+  else assert.equal(allowance.spent, 10000);
+  assert.equal(allowance.decisions, undefined, "the journal is the only source of run usage");
+  assert.deepEqual(allowance.local.map(r => r.usd), [0]);
+});
+
+test("operator allowance stops absorbed decisions independently of the run cap", async t => {
+  const { gw, row, journal, allowance } = await absorbedWorkflow(t, { triple: true, ceiling: "0.01", run: { cap: 1 } });
+  assert.equal(gw.requests.length, 1, row.summary);
+  assert.equal(row.state, "failed");
+  assert.match(JSON.stringify(journal), /operator.*ceiling/i);
+  assert.equal(allowance.spent, 10000);
+  assert.deepEqual(allowance.local.map(r => r.usd), [0]);
+  assert.equal(row.costUsd, 0);
+});
