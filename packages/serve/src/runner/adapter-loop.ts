@@ -568,6 +568,17 @@ const TURN_ERROR_MAX = 500;
 /** How often a run holding for its clients looks again (holdForClients): their message, a stop, the hold's end. */
 const HOLD_LOOK_MS = 250;
 
+/** What a run does once its hold for its clients is over (holdForClients): a person's stop ends it stopped; another stop,
+ *  its claim's signal, or its session closed under the hold ends it interrupted, as a turn's close does, so nothing it
+ *  took meanwhile is sent on the closed session; a close on a kernel fault runs a pass again; else it goes on (a message
+ *  to send, or its end). */
+export function afterHold(state: { readonly stop?: { readonly kind: string } | undefined; readonly aborted: boolean; readonly closed: boolean; readonly fault: boolean }): "stopped" | "interrupted" | "restart" | "go-on" {
+  if (state.stop?.kind === "command") return "stopped";
+  if (state.stop || state.aborted) return "interrupted";
+  if (state.closed) return state.fault ? "restart" : "interrupted";
+  return "go-on";
+}
+
 /** Waits while `go()` holds, looking again every `lookMs`, or until one of `ends` settles: each end heard by one handler,
  *  registered once for the whole wait, however many looks it takes (a hold lasts as long as a client is attached). An end
  *  that settled ends the wait at once and for good, never raced again: true when one did. */
@@ -1231,13 +1242,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** Between turns, while clients are attached to the session (spec.attached): the run waits for their next message (it
    *  comes as any message does, after the turn: afterTurn), a stop, or the hold's end (its last client gone past the grace,
    *  or no turn for a named idle bound, codex-run-front.ts). True when a message waits to be sent. */
+  /** Whether the last hold ended because the harness closed under it (holdForClients). */
+  let heldClosed = false;
   const holdForClients = async (closed: Promise<unknown>): Promise<boolean> => {
     const attached = specNow?.attached;
     if (!attached) return false;
     attached.used();
     // A stop, or the harness closed under the hold (a session with clients still attached): the hold is over, and no
-    // message is sent on it.
-    const ended = await holdWhile(() => attached.held() && afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed, [stopping, closed.then(() => undefined, () => undefined)]);
+    // message is sent on it. A close is said in heldClosed, for the caller to end as any close of its session ends.
+    heldClosed = false;
+    const shut = closed.then(() => void (heldClosed = true), () => void (heldClosed = true));
+    const ended = await holdWhile(() => attached.held() && afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed, [stopping, shut]);
     return !ended && afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted;
   };
 
@@ -3635,8 +3650,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (!cut && afterTurn.length === 0 && steeredIn.length === 0 && specNow?.attached) {
               await holdForClients(harness.closed);
               const cutBy = loopStop.snapshot.reason as StopReason | undefined;
-              if (cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
-              if (cutBy || deps.signal.aborted) return await interrupted(cutBy?.kind ?? "its claim's signal aborted");
+              const afterHeld = afterHold({ stop: cutBy, aborted: deps.signal.aborted, closed: heldClosed, fault: fault !== undefined });
+              if (afterHeld === "stopped" && cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
+              if (afterHeld === "interrupted") return await interrupted(cutBy?.kind ?? (deps.signal.aborted ? "its claim's signal aborted" : "the Session closed"));
+              // The session closed under the hold on a kernel fault: a pass again, as a turn's close on one goes (above).
+              if (afterHeld === "restart") {
+                await closeSession();
+                continue passes;
+              }
             }
             // A message taken while the turn ran (afterTurn): the run's next turn, on the same session, before its end.
             const next = cut ? undefined : afterTurn.shift();

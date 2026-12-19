@@ -24,7 +24,8 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.mjs";
-import { AGENT_ID, againCommand, attachPath, call, dial, ENDED, githubRepo, hostedCapabilities, ID, noAgentHint, originOf, ownAgent, paneUp, REFUSED, repoAgent, sayCapKept, startPane, targetFlags, WATCH_MS } from "./pane.mjs";
+import { printable } from "./follow.mjs";
+import { AGENT_ID, againCommand, attachPath, call, codexAgentRefusal, dial, ENDED, githubRepo, hostedCapabilities, ID, noAgentHint, originOf, ownAgent, paneUp, REFUSED, repoAgent, sayCapKept, startPane, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
@@ -356,8 +357,19 @@ export const CODEX = {
       const hosted = values.agent === undefined && (repo || !env.AGENTRUN_CODEX_AGENT) ? await hostedCapabilities({ cli, target, io }) : undefined;
       agent = values.agent ?? (hosted ? env.AGENTRUN_CODEX_AGENT || (await ownAgent({ cli, target, io, name: "codex", harness: "codex", label: "Codex", capabilities: hosted, flags: targetFlags(values) })) : repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback }) : fallback);
       if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CODEX_AGENT ${agent}: not an id.`);
-      // A regular run, a new one at each start: its input the task, else none (its first turn the TUI's first message).
-      const body = { input: { content: values.task ?? "" }, ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
+      // An agent named here (--agent, AGENTRUN_CODEX_AGENT, the default codex agent), not one this command found or made:
+      // read before any run, and refused in words unless it runs Codex's harness in a sandbox, where the TUI's commands run.
+      // One the server does not have is said by the start below.
+      const madeHere = values.agent === undefined && (hosted ? !env.AGENTRUN_CODEX_AGENT : Boolean(repo));
+      if (!madeHere) {
+        const read = await call(cli, target, io, "GET", `/agents/${encodeURIComponent(agent)}`);
+        const refused = read.answer?.definition ? codexAgentRefusal(agent, read.answer.definition) : undefined;
+        if (refused) throw cli.fail(REFUSED, `agentrun codex: ${refused}`);
+      }
+      // A regular run, a new one at each start, with no input: its first turn is the TUI's first message, or --task, sent
+      // once its session is up (below). Started with none, the run waits for its first client, so a fast first turn never
+      // ends it before the TUI attaches.
+      const body = { input: { content: "" }, ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
       const missing = values.agent === undefined && !repo && !hosted ? noAgentHint("codex", "AGENTRUN_CODEX_AGENT") : undefined;
       const started = await startPane({ cli, target, io, say: "agentrun codex", agent, body, missing });
@@ -372,6 +384,11 @@ export const CODEX = {
     // Up when the server's route answers a handshake (the run's session handed over; the route waits for it); over when the
     // run ended first.
     await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session" });
+    // --task: the run's first message, now that its session is up and holding for its first client.
+    if (values.task !== undefined && values.run === undefined) {
+      const sent = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content: values.task });
+      if (sent.refused) throw cli.fail(1, `agentrun codex: run ${runId} started, but --task was not sent: ${printable(sent.refused.code)}: ${printable(sent.refused.message)}`);
+    }
 
     // Not under a temp folder: Codex refuses to set its helper commands up in a CODEX_HOME there, and says so on screen.
     const cache = cacheOf(env);

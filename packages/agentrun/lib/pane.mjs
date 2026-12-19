@@ -134,6 +134,19 @@ async function agentsOf(cli, target, io, { archived = false } = {}) {
 /** An agent's harness as its listed definition names it: none named is the server's default, pi. */
 const harnessOf = (agent) => (typeof agent?.definition?.harness === "string" ? agent.definition.harness : "pi");
 
+/** Why agent `id` (its `definition`) is no agent for `agentrun codex`, in words, else undefined: it runs another harness,
+ *  or its computer is no sandbox (its definition's computer, else its place's), where the TUI's every command runs. A
+ *  definition that names neither takes the server's default place, which this does not judge. */
+export function codexAgentRefusal(id, definition) {
+  const harness = harnessOf({ definition });
+  if (harness !== "codex") return `agent ${printable(id)} runs the ${printable(harness)} harness, and a Codex TUI attaches only to a run on Codex's harness, so no run was started. Name an agent on Codex's harness with --agent AGENT_ID.`;
+  const computer = typeof definition?.computer?.kind === "string" ? definition.computer.kind : undefined;
+  const place = typeof definition?.place?.mode === "string" ? definition.place.mode : undefined;
+  const not = computer !== undefined ? (computer === "sandbox" ? undefined : `its computer is a ${computer}`) : place !== undefined && place !== "sandbox" ? `it runs in its ${place} place, with no computer` : undefined;
+  if (not) return `agent ${printable(id)} has no sandbox (${printable(not)}), and a Codex TUI's commands run in the run's sandbox, so no run was started. Give it "computer": {"kind": "sandbox"}, or name another agent with --agent AGENT_ID.`;
+  return undefined;
+}
+
 /** The agents bound to `repo` (their definition's `repo`, as GitHub names compare: in any case), oldest first: the list
  *  is newest first. */
 const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definition?.repo === "string" && agent.definition.repo.toLowerCase() === repo.toLowerCase() && typeof agent.agent_id === "string").reverse();
@@ -162,6 +175,10 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
       throw cli.fail(REFUSED, `${say}: the agent${all.length > 1 ? "s" : ""} bound to ${repo}, ${which}, ${all.length > 1 ? "are" : "is"} not on ${harness}'s harness, and ${say} attaches only to a run on it, so no run was started. Name an agent on ${harness}'s harness with --agent AGENT_ID, or set "harness": "${harness}" in the definition of the one bound to ${repo}.`);
     }
     if (bound) {
+      const refused = codexAgentRefusal(bound.agent_id, bound.definition);
+      if (refused) throw cli.fail(REFUSED, `${say}: ${refused}`);
+      // Bound with no checkout: its runs start with no copy of the repository in their workspace.
+      if (bound.definition?.checkout === undefined) io.stderr.write(`${say}: agent ${printable(bound.agent_id)} has no checkout, so its run starts with no copy of ${repo}; set "checkout": "repository" in its definition to have each run check it out\n`);
       io.stderr.write(`agentrun ${name}: agent ${bound.agent_id}, bound to ${repo}${others.length ? ` (also bound to it: ${others.map((agent) => agent.agent_id).join(", ")}; --agent picks another)` : ""}\n`);
       return bound.agent_id;
     }
@@ -177,7 +194,8 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
     }
     const base = agents.find((agent) => agent?.agent_id === fallback)?.definition;
     const computer = base?.computer?.kind === "sandbox" ? base.computer : { kind: "sandbox", provider: SANDBOX_PROVIDER };
-    const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace.`, harness, computer, ...(typeof base?.model === "string" ? { model: base.model } : {}), repo };
+    // `checkout: repository`: the server checks the repo out in each run's folder before its first turn (runner/pr-checkout.ts).
+    const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace/repo.`, harness, computer, ...(typeof base?.model === "string" ? { model: base.model } : {}), repo, checkout: "repository" };
     const made = await call(cli, target, io, "POST", "/agents", { definition });
     if (made.refused?.code === "agent_exists") {
       taken.add(id);

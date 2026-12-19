@@ -83,8 +83,9 @@ app-server.
   leaves more than 8 MiB of what it is sent unread. It stops holding 30 s after the last client leaves, and then ends
   as any run does; a message opens it again. A run started with no input waits up to 120 s for its first client's
   message, and ends stopped if none comes.
-- **`agentrun codex`.** Each start creates a new regular run of the agent (its input `--task`, else none) and attaches
-  the TUI through the route; `--run RUN_ID` attaches to a run still going. There is no pane and no joining.
+- **`agentrun codex`.** Each start creates a new regular run of the agent with no input, so it holds for its first
+  client, and attaches the TUI through the route; `--task` is sent as the run's first message once its session is up.
+  `--run RUN_ID` attaches to a run still going. There is no pane and no joining.
 
 ## Carry-over from the pane path (later steps, same shape)
 

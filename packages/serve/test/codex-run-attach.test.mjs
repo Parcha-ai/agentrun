@@ -19,7 +19,7 @@ import { launchBody } from "../dist/run-launch.js";
 import { ATTACH_ASKED_MAX, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront } from "../dist/runner/codex-run-front.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
-import { holdWhile } from "../dist/runner/adapter-loop.js";
+import { afterHold, holdWhile } from "../dist/runner/adapter-loop.js";
 import { spawn } from "node:child_process";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 
@@ -362,6 +362,15 @@ test("a hold registers its ends once, however many looks it takes, and ends when
   assert.equal(ended, true, "a settled end ends the hold");
 });
 
+test("a hold over because its session closed ends the run as a closed session (a pass again on a fault), never goes on to send what it took", () => {
+  assert.equal(afterHold({ closed: true, fault: false, aborted: false }), "interrupted");
+  assert.equal(afterHold({ closed: true, fault: true, aborted: false }), "restart");
+  assert.equal(afterHold({ stop: { kind: "command" }, closed: true, fault: false, aborted: false }), "stopped", "a person's stop first");
+  assert.equal(afterHold({ stop: { kind: "lease" }, closed: false, fault: false, aborted: false }), "interrupted");
+  assert.equal(afterHold({ closed: false, fault: false, aborted: true }), "interrupted");
+  assert.equal(afterHold({ closed: false, fault: false, aborted: false }), "go-on", "a hold that lapsed or took a message goes on");
+});
+
 test("a request id still unanswered is refused when sent again, so the first answer is still screened as what it asked", async (t) => {
   const front = await startRunFront({
     session: { attach: (client) => ({ receive: (m) => {
@@ -624,6 +633,23 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     assert.equal(rows.findLast((row) => row.kind === "usage")?.usage?.requests, 3);
   });
 }
+
+test("agentrun codex --task's flow: a run started with none, its task sent once its front is up, holds past that fast first turn for its TUI to attach", { timeout: 180_000 }, async (t) => {
+  const { api, url, token, gw, store } = await codexServe(t);
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+  const id = run.body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).length > 0, "the session's front handed over", 60_000);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "the task" })).status, 202);
+  await until(() => gw.seen.length === 1, "the task's turn on the model", 60_000);
+  await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the task's turn over", 60_000);
+  // The turn is over before any TUI came: the run still holds for its first client, and the TUI attaches to it.
+  const tui = await attachWhenUp(t, url, token, id);
+  assert.ok((await tui.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
+  const resumed = await tui.ask("thread/resume", { threadId: "any" });
+  assert.match(JSON.stringify(resumed.result), /the task/, "the TUI finds the task's turn in the run's thread");
+  await tui.close();
+  await follow(api, id, ["completed"], { deadlineMs: 90_000 });
+});
 
 test("a run started with no input whose TUI never comes stops once its first wait lapses (idle, waiting on a message), with no turn; a message starts it then", { timeout: 180_000 }, async (t) => {
   const { api, gw } = await codexServe(t, {}, { attachFirstMs: 1_500 });

@@ -49,8 +49,11 @@ c.on("data", (d) => {
 });
 `;
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false } = {}) {
-  const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [] };
+/** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
+const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
+
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX } = {}) {
+  const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
   let status = "queued";
@@ -58,6 +61,10 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     let body = "";
     for await (const chunk of req) body += chunk;
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
+    // The agent named, read before its run (codex.mjs): Codex's harness on a sandbox unless a test says otherwise.
+    if (req.method === "GET" && req.url === `/v2/agents/${agent}`) return (seen.agentReads += 1), res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ agent_id: agent, definition }));
+    // --task, sent once the session is up: when it came, against the attach probes the CLI made first.
+    if (req.method === "POST" && req.url === "/v2/runs/run-7/messages") return seen.messages.push({ body: JSON.parse(body), afterProbes: seen.probes, attachedBefore: seen.attachedAt !== undefined }), res.writeHead(202, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", message_id: "m-1" }));
     if (req.method === "POST" && req.url === `/v2/agents/${agent}/runs`) {
       seen.creates.push(JSON.parse(body));
       return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "queued" }));
@@ -209,15 +216,36 @@ test("the TUI starts in the box's folder unless told another, and gets no sandbo
   assert.deepEqual(tuiArgs(["resume", "abc"]), ["-C", "/workspace", "resume", "abc"], "resume opens an earlier conversation");
 });
 
-test("--task is the run's input, its first turn", { timeout: 60_000 }, async (t) => {
+test("--task is the run's first turn, sent once its session is up: the run starts with none and holds for its first client, so a fast first turn never ends it before the TUI attaches", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-task");
-  const { seen, base } = await standIn(t, { readyAfter: 0 });
+  const { seen, base } = await standIn(t, { readyAfter: 2 });
   const codex = join(dir, "codex");
   writeFileSync(codex, FAKE_CODEX);
   chmodSync(codex, 0o755);
   const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--task", "Fix the login page"], { cwd: dir });
   assert.equal(out.code, 0, out.err);
-  assert.deepEqual(seen.creates, [{ input: { content: "Fix the login page" } }]);
+  assert.deepEqual(seen.creates, [{ input: { content: "" } }], "started with no input: it waits for its first client");
+  assert.equal(seen.messages.length, 1);
+  assert.deepEqual(seen.messages[0].body, { content: "Fix the login page" });
+  assert.ok(seen.messages[0].afterProbes >= 3, `sent once the session answered (after ${seen.messages[0].afterProbes} probes)`);
+});
+
+test("agentrun codex refuses, before any run, an agent it is named that runs another harness or has no sandbox", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-named-check");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  for (const [definition, said] of [
+    [{ harness: "codex", computer: { kind: "none" } }, /agent coder has no sandbox \(its computer is a none\), and a Codex TUI's commands run in the run's sandbox, so no run was started\. Give it "computer": \{"kind": "sandbox"\}, or name another agent with --agent AGENT_ID\./],
+    [{ harness: "codex", place: { mode: "runner" } }, /agent coder has no sandbox \(it runs in its runner place, with no computer\)/],
+    [{ computer: { kind: "sandbox" } }, /agent coder runs the pi harness, and a Codex TUI attaches only to a run on Codex's harness, so no run was started\./],
+  ]) {
+    const { seen, base } = await standIn(t, { definition });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+    assert.equal(out.code, 2, out.err);
+    assert.match(out.err, said);
+    assert.deepEqual([seen.agentReads, seen.creates, seen.upgrades], [1, [], []], "read, never started or attached");
+  }
 });
 
 test("with no --agent the CLI runs the agent named codex (AGENTRUN_CODEX_AGENT names another), at the effort of the person's own Codex config", { timeout: 60_000 }, async (t) => {
@@ -369,6 +397,12 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
       listed.unshift({ agent_id: made.definition.id, definition: made.definition });
       return json(201, { agent_id: made.definition.id, definition: made.definition });
     }
+    const one = /^\/v2\/agents\/([^/]+)$/.exec(url.pathname);
+    if (req.method === "GET" && one) {
+      const id = decodeURIComponent(one[1]);
+      if (missing.includes(id)) return json(404, { error: { code: "not_found", message: `no agent ${id}` } });
+      return json(200, listed.find((agent) => agent.agent_id === id) ?? { agent_id: id, definition: { id, ...CODEX_SANDBOX } });
+    }
     const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(url.pathname);
     if (req.method === "POST" && start) {
       seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });
@@ -452,6 +486,7 @@ test("in a GitHub checkout, agentrun codex runs the agent whose repo it is, read
   assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&cursor=2", "POST /v2/agents/widget-dev/runs"], "the list read to its end, then the run started: no agent made");
   assert.deepEqual(seen.agents, []);
   assert.match(out.err, /agentrun codex: agent widget-dev, bound to acme\/widget \(also bound to it: widget-new; --agent picks another\)\n/, "the first made (the list is newest first), said once with the others");
+  assert.match(out.err, /agentrun codex: agent widget-dev has no checkout, so its run starts with no copy of acme\/widget; set "checkout": "repository" in its definition to have each run check it out\n/, "an agent bound before checkouts: said once");
 });
 
 test("in a GitHub checkout whose bound agents are on another harness, agentrun codex refuses in words, with or without --task: no run, no agent made", { timeout: 60_000 }, async (t) => {
@@ -484,7 +519,7 @@ test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes
   const out = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd });
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents", "GET /v2/agents?limit=100", "POST /v2/agents", "POST /v2/agents/Widget.js-3/runs"], "an id taken meanwhile: the list read again (another may have made the repo's agent), the next id tried");
-  const definition = { id: "Widget.js-3", name: "acme/Widget.js", instructions: "You work on the GitHub repository acme/Widget.js, checked out in /workspace.", harness: "codex", computer: { kind: "sandbox", provider: "daytona", needs: ["rg"] }, model: "openai/gpt-6.1-sol", repo: "acme/Widget.js" };
+  const definition = { id: "Widget.js-3", name: "acme/Widget.js", instructions: "You work on the GitHub repository acme/Widget.js, checked out in /workspace/repo.", harness: "codex", computer: { kind: "sandbox", provider: "daytona", needs: ["rg"] }, model: "openai/gpt-6.1-sol", repo: "acme/Widget.js", checkout: "repository" };
   assert.deepEqual(seen.agents, [{ definition: { ...definition, id: "Widget.js-2" } }, { definition }], "the default codex agent's computer and model, which the run needs");
   assert.match(out.err, /agentrun codex: made agent Widget\.js-3 for acme\/Widget\.js\n/);
   assert.deepEqual(seen.runs, [{ agent: "Widget.js-3", body: { input: { content: "" } } }]);
@@ -496,7 +531,7 @@ test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes
   const two = codexIn(dir2, env2);
   const made = await cli(two.env, ["codex", "--base-url", bare.base, "--codex", two.codex], { cwd: cwd2 });
   assert.equal(made.code, 0, made.err);
-  assert.deepEqual(bare.seen.agents, [{ definition: { id: "gadget", name: "acme/gadget", instructions: "You work on the GitHub repository acme/gadget, checked out in /workspace.", harness: "codex", computer: { kind: "sandbox", provider: "e2b" }, repo: "acme/gadget" } }]);
+  assert.deepEqual(bare.seen.agents, [{ definition: { id: "gadget", name: "acme/gadget", instructions: "You work on the GitHub repository acme/gadget, checked out in /workspace/repo.", harness: "codex", computer: { kind: "sandbox", provider: "e2b" }, repo: "acme/gadget", checkout: "repository" } }]);
 });
 
 test("each start is a new run: two starts of the same agent make two runs, neither with a pane, each attached through its own run's route", { timeout: 60_000 }, async (t) => {
@@ -533,7 +568,7 @@ test("--agent still names the agent in a checkout; outside one, or with an origi
   assert.equal(plain.code, 0, plain.err);
   const chosen = await cli({ ...env, AGENTRUN_CODEX_AGENT: "mine" }, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
   assert.equal(chosen.code, 0, chosen.err);
-  assert.deepEqual(seen.requests, ["POST /v2/agents/coder/runs", "POST /v2/agents/codex/runs", "POST /v2/agents/codex/runs", "POST /v2/agents/codex/runs", "POST /v2/agents/mine/runs"], "no agent listed or made");
+  assert.deepEqual(seen.requests, ["GET /v2/agents/coder", "POST /v2/agents/coder/runs", "GET /v2/agents/codex", "POST /v2/agents/codex/runs", "GET /v2/agents/codex", "POST /v2/agents/codex/runs", "GET /v2/agents/codex", "POST /v2/agents/codex/runs", "GET /v2/agents/mine", "POST /v2/agents/mine/runs"], "each agent named read before its run: none listed or made");
 });
 
 test("agentrun codex outside a GitHub checkout, on a server with no agent codex: says the next step (a GitHub checkout, or --agent), not the 404 alone", { timeout: 60_000 }, async (t) => {
@@ -649,7 +684,7 @@ test("on AgentRun cloud outside a checkout, agentrun codex runs the caller's own
   assert.equal(named.code, 0, named.err);
   const inCheckout = await cli({ ...env, AGENTRUN_CODEX_AGENT: "wabc-mine" }, ["codex", "--base-url", base, "--codex", codex], { cwd: checkout(dir, "https://github.com/acme/widget", base0) });
   assert.equal(inCheckout.code, 0, inCheckout.err);
-  assert.deepEqual(seen.requests.slice(before), ["POST /v2/agents/wabc-mine/runs", "POST /v2/agents/wabc-mine/runs"]);
+  assert.deepEqual(seen.requests.slice(before), ["GET /v2/agents/wabc-mine", "POST /v2/agents/wabc-mine/runs", "GET /v2/agents/wabc-mine", "POST /v2/agents/wabc-mine/runs"]);
   assert.equal(seen.capabilities, 2, "read in the checkout alone: outside one the named agent needs no read");
   assert.equal(seen.callers, 1, "the caller read only to make or find the caller's own agent");
 
@@ -764,7 +799,7 @@ test("a server of one's own (capabilities without hosted, none at all, a read no
     mkdirSync(join(dir, "plain"));
     const plain = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
     assert.equal(plain.code, 0, plain.err);
-    assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents/widget/runs", "POST /v2/agents/codex/runs"], "the repo's agent, then the default codex: none made");
+    assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents/widget/runs", "GET /v2/agents/codex", "POST /v2/agents/codex/runs"], "the repo's agent, then the default codex (read before its run): none made");
     assert.deepEqual(seen.agents, []);
     assert.deepEqual([seen.capabilities, seen.callers], [2, 0]);
   }
@@ -832,7 +867,7 @@ test("with no --codex or CODEX_BIN, the person's own codex runs when it is the s
   assert.equal(out.code, 0, out.err);
   assert.equal(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).self, join(bin, "codex"), "the codex on PATH, run by its path");
   assert.deepEqual(asked, []);
-  assert.deepEqual(seen.requests, ["POST /v2/agents/coder/runs"]);
+  assert.deepEqual(seen.requests, ["GET /v2/agents/coder", "POST /v2/agents/coder/runs"]);
 });
 
 test("the pinned Codex already in the cache runs before the codex on PATH, whose version is never asked", { timeout: 60_000 }, async (t) => {
@@ -856,7 +891,7 @@ test("the pinned Codex already in the cache runs before the codex on PATH, whose
   assert.equal(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).self, join(pinned, "codex"), "the cached pinned Codex, run by its path");
   assert.equal(existsSync(ran), false, "the codex on PATH never run, not even for its version");
   assert.deepEqual(asked, []);
-  assert.deepEqual(seen.requests, ["POST /v2/agents/coder/runs"]);
+  assert.deepEqual(seen.requests, ["GET /v2/agents/coder", "POST /v2/agents/coder/runs"]);
 });
 
 test("a codex of another version: the pinned one runs from the cache; a package that is not the pinned one is refused before any run starts, and the person's codex is left as it was", { timeout: 60_000 }, async (t) => {
@@ -888,7 +923,7 @@ test("a codex of another version: the pinned one runs from the cache; a package 
   assert.equal(ran.code, 0, ran.err);
   assert.equal(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).self, join(pinned, "codex"));
   assert.equal(asked.length, 1);
-  assert.deepEqual(seen.requests, ["POST /v2/agents/coder/runs"]);
+  assert.deepEqual(seen.requests, ["GET /v2/agents/coder", "POST /v2/agents/coder/runs"]);
 
   // --codex and CODEX_BIN are run as given: neither version read nor fetched.
   const given = await cli({ ...env, CODEX_BIN: join(bin, "codex") }, ["codex", "--agent", "coder", "--base-url", base], { cwd: dir });
