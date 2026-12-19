@@ -17,6 +17,8 @@
 //    leaves the child running, so a host that ends its child that way asks for `termGraceMs`: the shim kills a child
 //    that outlasts a TERM it passed on, that long later. A host that kills the whole group (a session machine) asks for
 //    none: its SIGKILL reaches the child itself.
+//    The shim is a node, so Node's start-up variables meant for the child (NODE_OPTIONS, NODE_PATH: SHIM_NODE_ENV) would
+//    act on it first: the host spawns it with them moved aside (watchedEnv) and it hands them back to the child.
 // The watch goes INSIDE the host's confinement (the machine applies its confine prefix to the watched command): the
 // kernel clears a parent-death signal when credentials change, so it is set after any switch of user the prefix makes.
 // The prefix must exec in place (setpriv): under one that forks, the watch's parent is the prefix's process, not the
@@ -57,6 +59,43 @@ export const PARENT_CHECK = '[ "$PPID" = "$1" ] || exit 1; shift; unset PWD; exe
 
 /** The shim, run with this process's node where setpriv cannot be. */
 export const PARENT_WATCH_SHIM = fileURLToPath(new URL("./parent-watch.js", import.meta.url));
+
+/** The variables Node acts on as it starts, before the shim's own code: a value meant for the child (a proxy's
+ *  NODE_OPTIONS) would load or run in the shim, or stop it starting. The shim is started without them (watchedEnv) and
+ *  hands each back to its child under its own name. */
+export const SHIM_NODE_ENV: readonly string[] = Object.freeze(["NODE_OPTIONS", "NODE_PATH"]);
+
+/** The prefix a SHIM_NODE_ENV variable is kept under while the shim starts. */
+export const SHIM_KEPT_PREFIX = "AGENTRUN_PARENT_WATCH_KEPT_";
+
+/** The environment to spawn parentWatched's command with, for a child whose environment is `env` (`how`, default what
+ *  this machine supports): `env` as given under the parent-death signal, which nothing between the spawn and the child
+ *  reads; under the shim, `env` with each SHIM_NODE_ENV variable moved under SHIM_KEPT_PREFIX, for the shim to hand back.
+ *  Any name under the prefix in `env` is dropped first, so the child gets back only what was moved here. */
+export function watchedEnv(env: Readonly<Record<string, string>>, how: ParentWatch = parentWatchHere()): Record<string, string> {
+  if (how === "pdeathsig") return { ...env };
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (name.startsWith(SHIM_KEPT_PREFIX)) continue;
+    out[SHIM_NODE_ENV.includes(name) ? SHIM_KEPT_PREFIX + name : name] = value;
+  }
+  return out;
+}
+
+/** The child's environment, from the shim's own (`env`, which watchedEnv made): each SHIM_NODE_ENV variable kept under
+ *  SHIM_KEPT_PREFIX back under its own name, nothing under the prefix, and everything else as it is. */
+export function shimChildEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined || name.startsWith(SHIM_KEPT_PREFIX)) continue;
+    out[name] = value;
+  }
+  for (const name of SHIM_NODE_ENV) {
+    const kept = env[SHIM_KEPT_PREFIX + name];
+    if (kept !== undefined) out[name] = kept;
+  }
+  return out;
+}
 
 /** Whether `shell` runs a `-c` script without acting on its environment, as PARENT_CHECK needs: run once with SHELLOPTS
  *  naming xtrace and ENV and BASH_ENV naming a file that does not exist, it must exit 0 having written nothing. dash

@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PARENT_CHECK, PARENT_CHECK_SHELL, PARENT_WATCH_SHIM, parentWatched, parentWatchFor, parentWatchHere, SETPRIV, shellIsInert, watchedProcessOf } from '@parcha/agentrun-kernel/host';
+import { PARENT_CHECK, PARENT_CHECK_SHELL, PARENT_WATCH_SHIM, parentWatched, parentWatchFor, parentWatchHere, SETPRIV, SHIM_KEPT_PREFIX, SHIM_NODE_ENV, shellIsInert, shimChildEnv, watchedEnv, watchedProcessOf } from '@parcha/agentrun-kernel/host';
 
 const HOST = fileURLToPath(new URL('./fixtures/parent-host.mjs', import.meta.url));
 const SPAWN_HELD = fileURLToPath(new URL('./fixtures/spawn-held.mjs', import.meta.url));
@@ -179,6 +179,28 @@ for (const how of ['pdeathsig', 'shim']) {
     assert.equal(existsSync(ran), false, 'forked: the child ran nothing');
   });
 }
+
+// The shim is a node: Node's start-up variables given for the child are moved aside while it starts and handed back. A
+// name under the kept prefix that the caller's environment already had is dropped, so it never becomes the child's
+// NODE_OPTIONS: a recipe refused NODE_OPTIONS (LAUNCH_ENV) cannot hand it in under the shim's name.
+test('under the shim, the child gets NODE_OPTIONS and NODE_PATH as given and nothing under the kept prefix; under setpriv the environment is as given', { skip: !linux && 'needs /proc', timeout: 30_000 }, () => {
+  assert.deepEqual(SHIM_NODE_ENV, ['NODE_OPTIONS', 'NODE_PATH']);
+  const given = { PATH: '/usr/bin:/bin', NODE_OPTIONS: '--require=/nonexistent/agentrun-node-options.js', NODE_PATH: '/nonexistent/np', KEEP: 'kept' };
+  const smuggled = { ...given, [`${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: '--require=/nonexistent/smuggled.js', [`${SHIM_KEPT_PREFIX}OTHER`]: 'x' };
+  assert.deepEqual(watchedEnv(smuggled, 'pdeathsig'), smuggled, 'setpriv: nothing between the spawn and the child reads it');
+  const forShim = watchedEnv(smuggled, 'shim');
+  assert.deepEqual(forShim, { PATH: '/usr/bin:/bin', KEEP: 'kept', [`${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: given.NODE_OPTIONS, [`${SHIM_KEPT_PREFIX}NODE_PATH`]: given.NODE_PATH });
+  assert.deepEqual(shimChildEnv(forShim), given);
+  const env = (vars) => {
+    const watched = parentWatched({ command: '/usr/bin/env', args: [] }, 'shim');
+    const out = spawnSync(watched.command, watched.args, { env: watchedEnv(vars, 'shim'), encoding: 'utf8', timeout: 10_000 });
+    assert.equal(out.status, 0, `the shim did not start its child: ${out.stderr}`);
+    return Object.fromEntries(out.stdout.trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+  };
+  assert.deepEqual(env(given), given);
+  const { NODE_OPTIONS: _o, NODE_PATH: _p, ...plain } = given;
+  assert.deepEqual(env({ ...plain, [`${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: '--require=/nonexistent/smuggled.js' }), plain, 'a kept name the caller had is dropped, never handed back');
+});
 
 // The shell between setpriv and the child is dash's /bin/sh, given the child's environment: a hostile one runs nothing
 // before the exec (dash reads no ENV when not interactive, and imports no functions). dash passes on every variable whose
