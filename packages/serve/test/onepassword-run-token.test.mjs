@@ -24,6 +24,8 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { KINDS } from "./workspace-kinds-fixture.mjs";
 
 const { localWorkspace } = await import("../dist/workspace/index.js");
 const { answerText } = await import("../dist/workspace/executors.js");
@@ -34,7 +36,7 @@ const { VaultLease, NO_RUN_TOKEN, claimRunToken, leaseFor, dropLease } = await i
 const { API_ONLY_MCP_ORIGINS_KEY } = await import("../dist/mcp-api-only-origins.js");
 const { fakeMaker } = await import("../dist/onepassword/fake.js");
 const { openRunLaunch, sealRunLaunch } = await import("../dist/store/seal.js");
-const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
+const { heldRedactor, processSecretRedactor, secretRedactor } = await import("../dist/runner/redact.js");
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
 const presence = await import("../dist/runner/presence.js");
@@ -369,6 +371,104 @@ test("the token asked at a claim's start, its open failing before the claim awai
   const { seen, late } = JSON.parse(ran.stdout);
   assert.deepEqual(seen, [], "no unhandled rejection while the claim is set up");
   assert.equal(late, "rejected: the launch store is down");
+});
+
+test("across epochs: epoch N+1's open from its claim read is its own, N keeps N's token, a stale epoch's late ask reads its own launch and ignores a handed one, and each release forgets only its epoch", async () => {
+  const sealKey = randomBytes(32);
+  const runId = "run_across_epochs";
+  const N = { runId, epoch: 4 };
+  const N1 = { runId, epoch: 5 };
+  const box = { held: token() };
+  const runs = launchHolding(sealKey, box);
+  const first = box.held;
+  const atN = claimRunToken(N, { runs, sealKey }, runs.launch(runId));
+  assert.equal(await atN, first);
+  box.held = token();
+  const atN1 = claimRunToken(N1, { runs, sealKey }, runs.launch(runId));
+  assert.equal(await atN1, box.held, "N+1's claim read opens N+1's launch, never N's kept token");
+  assert.equal(await atN, first, "N's open is N's alone");
+  const readsBefore = runs.reads;
+  // A late ask of epoch N (its claim lost, a newer one held here): opened unkept from its own read, never from a launch
+  // handed to it, and never replacing N+1's.
+  assert.equal(await claimRunToken(N, { runs, sealKey }, Promise.resolve({ sealed: sealRunLaunch(sealKey, runId, { onepassword: token() }) })), box.held, "a stale epoch's ask reads its own launch, ignoring a handed one");
+  dropLease(N);
+  assert.equal(await claimRunToken(N1, { runs, sealKey }), box.held, "N+1's open survives N's release");
+  assert.equal(runs.reads, readsBefore + 1, "only the stale ask read again");
+  dropLease(N1);
+  box.held = token();
+  assert.equal(await claimRunToken(N1, { runs, sealKey }), box.held, "after N+1's release its next ask reads again");
+  dropLease(N1);
+});
+
+test("two runs claimed at once by one runner, each in a process of its own: each run's process is handed its own run's token, never the other's", { timeout: 180_000 }, async (t) => {
+  const { startRunner } = await import("../dist/runner/runner.js");
+  const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
+  const { computerForClaim } = await import("../dist/workspace/index.js");
+  const { childLoops } = await import("../dist/runner/run-child-host.js");
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  const { putSealedKey } = await import("../dist/server-keys.js");
+  // No host model setting or key reaches the runs: their model is the loopback gateway's.
+  withEnv(t, {}, Object.keys(process.env).filter((name) => /^(AGENT_MODEL|ANTHROPIC_|OPENAI_|OPENROUTER_|AWS_)/.test(name)));
+  const sealKey = Buffer.alloc(32, 9);
+  const dir = scratchDir("run-op-two-claims-");
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const lines = [];
+  const log = (line) => lines.push(String(line));
+  const gw = await startFauxGateway({ text: "done" });
+  let runner;
+  t.after(async () => {
+    await runner?.close().catch(() => {});
+    await closeOpenSessions();
+    await gw.close();
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+  });
+  await server.agents.create({ id: "agent-1", name: "Two" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: [] } });
+  await putSealedKey(server, sealKey, "ANTHROPIC_API_KEY", `fake-test-key-two-claims-${"0".repeat(4)}`);
+  const ids = ["run-a", "run-b"];
+  const tokens = { "run-a": token(), "run-b": token() };
+  for (const id of ids) await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Say done." }, title: id, place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } });
+  await server.flush?.();
+  // run-a's launch read is held until run-b's has been asked, so the two claims' reads are in flight together.
+  let bAsked;
+  const bSeen = new Promise((resolve) => (bAsked = resolve));
+  const launches = [];
+  const read = store.runs.launch.bind(store.runs);
+  store.runs.launch = async (id) => {
+    launches.push(id);
+    if (id === "run-b") bAsked();
+    if (id === "run-a") await Promise.race([bSeen, new Promise((resolve) => setTimeout(resolve, 5_000))]);
+    return { ...(await read(id)), sealed: sealRunLaunch(sealKey, id, { onepassword: tokens[id] }) };
+  };
+  // The runner's one redactor, its carries counted: what each run's process was handed is carried for that run.
+  const redact = heldRedactor(processSecretRedactor());
+  const carried = [];
+  const carry = redact.carry.bind(redact);
+  redact.carry = (runId, values) => (carried.push({ runId, values: [...values] }), carry(runId, values));
+  const env = { PATH: process.env.PATH, TMPDIR: dir, ANTHROPIC_BASE_URL: gw.url, AGENTRUN_TELEMETRY: "0", NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
+  const computerDeps = { kinds: KINDS, providers: {}, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log };
+  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey, routeOf, computerForClaim, computerDeps, log };
+  const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log });
+  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop, redact });
+  const end = Date.now() + 150_000;
+  let rows;
+  for (;;) {
+    rows = await Promise.all(ids.map((id) => server.runs.get(id)));
+    if (rows.every((row) => ["ended", "failed", "stopped", "parked"].includes(row.state) && row.runner === null)) break;
+    assert.ok(Date.now() < end, `the runs rest: ${rows.map((row) => row.state)}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.deepEqual(rows.map((row) => row.state), ["ended", "ended"], lines.slice(-30).join("\n"));
+  const handed = (id) => carried.filter((one) => one.runId === id).flatMap((one) => one.values).filter((value) => value.startsWith("ops_"));
+  for (const id of ids) {
+    const other = ids.find((one) => one !== id);
+    assert.ok(handed(id).includes(tokens[id]), `${id}'s process asked for and was handed its own token: ${handed(id).length} carried`);
+    assert.ok(!handed(id).includes(tokens[other]), `${id} is never handed ${other}'s token`);
+  }
+  assert.deepEqual([...launches.slice(0, 2)].sort(), ids, `both claims' launch reads were in flight together: ${JSON.stringify(launches)}`);
+  for (const line of lines) for (const id of ids) assert.ok(!line.includes(tokens[id]), "no runner line holds a token");
+  for (const row of rows) for (const id of ids) assert.ok(!JSON.stringify(row).includes(tokens[id]), "no run row holds a token");
 });
 
 test("a CLI harness's claim whose run's token is replaced while its computer is set up uses the token it started with; the next claim gets the replacement", { timeout: 120_000 }, async (t) => {
