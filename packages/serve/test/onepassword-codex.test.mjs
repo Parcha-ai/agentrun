@@ -266,12 +266,16 @@ test("a Codex pane on a runner with no keys: a command that asks is refused, say
 // app-server holds the model proxy's key and the pane MCP server's token in its environment. Codex builds a command's
 // environment from that one by the session config's shell_environment_policy, and exec-server applies the same policy
 // to its own: here the pinned exec-server holds both names, as app-server does, and applies the policy the pane writes.
+/** The pane's session config's shell_environment_policy as app-server sends it to exec-server
+ *  (exec_env_policy_from_shell_policy): Codex's default for each key the file leaves out. */
+const panePolicy = () => {
+  const written = parseToml(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://proxy.test", keyEnv: PANE_MODEL_KEY_ENV, mcp: { name: "agentrun", url: "http://loopback.test:4321/mcp", tokenEnv: PANE_MCP_TOKEN_ENV } })).shell_environment_policy ?? {};
+  return { inherit: written.inherit ?? "all", ignoreDefaultExcludes: written.ignore_default_excludes ?? true, exclude: written.exclude ?? [], set: written.set ?? {}, includeOnly: written.include_only ?? [] };
+};
+
 test("a command the Codex pane's model runs gets neither the model proxy's key nor the pane MCP server's token: the session config's shell_environment_policy, applied by the pinned exec-server", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
   const held = { [PANE_MODEL_KEY_ENV]: `key-${randomUUID()}`, [PANE_MCP_TOKEN_ENV]: `token-${randomUUID()}` };
-  const written = parseToml(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://proxy.test", keyEnv: PANE_MODEL_KEY_ENV, mcp: { name: "agentrun", url: "http://loopback.test:4321/mcp", tokenEnv: PANE_MCP_TOKEN_ENV } })).shell_environment_policy ?? {};
-  // As app-server sends a config's policy to exec-server (exec_env_policy_from_shell_policy), Codex's default for each
-  // key the file leaves out.
-  const envPolicy = { inherit: written.inherit ?? "all", ignoreDefaultExcludes: written.ignore_default_excludes ?? true, exclude: written.exclude ?? [], set: written.set ?? {}, includeOnly: written.include_only ?? [] };
+  const envPolicy = panePolicy();
   const codex = await relayed(t, undefined, undefined, held);
   const names = (output) => output.split("\n").filter(Boolean).map((line) => line.slice(0, line.indexOf("=")));
   // The control: under Codex's own default policy the same command sees both, so the check below can fail.
@@ -498,6 +502,28 @@ test("a Codex pane of a run with its operator's GitHub token: each command Codex
     assert.deepEqual([start.params.env.TERM, start.params.env.PAGER], ["dumb", "cat"], "Codex's own variables kept");
     assert.equal(JSON.stringify({ ...start, params: { ...start.params, env: undefined } }).includes(TOKEN), false, "the token in the environment alone: no argv, folder or other field holds it");
   }
+});
+
+// The pane's policy starts a command from the core variables alone and excludes *TOKEN*. What the relay hands a command
+// (a granted key, the operator's GH_TOKEN) is in the frame's env, which exec-server sets over the policy, so it still
+// reaches the command, a name the policy excludes included.
+test("under the Codex pane's shell_environment_policy, a granted key (an op-env grant and one named *TOKEN*) and the operator's GH_TOKEN still reach the command through the pinned exec-server", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const envPolicy = panePolicy();
+  assert.equal(envPolicy.inherit, "core", "the pane's own policy, not Codex's default");
+  const digest = (value) => createHash("sha256").update(value).digest("hex");
+  // Whether the command's $name is `value`, compared by its digest so no command's text holds it.
+  const same = (name, value) => `test "$(printf %s "$${name}" | sha256sum | cut -c1-64)" = ${digest(value)} && echo ${name}=same || echo ${name}=missing`;
+  const { fx, secrets } = await paneKeys(t);
+  const { github } = operatorTokens();
+  const codex = await relayed(t, secrets, github);
+  const asked = await codex.run(`agentrun-secret exec --keys LINEAR_API_KEY -- sh -c '${same("LINEAR_API_KEY", fx.values.envLinear)}; ${same("GH_TOKEN", TOKEN)}'`, undefined, envPolicy);
+  assert.deepEqual([asked.exitCode, asked.output], [0, "LINEAR_API_KEY=same\nGH_TOKEN=same\n"], "the granted key and the operator's token, under the pane's policy");
+  const plain = await codex.run(`${same("GH_TOKEN", TOKEN)}; echo "key=\${LINEAR_API_KEY:-none}"`, undefined, envPolicy);
+  assert.deepEqual([plain.exitCode, plain.output], [0, "GH_TOKEN=same\nkey=none\n"], "a command that asks for no key still gets the operator's token");
+  // A granted key whose name the policy excludes (*TOKEN*), on a pane with no operator token.
+  const keysOnly = await relayed(t, secrets);
+  const named = await keysOnly.run(`agentrun-secret exec --keys GH_TOKEN -- sh -c '${same("GH_TOKEN", fx.values.github)}'`, undefined, envPolicy);
+  assert.deepEqual([named.exitCode, named.output], [0, "GH_TOKEN=same\n"], "a granted GH_TOKEN, under the pane's policy");
 });
 
 test("a Codex pane with keys and the operator's token: a command that asks for a key gets both, Codex's own git config entries kept before the helper; a refused command gets neither", async (t) => {
