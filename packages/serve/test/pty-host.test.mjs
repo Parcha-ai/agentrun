@@ -437,6 +437,12 @@ test("a mask of what the CLI draws: a value written in two pieces is *s for a vi
   assert.equal(later.screen.includes(value.slice(0, 10)), false);
 });
 
+/** `promise`'s value, or `late` once `ms` pass: the timer is cleared either way, so nothing is left waiting on it. */
+function within(promise, ms, late) {
+  let timer;
+  return Promise.race([promise, new Promise((resolve) => (timer = setTimeout(resolve, ms, late)))]).finally(() => clearTimeout(timer));
+}
+
 /** What the host answers `request`, written raw on a socket of its own: the bytes it sent, and whether it closed the
  *  socket within `ms`. */
 async function rawAsk(port, request, ms = 2_000) {
@@ -446,7 +452,7 @@ async function rawAsk(port, request, ms = 2_000) {
   let text = "";
   socket.on("data", (data) => (text += data.toString("latin1")));
   socket.write(request);
-  const closed = await Promise.race([once(socket, "close").then(() => true), new Promise((resolve) => setTimeout(resolve, ms, false))]);
+  const closed = await within(once(socket, "close").then(() => true), ms, false);
   socket.destroy();
   return { status: text.split("\r\n")[0], closed };
 }
@@ -473,8 +479,8 @@ test("the stop closes a connection that never asked to upgrade, and is not held 
   t.after(() => held.destroy());
   await once(held, "connect");
   const closedByHost = once(held, "close").then(() => "closed");
-  const result = await Promise.race([h.stop().then(() => "stopped"), new Promise((resolve) => setTimeout(resolve, 2_000, "still stopping"))]);
-  const closed = await Promise.race([closedByHost, new Promise((resolve) => setTimeout(resolve, 500, "open"))]);
+  const result = await within(h.stop().then(() => "stopped"), 2_000, "still stopping");
+  const closed = await within(closedByHost, 500, "open");
   held.destroy();
   assert.deepEqual([result, closed], ["stopped", "closed"]);
 });
