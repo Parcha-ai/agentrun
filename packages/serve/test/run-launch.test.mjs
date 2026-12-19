@@ -16,11 +16,13 @@ test("a pane keeps the region checked before it had an Archil disk without inven
   assert.deepEqual(readLaunchBody(launchBody(launch)), launch, "an old launch keeps the region absent");
 });
 
-test("a stored launch for an unsupported pane cannot be claimed as a regular run", () => {
-  const body = launchBody({ input: {}, title: "Pane", place: { mode: "runner" } });
-  for (const pane of ["pi", "claude", "agy", "unknown"]) {
-    assert.equal(readLaunchBody({ ...body, pane }), undefined, pane);
+test("a retired pane keeps its title, input and cap in the saved launch", () => {
+  const launch = { input: { content: "Check the plan" }, title: "Review", maxCostUsd: 1, place: { mode: "runner" } };
+  const body = launchBody(launch);
+  for (const pane of ["pi", "claude", "agy"]) {
+    assert.deepEqual(readLaunchBody({ ...body, pane }), { ...launch, pane }, pane);
   }
+  for (const pane of [null, "", false]) assert.equal(readLaunchBody({ ...body, pane }), undefined);
 });
 
 test("mcp_grants keep the pane's exact tools and prices across a wake and reject a damaged or non-pane launch", () => {

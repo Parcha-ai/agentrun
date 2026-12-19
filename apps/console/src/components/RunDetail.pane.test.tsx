@@ -32,7 +32,7 @@ describe("RunDetail, a pane run's messages", () => {
   });
 
   it("keeps an older server's retired pane read-only without offering a removed command", () => {
-    const run = { ...pane("idle"), pane: "pi" as Run["pane"] };
+    const run = { ...pane("idle"), pane: "pi" };
     for (const tab of ["timeline", "report"] as const) {
       const shown = page(run, [], tab);
       expect(shown).toContain("no longer supported");
@@ -109,7 +109,7 @@ describe("RunDetail, a pane run with steps on its timeline", () => {
 // The Files tab of a pane run reads where its files are when it opens: never on another tab. A folder found is kept for the
 // page (not read again on coming back); none found yet (the pane had written nothing) is read again the next time.
 describe("a pane run's Files tab", () => {
-  const mount = async (answers: (string | null)[]) => {
+  const mount = async (answers: (string | null)[], run: Run = pane("idle")) => {
     const { act } = await import("react");
     const { createRoot } = await import("react-dom/client");
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -117,7 +117,7 @@ describe("a pane run's Files tab", () => {
     const readPaneFolder = async () => answers[Math.min(reads++, answers.length - 1)]!;
     const host = document.body.appendChild(document.createElement("div"));
     const root = createRoot(host);
-    await act(async () => root.render(createElement(RunDetail, { run: pane("idle"), agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: {}, onMessage: () => {}, tab: "timeline", readPaneFolder } as never)));
+    await act(async () => root.render(createElement(RunDetail, { run, agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: {}, onMessage: () => {}, tab: "timeline", readPaneFolder } as never)));
     const settle = () => act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
     await settle();
     const tabNamed = (name: string) => [...host.querySelectorAll("button, [role=tab]")].find((b) => b.textContent!.trim().toLowerCase().startsWith(name)) as HTMLElement;
@@ -135,6 +135,15 @@ describe("a pane run's Files tab", () => {
     await page.open("timeline");
     await page.open("files");
     expect([page.reads(), page.says().includes(COMMAND)]).toEqual([1, true]);
+    page.done();
+  });
+
+  it("still locates a retired pane's files in its agent's folder without offering an attach command", async () => {
+    const page = await mount(["agents/pane-agent-2/workspace"], { ...pane("idle"), pane: "agy" });
+    await page.open("files");
+    expect(page.reads()).toBe(1);
+    expect(page.says()).toContain(COMMAND);
+    expect(page.says()).not.toContain("attach with");
     page.done();
   });
 

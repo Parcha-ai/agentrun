@@ -5742,7 +5742,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Run: {
     completed_turn: { type: "string", description: "Opaque identity of this completed turn for follow_up_after.", "x-agentrun-serve": "durablefollowup/1" },
     existing: { const: true, description: "EXPERIMENTAL, on POST /agents/{agent_id}/runs' 200 alone: a pane start found the agent's live pane, and this is it (nothing was started). Absent on every other answer.", "x-agentrun-serve": "pane/2" },
-    pane: { type: "string", enum: ["codex"], description: "EXPERIMENTAL: the CLI a pane run is a live session of (its start's `pane`). A pane takes its messages in that CLI, attached with `agentrun codex --run <run id>`: POST /runs/{run_id}/messages refuses them (409 not_continuable). Absent on every other run.", "x-agentrun-serve": "pane/3" },
+    pane: { type: "string", description: "EXPERIMENTAL: the CLI named at pane start. Saved runs keep the original name even when that CLI is no longer supported. For a live Codex pane, attach with `agentrun codex --run <run id>`. POST /runs/{run_id}/messages refuses pane messages (409 not_continuable). Absent on every other run.", "x-agentrun-serve": "pane/4" },
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,
     native: NATIVE_RUN,

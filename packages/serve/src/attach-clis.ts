@@ -36,7 +36,7 @@ export const AGY_CLI: AttachCli = "agy";
  *  claude-agent's, and Codex's and pi's are their harnesses'. */
 export const PANE_HARNESS: Readonly<Record<AttachCli, string>> = { [CODEX_CLI]: codexFacts.id, [PI_CLI]: PI_CLI, [CLAUDE_CLI]: CLAUDE_HARNESS, [AGY_CLI]: AGY_CLI } as Record<AttachCli, string>;
 /** The harness a pane of `cli` runs (PANE_HARNESS). */
-export const paneHarnessOf = (cli: AttachCli): string => PANE_HARNESS[cli];
+export const paneHarnessOf = (cli: string): string => PANE_HARNESS[requireAttachCli(cli)];
 
 /** The revision a pane's launch model is resolved on (model.ts runModelRef, once, at its start). A Codex pane on an agent
  *  of another harness whose revision names no model takes Codex's own default, as a codex agent's would (AGENT_MODEL_CODEX,
@@ -49,6 +49,13 @@ export function paneModelRevision<R extends Revision>(revision: R, pane: string 
 
 /** The CLIs a pane runs. */
 export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI];
+
+/** An older run can still be viewed after its CLI is retired, but cannot be started again. */
+export function requireAttachCli(cli: string): AttachCli {
+  const supported = ATTACH_CLIS.find((name) => name === cli);
+  if (!supported) throw new Error("This pane kind is no longer supported. Start a regular run instead.");
+  return supported;
+}
 
 /** Each CLI as a person says it, and the command on their machine that attaches to its pane. */
 export const PANE_CLI_WORDS = {

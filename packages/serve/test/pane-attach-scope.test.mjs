@@ -14,7 +14,7 @@ import { serve, withEnv } from "./support.mjs";
 const token = () => randomBytes(32).toString("base64url");
 const team = "org:team.one";
 
-async function setup(t, { apiOnly = true, runWorkspace } = {}) {
+async function setup(t, { apiOnly = true, runWorkspace, pane = "codex" } = {}) {
   const key = randomBytes(32);
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_SEAL_KEY: key.toString("base64") });
   const scoped = token(), admin = token();
@@ -25,15 +25,15 @@ async function setup(t, { apiOnly = true, runWorkspace } = {}) {
     openStore: async (options) => (serverStore = await openStore(options)),
   });
   await store.agents.create({ id: "agent", name: "Example", workspace: team }, { id: "rev", kind: "agentic", body: { instructions: "Answer." } });
-  await store.runs.create({ id: "desk", agentId: "agent", revisionId: "rev", workspace: runWorkspace, pane: true }, { body: { pane: "codex" } });
+  await store.runs.create({ id: "desk", agentId: "agent", revisionId: "rev", workspace: runWorkspace, pane: true }, { body: { pane } });
   const claim = await store.claim("desk", "runner", { leaseMs: 60_000 });
 
-  async function handOver(held = claim, cli = "codex") {
+  async function handOver(held = claim) {
     const session = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await once(session, "listening");
     t.after(() => session.close());
     session.on("connection", (peer) => peer.on("message", (bytes) => peer.send(bytes)));
-    assert.equal(await putAgentAttach(store, key, held, { cli, port: session.address().port, token: token() }), true);
+    assert.equal(await putAgentAttach(store, key, held, { cli: "codex", port: session.address().port, token: token() }), true);
     return session;
   }
 
@@ -136,7 +136,7 @@ test("a scoped attach requires both a workspace and a pane launch on the run", a
 test("only the matching CLI wakes a parked pane in the workspace", async (t) => {
   const { store, claim, handOver, dial } = await setup(t);
   await store.release(claim, { state: "parked" });
-  assert.equal((await refusal(dial(team, { cli: "pi" }))).status, 403);
+  for (const cli of ["pi", "claude", "agy"]) assert.equal((await refusal(dial(team, { cli }))).status, 404, cli);
   assert.deepEqual(await store.runs.claimable(), []);
   const runner = async () => {
     for (const end = Date.now() + 5_000; Date.now() < end; await delay(25)) {
@@ -148,10 +148,10 @@ test("only the matching CLI wakes a parked pane in the workspace", async (t) => 
   await Promise.all([probe(dial(team)), runner()]);
 });
 
-test("a live handover for another CLI cannot override the launch's pane kind", async (t) => {
-  const { handOver, dial, claim } = await setup(t);
-  await handOver(claim, "pi");
-  assert.equal((await refusal(dial(team, { cli: "pi" }))).status, 403);
+test("a live Codex handover cannot override a saved launch for a retired CLI", async (t) => {
+  const { handOver, dial } = await setup(t, { pane: "pi" });
+  await handOver();
+  assert.equal((await refusal(dial(team))).status, 403);
 });
 
 test("each reconnect after a successful probe checks the token and workspace again", async (t) => {

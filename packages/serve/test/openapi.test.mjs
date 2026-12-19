@@ -643,6 +643,13 @@ test("capabilities(), the exported helper, gives a document that passes the publ
   assert.notDeepEqual(schemaProblems(doc, shape, { ...caps, harnesses: caps.harnesses.map(({ models, ...offer }) => offer) }), [], "a harness without its models is refused too");
 });
 
+test("only Codex panes can start, but a saved run can name a retired pane", async (t) => {
+  const { doc } = await served(t);
+  const { RunCreate, RunCreateInline, Run } = doc.components.schemas;
+  for (const start of [RunCreate, RunCreateInline]) assert.deepEqual(start.properties.pane.enum, ["codex"]);
+  for (const pane of ["codex", "pi", "claude", "agy"]) assert.deepEqual(schemaProblems(doc, Run.properties.pane, pane), [], pane);
+});
+
 test("the decision providers' widening is its own addition, decisions/5 (parallel, then its route, then its models, then closed), and info lists it", async (t) => {
   const { doc } = await served(t);
   const decisions = doc.components.schemas.Capabilities.properties.workflows.properties.decisions;

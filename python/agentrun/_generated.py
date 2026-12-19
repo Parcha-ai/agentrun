@@ -7851,7 +7851,7 @@ class Run(_RunRequired, total=False):
     effort: Effort
     completed_turn: str
     existing: Literal[True]
-    pane: Literal["codex"]
+    pane: str
     sdk: RunSdk | RunSdk2
     cli_learning: RunCliLearning
     native: RunNative
