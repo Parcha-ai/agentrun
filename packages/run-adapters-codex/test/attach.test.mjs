@@ -765,6 +765,91 @@ test("a turn the hub or the door refuses subscribes no one: a client whose stale
   h.attached.close();
 });
 
+/** The hub alone, its turns begun, streamed and ended when the test says; `join(door)` a client on its own door. A door
+ *  `taking(ms)` queues a message after `ms` and its turn then runs whole; `refusing(ms)` refuses it after `ms`. */
+function turnHub() {
+  const hub = new CodexAttachHub({ wake: () => {} });
+  hub.link({ init: {}, threadId: 'run-thread', request: async () => ({ thread: { id: 'run-thread' } }) });
+  let n = 0;
+  const begin = () => {
+    const id = `turn-${++n}`;
+    hub.notify({ method: 'turn/started', params: { turn: { id } } });
+    return id;
+  };
+  const item = (id) => hub.notify({ method: 'item/agentMessage/delta', params: { turn: { id }, delta: 'x' } });
+  const end = (id) => hub.notify({ method: 'turn/completed', params: { turn: { id } } });
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const taking = (ms = 0) => ({ submit: async (_text, clientId) => { await pause(ms); setTimeout(() => { hub.started(clientId, { turn: { id: `turn-${n + 1}` } }); const id = begin(); item(id); end(id); }, 0); }, interrupt: async () => {} });
+  const refusing = (ms = 0) => ({ submit: async () => { await pause(ms); throw new Error('a viewer: no turns'); }, interrupt: async () => {} });
+  const join = (door) => {
+    const c = { got: [] };
+    c.attached = hub.join({ send: (m) => c.got.push(m) }, door);
+    return c;
+  };
+  const heard = (c) => c.got.filter((m) => m.method).map((m) => m.method);
+  return { hub, begin, item, end, pause, taking, refusing, join, heard };
+}
+const said = (text) => ({ input: [{ type: 'text', text }] });
+
+test("a steer the door refuses while a turn runs subscribes no one: its client hears neither the rest of that turn nor a later one", async () => {
+  const h = turnHub();
+  const other = h.join(h.taking());
+  const viewer = h.join(h.refusing());
+  const running = h.begin();
+  viewer.attached.receive({ id: 1, method: 'turn/steer', params: { ...said('steer'), expectedTurnId: running } });
+  await h.pause(20);
+  assert.equal(viewer.got.find((m) => m.id === 1)?.error?.message, 'agentrun: a viewer: no turns');
+  h.item(running);
+  h.end(running);
+  other.attached.receive({ id: 1, method: 'turn/start', params: said('theirs') });
+  await h.pause(50);
+  assert.ok(h.heard(other).includes('turn/completed'), 'the other client hears its turn');
+  assert.deepEqual(h.heard(viewer), [], 'a client whose steer was refused was subscribed');
+});
+
+test("a steer the door takes subscribes its client for the rest of the running turn", async () => {
+  const h = turnHub();
+  // A steer is the run's next message: the door queues it, and it starts no turn of its own.
+  const steerer = h.join({ submit: async () => {}, interrupt: async () => {} });
+  const running = h.begin();
+  steerer.attached.receive({ id: 1, method: 'turn/steer', params: { ...said('more'), expectedTurnId: running } });
+  await h.pause(20);
+  assert.deepEqual(steerer.got.find((m) => m.id === 1)?.result, { turnId: running });
+  h.item(running);
+  h.end(running);
+  assert.deepEqual(h.heard(steerer), ['item/agentMessage/delta', 'turn/completed']);
+});
+
+test("a client that unsubscribes while the door takes its start is answered, and not subscribed by it", async () => {
+  const h = turnHub();
+  const tui = h.join(h.taking(60));
+  tui.attached.receive({ id: 1, method: 'turn/start', params: said('mine') });
+  await h.pause(10);
+  tui.attached.receive({ id: 2, method: 'thread/unsubscribe', params: {} });
+  await h.pause(150);
+  assert.ok(tui.got.find((m) => m.id === 1)?.result?.turn?.id, 'its start is still answered');
+  const later = h.begin();
+  h.end(later);
+  assert.deepEqual(h.heard(tui), [], 'an unsubscribed client was subscribed by its start');
+});
+
+test("a client that closes while the door takes its start is sent nothing after its close and kept nowhere", async () => {
+  const h = turnHub();
+  const keeper = h.join(h.taking());
+  const tui = h.join(h.taking(60));
+  tui.attached.receive({ id: 1, method: 'turn/start', params: said('mine') });
+  await h.pause(10);
+  tui.attached.close();
+  const closedAt = tui.got.length;
+  await h.pause(150);
+  const later = h.begin();
+  h.end(later);
+  keeper.attached.receive({ id: 1, method: 'turn/start', params: said('kept') });
+  await h.pause(50);
+  assert.deepEqual(tui.got.slice(closedAt), [], 'a closed client was sent something');
+  assert.equal(h.hub.size, 1);
+});
+
 test("a client's turn that comes while an attach's app-server starts, after a stopped turn left a call unstarted, is not that drive's: the call runs once and nothing is left dangling", { timeout: 90_000 }, async (t) => {
   const pidFile = join(tmpdir(), `agentrun-attach-startup-${process.pid}-${Date.now()}`);
   t.after(() => rmSync(pidFile, { force: true }));

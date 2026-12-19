@@ -30,34 +30,57 @@ const say = (n) => ({ type: 'message', role: 'assistant', id: `msg_${n}`, conten
 /** How long the host call runs after the script that started it has ended. */
 const WRITE_MS = 1_500;
 
-test('with attach on, a turn whose script ended before the host call it started is told ended only once that call settles', { skip, timeout: 120_000 }, async (t) => {
-  assert.ok(!problem, problem);
+/** A session with attach on whose first turn's script starts a `write` it does not wait for (it waits on a quick read
+ *  alone) and ends with the write still running, then says done. `write.calls`: its runs; `write.settledAt`: when the
+ *  last one settled. `booked`: each model request's booking; `requests()`: the model requests made. */
+async function unawaitedWrite(t) {
   let n = 0;
-  // The script starts the write, waits on a quick read alone, and ends with the write still running.
   const script = "tools.write({ q: 'w' }); await tools.read({ q: 'r' }); text('started');";
   const fetch = async () => {
     n += 1;
     const items = n === 1 ? [{ type: 'custom_tool_call', name: 'exec', input: script, call_id: 'call_exec_1' }] : [say(n)];
     return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
-  const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, attach: { graceMs: 100 } });
-  let begun;
-  let settledAt;
-  const write = { name: 'write', description: 'Write a thing.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'never', call: async () => {
-    begun = Date.now();
+  const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, price: (_model, u) => (u.input + u.output) / 1e6, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, attach: { graceMs: 100 } });
+  const write = { name: 'write', description: 'Write a thing.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'never', calls: 0, settledAt: undefined, call: async () => {
+    write.calls += 1;
     await new Promise((resolve) => setTimeout(resolve, WRITE_MS));
-    settledAt = Date.now();
-    return { text: 'written' };
+    write.settledAt = Date.now();
+    return { text: 'written-once' };
   } };
   const read = { name: 'read', description: 'Read a thing.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async () => ({ text: 'read' }) };
   const spec = { key: 's1', label: 'root', system: [], tools: [write, read], context: 'fresh' };
   const store = memorySessionStore();
-  const a = await adapter.open(spec, { writer: await store.open('s1'), models: MODELS, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
+  const booked = [];
+  const events = [];
+  const models = { beforeRequest: async () => {}, afterRequest: async (usage) => void booked.push(usage.usd) };
+  const a = await adapter.open(spec, { writer: await store.open('s1'), models, signal: new AbortController().signal, onEvent: (e) => events.push(e), gate: async () => 'allow' });
   t.after(() => a.close());
-  await a.send('Write a thing, do not wait.');
-  const end = await a.turnEnd();
+  return { a, store, write, booked, events, requests: () => n };
+}
+
+test('with attach on, a turn whose script ended before the host call it started is told ended only once that call settles', { skip, timeout: 120_000 }, async (t) => {
+  assert.ok(!problem, problem);
+  const s = await unawaitedWrite(t);
+  await s.a.send('Write a thing, do not wait.');
+  const end = await s.a.turnEnd();
   const endedAt = Date.now();
   assert.equal(end.status, 'completed', JSON.stringify(end));
-  assert.ok(begun !== undefined, 'the script started the write');
+  assert.ok(s.write.calls > 0, 'the script started the write');
+  const { settledAt } = s.write;
   assert.ok(settledAt !== undefined && settledAt <= endedAt, `the turn was told ended ${settledAt === undefined ? 'with the write still running' : `${settledAt - endedAt} ms before the write settled`}`);
+});
+
+test('with attach on, a host call that settles after its script ended runs once, its outcome is recorded once, and each model request is booked once', { skip, timeout: 120_000 }, async (t) => {
+  assert.ok(!problem, problem);
+  const s = await unawaitedWrite(t);
+  await s.a.send('Write a thing, do not wait.');
+  assert.equal((await s.a.turnEnd()).status, 'completed');
+  // Past the call's own time: nothing runs it again.
+  await new Promise((resolve) => setTimeout(resolve, WRITE_MS + 500));
+  assert.equal(s.write.calls, 1, 'the call ran once');
+  const carrying = (await s.store.read('s1')).filter((r) => JSON.stringify(r).includes('written-once'));
+  assert.deepEqual(carrying.map((r) => [r.kind, r.data?.status, r.data?.output]), [['kernel.end', 'completed', 'written-once']], "its outcome is in the session's records once, as its step's end");
+  assert.equal(s.booked.length, s.requests(), `${s.booked.length} bookings for ${s.requests()} model requests`);
+  assert.equal(s.events.filter((e) => e.type === 'turn_end').length, 1, 'one turn end');
 });
