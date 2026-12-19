@@ -499,10 +499,19 @@ export function withoutRunnerBookings(entries: readonly EntryLike[], counted: Re
   return out.size ? entries.filter((entry) => !out.has(turnOf(entry))) : entries;
 }
 
+/** What the host ledger tells the cap's read beside it (besideHostSpend): `booked`, the host booking ids it holds a
+ *  charge or a hold under (runner-ledger.ts hostBooked). */
+export interface BesideHost {
+  readonly booked: ReadonlySet<string>;
+}
+
 /** The rest of the run beside the host ledger. A delegated paid tool is already held there, as is
  *  Jev itself (including the request the kernel may have just opened). Count all other child work
- *  with the kernel cap reader, including the holds on outstanding model requests. */
-export function besideHostSpend(entries: readonly EntryLike[], absorbed: ReadonlySet<string>, rateOf?: RateOf, byMicros?: Map<string, number>) {
+ *  with the kernel cap reader, including the holds on outstanding model requests. A paid tool is
+ *  left out only by a ledger id the host booked and holds a charge under (`host.booked`); one with any
+ *  other id, or none, is counted here. `byMicros`, when given, gathers what is counted here by the provider that charged it
+ *  (bookedCapSpend). */
+export function besideHostSpend(entries: readonly EntryLike[], absorbed: ReadonlySet<string>, rateOf: RateOf | undefined, host: BesideHost, byMicros?: Map<string, number>) {
   const sessions = sessionConversations(entries);
   const paid = sessions.get(TOOL_SESSION), decisions = sessions.get(DECISION_SESSION);
   const omit = new Set<string>();
@@ -510,7 +519,7 @@ export function besideHostSpend(entries: readonly EntryLike[], absorbed: Readonl
     if (entry.kind !== RUNNER_RECORDS.request) continue;
     const data = entry.data as { charged_by?: string; ledgerId?: string };
     const id = Number(entry.conversationId);
-    if ((id === paid && data.ledgerId) || (data.charged_by && (absorbed.has(data.charged_by) ||
+    if ((id === paid && data.ledgerId !== undefined && host.booked.has(data.ledgerId)) || (data.charged_by && (absorbed.has(data.charged_by) ||
         (data.charged_by === "typesafe" && (id === paid || id === decisions))))) omit.add(turnOf(entry));
   }
   return bookedCapSpend(entries.filter(e => !omit.has(turnOf(e))), rateOf, byMicros);
