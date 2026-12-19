@@ -29,7 +29,8 @@ import { cpu, evidence } from "./turn-evidence.mjs";
 import { JEV_INPUT_USD, DECISION_IMAGE_TOKENS, jevHoldUsd } from "../dist/decision-cap.js";
 
 const ask = { label: "ask", kind: "judge", state: { doc: "a".repeat(500) }, questions: { ok: { type: "noul", instructions: "Is this valid?" } } };
-const hold = Math.ceil(Buffer.byteLength(JSON.stringify({ state: ask.state, questions: ask.questions })) * JEV_INPUT_USD * 1e6);
+const capHold = Buffer.byteLength(JSON.stringify({ state: ask.state, questions: ask.questions })) * JEV_INPUT_USD;
+const hold = Math.ceil(capHold * 1e6);
 const moduleAt = name => JSON.stringify(new URL("../dist/" + name + ".js", import.meta.url).href);
 
 async function fixture(t, { ceiling, turnRoom, turnRates = { "*": 1 }, live = false, route = "operator_gateway", absorbed = false, cap = 1, limits, plane, toolSettings, runTools, tools = ["web_fetch"], gateway } = {}) {
@@ -2091,10 +2092,36 @@ test("a stopped operator decision with a final price charges only the operator",
   assert.deepEqual(operator.local?.map(r => [r.usd, r.operatorUsd]), [[0, 0.03]]);
 });
 
-for (const [basis, price, expected] of [["reported", 0.03, 0.03], ["estimate", 0.03, null], ["reported", Infinity, null]]) {
-  test(`a sent run-paid decision settles only a finite reported price (${basis} ${price})`, async t => {
+for (const [basis, price, expected] of [
+  ["reported", 0.03, 0.03], ["reported", 0, 0],
+  ["reported", -0.01, null], ["reported", NaN, null], ["reported", Infinity, null],
+  ["reported", "0.03", null], ["estimate", 0.03, null], ["unknown", 0.03, null],
+]) {
+  test(`a sent run-paid decision settles only a finite nonnegative reported price (${basis} ${typeof price} ${price})`, async t => {
     const charge = { costBasis: basis, costUsd: price };
-    const { turns } = await localDecisions(t, { list: "", failure: "http", charge });
+    const { turns, decisions } = await localDecisions(t, { list: "", failure: "http", charge });
     assert.deepEqual(turns, [expected]);
+    if (expected === null) assert.ok(Math.abs(decisions.spentUsd() - capHold) < 1e-12);
+    else assert.equal(decisions.spentUsd(), expected);
   });
 }
+
+test("a rate-limited decision stays unbilled even with a reported price", async t => {
+  const charge = { costBasis: "reported", costUsd: 0.03 };
+  const { turns, decisions } = await localDecisions(t, { list: "", failure: "rate_limited", charge });
+  assert.deepEqual(turns, [0]);
+  assert.equal(decisions.spentUsd(), 0);
+});
+
+test("a run-paid failure books the same price above the hold as a successful decision", async t => {
+  const charge = { costBasis: "reported", costUsd: 0.03 };
+  const options = { list: "", capUsd: 2 * hold / 1e6, gateway: { cost: charge.costUsd } };
+  assert.ok(charge.costUsd > options.capUsd);
+  const success = await localDecisions(t, options);
+  const failed = await localDecisions(t, { ...options, failure: "aborted", charge });
+  assert.deepEqual(success.turns, [0.03]);
+  assert.equal(success.decisions.spentUsd(), 0.03);
+  assert.deepEqual(failed.turns, success.turns);
+  assert.equal(failed.decisions.spentUsd(), success.decisions.spentUsd());
+  assert.equal(failed.operator.spent, 30000);
+});
