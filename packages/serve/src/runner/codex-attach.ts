@@ -31,6 +31,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { startUpstream } from "./codex-upstream.js";
 import type { CallOptions, ComputerClient } from "@parcha/agentrun-computer";
 import type { codexPolicy as CodexPolicy } from "@parcha/agentrun-harness-codex";
+import { excludedName, SHELL_ENVIRONMENT_POLICY } from "@parcha/agentrun-harness-codex/facts";
 import { ProxyRefusal, type ModelProxyHooks, type ProviderPolicy, type ProxyRequestContext } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
@@ -487,6 +488,16 @@ const bareModel = (model: string) => model.slice(model.lastIndexOf("/") + 1);
  *  session's config. A TUI may turn a feature off for a thread, never on (codex-front-methods.ts). */
 export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation", "daemon_auto_start", "skill_mcp_dependency_install", "workspace_dependencies"];
 
+/** The variable app-server reads the model proxy's key from (the provider's `env_key`). */
+export const PANE_MODEL_KEY_ENV = "AGENTRUN_SESSION_MODEL_KEY";
+
+/** The `exclude` of the session's shell_environment_policy: the headless harness's patterns (run-adapters-codex
+ *  config.ts), then each of the session's own credential names they miss (`names`: the model proxy's key, the pane MCP
+ *  server's token), by name. */
+export function paneShellExclude(names: readonly string[]): string[] {
+  return [...new Set([...SHELL_ENVIRONMENT_POLICY.exclude, ...names.filter((name) => !excludedName(name))])];
+}
+
 /** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
  *  `keyEnv`), and the box as its sandbox and trusted folder. `openEgress`: the run's computer has open egress, so nothing
  *  in the box's folder, which callers who may not drive the pane can write (the workspace disk's file routes), is read
@@ -517,6 +528,16 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     "",
     "[analytics]",
     "enabled = false",
+    "",
+    // The environment of each command the model runs, as the headless harness's config sets it: the core variables
+    // (PATH, HOME, USER, ...) alone, less every name the patterns exclude. app-server holds the model proxy's key and the
+    // pane MCP server's token in its own environment, where its provider (env_key) and MCP client (bearer_token_env_var)
+    // read them; Codex builds a command's environment from that one by this policy, and exec-server applies it again to
+    // the box's environment, so neither name reaches a command. The variables Codex adds and the keys a command is
+    // granted (codex-secrets.ts) are set over it.
+    "[shell_environment_policy]",
+    `inherit = ${toml(SHELL_ENVIRONMENT_POLICY.inherit)}`,
+    `exclude = [${paneShellExclude([opts.keyEnv, ...(opts.mcp ? [opts.mcp.tokenEnv] : [])]).map(toml).join(", ")}]`,
     "",
     // Sub-agents, as the run's setting says (subagents-setting.ts). On: every thread is this app-server's, on the run's one
     // model proxy (booked on its ledger, under its cap) and the box's one exec-server (environments.toml has no local
@@ -833,7 +854,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     // claim's), its threads (sessions/) as the caller left them.
     const home = opts.home;
     await mkdir(home, { recursive: true, mode: 0o700 });
-    const keyEnv = "AGENTRUN_SESSION_MODEL_KEY";
+    const keyEnv = PANE_MODEL_KEY_ENV;
     await writeFile(join(home, "config.toml"), setup.config(proxy.url, keyEnv), { mode: 0o600 });
     const environmentFile = join(home, "environments.toml");
     if (!opts.paneSlot) stops.push(() => rm(environmentFile, { force: true }));

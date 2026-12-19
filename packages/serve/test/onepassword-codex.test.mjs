@@ -24,8 +24,10 @@ import { VaultLease } from "../dist/onepassword/lease.js";
 import { LATE, paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { SECRET_USAGE } from "../dist/onepassword/secret-command.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
+import { parse as parseToml } from "smol-toml";
 
-const { bridgeConnection, runnerCodex } = await import("../dist/runner/codex-attach.js");
+const { bridgeConnection, PANE_MODEL_KEY_ENV, runnerCodex, sessionConfig } = await import("../dist/runner/codex-attach.js");
+const { PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { secretRun } = await import("../dist/onepassword/codex-secrets.js");
 
@@ -70,8 +72,9 @@ async function paneKeys(t, grants = GRANTS, { readMs = () => 0 } = {}) {
 }
 
 /** A sandbox's computer client whose processes run here: process.start, write, read and signal as the protocol has them.
- *  `written`: every byte written to a process's stdin (the frames the relay sent exec-server). */
-function localClient() {
+ *  `written`: every byte written to a process's stdin (the frames the relay sent exec-server). `env`: variables each
+ *  process starts with besides PATH and HOME. */
+function localClient(env = {}) {
   const procs = new Map();
   const written = [];
   let next = 0;
@@ -79,7 +82,7 @@ function localClient() {
     async call(method, params) {
       if (method === "process.start") {
         const id = `x${++next}`;
-        const child = spawn(params.argv[0], params.argv.slice(1), { stdio: ["pipe", "pipe", "ignore"], env: { PATH: process.env.PATH, HOME: tmpdir() } });
+        const child = spawn(params.argv[0], params.argv.slice(1), { stdio: ["pipe", "pipe", "ignore"], env: { PATH: process.env.PATH, HOME: tmpdir(), ...env } });
         const p = { child, out: Buffer.alloc(0), exited: false, waiters: [] };
         const wake = () => p.waiters.splice(0).forEach((w) => w());
         child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, d])), wake()));
@@ -107,7 +110,8 @@ const fakeSocket = () => Object.assign(new EventEmitter(), { readyState: 1, OPEN
 
 /** Codex's process/start for a shell command, as app-server 0.172 sends it (its exec_command): the command under
  *  `/bin/bash -lc`, its folder a file URI, the environment Codex adds and its policy for the rest. */
-const startFrame = (id, processId, command, folder, shell = ["/bin/bash", "-lc"]) => ({
+const CODEX_DEFAULT_POLICY = { inherit: "all", ignoreDefaultExcludes: true, exclude: ["CODEX_VERSION"], set: {}, includeOnly: [] };
+const startFrame = (id, processId, command, folder, shell = ["/bin/bash", "-lc"], envPolicy = CODEX_DEFAULT_POLICY) => ({
   id,
   method: "process/start",
   params: {
@@ -116,7 +120,7 @@ const startFrame = (id, processId, command, folder, shell = ["/bin/bash", "-lc"]
     argv: [...shell, command],
     cwd: pathToFileURL(folder).href,
     env: { TERM: "dumb", CODEX_CI: "1", PAGER: "cat" },
-    envPolicy: { inherit: "all", ignoreDefaultExcludes: true, exclude: ["CODEX_VERSION"], set: {}, includeOnly: [] },
+    envPolicy,
     tty: false,
     pipeStdin: false,
     arg0: null,
@@ -127,11 +131,12 @@ const startFrame = (id, processId, command, folder, shell = ["/bin/bash", "-lc"]
 });
 
 /** Codex's environment connection, relayed to the pinned exec-server: `run(command)` starts one command as Codex does and
- *  answers what reached Codex of it (its output, as Codex's client joins it, and its exit). */
-async function relayed(t, secrets, github) {
+ *  answers what reached Codex of it (its output, as Codex's client joins it, and its exit). `boxEnv`: exec-server's own
+ *  environment besides PATH and HOME. */
+async function relayed(t, secrets, github, boxEnv) {
   const binary = await codexBinary();
   const folder = scratch(t);
-  const client = localClient();
+  const client = localClient(boxEnv);
   const ws = fakeSocket();
   t.after(() => (ws.close(), client.stop()));
   bridgeConnection(ws, { get: async () => ({ client, codex: binary }), drop: async () => {} }, new Set(), { underClaim: (operation) => operation(), clock: activityClock(), ...(secrets ? { secrets } : {}), ...(github ? { github } : {}) });
@@ -148,9 +153,9 @@ async function relayed(t, secrets, github) {
   send({ id: ++id, method: "initialize", params: { clientName: "codex-test" } });
   await until((m) => m.id === id && m.result, "initialize");
   send({ method: "initialized" });
-  const run = async (command, shell) => {
+  const run = async (command, shell, envPolicy) => {
     const processId = `proc-${++id}`;
-    send(startFrame(id, processId, command, folder, shell));
+    send(startFrame(id, processId, command, folder, shell, envPolicy));
     await until((m) => m.method === "process/closed" && m.params.processId === processId, `${command}'s end`);
     const mine = frames().filter((m) => m.params?.processId === processId);
     const output = Buffer.concat(mine.filter((m) => m.method === "process/output").sort((a, b) => a.params.seq - b.params.seq).map((m) => Buffer.from(m.params.chunk, "base64"))).toString("utf8");
@@ -256,6 +261,28 @@ test("a Codex pane on a runner with no keys: a command that asks is refused, say
   assert.equal(existsSync(join(codex.folder, "ran")), false);
   writeFileSync(join(codex.folder, "plain.txt"), "nothing to cut here\n");
   assert.equal((await codex.run("cat plain.txt")).output, "nothing to cut here\n");
+});
+
+// app-server holds the model proxy's key and the pane MCP server's token in its environment. Codex builds a command's
+// environment from that one by the session config's shell_environment_policy, and exec-server applies the same policy
+// to its own: here the pinned exec-server holds both names, as app-server does, and applies the policy the pane writes.
+test("a command the Codex pane's model runs gets neither the model proxy's key nor the pane MCP server's token: the session config's shell_environment_policy, applied by the pinned exec-server", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const held = { [PANE_MODEL_KEY_ENV]: `key-${randomUUID()}`, [PANE_MCP_TOKEN_ENV]: `token-${randomUUID()}` };
+  const written = parseToml(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://proxy.test", keyEnv: PANE_MODEL_KEY_ENV, mcp: { name: "agentrun", url: "http://loopback.test:4321/mcp", tokenEnv: PANE_MCP_TOKEN_ENV } })).shell_environment_policy ?? {};
+  // As app-server sends a config's policy to exec-server (exec_env_policy_from_shell_policy), Codex's default for each
+  // key the file leaves out.
+  const envPolicy = { inherit: written.inherit ?? "all", ignoreDefaultExcludes: written.ignore_default_excludes ?? true, exclude: written.exclude ?? [], set: written.set ?? {}, includeOnly: written.include_only ?? [] };
+  const codex = await relayed(t, undefined, undefined, held);
+  const names = (output) => output.split("\n").filter(Boolean).map((line) => line.slice(0, line.indexOf("=")));
+  // The control: under Codex's own default policy the same command sees both, so the check below can fail.
+  const open = await codex.run("env", undefined, CODEX_DEFAULT_POLICY);
+  assert.deepEqual(Object.keys(held).filter((name) => !names(open.output).includes(name)), [], "Codex's default policy passes both on");
+  const ran = await codex.run("env", undefined, envPolicy);
+  assert.equal(ran.exitCode, 0, ran.output);
+  assert.deepEqual(Object.keys(held).filter((name) => names(ran.output).includes(name)), [], `a held name reached the command: ${names(ran.output).join(", ")}`);
+  for (const value of Object.values(held)) assert.equal(ran.output.includes(value), false, "a held value reached the command");
+  assert.ok(names(ran.output).includes("PATH") && names(ran.output).includes("HOME"), "the core variables reach it");
+  assert.ok(names(ran.output).includes("TERM"), "the variables Codex adds are set over the policy");
 });
 
 test("a Codex pane's key, its token revoked: the next claim's command that asks is refused by name, and nothing runs", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {

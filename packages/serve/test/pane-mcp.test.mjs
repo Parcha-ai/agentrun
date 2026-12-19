@@ -15,7 +15,8 @@ import { git, gitHttp, pullRepo } from "./fixtures/git-http.mjs";
 
 const { startPaneMcp, PANE_MCP_NAME, PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { cloneAgentRepo } = await import("../dist/runner/agent-repo.js");
-const { sessionConfig } = await import("../dist/runner/codex-attach.js");
+const { PANE_MODEL_KEY_ENV, sessionConfig } = await import("../dist/runner/codex-attach.js");
+const { excludedName, SHELL_ENVIRONMENT_POLICY } = await import("@parcha/agentrun-harness-codex/facts");
 const { localWorkspace } = await import("../dist/workspace/local.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
@@ -32,6 +33,28 @@ test("the session's config gives Codex the agentrun MCP server by URL, its beare
   assert.equal(plain.developer_instructions, undefined);
   assert.equal(PANE_MCP_NAME, "agentrun");
   assert.equal(PANE_MCP_TOKEN_ENV, "AGENTRUN_PANE_MCP_TOKEN");
+});
+
+// app-server holds both credentials in its own environment (its provider's env_key, its MCP client's
+// bearer_token_env_var): the policy keeps them out of the environment Codex builds for a command, never out of its own.
+test("the session's config sets the headless harness's shell_environment_policy, the model proxy's key and the pane MCP server's token among the names it excludes", () => {
+  assert.equal(PANE_MODEL_KEY_ENV, "AGENTRUN_SESSION_MODEL_KEY");
+  // A name matches a pattern as Codex matches it: `*` any run of characters, case-insensitive.
+  const excluded = (name, patterns) => patterns.some((p) => new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*")}$`, "i").test(name));
+  for (const mcp of [undefined, { name: PANE_MCP_NAME, url: "http://loopback.test:4321/mcp", tokenEnv: PANE_MCP_TOKEN_ENV }]) {
+    const config = JSON.parse(JSON.stringify(parse(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://proxy.test", keyEnv: PANE_MODEL_KEY_ENV, ...(mcp ? { mcp } : {}) }))));
+    // The harness's own policy, its patterns first, then the one credential name they miss: the key (no TOKEN in it).
+    assert.deepEqual(config.shell_environment_policy, { inherit: SHELL_ENVIRONMENT_POLICY.inherit, exclude: [...SHELL_ENVIRONMENT_POLICY.exclude, PANE_MODEL_KEY_ENV] }, `the pane's policy${mcp ? " with its MCP server" : ""}`);
+    assert.equal(config.shell_environment_policy.inherit, "core", "a command starts from the core variables alone");
+    for (const name of [PANE_MODEL_KEY_ENV, PANE_MCP_TOKEN_ENV]) assert.ok(excluded(name, config.shell_environment_policy.exclude), `${name} is excluded`);
+    assert.equal(config.model_providers.agentrun.env_key, PANE_MODEL_KEY_ENV, "app-server's provider still reads the key from its own environment");
+    if (mcp) assert.equal(config.mcp_servers.agentrun.bearer_token_env_var, PANE_MCP_TOKEN_ENV, "and its MCP client the token");
+  }
+  assert.equal(excludedName(PANE_MODEL_KEY_ENV), false, "the harness's patterns miss the key, so the pane names it");
+  assert.equal(excludedName(PANE_MCP_TOKEN_ENV), true, "*TOKEN* covers the token");
+  // A credential name the patterns cover is not named twice.
+  const covered = parse(sessionConfig({ model: "m", proxyUrl: "http://x", keyEnv: "HARNESS_KEY", mcp: { name: "agentrun", url: "http://x/mcp", tokenEnv: "X_TOKEN" } }));
+  assert.deepEqual(covered.shell_environment_policy.exclude, [...SHELL_ENVIRONMENT_POLICY.exclude]);
 });
 
 async function scratch(t) {
