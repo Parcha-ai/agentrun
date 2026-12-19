@@ -240,7 +240,6 @@ export class CodexAttachHub implements AttachPoint {
         if (!open || typeof message?.method !== 'string' || message.id === undefined) return;
         const id = message.id;
         const method = message.method;
-        if (method === 'turn/start' || method === 'turn/steer') this.subscribed.add(client);
         if (method === 'thread/unsubscribe') {
           this.subscribed.delete(client);
           this.resuming.delete(client);
@@ -269,7 +268,12 @@ export class CodexAttachHub implements AttachPoint {
           for (const one of resume.kept) this.deliver(client, one);
           this.subscribed.add(client);
         };
-        void this.answer(method, message.params, door, own).then(
+        // A turn the door took: its client hears it (a closed one, or one that unsubscribed since, nothing). One refused
+        // subscribes no one.
+        const took = () => {
+          if (open && (this.unsubscribes.get(client) ?? 0) === asOf) this.subscribed.add(client);
+        };
+        void this.answer(method, message.params, door, own, took).then(
           (result) => {
             if (open) this.deliver(client, { id, result });
             settled(method === 'thread/resume' && (this.unsubscribes.get(client) ?? 0) === asOf);
@@ -314,7 +318,7 @@ export class CodexAttachHub implements AttachPoint {
     }
   }
 
-  private async answer(method: string, raw: unknown, door: AttachDoor, own: Set<string>): Promise<unknown> {
+  private async answer(method: string, raw: unknown, door: AttachDoor, own: Set<string>, took: () => void): Promise<unknown> {
     const params = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
     switch (method) {
       case 'thread/start':
@@ -332,6 +336,7 @@ export class CodexAttachHub implements AttachPoint {
           if (this.turnId === undefined || (typeof expected === 'string' && expected !== this.turnId)) throw new Refused(INVALID_REQUEST, NOT_RUNNING);
           // Steered or not, it is the run's next message: answered once queued, with the turn the client named.
           await door.submit(text, id);
+          took();
           return { turnId: typeof params.expectedTurnId === 'string' ? params.expectedTurnId : null };
         }
         const started = new Promise<unknown>((resolve) => this.starts.set(id, resolve));
@@ -342,6 +347,7 @@ export class CodexAttachHub implements AttachPoint {
           this.starts.delete(id);
           throw error;
         }
+        took();
         const answer = await started;
         own.delete(id);
         if (answer === undefined) throw new Refused(INVALID_REQUEST, 'agentrun: no start was seen for this turn (it failed, was stopped, or its answer was lost): read the thread for what ran');

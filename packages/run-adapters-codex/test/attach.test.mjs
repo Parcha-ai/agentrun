@@ -673,7 +673,7 @@ test("a client on the thread that resumes again and closes before that answer ge
 
 /** A session whose first claim's turn the gate parked on a `lookup` call before its intent, then let go; its next claim
  *  open with the stopped turn settled. `ran`: the call's runs. `rollout()`: the lines the next Codex resumes from. */
-async function stoppedOnUnstartedCall(t) {
+async function stoppedOnUnstartedCall(t, env = {}) {
   const dir = mkdtempSync(join(ROOT, 'unstarted-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(['call lookup {"q":"x"}']));
@@ -684,7 +684,7 @@ async function stoppedOnUnstartedCall(t) {
     provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
     price: () => 0,
     sessionsDir: join(dir, 'sessions'),
-    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_SCRIPT: file } },
+    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_SCRIPT: file, ...env } },
     attach: { graceMs: 300, linkWaitMs: 20_000 },
   });
   const spec = { key: 'u1', label: 'root', system: [], tools: [lookup], context: 'fresh' };
@@ -710,7 +710,7 @@ async function stoppedOnUnstartedCall(t) {
     const thread = journal.records('codex.thread').at(-1)?.data;
     return thread ? (await journal.read(`rollout:${thread.threadId}`)).map((record) => JSON.parse(record.data)) : [];
   };
-  return { b, ran, rollout };
+  return { b, ran, rollout, dir };
 }
 
 /** The calls in `lines` with no output line, and each call's outputs. */
@@ -744,4 +744,44 @@ test("a stopped turn's unstarted call is settled the same way whether the next t
   assert.deepEqual(b.dangling, []);
   assert.deepEqual(Object.values(b.outputs), Object.values(a.outputs));
   assert.deepEqual(Object.values(a.outputs), [['found']]);
+});
+
+test("a turn the hub or the door refuses subscribes no one: a client whose stale steer or refused start failed hears no other client's turn", async () => {
+  const h = bareHub();
+  const viewer = { got: [] };
+  const refusing = { submit: async () => { throw new Error('a viewer: no turns'); }, interrupt: async () => {} };
+  viewer.attached = h.hub.join({ send: (m) => viewer.got.push(m) }, refusing);
+  // No turn running: a steer is refused before the door. Then a start the door refuses.
+  viewer.attached.receive({ id: 1, method: 'turn/steer', params: { input: [{ type: 'text', text: 'late' }], expectedTurnId: 'gone' } });
+  viewer.attached.receive({ id: 2, method: 'turn/start', params: { input: [{ type: 'text', text: 'mine' }] } });
+  await h.tick();
+  assert.deepEqual(viewer.got.map((m) => m.error?.message ?? 'answered'), [NOT_RUNNING, 'agentrun: a viewer: no turns']);
+  // Another client's turn: the session's notifications go to it alone.
+  h.attached.receive({ id: 1, method: 'turn/start', params: { input: [{ type: 'text', text: 'theirs' }] } });
+  await h.tick();
+  assert.ok(h.got.some((m) => m.method === 'turn/completed'), 'the other client hears its turn');
+  assert.deepEqual(viewer.got.filter((m) => m.method), [], 'a client whose turn was refused was subscribed');
+  viewer.attached.close();
+  h.attached.close();
+});
+
+test("a client's turn that comes while an attach's app-server starts, after a stopped turn left a call unstarted, is not that drive's: the call runs once and nothing is left dangling", { timeout: 90_000 }, async (t) => {
+  const pidFile = join(tmpdir(), `agentrun-attach-startup-${process.pid}-${Date.now()}`);
+  t.after(() => rmSync(pidFile, { force: true }));
+  // Each app-server answers its initialize 1.5 s late: the woken drive has looked at its inbox (empty) and waits on it.
+  const s = await stoppedOnUnstartedCall(t, { FAKE_CODEX_START_MS: '1500', FAKE_CODEX_PID: pidFile });
+  rmSync(pidFile, { force: true });
+  const tui = client(s.b, { submit: (text, id) => s.b.send(text, { id }), interrupt: async () => {} });
+  const read = tui.ask('thread/read', {});
+  // The attach's app-server is up, not yet initialized: the turn comes before the drive's first look at its inbox.
+  await until(() => existsSync(pidFile));
+  const started = await tui.ask('turn/start', { input: [{ type: 'text', text: 'next' }] });
+  assert.ok(started.result?.turn?.id, JSON.stringify(started));
+  assert.equal((await s.b.turnEnd()).status, 'completed');
+  await read;
+  const after = callsIn(await s.rollout());
+  tui.close();
+  assert.deepEqual(s.ran, [{ q: 'x' }], "the stopped turn's call runs once, before the turn");
+  assert.deepEqual(after.dangling, [], 'no call left without its output for the next request');
+  assert.deepEqual(Object.values(after.outputs), [['found']]);
 });

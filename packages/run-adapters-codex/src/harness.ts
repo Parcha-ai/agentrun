@@ -808,6 +808,13 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     // left on it would keep the drive's whole frame (its model proxy and the request it last sent, the rollout's lines)
     // alive for the rest of the session, one more for each turn.
     const unlisten: (() => void)[] = [];
+    /** The app's tools still running (invocation.inflight) settled, or `until` passed. */
+    const inflightSettled = async (until: number): Promise<void> => {
+      if (!invocation.inflight.size) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.allSettled([...invocation.inflight]), new Promise<void>((r) => (timer = setTimeout(r, Math.max(0, until - Date.now()))))]);
+      clearTimeout(timer);
+    };
     try {
       // From here every path out goes through the finally: a throw in the setup below (the Files manifest, the log's
       // thread, the tool bridge) still closes the machine, its model steps and an early start's process.
@@ -1641,7 +1648,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           invocation.notesAcknowledged = true;
         }
         ctx.live({ type: 'idle' });
-        options.onTurnEnd?.();
+        // Told only once the host calls a script left running (it ended before them) have settled: with clients attached
+        // the drive holds on, and the host may end the run on this end, as it did once the drive returned.
+        if (options.onTurnEnd) {
+          await inflightSettled(deadline);
+          options.onTurnEnd();
+        }
         // The Drive as the turn left it, for the Files panel (best effort: bounded by the invocation's time left).
         await driveFiles.snapshot();
       };
@@ -1791,6 +1803,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (await hold()) continue;
           break;
         }
+        // A drive that left a stopped turn's host calls unsettled takes no turn, nor one waiting at its first look: the
+        // turn's own drive settles them first (`callsLeft`).
+        if (callsLeft) break;
         await placeSubmissions(ctx, [s]);
         await turn(s.text ?? '', s.id);
       }
@@ -1817,12 +1832,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // The app's tools still running in the Function (an email confirming) settle first, within the invocation: the next drive reads their real outcome, and no retry runs beside them.
       // A stopped drive's were told to stop (their signal): each gets HOST_CALL_STOP_MS to settle, as a paid call reads back
       // what its provider charged after its stop, so none is booked after the run's end. Past that, it is let go.
-      if (invocation.inflight.size) {
-        const until = ctx.signal.aborted ? Date.now() + HOST_CALL_STOP_MS : deadline;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([Promise.allSettled([...invocation.inflight]), new Promise<void>((r) => (timer = setTimeout(r, Math.max(0, until - Date.now()))))]);
-        clearTimeout(timer);
-      }
+      await inflightSettled(ctx.signal.aborted ? Date.now() + HOST_CALL_STOP_MS : deadline);
       if (held.lost && !ctx.signal.aborted) await journal.flush().catch(() => {});
       // No model step outlives the drive.
       await steps.close();
