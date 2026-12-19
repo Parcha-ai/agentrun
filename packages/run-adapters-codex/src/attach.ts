@@ -74,7 +74,7 @@ export const NEW_RUN = 'agentrun: a new conversation is a new run: start one wit
 /** Methods passed to app-server as asked: they read and change nothing of the session's. */
 const PASS = new Set(['model/list', 'account/read', 'account/rateLimits/read', 'config/read', 'configRequirements/read', 'collaborationMode/list', 'experimentalFeature/list', 'permissionProfile/list', 'mcpServerStatus/list', 'skills/list', 'thread/loaded/list', 'thread/turns/list', 'thread/items/list']);
 /** Every method a client may ask: PASS, and those the hub answers itself. */
-export const CLIENT_METHODS: readonly string[] = ['initialize', 'thread/start', 'thread/fork', 'thread/resume', 'thread/read', 'thread/list', 'turn/start', 'turn/steer', 'turn/interrupt', 'thread/unsubscribe', ...PASS];
+export const CLIENT_METHODS: readonly string[] = ['initialize', 'thread/start', 'thread/fork', 'thread/resume', 'thread/read', 'thread/list', 'turn/start', 'turn/steer', 'turn/interrupt', 'thread/unsubscribe', 'hooks/list', 'plugin/installed', ...PASS];
 
 const METHOD_NOT_FOUND = -32601;
 const INVALID_PARAMS = -32602;
@@ -100,6 +100,10 @@ function textOf(input: unknown): string {
 
 export class CodexAttachHub implements AttachPoint {
   private readonly clients = new Set<AttachClient>();
+  /** Clients on the run's thread (a resume answered, or a turn of theirs): app-server's notifications go to these, as
+   *  app-server sends a connection a thread's notifications only once it has subscribed. A client that joins later is
+   *  not sent what the session's app-server said before (its startup notices, a thread it started for the harness). */
+  private readonly subscribed = new Set<AttachClient>();
   private readonly listeners = new Set<() => void>();
   private live: AttachLink | undefined;
   private linked: { promise: Promise<AttachLink>; resolve: (link: AttachLink) => void };
@@ -162,7 +166,7 @@ export class CodexAttachHub implements AttachPoint {
     const turn = (notification.params as { turn?: { id?: unknown } } | undefined)?.turn?.id;
     if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
     else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
-    for (const client of this.clients) client.send({ method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) });
+    for (const client of this.subscribed) client.send({ method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) });
   }
 
   started(id: string, answer: unknown): void {
@@ -195,8 +199,15 @@ export class CodexAttachHub implements AttachPoint {
       receive: (message) => {
         if (!open || typeof message?.method !== 'string' || message.id === undefined) return;
         const id = message.id;
-        void this.answer(message.method, message.params, door, own).then(
-          (result) => open && client.send({ id, result }),
+        const method = message.method;
+        if (method === 'turn/start' || method === 'turn/steer') this.subscribed.add(client);
+        if (method === 'thread/unsubscribe') this.subscribed.delete(client);
+        void this.answer(method, message.params, door, own).then(
+          (result) => {
+            if (!open) return;
+            if (method === 'thread/resume') this.subscribed.add(client);
+            client.send({ id, result });
+          },
           (error: unknown) => open && client.send({ id, error: errorOf(error) })
         );
       },
@@ -205,6 +216,7 @@ export class CodexAttachHub implements AttachPoint {
         open = false;
         for (const one of own) this.starts.delete(one);
         this.clients.delete(client);
+        this.subscribed.delete(client);
         if (this.clients.size === 0) {
           this.leftAt = Date.now();
           // The grace's end is a change too: a holding drive looks again then.
@@ -267,9 +279,16 @@ export class CodexAttachHub implements AttachPoint {
         await door.interrupt();
         return {};
       }
+      case 'hooks/list':
+        // The run's hooks are the session's, not the client's to review or run: none, for each folder it names. A TUI
+        // holds its prompts until its startup review of these has an answer.
+        return { data: (Array.isArray(params.cwds) ? params.cwds : []).filter((cwd): cwd is string => typeof cwd === 'string').map((cwd) => ({ cwd, hooks: [], warnings: [], errors: [] })) };
+      case 'plugin/installed':
+        // Plugins are the session's too: a client installs none into it.
+        return { marketplaces: [], marketplaceLoadErrors: [] };
       case 'thread/unsubscribe':
         // app-server's subscription is the harness's connection, which every client shares: unsubscribing it would
-        // stop the turn's own notifications. A client that leaves closes its socket.
+        // stop the turn's own notifications. The client is taken off the hub's own list (above) instead.
         return { status: 'unsubscribed' };
     }
     if (method !== 'initialize' && !CLIENT_METHODS.includes(method)) throw new Refused(METHOD_NOT_FOUND, `agentrun: ${method.slice(0, 80)} is not offered to an attached client`);
@@ -278,13 +297,25 @@ export class CodexAttachHub implements AttachPoint {
       case 'initialize':
         return link.init;
       case 'thread/resume':
-        return link.request('thread/resume', { threadId: link.threadId });
+        // The run's thread as the session's app-server holds it: a client's own model, folder, policy or config are not
+        // the run's to change. What it asks of the answer's shape (turns left out, its first page) it keeps.
+        return link.request('thread/resume', {
+          ...(params.excludeTurns === true ? { excludeTurns: true } : {}),
+          ...(params.initialTurnsPage && typeof params.initialTurnsPage === 'object' ? { initialTurnsPage: params.initialTurnsPage } : {}),
+          threadId: link.threadId,
+        });
       case 'thread/read':
         return link.request('thread/read', { ...params, threadId: link.threadId });
       case 'thread/list': {
-        const listed = (await link.request('thread/list', params)) as { data?: unknown } | undefined;
-        const data = Array.isArray(listed?.data) ? listed.data.filter((one) => (one as { id?: unknown })?.id === link.threadId) : [];
-        return { ...(listed ?? {}), data, nextCursor: null };
+        // The run's thread, whatever the client filters on: a TUI's `resume --last` asks app-server's index only, for its
+        // own sources and account, and the harness's thread is in neither. Read from the thread itself. A list of
+        // sub-agents (a thread's children, or sub-agent sources only) is empty: the run's thread is no one's sub-agent, and
+        // a TUI that finds its own thread there takes it for one and stops sending its prompts.
+        const kinds = Array.isArray(params.sourceKinds) ? params.sourceKinds : [];
+        const children = typeof params.parentThreadId === 'string' || typeof params.ancestorThreadId === 'string' || (kinds.length > 0 && kinds.every((kind) => typeof kind === 'string' && kind.startsWith('subAgent')));
+        if (children) return { data: [], readStates: {}, nextCursor: null, backwardsCursor: null };
+        const read = (await link.request('thread/read', { threadId: link.threadId })) as { thread?: unknown } | undefined;
+        return { data: read?.thread ? [read.thread] : [], readStates: {}, nextCursor: null, backwardsCursor: null };
       }
       default:
         return link.request(method, params);

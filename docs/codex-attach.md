@@ -30,13 +30,17 @@ app-server.
    carries. So the harness drives every turn. No turn is "observed": recovery after a crash sees a placed submission
    and an intent for every effect, exactly as for a console turn.
 3. **One run, one thread.** `thread/start` and `thread/fork` are refused ("a new conversation is a new run").
-   `thread/resume` and `thread/read` name the run's thread, whatever id the client sent. `thread/list` answers only that
-   thread, so `codex resume --last` finds it. `turn/interrupt` is the host's interrupt of the run's turn (the console's
-   stop-turn). A short list of read-only methods (models, config, account, skills) passes. Every other method is refused.
-4. **Notifications fan out; requests stay with the harness.** Every app-server notification goes to every attached
-   client, so the TUI streams each turn, whoever sent it. App-server's own requests (dynamic tool calls, approvals) are
-   answered by the harness's existing rules, never by a client. With built-ins on (step 2 below), an approval the rules
-   leave open becomes the run's ask, answerable from any client.
+   `thread/resume` and `thread/read` name the run's thread, whatever id the client sent. `thread/list` answers that
+   thread whatever the client filters on, so `codex resume --last` finds it, and a list of sub-agents is empty (a TUI
+   that finds its own thread among its sub-agents stops sending prompts). `turn/interrupt` is the host's interrupt of
+   the run's turn (the console's stop-turn). `hooks/list` and `plugin/installed` are answered with none, since the
+   run's hooks and plugins are the session's. A short list of read-only methods (models, config, account, skills)
+   passes. Every other method is refused.
+4. **Notifications fan out; requests stay with the harness.** Every app-server notification goes to every client
+   that has resumed the run's thread or started a turn, as app-server sends a connection only the threads it
+   subscribed to, so the TUI streams each turn, whoever sent it. App-server's own requests (dynamic tool calls,
+   approvals) are answered by the harness's existing rules, never by a client. With built-ins on (step 2 below), an
+   approval the rules leave open becomes the run's ask, answerable from any client.
 5. **Hold and attach without a turn.** While a client is attached, a drive whose inbox is empty keeps app-server up and
    waits for the next submission instead of exiting. It lets go when the last client has been gone for a grace period
    (default 30 s), or near the invocation's deadline, after which the hub relinks the next drive. A client that

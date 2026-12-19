@@ -169,9 +169,13 @@ test('one run, one thread: a new or forked conversation is refused, the thread l
   const tui = client(s.session, s.door);
   for (const method of ['thread/start', 'thread/fork']) assert.equal((await tui.ask(method, {})).error.message, NEW_RUN);
   const { result } = await tui.ask('thread/resume', {});
-  const listed = await tui.ask('thread/list', {});
+  // A TUI's `resume --last` filters on app-server's index (its own sources, its account), where the run's thread is not.
+  const listed = await tui.ask('thread/list', { useStateDbOnly: true, sourceKinds: ['cli', 'vscode'], currentAccountOnly: true, limit: 1 });
   assert.deepEqual(listed.result.data.map((x) => x.id), [result.thread.id]);
   assert.equal(listed.result.nextCursor, null);
+  // A list of sub-agents is empty: a TUI that finds the run's thread among its own sub-agents stops sending prompts.
+  assert.deepEqual((await tui.ask('thread/list', { sourceKinds: ['subAgentThreadSpawn'] })).result.data, []);
+  assert.deepEqual((await tui.ask('thread/list', { parentThreadId: result.thread.id })).result.data, []);
   assert.equal((await tui.ask('config/batchWrite', { edits: [] })).error.code, -32601);
   assert.match((await tui.ask('turn/start', { input: [{ type: 'localImage', path: '/etc/passwd' }] })).error.message, /takes text/);
   tui.close();
@@ -291,6 +295,25 @@ test("a client's stop naming a turn that already ended stops nothing; one naming
   assert.equal(s.events.filter((e) => e.type === 'turn_end').length, 1, 'the running turn was not stopped');
   assert.deepEqual((await tui.ask('turn/interrupt', { threadId: 'x', turnId: busy.result.turn.id })).result, {});
   assert.equal((await s.session.turnEnd()).status, 'interrupted');
+  tui.close();
+});
+
+test("a client hears the thread only once it resumes it, and is answered for the session's hooks and plugins itself (none)", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  const quiet = client(s.session, s.door);
+  const tui = client(s.session, s.door);
+  const resumed = await tui.ask('thread/resume', { excludeTurns: true });
+  assert.ok(resumed.result.thread.id);
+  assert.equal(resumed.result.thread.turns, undefined, "the client's excludeTurns is kept");
+  assert.deepEqual((await tui.ask('hooks/list', { cwds: ['/w'] })).result, { data: [{ cwd: '/w', hooks: [], warnings: [], errors: [] }] });
+  assert.deepEqual((await tui.ask('plugin/installed', { cwds: ['/w'] })).result, { marketplaces: [], marketplaceLoadErrors: [] });
+  await s.session.send('from the console');
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  await until(() => tui.got.some((m) => m.method === 'turn/completed'));
+  // A client that never resumed the thread (nor started a turn) is sent none of it, as app-server sends a connection nothing
+  // of a thread it has not subscribed to.
+  assert.deepEqual(quiet.got.filter((m) => m.method), []);
+  quiet.close();
   tui.close();
 });
 

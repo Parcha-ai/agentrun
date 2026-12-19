@@ -723,6 +723,11 @@ async function handle(m) {
     case 'thread/unsubscribe':
       unsubscribed = true;
       return reply({ status: 'unsubscribed' });
+    case 'thread/read': {
+      const path = findRollout(p.threadId);
+      if (!path) return fail(-32600, `no rollout found for thread id ${p.threadId}`);
+      return reply({ thread: { id: p.threadId, preview: '', turns: [] } });
+    }
     case 'thread/list': {
       const ids = [];
       const walk = (d) => existsSync(d) && readdirSync(d).forEach((name) => (statSync(join(d, name)).isDirectory() ? walk(join(d, name)) : /^rollout-.*-([0-9a-f-]{36})\.jsonl$/.test(name) && ids.push(/([0-9a-f-]{36})\.jsonl$/.exec(name)[1])));
