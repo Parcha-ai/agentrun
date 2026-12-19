@@ -383,7 +383,7 @@ export async function paidForCost(store: Store, runId: string, entries: EntryLik
   if (operator) {
     const receipts = booksDecisions(priced) ? new Map((await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL))
       .map(receipt => [receiptIdOf(receipt), receipt])) : undefined;
-    const overlap: OperatorOverlap = { rankTags: new Map(), pending: new Set() };
+    const overlap: OperatorOverlap = { freeMirrors: new Map(), rankTags: new Map(), pending: new Set() };
     const booked = usageLinesOf(priced, launch, receipts, undefined, attempts, priced, { ended, operator, absorbedTurns, ...(ended && { overlap }) });
     if (ended) includeOperatorDecisions({ ...booked, ...overlap }, operator, attempts);
     const { lines } = booked;
@@ -413,7 +413,7 @@ function priceRanks(entries: EntryLike[], pending: Set<string>, attempts: readon
   return priced;
 }
 
-type OperatorOverlap = { rankTags: Map<number, Set<string>>; pending: Set<RunUsageLine> };
+type OperatorOverlap = { freeMirrors: Map<number, number>; rankTags: Map<number, Set<string>>; pending: Set<RunUsageLine> };
 type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; pendingReport?: true; absorbed?: Absorbed; onModelKey?: true };
 
 /** A workflow decision's receipt as the lines read it (store-reads/decisions.ts): by its `decision_id`, which its
@@ -601,6 +601,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const missingPayer = operator?.bound && receipt?.cost_usd === 0 && receipt.operator_paid === undefined;
       if (provider === "jev" && (receipt?.operator_paid === true || missingPayer || (!receipt && paidAfterEnd)) && zeroCost.has(turnOf(e))) {
         if (missingPayer) ambiguous.add(turnOf(e));
+        if (mirrored && operator?.billable && epoch !== undefined && options.overlap)
+          options.overlap.freeMirrors.set(epoch, (options.overlap.freeMirrors.get(epoch) ?? 0) + 1);
         const group = groups.get(turnOf(e))!;
         group.at = { ...group.at, billable: false };
         group.chargedBy = { provider: "typesafe", fallback: false };
@@ -1224,7 +1226,7 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & Oper
     const ranks = booked.rankTags.get(Number(epoch));
     const matched = new Set(cost.unpricedRanks?.filter(tag => ranks?.has(tag)));
     const overlap = Math.min(cost.unpriced ?? 0, matched.size);
-    group.missing += cost.calls - overlap;
+    group.missing += cost.calls - overlap - (booked.freeMirrors.get(Number(epoch)) ?? 0);
     group.balance += cost.usd ?? cost.so_far_usd ?? 0;
     group.unpriced += (cost.unpriced ?? 0) - overlap;
     groups.set(key, group);
@@ -1276,7 +1278,7 @@ export async function operatorExtra(store: Store, runId: string, entries?: reado
   const attempts = await store.runAttempts.forRun(runId).catch(unread);
   const receipts = booksDecisions(all) ? new Map((await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(unread))
     .map(receipt => [receiptIdOf(receipt), receipt])) : undefined;
-  const overlap: OperatorOverlap = { rankTags: new Map(), pending: new Set() };
+  const overlap: OperatorOverlap = { freeMirrors: new Map(), rankTags: new Map(), pending: new Set() };
   const ambiguous = new Set<string>();
   const lines = usageLinesOf(all, await launchOf(store, runId), receipts, undefined, attempts, all, { ended: true, operator, overlap, ambiguous });
   const extra = includeOperatorDecisions({ ...lines, ...overlap }, operator, attempts);
@@ -1318,7 +1320,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const operator = await operatorDecisions(snapshot, runId);
   const prefixes = journalThrough && new JournalPrefixes(launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits),
     prefixSessions(entries, !!launch?.pane));
-  const overlap: OperatorOverlap = { rankTags: new Map(), pending: new Set() };
+  const overlap: OperatorOverlap = { freeMirrors: new Map(), rankTags: new Map(), pending: new Set() };
   const booked = { ...overlap, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, overlap }) };
   if (prefixes) {
     // Every entry of the run, its compile rounds' too, numbers each session's requests (JournalPrefixes.write).

@@ -1411,6 +1411,13 @@ async function appendJobEnd(journal) {
   await commitWrites(journal, [{ type: "entry", value: entry }], BACKGROUND_CONTEXT);
 }
 
+async function jobJournal(store, claim, phase = "job") {
+  const journal = store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  if (phase === "learning") await appendJobEnd(journal);
+  return journal;
+}
+
 function explicitCapTurn(f, claim) {
   const ledger = runnerLedger(f.store, claim, 1);
   const held = heldJev(hostedJev(f.env), f.store, claim, f.env, ledger, () => {}, async () => true);
@@ -1427,6 +1434,11 @@ async function workflowStore(f, claim) {
   const harness = await Harness.open(f.store.journal(claim), { registry: createRegistry(), models: createModels() }, BACKGROUND_CONTEXT);
   const recovery = decisionRecovery({ key: "run", runtime: harness, context: BACKGROUND_CONTEXT });
   return { recovery, harness, close: () => harness.close(BACKGROUND_CONTEXT) };
+}
+
+async function workflowReceipt(f, claim, id) {
+  const { recovery, close } = await workflowStore(f, claim);
+  try { return await recovery.decision(id); } finally { await close(); }
 }
 
 async function workflowBooking(f, claim, { after = false, legacy = false, bound = true, crash = false, independentUsd = 0 } = {}) {
@@ -1705,8 +1717,7 @@ for (const loaded of [false, true]) test(`the successor releases only the frozen
   const server = await storeOn(t);
   const f = await fixture(t, { server, gateway: { cost: 0.01, hold() { sent.resolve(); return true; } } });
   const claim = await f.firstClaim();
-  const journal = f.store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  const journal = await jobJournal(f.store, claim);
   const first = explicitCapTurn(f, claim);
   const neighbour = await jevAllowance(f.store, claim, f.env, () => {})(0.001, true);
   await first.ledger.over(undefined).admit({ ...toolStep(neighbour.id, 0.001), chargedBy: "typesafe", tag: "operator_jev" });
@@ -1756,8 +1767,7 @@ for (const unknown of [false, true]) test(`a decision outstanding at the job-end
   const sent = Promise.withResolvers();
   const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, gateway: { unknown, cost: 0.01, hold() { sent.resolve(); return true; } } });
   const claim = await f.firstClaim();
-  const journal = f.store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  const journal = await jobJournal(f.store, claim);
   const turn = decisionTurn(f, claim, 1);
   await turn.ledger.over(undefined).admit({ id: "other", name: "other", holdUsd: 0.005, basis: "test" });
   const neighbour = (await f.ledger()).open.other;
@@ -1804,6 +1814,7 @@ for (const unknown of [false, true]) test(`a decision outstanding at the job-end
 for (const [subtotal, stripped] of [[0, false], [0.01, false], [0, true]]) {
   test(`a free workflow answer before job end preserves the subtotal only with payer evidence (subtotal=${subtotal}, stripped=${stripped})`, async t => {
     const f = await fixture(t, { gateway: { cost: 0 } });
+    if (subtotal) await f.start(({ decide }) => decide()); // A separate free call in an earlier claim.
     const claim = await f.firstClaim();
     const id = await workflowBooking(f, claim, { legacy: stripped });
     if (subtotal) {
@@ -1813,13 +1824,14 @@ for (const [subtotal, stripped] of [[0, false], [0.01, false], [0, true]]) {
         await paid.settle("search", subtotal, {});
       } finally { await close(); }
     }
-    const { recovery, close } = await workflowStore(f, claim);
-    const receipt = await recovery.decision(id);
-    await close();
+    const receipt = await workflowReceipt(f, claim, id);
     await f.store.runs.update(claim, { state: "ended", costUsd: subtotal });
     const expected = stripped ? null : subtotal;
     assert.equal((await f.store.runs.get("run")).costUsd, expected);
-    assert.equal((await runUsageOverStore(f.store, "run")).total.usd, expected);
+    const usage = await runUsageOverStore(f.store, "run");
+    assert.equal(usage.total.usd, expected);
+    if (!stripped) assert.deepEqual(usage.lines.filter(l => l.charged_by === "typesafe").map(l => [l.meter, l.billable, l.requests ?? l.quantity]),
+      [["tokens", false, 1], ...(subtotal ? [["tools", true, 1]] : [])]);
     assert.deepEqual([receipt.cost_usd, receipt.cost_basis, receipt.operator_paid], [0, "reported", stripped ? undefined : true]);
   });
 }
@@ -1827,17 +1839,13 @@ for (const [subtotal, stripped] of [[0, false], [0.01, false], [0, true]]) {
 test("an operator decision priced at zero during learning keeps its payer in the receipt and usage", async t => {
   const f = await fixture(t, { gateway: { cost: 0 } });
   const claim = await f.firstClaim();
+  await explicitCapTurn(f, claim).decide(); // A frozen answer cannot offset this direct call.
   const id = await workflowBooking(f, claim, { after: true });
-  const { recovery, close } = await workflowStore(f, claim);
-  try {
-    const receipt = await recovery.decision(id);
-    assert.equal(receipt.cost_usd, 0);
-    assert.equal(receipt.cost_basis, "reported");
-    assert.equal(receipt.operator_paid, true);
-  } finally { await close(); }
+  const receipt = await workflowReceipt(f, claim, id);
+  assert.deepEqual([receipt.cost_usd, receipt.cost_basis, receipt.operator_paid], [0, "reported", true]);
   await f.store.runs.update(claim, { state: "ended", costUsd: 0 });
   const { lines, total } = await runUsageOverStore(f.store, "run");
-  assert.deepEqual(lines.map(l => [l.billable, l.usd, l.charged_by]), [[false, 0, "typesafe"]]);
+  assert.deepEqual(lines.map(l => [l.billable, l.usd, l.charged_by]), [[false, 0, "typesafe"], [true, 0, "typesafe"]]);
   assert.equal(total.usd, 0);
   assert.equal((await f.store.runs.get("run")).costUsd, 0);
   const row = await f.operator();
@@ -1849,9 +1857,7 @@ test("an operator decision refused during learning creates no zero-price evidenc
   const f = await fixture(t, { gateway: { exhausted: ["operator-test"] } });
   const claim = await f.firstClaim();
   const turn = explicitCapTurn(f, claim);
-  const journal = f.store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
-  await appendJobEnd(journal);
+  await jobJournal(f.store, claim, "learning");
   await assert.rejects(turn.decide(), { code: "payment_required" });
   const row = await f.operator();
   assert.equal(row.spent, 0);
@@ -1877,9 +1883,7 @@ test("an operator-paid decision reports the zero run share even when the provide
   const f = await fixture(t, { gateway: { omitUsage: true } });
   const claim = await f.firstClaim();
   const { held } = explicitCapTurn(f, claim);
-  const journal = f.store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
-  await appendJobEnd(journal);
+  await jobJournal(f.store, claim, "learning");
   const answer = await held.child.provider.decide(ask, { decisionId: "learning", signal: t.signal, deadlineMs: 5000 });
   assert.equal(answer.operator_paid, true);
   assert.equal(answer.cost_usd, 0);
@@ -1890,8 +1894,7 @@ test("an operator-paid decision reports the zero run share even when the provide
 for (const admittedBefore of [true, false]) test(`a live learning settlement returns only unused room (admittedBefore=${admittedBefore})`, async t => {
   const f = await fixture(t, { ceiling: "0.03" });
   const claim = await f.firstClaim();
-  const journal = f.store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  const journal = await jobJournal(f.store, claim);
   decisionTurn(f, claim);
   const reserve = jevAllowance(f.store, claim, f.env, () => {});
   if (!admittedBefore) await appendJobEnd(journal);
@@ -1951,9 +1954,7 @@ for (const resume of ["operator", "run key", "never bound", "completed", "direct
   const claim = await f.firstClaim();
   const bound = resume === "run key";
   decisionTurn(bound ? f : { ...f, env: {} }, claim);
-  const journal = f.store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
-  await appendJobEnd(journal);
+  const journal = await jobJournal(f.store, claim, "learning");
   assert.equal(!!(await f.operator())?.learning, bound);
   if (resume === "completed") {
     const entry = { id: await journal.mintId(), conversationId: 1, kind: "agentrun.end", data: { state: "ended" } };
@@ -2013,9 +2014,7 @@ for (const missing of ["turn", "claim epoch", "first attempt"]) test(`learning a
   const server = await storeOn(t);
   const f = await fixture(t, { server, gateway: { cost: 0.01 } });
   const claim = await f.firstClaim();
-  const journal = f.store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
-  await appendJobEnd(journal);
+  await jobJournal(f.store, claim, "learning");
   server.clock.now = claim.until + 1;
   const next = await f.store.claim("run", "recovery");
   const attempts = await f.store.runAttempts.forRun("run");
@@ -2035,9 +2034,7 @@ test("learning across bindings ignores an earlier turn after a direct end and re
   const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, gateway: { cost: 0.01 } });
   const claim = await f.firstClaim();
   const { store } = f;
-  const journal = store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
-  await appendJobEnd(journal);
+  await jobJournal(store, claim, "learning");
   await store.runs.update(claim, { state: "ended", costUsd: 0 });
   const { epoch, endedAt } = await store.runs.get("run");
   await sampleDecision(store);
@@ -2057,9 +2054,7 @@ test("a job-end marker with no operator binding writes no Jev settings row", asy
   const f = await fixture(t, { server });
   const claim = await f.firstClaim();
   decisionTurn({ ...f, env: {} }, claim);
-  const journal = f.store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
-  await appendJobEnd(journal);
+  await jobJournal(f.store, claim, "learning");
   const db = await raw(server.file, { readOnly: true });
   try {
     assert.equal((await db.all("SELECT key FROM settings WHERE key LIKE 'runner-jev.%'")).length, 0);
@@ -2071,9 +2066,7 @@ for (const state of ["ended", "failed", "stopped"]) test(`a job-end marker survi
   const f = await fixture(t, { server, gateway: { cost: 0.01 }, ceiling: "0.01" });
   const claim = await f.firstClaim();
   decisionTurn(f, claim);
-  const journal = f.store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
-  await appendJobEnd(journal);
+  await jobJournal(f.store, claim, "learning");
   server.clock.now = claim.until + 1; // Neither a release nor a final patch.
   const { store } = await storeOn(t, { file: server.file, clock: server.clock, role: "runner" });
   await store.runs.create({ id: "other", agentId: "agent", revisionId: "rev" });
@@ -2103,8 +2096,7 @@ for (const state of ["ended", "failed", "stopped"]) test(`a job-end marker survi
 for (const reclaim of [false, true]) test(`a new decision after the job-end marker stays operator spend (reclaim=${reclaim})`, async t => {
   const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, ceiling: "0.01", gateway: { cost: 0.01 } });
   let claim = await f.firstClaim();
-  const journal = f.store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  const journal = await jobJournal(f.store, claim);
   let turn = decisionTurn(f, claim, 1);
   await appendJobEnd(journal); // Bound, with no Jev activity yet.
   if (reclaim) {
@@ -2145,9 +2137,7 @@ for (const when of ["before reclaim", "after reclaim", "after next end"]) test(`
     assert.equal((await store.runs.get("run")).state, "ended");
   };
   if (when === "after next end") {
-    const journal = store.journal(claim);
-    await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
-    await appendJobEnd(journal);
+    await jobJournal(store, claim, "learning");
     assert.deepEqual(Object.values((await f.operator()).pending).map(p => p.frozen?.turnId), ["one", "one"]);
   }
   await finish(claim);
@@ -2424,9 +2414,7 @@ test("a protected compile shares the ledger but its extra room cannot fund a hos
   const decisions = await runCap(options).decisions(await sessions.open(DECISION_SESSION));
   await assert.rejects(decisions.admit({ kind: "decision", id: "pick", inputTokens: 0,
     requestUsd: 0.005, model: { ...model, outputCeiling: 100, chargedBy: "openrouter" } }), /cap/i);
-  const journal = f.store.journal(claim);
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
-  await appendJobEnd(journal);
+  await jobJournal(f.store, claim, "learning");
   const late = await call("after");
   assert.equal(late.operator_paid, true);
   assert.equal(late.cost_usd, 0);
