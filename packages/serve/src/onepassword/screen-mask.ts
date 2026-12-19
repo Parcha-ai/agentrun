@@ -146,23 +146,33 @@ function formMatcher() {
   };
 }
 
-/** A stream mask over text of `encode`'s alphabet: one per stream, chunk by chunk. Each chunk is matched twice: as a
+/** A stream mask's forms: `raw` as the text stands, `seen` as a person sees them (seenForm). */
+type StreamForms = { raw: Forms; seen: Forms };
+
+/** formsOf over `values` as they are at each call, each form as `encode` gives it, built again only when the values'
+ *  contents change: a mask is called for every chunk or line, and the values seldom change between two. */
+function streamForms(values: () => readonly string[], encode: (form: string) => string): () => StreamForms {
+  let last: readonly string[] | undefined;
+  let forms: StreamForms = { raw: { exact: [], hex: [] }, seen: { exact: [], hex: [] } };
+  return () => {
+    const given = values();
+    if (last && given.length === last.length && given.every((value, i) => value === last![i])) return forms;
+    last = [...given];
+    const raw = formsOf(given, encode);
+    forms = { raw, seen: { exact: [...new Set(raw.exact.map(seenForm))].filter((form) => form.length >= MIN_SECRET), hex: raw.hex } };
+    return forms;
+  };
+}
+
+/** A stream mask over the forms `forms` gives: one per stream, chunk by chunk. Each chunk is matched twice: as a
  *  person sees it (a value a terminal UI coloured, wrapped or indented), and as it is (a value inside an escape
  *  sequence's payload, a link's URL, which a person does not see but the bytes still carry). */
-function chunks(values: () => readonly string[], encode: (form: string) => string): (chunk: string) => string {
+function chunks(forms: () => StreamForms): (chunk: string) => string {
   const scan: Scan = { mode: "text", afterBreak: false };
   let seenMatch = formMatcher();
   let rawMatch = formMatcher();
-  let last: readonly string[] = [];
-  let raw: Forms = { exact: [], hex: [] };
-  let seen = raw;
   return (chunk) => {
-    const given = values();
-    if (given.length !== last.length || given.some((value, i) => value !== last[i])) {
-      last = [...given];
-      raw = formsOf(given, encode);
-      seen = { exact: [...new Set(raw.exact.map(seenForm))].filter((form) => form.length >= MIN_SECRET), hex: raw.hex };
-    }
+    const { raw, seen } = forms();
     const { text, at } = visible(chunk, scan);
     if (!raw.exact.length) {
       seenMatch = formMatcher();
@@ -176,16 +186,18 @@ function chunks(values: () => readonly string[], encode: (form: string) => strin
   };
 }
 
+const asIs = (form: string) => form;
+
 /** A terminal's output, as text, chunk by chunk. One per terminal. */
 export function streamMask(values: () => readonly string[]): (chunk: string) => string {
-  return chunks(values, (form) => form);
+  return chunks(streamForms(values, asIs));
 }
 
 /** A command's output, as bytes, chunk by chunk: a value's UTF-8 bytes are each put as `*`. Bytes that are not text
  *  pass as they are. One per command. */
 export function byteMask(values: () => readonly string[]): (chunk: Buffer) => Buffer {
   // latin1 is one character per byte, both ways: no byte is lost or changed.
-  const mask = chunks(values, (form) => Buffer.from(form, "utf8").toString("latin1"));
+  const mask = chunks(streamForms(values, (form) => Buffer.from(form, "utf8").toString("latin1")));
   return (chunk) => {
     const text = chunk.toString("latin1");
     const out = mask(text);
@@ -274,9 +286,11 @@ export function lineMask(values: () => readonly string[]): (line: string) => str
   // by contentIndex), which a client appends: a value split across two deltas is whole on its screen. Each block's deltas
   // go through a stream mask of their own, from its start to its end; the block's end carries its whole content, which
   // the walk below masks as any string.
+  // One set of forms for the line and its blocks, built again only when the values change.
+  const forms = streamForms(values, asIs);
   const blocks = new Map<string, (chunk: string) => string>();
   return (line) => {
-    const given = formsOf(values());
+    const given = forms().raw;
     if (!given.exact.length) return line;
     let parsed: unknown;
     try {
@@ -295,7 +309,7 @@ export function lineMask(values: () => readonly string[]): (line: string) => str
       if (step === "start" || step === "end") blocks.delete(key);
       else if (step === "delta" && typeof part.delta === "string") {
         let mask = blocks.get(key);
-        if (!mask) blocks.set(key, (mask = streamMask(values)));
+        if (!mask) blocks.set(key, (mask = chunks(forms)));
         const out = mask(part.delta);
         if (out !== part.delta) {
           part.delta = out;

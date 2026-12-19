@@ -300,3 +300,60 @@ test("pi's streamed deltas: a value split across a block's text_delta events, at
   const end = lineMask(() => [value])(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 0, content: text } }));
   assert.equal(end.includes(value), false);
 });
+
+/** How many times `run` encodes bytes as hex: formsOf does so once for each value each time it builds the forms. */
+function hexEncodings(run) {
+  const toString = Buffer.prototype.toString;
+  let count = 0;
+  Buffer.prototype.toString = function (encoding, ...rest) {
+    if (encoding === "hex") count++;
+    return toString.call(this, encoding, ...rest);
+  };
+  try {
+    run();
+  } finally {
+    Buffer.prototype.toString = toString;
+  }
+  return count;
+}
+
+test("each mask builds the encoded forms once per distinct set of values, not once per chunk or line, and again when the values change", () => {
+  const first = made();
+  const second = made();
+  let held = [first];
+  // A new array on every call, as a grant's values come: the forms follow the values' contents, not the array.
+  const values = () => [...held];
+  const update = (type, contentIndex, delta) => JSON.stringify({ type: "message_update", assistantMessageEvent: { type, contentIndex, delta } });
+  const result = (text) => JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text }] } });
+  const pi = lineMask(values);
+  const lines = (value) => [
+    result(`out ${value}`),
+    update("text_delta", 0, `the key ${value.slice(0, 9)}`),
+    update("text_delta", 0, `${value.slice(9)} again`),
+    update("thinking_delta", 1, `and ${value}`),
+    `not json ${value}`,
+    result("nothing held here"),
+  ];
+  let shown = [];
+  assert.equal(hexEncodings(() => (shown = lines(first).map(pi))), 1, "one value: built once for every line and block");
+  assert.equal(shown.some((line) => line.includes(first)), false, shown.join("\n"));
+  held = [first, second];
+  assert.equal(hexEncodings(() => (shown = lines(second).map(pi))), 2, "a value granted later: built again, once, for both");
+  assert.equal(shown.some((line) => line.includes(second)), false, shown.join("\n"));
+  held = [first];
+  assert.equal(hexEncodings(() => (shown = lines(first).map(pi))), 1, "a value taken back: built again, once");
+  assert.equal(hexEncodings(() => lines(first).map(pi)), 0, "the same values again: nothing built");
+  for (const [name, mask, chunk] of [
+    ["screen", streamMask(values), (text) => text],
+    ["bytes", byteMask(values), (text) => Buffer.from(text)],
+  ]) {
+    held = [first];
+    let out = "";
+    assert.equal(hexEncodings(() => {
+      for (const part of ["a ", first.slice(0, 10), first.slice(10), " b", " c"]) out += mask(chunk(part)).toString();
+    }), 1, `${name}: built once for every chunk`);
+    assert.equal(out, `a ${stars(first)} b c`, name);
+    held = [first, second];
+    assert.equal(hexEncodings(() => mask(chunk(`x ${second}`))), 2, `${name}: built again when the values change`);
+  }
+});
