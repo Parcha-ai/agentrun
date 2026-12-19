@@ -5,6 +5,7 @@ import { parsePointerWarning } from "@dsl/pointer-warning";
 import { ArrowLeftRight, CircleAlert, CircleCheck, Code2, Plus, Redo2, RotateCw, TriangleAlert, Undo2 } from "lucide-react";
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
+import { focusInvalidCondition } from "./ConditionField";
 import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "./NodeForm";
 import { NodePalette } from "./NodePalette";
 import { WorkflowInputForm } from "./WorkflowInputForm";
@@ -146,6 +147,7 @@ export function WorkflowEditor({ labels, text, onText, base, baseLabel, serverIs
   // The dialogs: the workflow's input and output, asked for from the header, and the selected node's form, opened from
   // the node. The node's dialog follows the selection through edits, and closes when no node is selected.
   const [io, setIo] = useState(false);
+  const formPanel = useRef<HTMLDivElement>(null);
   const [formOpen, setFormOpen] = useState(false);
   const pick = (path: string | null) => setPicked(path);
   const openForm = (path: string) => { setPicked(path); setFormOpen(true); };
@@ -458,8 +460,8 @@ export function WorkflowEditor({ labels, text, onText, base, baseLabel, serverIs
         </div>
         {editable && nodeForm && (() => {
           const node = selectedPath ? graph.nodes.find((n) => n.path === selectedPath) : undefined;
-          return <Dialog open={formOpen && !!selectedPath && !io} onClose={() => setFormOpen(false)} size="lg" title={node?.label ?? words.node}>
-            {selectedPath && <div aria-label={words.properties}>
+          return <Dialog open={formOpen && !!selectedPath && !io} onClose={() => { if (!focusInvalidCondition(formPanel.current)) setFormOpen(false); }} size="lg" title={node?.label ?? words.node}>
+            {selectedPath && <div ref={formPanel} aria-label={words.properties}>
               <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} options={nodeFormOptions} />
             </div>}
           </Dialog>;

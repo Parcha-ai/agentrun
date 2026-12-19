@@ -89,7 +89,7 @@ function followed(schema: unknown, root: unknown, catalog: Record<string, unknow
 }
 /** The paths into a value of `schema` its schema lists, each with its type's words: an object's properties, and a list's
  *  first item (`.0`), then the paths into each, to DEPTH segments and at most `budget.left` paths. */
-function pathsInto(schema: unknown, root: unknown, catalog: Record<string, unknown>, budget: { left: number }, or: string, depth = 0): { path: string; type?: string }[] {
+export function pathsInto(schema: unknown, root: unknown, catalog: Record<string, unknown>, budget: { left: number }, or: string, depth = 0): { path: string; type?: string }[] {
   const here = followed(schema, root, catalog);
   if (!isObject(here) || depth >= DEPTH) return [];
   const out: { path: string; type?: string }[] = [];
