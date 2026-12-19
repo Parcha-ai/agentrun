@@ -992,6 +992,9 @@ async function paidToolThenRoom(t, { childId = id => id, bound = true, settle = 
   if (settle) await parent.settle("lookup", holdUsd);
   // The host names a paid tool's booking only for a cap that reads the child's spend beside it.
   assert.equal(hostId !== undefined, bound || given !== undefined);
+  // A settle's ledger write is never waited for by the settle (runner-ledger.ts close): the row is read and rewritten
+  // below only once it has landed, or it lands after the rewrite and undoes it.
+  if (listed || kept) await ledger.flush(5000);
   if (listed) await f.store.settings.put(runnerLedgerKey("run"), { ...(await f.ledger()), booked: [hostId] });
   if (kept) {
     const { booked: _, ...before } = await f.ledger();
