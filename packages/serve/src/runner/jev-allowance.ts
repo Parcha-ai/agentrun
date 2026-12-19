@@ -38,11 +38,13 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
   const key = jevAllowanceKey(claim.runId);
   const limit = jevOperatorLimit(env);
   let queue = Promise.resolve();
-  // Only this claim's live calls can return room. Unknown outcomes and a lost claim keep their holds.
+  // The stored spend includes all reservations. Only micros still held by live
+  // calls on this claim can return room. Lost or unknown outcomes stay spent.
   let live = 0;
-  const change = (delta: number | null, reserve: boolean, decision?: { usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string }, local?: LocalReceipt) => {
+  const change = (delta: number | null, settling?: number, decision?: { usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string }, local?: LocalReceipt) => {
     const turn = queue.then(async () => {
-      if (!reserve) live--;
+      const reserve = settling === undefined;
+      if (!reserve) live -= settling;
       if (delta === null) return;
       const prior = await store.settings.get(key) as Row | undefined;
       if (prior !== undefined && (!Number.isSafeInteger(prior.spent) || prior.spent < 0 || !(prior.epoch <= claim.epoch))) {
@@ -79,9 +81,9 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       if (!written) throw new Error("The operator Jev booking lost its claim");
       if (refused) {
         if (!prior?.reported) log(`event=operator_jev_ceiling run_id=${claim.runId} spent_usd=${spent / 1e6}`);
-        throw jevCeilingError(live > 0);
+        throw jevCeilingError(spent - live + delta <= limit);
       }
-      if (reserve) live++;
+      if (reserve) live += delta;
     });
     queue = turn.catch(() => {});
     return turn;
@@ -89,15 +91,15 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
   return async (usd: number) => {
     const hold = micros(usd);
     if (!Number.isSafeInteger(hold) || hold <= 0) throw new Error("Invalid operator Jev hold");
-    await change(hold, true);
+    await change(hold);
     return async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string, ticket?: DecisionTicket) => {
       if (actual === null || !Number.isFinite(actual) || actual < 0) {
         // Leave the reservation intact. Only decisions, never page guards, contribute to run usage.
-        return billable === undefined ? change(null, false) : change(0, false, { usd: null, billable, rankTag });
+        return billable === undefined ? change(null, hold) : change(0, hold, { usd: null, billable, rankTag });
       }
       const reported = micros(actual);
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
-      await change(reported - hold, false, billable !== undefined ? { usd: actual, billable, ledgerId, rankTag } : undefined,
+      await change(reported - hold, hold, billable !== undefined ? { usd: actual, billable, ledgerId, rankTag } : undefined,
         ticket && { ...ticket, runId: claim.runId, epoch: claim.epoch, usd: actual });
     };
   };
