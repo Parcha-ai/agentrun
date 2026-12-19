@@ -157,6 +157,13 @@ test("agentrun NAME: a built-in is never shadowed, and a name that is no plain w
   const relative = await cli({ ...env, PATH: `rel${delimiter}${delimiter}${env.PATH}` }, ["hello"], { cwd: dir });
   assert.equal(relative.code, 2, relative.out);
   assert.match(relative.err, /agentrun has no command hello\./);
+  // A removed command's name is never looked up on PATH, where an older CLI's agentrun-NAME program may still be.
+  const retired = bin(join(dir, "retired"), Object.fromEntries(["pi", "PI", "claude", "agy"].map((name) => [`agentrun-${name}`, "echo retired; exit 9"])));
+  for (const args of [["pi"], ["pi", "--help"], ["PI"], ["claude"], ["claude", "--help"], ["agy"], ["agy", "--help"]]) {
+    const result = await cli({ ...env, PATH: `${retired}${delimiter}${env.PATH}` }, args);
+    assert.equal(result.code, 2, result.out);
+    assert.doesNotMatch(result.out + result.err, /retired/, args.join(" "));
+  }
   const none = await cli(env, ["no-such-command-here"]);
   assert.equal(none.code, 2);
   assert.match(none.err, /^agentrun has no command no-such-command-here\./);

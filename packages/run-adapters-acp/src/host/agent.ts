@@ -10,7 +10,7 @@
 import { spawn } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import { client, ndJsonStream, type ClientConnection, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification } from "@agentclientprotocol/sdk";
-import { parentWatched, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, watchedEnv, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { childEnv, confined, type ConfineChild } from "./child.js";
 import { cutKeys, keysToCut } from "./key-cut.js";
 
@@ -60,7 +60,7 @@ export function startAgent(options: AgentProcessOptions): AgentProcess {
   const layers = [[run.command, ...run.args], [watched.command, ...watched.args]].filter((layer, i, all) => all.findIndex((other) => other.length === layer.length && other.every((arg, j) => arg === layer[j])) === i);
   const quiet = options.stderr === "none";
   const errTo = quiet ? "ignore" : "pipe";
-  const child = spawn(run.command, run.args, { cwd: options.cwd, env: childEnv(options.from ?? process.env, options.env), detached: true, stdio: ["pipe", "pipe", errTo] });
+  const child = spawn(run.command, run.args, { cwd: options.cwd, env: watchedEnv(childEnv(options.from ?? process.env, options.env), options.parentWatch), detached: true, stdio: ["pipe", "pipe", errTo] });
   // What it printed, raw, its last `keep` characters: a key split across chunks is whole here and cut whole, and a piece
   // of one the trim left at the head goes with the head edge (stderrTail). `cut`: whether its start was dropped.
   const keys = keysToCut(options.keys ?? []);

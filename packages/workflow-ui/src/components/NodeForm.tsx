@@ -5,6 +5,7 @@ import * as React from "react";
 import { cn } from "../lib/cn";
 import { type AnswerRule, answerRule, asksOutQuestions, callSchema, EMPTY_SCHEMA, type FieldChoices, fieldChoices, giveOutSchema, judgedBranches, type NodeFormCapabilities, routeBranches, schemaScope, schemasOf } from "../lib/nodeChoices";
 import { addQuestion } from "../lib/questions";
+import { ConditionField } from "./ConditionField";
 import { ArgsField, argsFit, argsSchemaOf } from "./ArgsField";
 import { type Completion, completions, fillsPlaceholders, unsetReads } from "../lib/stateNames";
 import { draftOf, editField, type FieldInput, fits, issuePlace, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
@@ -108,10 +109,14 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
       description: Object.hasOwn(words, help) ? words[help as keyof typeof words] : undefined,
     };
   });
-  const main = fields.filter(({ name }) => !advancedNames.has(name));
+  // An agent with a configured result keeps the compact editor. An empty required
+  // format, including a new agent's, must be immediately reachable.
+  const isAdvanced = ({ name, required }: NodeField) => advancedNames.has(name) &&
+    (!required || (name === "out" && node.node === "agent" && typeof node.out === "string" && !!node.out.trim()));
+  const main = fields.filter(field => !isAdvanced(field));
   const rank = (field: NodeField) => basicNames.includes(field.name) ? basicNames.indexOf(field.name) : basicNames.length;
   main.sort((a, b) => rank(a) - rank(b));
-  const advanced = fields.filter(({ name, required }) => advancedNames.has(name) && (!readOnly || required || node[name] !== undefined));
+  const advanced = fields.filter(field => isAdvanced(field) && (!readOnly || node[field.name] !== undefined));
   const names = fields.map((field) => field.name);
   const placed = new Map<string, string[]>();
   for (const issue of issues) {
@@ -243,6 +248,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
           const locked = field.name === "as" && underLabel;
           const offered = locked ? undefined : fieldChoices(doc, path, field, value, options?.capabilities, words);
           const choices = offered && (value === undefined || (offered.many ? Array.isArray(value) && value.every((name) => typeof name === "string") : typeof value === "string")) ? offered : undefined;
+          const condition = (field.name === "when" && node.node === "escalate") || (field.name === "until" && node.node === "loop") || field.name === "poll";
           const rule = answerRule(doc, path, field.name, value, words);
           // A node's state, the names its model is given, is a row for each key while it is an object of them.
           const state = field.name === "state" && !locked && (value === undefined || (typeof value === "object" && value !== null && !Array.isArray(value)));
@@ -257,7 +263,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
             <React.Fragment key={field.name}>
               <div data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
                 {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : state ? { "data-choice": "state" } : images ? { "data-choice": "images" } : args ? { "data-choice": "args" } : {})}>
-                <Field label={field.label} required={field.required} note={field.description} group={choices?.many || rule || state || images || args ? true : input.kind === "boolean" ? "heading" : undefined}
+                <Field label={field.label} required={field.required} note={field.description} group={condition || choices?.many || rule || state || images || args ? true : input.kind === "boolean" ? "heading" : undefined}
                   hint={locked ? words.lockedResult : undefined}
                   error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
                   warning={unset || mentions ? <>
@@ -266,6 +272,11 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                   </> : undefined}>
                   {locked
                     ? <Input disabled readOnly value="" placeholder={String(node.label)} />
+                    : condition
+                      ? <ConditionField doc={doc} path={path} field={field.name} value={raw} onValue={next => write(field, next)}
+                          json={<FieldControl field={field} input={{ kind: "json" }} value={raw} draft={drafts[field.name]}
+                            onDraft={text => setDrafts(all => ({ ...all, [field.name]: text }))}
+                            onCommit={() => commit(field, { kind: "json" })} onRevert={() => revert(field.name)} onValue={next => write(field, next)} />} />
                     : choices
                       ? <ChoiceControl field={field} choices={choices} value={value} onValue={(next) => write(field, next)} />
                       : rule
@@ -325,17 +336,27 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
       )}
       {renderFields(main)}
       {advanced.length > 0 && (
-        <details>
+        <Advanced issue={advanced.find(({ name }) => errors[name] || placed.has(name))?.name}>
           <summary className="cursor-pointer border-t py-3 text-body font-semibold">
             {words.advanced}
             {advanced.some(({ name }) => errors[name] || placed.has(name)) &&
               <span role="alert" className="ml-2 text-small text-destructive-text">{words.advancedIssues}</span>}
           </summary>
           <div className="space-y-5">{renderFields(advanced)}</div>
-        </details>
+        </Advanced>
       )}
     </div>
   );
+}
+
+function Advanced({ issue, children }: { issue?: string; children: React.ReactNode }) {
+  const ref = React.useRef<HTMLDetailsElement>(null);
+  React.useEffect(() => {
+    if (!issue || !ref.current) return;
+    ref.current.open = true;
+    ref.current.querySelector<HTMLElement>(`[data-field="${issue}"] :is(input, textarea, button):not(:disabled)`)?.focus();
+  }, [issue]);
+  return <details ref={ref}>{children}</details>;
 }
 
 /** The control for one field: the schema's type picks it. Text, numbers and JSON keep what is typed until the focus
@@ -469,10 +490,10 @@ function RuleControl({ field, rule, value, onValue, onError }: {
   return (
     <div className="space-y-1.5">
       <div className="grid grid-cols-[minmax(0,1fr)_8rem] gap-2">
-        <Picker label={`${field.label} ${rule.pick}`} value={named} placeholder={words.notSet} className="w-full"
+        <Picker label={rule.pick === "path" ? words.question : `${field.label} ${rule.pick}`} value={named} placeholder={words.notSet} className="w-full"
           options={[{ value: "", label: words.notSet }, ...rule.options]} onChange={choose} />
-        <Input aria-label={`${field.label} ${words.threshold}`} inputMode="decimal" placeholder={words.threshold} spellCheck={false}
-          value={text ?? (current?.gte !== undefined ? String(current.gte) : "")} onChange={(event) => setText(event.target.value)} onBlur={commit}
+        <Input aria-label={rule.pick === "path" ? words.keepMinimum : `${field.label} ${words.threshold}`} inputMode="decimal" placeholder={rule.pick === "path" ? words.keepMinimum : words.threshold} spellCheck={false}
+          value={text ?? (current?.gte !== undefined ? String(current.gte) : named && rule.minimum !== undefined ? String(rule.minimum) : "")} onChange={(event) => setText(event.target.value)} onBlur={commit}
           onKeyDown={(event) => {
             if (event.key === "Escape") { event.preventDefault(); setHeld(undefined); setText(undefined); onError(); }
             else if (event.key === "Enter") { event.preventDefault(); commit(); }

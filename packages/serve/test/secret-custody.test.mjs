@@ -49,7 +49,7 @@ const CONFINED = existsSync("/usr/bin/setpriv");
 const BOX_KEYS = BOX_IDS.flatMap((id) => COMPUTER_PROVIDERS.find((entry) => entry.id === id).keys.map((key) => key.name)).filter(keyShaped);
 /** The server's own: its tokens (the token and the token list), the seal key its tool keys are kept under, the key it
  *  signs its proofs to its runners with, and the boxes' keys. */
-const SERVER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", "AGENTRUN_RELAY_SIGNING_KEY", ...BOX_KEYS];
+const SERVER_ONLY = ["AGENTRUN_JEV_OPERATOR_KEY", "AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", "AGENTRUN_RELAY_SIGNING_KEY", ...BOX_KEYS];
 /** Every secret serve and a run's process read: each must be on the launcher's list. */
 /** The decision keys: held by the server like the rest, and handed to a workflow run's process only on its decision
  *  descriptor, for its decision provider (decisions.ts), never with the run's secrets. */

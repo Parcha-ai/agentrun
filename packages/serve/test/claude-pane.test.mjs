@@ -24,7 +24,7 @@ const { runTops } = await import("../dist/runner/run-child-host.js");
 const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { MCP_SERVER_NAME } = await import("../dist/tool-names.js");
-const { CLAUDE_CLI, paneIssues, paneMessageRefusal } = await import("../dist/attach-clis.js");
+const { CLAUDE_CLI } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
 
 const MODEL = "claude-sonnet-5-5";
@@ -84,8 +84,6 @@ test("a wake goes on with the conversation written last, a subagent's file its p
 
 test("a Claude Code pane: its CLI's words, its driver, its conversations' folder and the sandbox's paths", () => {
   assert.equal(CLAUDE_CLI, "claude");
-  assert.deepEqual(paneIssues({ pane: "claude" }, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" }), []);
-  assert.match(paneMessageRefusal("claude"), /agentrun claude --run/);
   assert.equal(paneDriverOf("claude"), claudeDriver);
   assert.equal(claudeProjectFolder("/srv/data/pane-workspace"), join(".claude", "projects", "-srv-data-pane-workspace"));
   assert.equal(claudeDriver.sessionsOf({ data: "/srv/data" }, RUN), claudeProjectFolder(claudeCwd({ data: "/srv/data" }, RUN)));
@@ -260,7 +258,27 @@ test("the pinned Claude Code on an OpenRouter-named model runs it as that model:
   const effortOf = (r) => r.body.output_config?.effort ?? r.body.effort;
   const answer = sent.filter((r) => r.tools.length > 0).at(-1);
   assert.equal(effortOf(answer), "medium", "Opus 5.5's default effort, not Opus 5's high");
-  assert.deepEqual(lines.filter((line) => /model proxy \(anthropic\): refused/.test(line)), [], "no request of the CLI's refused by the proxy");
+  // A request without the session's key from another process that found the proxy's port (a runner's own agent may
+  // probe a new loopback port) is refused and logged, and is no request of the CLI's. Only such a refusal is left out
+  // of "none refused": one with no user agent, or the CLI's own (claude-cli/…, or Bun/… from its runtime), still counts,
+  // so a request of the CLI's sent without its key, a side request's included, fails the row.
+  // The proxy's address is read from the CLI's environment, where Linux's /proc gives it.
+  const refused = () => lines.filter((line) => /model proxy \(anthropic\): refused/.test(line));
+  const stranger = (line) => /"reason":"this session's key is required"/.test(line) && /"userAgent":"/.test(line) && !/"userAgent":"(claude-cli|Bun)\//.test(line);
+  const asCli = "claude-cli/0.0.0-probe (external, sdk-cli)";
+  if (process.platform === "linux") {
+    const proxyEnv = "ANTHROPIC_BASE_URL=";
+    const environ = readFileSync(`/proc/${session.host.terminals()[0].pid}/environ`, "utf8").split("\0");
+    const proxy = new URL(environ.find((entry) => entry.startsWith(proxyEnv)).slice(proxyEnv.length));
+    for (const agent of ["stray-probe", asCli]) {
+      const sent = await fetch(new URL("/v1/messages", proxy), { method: "POST", headers: { "user-agent": agent, "content-type": "application/json" }, body: "{}" });
+      assert.equal(sent.status, 401);
+      await sent.text();
+    }
+    assert.ok(refused().some((line) => stranger(line) && /"userAgent":"stray-probe"/.test(line)), "the stray request was refused, logged and left out");
+    assert.ok(refused().some((line) => !stranger(line) && line.includes(`"userAgent":"${asCli}"`)), "a keyless request in the CLI's name still counts");
+  }
+  assert.deepEqual(refused().filter((line) => !stranger(line) && !line.includes(`"userAgent":"${asCli}"`)), [], "no request of the CLI's refused by the proxy");
   assert.ok(booked.length > 0 && booked.every((m) => m === ROUTED), `every request booked on the route's model: ${JSON.stringify(booked)}`);
 });
 

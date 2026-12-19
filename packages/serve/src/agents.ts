@@ -3,6 +3,7 @@
 import { ApiError } from "./errors.js";
 import { isObject } from "./validate.js";
 import { AgentDeleting, AgentPurged, StoreBusy, StoreClosed, StoreDeadline } from "./store/index.js";
+import { archilPassing } from "./workspace/archil-again.js";
 
 /** SQLITE_BUSY or SQLITE_LOCKED: another connection holds the database. */
 export const sqliteBusy = (error: unknown) => isObject(error) && error.code === "ERR_SQLITE_ERROR" && typeof error.errcode === "number" && [5, 6].includes(error.errcode & 0xff);
@@ -42,6 +43,12 @@ export const homeBusy = () => new ApiError("home_busy", "the agent store is busy
  *  never a 500 and never a fault in the log or Sentry (logged). */
 export const serverStopping = () => new ApiError("unavailable", "the server is stopping; try again", { retry_after_ms: 1_000 });
 
+/** The answer to a request whose Archil disk throttled it, failed or never answered (archilPassing): unavailable (503,
+ *  retryable), in the words archil.ts said it in. The provider's wait, so never a 500 and never a fault in Sentry
+ *  (logged); archil.ts has put Archil's own words on the log. No try is made again here: the disk's client has made its
+ *  own, and more would feed a throttle. */
+const diskUnavailable = (error: Error) => new ApiError("unavailable", error.message, { retry_after_ms: 5_000 });
+
 /** The answer to a run, a trigger or a write refused because its agent is being deleted (the store's AgentDeleting, read
  *  in the transaction that would start or reopen the run or write the trigger; the server's own check for a write). */
 export const agentDeleting = (agentId: string) =>
@@ -57,21 +64,22 @@ export const purgedAgent = (agent: { id: string; archivedAt: number | null; purg
   });
 
 /** What a request's error answers, over HTTP and through an MCP tool alike (server.ts, mcp.ts dispatch): an ApiError as
- *  it is; a busy store home_busy (409, retryable), never 500; a store the server's stop closed unavailable (503,
- *  retryable); a run of an agent being deleted agent_not_runnable (409);
- *  a write to a purged agent purged (410); anything else internal, its message kept. */
+ *  it is; a busy store home_busy (409, retryable), never 500; a store the server's stop closed, or an Archil disk
+ *  that may answer later (diskUnavailable), unavailable (503, retryable); a run of an agent being deleted
+ *  agent_not_runnable (409); a write to a purged agent purged (410); anything else internal, its message kept. */
 export const answerOf = (error: unknown): ApiError =>
   error instanceof ApiError ? error
     : storeBusy(error) ? homeBusy()
     : error instanceof StoreClosed ? serverStopping()
+    : archilPassing(error) ? diskUnavailable(error)
     : error instanceof AgentDeleting ? agentDeleting(error.agentId)
     : error instanceof AgentPurged ? purgedAgent({ id: error.agentId, archivedAt: error.archivedAt, purgedAt: error.purgedAt })
     : new ApiError("internal", (error as Error)?.message ?? String(error));
 
 /** Whether a request's error goes to the server's log: every fault the server did not answer on purpose. A busy wait
- *  is not one, nor a store the server's own stop closed; a transaction past its deadline is (something held the store
- *  that long). */
-export const logged = (error: unknown): boolean => !(error instanceof ApiError) && !(error instanceof AgentDeleting) && !(error instanceof AgentPurged) && !(error instanceof StoreClosed) && (!storeBusy(error) || error instanceof StoreDeadline);
+ *  is not one, nor a store the server's own stop closed, nor a disk's failure that may pass (archil.ts logged it); a
+ *  transaction past its deadline is (something held the store that long). */
+export const logged = (error: unknown): boolean => !(error instanceof ApiError) && !(error instanceof AgentDeleting) && !(error instanceof AgentPurged) && !(error instanceof StoreClosed) && !archilPassing(error) && (!storeBusy(error) || error instanceof StoreDeadline);
 
 /** Whether a request's error is its own client hanging up before its body was read to its end (GREP-3KW): Node's
  *  `aborted` (ECONNRESET) from the request's abortIncoming, or a premature close of it, met by a body reader (bodyOf,

@@ -194,7 +194,7 @@ function keepAll(values: readonly string[], options: Choice[], note: string): Fi
  *  number `gte`. A judged route's unsure: the branch taken when the answer is less sure than gte, both needed. A sift's
  *  keep: the question it keeps on (a yes-or-no or score question of its schema, or how sure any answer is), and the
  *  least answer kept, which it may leave out. Read off the node's questions as the DSL's graph gives them. */
-export type AnswerRule = { pick: "branch" | "path"; options: Choice[]; gteNeeded: boolean };
+export type AnswerRule = { pick: "branch" | "path"; options: Choice[]; gteNeeded: boolean; minimum?: number };
 
 /** The rule of `field` (a judged route's `unsure`, a sift's `keep`) valued `value`, or undefined for any other field,
  *  and for a value that is not such a rule, which the form shows as the JSON it is. */
@@ -210,10 +210,10 @@ export function answerRule(doc: WorkflowDocument, path: string, field: string, v
     return branches.length ? { pick, gteNeeded: true, options: keep(named, branches.map((branch) => ({ value: branch, label: branch })), words.unknownBranch).options } : undefined;
   }
   return questions.length ? {
-    pick, gteNeeded: false,
+    pick, gteNeeded: false, minimum: questions.some(q => q.type === "noul" && q.id === named) ? 0.5 : 0,
     options: keep(named, questions.flatMap((question) => [
-      ...(question.type === "noul" || question.type === "score" ? [{ value: question.id, label: question.id, ...(question.instructions ? { description: question.instructions } : {}) }] : []),
-      { value: `${question.id}.confidence`, label: `${question.id}.confidence`, description: format(words.confidence, { id: question.id }) },
+      ...(question.type === "noul" || question.type === "score" ? [{ value: question.id, label: format(words.keepAnswer, { id: question.id }), ...(question.instructions ? { description: question.instructions } : {}) }] : []),
+      { value: `${question.id}.confidence`, label: format(words.keepConfidence, { id: question.id }), description: format(words.confidence, { id: question.id }) },
     ]), words.unknownQuestion).options,
   } : undefined;
 }

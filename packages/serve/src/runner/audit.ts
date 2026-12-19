@@ -53,8 +53,7 @@ import { lastRunsOf, sinceReset } from "../learn/compile.js";
 import { type AuditDisagreement, CHECK_TEXT_MAX, compareAnswers, comparedGrade, comparedOf, gradesOf, type PromotionRecord, promotionOf, promotionsOf, promotionStartOf, recordPromotion, servingOf } from "../learn/promote.js";
 import { excerptShown } from "../redact/secrets.js";
 import type { Shown } from "../learning.js";
-import { auditRoomOf } from "./learning-end.js";
-import { rateOfLimits } from "../run-limits.js";
+import { guardBound, learningRoomOf, type RoomReads } from "./learning-end.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
 import { answerJudged, answerOf, answerRowOf } from "./promotion.js";
 import { servedOf, type WorkflowFirst } from "./workflow-first.js";
@@ -84,6 +83,9 @@ export type AuditDeps = {
   /** What the claim queued to start at its run's end (learning-work.ts atRunEnd): run after the end-of-run step, before
    *  the audit's start (withAudit). */
   readonly atEnd?: AtRunEnd;
+  /** The claim's own reads for its learning work's room under its turn's guard (learning-end.ts RoomReads, guardRoomOf):
+   *  its fenced turn budget, and what its paid steps and computers hold open now. Absent: no room under the guard. */
+  readonly roomReads?: RoomReads;
 };
 
 /** The words a second hold within stop_window leaves on its record: what the owner reads. */
@@ -186,9 +188,11 @@ async function auditAtEnd(deps: AuditDeps & { readonly launch: RunLaunch; readon
     const served = servedOf(entries);
     if (!served?.digest) return;
     if ((await runPathOverStore(deps.store, runId, deps.launch.learning, deps.redact)).path !== "workflow") return;
-    const capUsd = deps.launch.maxCostUsd;
-    // On a run with rates, what its cap leaves, given in the shadow's dollars (auditRoomOf).
-    await startAudit({ ...deps, runId, ...(capUsd !== undefined ? { room: () => auditRoomOf(deps.store, runId, capUsd, entries, rateOfLimits(deps.launch.limits)) } : {}) }, { name: served.workflow, digest: served.digest });
+    // On a run with rates, what its cap leaves, given in the shadow's dollars (auditRoomOf). With no cap, under its
+    // turn's guard, what the guard leaves its turn (learning-end.ts learningRoomOf).
+    const bound = deps.launch.maxCostUsd !== undefined || guardBound(deps.launch);
+    const room = bound ? async () => (await learningRoomOf(deps.store, runId, deps.launch, entries, deps.roomReads)) ?? 0 : undefined;
+    await startAudit({ ...deps, runId, ...(room ? { room } : {}) }, { name: served.workflow, digest: served.digest });
   } catch (error) {
     deps.log(`workflow-first: the audit of this run did not start (${(error as Error)?.message ?? error})`);
   }

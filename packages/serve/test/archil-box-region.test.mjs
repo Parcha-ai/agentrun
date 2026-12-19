@@ -6,7 +6,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { PROVIDERS } from "@parcha/agentrun-computer";
-import { agent, FAUX, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { paneCodex, regionalAgent } from "./fixtures/archil-codex.mjs";
+import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 
@@ -119,7 +120,7 @@ test("a single-account pane keeps the original launch without a separate disk re
   const { api, store } = await serve(t, { runner: false });
   const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
-  const start = await api("POST", "/agents/notes/runs", { input: { content: "Hi" }, pane: "pi" });
+  const start = await api("POST", "/agents/notes/runs", { input: { content: "Hi" }, pane: "codex" });
   assert.equal(start.status, 202, JSON.stringify(start.body));
   const launch = (await store.runs.launch(start.body.run_id)).body;
   assert.equal(launch.archil_disk, undefined);
@@ -138,15 +139,16 @@ for (const source of ["regional", "legacy", "absent"]) for (const same of [true,
     ["AGENTRUN_ARCHIL_PLACEMENT", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
     const disk = new FakeArchilDisk();
     const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
-    const { api, data, store } = await serve(t, { runner: false, archilControl: { fetch: control.fetch } });
-    const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
+    const definition = regionalAgent(t);
+    const { api, data, store } = await serve(t, { runner: false, faux: undefined, archilControl: { fetch: control.fetch } });
+    const made = await api("POST", "/agents", definition);
     assert.equal(made.status, 201, JSON.stringify(made.body));
     const agentDisk = "dsk-00000000000000ac";
     if (pinned) await store.settings.put("archil.agent.notes", { diskId: agentDisk, region: east, scope: { kind: "agent", id: "notes" } });
     if (source === "legacy") await store.settings.put("archil.agent.notes", { diskId: agentDisk });
     const workspace = { diskId: disk.id, region, scope: { kind: "workspace", id: null } };
     await store.settings.put("archil.workspace-disk", { ...workspace, pending: true });
-    const start = await api("POST", "/agents/notes/runs", { input: { content: "Hi" }, pane: "pi" });
+    const start = await api("POST", "/agents/notes/runs", { input: { content: "Hi" }, pane: "codex" });
     assert.equal(start.status, 202, JSON.stringify(start.body));
     const run = start.body.run_id;
     const launch = (await store.runs.launch(run)).body;
@@ -155,7 +157,7 @@ for (const source of ["regional", "legacy", "absent"]) for (const same of [true,
     await store.settings.put("archil.workspace-disk", workspace);
     let boxRequested = false;
     const close = await startInProcessRunner(data, {
-      faux: FAUX, archil: { makeDisk: () => disk, control: { fetch: control.fetch } },
+      paneCodex, archil: { makeDisk: () => disk, control: { fetch: control.fetch } },
       // A legacy disk used the east default at admission. The runner now defaults to west.
       ...(source === "legacy" ? { envWith: { AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey } } : {}),
       computerForClaim: async () => { boxRequested = true; throw new Error("The pane requested a box."); },
