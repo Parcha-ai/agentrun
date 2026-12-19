@@ -613,12 +613,12 @@ test("a result check takes its identity from the claim even when the call names 
   assert.deepEqual([sent.run_id, sent.agent_id, sent.labels], [identity.runId, identity.agentId, labels]);
 });
 
-test("MCP reports temporary moderation pressure and delivers the next explicit read after the hold settles", async t => {
+for (const ledger of ["runner", "journal"]) test(`MCP reports temporary pressure only for a live hold and delivers the next explicit read on the ${ledger} ledger`, async t => {
   const { storeOn } = await import("./store-helpers.mjs");
   const { heldJev } = await import("../dist/runner/held-jev.js");
   const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
   const { jevHoldUsd } = await import("../dist/decision-cap.js");
-  const { pageGuardRequest } = await import("@parcha/agentrun-web/server");
+  const { guardParts, guardPolicy, guardWindows, pageGuardRequest } = await import("@parcha/agentrun-web/server");
   const { store } = await storeOn(t);
   await store.agents.create({ id: "agent-a", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: [] } });
   await store.runs.create({ id: "run-a", agentId: "agent-a", revisionId: "rev" });
@@ -634,7 +634,7 @@ test("MCP reports temporary moderation pressure and delivers the next explicit r
     await release.promise;
     return { injection: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } };
   } };
-  const jev = heldJev(binding, store, claim, env, runnerLedger(store, claim, 1), () => {}, async () => true);
+  const jev = heldJev(binding, store, claim, env, ledger === "journal" ? ledger : runnerLedger(store, claim, 1), () => {}, async () => true);
   const { gateway, fake } = await setup(t, { resultGuard: { ...identity, mode: "gate", decider: jev.host } });
   const read = () => gateway.call("fake", "add", { a: 2, b: 3 }, { signal: t.signal });
   const calls = () => fake.log.filter(entry => entry.tool === "add").length;
@@ -652,4 +652,14 @@ test("MCP reports temporary moderation pressure and delivers the next explicit r
   assert.equal(calls(), 1, "settling never replays the tool");
   assert.equal(textOf(await read()), "5");
   assert.deepEqual([calls(), sends], [2, 2]);
+
+  const large = await gateway.call("fake", "long", {}, { signal: t.signal });
+  assert.equal(large.isError, true);
+  assert.match(textOf(large), /operator Jev ceiling/);
+  if (ledger === "journal") {
+    const web = await guardParts(jev.host, "https://example.test/", 200, guardWindows(LONG), { signal: t.signal, ms: 8000 }, guardPolicy("gate"));
+    assert.equal(web.refusal.retryable, true);
+    assert.match(web.refusal.withheld, /Retry the read/);
+  }
+  assert.equal(sends, 2, "neither oversized check reaches the judge");
 });
