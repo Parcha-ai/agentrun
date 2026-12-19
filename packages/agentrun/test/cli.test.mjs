@@ -289,6 +289,9 @@ test("help: agentrun help lists the commands, a noun lists its verbs, a command'
   const start = cli(["runs", "start", "--help"]);
   assert.equal(start.code, 0);
   assert.match(start.out, /--max-cost-usd NUMBER/);
+  const guide = readFileSync(join(ROOT, "packages/agentrun/skills/agentrun-cli/references/commands.md"), "utf8");
+  assert.match(guide, /\bagentrun codex\b/);
+  assert.doesNotMatch(guide, /\bagentrun (?:pi|claude|agy)\b/);
   assert.match(cli(["--help"]).out, /^Usage: npx @parcha\/agentrun \[--port N\]/);
 });
 
