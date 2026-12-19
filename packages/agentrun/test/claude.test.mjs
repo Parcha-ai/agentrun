@@ -14,7 +14,7 @@ const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
 /** util-linux's script(1), which gives the command a terminal of its own; without it the exit test is skipped. */
 const SCRIPT = spawnSync("script", ["--version"]).status === 0;
 
-test("agentrun claude is a command of this CLI's, beside codex and pi", () => {
+test("agentrun claude is a command of this CLI's, beside codex and agy", () => {
   assert.ok(LOCAL.includes(CLAUDE));
   assert.deepEqual(CLAUDE.command, ["claude"]);
   assert.match(CLAUDE.route, /attach\/claude/);
@@ -47,7 +47,7 @@ test("agentrun claude's pane: in a GitHub checkout the repo's one agent (whichev
   const git = checkout(dir, "git@github.com:acme/widget.git");
   const of = (base, argv, given, gitDir) => paneOf(claudePane, TOKEN, base, argv, given, gitDir);
 
-  // The agent agentrun pi made for the repo is Claude Code's too.
+  // An agent bound to the repo is Claude Code's too.
   const bound = await projectServer(t, TOKEN, { agents: [{ agent_id: "widget", definition: { id: "widget", harness: "pi", repo: "acme/widget" } }] });
   const one = await of(bound.base, [], env, git);
   assert.equal(one.code, 0, one.said);
@@ -134,7 +134,7 @@ test("agentrun claude and agy: a --max-cost-usd not applied is said again once t
 });
 
 test("agentrun claude exits once its terminal is gone, even when the server never answers the WebSocket's close", { timeout: 60_000, skip: SCRIPT ? false : "no script(1) here to give the command a terminal" }, async (t) => {
-  // As `agentrun pi` and `agentrun agy` (pane.mjs leaveWith): Node's WebSocket waits for the server's answer to its close
+  // As `agentrun agy` (pane.mjs leaveWith): Node's WebSocket waits for the server's answer to its close
   // with no bound, its socket holding the process open, so on a deployed server the command said how to attach again
   // and then did not exit for 20 s and more.
   const silent = await silentServer(t);

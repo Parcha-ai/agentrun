@@ -24,7 +24,10 @@ import { LOCAL } from "./local.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { apiBase, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
 
-export const NOUNS = new Set(["api", "help", ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
+/** Names of removed commands. An older CLI installed agentrun-NAME programs for them, so PATH is never searched for these.
+ *  They stay CLI words, so a launcher flag before one (--base-url URL pi) still gets the CLI's unknown-command refusal. */
+const RETIRED = new Set(["pi"]);
+export const NOUNS = new Set(["api", "help", ...RETIRED, ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
 const DEFAULT_BASE_URL = "http://127.0.0.1:7340/v2"; // key-gate: loopback-rule the default address of the server started on this machine
 const START = "start it with `npx @parcha/agentrun`, or pass --base-url (or set AGENTRUN_BASE_URL) to the address the server printed";
 const GLOBAL = { "base-url": { type: "string" }, data: { type: "string" }, help: { type: "boolean", short: "h" } };
@@ -1103,7 +1106,7 @@ const isFile = (file) => {
  *  (its file names match in any case there); PATHEXT is not read. `platform` is for the tests; the paths are this
  *  machine's. */
 export function externalOf(name, env, platform = process.platform) {
-  if (!EXTERNAL_NAME.test(name)) return undefined;
+  if (!EXTERNAL_NAME.test(name) || RETIRED.has(name.toLowerCase())) return undefined;
   const stem = `agentrun-${name}`;
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!isAbsolute(dir)) continue;

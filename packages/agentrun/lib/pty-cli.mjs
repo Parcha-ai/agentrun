@@ -14,7 +14,7 @@
 // opens a new conversation, `--new` opens one beside the others, and `resume [ID]` resumes one by its id or asks the CLI
 // for its own list. Each terminal of the pane is a conversation of its own, side by side.
 //
-// The agent is the project, as for `agentrun codex` and `agentrun pi` (pane.mjs repoAgent): in a checkout whose origin is
+// The agent is the project, as for `agentrun codex` (pane.mjs repoAgent): in a checkout whose origin is
 // on GitHub, the agent bound to that repo, made when there is none. The server answers a pane start of an agent with a
 // live pane of the same CLI with that pane (`existing: true`), so the command in the same checkout joins it.
 import { AGENT_ID, againCommand, attachPath, call, ENDED, githubRepo, ID, leaveWith, originOf, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";

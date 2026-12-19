@@ -181,9 +181,7 @@ const OWN = "agentrun-pane-";
 const ASK_MS = 10_000;
 /** The methods of pi's extension_ui_request that are a dialog pi waits on an answer to. */
 const DIALOGS = new Set(["select", "confirm", "input", "editor"]);
-/** The type of the front's own line to its clients that a dialog pi asked is closed: one client answered it, or its own
- *  timeout passed. pi's RPC says neither, so a TUI showing the dialog closes its copy on this line (pi-tui.mjs holds the
- *  same name; pi.test.mjs holds the two equal). */
+/** Tells connected clients to close a dialog when someone answers it or its timeout expires. */
 export const DIALOG_CLOSED = "agentrun_dialog_closed";
 
 /** The pi this pane's lists below were read against (package.json pins it exactly); a test fails when the installed pi
