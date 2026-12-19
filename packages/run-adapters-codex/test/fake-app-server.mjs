@@ -718,7 +718,12 @@ async function handle(m) {
       if (process.env.FAKE_CODEX_OFFERED) appendFileSync(process.env.FAKE_CODEX_OFFERED, `${JSON.stringify(thread.dynamicTools.map((t) => t.name))}\n`);
       // `FAKE_CODEX_RESUMES`: each resume's thread id, one line each, for a test to read.
       if (process.env.FAKE_CODEX_RESUMES) appendFileSync(process.env.FAKE_CODEX_RESUMES, `${p.threadId}\n`);
-      return reply({ thread: { id: p.threadId, path, ...(p.excludeTurns ? {} : { turns: turnsOf(lines) }) } });
+      const answer = { thread: { id: p.threadId, path, ...(p.excludeTurns ? {} : { turns: turnsOf(lines) }) } };
+      // `FAKE_CODEX_CLIENT_RESUME_MS`: a client's resume, through the hub (the thread's id and the answer's shape alone, where
+      // the harness's names its settings too), is answered that much later.
+      const client = Object.keys(p).every((key) => ['threadId', 'excludeTurns', 'initialTurnsPage'].includes(key));
+      const late = client ? Number(process.env.FAKE_CODEX_CLIENT_RESUME_MS ?? 0) : 0;
+      return void (late ? setTimeout(() => reply(answer), late) : reply(answer));
     }
     case 'thread/unsubscribe':
       unsubscribed = true;

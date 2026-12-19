@@ -37,6 +37,8 @@ import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAtta
 
 /** A name app-server accepts for a dynamic tool. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+/** How long a drive woken for clients must have run before its end wakes the next one by itself. */
+const REWAKE_AFTER_MS = 2_000;
 
 /**
  * The name Codex is given a host tool by. App-server reserves `mcp__` names for its own MCP client's tools and refuses a
@@ -490,6 +492,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       /** Drives a wake started that failed in a row: a third stops the waking, until a turn ends. */
       let wakeFailures = 0;
       const startDrive = (current: Drive, woken = false) => {
+        const startedAt = Date.now();
         const entry = { of: current, done: harness.drive(current) };
         driving = entry;
         const clear = () => void (driving === entry && (driving = undefined));
@@ -499,8 +502,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             if (woken) wakeFailures += 1;
             if (woken && !current.signal.aborted) options.log?.("codex: an attached session's drive failed", { error: String((error as Error)?.message ?? error).slice(0, 200) });
           })
-          // Clients still here (the hold reached the invocation's end): the next drive now, not at their next request.
-          .finally(() => void (hub?.size && !driving && wake()));
+          // Clients still here (the hold reached the invocation's end): the next drive now, not at their next request. One
+          // that ended at once (an invocation with no time left to hold) waits for the clients' next request instead.
+          .finally(() => void (hub?.size && !driving && Date.now() - startedAt >= REWAKE_AFTER_MS && wake()));
         return entry;
       };
       /** The drive of a turn begun after `before` turns: its end in the log, or the drive's end (its failure thrown). Without
@@ -587,14 +591,21 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           await closeHost();
         },
       });
+      let admitting: Promise<void> = Promise.resolve();
       return {
         get state() { return session.state; },
-        async send(text, sent) {
-          await ready();
-          // A session with clients keeps the host's id, which a client's turn/start waits on (attach.ts); one placed before is new.
-          const id = hub && sent?.id && CLIENT_ID.test(sent.id) && !drive.state().submissions.some((s) => s.id === sent.id) ? sent.id : randomUUID();
-          await drive.submit({ id, kind: "prompt", text });
-          void run();
+        send(text, sent) {
+          // One at a time (two clients' turns at once): each send's turn has begun before the next waits for it to end, so
+          // each turn is tracked on its own.
+          const admitted = admitting.then(async () => {
+            await ready();
+            // A session with clients keeps the host's id, which a client's turn/start waits on (attach.ts); one placed before is new.
+            const id = hub && sent?.id && CLIENT_ID.test(sent.id) && !drive.state().submissions.some((s) => s.id === sent.id) ? sent.id : randomUUID();
+            await drive.submit({ id, kind: "prompt", text });
+            void run();
+          });
+          admitting = admitted.catch(() => {});
+          return admitted;
         },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");

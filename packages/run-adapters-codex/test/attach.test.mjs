@@ -317,6 +317,70 @@ test("a client hears the thread only once it resumes it, and is answered for the
   tui.close();
 });
 
+test("a client whose send throws loses its own messages only: another client and the session's turn go on", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  const broken = s.session.attach({ send: (m) => { if (m.method) throw new Error('socket gone'); } }, s.door);
+  broken.receive({ id: 1, method: 'thread/resume', params: {} });
+  const tui = client(s.session, s.door);
+  await tui.ask('thread/resume', {});
+  await s.session.send('first');
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  await until(() => tui.got.some((m) => m.method === 'turn/completed'));
+  broken.close();
+  tui.close();
+});
+
+test("a turn that starts and ends while a client's resume is unanswered reaches that client after the answer", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { env: { FAKE_CODEX_CLIENT_RESUME_MS: '3000' } });
+  await s.session.send('first');
+  await s.session.turnEnd();
+  const tui = client(s.session, s.door);
+  const resuming = tui.ask('thread/resume', { excludeTurns: true });
+  // The client's resume waits on app-server; the console's turn runs meanwhile, on the drive the client woke.
+  await new Promise((r) => setTimeout(r, 300));
+  await s.session.send('during the resume');
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  assert.ok(!tui.got.some((m) => m.id !== undefined), 'the turn ended while the resume was unanswered');
+  const answer = await resuming;
+  assert.ok(answer.result.thread.id);
+  await until(() => tui.got.some((m) => m.method === 'turn/completed'));
+  const at = tui.got.indexOf(answer);
+  assert.ok(tui.got.findIndex((m) => m.method === 'turn/completed') > at, 'sent after the answer');
+  tui.close();
+});
+
+test("two clients' turns at once are two turns of the session, each answered with its own", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  const a = client(s.session, s.door);
+  const b = client(s.session, s.door);
+  const [one, two] = await Promise.all([
+    a.ask('turn/start', { input: [{ type: 'text', text: 'from a' }] }),
+    b.ask('turn/start', { input: [{ type: 'text', text: 'from b' }] }),
+  ]);
+  assert.ok(one.result?.turn?.id && two.result?.turn?.id, JSON.stringify([one, two]));
+  assert.notEqual(one.result.turn.id, two.result.turn.id);
+  // The session tracks the later turn's own end: it is not settled by the first one's.
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  assert.equal((await s.transcript()).filter((d) => d.type === 'turn').length, 2);
+  assert.deepEqual(texts(await s.transcript(), 'assistant').sort(), ['echo: from a', 'echo: from b']);
+  a.close();
+  b.close();
+});
+
+test("a folder a client names is not sent to app-server: the session's own are used", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { env: (dir) => ({ FAKE_CODEX_FRAMES: join(dir, 'frames') }) });
+  const tui = client(s.session, s.door);
+  await tui.ask('thread/resume', {});
+  await tui.ask('skills/list', { cwds: ['/elsewhere'], forceReload: true });
+  await tui.ask('config/read', { cwd: '/elsewhere', includeLayers: true });
+  const frames = readFileSync(join(s.dir, 'frames'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).frame);
+  const asked = frames.filter((f) => f.method === 'skills/list' || f.method === 'config/read');
+  assert.equal(asked.length, 2);
+  assert.ok(asked.every((f) => !JSON.stringify(f.params).includes('/elsewhere')), JSON.stringify(asked));
+  assert.equal(asked.find((f) => f.method === 'skills/list').params.forceReload, true);
+  tui.close();
+});
+
 function alive(pid) {
   try {
     process.kill(pid, 0);

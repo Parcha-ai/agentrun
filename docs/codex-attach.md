@@ -40,7 +40,9 @@ app-server.
    that has resumed the run's thread or started a turn, as app-server sends a connection only the threads it
    subscribed to, so the TUI streams each turn, whoever sent it. App-server's own requests (dynamic tool calls,
    approvals) are answered by the harness's existing rules, never by a client. With built-ins on (step 2 below), an
-   approval the rules leave open becomes the run's ask, answerable from any client.
+   approval the rules leave open becomes the run's ask, answerable from any client. The host applies the run's redactor
+   to what it sends a client, as it does to the session's live events: notifications come as Codex wrote them, and only
+   the host holds the run's secrets.
 5. **Hold and attach without a turn.** While a client is attached, a drive whose inbox is empty keeps app-server up and
    waits for the next submission instead of exiting. It lets go when the last client has been gone for a grace period
    (default 30 s), or near the invocation's deadline, after which the hub relinks the next drive. A client that

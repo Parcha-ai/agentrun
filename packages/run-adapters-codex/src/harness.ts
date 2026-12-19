@@ -310,6 +310,9 @@ export const TIMEOUT_TEXT = 'The command ran out of time in this invocation and 
 export const NO_TIME_TEXT = 'Not run: too little time was left in this invocation to run it and record its outcome. Nothing happened; make the same call again.';
 /** How often a drive holding app-server for its clients looks at its inbox with no hint, ms. */
 const HOLD_LOOK_MS = 1_000;
+/** The least a turn a held drive takes has before its invocation's command margin: one with less is left to the next
+ *  drive, which has an invocation (and a deadline) of its own. */
+const HOLD_TURN_MS = 60_000;
 /** Rollout tail failures in one turn before the turn ends with an `Unavailable` instead of another redelivery. */
 const MAX_TAIL_FAILURES = 3;
 /** The journal stream of the bubblewrap self-test's verdict: `{ sandboxMode, reason? }`, the first one kept. */
@@ -1746,16 +1749,18 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
 
       /**
        * With clients attached (options.attach), app-server held after the inbox empties: true once a submission is waiting,
-       * false once no client wants the session or the invocation nears its end (the next drive links again).
+       * false once no client wants the session or the invocation nears its end (the next drive links again, and takes a
+       * submission that came too late for this one, under its own deadline).
        */
       const hold = async (): Promise<boolean> => {
         const point = options.attach;
         if (!point) return false;
-        const until = deadline - COMMAND_MARGIN_MS;
+        const until = deadline - COMMAND_MARGIN_MS - HOLD_TURN_MS;
         for (;;) {
+          if (Date.now() >= until) return false;
           await guard(ctx.refresh());
           if (ctx.pending().length > 0) return true;
-          if (!point.wanted() || Date.now() >= until) return false;
+          if (!point.wanted()) return false;
           const offs: (() => void)[] = [];
           await guard(
             new Promise<void>((resolve) => {

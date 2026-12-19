@@ -21,7 +21,9 @@ import { RpcError } from './app-server.js';
 
 export type RpcMessage = Record<string, unknown>;
 
-/** A client's end: the host sends each message on (its WebSocket). */
+/** A client's end: the host sends each message on (its WebSocket). The host applies the run's redactor here, as it does
+ *  to the session's live events: app-server's notifications come as Codex wrote them, and only the host holds the run's
+ *  secrets. A send that throws is the host's to report; it never reaches the session (CodexAttachHub catches it). */
 export interface AttachClient {
   send(message: RpcMessage): void;
 }
@@ -104,6 +106,9 @@ export class CodexAttachHub implements AttachPoint {
    *  app-server sends a connection a thread's notifications only once it has subscribed. A client that joins later is
    *  not sent what the session's app-server said before (its startup notices, a thread it started for the harness). */
   private readonly subscribed = new Set<AttachClient>();
+  /** Clients whose resume is still unanswered: what app-server says meanwhile is kept for each, and sent after its answer
+   *  (a turn that starts and ends during the resume reaches it all the same). */
+  private readonly resuming = new Map<AttachClient, RpcMessage[]>();
   private readonly listeners = new Set<() => void>();
   private live: AttachLink | undefined;
   private linked: { promise: Promise<AttachLink>; resolve: (link: AttachLink) => void };
@@ -166,7 +171,18 @@ export class CodexAttachHub implements AttachPoint {
     const turn = (notification.params as { turn?: { id?: unknown } } | undefined)?.turn?.id;
     if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
     else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
-    for (const client of this.subscribed) client.send({ method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) });
+    const message = { method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) };
+    for (const kept of this.resuming.values()) kept.push(message);
+    for (const client of this.subscribed) this.deliver(client, message);
+  }
+
+  /** A message to one client: one whose send throws loses it, and no other client or the session does. */
+  private deliver(client: AttachClient, message: RpcMessage): void {
+    try {
+      client.send(message);
+    } catch (error) {
+      this.options.log?.('codex attach: a client could not be sent a message', { method: String(message.method ?? 'answer'), error: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
   }
 
   started(id: string, answer: unknown): void {
@@ -202,13 +218,22 @@ export class CodexAttachHub implements AttachPoint {
         const method = message.method;
         if (method === 'turn/start' || method === 'turn/steer') this.subscribed.add(client);
         if (method === 'thread/unsubscribe') this.subscribed.delete(client);
+        if (method === 'thread/resume' && !this.subscribed.has(client)) this.resuming.set(client, []);
         void this.answer(method, message.params, door, own).then(
           (result) => {
+            const kept = method === 'thread/resume' ? this.resuming.get(client) : undefined;
+            if (kept) this.resuming.delete(client);
             if (!open) return;
-            if (method === 'thread/resume') this.subscribed.add(client);
-            client.send({ id, result });
+            this.deliver(client, { id, result });
+            if (method === 'thread/resume') {
+              for (const one of kept ?? []) this.deliver(client, one);
+              this.subscribed.add(client);
+            }
           },
-          (error: unknown) => open && client.send({ id, error: errorOf(error) })
+          (error: unknown) => {
+            if (method === 'thread/resume') this.resuming.delete(client);
+            if (open) this.deliver(client, { id, error: errorOf(error) });
+          }
         );
       },
       close: () => {
@@ -217,6 +242,7 @@ export class CodexAttachHub implements AttachPoint {
         for (const one of own) this.starts.delete(one);
         this.clients.delete(client);
         this.subscribed.delete(client);
+        this.resuming.delete(client);
         if (this.clients.size === 0) {
           this.leftAt = Date.now();
           // The grace's end is a change too: a holding drive looks again then.
@@ -305,7 +331,7 @@ export class CodexAttachHub implements AttachPoint {
           threadId: link.threadId,
         });
       case 'thread/read':
-        return link.request('thread/read', { ...params, threadId: link.threadId });
+        return link.request('thread/read', { ...withoutPaths(params), threadId: link.threadId });
       case 'thread/list': {
         // The run's thread, whatever the client filters on: a TUI's `resume --last` asks app-server's index only, for its
         // own sources and account, and the harness's thread is in neither. Read from the thread itself. A list of
@@ -317,10 +343,21 @@ export class CodexAttachHub implements AttachPoint {
         const read = (await link.request('thread/read', { threadId: link.threadId })) as { thread?: unknown } | undefined;
         return { data: read?.thread ? [read.thread] : [], readStates: {}, nextCursor: null, backwardsCursor: null };
       }
+      case 'thread/turns/list':
+      case 'thread/items/list':
+        return link.request(method, { ...withoutPaths(params), threadId: link.threadId });
       default:
-        return link.request(method, params);
+        // A folder a client names is on the runner, not in the run's computer: the session's own are used.
+        return link.request(method, withoutPaths(params));
     }
   }
+}
+
+/** `params` without the folders and files a client names (`cwd`, `cwds`, `path`, `paths`): app-server reads them where it
+ *  runs, and a client is given only the session's own. */
+function withoutPaths(params: Record<string, unknown>): Record<string, unknown> {
+  const { cwd: _cwd, cwds: _cwds, path: _path, paths: _paths, ...rest } = params;
+  return rest;
 }
 
 /** A JSON-RPC error for a client: the hub's refusal, app-server's own answer, or the failure in words. */
