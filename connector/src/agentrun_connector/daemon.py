@@ -78,6 +78,7 @@ def tick(state, queue, stopping=None):
                     queue.usage_harnesses.discard(extra_h)
             queue.usage_cost_enabled = usage.get('cost_usd') is True or capabilities.get('usage_cost') is True or capabilities.get('session_details') is True
             queue.session_labels_enabled = capabilities.get('session_labels') is True
+            queue.project_identity_enabled = capabilities.get('project_identity') is True
             queue.session_details_enabled = capabilities.get('session_details') is True
             server_commands = capabilities.get('commands') is True or capabilities.get('session_replies') is True
             queue.commands_enabled = bool(state.data.get('allow_remote_commands') is True and server_commands)
@@ -86,6 +87,7 @@ def tick(state, queue, stopping=None):
             queue.usage_harnesses = set()
             queue.usage_cost_enabled = False
             queue.session_labels_enabled = False
+            queue.project_identity_enabled = False
             queue.session_details_enabled = False
             queue.commands_enabled = False
             queue.learning_associations_enabled = False
@@ -182,8 +184,10 @@ def tick(state, queue, stopping=None):
                                    since=min(since[item['source_id']] for item in matching))
                     if getattr(queue, 'measurement_ids', False):
                         options['usage_workspace'] = usage_scope
-                if getattr(queue, 'session_labels_enabled', False):
+                if getattr(queue, 'session_labels_enabled', False) and detail_source is not None:
                     options['collect_labels'] = True
+                if getattr(queue, 'project_identity_enabled', False):
+                    options['collect_project_identity'] = True
                 if candidate.id in learning_reports:
                     options.update(cli_learning=learning_reports[candidate.id], connector_id=epoch['connector_id'])
                 queue.observe(source["source_id"], candidate, **options)
@@ -406,10 +410,13 @@ def _selection_allows_session(selections, harness, external_session_id, loc):
     return False
 
 
-def _selection_allows_harness_run(selections, harness):
+def _selection_allows_harness_run(selections, harness, project_id=None):
     return any(
         source.get("harness") == harness
-        and source.get("mode") == "harness"
+        and (
+            source.get("mode") == "harness"
+            or (project_id and source.get("mode") == "project" and source.get("source_id") == project_id)
+        )
         and source.get("include_future_sessions") is True
         for source in selections
     )
@@ -435,34 +442,51 @@ def _selection_can_authorize_capture(selections, harness, external_session_id):
     return any(source.get("harness") == harness for source in selections)
 
 
-def _resolve_subscribed_project_target(state, selections, harness):
+def _selection_shares_project_name(selections, harness, external_session_id, project_id):
+    """Only share a folder-derived project name when the matching local selection opted in."""
+    for source in selections:
+        if source.get("harness") != harness or source.get("share_session_details") is not True:
+            continue
+        mode = source.get("mode")
+        if mode == "harness":
+            return True
+        if mode == "project" and source.get("source_id") == project_id:
+            return True
+        if mode == "session" and source.get("external_session_id") == external_session_id:
+            return True
+    return False
+
+
+def _resolve_subscribed_project_target(state, selections, harness, project_id=None):
     """Resolve an authorized project directory directly from --subscribe-project selections."""
+    requested_project_id = project_id
     projects = state.data.get("projects", {})
     if not isinstance(projects, dict):
         return None
     prefix = f"{harness}:"
     cwd_by_project_id = {}
-    for key, project_id in projects.items():
-        if isinstance(key, str) and key.startswith(prefix) and isinstance(project_id, str):
-            cwd_by_project_id[project_id] = key[len(prefix):]
+    for key, saved_project_id in projects.items():
+        if isinstance(key, str) and key.startswith(prefix) and isinstance(saved_project_id, str):
+            cwd_by_project_id[saved_project_id] = key[len(prefix):]
     for source in reversed(selections):
         if (
             source.get("harness") == harness
             and source.get("mode") == "project"
             and source.get("include_future_sessions") is True
+            and (requested_project_id is None or source.get("source_id") == requested_project_id)
         ):
-            project_id = source.get("source_id")
-            cwd = cwd_by_project_id.get(project_id)
+            selected_project_id = source.get("source_id")
+            cwd = cwd_by_project_id.get(selected_project_id)
             if isinstance(cwd, str) and bool(cwd) and Path(cwd).is_dir():
                 return {
                     "harness": harness,
-                    "project_id": project_id,
+                    "project_id": selected_project_id,
                     "project_path": cwd,
                 }
     return None
 
 
-def _resolve_session_target(state, selections, harness, external_session_id, *, require_project_dir=False):
+def _resolve_session_target(state, selections, harness, external_session_id, *, project_id=None, require_project_dir=False):
     """Look up an authorized local target (native_id, project_path, usage_path, model) within epoch selections."""
     locations = state.data.get("session_locations", {})
     detail_files = state.data.get("detail_files", {})
@@ -496,6 +520,8 @@ def _resolve_session_target(state, selections, harness, external_session_id, *, 
             ):
                 loc = {**loc, "harness": harness}
             if not _selection_allows_session(selections, harness, sid, loc):
+                continue
+            if project_id is not None and loc.get("project_id") != project_id:
                 continue
             if require_project_dir and not _has_valid_project_dir(loc):
                 continue
@@ -558,6 +584,7 @@ def process_commands(state, queue, epoch, stopping=None):
         kind = cmd.get("kind")
         harness = cmd.get("harness")
         ext_session = cmd.get("external_session_id")
+        project_id = cmd.get("project_id")
         if not isinstance(cmd_id, str) or not isinstance(lease_id, str):
             continue
 
@@ -565,7 +592,9 @@ def process_commands(state, queue, epoch, stopping=None):
             if not _selection_can_authorize_capture(selections, harness, ext_session):
                 post_complete(cmd_id, lease_id, {"status": "failed", "error": "Command target is not authorized by local selections."})
                 continue
-            target = _resolve_session_target(state, selections, harness, ext_session, require_project_dir=True)
+            target = _resolve_session_target(
+                state, selections, harness, ext_session, project_id=project_id, require_project_dir=True
+            )
             if target is None:
                 discovered, _ = observe_harness(
                     state,
@@ -583,9 +612,11 @@ def process_commands(state, queue, epoch, stopping=None):
                     lambda latest: _merge_session_locations(latest, discovered_locations),
                 ):
                     return None
-                target = _resolve_session_target(state, selections, harness, ext_session, require_project_dir=True)
+                target = _resolve_session_target(
+                    state, selections, harness, ext_session, project_id=project_id, require_project_dir=True
+                )
             if target is None and not ext_session:
-                target = _resolve_subscribed_project_target(state, selections, harness)
+                target = _resolve_subscribed_project_target(state, selections, harness, project_id)
             if target is None:
                 if ext_session:
                     explicit_session = any(
@@ -596,7 +627,9 @@ def process_commands(state, queue, epoch, stopping=None):
                     )
                     authorized_without_dir = (
                         explicit_session
-                        or _resolve_session_target(state, selections, harness, ext_session, require_project_dir=False) is not None
+                        or _resolve_session_target(
+                            state, selections, harness, ext_session, project_id=project_id, require_project_dir=False
+                        ) is not None
                     )
                     known_other_harness = any(
                         isinstance(loc, dict) and loc.get("harness") != harness
@@ -610,7 +643,7 @@ def process_commands(state, queue, epoch, stopping=None):
                     )
                     if authorized_without_dir:
                         err = "No local project directory is available for this session yet. Start or resume a session in your project and retry setup capture."
-                    elif _selection_allows_harness_run(selections, harness) and not known_other_harness:
+                    elif _selection_allows_harness_run(selections, harness, project_id) and not known_other_harness:
                         err = "No active or recent local session with a project directory was found for this harness yet. Start a session in your project and retry setup capture."
                     else:
                         err = "Command target is not authorized by local selections."
@@ -620,13 +653,17 @@ def process_commands(state, queue, epoch, stopping=None):
                 continue
             active_ids.add(cmd_id)
             try:
+                share_project_name = _selection_shares_project_name(
+                    selections, harness, ext_session, target.get("project_id") or project_id
+                )
                 bundle = capture_setup(
                     harness,
                     project_path=target.get("project_path"),
                     fallback_model=target.get("model"),
-                    display_name=target.get("display_name"),
+                    display_name=target.get("display_name") if share_project_name else None,
                     secrets=secrets,
                     require_project_dir=True,
+                    share_project_name=share_project_name,
                 )
                 result_payload = {"status": "completed", "setup_bundle": bundle}
             except (ValueError, OSError) as exc:
@@ -659,12 +696,14 @@ def process_commands(state, queue, epoch, stopping=None):
                     post_complete(cmd_id, lease_id, failure)
                     continue
             else:
-                if not _selection_allows_harness_run(selections, harness):
+                if not _selection_allows_harness_run(selections, harness, project_id):
                     failure = {"status": "failed", "error": "Harness is not authorized for new sessions by local selections."}
                     queue.mark_command_finished(cmd_id, "failed", payload=failure)
                     post_complete(cmd_id, lease_id, failure)
                     continue
-                target = _resolve_session_target(state, selections, harness, None, require_project_dir=True)
+                target = _resolve_session_target(
+                    state, selections, harness, None, project_id=project_id, require_project_dir=True
+                )
                 if not target:
                     failure = {"status": "failed", "error": "No selected working directory is available for this harness on this machine."}
                     queue.mark_command_finished(cmd_id, "failed", payload=failure)
@@ -707,7 +746,7 @@ def process_commands(state, queue, epoch, stopping=None):
                                 state, updated_selections, harness, ext_session, require_project_dir=True
                             ) is not None
                         else:
-                            still_allowed = _selection_allows_harness_run(updated_selections, harness)
+                            still_allowed = _selection_allows_harness_run(updated_selections, harness, project_id)
                         if not still_allowed:
                             return True
                 except APIError as error:
@@ -846,6 +885,7 @@ def run(state, once=False, interval=30, ready_fd=None):
         queue.usage_harnesses = set()
         queue.usage_cost_enabled = False
         queue.session_labels_enabled = False
+        queue.project_identity_enabled = False
         queue.session_details_enabled = False
         queue.commands_enabled = False
         queue.active_command_ids = set()

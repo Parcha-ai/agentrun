@@ -80,8 +80,10 @@ The timestamp, model and numeric counts accompany the session's opaque identifie
 activity and counters. A session that records no counters supplies no token total. Missing
 records, dropped queue entries, a bounded read gap or a rotated Codex file can leave partial coverage.
 
-Receivers advertising `session_labels: true` also receive bounded native session titles and project basenames
-for the selected sessions. Delegated sessions can use their native task basename and nickname. Conversation
+Receivers advertising `project_identity: true` receive the stable opaque project ID for each selected session.
+This ID is generated locally from the harness and working directory. It does not contain the directory path or
+folder name. Receivers advertising `session_labels: true` also receive bounded native session titles and project
+basenames only for selections connected with `--share-session-details`. Delegated sessions can use their native task basename and nickname. Conversation
 previews, prompts and full paths are never used as labels; unsafe names fall back to a harness label and a stable
 ID suffix. An idle session's renamed title is refreshed without waiting for its activity to change. Older receivers
 continue receiving the original activity metadata, without these additional fields.

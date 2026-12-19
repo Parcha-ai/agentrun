@@ -366,6 +366,8 @@ def _connect(args, state):
             "ingestion_mode": mode,
             "adapters": [{"harness": harness, "adapter_version": "1", "activity": "lifecycle"}
                          for harness in registered_harnesses], "selections": selections}
+    if isinstance(capabilities, dict) and capabilities.get("project_identity") is True:
+        body["supports_project_identity"] = True
     fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     unchanged = pending.get("origin") == api_origin and pending.get("fingerprint") == fingerprint
     body["operation_id"] = pending["operation_id"] if unchanged else str(uuid4())
