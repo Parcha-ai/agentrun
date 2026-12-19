@@ -1,6 +1,6 @@
 # Design note: the Codex TUI attached to a Codex-harness run
 
-Status: proposed, 2026-12-18. This page replaces the pane path (`runner/pane-loop.ts`, `codex-attach.ts`,
+Status: accepted, 2026-12-18. This page replaces the pane path (`runner/pane-loop.ts`, `codex-attach.ts`,
 `codex-front.ts`, `codex-upstream.ts`) for Codex. Pi, Claude Code and agy panes are out of scope.
 
 **The rule.** One run is one session, whatever the client (the Codex TUI, the console, MCP). It has one durable
@@ -65,7 +65,8 @@ app-server.
 
 ## Rollout
 
-Behind one capability. The adapter's `attach` option is off unless the host sets it, and serve sets it only under its
-attach flag, so the pane path keeps working until it is deleted. Order: (1) this hub, the hold and the one door, in the
-harness; (2) serve's front, hand-over and attach route for Codex-harness runs, and `agentrun codex` creating a regular
-run; (3) built-ins through exec-server with the jail; (4) delete the Codex pane path.
+No flag and no second path. The adapter's `attach` option is the seam a host turns on: serve sets it for every
+Codex-harness run once its front lands, and the Codex pane path is then removed, not kept beside it. Order: (1) this
+hub, the hold and the one door, in the harness; (2) serve's front, hand-over and attach route for Codex-harness runs,
+and `agentrun codex` creating a regular run, switching Codex outright; (3) built-ins through exec-server with the jail;
+(4) delete the Codex pane path, right behind (2).
