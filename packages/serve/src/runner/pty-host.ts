@@ -39,6 +39,8 @@ import { WebSocketServer, type RawData, type WebSocket } from "ws";
 
 /** The wire's version, said in `hello` and `ready`. */
 export const PTY_WIRE = 1;
+/** Where the host listens unless the runner names its live host. */
+const LOOPBACK = "127.0.0.1"; // key-gate: loopback-rule the one address the host listens on when no live host is named
 /** A new terminal's size when its first viewer says none that reads. */
 const DEFAULT_SIZE = { cols: 120, rows: 40 };
 /** The lines of scrollback the headless terminal keeps for a viewer's first frame. */
@@ -343,7 +345,7 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
     res.writeHead(426, { "content-length": body.length, "content-type": "text/plain" }).end(body);
   });
   front.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req)));
-  await new Promise<void>((resolve, reject) => front.once("error", reject).listen(0, opts.bind ?? "127.0.0.1", () => resolve()));
+  await new Promise<void>((resolve, reject) => front.once("error", reject).listen(0, opts.bind ?? LOOPBACK, () => resolve()));
   const port = (front.address() as AddressInfo).port;
 
   wss.on("connection", (ws) => {
