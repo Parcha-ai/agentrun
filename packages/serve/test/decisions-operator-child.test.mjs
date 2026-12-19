@@ -1811,10 +1811,13 @@ for (const unknown of [false, true]) test(`a decision outstanding at the job-end
   assert.deepEqual(await f.operator(), row);
 });
 
-for (const [subtotal, stripped] of [[0, false], [0.01, false], [0, true]]) {
-  test(`a free workflow answer before job end preserves the subtotal only with payer evidence (subtotal=${subtotal}, stripped=${stripped})`, async t => {
-    const f = await fixture(t, { gateway: { cost: 0 } });
-    if (subtotal) await f.start(({ decide }) => decide()); // A separate free call in an earlier claim.
+for (const [subtotal, stripped, absorbedUsd] of [[0, false], [0.01, false], [0, true], [0, false, 0], [0, false, 0.01]]) {
+  test(`a free workflow answer before job end preserves the subtotal only with payer evidence (subtotal=${subtotal}, stripped=${stripped}, prior absorbed=${absorbedUsd})`, async t => {
+    const absorbed = absorbedUsd !== undefined, gateway = { cost: absorbedUsd ?? 0 };
+    const f = await fixture(t, { gateway, absorbed });
+    if (subtotal || absorbed) await f.start(({ decide }) => decide());
+    gateway.cost = 0;
+    f.env.AGENTRUN_ABSORBED_PROVIDERS = "";
     const claim = await f.firstClaim();
     const id = await workflowBooking(f, claim, { legacy: stripped });
     if (subtotal) {
@@ -1826,12 +1829,12 @@ for (const [subtotal, stripped] of [[0, false], [0.01, false], [0, true]]) {
     }
     const receipt = await workflowReceipt(f, claim, id);
     await f.store.runs.update(claim, { state: "ended", costUsd: subtotal });
-    const expected = stripped ? null : subtotal;
+    const expected = stripped ? null : subtotal + (absorbedUsd ?? 0);
     assert.equal((await f.store.runs.get("run")).costUsd, expected);
     const usage = await runUsageOverStore(f.store, "run");
     assert.equal(usage.total.usd, expected);
-    if (!stripped) assert.deepEqual(usage.lines.filter(l => l.charged_by === "typesafe").map(l => [l.meter, l.billable, l.requests ?? l.quantity]),
-      [["tokens", false, 1], ...(subtotal ? [["tools", true, 1]] : [])]);
+    if (!stripped) assert.deepEqual(usage.lines.filter(l => l.charged_by === "typesafe").map(l => [l.attempt, l.meter, l.billable, l.requests ?? l.quantity, l.usd]),
+      [[1, "tokens", false, 1, 0], ...(subtotal || absorbed ? [[1, "tools", !absorbed, 1, absorbedUsd ?? 0]] : [])]);
     assert.deepEqual([receipt.cost_usd, receipt.cost_basis, receipt.operator_paid], [0, "reported", stripped ? undefined : true]);
   });
 }
@@ -1868,12 +1871,9 @@ test("an unpriced operator decision before learning stays unpriced", async t => 
   const f = await fixture(t, { gateway: { omitUsage: true } });
   const claim = await f.firstClaim();
   const id = await workflowBooking(f, claim);
-  const { recovery, close } = await workflowStore(f, claim);
-  try {
-    const receipt = await recovery.decision(id);
-    assert.equal(receipt.cost_usd, null);
-    await f.store.runs.update(claim, { state: "ended", costUsd: receipt.cost_usd });
-  } finally { await close(); }
+  const receipt = await workflowReceipt(f, claim, id);
+  assert.equal(receipt.cost_usd, null);
+  await f.store.runs.update(claim, { state: "ended", costUsd: receipt.cost_usd });
   const { lines, total } = await runUsageOverStore(f.store, "run");
   assert.equal(total.usd, null);
   assert.deepEqual(lines.map(l => [l.billable, l.usd, l.unpriced]), [[true, null, 1]]);
@@ -2093,6 +2093,15 @@ for (const state of ["ended", "failed", "stopped"]) test(`a job-end marker survi
   } else assert.equal(await f.operator(), undefined);
 });
 
+async function finishWithLearning(f, claim) {
+  await f.store.runs.update(claim, { state: "ended", costUsd: 0.035, metrics: { path: "agent" } }, {
+    also: [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: {
+      state: "dropped", reason: "empty", answered_at: "2026-12-08T00:00:00.000Z", job_cost_usd: 0.03, look_back_usd: 0.005,
+    } } }],
+  });
+  return f.store.learning.ledger("agent");
+}
+
 for (const reclaim of [false, true]) test(`a new decision after the job-end marker stays operator spend (reclaim=${reclaim})`, async t => {
   const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, ceiling: "0.01", gateway: { cost: 0.01 } });
   let claim = await f.firstClaim();
@@ -2113,12 +2122,7 @@ for (const reclaim of [false, true]) test(`a new decision after the job-end mark
   assert.equal(f.gw.requests.length, 1);
   assert.equal((await f.operator()).spent, 10_000);
   assert.equal(await f.customer(), 0);
-  await f.store.runs.update(claim, { state: "ended", costUsd: 0.035, metrics: { path: "agent" } }, {
-    also: [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: {
-      state: "dropped", reason: "empty", answered_at: "2026-12-08T00:00:00.000Z", job_cost_usd: 0.03, look_back_usd: 0.005,
-    } } }],
-  });
-  const { rows } = await f.store.learning.ledger("agent");
+  const { rows } = await finishWithLearning(f, claim);
   assert.deepEqual(rows.map(r => [r.jobUsd, r.lookBackUsd]), [[0.03, 0.005]]);
   assert.equal((await f.store.runs.get("run")).costUsd, 0.035);
   assert.deepEqual((await runUsageOverStore(f.store, "run")).lines.filter(l => l.charged_by === "typesafe"), []);
@@ -2317,12 +2321,7 @@ test("an operator decision adds to the job beside a separately priced learning t
   const f = await fixture(t, { server });
   const claim = await f.firstClaim();
   await (await jevAllowance(f.store, claim, {}, () => {})(0.02))(0.01, true);
-  await f.store.runs.update(claim, { state: "ended", costUsd: 0.035, metrics: { path: "agent" } }, {
-    also: [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: {
-      state: "dropped", reason: "empty", answered_at: "2026-12-08T00:00:00.000Z", job_cost_usd: 0.03, look_back_usd: 0.005,
-    } } }],
-  });
-  const { rows } = await f.store.learning.ledger("agent");
+  const { rows } = await finishWithLearning(f, claim);
   assert.deepEqual(rows.map(r => [r.jobUsd, r.lookBackUsd]), [[0.04, 0.005]]);
   assert.equal((await f.store.runs.get("run")).costUsd, 0.045);
 });
