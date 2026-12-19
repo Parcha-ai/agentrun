@@ -119,14 +119,11 @@ const NOT_THE_ASK = {
  *  PANE_CLI_WORDS). A pane takes its messages in its CLI: the server refuses them here (409 not_continuable). */
 const PANE_CLI: Record<NonNullable<Run["pane"]>, { name: string; command: string }> = {
   codex: { name: "Codex", command: "agentrun codex" },
-  pi: { name: "pi", command: "agentrun pi" },
-  claude: { name: "Claude Code", command: "agentrun claude" },
-  agy: { name: "agy", command: "agentrun agy" },
 };
 
 /** What a pane run's timeline says while the run has not ended, empty or below its last step: between its person's turns
  *  (working, idle) nothing is starting or working, so no spinner; mid-turn, its steps arrive as the runner mirrors the
- *  CLI's transcript (agy's, its conversation stores), every few seconds. */
+ *  CLI's transcript every few seconds. */
 export function paneTimelineLive(run: Pick<Run, "pane" | "status" | "state">): { title: string; note: string; spin: boolean } | undefined {
   const cli = run.pane ? PANE_CLI[run.pane] : undefined;
   if (!cli || (run.status !== "working" && run.status !== "queued")) return undefined;
@@ -141,7 +138,7 @@ export function paneTimelineLive(run: Pick<Run, "pane" | "status" | "state">): {
  *  paused workflow run starts no step until it is resumed. */
 function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, view: RunView): { title: string; note: string; spin: boolean } {
   // A pane between its person's turns: nothing is being written until they send the next one, in the CLI.
-  if (run.pane && run.status === "working" && run.state === "idle") return { title: "Between turns", note: `The session waits for your next message in ${PANE_CLI[run.pane].name}.`, spin: false };
+  if (run.pane && PANE_CLI[run.pane] && run.status === "working" && run.state === "idle") return { title: "Between turns", note: `The session waits for your next message in ${PANE_CLI[run.pane].name}.`, spin: false };
   // Paused at its spend cap: what it spent of its cap, from the served figures (without them, said without them).
   if (run.status === "input_required" && run.pending?.kind === "budget") {
     // Each figure only as served: a pause sent with its kind alone says so without an amount, as its banner does.
@@ -176,7 +173,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer);
   // A pane takes its messages in its CLI, never here (the server answers 409 not_continuable): no composer for it.
   const pane = run.pane ? PANE_CLI[run.pane] : undefined;
-  const view = sdk || cli || native || budget || pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
+  const view = sdk || cli || native || budget || run.pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
   const defaultTab: Tab = graphView ? "graph" : view.final && run.status === "completed" ? "report" : "timeline";
   const [picked, setTab] = useState<Tab>(initial ?? defaultTab);
   // A Graph tab that went away (the graph's read was refused) leaves the run's default tab open, never a blank view.
@@ -398,6 +395,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       </div>}
       {native && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">Native sessions cannot receive steering or follow-up messages. <a href={`#/playground?agent=${encodeURIComponent(run.agent_id)}`} className="underline underline-offset-2">Start a new native run</a> for another task.</p>}
       {cli && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{cliRunLabel(cli.runtime)} runs in your CLI. Continue, interrupt or retry the task in that original session. AgentRun records completed prompt windows and checked learning.</p>}
+      {run.pane && !pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This pane kind is no longer supported. Stop this run and use a regular run instead.</p>}
       {pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This run is a session in {pane.name}. Send it messages there: attach with <code className="font-mono">{pane.command} --run {run.run_id}</code>.</p>}
       {sdk && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{backendSdkLabel(sdk)} runs in your backend. Start, stop and follow up through that application's controls. AgentRun records the result and checked learning.</p>}
       {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}

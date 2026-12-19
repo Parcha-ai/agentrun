@@ -172,7 +172,7 @@ test("an upgrade checks Host before the share profile", async (t) => {
 test("pane and machine upgrades reach their own token checks on the API listener", async (t) => {
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" });
   const { port, lines } = await site(t, { apiOnly: true });
-  const pane = "/v2/runs/desk/attach/pi";
+  const pane = "/v2/runs/desk/attach/codex";
   assert.equal(await upgrade(t, port, pane), "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   assert.match(await upgrade(t, port, ATTACH_PATH), /^HTTP\/1\.1 401 Unauthorized\r\n/);
   assert.deepEqual(lines.filter((line) => line.includes(" event=auth_failed ")).map((line) => line.slice(line.indexOf("route="))),

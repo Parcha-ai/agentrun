@@ -177,9 +177,8 @@ export function httpListener(deps: ListenerDeps) {
     if (refusesHost(req, deps.names)) return deny("403 Forbidden");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (deps.shareHost) return deny("404 Not Found");
-    // EXPERIMENTAL (agent-attach.ts): the owner's own TUI (Codex's; pi's, `agentrun pi`; a Claude Code pane's terminal,
-    // `agentrun claude`) attaching to a pane's live session (a launch's pane), on the server's token: the run's runner
-    // handed the session over in the store, its token sealed. The socket ends with the session's claim.
+    // The owner attaches to a live Codex session. The runner hands it over in the store, its token sealed.
+    // The socket ends with the session's claim.
     const agentAttach = attachRoute(raw);
     if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
       return upgrades.paneUpgrade(req, socket, head, raw, agentAttach, deny);

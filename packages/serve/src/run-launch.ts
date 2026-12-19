@@ -475,6 +475,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const browserSends = readBrowserSends(stored.browser_sends);
   if (browserSends === null) return undefined;
   const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
+  // An unsupported pane must never resume as a regular run.
+  if (stored.pane !== undefined && pane === undefined) return undefined;
   const paneMcpPin = stored.pane_mcp_pin;
   if (paneMcpPin !== undefined && (!pane || !panePin(paneMcpPin))) return undefined;
   return {
