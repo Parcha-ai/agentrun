@@ -1206,3 +1206,107 @@ test("a priced request proves a resend only in the cut session and logical turn"
   assert.equal(await read(8, 1), undefined, "a different session cannot answer for the cut");
   assert.equal(await read(7, 2), undefined, "a follow-up cannot answer for an earlier turn");
 });
+
+// One operator-aware pass counts each line no customer pays for once: a retried request, an operator-settled
+// decision, or both at once. The first claim's work is a retry once a second claim takes the turn.
+async function carryRun(t, { retry = true, decision: where, billable = false, unpriced = false } = {}) {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { decisionKey } = await import("../dist/workflow/decisions.js");
+  const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+  const { journalRecords } = await import("../dist/runner/journal-reader.js");
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { store } = await storeOn(t);
+  const runId = "carry";
+  await queued(store, runId);
+  const append = async (claim, records, writes = []) => {
+    const journal = store.journal(claim);
+    for (const record of records) writes.push({ type: "entry", value: { ...record, id: await journal.mintId() } });
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  };
+  // A host-settled Jev decision at $0.125, its receipt in the journal, the operator's payer rule `billable`.
+  const settled = async (claim, cutAt = false) => {
+    const reserve = jevAllowance(store, claim, {}, assert.fail);
+    const journal = store.journal(claim);
+    const doc = async (kind, value, key) => ({ type: "document.create", record: { id: await journal.mintId(), kind,
+      scope: { kind: "session" }, history: "latest", fork: "asOf", ...(key && { key }) }, content: { kind: "base", version: 1, value } });
+    const settle = await reserve(0.125);
+    await settle(0.125, billable);
+    await commitWrites(journal, [await doc("agentrun.decisions.count", { count: 1 }),
+      await doc("agentrun.decisions", { decision_id: "d1", provider: "jev", model: "jev-1.14.0" }, decisionKey(0))], BACKGROUND_CONTEXT);
+    // In the claim a later one redid, the decision was cut at its settled figure: a retry the operator also settled.
+    return cutAt ? [e(8, "runner.request", { turn: 2, model: "decision:d1" }), e(8, "runner.turn", { turn: 2, usd: 0.125, bookedUsd: 0.125, cut: true, rule: "cut" })]
+      : decision(2, "d1", 0.125);
+  };
+  const first = await store.claim(runId, "first", { leaseMs: 60_000 });
+  await append(first, keys(), [1, 7, 8, 9].map(id => ({ type: "conversation", value: { id } })));
+  // The first claim's model request was cut at $0.25. A second claim sends it again, so the first send is a retry.
+  const sent = retry ? [e(7, "runner.request", { turn: 1, model: "m" }), e(7, "runner.turn", { turn: 1, usd: 0.25, bookedUsd: 0.25, cut: true, rule: "cut" })]
+    : reported(7, 1, "m", 0.25, usage(2, 1));
+  await append(first, [...sent, ...(where === "first" ? await settled(first, true) : [])]);
+  let next = first;
+  if (retry) {
+    await store.release(first, { cut: "drain" });
+    next = await store.claim(runId, "second", { leaseMs: 60_000 });
+  }
+  await append(next, [...reported(7, 3, "m", 0.5, usage(4, 1)), ...(where === "last" ? await settled(next) : []),
+    ...(unpriced ? [e(9, "runner.request", { turn: 4, model: "paid:img", paid: true, charged_by: "fal" })] : []),
+    e(1, "agentrun.end", { status: "completed" })]);
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  // What the run's requests and decision cost; an unpriced call leaves it a bound.
+  const usd = 0.75 + (where ? 0.125 : 0);
+  await store.runs.update(next, { state: "ended", outcome: "completed", costUsd: usd, ...(unpriced && { costUpperBound: true }) });
+  const entries = async () => (await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT)).entries;
+  return { store, runId, usage: await runUsageOverStore(store, runId), entries };
+}
+
+const nonBillable = lines => lines.filter(l => !l.billable).map(l => [l.charged_by ?? l.model ?? l.provider, l.usd]);
+
+for (const where of ["first", "last"]) test(`a retried run's operator-settled decision is excluded from the bill once (${where} claim)`, async t => {
+  const { runCostOverStore, billableOfRead } = await import("../dist/store-view.js");
+  const { usage, store, runId } = await carryRun(t, { decision: where });
+  assert.equal(usage.total.usd, 0.875);
+  // The first claim's request is a retry. A decision settled there is non-billable twice over, and is still one line.
+  assert.deepEqual(nonBillable(usage.lines).map(([, usd]) => usd).sort(), [0.125, 0.25]);
+  assert.equal(usage.infra_usd, 0.375);
+  const parts = await runCostOverStore(store, runId, usage.total.usd);
+  assert.equal(parts.absorbed_usd, 0.375, "each non-billable line once");
+  const { billable_usd } = billableOfRead(usage.total.usd, usage.total.usd, parts.absorbed_usd);
+  assert.equal(billable_usd, 0.5);
+  assert.equal(billable_usd + parts.absorbed_usd, usage.total.usd);
+});
+
+test("an operator run whose Jev decision the operator settled as not billable leaves it off the bill exactly once", async t => {
+  const { runCostOverStore, billableOfRead } = await import("../dist/store-view.js");
+  const { usage, store, runId } = await carryRun(t, { retry: false, decision: "last" });
+  const jev = usage.lines.filter(l => l.meter === "tokens" && l.provider === "jev");
+  assert.deepEqual(jev.map(l => [l.usd, l.billable, l.absorbed, l.charged_by]), [[0.125, false, undefined, "typesafe"]]);
+  assert.equal(usage.total.usd, 0.875);
+  const parts = await runCostOverStore(store, runId, usage.total.usd);
+  assert.equal(parts.absorbed_usd, 0.125);
+  const { billable_usd } = billableOfRead(usage.total.usd, usage.total.usd, parts.absorbed_usd);
+  assert.equal(billable_usd + parts.absorbed_usd, usage.total.usd);
+  assert.equal(billable_usd, 0.75);
+});
+
+test("a retry-only run with nothing absorbed and no operator excludes its retried request from the bill", async t => {
+  const { paidForCost } = await import("../dist/run-usage.js");
+  const { runCostOverStore } = await import("../dist/store-view.js");
+  const { usage, store, runId, entries } = await carryRun(t);
+  assert.deepEqual(nonBillable(usage.lines), [["m", 0.25]]);
+  // Its own attempts read: no hold and no operator still need both claims to see the retry.
+  const direct = await paidForCost(store, runId, await entries());
+  assert.equal(direct.absorbed_usd, 0.25);
+  assert.equal((await runCostOverStore(store, runId, usage.total.usd)).absorbed_usd, 0.25);
+});
+
+test("known lines leave out only the unpriced call: the retry and the operator decision count once each", async t => {
+  const { paidForCost } = await import("../dist/run-usage.js");
+  const { knownLinesOverStore } = await import("../dist/store-view.js");
+  const { usage, store, runId, entries } = await carryRun(t, { decision: "last", unpriced: true });
+  assert.deepEqual(nonBillable(usage.lines).map(([name, usd]) => [name, usd]).sort(), [["fal", null], ["m", 0.25], ["typesafe", 0.125]].sort());
+  assert.deepEqual(await knownLinesOverStore(store, runId), { usd: 0.875, billable_usd: 0.5 });
+  const all = await entries();
+  assert.equal((await paidForCost(store, runId, all, undefined, { leaving: "cut_unpriced" })).absorbed_usd, 0.375);
+  assert.equal((await paidForCost(store, runId, all)).absorbed_usd, null, "the unpriced call has no figure");
+});
