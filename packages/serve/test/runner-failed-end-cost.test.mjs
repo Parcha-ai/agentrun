@@ -69,6 +69,10 @@ async function followUp(t, { unread = false, fallback = false, stop = false } = 
           await book(journal(claim), 2, 0.125);
           if (stop && stop !== "during") await sendCommand(server, "child", { kind: "stop" });
         }
+        if (stop === "pricing") {
+          await store.settings.put("runner-jev.child", { epoch: claim.epoch, spent: 10000, decisions: { [claim.epoch]: { calls: 1, usd: 0.01, billable: true } } });
+          t.mock.method(Object.getPrototypeOf(store.readJournal("child")), "scanTasks", async () => { throw new Error("pricing unavailable"); });
+        }
         failedEpoch = claim.epoch;
         throw new DOMException("request record refused", "AbortError");
       },
@@ -186,4 +190,15 @@ test("a queued cancel still costs zero after a transient booking read failure", 
   assert.equal(failed, true);
   assert.equal((await server.runs.get("child")).costUsd, 0);
   assert.equal((await usage(server)).unpriced_runs, 0);
+});
+
+test("a stop without pending calls stays reopenable when operator pricing is unreadable", async t => {
+  const server = await followUp(t, { stop: "pricing" });
+  const row = await server.runs.get("child");
+  assert.equal(row.outcome, "stopped");
+  assert.deepEqual([row.costUsd, row.costAtMostUsd], [null, null]);
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const entries = await journalEntries(server.readJournal("child"), ctx);
+  assert.deepEqual(entries.filter(e => e.kind === "agentrun.end").map(e => e.data.outcome), ["stopped"]);
+  await server.runs.reopen("child", { kind: "steer", body: { text: "Resume." } });
 });

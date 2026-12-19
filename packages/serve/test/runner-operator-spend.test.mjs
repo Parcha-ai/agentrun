@@ -36,7 +36,7 @@ test("a settlement retries a lost compare-and-set without recording either claim
   assert.deepEqual(Object.values(row.decisions).map(d => [d.calls, d.usd]), [[1, 0.01], [1, 0.02]]);
 });
 
-test("the learning step includes a billable decision once and excludes one admitted after the job end", async t => {
+for (const busy of ["none", "settings", "attempts"]) test(`the learning step includes a billable decision once and excludes one admitted after the job end (busy=${busy})`, async t => {
   const { store, claim, reserve } = await run(t);
   store.settings.bindOperatorJev(claim);
   await (await reserve(0.02))(0.02, true);
@@ -49,8 +49,19 @@ test("the learning step includes a billable decision once and excludes one admit
     await entry("agentrun.end-of-run.job", { end: { state: "ended", outcome: "completed" }, endedAt: T0 }),
   ], BACKGROUND_CONTEXT);
   await (await reserve(0.04))(0.04, true);
+  const { StoreBusy } = await import("../dist/store/store.js");
+  if (busy === "attempts") t.mock.method(store.runAttempts, "forRun").mock.mockImplementationOnce(async () => { throw new StoreBusy("attempts"); });
+  if (busy === "settings") {
+    const get = store.settings.get.bind(store.settings);
+    let failed = false;
+    t.mock.method(store.settings, "get", async key => {
+      if (!failed && key === jevAllowanceKey(claim.runId)) { failed = true; throw new StoreBusy("settings"); }
+      return get(key);
+    });
+  }
   const step = learningEndOfRun({ learning: { seed: "a".repeat(40), section: "", noWorkflows: true } }, { store, env: {} });
-  const result = await step({ runId: claim.runId, claim, agentId: "agent-1", outcome: "completed", signal: t.signal, endedAt: T0 });
+  const result = await step({ runId: claim.runId, claim, agentId: "agent-1", outcome: "completed", signal: t.signal, endedAt: T0 }).catch(() => undefined);
+  assert.ok(result?.also, "pricing must recover before the end writes the proposal");
   const proposal = result.also.find(row => row.table === "learning_proposals").row.proposal;
   assert.equal(proposal.job_cost_usd, 0.52);
   assert.equal(proposal.look_back_usd, 0);
