@@ -5,6 +5,8 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { createAgent } from "../dist/agents-store.js";
 import { ApiError } from "../dist/errors.js";
+import { LISTING_CHECK_MS, listingCheck } from "../dist/mcp-listing-pool.js";
+import { unechoedOff } from "../dist/mcp-probe.js";
 import { McpServersOverStore } from "../dist/mcp-servers-store.js";
 import { openStore } from "../dist/store/index.js";
 import { workspaceNow } from "../dist/workspace-scope.js";
@@ -56,7 +58,7 @@ async function fixture(t, { scoped = false } = {}) {
       headers: { ...owner, "content-type": "application/json", "x-request-id": "pins", "agentrun-workspace": workspace },
     });
     clean(reply.text + JSON.stringify(reply.headers));
-    assert.equal(reply.status, status, method + " " + path + " " + (reply.json?.error?.message ?? ""));
+    if (status !== undefined) assert.equal(reply.status, status, method + " " + path + " " + (reply.json?.error?.message ?? ""));
     return reply;
   }
   const register = (name, workspace) => request("PUT", "/settings/mcp-servers/" + name, 200, {
@@ -229,4 +231,94 @@ test("the agent's own listing shadows a shared one only within its workspace", a
     assert.deepEqual(saved.prices, workspace === "team" ? { add: 0 } : undefined);
   }
   assert.deepEqual(trace, [["math", "team"], ["math", null]]);
+});
+
+/** A listing whose check against eight long header values runs many times past a ceiling of 100 ms on any host, and the
+ *  values: checked for real in the listing worker, so its refusal is the one a slow check gets. */
+function pastTheCeiling() {
+  const strings = [];
+  for (let i = 0, size = 0; size < 2 ** 20; i++) {
+    const text = `{"k":"%41+\\x41\\u0041&#65;${i}"} 'a' "b"`;
+    strings.push(text);
+    size += JSON.stringify(text).length + 1;
+  }
+  const per = Math.ceil(strings.length / 8);
+  const big = {
+    protocol: "2026-07-28", server_info: { name: "slow", version: "1" },
+    tools: Array.from({ length: 8 }, (_, at) => ({ name: "t" + at, description: "Add.", input_schema: { type: "object", properties: { q: { type: "string", enum: strings.slice(at * per, (at + 1) * per) } } } })),
+  };
+  const long = Array.from({ length: 8 }, (_, at) => "Bearer " + randomBytes(16).toString("hex") + "Q".repeat(7_960) + at);
+  return () => unechoedOff(big, long, undefined, 30_000);
+}
+
+/** The ceiling of a listing's check at `ms` for this row. */
+function ceilingAt(t, ms) {
+  listingCheck.ms = ms;
+  t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
+}
+
+const INLINE = (tools) => ({ external: { source: "acme", kind: "expert", id: "7", version: 1 }, definition: { name: "Expert 7", instructions: "Answer.", skills: [], tools }, input: { content: "Answer." } });
+
+test("a start whose listing's check runs past its ceiling twice is refused as one to send again (503 unavailable, retryable), not as the caller's input (422)", async (t) => {
+  const { register, request, trace, source } = await fixture(t);
+  await register("math");
+  ceilingAt(t, 100);
+  const slow = pastTheCeiling();
+  source.list = async () => (await slow(), listing());
+  const reply = await request("POST", "/runs", undefined, INLINE([add]));
+  assert.equal(reply.status, 503, reply.text);
+  const { error } = reply.json;
+  assert.equal(error.code, "unavailable");
+  assert.equal(error.retryable, true);
+  assert.equal(error.retry_after_ms, 1_000);
+  assert.equal(reply.headers["retry-after"], "1");
+  assert.deepEqual(error.details, { servers: ["math"] });
+  assert.equal(error.message, "The MCP server math could not be listed to pin its tools, tried twice: The MCP server's listing could not be checked: the check of the listing did not finish within 100 ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again. Nothing was saved: send it again.");
+  assert.equal(error.fields, undefined);
+  assert.deepEqual(trace, [["math", null], ["math", null]], "listed twice");
+  // A save of an agent is the same check: refused the same way, nothing made.
+  const saved = await request("POST", "/agents", 503, agent("slow", { tools: [add] }));
+  assert.equal(saved.json.error.code, "unavailable");
+  await request("GET", "/agents/slow", 404);
+});
+
+test("a start whose listing's check runs past its ceiling once is listed again, pinned and started", async (t) => {
+  const { register, request, trace, source, pin } = await fixture(t);
+  await register("math");
+  ceilingAt(t, 100);
+  const slow = pastTheCeiling();
+  source.list = async () => (trace.length === 1 ? await slow() : undefined, listing());
+  const reply = await request("POST", "/runs", 202, INLINE([add]));
+  assert.equal(trace.length, 2, "listed again after the first check ran out");
+  const run = await request("GET", "/runs/" + reply.json.run_id, 200);
+  const made = await request("GET", "/agents/" + run.json.agent_id, 200);
+  assert.deepEqual((await pin(made.json.revision)).math.tools, [bound("add")]);
+});
+
+test("a listing the request is wrong about stays 422 input_invalid, listed once, beside one whose check ran out of time", async (t) => {
+  const { register, request, trace, source } = await fixture(t);
+  await register("math");
+  await register("extra");
+  ceilingAt(t, 100);
+  const slow = pastTheCeiling();
+  // math's check runs out of time each time; extra refuses its listing.
+  source.list = async (name) => name === "math" ? (await slow(), listing()) : down(name);
+  const mixed = await request("POST", "/runs", 422, INLINE([add, "mcp:extra/add"]));
+  assert.equal(mixed.json.error.code, "input_invalid");
+  assert.equal(mixed.json.error.retryable, false);
+  assert.deepEqual(mixed.json.error.fields, [{ field: "definition.tools[1]", reason: "unavailable", message: "The MCP server extra could not be listed to pin its tools: extra offline. Nothing was saved: save again once it answers." }]);
+  assert.equal(trace.filter(([name]) => name === "extra").length, 1, "a refusal not for time is not listed again");
+  // A listing that answers without the tool the start grants.
+  trace.length = 0;
+  source.list = () => ({ ...listing(), tools: [tool("zero")] });
+  const missing = await request("POST", "/runs", 422, INLINE(["mcp:extra/add"]));
+  assert.equal(missing.json.error.code, "input_invalid");
+  assert.match(missing.json.error.message, /add/);
+  assert.deepEqual(trace, [["extra", null]]);
+  // A server not saved here: no row to list (pinListing's undefined), asked once.
+  trace.length = 0;
+  source.list = () => undefined;
+  const unsaved = await request("POST", "/runs", 422, INLINE(["mcp:nosuch/add"]));
+  assert.equal(unsaved.json.error.code, "input_invalid");
+  assert.deepEqual(trace, [["nosuch", null]]);
 });
