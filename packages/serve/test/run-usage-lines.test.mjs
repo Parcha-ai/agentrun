@@ -544,6 +544,11 @@ test("a run with a cut attempt: only the request the cut attempt never finished 
     ["tools", "monid", 1, true, undefined, micro(0.003)],
     ["tools", "monid", 2, true, undefined, micro(0.003)],
   ], "the cut attempt's two unfinished requests apart; its answered request with the later turn's first attempt, billable");
+  const { billableUsdOf, paidPartsOverStore } = await import("../dist/store-view.js");
+  const { store } = snapshotStore(ended(), { entries });
+  const parts = await store.snapshot(snapshot => paidPartsOverStore({ ...snapshot, runAttempts: { forRun: async () => attempts } }, "run_1"));
+  assert.equal(parts.absorbed_usd, null, "an unpriced retry without an absorbed tag has unknown infrastructure cost");
+  assert.equal(billableUsdOf(0.123, parts.absorbed_usd), null, "a known total cannot substitute for an unknown split");
   assert.equal(infraUsdOf(lines), null, "the unfinished requests have no known cost: infra_usd is unknown, never a guess");
   assert.equal(total.usd, null, "nor is the total, as before attempts were kept");
   assert.equal(micro(infraUsdOf(lines.map((one) => (one.billable ? one : { ...one, usd: 0.005 })))), micro(0.005), "infra_usd is the non-billable lines' sum when each is known");
@@ -606,6 +611,11 @@ test("a create-race browser's charge committed by one claim and booked by the ne
   assert.deepEqual(browser.map((one) => [one.quantity, one.usd, one.attempt, one.billable, one.absorbed]), [[600, 0.02, 1, false, "create_race"]], "its seconds and its money on one absorbed line, the attempt's that wrote the charge");
   assert.equal(micro(total.usd), micro(0.03), "the total is known");
   assert.equal(micro(infraUsdOf(lines)), micro(0.02), "infra_usd is known: the absorbed time");
+  const { billableUsdOf, paidPartsOverStore } = await import("../dist/store-view.js");
+  const { store } = snapshotStore(ended(), { entries });
+  const parts = await store.snapshot(snapshot => paidPartsOverStore({ ...snapshot, runAttempts: { forRun: async () => attempts } }, "run_1"));
+  assert.equal(parts.absorbed_usd, 0.02);
+  assert.equal(billableUsdOf(total.usd, parts.absorbed_usd), 0.01, "a line with both billable false and create_race is deducted once");
 });
 
 test("a computer kept across a park is billed by the claims that held it: each claim's window of its time sits with that claim's bookings, never a line of unknown quantity (#3351 review)", async () => {
@@ -767,4 +777,549 @@ test("the same attempt number on two logical turns keeps two cumulative groups",
   const ordinary = usageLinesOf(entries, undefined, undefined, undefined, attempts);
   assert.equal(ordinary.lines.length, 1);
   assert.equal(Object.hasOwn(ordinary.lines[0], "turnId"), false);
+});
+
+test("operator-paid decisions cost the job $0.03 and add nothing to the customer bill", async () => {
+  const { billableOfRead } = await import("../dist/store-view.js");
+  const { infraUsdOf } = await import("../dist/run-usage.js");
+  const entries = [...keys(), ...[1, 2, 3].flatMap(i => decision(i, "d" + i, 0.01))];
+  const receipts = new Map([1, 2, 3].map(i => ["d" + i, { provider: "typesafe", cost_basis: "reported" }]));
+  const { lines, total } = usageLinesOf(entries, undefined, receipts);
+  assert.deepEqual(lines.map(line => [line.provider, line.usd, line.billable]), [["typesafe", 0.03, true]]);
+  // Model the operator's classification at the line boundary. No absorbed tag is required.
+  const operator = { ...lines[0], billable: false };
+  assert.equal(operator.absorbed, undefined);
+  const read = items => billableOfRead(total.usd, total.usd, infraUsdOf(items));
+  assert.deepEqual(read(lines), { usd: 0.03, billable_usd: 0.03 });
+  assert.deepEqual(read([operator]), { usd: 0.03, billable_usd: 0 });
+  assert.deepEqual(read([{ ...operator, usd: null }]), { usd: 0.03, billable_usd: null });
+});
+
+test("only a matching bound entirely on excluded lines can give an exact bill", async () => {
+  const { billAtBound } = await import("../dist/run-usage.js");
+  const total = { usd: 0.33, upper_bound: true, so_far_usd: 0.13, unpriced: 1 };
+  const retry = { usd: 0.2, upper_bound: true, so_far_usd: 0, unpriced: 1, billable: false };
+  const paid = { usd: 0.1, billable: true };
+  const absorbed = { usd: 0.03, billable: false, absorbed: "create_race" };
+  const lines = [paid, retry, absorbed];
+  assert.equal(billAtBound(total, { total, lines }), 0.1);
+  assert.equal(billAtBound(total, { total, lines }, { total: { ...total, usd: 0.34 }, lines }), undefined,
+    "matching grouped lines cannot override a different journal total");
+  for (const changed of [{ usd: 0.34 }, { so_far_usd: 0.14 }, { unpriced: 2 }, { upper_bound: undefined }]) {
+    assert.equal(billAtBound({ ...total, ...changed }, { total, lines }), undefined);
+  }
+  for (const other of [
+    [paid, { ...retry, billable: true }, absorbed],
+    [paid, { ...retry, usd: null }, absorbed],
+    [paid, { ...retry, usd: 0.19 }, absorbed],
+    [paid, { ...retry, upper_bound: undefined }, absorbed],
+  ]) assert.equal(billAtBound(total, { total, lines: other }), undefined);
+  const mixed = { ...total, so_far_usd: 0.03, unpriced: 2 };
+  const alsoBound = { ...paid, upper_bound: true, so_far_usd: 0, unpriced: 1 };
+  assert.equal(billAtBound(mixed, { total: mixed, lines: [alsoBound, retry, absorbed] }), undefined);
+});
+
+test("a retry bound with a learning turn reserves only the job when splitting the bill", async () => {
+  const { billAtBound } = await import("../dist/run-usage.js");
+  const { learningSpendOf } = await import("../dist/learning-cost.js");
+  const job = {
+    total: { usd: 1.6414, upper_bound: true, so_far_usd: 0.003, unpriced: 1 },
+    lines: [{ usd: 1.6384, upper_bound: true, so_far_usd: 0, unpriced: 1, billable: false }, { usd: 0.003, billable: true }],
+  };
+  const total = { ...job.total, usd: 1.7414, so_far_usd: 0.103 };
+  const all = { total, lines: [...job.lines, { usd: 0.1, billable: true }] };
+  const billableUsd = billAtBound(total, job, all);
+  assert.equal(billableUsd, 0.003);
+  const spend = learningSpendOf({ capUsd: 100, usd: job.total.usd, billableUsd,
+    lines: { compile: 0.1, followup: 0, shadow: 0, check: 0 } });
+  assert.equal(spend.room_usd, 98.3586);
+  assert.equal(spend.bill_usd, 0.103);
+  assert.equal(billAtBound(total, job, { ...all, lines: job.lines }), undefined);
+  assert.equal(billAtBound(total, job, { ...all, total: job.total }), undefined);
+  assert.equal(billAtBound(total, { ...job, lines: all.lines }, all), undefined);
+});
+
+test("known lines reserve an absorbed browser charge once alongside an unpriced paid call", async () => {
+  const { knownLinesOverStore } = await import("../dist/store-view.js");
+  const entries = [
+    ...keys(), ...reported(7, 1, "m", 0.01, usage(100, 10)),
+    ...paid(1, "browser", "browserbase", 0.02, { tool: "browser", tag: "unheld:race" }),
+    e(1, "agentrun.browser_charged", { tool: "browser", charged_by: "browserbase", seconds: 600, tag: "unheld:race" }),
+    ...paid(2, "lookup", "tools", null),
+  ];
+  const { store } = snapshotStore(ended(), { entries, launch: {} });
+  assert.deepEqual(await store.snapshot(s => knownLinesOverStore(s, "run_1")), { usd: 0.03, billable_usd: 0.01 });
+});
+
+test("a retry bound including learning keeps an acknowledged tool charge beside a redirect", async t => {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { store } = await storeOn(t);
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const { receiptDigest } = await import("../dist/runner/runner-ledger.js");
+  const first = [...keys(), e(7, "runner.request", { turn: 1, model: "m", heldUsd: 1 }),
+    e(7, "runner.turn", { turn: 1, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" })];
+  const retry = reported(7, 2, "m", 0.25, usage(2, 1));
+  const tool = (turn, key, usd) => {
+    const records = paid(turn, "lookup", "tools", usd);
+    records[1].data.awaitingCharge = { key };
+    return records;
+  };
+  const entries = [...retry, ...tool(1, "source", 0.25), ...tool(2, "destination", 0.25), ...tool(3, "own", 0.125),
+    e(9, "runner.charge", { turn: 2, key: "destination", usd: 0.25 }),
+    e(9, "runner.charge", { turn: 3, key: "own", usd: 0.125 }),
+    e(7, "agentrun.end-of-run.turn", { role: "person", requestId: "learn-reflect-1" }),
+    ...reported(7, 3, "m", 0.5, usage(4, 1)), e(1, "agentrun.end", { status: "completed" })];
+  const append = async (claim, records, conversations = []) => {
+    const journal = store.journal(claim);
+    const writes = conversations.map(id => ({ type: "conversation", value: { id } }));
+    for (const record of records) writes.push({ type: "entry", value: { ...record, id: await journal.mintId() } });
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  };
+  const own = receiptDigest("own");
+  const reports = { committed: [], mismatches: [
+    { intended: receiptDigest("source"), observed: receiptDigest("destination"), usd: 0.25, refused: true },
+    { intended: own, observed: own, usd: 0.5 },
+  ] };
+  const read = async (runId, usd) => {
+    await queued(store, runId);
+    const initial = await store.claim(runId, "first", { leaseMs: 60_000 });
+    await append(initial, first, [1, 7, 8, 9]);
+    await store.release(initial, { cut: "drain" });
+    const next = await store.claim(runId, "second", { leaseMs: 60_000 });
+    await append(next, entries);
+    await store.runs.update(next, { state: "ended", outcome: "completed", costUsd: usd, costUpperBound: true });
+    const { epoch } = await store.runs.get(runId);
+    return store.snapshot(s => paidPartsOverStore(s, runId, undefined,
+      { usd, upper_bound: true, so_far_usd: usd - 1, unpriced: 1 }, { epoch, reports, storedCeiling: false }));
+  };
+  const parts = await read("current", 2.375);
+  assert.equal(parts.tools_usd, 0.625);
+  assert.equal((await read("stale", 2.75)).exactBill, undefined, "a stale bound using the runner amount proves no bill");
+  assert.deepEqual(parts.exactBill, { usd: 1.875, billable_usd: 0.875 });
+});
+
+// Keep the retry, the job's other bookings and a separate learning turn in one stored bound.
+async function retryBill(t, extra, prepare, learning = [], { streamed = false, duplicate = false, served } = {}) {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { runCostOverStore } = await import("../dist/store-view.js");
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { store } = served ?? await storeOn(t);
+  const runId = "retry";
+  await queued(store, runId);
+  const append = async (claim, records, writes = []) => {
+    const journal = store.journal(claim);
+    for (const record of records) writes.push({ type: "entry", value: { ...record, id: await journal.mintId() } });
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  };
+  const first = await store.claim(runId, "first", { leaseMs: 60_000 });
+  const cut = () => e(7, "runner.turn", { turn: 1, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" });
+  await append(first, [...keys(), e(7, "runner.request", { turn: 1, model: "m", heldUsd: 1 }),
+    cut()],
+  [1, 7, 8, 9].map(id => ({ type: "conversation", value: { id } })));
+  await store.release(first, { cut: "drain" });
+  const next = await store.claim(runId, "second", { leaseMs: 60_000 });
+  const retry = reported(7, 2, "m", 0.25, usage(2, 1));
+  if (streamed) Object.assign(retry[1].data, { rule: "stopped", usd: null, streamed: true });
+  const reflection = learning === null ? [] : [
+    e(7, "agentrun.end-of-run.turn", { role: "person", requestId: "learn-reflect-1" }), ...learning,
+    ...reported(7, 3, "m", 0.5, usage(4, 1))];
+  await append(next, [...(duplicate ? [cut()] : []), ...retry, ...await prepare(store, next),
+    ...reflection, e(1, "agentrun.end", { status: "completed" })]);
+  const usd = (learning === null ? 1.25 : 1.75) + extra;
+  await store.runs.update(next, { state: "ended", outcome: "completed", costUsd: usd, costUpperBound: true });
+  const bound = { usd, upper_bound: true, so_far_usd: usd - 1, unpriced: 1 };
+  const parts = await runCostOverStore(store, runId, usd, undefined, false, undefined, bound);
+  return { store, runId, parts, usage: await runUsageOverStore(store, runId) };
+}
+
+test("an exact retry bill beside a learning turn reports only the job's known part", async t => {
+  const { serve } = await import("./support.mjs");
+  const served = await serve(t, { runner: false });
+  const { runId, parts, usage } = await retryBill(t, 0, () => [], [], { served });
+  assert.deepEqual(parts.exactBill, { usd: 1.25, billable_usd: 0.25 });
+  assert.equal(usage.total.so_far_usd, 0.25, "usage reads the job alone");
+  const { cost } = (await served.api("GET", `/runs/${runId}`)).body;
+  assert.equal(cost.usd, null);
+  assert.equal(cost.billable_usd, 0.25);
+  assert.equal(cost.so_far_usd, 0.25, "the learning turn is not also part of the job");
+  assert.equal(cost.unpriced, 1);
+});
+
+test("a retry after a duplicate cut has just one hold to prove", async t => {
+  const { parts, usage } = await retryBill(t, 0, () => [], [], { duplicate: true });
+  assert.equal(usage.total.unpriced, 1);
+  assert.deepEqual(parts.exactBill, { usd: 1.25, billable_usd: 0.25 });
+});
+
+for (const actual of [0.125, null]) test(`a streamed retry cannot certify a bound missing a host decision (${actual})`, async t => {
+  const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+  const { parts, usage } = await retryBill(t, 0, async (store, claim) => {
+    const settle = await jevAllowance(store, claim, {}, assert.fail)(0.125);
+    await settle(actual, true);
+    return [];
+  }, [], { streamed: true });
+  assert.equal(usage.lines.find(l => l.charged_by === "typesafe").usd, actual);
+  assert.equal(parts.exactBill, undefined);
+});
+
+test("a job with an unpriced tool keeps its journal split for a same-receipt mismatch", async t => {
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { store, runId } = await retryBill(t, 0.125, async (store, claim) => {
+    const tool = paid(1, "lookup", "tools", null);
+    tool[1].data.awaitingCharge = { key: "lookup" };
+    const id = receiptDigest("lookup");
+    const mismatches = [{ intended: id, observed: id, usd: 0.125 }];
+    await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches }, undefined, claim);
+    return tool;
+  });
+  const parts = await store.snapshot(s => paidPartsOverStore(s, runId));
+  assert.equal(parts.tools_usd, 0.125);
+  assert.equal(parts.absorbed_usd, null, "a same-receipt amount cannot complete the journal's absorbed split");
+});
+
+test("a retry bound priced by reports uses the same lookup price for the job and its tools", async t => {
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const lookup = paid(1, "lookup", "tools", 0.25);
+  const late = paid(2, "late", "tools", null);
+  lookup[1].data.awaitingCharge = { key: "lookup" };
+  late[1].data.awaitingCharge = { key: "late" };
+  const { store, runId, parts: cost, usage } = await retryBill(t, 0.25, async (store, claim) => {
+    const mismatches = ["lookup", "late"].map(key => ({
+      intended: receiptDigest(key), observed: receiptDigest(key), usd: 0.125,
+    }));
+    await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches }, undefined, claim);
+    return lookup;
+  }, late);
+  const bound = { usd: 2, upper_bound: true, so_far_usd: 1, unpriced: 1 };
+  const atBound = await store.snapshot(s => paidPartsOverStore(s, runId, undefined, bound));
+  assert.equal(usage.total.usd, 1.375);
+  for (const read of [atBound, cost]) {
+    assert.deepEqual(read.exactBill, { usd: 1.375, billable_usd: 0.375 });
+    assert.equal(read.tools_usd, 0.125);
+  }
+  assert.equal((await store.snapshot(s => paidPartsOverStore(s, runId))).tools_usd, 0.25);
+});
+
+for (const where of ["learning turn", "job", "job without learning"]) test(`a retry bound checks the only missing tool price in the ${where}`, async t => {
+  const learning = where === "learning turn";
+  const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const tool = paid(1, "lookup", "tools", null);
+  tool[1].data.awaitingCharge = { key: "lookup" };
+  const { parts } = await retryBill(t, 0.125, async (store, claim) => {
+    const id = receiptDigest("lookup");
+    const mismatches = [{ intended: id, observed: id, usd: 0.125 }];
+    await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches }, undefined, claim);
+    return learning ? [] : tool;
+  }, learning ? tool : where === "job" ? [] : null);
+  assert.equal(parts.tools_usd, learning ? 0 : 0.125);
+  assert.deepEqual(parts.exactBill, learning ? { usd: 1.25, billable_usd: 0.25 } : { usd: 1.375, billable_usd: 0.375 });
+});
+
+for (const where of ["job", "learning", "both"]) for (const billable of [false, true]) test(`a retry bill follows the decision receipt and operator payer (billable: ${billable}, ${where})`, async t => {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { decisionKey } = await import("../dist/workflow/decisions.js");
+  const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+  const count = where === "both" ? 2 : 1;
+  const learning = where === "job" ? [] : decision(count, "d" + count, 0.125);
+  const { parts, usage } = await retryBill(t, count * 0.125, async (store, claim) => {
+    const reserve = jevAllowance(store, claim, {}, assert.fail);
+    const journal = store.journal(claim);
+    const doc = async (kind, value, key) => ({ type: "document.create", record: { id: await journal.mintId(), kind,
+      scope: { kind: "session" }, history: "latest", fork: "asOf", ...(key && { key }) }, content: { kind: "base", version: 1, value } });
+    const writes = [await doc("agentrun.decisions.count", { count })];
+    for (let i = 0; i < count; i++) {
+      const settle = await reserve(0.125);
+      await settle(0.125, billable);
+      writes.push(await doc("agentrun.decisions", { decision_id: "d" + (i + 1), provider: "jev", model: "jev-1.14.0" }, decisionKey(i)));
+    }
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+    return where === "learning" ? [] : decision(1, "d1", 0.125);
+  }, learning);
+  assert.equal(usage.lines.find(l => l.charged_by === "typesafe").billable, billable);
+  assert.deepEqual(parts.exactBill, where === "learning"
+    ? { usd: 1.25, billable_usd: 0.25 }
+    : { usd: 1.375, billable_usd: billable ? 0.375 : 0.25 });
+});
+
+for (const split of [true, false]) test(`a matching bound assigns a host-only decision only without a learning turn (split: ${split})`, async t => {
+  const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+  const { parts, usage } = await retryBill(t, 0.125, async (store, claim) => {
+    const settle = await jevAllowance(store, claim, {}, assert.fail)(0.125);
+    await settle(0.125, true);
+    return [];
+  }, split ? [] : null);
+  assert.equal(usage.lines.find(l => l.charged_by === "typesafe").usd, 0.125);
+  assert.deepEqual(parts.exactBill, split ? undefined : { usd: 1.375, billable_usd: 0.375 });
+});
+
+const memorySiblings = ["copy", "copy without vcpu", "provider", "ref", "tag", "no tag", "no provider", "lookup", "other session"];
+for (const { name, workerMs, duration = 1_000, tags = [], firstRequest, sibling, before, lookup, learner = "measured", legacy, unknownMemory, free, short, expect } of [
+  { name: "learning only", expect: 0.25 },
+  { name: "zero duration", workerMs: 0, duration: 0, expect: 0.25 },
+  { name: "zero duration with unknown memory", workerMs: 0, duration: 0, unknownMemory: true },
+  { name: "zero duration with recorded time", workerMs: 1, duration: 0 },
+  { name: "covered pair", workerMs: 1_000, tags: ["vcpu", "memory"], expect: 0.375 },
+  { name: "unbooked", workerMs: 0 },
+  { name: "partial", workerMs: 999, tags: ["vcpu", "memory"] },
+  { name: "memory ends early", workerMs: 1_000, tags: ["vcpu", "memory"], short: true },
+  { name: "unknown memory", workerMs: 1_000, tags: ["vcpu"], unknownMemory: true },
+  { name: "unknown quantity with a price", workerMs: 1_000, tags: ["vcpu", "memory"], unknownMemory: true },
+  { name: "missing memory", workerMs: 1_000, tags: ["vcpu"] },
+  { name: "unmetered", workerMs: 0, free: true, expect: 0.25 },
+  { name: "booking only", tags: ["vcpu", "memory"], learner: "booking only", expect: 0.375 },
+  { name: "legacy worker", workerMs: 1_000, tags: ["vcpu", "memory"], legacy: true, learner: "none", expect: 0.375 },
+  { name: "worker only", workerMs: 1_000, tags: ["vcpu", "memory"], learner: "none", expect: 0.375 },
+  { name: "lookup on another turn", workerMs: 1_000, tags: ["vcpu", "memory"], learner: "none", lookup: true, expect: 0.4375 },
+  { name: "shared charge only", workerMs: 1_000, firstRequest: "vcpu", tags: ["memory"], learner: "booking only" },
+  { name: "shared charge then vcpu", workerMs: 1_000, firstRequest: "vcpu", tags: ["memory", "vcpu"], learner: "booking only" },
+  { name: "shared charge then memory", workerMs: 1_000, firstRequest: "memory", tags: ["vcpu", "memory"], learner: "booking only" },
+  ...memorySiblings.flatMap(sibling => [true, false].map(before => ({
+    name: `${sibling} ${before ? "before" : "after"} memory`, workerMs: 1_000, learner: "booking only", sibling, before,
+    tags: sibling === "copy without vcpu" ? ["memory"] : ["memory", "vcpu"], expect: sibling === "copy" ? 0.375 : undefined,
+  }))),
+  { name: "worker plus learner booking", workerMs: 1_000, tags: ["vcpu", "memory"], learner: "booking only", expect: 0.375 },
+  { name: "another computer's memory", workerMs: 1_000, tags: ["vcpu"], learner: "booking only" },
+  { name: "another computer's charges", workerMs: 1_000, learner: "booking only" },
+]) test(`a computer booked during learning cannot cover another computer in the job (${name})`, async t => {
+  const { T0 } = await import("./store-helpers.mjs");
+  const charge = (turn, box, tag) => paid(turn, "compute", "e2b", 0.0625, {
+    tool: "compute", tag, owed: true,
+    ...(legacy ? {} : { ref: `compute:e2b:${box}:${tag}@${T0}-${T0 + (short && turn === 2 ? 999 : 1_000)}` }),
+  });
+  const learning = learner === "none" ? [] : [...charge(3, "learner", "vcpu"), ...charge(4, "learner", "memory")];
+  const extra = tags.length * 0.0625 + (learner === "none" ? 0 : 0.125) + (lookup ? 0.0625 : 0);
+  const { parts } = await retryBill(t, extra, async (store, claim) => {
+    const measure = async (providerId, ms, memoryMb, provider = "e2b") => {
+      await store.computerIntervals.opened({ runId: claim.runId, provider, providerId, kind: "sandbox",
+        gpuType: null, gpuCount: null, cpus: 2, memoryMb, diskGb: null, startedAt: T0 });
+      await store.computerIntervals.ended(provider, providerId, T0 + (providerId === "worker" ? duration : 1_000));
+      if (ms) await store.computerIntervals.booked(provider, providerId, ms);
+    };
+    if (workerMs !== undefined) await measure("worker", workerMs, unknownMemory ? null : 1024, free ? "docker" : "e2b");
+    if (learner === "measured") await measure("learner", 1_000, 1024);
+    const records = tags.flatMap((tag, i) => charge(i + 1, "worker", tag));
+    if (lookup) records.push(...paid(5, "lookup", "tools", 0.0625));
+    if (firstRequest) records.unshift(charge(1, "worker", firstRequest)[0]);
+    if (sibling) {
+      const [request] = charge(1, "worker", "memory");
+      if (sibling === "provider") request.data.charged_by = "other";
+      if (sibling === "ref") request.data.ref = charge(1, "other", "memory")[0].data.ref;
+      if (sibling === "tag") request.data.tag = "vcpu";
+      if (sibling === "no tag") delete request.data.tag;
+      if (sibling === "no provider") delete request.data.charged_by;
+      if (sibling === "lookup") request.data = paid(1, "lookup", "tools", 0.0625)[0].data;
+      if (sibling === "other session") { request.conversationId = 8; request.data.tag = "vcpu"; }
+      records.splice(before ? 0 : 1, 0, request);
+    }
+    return records;
+  }, learning);
+  assert.deepEqual(parts.exactBill, expect === undefined ? undefined : { usd: 1 + expect, billable_usd: expect });
+});
+
+for (const booked of [true, false]) for (const split of [true, false]) test(`a retry bill checks measured computer time against usage (booked: ${booked}, split: ${split})`, async t => {
+  const { T0 } = await import("./store-helpers.mjs");
+  const { parts, usage } = await retryBill(t, booked ? 0.125 : 0, async (store, claim) => {
+    await store.computerIntervals.opened({ runId: claim.runId, provider: "e2b", providerId: "box", kind: "sandbox",
+      gpuType: null, gpuCount: null, cpus: 2, memoryMb: 1024, diskGb: null, startedAt: T0 });
+    await store.computerIntervals.ended("e2b", "box", T0 + 1_000);
+    if (!booked) return [];
+    await store.computerIntervals.booked("e2b", "box", 1_000);
+    return ["vcpu", "memory"].flatMap((tag, i) => paid(i + 1, "compute", "e2b", 0.0625, { tool: "compute", tag, owed: true }));
+  }, split ? [] : null);
+  assert.deepEqual(usage.lines.filter(l => l.meter === "compute_time").map(l => l.usd), booked ? [0.0625, 0.0625] : [null, null]);
+  if (booked) {
+    assert.equal(usage.total.usd, 1.375);
+    assert.deepEqual(parts.exactBill, { usd: usage.total.usd, billable_usd: 0.375 });
+  } else assert.equal(parts.exactBill, undefined, "unpriced computer time prevents an exact bill");
+});
+
+test("a redirected estimate cannot prove a retry bill without the destination's own report", async t => {
+  const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { parts, usage } = await retryBill(t, 0.5, async (store, claim) => {
+    const source = paid(1, "lookup", "tools", 0.25);
+    source[1].data.awaitingCharge = { key: "source", ceilingUsd: 0.25 };
+    const destination = paid(2, "lookup", "tools", null);
+    destination[1].data.awaitingCharge = { key: "destination" };
+    const mismatch = { intended: receiptDigest("source"), observed: receiptDigest("destination"), usd: 0.25 };
+    await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches: [mismatch] }, undefined, claim);
+    return [...source, ...destination, e(9, "runner.charge", { turn: 2, key: "destination", usd: 0.25 })];
+  });
+  assert.equal(usage.lines.find(l => l.meter === "tools").usd, null);
+  assert.equal(parts.exactBill, undefined);
+  assert.equal(parts.tools_usd, 0.5, "the tool split follows the journal when both receipts have a price");
+});
+
+test("each concurrent cut needs its own priced retry on a later attempt", async () => {
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const read = async (prices, { duplicate = false, cutAttempts = [1, 1] } = {}) => {
+    const entries = [...keys()];
+    const rows = [];
+    const attempts = Math.max(...prices, ...cutAttempts);
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      const batch = [];
+      prices.forEach((at, i) => {
+        if (at !== attempt) return;
+        const pair = reported(7, cutAttempts.length + 1 + i, "m", 0.25, usage(2, 1));
+        batch.push(...pair);
+        if (duplicate) batch.push(e(7, "runner.turn", pair[1].data));
+      });
+      const cuts = cutAttempts.flatMap((at, i) => at === attempt ? [i + 1] : []);
+      for (const turn of cuts) batch.push(e(7, "runner.request", { turn, model: "m", heldUsd: 1 }));
+      for (const turn of cuts) batch.push(e(7, "runner.turn", { turn, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" }));
+      rows.push({ epoch: attempt, turn: 1, attempt, journalFrom: Number(batch[0].id) });
+      entries.push(...batch);
+    }
+    const soFar = prices.length * 0.25;
+    const bound = { usd: cutAttempts.length + soFar, upper_bound: true, so_far_usd: soFar, unpriced: cutAttempts.length };
+    const { store } = snapshotStore(ended({ costAtMostUsd: bound.usd }), { entries, launch: {} });
+    const parts = await store.snapshot(s => paidPartsOverStore({ ...s, runAttempts: { forRun: async () => rows } },
+      "run_1", undefined, bound));
+    return parts.exactBill;
+  };
+  assert.equal(await read([2]), undefined, "one resend cannot prove two cuts");
+  assert.equal(await read([2], { duplicate: true }), undefined, "a duplicate booking is still one resend");
+  assert.equal(await read([2, 2, 3], { cutAttempts: [1, 2, 2] }), undefined, "only one price follows the last two cuts");
+  assert.equal(await read([3], { cutAttempts: [1, 2] }), undefined, "serial cuts still need distinct prices");
+  assert.equal(await read([1, 2]), undefined, "a price on the cut attempt cannot prove a resend");
+  const exact = { usd: 2.5, billable_usd: 0.5 };
+  assert.deepEqual(await read([2, 2]), exact);
+  assert.deepEqual(await read([2, 3], { cutAttempts: [1, 2] }), exact, "the later cut needs the last price");
+});
+
+test("a priced request proves a resend only in the cut session and logical turn", async () => {
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const first = [...keys(), e(7, "runner.request", { turn: 1, model: "m", heldUsd: 1 }),
+    e(7, "runner.turn", { turn: 1, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" })];
+  const read = async (conversation, turn, stop) => {
+    const next = reported(conversation, 2, "m", 0.25, usage(2, 1));
+    if (stop) Object.assign(next[1].data, { rule: "stopped", usd: null, ...stop });
+    const entries = [...first, ...next];
+    const rows = [
+      { epoch: 1, turn: 1, attempt: 1, from: "queued", journalFrom: Number(first[0].id) },
+      { epoch: 2, turn: 1, attempt: 2, journalFrom: Number(next[0].id) },
+      ...(turn === 1 ? [] : [{ epoch: 3, turn, attempt: 1, journalFrom: Number(next[0].id) }]),
+    ];
+    const { store } = snapshotStore(ended({ costAtMostUsd: 1.25 }), { entries, launch: {} });
+    const bound = { usd: 1.25, upper_bound: true, so_far_usd: 0.25, unpriced: 1 };
+    const parts = await store.snapshot(s => paidPartsOverStore({ ...s, runAttempts: { forRun: async () => rows } },
+      "run_1", undefined, bound));
+    return parts.exactBill;
+  };
+  assert.deepEqual(await read(7, 1), { usd: 1.25, billable_usd: 0.25 });
+  assert.deepEqual(await read(7, 1, { streamed: true }), { usd: 1.25, billable_usd: 0.25 });
+  assert.equal(await read(7, 1, { atMost: true }), undefined);
+  assert.equal(await read(7, 1, {}), undefined);
+  assert.equal(await read(8, 1), undefined, "a different session cannot answer for the cut");
+  assert.equal(await read(7, 2), undefined, "a follow-up cannot answer for an earlier turn");
+});
+
+// One operator-aware pass counts each line no customer pays for once: a retried request, an operator-settled
+// decision, or both at once. The first claim's work is a retry once a second claim takes the turn.
+async function carryRun(t, { retry = true, decision: where, billable = false, unpriced = false } = {}) {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { decisionKey } = await import("../dist/workflow/decisions.js");
+  const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+  const { journalRecords } = await import("../dist/runner/journal-reader.js");
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { store } = await storeOn(t);
+  const runId = "carry";
+  await queued(store, runId);
+  const append = async (claim, records, writes = []) => {
+    const journal = store.journal(claim);
+    for (const record of records) writes.push({ type: "entry", value: { ...record, id: await journal.mintId() } });
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  };
+  // A host-settled Jev decision at $0.125, its receipt in the journal, the operator's payer rule `billable`.
+  const settled = async (claim, cutAt = false) => {
+    const reserve = jevAllowance(store, claim, {}, assert.fail);
+    const journal = store.journal(claim);
+    const doc = async (kind, value, key) => ({ type: "document.create", record: { id: await journal.mintId(), kind,
+      scope: { kind: "session" }, history: "latest", fork: "asOf", ...(key && { key }) }, content: { kind: "base", version: 1, value } });
+    const settle = await reserve(0.125);
+    await settle(0.125, billable);
+    await commitWrites(journal, [await doc("agentrun.decisions.count", { count: 1 }),
+      await doc("agentrun.decisions", { decision_id: "d1", provider: "jev", model: "jev-1.14.0" }, decisionKey(0))], BACKGROUND_CONTEXT);
+    // In the claim a later one redid, the decision was cut at its settled figure: a retry the operator also settled.
+    return cutAt ? [e(8, "runner.request", { turn: 2, model: "decision:d1" }), e(8, "runner.turn", { turn: 2, usd: 0.125, bookedUsd: 0.125, cut: true, rule: "cut" })]
+      : decision(2, "d1", 0.125);
+  };
+  const first = await store.claim(runId, "first", { leaseMs: 60_000 });
+  await append(first, keys(), [1, 7, 8, 9].map(id => ({ type: "conversation", value: { id } })));
+  // The first claim's model request was cut at $0.25. A second claim sends it again, so the first send is a retry.
+  const sent = retry ? [e(7, "runner.request", { turn: 1, model: "m" }), e(7, "runner.turn", { turn: 1, usd: 0.25, bookedUsd: 0.25, cut: true, rule: "cut" })]
+    : reported(7, 1, "m", 0.25, usage(2, 1));
+  await append(first, [...sent, ...(where === "first" ? await settled(first, true) : [])]);
+  let next = first;
+  if (retry) {
+    await store.release(first, { cut: "drain" });
+    next = await store.claim(runId, "second", { leaseMs: 60_000 });
+  }
+  await append(next, [...reported(7, 3, "m", 0.5, usage(4, 1)), ...(where === "last" ? await settled(next) : []),
+    ...(unpriced ? [e(9, "runner.request", { turn: 4, model: "paid:img", paid: true, charged_by: "fal" })] : []),
+    e(1, "agentrun.end", { status: "completed" })]);
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  // What the run's requests and decision cost; an unpriced call leaves it a bound.
+  const usd = 0.75 + (where ? 0.125 : 0);
+  await store.runs.update(next, { state: "ended", outcome: "completed", costUsd: usd, ...(unpriced && { costUpperBound: true }) });
+  const entries = async () => (await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT)).entries;
+  return { store, runId, usage: await runUsageOverStore(store, runId), entries };
+}
+
+const nonBillable = lines => lines.filter(l => !l.billable).map(l => [l.charged_by ?? l.model ?? l.provider, l.usd]);
+
+for (const where of ["first", "last"]) test(`a retried run's operator-settled decision is excluded from the bill once (${where} claim)`, async t => {
+  const { runCostOverStore, billableOfRead } = await import("../dist/store-view.js");
+  const { usage, store, runId } = await carryRun(t, { decision: where });
+  assert.equal(usage.total.usd, 0.875);
+  // The first claim's request is a retry. A decision settled there is non-billable twice over, and is still one line.
+  assert.deepEqual(nonBillable(usage.lines).map(([, usd]) => usd).sort(), [0.125, 0.25]);
+  assert.equal(usage.infra_usd, 0.375);
+  const parts = await runCostOverStore(store, runId, usage.total.usd);
+  assert.equal(parts.absorbed_usd, 0.375, "each non-billable line once");
+  const { billable_usd } = billableOfRead(usage.total.usd, usage.total.usd, parts.absorbed_usd);
+  assert.equal(billable_usd, 0.5);
+  assert.equal(billable_usd + parts.absorbed_usd, usage.total.usd);
+});
+
+test("an operator run whose Jev decision the operator settled as not billable leaves it off the bill exactly once", async t => {
+  const { runCostOverStore, billableOfRead } = await import("../dist/store-view.js");
+  const { usage, store, runId } = await carryRun(t, { retry: false, decision: "last" });
+  const jev = usage.lines.filter(l => l.meter === "tokens" && l.provider === "jev");
+  assert.deepEqual(jev.map(l => [l.usd, l.billable, l.absorbed, l.charged_by]), [[0.125, false, undefined, "typesafe"]]);
+  assert.equal(usage.total.usd, 0.875);
+  const parts = await runCostOverStore(store, runId, usage.total.usd);
+  assert.equal(parts.absorbed_usd, 0.125);
+  const { billable_usd } = billableOfRead(usage.total.usd, usage.total.usd, parts.absorbed_usd);
+  assert.equal(billable_usd + parts.absorbed_usd, usage.total.usd);
+  assert.equal(billable_usd, 0.75);
+});
+
+test("a retry-only run with nothing absorbed and no operator excludes its retried request from the bill", async t => {
+  const { paidForCost } = await import("../dist/run-usage.js");
+  const { runCostOverStore } = await import("../dist/store-view.js");
+  const { usage, store, runId, entries } = await carryRun(t);
+  assert.deepEqual(nonBillable(usage.lines), [["m", 0.25]]);
+  // Its own attempts read: no hold and no operator still need both claims to see the retry.
+  const direct = await paidForCost(store, runId, await entries());
+  assert.equal(direct.absorbed_usd, 0.25);
+  assert.equal((await runCostOverStore(store, runId, usage.total.usd)).absorbed_usd, 0.25);
+});
+
+test("known lines leave out only the unpriced call: the retry and the operator decision count once each", async t => {
+  const { paidForCost } = await import("../dist/run-usage.js");
+  const { knownLinesOverStore } = await import("../dist/store-view.js");
+  const { usage, store, runId, entries } = await carryRun(t, { decision: "last", unpriced: true });
+  assert.deepEqual(nonBillable(usage.lines).map(([name, usd]) => [name, usd]).sort(), [["fal", null], ["m", 0.25], ["typesafe", 0.125]].sort());
+  assert.deepEqual(await knownLinesOverStore(store, runId), { usd: 0.875, billable_usd: 0.5 });
+  const all = await entries();
+  assert.equal((await paidForCost(store, runId, all, undefined, { leaving: "cut_unpriced" })).absorbed_usd, 0.375);
+  assert.equal((await paidForCost(store, runId, all)).absorbed_usd, null, "the unpriced call has no figure");
 });
