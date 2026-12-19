@@ -1,9 +1,9 @@
 // `agentrun panes ls` and `agentrun panes rm NAME` (EXPERIMENTAL): an agent's named panes from the terminal. A pane is a
-// run that is a live session of one CLI's (`agentrun codex`, `pi`, `claude`, `agy`); `--pane NAME` on those starts or
-// joins the agent's pane of that name. `ls` lists the agent's panes that have not ended (GET /agents/{agent_id}/panes);
+// run with a live Codex session. `agentrun codex --pane NAME` starts or joins the agent's pane of that name.
+// `ls` lists the agent's panes that have not ended (GET /agents/{agent_id}/panes).
 // `rm` removes a pane's folder once its pane has ended (DELETE /agents/{agent_id}/panes/{name}), which the server refuses
 // while it is live and for main. The agent is the one --agent names, else the one bound to this checkout's GitHub repo,
-// as for the pane commands; neither command makes one.
+// as for `agentrun codex`. Neither command makes one.
 import { printable } from "./follow.mjs";
 import { refusalExit } from "./login.mjs";
 import { AGENT_ID, boundAgent, call, githubRepo, ID, noRoute, originOf, paneNameRefusal, panesOf, REFUSED, targetFlags } from "./pane.mjs";

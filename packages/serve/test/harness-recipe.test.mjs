@@ -1085,6 +1085,25 @@ test("a key's handed name and env never name a variable that changes what the ag
   }
 });
 
+// The parent-death check's /bin/sh unsets PWD, sets OPTIND and PPID, and resets IFS before it execs the agent: a value
+// handed under one would never reach the agent, so the loader refuses it by name, as the ACP adapter does.
+for (const name of ["PWD", "OPTIND", "PPID", "IFS"]) {
+  test(`a key's handed name, env and model.env never name ${name}: the shell that starts the agent drops or rewrites it`, () => {
+    const plan = { billing: "plan", maxTurns: 8, maxToolCalls: 8 };
+    const KEY = { name: "MODEL_AGENT_GEMINI_API_KEY", env: "GEMINI_API_KEY" };
+    const dropped = new RegExp(`${name}, which the shell that starts the agent drops or rewrites`);
+    const handed = refusalOf(recipeOf(undefined, { model: plan, keys: [{ name: "MODEL_AGENT_GEMINI_API_KEY", env: name }] }));
+    assert.ok(handed.codes.includes(RECIPE_CODES.env), handed.message);
+    assert.match(handed.message, dropped);
+    const env = refusalOf(recipeOf(undefined, { model: plan, keys: [KEY], env: { [name]: "x" } }));
+    assert.ok(env.codes.includes(RECIPE_CODES.env), env.message);
+    assert.match(env.message, dropped);
+    const model = refusalOf(recipeOf(undefined, { model: { billing: "proxy", wire: "anthropic-messages", env: name } }));
+    assert.ok(model.codes.includes(RECIPE_CODES.env), model.message);
+    assert.match(model.message, dropped);
+  });
+}
+
 test("an archive is pinned by exactly one digest, its sha256 or its sha512 (as Google's agy CLI manifest lists it), and release.registry is optional", () => {
   const SHA512 = "a".repeat(128);
   const pinned = (archive) => {

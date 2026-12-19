@@ -10,10 +10,19 @@
 //   internally, and no exported part of it says which it is. The same URL goes to the SDK's public `s3BaseUrl` option and to the ranged read below, so both talk to one
 //   endpoint. Since the account key goes to it, it must be https on an Archil host for the disk's region (the live one:
 //   s3.green.us-east-1.aws.prod.archil.com for aws-us-east-1); plain http only to this machine's loopback, in tests.
-// - Objects: putObject is one PUT up to 16 MiB, above it a multipart upload that appears whole when it completes;
-//   appendObject takes at most 1 MiB a call and the SDK never retries it (a retry could append twice); deleteObject is
-//   idempotent; listObjects is ListObjectsV2, one level under a "/" delimiter unless recursive, in pages. The disk is a
-//   filesystem, so "a/" is a directory: putting an empty "a/" makes one. There is no rename, copy or link call.
+// - The object calls' connection: the SDK sends every call on one HTTP/2 session per host, shared by the whole process
+//   (an undici Agent of its own, one connection), and keeps sending on a session Archil's gateway reset a stream on
+//   with NGHTTP2_ENHANCE_YOUR_CALM: its own tries and serve's all landed on the session told to calm down, measured on
+//   a refused start. So the SDK's Disk is given a client of serve's for its object calls (s3Client), on a session of
+//   serve's (s3Session): one per host for the process, as before, but one whose call failed with an HTTP/2 stream or
+//   session error or a GOAWAY is let go (renewS3Session), and the next call, a try again included, opens a new one.
+//   The old one closes once its calls in flight end. The control plane (disks.get, exec, grep) stays on the SDK's.
+// - Objects: putObject is one PUT up to 16 MiB, above it a multipart upload that appears whole when it completes, its
+//   parts sent one at a time (PART_CONCURRENCY: the SDK's default sends 4, and a few 16 MiB streams at once on one
+//   session are what the gateway resets); appendObject takes at most 1 MiB a call and the SDK never retries it (a retry
+//   could append twice); deleteObject is idempotent; listObjects is ListObjectsV2, one level under a "/" delimiter
+//   unless recursive, in pages. The disk is a filesystem, so "a/" is a directory: putting an empty "a/" makes one. There
+//   is no rename, copy or link call.
 // - A create that never replaces (createObject) is S3's `If-None-Match: *`, which the SDK has no option for, and which a
 //   live probe showed Archil honour: a second conditional PUT of a key answers 412 PreconditionFailed and keeps the
 //   first object, two at once leave one 200 and one 412, and a conditional CompleteMultipartUpload over a key that is
@@ -45,13 +54,15 @@
 //   DEFAULT_ARCHIL_EXEC_IMAGE unless the owner saved another (archil-settings.ts).
 import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
 import type { Archil as ArchilClient, Disk as SdkDisk } from "disk";
+import { Agent, fetch as undiciFetch } from "undici";
 import { type GrepExec, grepAnswer, grepCommand, GREP_MOUNT } from "./archil-grep.js";
 export { GrepPatternRefused } from "./archil-grep.js";
 import { GREP_FILE_MAX } from "./workspace.js";
 
 /** One object of a listing: its whole key, its size in bytes, and its time (S3's lastModified, in ms) when the listing
  *  gives one. */
-export type ArchilObject = { readonly key: string; readonly size: number; readonly mtimeMs?: number };
+/** `etag`: the S3 ETag the listing gave, unquoted and in lower case. */
+export type ArchilObject = { readonly key: string; readonly size: number; readonly mtimeMs?: number; readonly etag?: string };
 /** One page of a listing: objects at that level, and the "<prefix>…/" directories below it (with a delimiter). */
 export type ArchilListPage = { readonly objects: readonly ArchilObject[]; readonly commonPrefixes: readonly string[]; readonly next?: string };
 export type ArchilGrepRequest = {
@@ -270,6 +281,57 @@ const redirectOf = (error: unknown): string | undefined => {
 };
 /** A redirect a create was answered with, not followed. */
 class RedirectRefused extends Error {}
+
+/** How many parts of one multipart putObject are sent at once. */
+export const PART_CONCURRENCY = 1;
+/** How long an idle session to the S3 gateway stays open: the SDK's own. */
+const S3_IDLE_MS = 30_000;
+/** One HTTP/2 session per S3 host (an undici Agent, one connection per origin), as the SDK keeps its own. */
+type S3Session = { readonly agent: Agent };
+let s3Current: S3Session | undefined;
+/** The session object calls go on now, made the first time it is asked for. */
+const s3Session = (): S3Session => (s3Current ??= { agent: new Agent({ allowH2: true, connections: 1, keepAliveTimeout: S3_IDLE_MS }) });
+/** `failed`, a session a call failed on as sessionRefused says, let go when it is still the one calls go on: the next
+ *  call opens a new one, and `failed` closes once its calls in flight end. One that was let go already is left. */
+function renewS3Session(failed: S3Session): void {
+  if (s3Current !== failed) return;
+  s3Current = undefined;
+  failed.agent.close().catch(() => undefined);
+}
+/** Node's codes for an HTTP/2 stream or session that failed: a stream the peer reset (with ENHANCE_YOUR_CALM among
+ *  others), a session it closed or sent GOAWAY on. */
+const SESSION_CODE = /^ERR_HTTP2_(?:STREAM_ERROR|SESSION_ERROR|GOAWAY_SESSION|INVALID_SESSION|STREAM_CANCEL)$/;
+/** Whether a call failed on its HTTP/2 session, so that session is not one to try again on: a stream or session error
+ *  (Node's code) or a GOAWAY or ENHANCE_YOUR_CALM in the words of the error or a cause under it, at most five deep. */
+export function sessionRefused(error: unknown): boolean {
+  let at: unknown = error;
+  for (let depth = 0; depth < 5 && at !== null && typeof at === "object"; depth++, at = (at as { cause?: unknown }).cause) {
+    const { code, message } = at as { code?: unknown; message?: unknown };
+    if (typeof code === "string" && SESSION_CODE.test(code)) return true;
+    if (typeof message === "string" && /ENHANCE_YOUR_CALM|GOAWAY/.test(message)) return true;
+  }
+  return false;
+}
+/** The client the SDK's Disk sends its object calls through (Disk's `raw`, all it uses for them): on s3Session, with the
+ *  key and the user agent the SDK sends. A call that failed on its session lets it go (renewS3Session) before it
+ *  throws, so the SDK's own next try already goes on a new one. Nothing else of the client is called. */
+type S3Client = ConstructorParameters<typeof SdkDisk>[1];
+function s3Client(apiKey: string, userAgent: string): S3Client {
+  const notS3 = async (): Promise<never> => { throw new Error("serve's client of an Archil disk calls its S3 gateway alone"); };
+  return {
+    GET: notS3, PUT: notS3, POST: notS3, DELETE: notS3, PATCH: notS3,
+    raw: async (method, url, init = {}) => {
+      const session = s3Session();
+      try {
+        const response = await undiciFetch(url, { method, headers: { Authorization: `Bearer ${apiKey}`, "User-Agent": userAgent, ...init.headers }, body: init.body ?? null, dispatcher: session.agent });
+        return response as unknown as Response;
+      } catch (error) {
+        if (sessionRefused(error)) renewS3Session(session);
+        throw error;
+      }
+    },
+  };
+}
 const escapeXml = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** At most `limit` bytes of `response`'s body after its first `skip` bytes, which are dropped as they stream; once
@@ -340,12 +402,14 @@ class SdkArchilDisk implements ArchilDisk {
     if (this.#ready !== undefined && this.#readyKey === apiKey) return this.#ready;
     const ready = (async () => {
       const { region, baseUrl } = this.#options;
-      const { Archil } = await import("disk");
+      const { Archil, Disk, USER_AGENT } = await import("disk");
       const client = new Archil({ apiKey, region, s3BaseUrl: this.#s3, ...(baseUrl === undefined ? {} : { baseUrl }) });
-      const disk = await client.disks.get(this.id).catch((error: unknown) => {
+      const found = await client.disks.get(this.id).catch((error: unknown) => {
         if ((error as { status?: unknown } | null)?.status !== 404) throw error;
         throw new ArchilDiskMissing(this.id, region, String((error as Error)?.message ?? error), { cause: error });
       });
+      // The same disk, its object calls on serve's session (s3Client).
+      const disk = new Disk(found.toJSON(), s3Client(apiKey, USER_AGENT), region, this.#s3);
       return { client, disk };
     })();
     // A failed start (the key refused, the disk not found) is tried again by the next call.
@@ -489,7 +553,7 @@ class SdkArchilDisk implements ArchilDisk {
   }
 
   async putObject(key: string, body: Uint8Array): Promise<void> {
-    await this.#call(({ disk }) => disk.putObject(key, body, OWNER));
+    await this.#call(({ disk }) => disk.putObject(key, body, { ...OWNER, concurrency: PART_CONCURRENCY }));
   }
 
   async createObject(key: string, body: Uint8Array): Promise<boolean> {
@@ -630,7 +694,9 @@ class SdkArchilDisk implements ArchilDisk {
     }));
     const next = page.isTruncated ? page.nextContinuationToken : undefined;
     return {
-      objects: page.objects.map(({ key, size, lastModified }) => ({ key, size, ...(lastModified === undefined ? {} : { mtimeMs: lastModified.getTime() }) })),
+      objects: page.objects.map(({ key, size, lastModified, etag }) => ({
+        key, size, ...(lastModified === undefined ? {} : { mtimeMs: lastModified.getTime() }), ...(etag ? { etag: etag.replaceAll('"', "").toLowerCase() } : {}),
+      })),
       commonPrefixes: page.commonPrefixes, ...(next === undefined ? {} : { next }),
     };
   }

@@ -80,10 +80,10 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 277);
+  assert.equal(routes.length, 278);
   const inventory = routes.filter(([, , , name]) => name === "listEmbeddedReservations");
   assert.deepEqual(inventory, [["GET", /^\/embedded-device\/reservations$/.source, "", "listEmbeddedReservations", undefined, undefined]]);
-  assert.equal(digest(JSON.stringify(routes)), "ca11476e03143d5e5f74948ed530e80d8f8fdc756c011589b08ed40c1cec886e");
+  assert.equal(digest(JSON.stringify(routes)), "db9e37495ef4d54d49810e64e5704fab5a19fd1b2ec82c579da99ff1946fcb95");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {
@@ -301,8 +301,8 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   }
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
   assert.ok(schemas.Capabilities.required.includes("result_guard"));
-  assert.deepEqual(schemas.Capabilities.properties.result_guard.properties.injection.enum, ["off", "direct", "unavailable"]);
-  assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "unavailable"]);
+  assert.deepEqual(schemas.Capabilities.properties.result_guard.properties.injection.enum, ["off", "direct", "operator_gateway", "unavailable"]);
+  assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "operator_gateway", "unavailable"]);
   assert.ok(schemas.RunErrorCode.enum.includes("media_failed"));
   assert.equal(schemas.Features.properties.operator_system.type, "boolean");
   assert.equal(schemas.Features.properties.inline_media_program.type, "boolean");

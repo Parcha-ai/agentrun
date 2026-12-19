@@ -61,6 +61,20 @@ test("a run with no paid tool call: tools_usd is 0, and usd is its model request
   assert.equal(view.cost.billable_usd, view.cost.usd, "no browser race: billable_usd is usd exactly");
 });
 
+test("an ended run whose only unknown cost is cut_unpriced bills the other lines exactly once", { timeout: 120_000 }, async t => {
+  const { api } = await server(t);
+  const view = await ran(api, "mixed-tools", [ENRICH, LATE], [
+    'Call monid__faux__person__enrich with {"body":{"name":"Ada"}}',
+    'Call monid__faux__late with {"body":{"name":"Ada"}}',
+  ].join("\n"));
+  const { lines } = (await api("GET", `/runs/${view.run_id ?? view.id}/usage`)).body;
+  assert.deepEqual(lines.filter(line => line.usd === null).map(line => [line.absorbed, line.billable]), [["cut_unpriced", false]]);
+  const known = lines.filter(line => line.billable).reduce((sum, line) => sum + line.usd, 0);
+  assert.equal(micro(known), micro(view.cost.tokens.requests * REQUEST_USD + 0.003));
+  assert.equal(view.cost.usd, null);
+  assert.equal(micro(view.cost.billable_usd), micro(known));
+});
+
 test("a run with a priced MCP call and a monid call: tools_usd is their sum, inside usd", { timeout: 120_000 }, async (t) => {
   const { api } = await server(t);
   const fake = await startFakeMcp({});

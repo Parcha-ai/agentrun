@@ -15,7 +15,7 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { anthropicPolicy, CLAUDE_WEB_SEARCH_TOOL } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic } from '@parcha/agentrun-harness-claude/testing';
 import { childEnv, confined, launchCommand, localMachine } from '../dist/host/machine.js';
-import { PARENT_WATCH_SHIM, parentWatched, SETPRIV } from '@parcha/agentrun-kernel/host';
+import { PARENT_CHECK, PARENT_CHECK_SHELL, PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV } from '@parcha/agentrun-kernel/host';
 import { CLAUDE_BETAS, withWebSearches } from '../dist/host/policy.js';
 import { gatewayHandler, isBrandedMachine } from '../dist/host/process.js';
 import { isResumeDir, spawnProblem } from '../dist/spawn.js';
@@ -489,6 +489,25 @@ async function machineAt(t, dir, confine) {
   return { machine, run };
 }
 
+// Node's start-up variables a child is given (a proxy's NODE_OPTIONS) are the child's: under the shim, a node, they are
+// moved aside while it starts (watchedEnv) and handed back, so one that would stop a node starting still starts the child.
+for (const how of ['shim', 'pdeathsig']) {
+  test(`under the ${how} watch, a child given NODE_OPTIONS and NODE_PATH that no node could start with still starts, and gets both as given`, { skip: how === 'pdeathsig' && parentWatchHere() !== 'pdeathsig' && 'no setpriv with --pdeathsig here', timeout: 30_000 }, async (t) => {
+    const acquire = localMachine({ dir: scratch(), env: { PATH: process.env.PATH }, parentWatch: how, proxy: { hooks: { beforeRequest: async () => {}, afterRequest: async () => {} }, tools: [] } });
+    const machine = await acquire({ ctx: { runId: 'r1' }, model: gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: 'https://provider.invalid' }) });
+    t.after(() => machine.close());
+    const given = { NODE_OPTIONS: '--require=/nonexistent/agentrun-node-options.js', NODE_PATH: '/nonexistent/agentrun-node-path' };
+    const proc = machine.start({ command: '/usr/bin/env', args: [], env: given });
+    let out = '';
+    proc.child.stdout.on('data', (c) => { out += c; });
+    const { code } = await proc.exited;
+    assert.equal(code, 0, `the child did not start: ${proc.stderrTail?.() ?? ''}`);
+    const seen = Object.fromEntries(out.trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+    assert.deepEqual({ NODE_OPTIONS: seen.NODE_OPTIONS, NODE_PATH: seen.NODE_PATH }, given);
+    assert.deepEqual(Object.keys(seen).filter((name) => name.startsWith('AGENTRUN_PARENT_WATCH_')), [], 'nothing of the watch\'s own reaches the child');
+  });
+}
+
 test("a session's git never finds a repository above the session, in a parent the model could write", async (t) => {
   const parent = mkdtempSync(join(tmpdir(), 'agentrun-ceiling-'));
   t.after(() => rmSync(parent, { recursive: true, force: true }));
@@ -518,9 +537,10 @@ test("the host's confinement wraps a child's command and arguments, never its en
 test("a child is launched with the host's confinement outermost, then the parent watch, then the child: the watch is set after any switch of user", () => {
   const child = { command: '/pinned/claude', args: ['--x', 'y'] };
   const confine = (c) => ({ command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', c.command, ...c.args] });
-  assert.deepEqual(launchCommand(child, confine, 'pdeathsig'), { command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', SETPRIV, '--pdeathsig', 'KILL', '--', '/pinned/claude', '--x', 'y'] });
+  const parentCheck = [PARENT_CHECK_SHELL, '-c', PARENT_CHECK, 'sh', String(process.pid)];
+  assert.deepEqual(launchCommand(child, confine, 'pdeathsig'), { command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', SETPRIV, '--pdeathsig', 'KILL', '--', ...parentCheck, '/pinned/claude', '--x', 'y'] });
   assert.deepEqual(launchCommand(child, confine, 'shim'), { command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', process.execPath, PARENT_WATCH_SHIM, String(process.pid), '--', '/pinned/claude', '--x', 'y'] });
-  assert.deepEqual(launchCommand(child, undefined, 'pdeathsig'), { command: SETPRIV, args: ['--pdeathsig', 'KILL', '--', '/pinned/claude', '--x', 'y'] }, 'with no confinement, still watched');
+  assert.deepEqual(launchCommand(child, undefined, 'pdeathsig'), { command: SETPRIV, args: ['--pdeathsig', 'KILL', '--', ...parentCheck, '/pinned/claude', '--x', 'y'] }, 'with no confinement, still watched');
 });
 
 test('under setpriv --no-new-privs, a child of the session runs with NoNewPrivs set', { skip: !existsSync('/usr/bin/setpriv') && 'no setpriv here' }, async (t) => {

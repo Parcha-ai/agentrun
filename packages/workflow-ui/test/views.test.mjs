@@ -64,6 +64,15 @@ test('the step form starts with plain labels, proportional instructions and a cl
   for (const word of ['Advanced', 'SOP section', 'Thinking', 'Metadata', 'schemaId']) assert.ok(advanced.includes(word), word);
 });
 
+test('Path is only offered for file artifacts, without dropping a saved prose path', () => {
+  for (const type of ['markdown', 'report', 'pdf', '']) {
+    const artifact = { node: 'artifact', type, label: 'deliver', path: 'result.md' };
+    const html = render(views.NodeForm, { doc: { ...doc, root: artifact }, path: '/root' });
+    assert.equal(html.includes('result.md'), type === 'pdf', type);
+    assert.equal(artifact.path, 'result.md');
+  }
+});
+
 test('host labels replace defaults in the badge, fields, help, actions, advanced controls and run key', () => {
   const labels = Object.fromEntries(Object.keys(views.workflowLabels).map(key => [key, '@' + key]));
   const html = render(views.NodeForm, { doc, path, labels });
@@ -158,4 +167,76 @@ test('the editor translates its syntax errors without replacing the source text'
   const html = render(views.WorkflowEditor, { text, labels, onText() {} });
   assert.match(html, /Syntax: Extra separator/);
   assert.doesNotMatch(html, /a trailing comma/);
+});
+
+test('wrapping a step in a chain, map and route keeps the inner and outer inserts separate', async () => {
+  const { wrap } = await import('@parcha/agentrun-dsl/edit');
+  const first = '/root/steps/0';
+  const chain = wrap(doc, [first], 'chain').doc;
+  const map = wrap(chain, [first + '/steps/0'], 'map').doc;
+  const nested = wrap(map, [first + '/steps/0/body'], 'route').doc;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.getComputedStyle = window.getComputedStyle;
+  // Force the minimum editor scale. The SVG shrinks while the buttons stay 20px wide.
+  globalThis.ResizeObserver = class {
+    constructor(resize) { this.resize = resize; }
+    observe() { this.resize([{ contentRect: { width: 300 } }]); }
+    disconnect() {}
+  };
+  const root = createRoot(host);
+  let edited;
+  try {
+    await act(() => root.render(h(views.WorkflowEditor, {
+      text: JSON.stringify(nested), kinds: ['code'], onText: text => { edited = JSON.parse(text).root.steps; },
+    })));
+    // jsdom has no layout engine. The overlay positions each 20px button by its top left corner.
+    const points = [...host.querySelectorAll('[data-point]')];
+    const overlaps = (a, b) => ['left', 'top'].every(axis => Math.abs(parseFloat(a.style[axis]) - parseFloat(b.style[axis])) < 20);
+    for (const [i, a] of points.entries()) for (const b of points.slice(i + 1)) {
+      assert.ok(!overlaps(a, b), a.title + ' overlaps ' + b.title);
+    }
+    for (const [title, outer, inner] of [
+      ['Insert before chain', ['code', 'chain', 'agent'], ['map']],
+      ['Insert before map', ['chain', 'agent'], ['code', 'map']],
+      ['Insert after map', ['chain', 'agent'], ['map', 'code']],
+      ['Insert before second', ['chain', 'code', 'agent'], ['map']],
+    ]) {
+      await act(() => points.find(p => p.title === title).click());
+      await act(() => host.querySelector('[role=dialog] button').click());
+      assert.deepEqual(edited.map(s => s.node), outer, title);
+      assert.deepEqual(edited.find(s => s.node === 'chain').steps.map(s => s.node), inner, title);
+    }
+  } finally {
+    await act(() => root.unmount());
+    delete globalThis.ResizeObserver;
+    delete globalThis.getComputedStyle;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
+
+test('a named escalation owns a full card, branch, badge, condition and run status', async () => {
+  const gate = { node: 'escalate', label: 'Check item', when: { predicate: 'field_true', path: 'judge.question' } };
+  const graph = { nodes: [{ kind: 'chain', path: '/root' }, { kind: 'judge', label: 'judge', path: '/root/steps/0' },
+    { kind: 'escalate', label: gate.label, path }] };
+  const meta = views.metaOf({ root: { steps: [{ node: 'judge' }, gate] } }, graph);
+  const root = createRoot(host);
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    for (const [status, word] of [['not-run', 'Not run'], ['done', 'passed'], ['escalated', 'escalated']]) {
+      const marks = { meta, status: { [path]: status }, diff: { added: [path] } };
+      await act(() => root.render(h(views.WorkflowGraph, { graph, marks })));
+      const card = host.querySelector(`g.card[data-path="${path}"]`);
+      assert.ok(card.querySelector('.box'));
+      assert.ok(card.querySelector('.exit-wire'));
+      assert.ok(card.matches('.who-exit'));
+      assert.equal(card.querySelector('.label').textContent, gate.label);
+      assert.equal(card.querySelector('.state').textContent, word);
+      assert.match(card.textContent, /Stops when judge.question is true/);
+      assert.ok(card.querySelector('.tag'));
+    }
+  } finally {
+    await act(() => root.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+  assert.match(legend({ graph, marks: { meta }, labels: { escalate: 'Escalar' } }), /Escalar/);
 });

@@ -302,6 +302,7 @@ describe("the canvas: inserting from the palette", () => {
     const written = JSON.parse(text());
     const id = `${kind[0]!.toUpperCase()}${kind.slice(1)}`;
     expect(written.root.steps[1]).toMatchObject({ node: kind, label: kind, out: id });
+    expect(written.root.steps[1].keep).toEqual(kind === "sift" ? { path: "question", gte: 0.5 } : undefined);
     expect(written.schemas).toEqual({ [id]: { type: "object", additionalProperties: false, required: ["question"], properties: { question: { type: "boolean" } } } });
     // The console's own check finds nothing on the fresh node, its out among it: the out names a schema that is there.
     expect(lintWorkflow(written).filter((issue) => issue.path.startsWith("/root/steps/1"))).toEqual([]);
@@ -522,6 +523,22 @@ describe("the canvas: undo over what the host and the text write", () => {
 });
 
 describe("the canvas: the selected node's form", () => {
+  it("keeps an unfinished condition in the dialog until corrected or discarded", async () => {
+    const { texts } = await mount(json(flow({ node: "chain", steps: [
+      { node: "escalate", label: "gate", kind: "review", stage: "check", summary: "Check",
+        when: { predicate: "gte", path: "score", n: 1 } },
+    ] })));
+    await edit("gate");
+    const number = document.body.querySelector<HTMLInputElement>("[data-field=when] input[inputmode=decimal]")!;
+    await typeInto(number, "1e");
+    await press(named("Close"));
+    expect(document.activeElement === number).toBe(true);
+    expect(number.value).toBe("1e");
+    await keyOn(number, { key: "Escape" });
+    expect(number.value).toBe("1");
+    await closeDialog();
+    expect(texts).toEqual([]);
+  });
   // The agent writes under its label, and the judge reads that key in its state.
   const keyed = flow({ node: "chain", steps: [
     { node: "agent", label: "draft", instructions: "Write it.", out: "o" },

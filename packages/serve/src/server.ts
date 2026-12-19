@@ -34,7 +34,7 @@ import { nativeRoutes } from "./routes/native.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, stat, statfs, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
@@ -65,6 +65,7 @@ import { mcpRevisionPins } from "./mcp-revision-pins.js";
 import { uuidv7 } from "./ids.js";
 import { agentEdits, defaultToolsAt } from "./agent-edits.js";
 import { type AgentEntry, type AgentLearningView, agentRevision, agentView, createAgent, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, type SaveCheck, type SaveStamp, setAgentArchived } from "./agents-store.js";
+import { jevOperatorLimit } from "./runner/jev-allowance.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, pageGuardStatus, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
@@ -94,7 +95,9 @@ import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { startDiagnostics, watchStalls } from "./jobs/diagnostics.js";
 import { LoadShed, type ShedSettings, shedRefusalLog, shedSettingsOf } from "./load-shed.js";
 import { shedRead } from "./http-read-admission.js";
-import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, takeOver, urlOf } from "./listen-first.js";
+import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, standBy, takeOver, urlOf } from "./listen-first.js";
+import { diskCheck, freeBytesAt } from "./disk-health.js";
+import { HANDOFF_ENV, type HandoffSettings, HttpDrain } from "./handoff.js";
 import { IMPORT_HEAP_MB } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
 import { answerStoreCall } from "./import-proxy.js";
@@ -459,6 +462,10 @@ export type ServeOptions = {
   /** A server already listening (listen-first.ts, the CLI's early bind), answering that it is warming: the start takes it
    *  over where it would have listened, and `port`, `nextFreePort` and `host` are then only what it was bound with. */
   listener?: Server;
+  /** Hand the store over to the server that replaces this one, on Postgres (handoff.ts; AGENTRUN_HANDOFF): this start
+   *  stands by while another server holds the store, and this server's stop drains (Serve.handOver) before it closes.
+   *  Refused on SQLite. */
+  handoff?: HandoffSettings;
   /** A read-only directory of documents a workflow's `pdf_pages` calls read by file name (`--documents`); default
    *  AGENTRUN_SERVE_DOCUMENTS. */
   documents?: string;
@@ -761,6 +768,9 @@ export function fauxEnvOf(options: ServeOptions): NodeJS.ProcessEnv {
 /** `token` is the first of `tokenIds` (the console's session stands for it); `tokenIds` are the ids of every token the
  *  server takes, in order (api-token.ts), never their secrets. */
 export type Serve = { url: string; baseUrl: string; port: number; token: string; tokenIds: readonly string[]; tokenFile: string | null; tokenMade: boolean; setupUrl?: string; setupOpen?: boolean; launchCode?: string; boxesLine: string; close(): Promise<void>;
+  /** With ServeOptions.handoff, the drain before close (handoff.ts HttpDrain.drain): asked once a stop begins, it answers
+   *  when the requests this server accepted are answered or at the drain's bound. */
+  handOver?(): Promise<void>;
   /** The live sockets of the computers paired with this server (computer-attach.ts): a runner beside the server in this
    *  process takes it (runner/beside.ts), so its runs can use them. */
   attachHub: AttachHub;
@@ -982,7 +992,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     backend: "local",
     contract: CONTRACT,
     page_guard: pageGuardStatus(env),
-    result_guard: { mode: "off", injection: "off" } as { mode: "off" | "shadow" | "gate"; injection: "off" | "direct" | "unavailable" },
+    result_guard: { mode: "off", injection: "off" } as { mode: "off" | "shadow" | "gate"; injection: "off" | "direct" | "operator_gateway" | "unavailable" },
     server: { name: "@parcha/agentrun-serve", version: VERSION, platform: process.platform },
     /** What runs a run here (the contract's `runtimes`, informational): this server's runners, over its one store. */
     runtimes: ["runner"],
@@ -1090,7 +1100,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       learning,
       /** POST /agents/{agent_id}/runs takes `learning: { settings? }`: the run learns for its agent with those loop numbers
        *  whatever its revision says, on its own model_key, bounded by its own max_cost_usd and learning's runaway bound past
-       *  it (learning-work.ts learningOverCapOf; else 400 learning_needs_cap). Only
+       *  it (learning-work.ts learningOverCapOf), or, with no cap on a start held to a turn budget, by what its turn's
+       *  guard leaves (runner/learning-end.ts learningRoomOf); else 400 learning_needs_cap. Only
        *  while this server's learning is on: off, the object is 400 learning_off. */
       run_learning: learning !== "off",
       /** `subagents` on a definition and a run's start (subagents/1, subagents-setting.ts): whether the agent's harness may
@@ -1259,6 +1270,7 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   if (options.apiOnly) options = { ...options, accounts: false, openSetup: false };
   // A list of the harnesses it offers that names none refuses the start (harness-allow.ts), before anything opens.
   listedHarnesses(process.env);
+  jevOperatorLimit(process.env);
   // Where this server listens, and whether that is loopback alone (serves-others.ts loopbackBind: a name counts only when
   // every address it resolves to is loopback), decided once here.
   const lookup = keptLookup(options.hostLookup ?? systemLookup);
@@ -1447,10 +1459,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const target = storeTarget(data);
   const onSqlite = target.kind === "sqlite";
   const schemaName = onSqlite ? "main" : target.schema;
+  // A handoff stands by on the Postgres owner lock alone: a SQLite store is one file one server opens.
+  if (options.handoff && onSqlite) throw new TypeError(`${HANDOFF_ENV}=1 applies to a Postgres store (AGENTRUN_STORE_URL) alone: the SQLite store is one file, which a second server never opens beside the first. Unset ${HANDOFF_ENV}.`);
   const store = await whileReplaced(() => (options.openStore ?? openStore)({
     dataDir: data, role: "server",
     warn: (message) => void process.stderr.write(`agentrun-serve: ${message}\n`),
     ...(options.onStoreLost ? { onOwnerLost: options.onStoreLost } : {}),
+    // A standby from the moment its open waits for another server's lock: its health says so and its requests are held.
+    ...(options.handoff ? { handoff: {
+      onStandby: () => { if (options.listener) standBy(options.listener); },
+      takeoverAfterMs: options.handoff.takeoverAfterMs,
+      onTakeover: (message: string) => void process.stderr.write(`agentrun-serve: ${message}\n`),
+    } } : {}),
   }), (error) => onSqlite && error instanceof StoreOwned, replacedUntil, waitingForReplaced);
   let stopObservationRetention: () => Promise<void> = async () => undefined;
   stops.push(async () => { await stopObservationRetention(); await store.close(); });
@@ -3919,7 +3939,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
     linkOrigin, viewDepsFor, settings,
     toolGateFor: (body) => harnessOf(env, harnessOfBody(body ?? {}))?.promises?.tool_gate,
-    learning, needRunnableAgent, triggers, targets, startRunOf,
+    learning, turnSwitch: runSwitches.turn_budget_v1, needRunnableAgent, triggers, targets, startRunOf,
   });
 
   /** A run of `entry`'s agent from a create's body, checked as POST /agents/{id}/runs checks it: that route's, and a
@@ -4147,7 +4167,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   const workspaceDisks = workspaceRoutes({
     archil, store, needAgent, listAgents: agents.list, boxesAgain,
-    jsonBody, bodyOf, bytesOf,
+    jsonBody, bodyOf, bytesOf, byHost,
   });
 
   const { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
@@ -4809,6 +4829,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteWorkspaceDiskFile": {
         return await workspaceDisks.deleteFile(res, first!);
       }
+      case "importWorkspaceDiskFolder": {
+        return await workspaceDisks.importFolder(req, res);
+      }
       case "listRunFiles":
         return await files.listRunFiles(res, url, id);
       case "listHomeFiles":
@@ -5295,10 +5318,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The CLI's early listener answers with this server's routes from here on, where a new one would start to listen.
   if (!options.loopWatch) loopWatch.start();
   const diagnostics = startDiagnostics({ log, quiet, shed, options, stops });
-  if (options.listener) takeOver(server, onRequest, onUpgrade);
+  // With a handoff, every request is counted by the drain that a stop begins with (handoff.ts HttpDrain).
+  const drain = options.handoff ? new HttpDrain(() => freeBytesAt(data, statfs).then((free) => diskCheck(free, minFreeBytes))) : undefined;
+  const handleRequest = drain ? drain.request(onRequest) : onRequest;
+  const handleUpgrade = drain ? drain.upgrade(onUpgrade) : onUpgrade;
+  if (options.listener) takeOver(server, handleRequest, handleUpgrade);
   else {
-    server.on("request", onRequest);
-    server.on("upgrade", onUpgrade);
+    server.on("request", handleRequest);
+    server.on("upgrade", handleUpgrade);
     await listenOn(server, host, options.port ?? DEFAULT_PORT, options.nextFreePort === true);
   }
   // The address it is bound to now (serves-others.ts): a host its start resolved to loopback that it is not bound to on
@@ -5312,7 +5339,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
   attachLog("page_guard_config", caps.page_guard);
   attachLog("result_guard_config", {
-    mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: caps.result_guard.injection === "direct" ? "yes" : "no",
+    mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: ["direct", "operator_gateway"].includes(caps.result_guard.injection) ? "yes" : "no",
     hook: options.launchHook ? "configured" : "absent",
   });
   if (!options.launchHook && env.AGENTRUN_RESULT_GUARD?.trim() === "gate") {
@@ -5483,8 +5510,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Once: a second call, at any time, is the first one's promise, so a close repeated after the next server started
     // never writes this data root's record again (the next server's, by then).
     close: () => (stopped ??= stop()),
+    ...(drain && options.handoff ? { handOver: () => drain.drain({ server, store: store.handoff, settings: options.handoff!, say: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`) }) } : {}),
     // No per-run process drains here: the runner owns a run's turn, so a stop waits on none. A signed-in plan's renewal
     // may be out, which the stop drains before its store closes: its bound holds it (PLAN_STOP_BOUND_MS).
+    // A handoff's drain (handOver) is not in it: whoever runs handOver before close adds drainBoundMs (cli.ts).
     stopping: () => ({ runs: 0, boundMs: plan.state === "signed_in" ? PLAN_STOP_BOUND_MS : 0 }),
     listingSettled: () => lister.settled(),
     saveable: (revision, previous, options) => saveable(revision, previous, options),

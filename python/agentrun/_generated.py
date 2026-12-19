@@ -4279,6 +4279,7 @@ class _RunErrorDetailsRequired(TypedDict):
 
 class RunErrorDetails(_RunErrorDetailsRequired, total=False):
     model: str
+    spec: Literal[True]
     provider: str
     status: int
 
@@ -7851,7 +7852,7 @@ class Run(_RunRequired, total=False):
     effort: Effort
     completed_turn: str
     existing: Literal[True]
-    pane: Literal["codex", "pi", "claude", "agy"]
+    pane: str
     sdk: RunSdk | RunSdk2
     cli_learning: RunCliLearning
     native: RunNative
@@ -10191,7 +10192,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     run_id: str
     tool_quotas: list[RunCreateInlineToolQuotasItem]
     tool_settings: dict[str, RunCreateInlineToolSettingsValue]
-    pane: Literal["codex", "pi", "claude", "agy"]
+    pane: Literal["codex"]
     pane_name: str
 
 
@@ -10875,7 +10876,7 @@ class RunCreate(_RunCreateRequired, total=False):
     run_id: str
     tool_quotas: list[RunCreateToolQuotasItem]
     tool_settings: dict[str, RunCreateToolSettingsValue]
-    pane: Literal["codex", "pi", "claude", "agy"]
+    pane: Literal["codex"]
     pane_name: str
     mcp_grants: list[RunCreateMcpGrantsItem]
     trigger_firing: RunCreateTriggerFiring
@@ -11854,12 +11855,12 @@ Usd: TypeAlias = "float"
 
 class CapabilitiesResultGuard(TypedDict):
     mode: Literal["off", "shadow", "gate"]
-    injection: Literal["off", "direct", "unavailable"]
+    injection: Literal["off", "direct", "operator_gateway", "unavailable"]
 
 
 class CapabilitiesPageGuard(TypedDict):
     mode: Literal["off", "warn", "shadow", "gate"]
-    route: Literal["direct", "unavailable"]
+    route: Literal["direct", "operator_gateway", "unavailable"]
 
 
 class CapabilitiesSignIn(TypedDict):
@@ -12103,7 +12104,7 @@ class CapabilitiesSwitchesValue(TypedDict):
 
 
 class _GetHealthResponseRequired(TypedDict):
-    status: Literal["ok", "degraded", "failing", "warming"]
+    status: Literal["ok", "degraded", "failing", "warming", "standby", "draining"]
     checks: GetHealthResponseChecks
 
 
@@ -12113,7 +12114,7 @@ class GetHealthResponse(_GetHealthResponseRequired, total=False):
 
 
 class _GetHealthResponseChecksRequired(TypedDict):
-    store: Literal["ok", "does_not_open", "opening"]
+    store: Literal["ok", "does_not_open", "opening", "standby", "draining"]
     disk: Literal["ok", "below_floor", "cannot_check"]
 
 

@@ -99,7 +99,10 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   if (answer?.verdict === "refuse") {
     result = { ...details, action: "withhold", text: answer.text || notice(ask, answer.retryable === true), retryable: answer.retryable === true };
   } else if (page?.wall.error?.code === "operator_jev_ceiling") {
-    result = { ...details, action: "withhold", text: "Result withheld because the operator Jev ceiling was reached for this run." };
+    // The tool already ran. Only a fresh read can safely retry this check.
+    result = page.refusal?.retryable
+      ? { ...details, action: "withhold", retryable: true, text: notice(ask, true) }
+      : { ...details, action: "withhold", text: "Result withheld because the operator Jev ceiling was reached for this run." };
   } else if (page?.withheld && injection !== "unjudged") {
     result = { ...details, action: "withhold", text: notice(ask) };
   } else if ((answer && answer.verdict !== "allow") || injection === "unjudged") {

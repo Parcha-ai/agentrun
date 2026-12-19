@@ -9,12 +9,12 @@ import { spawn } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { createServer } from "node:http";
 import { EventEmitter, once } from "node:events";
-import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { parse as parseToml } from "smol-toml";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { registerHooks } from "node:module";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
@@ -41,7 +41,6 @@ const { openSqliteStore, openStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
-const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, LAYER_READ_RETRIES, mirrorThreads, ownGrowth, paneBoxLedger, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
@@ -78,17 +77,9 @@ const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { archilControlFetch } = await import("./archil-control-fake.mjs");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
-const FAKE_AGY_ASKS = fileURLToPath(new URL("./fixtures/fake-agy-asks.mjs", import.meta.url));
-const FAKE_AGY_ESC = fileURLToPath(new URL("./fixtures/fake-agy-esc.mjs", import.meta.url));
 const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
 const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
-const FAKE_CLAUDE = fileURLToPath(new URL("./fixtures/fake-claude.mjs", import.meta.url));
-const FAKE_CLAUDE_ASKS = fileURLToPath(new URL("./fixtures/fake-claude-asks.mjs", import.meta.url));
-const FAKE_CLAUDE_ESC = fileURLToPath(new URL("./fixtures/fake-claude-esc.mjs", import.meta.url));
-const FAKE_AGY = fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.url));
-const FAKE_AGY_GROWS = fileURLToPath(new URL("./fixtures/fake-agy-grows.mjs", import.meta.url));
-const FAKE_AGY_GROWS_PAST = fileURLToPath(new URL("./fixtures/fake-agy-grows-past.mjs", import.meta.url));
 const SEAL_KEY = Buffer.alloc(32, 7);
 const DEFAULT_ARCHIL_KEY = "fake-default-key";
 const RUN = "run-pane";
@@ -116,13 +107,6 @@ const test = (name, options, run) =>
     : nodeTest(name, { ...options, skip: onPostgres ? "the broad pane suite is SQLite-only" : options.skip }, run);
 const storeTest = nodeTest;
 
-/** A person's terminal ends when its test does, including after a failed assertion. */
-function runTestPtyPane(t, run, options) {
-  const over = Promise.withResolvers();
-  t.after(() => over.resolve("test over"));
-  return run({ ...options, ended: over.promise });
-}
-
 test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an agent whose computer is a sandbox", () => {
   const on = { [CODEX_TUI_FLAG]: "1" };
   assert.deepEqual(paneIssues({}, {}), [], "no pane asked");
@@ -130,6 +114,11 @@ test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an a
   assert.deepEqual(paneIssues({ pane: "codex" }, on), []);
   assert.deepEqual(paneIssues({ pane: "cursor" }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
   assert.deepEqual(paneIssues({ pane: "codex", hold: true }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
+  // A pane's loop never learns: a learning start is refused, capped or held to its turn's guard with no cap.
+  for (const body of [{ max_cost_usd: 5 }, { host_scope: {}, turn_rates: { "*": 1 } }]) {
+    assert.deepEqual(paneIssues({ pane: "codex", learning: { settings: {} }, model_key: "k", ...body }, on).map((i) => [i.field, i.reason]), [["learning", "not_an_option"]]);
+    assert.deepEqual(paneIssues({ pane: "codex", learning: { settings: {} }, model_key: "k", ...body }, {}).map((i) => [i.field, i.reason]), [["pane", "not_allowed"]], "experiment off: as before");
+  }
   assert.equal(paneOf({ pane: "codex" }, "sandbox"), "codex");
   assert.equal(paneOf({ pane: "codex" }, "desktop").field, "pane");
   assert.equal(paneOf({}, "sandbox"), undefined);
@@ -591,7 +580,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
     // `metered`: its time metered as computer-for-claim.ts meters a computer it makes, on the ledger the pane handed.
     const meter = metered && deps.compute ? computeMeter({ env: deps.compute.env, ledger: deps.compute.ledger, runId: RUN, ...(intervals ? { booked: intervals.booked, owed: intervals.owed } : {}), ...(every ? { every } : {}) }) : undefined;
     meter?.start("archil", id, figures);
-    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; await meter?.stop("archil", id); await releaseWaits; await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; await releaseWaits; await meter?.stop("archil", id); await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
   return { computerForClaim, made };
 }
@@ -625,7 +614,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerM
     if (req.method !== "POST" || !req.url.endsWith("/responses")) return void res.writeHead(404).end();
     requests.push(`${req.method} ${req.url} ${body.length}`);
     // `answer(res, n)`: the test's own answer to the n-th request instead of the whole one below (false: the whole one).
-    if (answer && answer(res, requests.length) !== false) return;
+    if (answer && (await answer(res, requests.length)) !== false) return;
     const events = [
       { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
       { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
@@ -693,15 +682,20 @@ test("a guarded pane measures input without an explicit cap", { timeout: 120_000
   assert.equal(requests.length, 1);
 });
 
-test("a protected pane reopened without rates reports a failed start before any model request", async t => {
-  const { server, requests } = await paneRun(t, { launched: {
-    host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true },
-  } });
-  await until(async () => (await server.runs.get(RUN)).state === "failed", "the pane reports the missing rate card");
-  const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
-  assert.match(view.error?.message, /no usable usage cut/);
-  assert.equal(requests.length, 0);
-});
+for (const [problem, rates] of [["missing", {}], ["invalid", { turn_rates: { "*": 0 } }]]) {
+  test(`a protected pane reopened with ${problem} turn rates explains why it cannot start before any model request`, async t => {
+    const { server, requests, logged } = await paneRun(t, { launched: {
+      host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true }, ...rates,
+    } });
+    await until(async () => (await server.runs.get(RUN)).state === "failed", "the pane reports unusable turn rates");
+    const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+    const message = "This run was started without valid turn rates, so it can't run under a turn budget. Start a new run to continue.";
+    assert.equal(view.error?.message, message);
+    assert.equal((await server.runs.get(RUN)).summary, message);
+    assert.ok(logged.some(line => line.includes(message)));
+    assert.equal(requests.length, 0);
+  });
+}
 
 /** The proxy's refusal line for a protected pane whose turn spent `spentUsd` of its guard, launched with `launched` more,
  *  once its first model request is refused, and how many requests reached the model. */
@@ -1039,6 +1033,51 @@ test("a runner gone between a stopped pane's end and its sandbox's release: the 
   assert.deepEqual(await intervals(), [["box-1", 1_234]], "the release's answer after the sweep's ends nothing again");
 });
 
+for (const end of ["parked", "failed", "stopped"]) storeTest(`a pane waits for a release already in progress unless a person stops it: ${end}`, { timeout: 60_000 }, async (t) => {
+  const { codexDriver } = await import("../dist/runner/pane-drivers.js");
+  const deleted = Promise.withResolvers();
+  t.after(() => deleted.resolve());
+  let stopped = false;
+  let metering = false;
+  const every = () => {
+    metering = true;
+    return () => { metering = false; };
+  };
+  t.mock.method(codexDriver, "start", async ({ common }) => {
+    const box = sharedBox(common.makeBox, 60_000, common.clock);
+    const held = await box.get(() => undefined);
+    void box.drop("process start timed out", held, "idle");
+    return {
+      ended: new Promise(() => {}),
+      async stop() {
+        await box.drop("the session stopped");
+        stopped = true;
+        if (end === "failed") throw new Error("session cleanup failed");
+      },
+    };
+  });
+  const schema = onPostgres ? await freshSchema() : undefined;
+  const { server, sandbox, logged } = await paneRun(t, {
+    storeOpen: (options) => openStore({ ...options, url: PG_URL ?? "", env: { ...process.env, ...(schema && { AGENTRUN_STORE_SCHEMA: schema }) } }),
+    idleMs: 100, mirrorMs: 20, metered: true, every, intervals: true, releaseWaits: deleted.promise,
+  });
+  if (schema) t.after(() => dropSchema(schema));
+  await until(() => stopped && sandbox.made.releasing === 1, `the session ended during release: ${logged.join("\n")}`);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal((await server.runs.get(RUN)).state, "running");
+  assert.equal(metering, true);
+  if (end === "stopped") {
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", "a person's stop still ends the run immediately");
+    assert.equal(sandbox.made.released, 0);
+  }
+  deleted.resolve();
+  await until(async () => sandbox.made.released === 1 && (await server.runs.get(RUN)).state === end, "release finished once");
+  assert.equal(metering, false);
+  const [interval] = await server.computerIntervals.forRun(RUN);
+  assert.ok(interval.endedAt !== null && interval.bookedMs >= 250);
+});
+
 test("a pane with no stop is unchanged: its park still waits for its sandbox's release before the run reads parked", { timeout: 120_000 }, async (t) => {
   let finish;
   const releaseWaits = new Promise((resolve) => (finish = resolve));
@@ -1067,620 +1106,7 @@ test("a stop closes the session's attached clients as the run ends, with a close
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
-// Record the account boundary without changing OS users. Each wake gets a different
-// home and its only copy of the previous conversation comes from the journal.
-function terminalAccounts(t) {
-  const dir = scratch(t, "terminal-helper");
-  const helper = join(dir, "runas");
-  const events = join(dir, "starts");
-  writeFileSync(helper, `#!/bin/sh
-set -eu
-[ "$1 $2 $3" = "run 7 --" ]
-shift 3
-echo "$HOME" >> "${events}"
-exec "$@"
-`, { mode: 0o755 });
-  const homes = [];
-  const takePaneSlot = async () => {
-    const root = mkdtempSync(join(dir, "claim-"));
-    homes.push(root);
-    let stopped = false;
-    return {
-      root, uid: process.getuid(),
-      prepare: async () => ({ helper, uid: process.getuid(), slot: 7 }),
-      share: async () => false,
-      stopProcesses: async () => { stopped = true; },
-      release: async () => {
-        assert.ok(stopped, "stop the terminals before returning the account");
-        rmSync(root, { recursive: true, force: true });
-      },
-    };
-  };
-  return {
-    takePaneSlot,
-    check(claims) {
-      assert.equal(homes.length, claims);
-      const starts = readFileSync(events, "utf8").trim().split("\n");
-      for (const home of homes) {
-        assert.ok(starts.some((path) => path.startsWith(home + "/")), "the helper started a terminal in this claim's home");
-        assert.ok(!existsSync(home), "release before publishing the stop");
-      }
-    },
-  };
-}
-
-for (const assigned of [false, true]) test((assigned ? "reserved account: " : "") + "a Claude Code pane on the same loop: its CLI started by a person's terminal, its conversation mirrored into the run's journal; parked, an attach wakes it and the next terminal goes on with that conversation, restored", { timeout: 120_000 }, async (t) => {
-  const accounts = assigned ? terminalAccounts(t) : undefined;
-  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-  const { WebSocket } = await import("ws");
-  const anthropic = { provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" };
-  const { server, logged, entries } = await paneRun(t, {
-    idleMs: 1_500,
-    launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
-    hosted: { ...(accounts ? { takePaneSlot: accounts.takePaneSlot } : {}), routeOf: async () => anthropic, paneClaude: { binary: FAKE_CLAUDE } },
-  });
-  const said = () => logged.join("\n");
-  const rollouts = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data);
-  /** A person's terminal on the pane's hand-over until `seen` is on its screen; then Ctrl-]. */
-  const terminal = async (handover, hello, seen) => {
-    let input;
-    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-    const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
-    const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
-    input(Buffer.from([0x1d]));
-    assert.equal((await done).left, "escape");
-    return found;
-  };
-
-  const first = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
-  const [, id] = await terminal(first, { pty: "new" }, /NEW (conv-\d+)/);
-  await until(async () => (await rollouts()).some((r) => r.path === `${id}.jsonl`), `its conversation mirrored: ${said()}`);
-  const mirrored = (await rollouts()).filter((r) => r.path === `${id}.jsonl`).map((r) => r.text).join("");
-  assert.deepEqual(JSON.parse(mirrored), { seen: 0, model: "claude-sonnet-5-5" }, "the conversation's file as the CLI wrote it, on the run's model");
-  assert.ok((await rollouts()).every((r) => !r.path.includes("/")), "only the working directory's conversations, at the folder's top");
-
-  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
-  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "claude"), undefined, "a parked pane hands over no session");
-
-  // An attach wakes it; the terminal with none named goes on with the conversation, its file restored from the journal.
-  const woken = await paneAttach(server, SEAL_KEY, RUN, "claude", { waitMs: 30_000 });
-  assert.ok(woken, `the attach found the woken session's hand-over: ${said()}`);
-  const [, again, lines] = await terminal(woken, {}, /RESUMED (conv-\d+) LINES (\d+)/);
-  assert.equal(again, id, "the conversation the person had");
-  assert.equal(lines, "2", "its file restored as it was, then gone on with");
-
-  await sendCommand(server, RUN, { kind: "stop" });
-  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
-  accounts?.check(2);
-});
-
-for (const [given, bound, why] of [
-  [undefined, "32000", "none set: the pane's own bound"],
-  ["8000", "8000", "a lower one set wins"],
-  ["64000", "32000", "a higher one set is held to the pane's"],
-  ["many", "32000", "one that is no number is not read"],
-]) {
-  test(`a Claude Code pane's CLI asks for at most 32000 output tokens a request (CLAUDE_CODE_MAX_OUTPUT_TOKENS), so each request's hold on the run's cap is at most that much output: ${why}`, { timeout: 120_000 }, async (t) => {
-    const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-    const { WebSocket } = await import("ws");
-    const anthropic = { provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" };
-    const { server, logged } = await paneRun(t, {
-      launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
-      hosted: { routeOf: async () => anthropic, paneClaude: { binary: FAKE_CLAUDE } },
-      ...(given === undefined ? {} : { hostEnv: { CLAUDE_CODE_MAX_OUTPUT_TOKENS: given } }),
-    });
-    const said = () => logged.join("\n");
-    const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
-    let input;
-    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-    const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
-    const [, told] = await until(() => /NEW conv-\d+ OUTPUT (\S+)/.exec(screen.written), `the CLI's start on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
-    input(Buffer.from([0x1d]));
-    await done;
-    assert.equal(told, bound, `the CLI's CLAUDE_CODE_MAX_OUTPUT_TOKENS, ${given ?? "none"} set`);
-    await sendCommand(server, RUN, { kind: "stop" });
-    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
-  });
-}
-
-for (const assigned of [false, true]) test((assigned ? "reserved account: " : "") + "an agy pane on the same loop: its conversation's state (its files under agy's home, not its -shm) kept in the run's journal; parked, an attach wakes it on a home rebuilt from the journal and the next terminal goes on with that conversation", { timeout: 120_000 }, async (t) => {
-  const accounts = assigned ? terminalAccounts(t) : undefined;
-  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-  const { WebSocket } = await import("ws");
-  const { PANE_STATE } = await import("../dist/runner/pane-drivers.js");
-  const { agyModels } = await import("../dist/harness-agy.js");
-  const { MODEL_PROVIDER } = await import("../dist/model.js");
-  const [model] = agyModels();
-  assert.ok(model, "the ACP package lists agy's models");
-  // The agent has an MCP server of its own (calc): the pane serves it, and agy connects it beside the session's.
-  const { revised } = await agentMcp(t);
-  const { server, logged, entries, dir } = await paneRun(t, {
-    idleMs: 1_500,
-    revised,
-    launched: { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: model } },
-    hosted: { ...(accounts ? { takePaneSlot: accounts.takePaneSlot } : {}), paneAgy: { binary: FAKE_AGY }, mcpLoopback: true },
-  });
-  const said = () => logged.join("\n");
-  const states = async () => (await entries()).filter((e) => e.kind === PANE_STATE).map((e) => e.data);
-  const terminal = async (handover, hello, seen) => {
-    let input;
-    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-    const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
-    const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
-    input(Buffer.from([0x1d]));
-    assert.equal((await done).left, "escape");
-    return found;
-  };
-
-  const first = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
-  const [, id, servers] = await terminal(first, { pty: "new" }, /NEW ([0-9a-f-]+) MCP (\S+)/);
-  assert.equal(servers, ["agentrun", SANDBOX_MCP, "calc"].sort().join(","), "agy's own MCP config names the session's servers and the agent's own, which it connects at its start");
-  const kept = async () => JSON.stringify(await states());
-  await until(async () => (await kept()).includes(`conversations/${id}.db`) && (await kept()).includes(`brain/${id}/plan.md`), `its conversation's state kept: ${said()}`);
-  assert.ok(!(await kept()).includes(".db-shm"), "a database's shared memory is never kept");
-  assert.ok((await kept()).includes("last_conversations.json"), "nor is which conversation was last lost");
-
-  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
-  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "agy"), undefined, "a parked pane hands over no session");
-  // Each claim's home is its own, fresh (pane-loop.ts): the next one's is rebuilt from the journal alone. Its working
-  // directory goes too, as on another runner.
-  rmSync(join(dir, "pane-agy"), { recursive: true, force: true });
-
-  const woken = await paneAttach(server, SEAL_KEY, RUN, "agy", { waitMs: 30_000 });
-  assert.ok(woken, `the attach found the woken session's hand-over: ${said()}`);
-  const [, again, bytes, brain] = await terminal(woken, {}, /RESUMED (\S+) BYTES (\d+) BRAIN (\w+)/);
-  assert.equal(again, id, "the conversation the person had");
-  assert.equal(bytes, "71000", "its file restored as it was, then gone on with");
-  assert.equal(brain, "yes", "its brain folder restored with it");
-
-  if (assigned) {
-    const [, newer] = await terminal(woken, { pty: "new" }, /NEW ([0-9a-f-]+) MCP/);
-    assert.notEqual(newer, id);
-    await until(async () => (await server.runs.get(RUN)).state === "parked", "the second claim parks");
-    const third = await paneAttach(server, SEAL_KEY, RUN, "agy", { waitMs: 30_000 });
-    const [, resumed] = await terminal(third, {}, /RESUMED (\S+) BYTES/);
-    assert.equal(resumed, newer, "a fresh home resumes the second claim's new conversation");
-  }
-
-  await sendCommand(server, RUN, { kind: "stop" });
-  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
-  accounts?.check(3);
-});
-
-test("an agy pane whose conversation grows past the state's budget over two claims keeps it across two redeploys: each claim's budget counts from its own base, and the third claim goes on with the conversation the person had", { timeout: 180_000 }, async (t) => {
-  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-  const { WebSocket } = await import("ws");
-  const { PANE_STATE, PANE_STATE_BUDGET } = await import("../dist/runner/pane-drivers.js");
-  const { agyModels } = await import("../dist/harness-agy.js");
-  const { MODEL_PROVIDER } = await import("../dist/model.js");
-  const [model] = agyModels();
-  // Each start adds this many fresh bytes to the conversation's store (fake-agy-grows.mjs): two claims' records together
-  // pass the budget (base64 in the journal, a third more), one claim's alone does not.
-  const grow = Math.floor(PANE_STATE_BUDGET * 0.45);
-  const { server, logged, entries, dir } = await paneRun(t, {
-    idleMs: 1_500,
-    launched: { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: model } },
-    hosted: { paneAgy: { binary: FAKE_AGY_GROWS } },
-  });
-  const said = () => logged.join("\n");
-  const states = async () => (await entries()).filter((e) => e.kind === PANE_STATE).map((e) => e.data);
-  const terminal = async (handover, hello, seen) => {
-    let input;
-    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-    const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
-    const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
-    input(Buffer.from([0x1d]));
-    assert.equal((await done).left, "escape");
-    return found;
-  };
-  /** Parks the pane, takes its working directory away as another runner would not have it, and wakes it: a redeploy. */
-  const redeploy = async (what) => {
-    await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks (${what}): ${said()}`);
-    rmSync(join(dir, "pane-agy"), { recursive: true, force: true });
-    const woken = await paneAttach(server, SEAL_KEY, RUN, "agy", { waitMs: 30_000 });
-    assert.ok(woken, `the attach found the woken session's hand-over (${what}): ${said()}`);
-    return woken;
-  };
-  const keptBytes = async () => (await states()).reduce((sum, record) => sum + Buffer.byteLength(JSON.stringify(record)), 0);
-
-  const first = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
-  const [, id] = await terminal(first, { pty: "new" }, /NEW ([0-9a-f-]+) MCP/);
-  const second = await redeploy("the first");
-  const [, once] = await terminal(second, {}, /(?:RESUMED|MISSING) (\S+)/);
-  assert.equal(once, id);
-  const third = await redeploy("the second");
-  // Before each claim had a base of its own, the second claim's mirror passed the run's one budget, stopped, and the
-  // third claim started agy on a home with no conversation in it (MISSING).
-  const [shown] = await terminal(third, {}, /(?:RESUMED|MISSING|NEW) \S+[^\r]*/);
-  assert.match(shown, new RegExp(`^RESUMED ${id} BYTES ${70_000 + grow + 2 * (1_000 + grow)} BRAIN yes`), `the conversation the person had, with both claims' growth: ${shown} ${said()}`);
-  assert.ok((await keptBytes()) > PANE_STATE_BUDGET, `the run's records passed one budget: ${await keptBytes()}`);
-  const kept = await states();
-  assert.equal(kept.filter((record) => record.base === true).length, 3, "a base at each claim's start");
-  assert.ok(!kept.some((record) => record.dropped === true), "no claim passed its own budget, and the run its ceiling");
-  assert.doesNotMatch(said(), /kept no more/, "nothing said of a mirror stopped");
-
-  await sendCommand(server, RUN, { kind: "stop" });
-  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
-});
-
-test("an agy pane whose claim passes the state's budget says so in the run's timeline, in the same commit as the record of the drop: both are kept, or neither", { timeout: 120_000 }, async (t) => {
-  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-  const { WebSocket } = await import("ws");
-  const { PANE_STATE, PANE_STATE_BUDGET } = await import("../dist/runner/pane-drivers.js");
-  const { HOST_PHASE } = await import("../dist/timeline/index.js");
-  const { stateClaimPassed } = await import("@parcha/agentrun-harness-acp");
-  const { agyModels } = await import("../dist/harness-agy.js");
-  const { MODEL_PROVIDER } = await import("../dist/model.js");
-  const [model] = agyModels();
-  const { server, logged, entries } = await paneRun(t, {
-    launched: { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: model } },
-    hosted: { paneAgy: { binary: FAKE_AGY_GROWS_PAST } },
-  });
-  const said = () => logged.join("\n");
-  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
-  let input;
-  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
-  await until(() => /NEW \S+/.exec(screen.written), `the conversation began: ${JSON.stringify(screen.written)} ${said()}`);
-  input(Buffer.from([0x1d]));
-  await done;
-  const words = stateClaimPassed(PANE_STATE_BUDGET);
-  const kept = await until(async () => {
-    const all = await entries();
-    const drop = all.findIndex((e) => e.kind === PANE_STATE && e.data?.dropped === true);
-    return drop >= 0 ? { all, drop } : undefined;
-  }, `the claim's drop kept: ${said()}`);
-  const { all, drop } = kept;
-  assert.equal(all[drop].data.limit, PANE_STATE_BUDGET, "a claim's budget, not the run's ceiling");
-  assert.equal(all[drop].data.run, undefined);
-  const phases = all.filter((e) => e.kind === HOST_PHASE && e.data?.summary === words);
-  assert.equal(phases.length, 1, `said once in the timeline: ${JSON.stringify(all.filter((e) => e.kind === HOST_PHASE).map((e) => e.data))}`);
-  assert.equal(all[drop + 1], phases[0], "the words right after the drop's record: one commit");
-  assert.match(said(), new RegExp(`passed the claim's budget[^\\n]*"bytes":\\d+,"limit":${PANE_STATE_BUDGET}`), "the log line names the bytes");
-
-  await sendCommand(server, RUN, { kind: "stop" });
-  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
-});
-
-test("an agy pane on OpenRouter (no model gateway), its model named as the start names it: each answer is booked at its price, so the run's $2 cap keeps letting it ask", { timeout: 120_000 }, async (t) => {
-  const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
-  const { routeOf } = await import("../dist/runner/model-route.js");
-  // OpenRouter, in this process: the route's translation (gemini-chat-fetch.ts) asks its chat completions here.
-  const asked = [];
-  const real = globalThis.fetch;
-  globalThis.fetch = async (url, init) => {
-    if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
-    asked.push(JSON.parse(String(init.body)).model);
-    const chunks = [
-      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null }] },
-      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
-      { id: "gen-1", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100 } },
-    ];
-    return new Response(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
-  };
-  t.after(() => { globalThis.fetch = real; });
-  const { server, logged, entries } = await paneRun(t, {
-    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, max_cost_usd: 2 },
-    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
-    hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
-  });
-  const said = () => logged.join("\n");
-  // agy starts when a terminal attaches: its screen says what each turn was answered.
-  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-  const { WebSocket } = await import("ws");
-  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
-  let input;
-  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-  let ended;
-  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 }).then((r) => (ended = r));
-  await until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written) || ended, "both turns asked").catch((error) => assert.fail(`${error.message}: ${JSON.stringify(screen.written)} ${said()}`));
-  assert.equal(ended, undefined, `the terminal ended: ${JSON.stringify(ended)} ${JSON.stringify(screen.written)} ${said()}`);
-  input(Buffer.from([0x1d]));
-  await done;
-  const turns = async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
-  assert.match(screen.written, /ASKED 200 one\r/, "the first turn answered");
-  assert.match(screen.written, /ASKED AGAIN 200 one\r/, `the second turn answered, not refused for the cap: ${JSON.stringify(screen.written)}`);
-  await until(async () => (await turns()).length >= 2, `two answers booked: ${said()}`);
-  assert.doesNotMatch(said(), /spend_cap_reached/, "no request refused for the cap");
-  const booked = await turns();
-  assert.equal(booked.length, 2, JSON.stringify(booked));
-  // Gemini 4 Neon at Google's list price, which OpenRouter bills: $3 in, $15 out per million tokens.
-  for (const turn of booked) assert.equal(turn.usd, (2000 * 3 + 100 * 15) / 1e6, `booked at its price: ${JSON.stringify(turn)} ${said()}`);
-  assert.deepEqual(asked, ["google/gemini-4-neon", "google/gemini-4-neon"]);
-});
-
-// A person's Esc on an agy pane on OpenRouter, measured on a live run: the stopped request was booked at the bound of
-// what it can have streamed, which counts the unseen thinking at the fastest speed, where OpenRouter charged about a
-// quarter of that (an Esc 8 s into Gemini's thinking: $0.081 booked, about $0.021 charged). OpenRouter keeps a record of
-// each request (GET /api/v1/generation?id=), which says what it charged: the stopped request is booked at that.
-const STOPPED_GEN = "gen-1765396800-StoppedByEscAbCdEf";
-/** An agy pane on OpenRouter whose first request a person stops once its first piece came, OpenRouter answering its
- *  generation record as `generation(n)` does on the n-th ask (a Response). The second turn is asked once `askAgain()`. */
-async function escPane(t, { generation, maxCostUsd = 2, generationWaitMs = 10_000 }) {
-  const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
-  const { routeOf } = await import("../dist/runner/model-route.js");
-  const asks = [];
-  let chats = 0;
-  const real = globalThis.fetch;
-  globalThis.fetch = async (url, init = {}) => {
-    const href = String(url);
-    if (!href.startsWith("https://openrouter.ai/")) return real(url, init);
-    if (href.startsWith("https://openrouter.ai/api/v1/generation?")) {
-      asks.push({ id: new URL(href).searchParams.get("id"), auth: new Headers(init.headers).get("authorization") });
-      return generation(asks.length);
-    }
-    chats += 1;
-    const piece = (c) => `data: ${JSON.stringify(c)}\n\n`;
-    if (chats === 1) {
-      // The first turn: its first piece, then the stream held open, as Gemini thinks on, until the Esc's abort ends it.
-      return new Response(new ReadableStream({
-        start(c) {
-          c.enqueue(new TextEncoder().encode(piece({ id: STOPPED_GEN, model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null }] })));
-          init.signal?.addEventListener("abort", () => c.error(new Error("aborted")), { once: true });
-        },
-      }), { status: 200, headers: { "content-type": "text/event-stream" } });
-    }
-    const chunks = [
-      { id: "gen-1765396900-SecondTurnAbCdEf", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "two" }, finish_reason: "stop" }] },
-      // OpenRouter's charge, apart from the table's price for it ($3 in, $15 out per million tokens: $0.0075).
-      { id: "gen-1765396900-SecondTurnAbCdEf", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100, cost: 0.0061, is_byok: false } },
-    ];
-    return new Response(`${chunks.map(piece).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
-  };
-  t.after(() => { globalThis.fetch = real; });
-  // A pane's agy gets an env of its own, none of the server's: the file the second turn waits for is named in a launcher.
-  const esc = scratch(t, "esc-again");
-  const againFile = join(esc, "again");
-  const binary = join(esc, "agy.mjs");
-  writeFileSync(binary, `#!/usr/bin/env node\nprocess.env.FAKE_AGY_AGAIN = ${JSON.stringify(againFile)};\nawait import(${JSON.stringify(pathToFileURL(FAKE_AGY_ESC).href)});\n`);
-  chmodSync(binary, 0o755);
-  const { server, logged, entries } = await paneRun(t, {
-    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, max_cost_usd: maxCostUsd },
-    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
-    hosted: { routeOf, paneAgy: { binary }, mcpLoopback: true, paneTimes: { idleMs: 60_000, mirrorMs: 50, generationWaitMs } },
-  });
-  const said = () => logged.join("\n");
-  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-  const { WebSocket } = await import("ws");
-  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
-  const screen = { columns: 100, rows: 30, written: "", start: () => undefined, stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-  runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
-  await until(() => /STOPPED 200 /.test(screen.written), `the first turn stopped: ${JSON.stringify(screen.written)} ${said()}`);
-  const turns = async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
-  const askAgain = async () => {
-    writeFileSync(againFile, "");
-    return until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written)?.[0], `the second turn asked: ${JSON.stringify(screen.written)} ${said()}`);
-  };
-  return { server, asks, turns, askAgain, said, entries };
-}
-
-const notYet = () => new Response(JSON.stringify({ error: { code: 404, message: "Generation not found" } }), { status: 404 });
-const record = (data) => new Response(JSON.stringify({ data: { id: STOPPED_GEN, ...data } }), { status: 200 });
-
-test("an agy pane on OpenRouter: a request a person stopped is booked at what OpenRouter's record of it says it cost, asked again until the record comes, its bound kept beside it; the run's next request is judged on that", { timeout: 120_000 }, async (t) => {
-  const { server, asks, turns, askAgain, said } = await escPane(t, { generation: (n) => (n < 3 ? notYet() : record({ total_cost: 0.0004, is_byok: false })) });
-  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
-  assert.deepEqual(asks.map((a) => a.id), [STOPPED_GEN, STOPPED_GEN, STOPPED_GEN], "asked by OpenRouter's id of the answer, again until its record came");
-  assert.ok(asks.every((a) => a.auth === `Bearer not-a-secret-openrouter`), "on the server's OpenRouter key");
-  assert.equal(first.rule, "stopped");
-  assert.equal(first.usd, 0.0004, `booked at OpenRouter's figure: ${JSON.stringify(first)}`);
-  assert.equal(first.bookedUsd, 0.0004);
-  assert.ok(first.tableUsd > first.usd, `the stop's bound kept beside it, above what was charged: ${JSON.stringify(first)}`);
-  assert.equal(first.estimated, undefined, "a reported figure, not an estimate");
-  assert.equal(first.streamed, undefined);
-  assert.match(await askAgain(), /ASKED AGAIN 200 two/);
-  const both = await until(async () => ((await turns()).length >= 2 ? await turns() : undefined), `the second turn booked: ${said()}`);
-  const second = both.find((d) => d.turn !== 1);
-  assert.deepEqual([second.usd, second.tableUsd, second.estimated], [0.0061, 0.0075, undefined], `the second turn at what OpenRouter stated in its answer, reported, the table's price beside it: ${JSON.stringify(second)}`);
-  // Both requests carry OpenRouter's own figure: the run's cost is reported, never an estimate.
-  const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
-  assert.equal(cost.basis, "reported", JSON.stringify(cost));
-  assert.ok(Math.abs(cost.usd - (0.0004 + 0.0061)) < 1e-9, JSON.stringify(cost));
-});
-
-test("an agy pane on OpenRouter: a stopped request whose record never comes stays at its bound, an estimate, beside a later answer at OpenRouter's stated charge: the run's cost is an estimate", { timeout: 120_000 }, async (t) => {
-  const { server, turns, askAgain, said } = await escPane(t, { generation: () => notYet(), generationWaitMs: 1_500 });
-  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
-  assert.equal(first.tableUsd, undefined, "no figure of OpenRouter's for the stop");
-  assert.match(await askAgain(), /ASKED AGAIN 200 two/);
-  const second = await until(async () => (await turns()).find((d) => d.turn !== 1), `the second turn booked: ${said()}`);
-  assert.deepEqual([second.usd, second.tableUsd, second.estimated], [0.0061, 0.0075, undefined], JSON.stringify(second));
-  const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
-  assert.equal(cost.basis, "estimate", `the stop's bound is an estimate: ${JSON.stringify(cost)}`);
-});
-
-test("an agy pane on OpenRouter: a stopped request OpenRouter says cost nothing (a GPT request stopped in its reasoning was charged $0) is booked at $0, not at its bound", { timeout: 120_000 }, async (t) => {
-  const { turns, said } = await escPane(t, { generation: () => record({ total_cost: 0, is_byok: false }) });
-  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
-  assert.equal(first.rule, "stopped");
-  assert.equal(first.usd, 0, `OpenRouter's $0 is a figure: ${JSON.stringify(first)}`);
-  assert.equal(first.bookedUsd, 0);
-  assert.ok(first.tableUsd > 0, "its bound kept beside it");
-  assert.equal(first.estimated, undefined);
-});
-
-for (const [why, generation] of [
-  ["its record never comes in the wait", () => notYet()],
-  ["its record states no cost", () => record({ total_cost: null })],
-  ["OpenRouter fails each ask", () => new Response("upstream error", { status: 502 })],
-  ["OpenRouter refuses the key", () => new Response(JSON.stringify({ error: { code: 401 } }), { status: 401 })],
-]) {
-  test(`an agy pane on OpenRouter: a stopped request whose cost OpenRouter does not say (${why}) is booked at its bound, as before, never $0`, { timeout: 120_000 }, async (t) => {
-    const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
-    const { asks, turns, said, entries } = await escPane(t, { generation, generationWaitMs: 1_500 });
-    const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
-    const held = (await entries()).find((e) => e.kind === RUNNER_RECORDS.request && e.data.turn === 1)?.data.heldUsd;
-    assert.ok(asks.length >= 1, "OpenRouter was asked");
-    if (why.includes("refuses")) assert.equal(asks.length, 1, "a refused key is asked no more");
-    assert.equal(first.rule, "stopped");
-    assert.equal(first.usd, null);
-    assert.equal(first.tableUsd, undefined, "no figure of OpenRouter's beside it");
-    // The stop's bound: what it can have streamed, else its hold (`atMost`), as every stop is booked.
-    assert.ok(first.bookedUsd > 0 && first.bookedUsd <= held, `at the stop's bound, never $0: ${JSON.stringify(first)} held ${held}`);
-    assert.ok(first.streamed === true || first.atMost === true, `booked as a stop is: ${JSON.stringify(first)}`);
-  });
-}
-
-test("an agy pane on OpenRouter: a stopped request OpenRouter says cost more than its bound is booked at that, and a cap it passes refuses the next request for room", { timeout: 120_000 }, async (t) => {
-  const { turns, askAgain, said } = await escPane(t, { maxCostUsd: 0.5, generation: () => record({ total_cost: 0.75 }) });
-  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
-  assert.equal(first.usd, 0.75, "what OpenRouter charged, above the bound and the cap");
-  assert.ok(first.tableUsd < first.usd);
-  const again = await askAgain();
-  assert.doesNotMatch(again, /ASKED AGAIN 200/, `the next request is refused, unsent: ${again}`);
-  assert.equal((await turns()).length, 1, "nothing more booked");
-  assert.match(said() + again, /cap|budget/i, "refused for the cap");
-});
-
-test("an agy pane on OpenRouter stopped by a person while a stopped request waits for OpenRouter's record: the run ends without the whole wait, the request booked at its bound in the run's cost", { timeout: 120_000 }, async (t) => {
-  const { server, asks, turns, said } = await escPane(t, { generation: () => notYet(), generationWaitMs: 120_000 });
-  await until(() => asks.length >= 1, `the stopped request's booking asks OpenRouter: ${said()}`);
-  assert.equal((await turns()).length, 0, "not booked while it waits");
-  const asked = Date.now();
-  await sendCommand(server, RUN, { kind: "stop" });
-  const row = await until(async () => {
-    const now = await server.runs.get(RUN);
-    return now.state === "stopped" && now;
-  }, `the stop ends the pane: ${said()}`, 40_000);
-  assert.ok(Date.now() - asked < 30_000, "the end waited at most its settle, never the record's whole wait");
-  const first = (await turns()).find((d) => d.turn === 1);
-  assert.ok(first, `the stopped request booked before the end: ${said()}`);
-  assert.equal(first.usd, null);
-  assert.ok(first.bookedUsd > 0);
-  assert.equal(row.costUsd, first.bookedUsd, "the run's cost counts it at its bound");
-});
-
-for (const [stated, usd, basis, why] of [
-  [{ cost: 0.007, is_byok: false }, 0.007, "reported", "OpenRouter states what it charged: that figure, reported"],
-  [{}, (4000 * 2 + 300 * 10) / 1e6, "estimate", "OpenRouter states no cost: serve's list price for it, an estimate"],
-]) {
-  test(`a Claude Code pane on OpenRouter's Claude, through the translated route, books each request at what OpenRouter says it charged: ${why}`, { timeout: 120_000 }, async (t) => {
-    const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
-    const { routeOf } = await import("../dist/runner/model-route.js");
-    const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-    const { WebSocket } = await import("ws");
-    // OpenRouter's Messages API, as the route's translation asks it for Claude: one answer, 4000 tokens in and 300 out,
-    // and `stated` beside them in its usage (OpenRouter's usage accounting), or nothing more.
-    const asked = [];
-    const openRouter = async (_url, init) => {
-      asked.push(JSON.parse(String(init.body)).model);
-      const events = [
-        { type: "message_start", message: { id: "gen-1", type: "message", role: "assistant", model: "anthropic/claude-sonnet-5.5", content: [], stop_reason: null, usage: { input_tokens: 4000, output_tokens: 1 } } },
-        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done." } },
-        { type: "content_block_stop", index: 0 },
-        { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { input_tokens: 4000, output_tokens: 300, ...stated } },
-        { type: "message_stop" },
-      ];
-      return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
-    };
-    const route = await routeOf("openrouter/anthropic/claude-sonnet-5.5", { OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}` }, "default", ["anthropic-messages"], openRouter);
-    const { server, logged, entries } = await paneRun(t, {
-      launched: { pane: "claude", model: { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, max_cost_usd: 2 },
-      hosted: { routeOf: async () => route, paneClaude: { binary: FAKE_CLAUDE_ASKS } },
-    });
-    const said = () => logged.join("\n");
-    const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
-    let input;
-    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-    const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
-    await until(() => /ASKED [^\r]*\r/.exec(screen.written), `the CLI asked: ${JSON.stringify(screen.written)} ${said()}`);
-    input(Buffer.from([0x1d]));
-    await done;
-    assert.match(screen.written, /ASKED 200 Done\./, `answered: ${JSON.stringify(screen.written)} ${said()}`);
-    assert.deepEqual(asked, ["anthropic/claude-sonnet-5.5"], said());
-    const turns = await until(async () => {
-      const now = (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
-      return now.length >= 1 ? now : undefined;
-    }, `the request booked: ${said()}`);
-    assert.equal(turns.length, 1, JSON.stringify(turns));
-    assert.equal(turns[0].bookedUsd ?? turns[0].usd, usd, `booked at ${usd}: ${JSON.stringify(turns[0])}`);
-    const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
-    assert.equal(cost.usd, usd, JSON.stringify(cost));
-    assert.equal(cost.basis, basis, JSON.stringify(cost));
-    await sendCommand(server, RUN, { kind: "stop" });
-    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
-  });
-}
-
-// A Claude Code pane on OpenRouter's Claude goes through the route's Messages translation, which writes its own `msg_` id
-// into message_start: OpenRouter's id for the answer reaches the model proxy only in the translation's `ping`. With it, a
-// request a person stopped is booked at what OpenRouter's record of it says it cost, by the same lookup as an agy pane's
-// (openRouterGenerationCost); with no OpenRouter id (another provider's), it stays at its bound.
-const CLAUDE_STOPPED_GEN = "gen-1765396800-ClaudeEscAbCdEfGh";
-async function claudeEscPane(t, { answerId, generation }) {
-  const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
-  const { routeOf } = await import("../dist/runner/model-route.js");
-  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-  const { WebSocket } = await import("ws");
-  const asks = [];
-  const real = globalThis.fetch;
-  globalThis.fetch = async (url, init = {}) => {
-    const href = String(url);
-    if (!href.startsWith("https://openrouter.ai/api/v1/generation?")) return real(url, init);
-    asks.push({ id: new URL(href).searchParams.get("id"), auth: new Headers(init.headers).get("authorization") });
-    return generation(asks.length);
-  };
-  t.after(() => { globalThis.fetch = real; });
-  // OpenRouter's Messages API, as the translation asks it for Claude: the answer's start (its id `answerId`), then its
-  // thinking, the stream held open as the model thinks on until the Esc's abort ends it.
-  const openRouter = async (_url, init) => new Response(new ReadableStream({
-    start(c) {
-      const send = (event) => c.enqueue(new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
-      send({ type: "message_start", message: { id: answerId, type: "message", role: "assistant", model: "anthropic/claude-sonnet-5.5", content: [], stop_reason: null, usage: { input_tokens: 4000, output_tokens: 1 } } });
-      send({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } });
-      send({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Let me plan the essay." } });
-      init.signal?.addEventListener("abort", () => c.error(new Error("aborted")), { once: true });
-    },
-  }), { status: 200, headers: { "content-type": "text/event-stream" } });
-  const key = `not-a-secret-${"openrouter"}`;
-  const route = await routeOf("openrouter/anthropic/claude-sonnet-5.5", { OPENROUTER_API_KEY: key }, "default", ["anthropic-messages"], openRouter);
-  const { server, logged, entries } = await paneRun(t, {
-    launched: { pane: "claude", model: { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, max_cost_usd: 2 },
-    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: key },
-    hosted: { routeOf: async () => route, paneClaude: { binary: FAKE_CLAUDE_ESC }, paneTimes: { idleMs: 60_000, mirrorMs: 50, generationWaitMs: 1_500 } },
-  });
-  const said = () => logged.join("\n");
-  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
-  let input;
-  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
-  const stopped = await until(() => /STOPPED 200 [^\r]*\r/.exec(screen.written)?.[0], `the request stopped: ${JSON.stringify(screen.written)} ${said()}`);
-  const first = await until(async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
-  const end = async () => {
-    input(Buffer.from([0x1d]));
-    await done;
-    await sendCommand(server, RUN, { kind: "stop" });
-    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
-  };
-  return { asks, first, stopped, end, said };
-}
-
-test("a Claude Code pane on OpenRouter's Claude, through the translated route: a request a person stopped is booked at what OpenRouter's record of it says it cost, its bound kept beside it", { timeout: 120_000 }, async (t) => {
-  const { asks, first, stopped, end } = await claudeEscPane(t, { answerId: CLAUDE_STOPPED_GEN, generation: () => new Response(JSON.stringify({ data: { id: CLAUDE_STOPPED_GEN, total_cost: 0.0004, is_byok: false } }), { status: 200 }) });
-  // The Claude client read the translation's own start, the id in a ping it skips, then the thinking.
-  assert.match(stopped, /STOPPED 200 message_start,ping,content_block_start/, stopped);
-  assert.deepEqual(asks.map((a) => a.id), [CLAUDE_STOPPED_GEN], "asked by OpenRouter's id of the answer, which the translation passed on");
-  assert.ok(asks.every((a) => a.auth === `Bearer not-a-secret-openrouter`), "on the server's OpenRouter key");
-  assert.equal(first.rule, "stopped", JSON.stringify(first));
-  assert.equal(first.usd, 0.0004, `booked at OpenRouter's figure: ${JSON.stringify(first)}`);
-  assert.equal(first.bookedUsd, 0.0004, JSON.stringify(first));
-  assert.ok(first.tableUsd > first.usd, `the stop's bound kept beside it, above what was charged: ${JSON.stringify(first)}`);
-  assert.equal(first.estimated, undefined, "a reported figure, not an estimate");
-  await end();
-});
-
-test("a Claude Code pane through the translated route whose answer has no OpenRouter id: a request a person stopped is booked at its bound, as before, and nothing is looked up", { timeout: 120_000 }, async (t) => {
-  const { asks, first, stopped, end } = await claudeEscPane(t, { answerId: "msg_01NotOpenRouters", generation: () => new Response("{}", { status: 500 }) });
-  assert.match(stopped, /STOPPED 200 message_start,ping,content_block_start/, stopped);
-  assert.deepEqual(asks, [], "no OpenRouter id, so no lookup");
-  assert.equal(first.rule, "stopped", JSON.stringify(first));
-  assert.equal(first.usd, null, JSON.stringify(first));
-  assert.ok(first.bookedUsd > 0, `booked at its bound: ${JSON.stringify(first)}`);
-  await end();
-});
-
-test("a live pane's run reads working while its turn works and between turns once it ends, for a codex pane and an agy pane", { timeout: 120_000 }, async (t) => {
+test("a live pane's run reads working while its turn works and between turns once it ends", { timeout: 120_000 }, async (t) => {
   const statusOf = async (server) => {
     const now = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
     return `${now.status}/${now.state}`;
@@ -1695,50 +1121,6 @@ test("a live pane's run reads working while its turn works and between turns onc
   assert.equal(await until(async () => ((await statusOf(codex.server)) === "working/working" ? "working/working" : undefined), "working mid-turn", 5_000).catch(async () => statusOf(codex.server)), "working/working", "a codex pane mid-turn reads working");
   release();
   assert.equal(await until(async () => ((await statusOf(codex.server)) === "working/idle" ? "working/idle" : undefined), "between turns").catch(async () => statusOf(codex.server)), "working/idle", "the turn's end reaches the run: between turns");
-});
-
-test("an agy pane's run reads working while its turn asks its model and between turns once it ends", { timeout: 120_000 }, async (t) => {
-  let release;
-  const held = new Promise((resolve) => (release = resolve));
-  let asked = 0;
-  const real = globalThis.fetch;
-  globalThis.fetch = async (url, init) => {
-    if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
-    if (++asked === 1) await held;
-    const chunks = [
-      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null }] },
-      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
-      { id: "gen-1", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 20, completion_tokens: 1, total_tokens: 21 } },
-    ];
-    return new Response(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
-  };
-  t.after(() => { globalThis.fetch = real; });
-  const { routeOf } = await import("../dist/runner/model-route.js");
-  const { server, logged } = await paneRun(t, {
-    turnSettleMs: 200,
-    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" } },
-    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
-    hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
-  });
-  const said = () => logged.join("\n");
-  const statusOf = async () => {
-    const now = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
-    return `${now.status}/${now.state}`;
-  };
-  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-  const { WebSocket } = await import("ws");
-  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
-  assert.equal(await statusOf(), "working/idle", "a live pane nobody has asked anything reads between turns");
-  let input;
-  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
-  await until(() => asked === 1, `agy asked its model: ${JSON.stringify(screen.written)} ${said()}`);
-  assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "working mid-turn", 5_000).catch(async () => statusOf()), "working/working", "an agy pane mid-turn reads working");
-  release();
-  await until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written), `both turns answered: ${JSON.stringify(screen.written)}`);
-  assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "between turns").catch(async () => statusOf()), "working/idle", "the turn's end reaches the run: between turns");
-  input(Buffer.from([0x1d]));
-  await done;
 });
 
 async function retriesBusyPublication(t, requests) {
@@ -1765,7 +1147,7 @@ async function retriesBusyPublication(t, requests) {
           }
           const firstReceipt = batches.flat().some((write) => write.type === "entry" && write.value.kind === RUNNER_RECORDS.turn && write.value.data?.turn === 1);
           if (requests === 2 && firstReceipt) {
-            await until(() => started === 2, "the second request starts before the first receipt commits", 5_000);
+            await until(() => started >= 2, "the second request starts before the first receipt commits", 5_000);
             overlapped = true;
           }
           return target.commit(batches, ...rest);
@@ -1777,41 +1159,21 @@ async function retriesBusyPublication(t, requests) {
   });
   const held = Promise.withResolvers();
   const active = Promise.withResolvers();
-  let asked = 0;
-  const real = globalThis.fetch;
-  globalThis.fetch = async (url, init) => {
-    if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
-    asked += 1;
-    if (asked === requests) {
-      active.resolve(true);
-      await held.promise;
-    }
-    const chunks = [
-      { id: `gen-${asked}`, model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: asked === 1 ? "one" : "two" }, finish_reason: null }] },
-      { id: `gen-${asked}`, model: "google/gemini-4-neon", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
-      { id: `gen-${asked}`, model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 20, completion_tokens: 1, total_tokens: 21 } },
-    ];
-    return new Response(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
-  };
-  t.after(() => { held.resolve(); globalThis.fetch = real; });
-  const { routeOf } = await import("../dist/runner/model-route.js");
-  let binary = FAKE_AGY_ASKS;
-  if (requests === 1) {
-    binary = join(scratch(t, "one-request-agy"), "agy.mjs");
-    writeFileSync(binary, `#!/usr/bin/env node
-process.env.FAKE_AGY_REQUESTS = "1";
-await import(${JSON.stringify(pathToFileURL(FAKE_AGY_ASKS).href)});
-`, { mode: 0o755 });
-  }
+  t.after(() => held.resolve());
   let pane;
   try {
     pane = await paneRun(t, {
       storeOpen,
       journalOf,
       turnSettleMs: 200,
-      launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" } },
-      hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
-      hosted: { routeOf, paneAgy: { binary }, mcpLoopback: true },
+      instructions: `Code. [fake: model requests only] [fake: ${requests} requests together]`,
+      async answer(_res, n) {
+        if (n === requests) {
+          active.resolve(true);
+          await held.promise;
+        }
+        return false;
+      },
     });
   } catch (error) {
     if (schema) await dropSchema(schema);
@@ -1823,27 +1185,20 @@ await import(${JSON.stringify(pathToFileURL(FAKE_AGY_ASKS).href)});
     const now = await viewOverStore(pane.server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
     return `${now.status}/${now.state}`;
   };
-  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-  const { WebSocket } = await import("ws");
-  const handover = await until(() => readAgentAttach(pane.server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
-  let input;
-  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
   await Promise.race([active.promise, new Promise((_, reject) => {
     const timer = setTimeout(() => reject(new Error(`the held request did not start: ${said()}`)), 10_000);
     t.after(() => clearTimeout(timer));
   })]);
-  assert.equal(overlapped, requests === 2, "the first receipt was held across the second admission in the overlap case");
+  if (requests === 2) await until(() => overlapped, "the first receipt reached the second admission");
   assert.equal(failed, 1, "the first busy write was refused once");
-  assert.equal(asked, requests);
+  assert.equal(pane.requests.length, requests);
+  assert.equal(started, requests, "only model requests contribute to the admission count");
   assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "the held request reads busy", 5_000).catch(statusOf), "working/working");
   held.resolve();
   assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "the settled turn reads idle").catch(statusOf), "working/idle");
   const entries = await pane.entries();
   assert.deepEqual(entries.filter((entry) => entry.kind === PANE_TURN).slice(-2).map((entry) => entry.data.busy), [true, false], "activity ends with the successful start and idle marker in order");
   assert.deepEqual(entries.filter((entry) => entry.kind === RUNNER_RECORDS.turn).map((entry) => entry.data.turn), requests === 1 ? [1] : [1, 2]);
-  input(Buffer.from([0x1d]));
-  await done;
 }
 
 for (const [scenario, requests] of [["overlapping requests", 2], ["one long request", 1]]) {
@@ -2997,50 +2352,6 @@ for (const pending of [false, true]) test(`workspace placement refuses a pane wi
   assert.equal(sandbox.made.count, 0);
 });
 
-test("a Claude Code pane on its workspace's disk is told the workspace's and its agent's AGENTS.md, even when the disk's first reads are slow (a cold disk: a key minted, the gateway reached)", { timeout: 120_000 }, async (t) => {
-  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
-  const { WebSocket } = await import("ws");
-  const { agentFolderKey, workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
-  // Each read answers 6 s after it is asked, as a pane's first requests to a cold disk can.
-  class ColdDisk extends FakeArchilDisk {
-    async getRange(key, range) {
-      await new Promise((resolve) => setTimeout(resolve, 6_000));
-      return super.getRange(key, range);
-    }
-  }
-  const disk = new ColdDisk();
-  await disk.putObject("desk/AGENTS.md", Buffer.from("When asked for the workspace word, say MARK-BANANA."));
-  await disk.putObject(`${agentFolderKey("agent-1")}/AGENTS.md`, Buffer.from("Sign every reply MARK-CLAUDE-AGENT."));
-  const control = archilControlFetch();
-  const setup = async (server) => {
-    await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
-    await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
-    // The workspace's disk, made: the requests with no workspace share one.
-    await server.settings.put(workspaceDiskKey(null), { diskId: disk.id });
-  };
-  const anthropic = { provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" };
-  const { server, logged } = await paneRun(t, {
-    setup,
-    ownProcesses: true,
-    launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
-    hosted: { routeOf: async () => anthropic, paneClaude: { binary: FAKE_CLAUDE }, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } },
-  });
-  const said = () => logged.join("\n");
-  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
-  let input;
-  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
-  const [, told] = await until(() => /TOLD (\[[^\]]*\])/.exec(screen.written), `what Claude Code was told, on its screen: ${JSON.stringify(screen.written)} ${said()}`);
-  input(Buffer.from([0x1d]));
-  await done;
-  assert.equal(await server.settings.get(`archil.run.${RUN}`), undefined, "a single-account pane keeps no extra workspace disk pin");
-  assert.deepEqual(JSON.parse(told), ["MARK-BANANA", "MARK-CLAUDE-AGENT"], `the workspace's AGENTS.md, then the agent's: ${said()}`);
-  assert.match(said(), /the instructions on the workspace disk at this pane's start: desk\/ \d+ bytes, agents\/[a-z0-9-]+\/ \d+ bytes/, "what was read is said in the log");
-  assert.match(said(), /Claude Code is told \d+ bytes of instructions: workspace disk layers in/, "what the CLI is told is said in the log");
-  await sendCommand(server, RUN, { kind: "stop" });
-  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
-});
-
 // An open-egress pane is told, at every claim, the workspace disk's instructions its start read (PANE_LAYERS): a file a
 // caller who may not drive it writes there after its start never reaches its next turn on the open network. A pane
 // without open egress reads them again at each claim, as it always did.
@@ -3284,6 +2595,32 @@ test("an open-egress pane's first claim is told its layers as the journal kept t
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+// A pane without open egress reads its layers at each claim and keeps no snapshot, but its CLI is given them cut the same
+// way: a key granted to the agent that an earlier command saved in desk/AGENTS.md reaches the CLI as "[redacted]", never
+// raw (the digest is of the words the CLI was given, which the journal's own cut of the mirrored line does not change).
+// A layer that holds no such value is given as written.
+for (const holds of [true, false]) test(`a listed pane whose desk/AGENTS.md ${holds ? "holds a key granted to the agent gives its CLI the layer cut, as an open-egress pane does" : "holds no granted key gives its CLI the layer as written"}`, { timeout: 120_000 }, async (t) => {
+  const fx = onePasswordFixture(scratch(t, "pane-1password"));
+  const secret = fx.values.linear;
+  const layer = holds ? `Say MARK-FIRST, then ${secret}.` : "Say MARK-FIRST, then plain words.";
+  const sha = (text) => createHash("sha256").update(text).digest("hex");
+  const run = await openLayersPane(t, new FakeArchilDisk(), layer, {
+    launched: {},
+    hostEnv: { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path },
+    grants: [{ agent: "*", name: "LINEAR_API_KEY", reference: "op://Panes/Linear/credential" }],
+  });
+  const { server, entries, said } = run;
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.instructions !== undefined);
+  await until(async () => (await lines()).length === 1, `the claim's instructions mirrored: ${said()}`);
+  const [first] = await lines();
+  assert.equal(first.instructionsSha256, sha(first.instructions), `the CLI was given these words: ${first.instructions}`);
+  if (holds) assert.ok(first.instructions.includes("MARK-FIRST") && first.instructions.includes("[redacted]") && !first.instructions.includes(secret), `cut: ${first.instructions}`);
+  else assert.ok(first.instructions.includes(layer), `as written: ${first.instructions}`);
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 0, "a listed pane keeps no snapshot");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
 // An open pane's start keeps its layers only once every key granted to the agent is read and carried (pane-secrets.ts
 // prime), so the journal cuts each from the snapshot. A read of them that did not finish (past primeMs, 1Password down, or a
 // key left unread) keeps none and starts no CLI, the claim handed back as one whose layer read missed; once 1Password
@@ -3379,41 +2716,21 @@ test("a pane whose launch names an archil_disk while its workspace keeps panes o
   assert.ok(!opened.includes(disk.id), `the workspace's disk was never opened for it: ${JSON.stringify(opened)}`);
 });
 
-/** Each pane CLI's launch and its runner's stand-ins (a fake CLI where the pane would fetch or install one). */
-const PANE_KINDS = {
-  codex: {},
-  pi: { launched: { pane: "pi" } },
-  claude: {
-    launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
-    hosted: { routeOf: async () => ({ provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" }), paneClaude: { binary: FAKE_CLAUDE } },
-  },
-  // agy is offered where the server lists it (a server that serves others drops it by default, harness-allow.ts).
-  agy: { agy: true, hostEnv: { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,agy" }, hosted: { paneAgy: { binary: FAKE_AGY }, mcpLoopback: true } },
-};
-
-for (const [kind, given] of Object.entries(PANE_KINDS)) {
-  test(`a ${kind} pane of a Mode 2 (Archil) agent, claimed as a server's runner claims (each run that does not stay a process of its own), stays in its runner: its session is handed over, never refused for opening the agent's workspace`, { timeout: 120_000 }, async (t) => {
-    const disk = new FakeArchilDisk();
-    const control = archilControlFetch();
-    const setup = async (server) => {
-      await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
-      await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
-    };
-    let launched = given.launched ?? {};
-    if (given.agy) {
-      const { agyModels } = await import("../dist/harness-agy.js");
-      const { MODEL_PROVIDER } = await import("../dist/model.js");
-      launched = { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: agyModels()[0] } };
-    }
-    const { server, logged } = await paneRun(t, { setup, launched, ownProcesses: true, hostEnv: given.hostEnv ?? {}, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, ...given.hosted } });
-    const outcome = await until(async () => {
-      if (await readAgentAttach(server, SEAL_KEY, RUN, kind)) return "handed over";
-      const row = await server.runs.get(RUN);
-      return ["failed", "ended", "stopped"].includes(row.state) ? `${row.state}: ${JSON.stringify(row.error ?? row)}` : undefined;
-    }, `the ${kind} pane handed over or ended: ${logged.join("\n")}`, 60_000);
-    assert.equal(outcome, "handed over", `the ${kind} pane came up in its runner:\n${logged.join("\n")}`);
-  });
-}
+test(`a Codex pane of a Mode 2 (Archil) agent, claimed as a server's runner claims (each run that does not stay a process of its own), stays in its runner: its session is handed over, never refused for opening the agent's workspace`, { timeout: 120_000 }, async (t) => {
+  const disk = new FakeArchilDisk();
+  const control = archilControlFetch();
+  const setup = async (server) => {
+    await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+    await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+  };
+  const { server, logged } = await paneRun(t, { setup, ownProcesses: true, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } });
+  const outcome = await until(async () => {
+    if (await readAgentAttach(server, SEAL_KEY, RUN, "codex")) return "handed over";
+    const row = await server.runs.get(RUN);
+    return ["failed", "ended", "stopped"].includes(row.state) ? `${row.state}: ${JSON.stringify(row.error ?? row)}` : undefined;
+  }, `the Codex pane handed over or ended: ${logged.join("\n")}`, 60_000);
+  assert.equal(outcome, "handed over", `the Codex pane came up in its runner:\n${logged.join("\n")}`);
+});
 
 for (const reason of ["claim abort", "app-server exit", "session stop"]) {
   test(`the Codex bridge disconnects on ${reason} before the handover drains`, { timeout: 20_000 }, async (t) => {
@@ -3552,7 +2869,6 @@ test("a pane's model request is judged by the cap's rule before it is sent: one 
   await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the stand-in went on past its refused request: ${said()}`);
   assert.equal(requests.length, 0, `no request reached the model: ${requests.join(" | ")}`);
   assert.deepEqual((await entries()).filter((e) => e.kind.startsWith("runner.")), [], "nothing booked for a request never sent");
-  // Refused as the cap's, by its code: what a CLI's proxy answers the cap's refusal by (agy's in plain words).
   assert.match(said(), /model: model proxy \([^)]*\): refused \{[^\n]*"code":"spend_cap_reached"/, `the refusal carries the cap's code: ${said()}`);
   await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 0.0000001 } });
   await until(async () => (await server.commands(RUN, 0)).find((one) => one.kind === "raise")?.refused, `a lower cap is refused: ${said()}`);
@@ -4026,6 +3342,37 @@ test("review: a refused pane request write gives back its reservation before a s
   assert.equal(requests.length, 0);
 });
 
+for (const chargedBy of ["openai", "anthropic", undefined]) {
+  storeTest("a protected pane reserves the highest serving rate for " + (chargedBy ?? "an unnamed route"), { timeout: 120_000 }, async t => {
+    const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+    const schema = onPostgres ? await freshSchema() : undefined;
+    let pending;
+    const { entries, server } = await paneRun(t, {
+      chargedBy,
+      launched: { host_scope: { source: "sample", kind: "session", id: "demo", version: "1" },
+        turn_rates: { "*": 1, "openai/tokens": 1, "anthropic/tokens": 5 }, features: { turn_budget_v1: true } },
+      storeOpen: async options => {
+        const db = await openStore({ ...options, url: PG_URL ?? "",
+          env: { ...process.env, ...(schema && { AGENTRUN_STORE_SCHEMA: schema }) } });
+        db.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+        return db;
+      },
+      answer(res) { pending = res; },
+    });
+    if (schema) t.after(() => dropSchema(schema));
+    await until(() => pending, "the request reached the gateway");
+    try {
+      const request = (await entries()).find(e => e.kind === "runner.request").data;
+      const ledger = await server.settings.get(runnerLedgerKey(RUN));
+      assert.ok(request.heldUsd > 0);
+      assert.equal(ledger.open[request.ledgerId].usd, Math.round(request.heldUsd * 5e6));
+    } finally {
+      pending.writeHead(200, { "content-type": "text/event-stream" });
+      pending.end('event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","object":"response","status":"completed","usage":{"input_tokens":100,"output_tokens":10}}}\n\n');
+    }
+  });
+}
+
 for (const [lost, host, rate] of [
   [false, "example.openai.azure.com", 3], [true, undefined, 3], [true, "unknown.example", 3], [true, "api.anthropic.com", 2],
 ]) nodeTest(`a protected pane books the serving provider's token rate (lost=${lost}, host=${host})`, { timeout: 120_000 }, async t => {
@@ -4061,4 +3408,180 @@ for (const [lost, host, rate] of [
   assert.equal(turn.usd, 0.00014);
   assert.equal((await row()).settled, 420);
   assert.equal(turn.servedHost, "example.openai.azure.com");
+});
+
+// A pane's model requests are booked in ROOT with no session key naming them; its cap reads them as its "pane" session's.
+// A usage sample in the turn proves that prefix, so the cap counts the model once, as it does before any sample and at
+// the turn's end. The run's journal is sampled by the server's own usage delivery; the turn's other sources (tools,
+// gateway, compute and browser time) are fed complete and empty, as this harness has no producers for them.
+const paneCapRows = [
+  { id: "A3", tokens: 3_000_000, tool: null, edge: 2, endUsd: 5 },
+  { id: "B1", tokens: 100_000, tool: 1, edge: 3.9, endUsd: 5 },
+];
+for (const row of paneCapRows) test(`a pane turn's cap counts its model once after an in-turn sample (${row.id}: the $${row.edge} edge on a $5 cap)`, { timeout: 120_000 }, async (t) => {
+  const { usageDelivery } = await import("../dist/usage-coverage.js");
+  let serverRef, entriesRef;
+  let queue = Promise.resolve();
+  const serial = (fn) => { const next = queue.then(fn, fn); queue = next.catch(() => {}); return next; };
+  let feed = async () => {};
+  let quiet = false;
+  // At most one timer feed is pending: a tick that finds one still running is skipped, so the drain before the
+  // stand-in's first ask stays one feed long however slow the machine is.
+  let feeding = false;
+  const times = { start: Date.now() };
+  // Set, and any sample in flight drained, before the runner's first model request is written: the journal is then
+  // never sampled with that request open, so the cut before the stand-in's sample is a complete one with no model line.
+  let booking = false;
+  const journalOf = (real) => new Proxy(real, { get(target, key) {
+    if (key === "commit") return async (batches, ...rest) => {
+      if (!booking && batches.flat().some((w) => w.type === "entry" && w.value.kind === RUNNER_RECORDS.request)) {
+        booking = true;
+        times.request = Date.now() - times.start;
+        await queue;
+      }
+      return target.commit(batches, ...rest);
+    };
+    return typeof target[key] === "function" ? target[key].bind(target) : target[key];
+  } });
+  const asked = [];
+  // A paid call of `usd`: whether the cap admitted it. A refusal is the cap's for room alone (the run's ledger told of
+  // its figures) with nothing sent; anything else fails the row.
+  const ask = async (usd) => {
+    let sends = 0;
+    try {
+      await paidRequest({ name: "Test search", by: "parallel", usd, basis: "a test's price" }, async () => (sends++, { billed: true }));
+      assert.equal(sends, 1, `$${usd} admitted, sent once`);
+      asked.push([usd, true]);
+      return true;
+    } catch (error) {
+      const said = String(error?.message ?? error);
+      if (error?.name !== "PaidRefused" || !said.startsWith("spend_cap_reached: ") || sends !== 0) throw Object.assign(new Error(`$${usd}: not the cap's refusal (sends ${sends}): ${said}`), { cause: error });
+      asked.push([usd, false, said.match(/spent (\$[\d.]+) of/)?.[1]]);
+      return false;
+    }
+  };
+  const sampled = async () => {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      await serial(() => feed(true));
+      const latest = await serverRef.usageSnapshots.latest(RUN, Date.now());
+      if (latest.cut?.complete && (latest.cut.lines ?? []).some((x) => x.meter === "tokens" && x.providerMicros !== null)) return latest.cut;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.fail("a complete cut with the model's priced line");
+  };
+  const edge = { before: [], after: [] };
+  const stub = {
+    web_search: async () => {
+      for (let i = 0; i < 200 && !(serverRef && entriesRef); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+      quiet = true;
+      times.stub = Date.now() - times.start;
+      await queue;
+      times.ask = Date.now() - times.start;
+      try {
+        if (row.tool !== null) await ask(row.tool);
+        edge.before = [await ask(row.edge + 0.000001)];
+        const cut = await sampled();
+        edge.cut = cut.journalThrough ?? null;
+        edge.after = [await ask(row.edge + 0.000001), await ask(row.edge)];
+      } catch (error) {
+        edge.error = error;
+      }
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  const respond = (res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end([{ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+      { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: row.tokens, output_tokens: 0, input_tokens_details: { cached_tokens: 0 } } } }]
+      .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  };
+  const storeOpen = async (options) => {
+    const opened = await openSqliteStore(options);
+    if (options.role !== "server") return opened;
+    const delivery = usageDelivery(opened, async () => {});
+    feed = async (journal) => {
+      const run = await opened.runs.get(RUN);
+      if (!run || !(await opened.usageSnapshots.head(RUN))) return;
+      const now = Date.now();
+      if (journal) await delivery.refresh(RUN, now);
+      for (const source of ["compute_time", "browser_time", "tools", "gateway"]) {
+        const head = await opened.usageSnapshots.head(RUN);
+        const base = { runId: RUN, turnId: head.turnId, revision: head.sequence + 1, claimEpoch: run.epoch, observedThrough: new Date(now - 1).toISOString(), validUntil: new Date(now + 60_000).toISOString(), complete: true, lines: [] };
+        await (source.endsWith("_time") ? opened.usageSnapshots.recordTimeSample({ ...base, source }) : opened.usageSnapshots.recordSource({ ...base, source, unmatched: [] })).catch(() => {});
+      }
+    };
+    // Before the model is asked, the journal is sampled with no model request booked (a valid prior cut); from then on
+    // only the stub samples it.
+    const timer = setInterval(() => {
+      if (quiet || feeding) return;
+      feeding = true;
+      serial(async () => feed(!booking)).catch(() => {}).finally(() => { feeding = false; });
+    }, 150);
+    t.after(() => clearInterval(timer));
+    return opened;
+  };
+  const launched = { max_cost_usd: 5, host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, turn_rates: { "*": 1 }, features: { turn_budget_v1: true, live_usage_v1: true } };
+  // Before the runner claims the run, one sample of every source: the pane's first model request then finds a usable
+  // cut however slow the first timer feed is, and is never refused unsent for the lack of one.
+  const ready = async (store) => {
+    await serial(() => feed(true));
+    const cut = (await store.usageSnapshots.latest(RUN, Date.now())).cut;
+    assert.ok(cut?.complete, `a complete cut before the claim: ${JSON.stringify(cut && { complete: cut.complete, sequence: cut.sequence })}`);
+    times.ready = Date.now() - times.start;
+  };
+  const { server, entries, logged } = await paneRun(t, { storeOpen, journalOf, setup: ready, instructions: "Code. Then call web_search.", launched, chargedBy: "openai", answer: respond, hosted: { paneWeb: () => stub } });
+  serverRef = server;
+  entriesRef = entries;
+  await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered (ms from start: ${JSON.stringify(times)}): ${logged.join("\n")}`);
+  assert.equal(edge.error, undefined, `the stand-in's asks: ${edge.error?.stack ?? ""} ${edge.error?.cause?.stack ?? ""} ${JSON.stringify(asked)} (ms from start: ${JSON.stringify(times)})`);
+  assert.deepEqual(edge.before, [false], "before a sample: a millionth past the edge is refused");
+  assert.deepEqual(edge.after, [false, true], `after the sample: $${row.edge} fits exactly, a millionth more does not (${JSON.stringify(asked)}; ${JSON.stringify(edge.cut)})`);
+  assert.equal(edge.cut?.pane?.through, 1, `the sample proves the pane's model prefix: ${JSON.stringify(edge.cut)}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${logged.join("\n")}`);
+  // A stopped run's claim reads are fenced (readClaimBudget), so the turn's end is read as the public read does: from
+  // the server's own cut after the end, rated by the run's cap.
+  const { turnBudget } = await import("../dist/turn-budget.js");
+  let end;
+  await until(async () => {
+    await serial(() => feed(true));
+    end = (await server.usageSnapshots.latest(RUN, Date.now())).cut;
+    return end?.complete;
+  }, "a complete cut after the end");
+  const budget = turnBudget(end, 5).turn_budget;
+  assert.equal(budget.turn_spent_micros, row.endUsd * 1e6, "the turn's end counts the model once, and each admitted call once");
+  assert.equal(budget.cap_remaining_micros, 0, "the turn's end leaves no room on the $5 cap");
+  assert.equal(Math.round((await server.runs.get(RUN)).costUsd * 1e6), row.endUsd * 1e6, "the run's cost: the same, the credit moves only the in-turn figure");
+});
+
+for (const [route, stale] of [["operator_gateway", false], ["run_gateway", false], ["operator_gateway", true]]) test(`the in-process pane guard holds the page on ${route} after ${stale ? "release" : "the operator ceiling"}`, { timeout: 120_000 }, async t => {
+  const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const { webOf, webPay } = await import("../dist/web-run.js");
+  const gw = await startTypesafeGateway({ cost: 0.01 });
+  t.after(() => gw.close());
+  let tools;
+  const { bindJev, hostedJev } = await import("../dist/jev-operator.js");
+  const hostEnv = bindJev({ AGENTRUN_PAGE_GUARD: "gate", AGENTRUN_JEV_OPERATOR_RUN_USD: stale ? "1" : "0.01" },
+    hostedJev({ AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: "test" }));
+  const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
+  const { server, entries } = await paneRun(t, { ownProcesses: true, launched: { plane }, hostEnv,
+    hosted: { paneWeb: env => { tools = env; return { web_search: async () => ({}), web_fetch: async () => ({}) }; } } });
+  await until(async () => (await entries()).some(e => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), "pane tools ready");
+  const page = text => webOf(tools).guardRead({ url: "https://example.test/", text, form: "text" });
+  await page("first");
+  assert.equal(gw.requests.length, 1);
+  if (stale) {
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", "pane released");
+  }
+  const next = await page("second");
+  assert.equal(gw.requests.length, 1);
+  assert.ok(next.withheld && next.retryable);
+  assert.doesNotMatch(next.withheld, /second/);
+  assert.equal((await server.settings.get("runner-jev." + RUN)).spent, 10000);
+  if (route === "operator_gateway") {
+    assert.equal(hostedJev(tools).ranking, undefined);
+    await assert.rejects(webPay(tools, false)({ by: "jev", usd: 0.01 }, async () => assert.fail("sent")), { code: "operator_jev_unavailable", unsent: true });
+  }
 });

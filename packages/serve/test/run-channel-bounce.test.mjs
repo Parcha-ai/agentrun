@@ -78,7 +78,7 @@ test("an open estimate keeps its receipt and rate on both sides of the channel a
   assert.equal((await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge").length, 1);
 });
 
-async function reportedJob(t, price) {
+async function reportedJob(t, price, { loseCleanup = false } = {}) {
   const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
   const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
   const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
@@ -88,11 +88,17 @@ async function reportedJob(t, price) {
   const settings = {
     get: async () => row,
     putIfAbsent: async (_, value) => (row ??= value),
-    replaceIf: async (_, old, value) => row === old && Boolean(row = value),
+    replaceIf: async (_, old, value) => {
+      if (loseCleanup && old.awaiting?.receipt?.reported !== undefined && !value.awaiting?.receipt) {
+        loseCleanup = false;
+        throw Error("cleanup lost");
+      }
+      return row === old && Boolean(row = value);
+    },
   };
   const logs = [];
   const store = { settings, commands: async () => [] };
-  const open = (epoch) => runnerLedger(store, { runId: "run", epoch }, 2, (line) => logs.push(line));
+  const open = (epoch, budget) => runnerLedger(store, { runId: "run", epoch }, 2, (line) => logs.push(line), undefined, budget);
   const submitted = open(1);
   const both = submitted.over(paid);
   await both.admit({ id: "job", name: "render", holdUsd: 2, basis: "estimate" });
@@ -103,7 +109,7 @@ async function reportedJob(t, price) {
   t.after(close);
   runner.expose("collect", () => paidLedger().amend("receipt", price));
   const collect = () => bookedIn({ call: "tool", paid }, () => child.call("collect", "job", []));
-  return { paid, collect, close, own, open, logs, charges: async () => (await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge") };
+  return { paid, collect, close, own, open, logs, sessions, saved: () => row, charges: async () => (await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge") };
 }
 
 test("a disconnect before the runner reports its price leaves the hold available for one later report", { timeout: 10000 }, async (t) => {
@@ -269,4 +275,132 @@ test("two reports carried to the runner before the seal both reach the child, a 
   assert.equal(paid.spentUsd(), 0.75);
   assert.deepEqual(await answers, [0.5, 0.25, undefined]);
   assert.equal(await own.spentUsd(), 0.75);
+});
+
+for (const queued of [false, true]) for (const amount of [0, 4]) {
+  test(`a committed charge survives a lost reply and clears only on a verified replay (${amount}, queued=${queued})`, async t => {
+    const { EndReports, runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+    const { queuedReport } = await import("../dist/runner/end-reports.js");
+    const { paid, own, open, logs, sessions, saved, charges } = await reportedJob(t, () => amount);
+    const lost = own.over({ amend: async (...args) => {
+      await paid.amend(...args);
+      throw Error("lost reply");
+    } });
+    await assert.rejects(lost.amend("receipt", () => amount), /lost reply/);
+    const before = structuredClone(saved().awaiting);
+    assert.equal(before.receipt.reported, amount);
+    const restarted = open(3, () => assert.fail("no new work"));
+    const { runner, child, close } = channels(restarted);
+    t.after(close);
+    runner.expose("retry", () => paidLedger().amend("receipt", () => assert.fail("repriced")));
+    const reports = new EndReports(new AbortController().signal);
+    const writer = await sessions.open(TOOL_SESSION);
+    const cap = runCap({ sessions, reportSignal: reports.signal, capUsd: () => 5, modelOf: () => undefined });
+    const tools = await cap.tools(writer);
+    const deliver = async amend => {
+      const peer = { ...tools, amend, ...(queued && { queuedAmend: queuedReport(reports, amend) }) };
+      return bookedIn({ call: "replay", paid: peer }, () => child.call("retry", "job", []));
+    };
+    for (const bad of [
+      async () => amount,
+      async (key, price) => tools.amend(key, price),
+      async (key, price, options) => { await options?.acknowledge?.("other", amount); return amount; },
+      async (key, price, options) => { await options?.acknowledge?.(key, 4 - amount); return amount; },
+      async (...args) => { await tools.amend(...args); return 4 - amount; },
+    ]) {
+      await deliver(bad);
+      assert.deepEqual(saved().awaiting, before);
+      assert.equal(saved().mismatches, undefined);
+    }
+    const broken = await cap.tools({ ...writer, sync: async () => { throw Error("sync refused"); } });
+    await assert.rejects(deliver(broken.amend), /sync refused/);
+    assert.deepEqual(saved().awaiting, before);
+    const withoutProof = await cap.tools({ ...writer, read: async () => (await writer.read())
+      .filter(r => r.kind !== "runner.charge")
+      .map(r => r.kind === "runner.turn" ? { ...r, data: { ...r.data, usd: amount } } : r) });
+    await deliver(withoutProof.amend);
+    assert.deepEqual(saved().awaiting, before);
+    await deliver(tools.amend);
+    await reports.finish();
+    assert.deepEqual(saved().awaiting, {});
+    assert.equal(await restarted.spentUsd(), amount);
+    assert.equal((await charges()).length, 1);
+    assert.deepEqual(logs, []);
+  });
+}
+
+for (const amount of [0, 4]) for (const cut of ["owner", "drain", "delivery", "stop"]) for (const after of [false, true]) {
+  test(`a saved receipt acknowledgement dies with its delivery (${cut}, after=${after}, usd=${amount})`, async t => {
+    const { EndReports, END_MARK_WAIT_MS, runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+    const { queuedReport } = await import("../dist/runner/end-reports.js");
+    const { paid, own, open, sessions, saved, charges, logs } = await reportedJob(t, () => amount);
+    await assert.rejects(own.over({ amend: async (...args) => {
+      await paid.amend(...args);
+      throw Error("lost reply");
+    } }).amend("receipt", () => amount), /lost reply/);
+    const ledger = open(3, () => assert.fail("unexpected admission"));
+    const { runner, child, close } = channels(ledger);
+    t.after(close);
+    runner.expose("retry", () => paidLedger().amend("receipt", () => assert.fail("repriced")));
+    const stopped = new AbortController(), owner = new AbortController();
+    const reports = new EndReports(owner.signal);
+    const tools = async reportSignal => runCap({ sessions, reportSignal, stopped: stopped.signal,
+      capUsd: () => 2, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+    const submit = peer => bookedIn({ call: "retry", paid: peer }, () => child.call("retry", "job", []));
+    const original = await tools(reports.signal);
+    const paused = Promise.withResolvers(), resume = Promise.withResolvers(), finished = Promise.withResolvers();
+    let stale;
+    const amend = async (key, price, options) => {
+      stale = options.acknowledge;
+      const result = after ? await original.amend(key, price, options) : undefined;
+      paused.resolve();
+      await resume.promise;
+      try { return after ? result : await original.amend(key, price, options); }
+      finally { finished.resolve(); }
+    };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const queued = cut === "stop" || cut === "drain";
+    const reply = submit({ ...original, amend, ...(queued && { queuedAmend: queuedReport(reports, amend) }) });
+    const timed = cut === "delivery" || cut === "drain" ? assert.rejects(reply, /did not arrive in time/) : undefined;
+    await Promise.race([paused.promise, reply.then(() => assert.fail("report was skipped"))]);
+    const drained = reports.finish();
+    if (cut === "stop") stopped.abort();
+    if (cut === "owner") owner.abort();
+    if (timed) {
+      t.mock.timers.tick(END_MARK_WAIT_MS);
+      await timed;
+      assert.equal(reports.signal.aborted, cut === "drain");
+    }
+    resume.resolve();
+    await finished.promise;
+    if (!timed) await reply;
+    await drained;
+    t.mock.timers.reset();
+    if (cut !== "stop") {
+      assert.equal(saved().awaiting.receipt?.reported, amount);
+      assert.equal(saved().mismatches, undefined);
+      const fresh = await tools(new AbortController().signal);
+      await submit({ ...fresh, amend: async (...args) => {
+        assert.equal(await stale("receipt", amount), false);
+        return fresh.amend(...args);
+      } });
+    }
+    assert.deepEqual(saved().awaiting, {});
+    assert.equal(await ledger.spentUsd(), amount);
+    assert.equal((await charges()).length, 1);
+    assert.deepEqual(logs, []);
+  });
+}
+
+for (const amount of [0, 4]) test(`a failed cleanup retries the confirmed amount after restart (usd=${amount})`, async t => {
+  const { open, paid, saved, logs, charges } = await reportedJob(t, () => amount, { loseCleanup: true });
+  const budget = () => assert.fail("unexpected admission");
+  await assert.rejects(open(3, budget).over(paid).amend("receipt", () => amount), /cleanup lost/);
+  assert.equal(saved().awaiting.receipt?.reported, amount);
+  const restarted = open(4, budget);
+  await restarted.over(paid).amend("receipt", () => assert.fail("repriced"));
+  assert.deepEqual(saved().awaiting, {});
+  assert.equal(await restarted.spentUsd(), amount);
+  assert.equal((await charges()).length, 1);
+  assert.deepEqual(logs, []);
 });

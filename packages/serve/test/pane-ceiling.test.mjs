@@ -52,7 +52,7 @@ test("PATCH can raise a pane to its ceiling but cannot exceed it, replace it wit
 
 test("a pane's queued raise can tighten its ceiling before the runner takes it", async (t) => {
   const { server: { api, store }, pane } = await paneServer(t);
-  const created = await pane({ pane: "pi", max_cost_usd: 1, ceiling_usd: 5 });
+  const created = await pane({ max_cost_usd: 1, ceiling_usd: 5 });
   assert.equal(created.status, 202, JSON.stringify(created.body));
   const id = created.body.run_id;
   const raise = (budget) => api("PATCH", `/runs/${id}`, budget);

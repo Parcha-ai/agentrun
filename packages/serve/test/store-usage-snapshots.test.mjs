@@ -60,7 +60,9 @@ test("a negotiated run with no cut cannot fall back to an ordinary launch", asyn
   const tx = await raw(file);
   t.after(() => tx.close());
   await tx.run("DELETE FROM usage_cuts WHERE run_id = ?", runId);
-  await assert.rejects(usage.head(runId), { name: "UsageCutUnavailable" });
+  await assert.rejects(usage.head(runId), {
+    name: "UsageCutUnavailable", message: "The run has no usable usage cut at this revision.",
+  });
 });
 
 test("a control cannot advance an incomplete cut", async t => {
@@ -384,6 +386,90 @@ test("journal proof stops at a gap and advances only when the missing booking se
   assert.equal((await usageJournalSample(store, runId, T0)).journalThrough, undefined);
 });
 
+/** A run's model session in `journal` as its runner writes it: requests 1 and 2 settled, a compile round (the end-of-run
+ *  turn) whose request takes number 3, then request 4, settled when `fourth` is, else still open. Each request costs its
+ *  number in dollars. */
+async function compileBetween(t, { fourth = true } = {}) {
+  const { store } = await started(t, { max_cost_usd: 100 });
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (kind, data, conversationId = conversation) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  const request = (turn, model = "example") => entry("runner.request", { turn, model, heldUsd: 10 });
+  const settle = turn => entry("runner.turn", { turn, usd: turn, bookedUsd: turn, rule: "answered" });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry("agentrun.session.key", { key: "example-session", conversation }, 1),
+    await request(1), await settle(1), await request(2), await settle(2),
+    await entry("agentrun.end-of-run.turn", { role: "person", requestId: "learn-reflect-1" }, 1), await request(3), await settle(3),
+    await entry("agentrun.end", { status: "completed" }, 1),
+    // Open, request 4 is on a model of its own, as the gap row above opens its hole: an open request leaves its own
+    // model's line unbilled, which proves nothing of that line at all.
+    ...(fourth ? [await request(4), await settle(4)] : [await request(4, "other")]),
+  ], BACKGROUND_CONTEXT);
+  return store;
+}
+
+test("a compile round's request takes its number in the journal proof at $0: the ordinary requests on either side stay proven", async t => {
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const warned = t.mock.method(console, "warn", () => {});
+  const settled = await usageJournalSample(await compileBetween(t), runId, T0);
+  assert.deepEqual({ ...settled.journalThrough }, { "example-session": { through: 4, rated: (1 + 2 + 4) * 1e6, free: [3] } });
+  assert.equal(warned.mock.calls.filter(call => /Invalid journal request numbers/.test(String(call.arguments[0]))).length, 0, "no gap");
+  // Request 4 not settled yet: the prefix ends at the compile round's slot, which proves nothing of its own.
+  const open = await usageJournalSample(await compileBetween(t, { fourth: false }), runId, T0);
+  assert.deepEqual({ ...open.journalThrough }, { "example-session": { through: 3, rated: (1 + 2) * 1e6, free: [3] } });
+});
+
+test("on that proof, the next turn's admission charges the compile request's spend and none of the session's ordinary history", async t => {
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { runCap, TOOL_SESSION, CapRefused } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const proof = (await usageJournalSample(await compileBetween(t), runId, T0)).journalThrough;
+  const model = { id: "m", api: "openai", price: { input: 1, output: 0 }, outputCeiling: 100, chargedBy: "provider" };
+  const step = (name, holdUsd) => ({ id: name, name, tool: name, holdUsd, basis: "quoted" });
+  /** The same session as the runner's sessions hold it ($10 over requests 1-4), under a fresh turn that spent $990. */
+  const toolsOn = async (journalThrough) => {
+    const sessions = memorySessionStore();
+    await (await sessions.open("example-session")).append([1, 2, 3, 4].flatMap(turn => [
+      { kind: "runner.request", data: { turn, model: "m", heldUsd: 10 } },
+      { kind: "runner.turn", data: { turn, usd: turn, bookedUsd: turn } },
+    ]));
+    const turn = { guardUsd: 1000, spentUsd: 990, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, ...(journalThrough ? { journalThrough } : {}) };
+    const cap = runCap({ sessions, capUsd: () => undefined, modelOf: () => model, turnBudget: async () => turn });
+    return cap.tools(await sessions.open(TOOL_SESSION));
+  };
+  // $990 + the compile request's $3 leaves $7: requests 1, 2 and 4 ($7) are the cut's, never charged again.
+  const proven = await toolsOn(proof);
+  await assert.rejects(proven.admit(step("over", 7.01)), CapRefused);
+  await proven.admit(step("fits", 7));
+  // With no proof the whole session's $10 is charged again, and the same $7 step is refused.
+  t.mock.method(console, "warn", () => {});
+  await assert.rejects((await toolsOn(undefined)).admit(step("fits", 7)), CapRefused);
+});
+
+test("a proven request amended down after the cut never lets the compile request's spend take its place in the credit", async t => {
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { runCap, TOOL_SESSION, CapRefused } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const journalThrough = (await usageJournalSample(await compileBetween(t), runId, T0)).journalThrough;
+  const model = { id: "m", api: "openai", price: { input: 1, output: 0 }, outputCeiling: 100, chargedBy: "provider" };
+  const step = (name, holdUsd) => ({ id: name, name, tool: name, holdUsd, basis: "quoted" });
+  // Request 1, $1 at the cut, now holds $0.50; the compile request's $3 still sits in the prefix.
+  const sessions = memorySessionStore();
+  await (await sessions.open("example-session")).append([[1, 0.5], [2, 2], [3, 3], [4, 4]].flatMap(([turn, usd]) => [
+    { kind: "runner.request", data: { turn, model: "m", heldUsd: 10 } },
+    { kind: "runner.turn", data: { turn, usd, bookedUsd: usd } },
+  ]));
+  const turn = { guardUsd: 1000, spentUsd: 990, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, journalThrough };
+  const tools = await runCap({ sessions, capUsd: () => undefined, modelOf: () => model, turnBudget: async () => turn }).tools(await sessions.open(TOOL_SESSION));
+  // Credited: requests 1, 2 and 4 at what they hold now ($6.50). Charged: $3 compile + $0 left of the rest, $993: $7 left.
+  await assert.rejects(tools.admit(step("over", 7.01)), CapRefused);
+  await tools.admit(step("fits", 7));
+});
+
 test("a paid meter booking stops overlap credit, including for later tool calls", async t => {
   const { store, usage, turnId } = await started(t);
   const { usageJournalSample } = await import("../dist/run-usage.js");
@@ -672,6 +758,41 @@ test("a missing operator answer shares one epoch with a priced retry and a separ
   other.decisions[claim.epoch].bookings[0].id = "unrelated";
   assert.equal(await store.settings.replaceIf(key, actual, other), true);
   assert.equal(await project(1, 0.01), undefined, "a different priced booking cannot account for the retry");
+});
+
+test("a compile round between a settled request and a lost one covered by its reservation: both proofs keep the round's number as a $0 slot, and only the admission's bridges the lost answer", async t => {
+  const { store, turnId } = await started(t);
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (kind, data, conversationId = conversation) =>
+    ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry("agentrun.session.key", { key: "root", conversation }, 1),
+    await entry("runner.request", { turn: 1, model: "demo", heldUsd: 1 }),
+    await entry("runner.turn", { turn: 1, usd: 1, bookedUsd: 1, rule: "answered" }),
+    // The compile round (the end-of-run turn): its request takes number 2, its spend is never in usage.
+    await entry("agentrun.end-of-run.turn", { role: "person", requestId: "learn-reflect-1" }, 1),
+    await entry("runner.request", { turn: 2, model: "demo", heldUsd: 2 }),
+    await entry("runner.turn", { turn: 2, usd: 2, bookedUsd: 2, rule: "answered" }),
+    await entry("agentrun.end", { status: "completed" }, 1),
+    // A lost answer, its reservation kept on the runner's ledger.
+    await entry("runner.request", { turn: 3, model: "demo", ledgerId: "lost", heldUsd: 0.000025 }),
+    await entry("runner.turn", { turn: 3, usd: null }),
+  ], BACKGROUND_CONTEXT);
+  await store.settings.putIfAbsent(runnerLedgerKey(runId), { charges: { lost: { turnId, micros: 25 } } });
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.complete, false);
+  // The ordinary proof stops at the lost answer: request 1 and the round's $0 slot.
+  assert.deepEqual({ ...sample.journalThrough }, { root: { through: 2, rated: 1e6, free: [2] } });
+  // The admission's proof bridges the lost answer at its reservation, the round's slot still $0 and named free.
+  assert.equal(sample.admissionJournal?.reserved, 25);
+  assert.deepEqual({ ...sample.admissionJournal.journalThrough }, { root: { through: 3, rated: 1e6 + 25, free: [2] } });
 });
 
 for (const [amount, cut] of [[0, false], [25, false], [25, true]]) test("priced stream or cut beside a lost request, hold " + amount + ", cut " + cut, async t => {
