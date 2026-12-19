@@ -46,7 +46,7 @@ import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
-import { instructionLayersRead, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
+import { cutLayer, instructionLayersRead, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { deskWriter } from "../workspace/desk-write.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilWorkspace } from "../workspace/archil.js";
@@ -555,7 +555,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const layersRead = keptLayers !== undefined || (paneDisk !== undefined && archil !== undefined)
               ? keptLayers !== undefined
                 ? Promise.resolve({ layers: keptLayers, unread: [] as string[] })
-                : instructionLayersRead(archil!.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`), host.paneTimes?.layerMs)
+                : instructionLayersRead(archil!.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`), host.paneTimes?.layerMs, openPane)
               : undefined;
             // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
             // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
@@ -1073,10 +1073,13 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               }
             }
             // Every pane's CLI is told its layers cut of every value the runner holds (the run's model key, the claim's tool
-            // keys, each key granted to the agent once read), an open pane's snapshot as much as a listed pane's read.
+            // keys, each key granted to the agent once read), an open pane's snapshot as much as a listed pane's read. An open
+            // pane's start read its layers past LAYER_BYTES: each is cut whole here, where every key granted to its agent is
+            // held (prime, above), and only then trimmed (pane-folder.ts cutLayer). Each layer is cut once.
+            const cutOne = (text: string) => (openPane && keptLayers === undefined ? cutLayer(text, redact) : redact(text));
             const cutLayers = (from: { workspace?: string; agent?: string }) => ({
-              ...(from.workspace !== undefined ? { workspace: redact(from.workspace) } : {}),
-              ...(from.agent !== undefined ? { agent: redact(from.agent) } : {}),
+              ...(from.workspace !== undefined ? { workspace: cutOne(from.workspace) } : {}),
+              ...(from.agent !== undefined ? { agent: cutOne(from.agent) } : {}),
             });
             const read = layersRead === undefined ? undefined : await layersRead;
             let layers = read && cutLayers(read.layers);

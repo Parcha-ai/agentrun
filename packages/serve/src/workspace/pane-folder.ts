@@ -10,6 +10,7 @@
 // a hold read live is read again for a while before the pane is refused.
 import type { ArchilTakeOver } from "@parcha/agentrun-computer";
 import { archilPlacement } from "../archil-settings.js";
+import { heldStrings } from "../redact/secrets.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { Agents, Runs, Settings } from "../store/index.js";
 import type { ArchilClaim } from "./archil-claim.js";
@@ -90,11 +91,96 @@ export function paneTakeOver(claim: Pick<ArchilClaim, "takeOverFolder">, options
 /** The most of one instruction file read into a pane's instructions. */
 export const LAYER_BYTES = 64 * 1024;
 
-/** Folder `folder`'s AGENTS.md, else its CLAUDE.md, cut at LAYER_BYTES; undefined when it has neither. */
-async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string): Promise<string | undefined> {
+/** A cut that can list the values it cuts (runner/redact.ts Redact `offered`). */
+type LayerCut = ((text: string) => string) & { readonly offered?: () => readonly string[] };
+
+const SPACE = /\s/;
+
+/** Where the tail of `text` starts that is the head of one of `values`, as written, JSON-escaped or base64 encoded,
+ *  whitespace in either aside; text.length when none. A head counts where the value goes on past a space (written whole up to there), or where
+ *  the tail starts a word of `text` (the value written split, its rest past the space the read was cut at). Of every
+ *  value's, the longest: a value that holds another is left out whole, not from the other's start. A value the text ends
+ *  with whole is left for the cut, none of it left out. Found with a prefix table (Knuth-Morris-Pratt), in time that grows with the values and the text's tail,
+ *  never their product: it runs on the runner's loop. */
+function heldHeadStart(text: string, values: readonly string[]): number {
+  // Each form's characters, whitespace aside, and after which of them it goes on past a space.
+  const forms = values.flatMap((one) => [one, JSON.stringify(one).slice(1, -1), Buffer.from(one).toString("base64")]).map((form) => {
+    const chars: string[] = [];
+    const spaced: boolean[] = [];
+    for (let i = 0; i < form.length; i++) {
+      if (!SPACE.test(form[i]!)) chars.push(form[i]!);
+      else if (chars.length) spaced[chars.length - 1] = true;
+    }
+    return { chars, spaced };
+  });
+  // Where each of the text's last characters stands, whitespace aside, as many as the longest form has, in order.
+  const longest = forms.reduce((most, { chars }) => Math.max(most, chars.length), 0);
+  const tail: number[] = [];
+  for (let at = text.length - 1; at >= 0 && tail.length < longest; at--) if (!SPACE.test(text[at]!)) tail.push(at);
+  tail.reverse();
+  let start = text.length;
+  for (const { chars, spaced } of forms) {
+    const n = chars.length;
+    if (n < 2) continue;
+    // border[i]: the longest head of the form, short of chars[0..i] itself, that chars[0..i] ends with.
+    const border = new Int32Array(n);
+    for (let i = 1, k = 0; i < n; i++) {
+      while (k > 0 && chars[i] !== chars[k]) k = border[k - 1]!;
+      if (chars[i] === chars[k]) k++;
+      border[i] = k;
+    }
+    // The longest head of the form the text's tail ends with, then each shorter one it ends with, longest first.
+    let k = 0;
+    for (const at of tail.slice(-n)) {
+      while (k > 0 && (k === n || text[at] !== chars[k])) k = border[k - 1]!;
+      if (text[at] === chars[k]) k++;
+    }
+    if (k === n) continue;
+    for (; k > 0; k = border[k - 1]!) {
+      const at = tail[tail.length - k]!;
+      if (spaced[k - 1] || at === 0 || SPACE.test(text[at - 1]!)) {
+        start = Math.min(start, at);
+        break;
+      }
+    }
+  }
+  return start;
+}
+
+/** A layer read past LAYER_BYTES (instructionLayersRead `wide`) cut with `cut`, then trimmed to LAYER_BYTES: cut on the
+ *  whole text it came from, so a value the limit falls inside is cut whole. A read that came back full (2 × LAYER_BYTES,
+ *  as UTF-8) may end inside a word, a held value or a private key block: each is left out before the cut, never kept in
+ *  part. Cut where the run holds every key it was granted, so `cut` knows them all. */
+export function cutLayer(text: string, cut: LayerCut): string {
+  if (Buffer.byteLength(text) < 2 * LAYER_BYTES) return layerBytes(cut(text));
+  const words = text.slice(0, Math.max(0, text.search(/\s\S*$/)));
+  return layerBytes(cut(words.slice(0, Math.min(heldHeadStart(words, heldStrings(cut.offered?.() ?? [])), openKeyStart(words)))));
+}
+
+/** Where the last private key block of `text` starts when the text ends inside it (its BEGIN line read, no END line after
+ *  it); text.length else. The cut's shape finds such a block's BEGIN line alone, so a full read that ends inside one
+ *  leaves all of it out, held or not. */
+function openKeyStart(text: string): number {
+  let last: number | undefined;
+  for (const begin of text.matchAll(/-----BEGIN(?: [A-Z0-9]+){0,8} PRIVATE KEY-----/g)) last = begin.index;
+  return last === undefined || /-----END(?: [A-Z0-9]+){0,8} PRIVATE KEY-----/.test(text.slice(last)) ? text.length : last;
+}
+
+/** `text` cut to LAYER_BYTES of UTF-8 at a character's start, never inside one. */
+function layerBytes(text: string): string {
+  const bytes = Buffer.from(text);
+  if (bytes.length <= LAYER_BYTES) return text;
+  let end = LAYER_BYTES;
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString("utf8");
+}
+
+/** Folder `folder`'s AGENTS.md, else its CLAUDE.md, cut at LAYER_BYTES, or with `wide` at 2 × LAYER_BYTES (for cutLayer);
+ *  undefined when it has neither. */
+async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string, wide = false): Promise<string | undefined> {
   for (const name of ["AGENTS.md", "CLAUDE.md"]) {
     try {
-      const got = await disk.getRange(`${folder}/${name}`, `bytes=0-${LAYER_BYTES - 1}`);
+      const got = await disk.getRange(`${folder}/${name}`, `bytes=0-${(wide ? 2 : 1) * LAYER_BYTES - 1}`);
       // 416: an empty file (the range starts past its end).
       return got.status === 416 ? "" : Buffer.from(got.body).toString("utf8");
     } catch (error) {
@@ -122,14 +208,15 @@ export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agen
 }
 
 /** instructionLayers, with the folders whose layer could not be read or was not read within `ms` (`unread`), each left
- *  out of `layers`: a folder with neither AGENTS.md nor CLAUDE.md is no layer and is not one of them. */
-export async function instructionLayersRead(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS): Promise<{ layers: { workspace?: string; agent?: string }; unread: string[] }> {
+ *  out of `layers`: a folder with neither AGENTS.md nor CLAUDE.md is no layer and is not one of them. With `wide`, each
+ *  read up to 2 × LAYER_BYTES and not trimmed, for its caller to cut (cutLayer). */
+export async function instructionLayersRead(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS, wide = false): Promise<{ layers: { workspace?: string; agent?: string }; unread: string[] }> {
   const unread: string[] = [];
   const read = async (folder: string): Promise<string | undefined> => {
     let timer: NodeJS.Timeout | undefined;
     try {
       const late = new Promise<typeof LATE>((resolve) => { timer = setTimeout(() => resolve(LATE), ms); });
-      const got = await Promise.race([layerOf(disk, folder), late]);
+      const got = await Promise.race([layerOf(disk, folder, wide), late]);
       if (got !== LATE) return got;
       log(`the instructions in ${folder}/ on the workspace disk were not read in ${ms} ms, so the pane starts without them`);
       unread.push(`${folder}/`);
