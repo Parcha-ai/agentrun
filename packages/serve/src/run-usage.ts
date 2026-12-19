@@ -741,7 +741,7 @@ export function computeCovered(entries: readonly EntryLike[], rows: readonly Com
   const single = new Map<string, ComputerIntervalRow | undefined>();
   for (const row of metered) single.set(row.provider, single.has(row.provider) ? undefined : row);
   const paid = sessionConversations(entries).get(TOOL_SESSION);
-  const requests = new Map<number, { provider: string; tag: string; ref: unknown }>();
+  const requests = new Map<number, Record<string, unknown>>();
   const seen = new Set<number>();
   const windows = new Map<string, { from: number; to: number }[]>();
   for (const entry of entries) {
@@ -749,24 +749,26 @@ export function computeCovered(entries: readonly EntryLike[], rows: readonly Com
     const data = (entry.data ?? {}) as Record<string, unknown>;
     const { turn, tag, charged_by, ref } = data;
     if (typeof turn !== "number") continue;
-    if (entry.kind === RUNNER_RECORDS.request && data.tool === COMPUTE_TOOL && typeof tag === "string" && typeof charged_by === "string") {
+    if (entry.kind === RUNNER_RECORDS.request) {
       // The charge names only the turn. It cannot distinguish competing resource requests.
       const prior = requests.get(turn);
-      if (prior && (prior.provider !== charged_by || prior.tag !== tag || prior.ref !== ref)) return false;
-      requests.set(turn, { provider: charged_by, tag, ref });
+      if (prior && (prior.tool === COMPUTE_TOOL || data.tool === COMPUTE_TOOL)
+        && (prior.tool !== data.tool || prior.charged_by !== charged_by || prior.tag !== tag || prior.ref !== ref)) return false;
+      requests.set(turn, data);
     }
     if (entry.kind !== RUNNER_RECORDS.turn || seen.has(turn)) continue;
     seen.add(turn);
     const request = requests.get(turn);
-    if (!request || data.givenBack || data.unsent) continue;
+    if (request?.tool !== COMPUTE_TOOL || data.givenBack || data.unsent) continue;
+    if (typeof request.tag !== "string" || typeof request.charged_by !== "string") return false;
     const cost = turnCostOf(data);
     if (cost.usd === null || cost.atMost) continue;
     // Only a booking without a ref can belong to the sole legacy interval.
-    const legacy = request.ref === undefined ? single.get(request.provider) : undefined;
+    const legacy = request.ref === undefined ? single.get(request.charged_by) : undefined;
     const stretch = legacy && legacy.endedAt !== null
       ? { computer: `compute:${legacy.provider}:${legacy.providerId}`, from: legacy.startedAt, to: legacy.endedAt }
       : typeof request.ref === "string" ? computeStretchOf(request.ref, request.tag) : undefined;
-    if (!stretch || !stretch.computer.startsWith(`compute:${request.provider}:`)) continue;
+    if (!stretch || !stretch.computer.startsWith(`compute:${request.charged_by}:`)) continue;
     const key = `${stretch.computer}\u0000${request.tag}`;
     const spans = windows.get(key) ?? [];
     spans.push(stretch);

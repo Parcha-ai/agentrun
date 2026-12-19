@@ -1046,7 +1046,8 @@ for (const split of [true, false]) test(`a matching bound assigns a host-only de
   assert.deepEqual(parts.exactBill, split ? undefined : { usd: 1.375, billable_usd: 0.375 });
 });
 
-for (const { name, workerMs, duration = 1_000, tags = [], firstRequest, learner = "measured", legacy, unknownMemory, free, short, expect } of [
+const memorySiblings = ["copy", "copy without vcpu", "provider", "ref", "tag", "no tag", "no provider", "lookup", "other session"];
+for (const { name, workerMs, duration = 1_000, tags = [], firstRequest, sibling, before, lookup, learner = "measured", legacy, unknownMemory, free, short, expect } of [
   { name: "learning only", expect: 0.25 },
   { name: "zero duration", workerMs: 0, duration: 0, expect: 0.25 },
   { name: "zero duration with unknown memory", workerMs: 0, duration: 0, unknownMemory: true },
@@ -1062,9 +1063,14 @@ for (const { name, workerMs, duration = 1_000, tags = [], firstRequest, learner 
   { name: "booking only", tags: ["vcpu", "memory"], learner: "booking only", expect: 0.375 },
   { name: "legacy worker", workerMs: 1_000, tags: ["vcpu", "memory"], legacy: true, learner: "none", expect: 0.375 },
   { name: "worker only", workerMs: 1_000, tags: ["vcpu", "memory"], learner: "none", expect: 0.375 },
+  { name: "lookup on another turn", workerMs: 1_000, tags: ["vcpu", "memory"], learner: "none", lookup: true, expect: 0.4375 },
   { name: "shared charge only", workerMs: 1_000, firstRequest: "vcpu", tags: ["memory"], learner: "booking only" },
   { name: "shared charge then vcpu", workerMs: 1_000, firstRequest: "vcpu", tags: ["memory", "vcpu"], learner: "booking only" },
   { name: "shared charge then memory", workerMs: 1_000, firstRequest: "memory", tags: ["vcpu", "memory"], learner: "booking only" },
+  ...memorySiblings.flatMap(sibling => [true, false].map(before => ({
+    name: `${sibling} ${before ? "before" : "after"} memory`, workerMs: 1_000, learner: "booking only", sibling, before,
+    tags: sibling === "copy without vcpu" ? ["memory"] : ["memory", "vcpu"], expect: sibling === "copy" ? 0.375 : undefined,
+  }))),
   { name: "worker plus learner booking", workerMs: 1_000, tags: ["vcpu", "memory"], learner: "booking only", expect: 0.375 },
   { name: "another computer's memory", workerMs: 1_000, tags: ["vcpu"], learner: "booking only" },
   { name: "another computer's charges", workerMs: 1_000, learner: "booking only" },
@@ -1075,7 +1081,7 @@ for (const { name, workerMs, duration = 1_000, tags = [], firstRequest, learner 
     ...(legacy ? {} : { ref: `compute:e2b:${box}:${tag}@${T0}-${T0 + (short && turn === 2 ? 999 : 1_000)}` }),
   });
   const learning = learner === "none" ? [] : [...charge(3, "learner", "vcpu"), ...charge(4, "learner", "memory")];
-  const extra = tags.length * 0.0625 + (learner === "none" ? 0 : 0.125);
+  const extra = tags.length * 0.0625 + (learner === "none" ? 0 : 0.125) + (lookup ? 0.0625 : 0);
   const { parts } = await retryBill(t, extra, async (store, claim) => {
     const measure = async (providerId, ms, memoryMb, provider = "e2b") => {
       await store.computerIntervals.opened({ runId: claim.runId, provider, providerId, kind: "sandbox",
@@ -1086,7 +1092,19 @@ for (const { name, workerMs, duration = 1_000, tags = [], firstRequest, learner 
     if (workerMs !== undefined) await measure("worker", workerMs, unknownMemory ? null : 1024, free ? "docker" : "e2b");
     if (learner === "measured") await measure("learner", 1_000, 1024);
     const records = tags.flatMap((tag, i) => charge(i + 1, "worker", tag));
+    if (lookup) records.push(...paid(5, "lookup", "tools", 0.0625));
     if (firstRequest) records.unshift(charge(1, "worker", firstRequest)[0]);
+    if (sibling) {
+      const [request] = charge(1, "worker", "memory");
+      if (sibling === "provider") request.data.charged_by = "other";
+      if (sibling === "ref") request.data.ref = charge(1, "other", "memory")[0].data.ref;
+      if (sibling === "tag") request.data.tag = "vcpu";
+      if (sibling === "no tag") delete request.data.tag;
+      if (sibling === "no provider") delete request.data.charged_by;
+      if (sibling === "lookup") request.data = paid(1, "lookup", "tools", 0.0625)[0].data;
+      if (sibling === "other session") { request.conversationId = 8; request.data.tag = "vcpu"; }
+      records.splice(before ? 0 : 1, 0, request);
+    }
     return records;
   }, learning);
   assert.deepEqual(parts.exactBill, expect === undefined ? undefined : { usd: 1 + expect, billable_usd: expect });
