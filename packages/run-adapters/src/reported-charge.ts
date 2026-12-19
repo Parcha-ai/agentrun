@@ -16,7 +16,8 @@ export type ChargeEvidence = { readonly listedUsd: number; readonly listedUnit: 
  *  so a report read on any claim or after a restart is priced the same. */
 export type ReceiptLimits = { limitUsd?: number; unitLimit?: number; secondUsd?: number; baseUsd?: number; leastSeconds?: number };
 /** `evidence` goes with a priced receipt's ceiling alone; `limits` with any receipt that names them. */
-export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number, evidence?: ChargeEvidence, limits?: ReceiptLimits) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
+export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number, evidence?: ChargeEvidence, limits?: ReceiptLimits) => number | undefined | Promise<number | undefined>,
+  options?: { acknowledge?(key: string, usd: number, signal?: AbortSignal): Promise<boolean> }) => Promise<number | undefined>;
 
 /** A receipt's evidence (ChargeEvidence) when it carries all three fields, each of its type; else none. */
 export const evidenceOf = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined): ChargeEvidence | undefined =>
@@ -67,6 +68,11 @@ export class PendingCharges {
   }
 }
 
+// A reader can fold before handing the records to booking. Only the actual fold
+// can vouch for a numeric turn on replay, never a bare amount on a receipt.
+const amended = new WeakSet<object>();
+export const wasAmended = (record: object) => amended.has(record);
+
 /** Fold the first valid amendment into the original unknown turn of this session, or,
  *  for a turn settled at a known charge with a priced receipt, the first one below that
  *  charge. No new request or turn, and no edits to the append-only journal. A folded
@@ -98,6 +104,7 @@ export function reportedTurns<T extends RecordLike>(records: readonly T[]): read
     folded.add(data.turn);
     const { overHoldUsd: _was, bookedUsd: _booked, awaitingCharge: { ceilingUsd: _done, ...receipt }, ...kept } = settled as typeof settled & { bookedUsd?: number; awaitingCharge: AwaitingCharge };
     out[at] = { ...original, data: { ...kept, usd: data.usd, awaitingCharge: receipt, ...(data.overHoldUsd ? { overHoldUsd: data.overHoldUsd } : {}) } };
+    amended.add(out[at]!);
   }
   return out;
 }

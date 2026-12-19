@@ -64,6 +64,15 @@ test('the step form starts with plain labels, proportional instructions and a cl
   for (const word of ['Advanced', 'SOP section', 'Thinking', 'Metadata', 'schemaId']) assert.ok(advanced.includes(word), word);
 });
 
+test('Path is only offered for file artifacts, without dropping a saved prose path', () => {
+  for (const type of ['markdown', 'report', 'pdf', '']) {
+    const artifact = { node: 'artifact', type, label: 'deliver', path: 'result.md' };
+    const html = render(views.NodeForm, { doc: { ...doc, root: artifact }, path: '/root' });
+    assert.equal(html.includes('result.md'), type === 'pdf', type);
+    assert.equal(artifact.path, 'result.md');
+  }
+});
+
 test('host labels replace defaults in the badge, fields, help, actions, advanced controls and run key', () => {
   const labels = Object.fromEntries(Object.keys(views.workflowLabels).map(key => [key, '@' + key]));
   const html = render(views.NodeForm, { doc, path, labels });
@@ -203,4 +212,31 @@ test('wrapping a step in a chain, map and route keeps the inner and outer insert
     delete globalThis.getComputedStyle;
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
   }
+});
+
+test('a named escalation owns a full card, branch, badge, condition and run status', async () => {
+  const gate = { node: 'escalate', label: 'Check item', when: { predicate: 'field_true', path: 'judge.question' } };
+  const graph = { nodes: [{ kind: 'chain', path: '/root' }, { kind: 'judge', label: 'judge', path: '/root/steps/0' },
+    { kind: 'escalate', label: gate.label, path }] };
+  const meta = views.metaOf({ root: { steps: [{ node: 'judge' }, gate] } }, graph);
+  const root = createRoot(host);
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    for (const [status, word] of [['not-run', 'Not run'], ['done', 'passed'], ['escalated', 'escalated']]) {
+      const marks = { meta, status: { [path]: status }, diff: { added: [path] } };
+      await act(() => root.render(h(views.WorkflowGraph, { graph, marks })));
+      const card = host.querySelector(`g.card[data-path="${path}"]`);
+      assert.ok(card.querySelector('.box'));
+      assert.ok(card.querySelector('.exit-wire'));
+      assert.ok(card.matches('.who-exit'));
+      assert.equal(card.querySelector('.label').textContent, gate.label);
+      assert.equal(card.querySelector('.state').textContent, word);
+      assert.match(card.textContent, /Stops when judge.question is true/);
+      assert.ok(card.querySelector('.tag'));
+    }
+  } finally {
+    await act(() => root.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+  assert.match(legend({ graph, marks: { meta }, labels: { escalate: 'Escalar' } }), /Escalar/);
 });

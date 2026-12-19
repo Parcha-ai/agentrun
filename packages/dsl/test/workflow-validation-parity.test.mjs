@@ -65,8 +65,14 @@ for (const [name, terminal] of [['without terminal', undefined], ['root-last rep
   });
 }
 
-test('a root-last file artifact is admitted', () => {
-  const result = validateWorkflow(doc([agent, artifact]));
+test('a file artifact needs a shell producer even without an input schema', async () => {
+  await refused('undeclared artifact', doc([agent, artifact]), result => {
+    assert.equal(result.issues[0].code, 'STATE_PATH_UNPRODUCED');
+    assert.equal(result.issues[0].path, '/root/steps/1');
+    assert.ok(result.errors[0].includes(artifact.path));
+  });
+  const shell = { node: 'call', label: 'render', via: 'shell', command: 'render', as: 'render', produces: [artifact.path], deadline_s: 5 };
+  const result = validateWorkflow(doc([shell, artifact]));
   assert.deepEqual(result, { ok: true });
   capture('root-last file artifact', result);
 });
@@ -169,4 +175,42 @@ test('nonexecuting validation invokes neither factory nor probe, including a chi
     delete Math.__validationFactory;
     delete Math.__validationProbe;
   }
+});
+
+test('a placeholder in a file artifact\'s path is refused, even when a produces entry spells the same template', async () => {
+  const templated = 'out/{name}.pdf';
+  const shell = { node: 'call', label: 'render', via: 'shell', command: 'render', as: 'render', produces: [templated], deadline_s: 5 };
+  for (const path of [templated, '{file}', '{file?}']) {
+    await refused(`templated artifact ${path}`, doc([shell, { ...artifact, path }]), result => {
+      assert.equal(result.issues[0].code, 'NODE_FIELD_INVALID');
+      assert.equal(result.issues[0].path, '/root/steps/1');
+      assert.ok(result.errors[0].includes(`"${path}"`) && result.errors[0].includes('placeholder'), result.errors[0]);
+    });
+  }
+  // A templated produces entry stays a shell call's own: the artifact names a fixed file that another entry declares.
+  const fixed = { ...shell, produces: [templated, artifact.path] };
+  const deps = { runNode: async () => ({}), runEffect: async () => ({ code: 0, stdout: '', stderr: '' }) };
+  assert.deepEqual(validateWorkflow(doc([fixed, artifact])), { ok: true });
+  assert.equal((await runWorkflow(doc([fixed, artifact]), { name: 'acme' }, deps)).state.artifact.path, artifact.path);
+});
+
+test('a path on a prose artifact warns at the original step without changing its output', async () => {
+  for (const type of ['markdown', 'report']) {
+    const workflow = doc([agent, { ...prose, type, path: 'result.md' }], { output: { schemaId: 'Any', path: 'answer' } });
+    const checked = validateWorkflow(workflow);
+    assert.equal(checked.ok, true);
+    assert.match(checked.warnings?.[0] ?? '', /^ARTIFACT_PROSE_PATH at \/root\/steps\/1: .*file/);
+    const result = await runWorkflow(workflow, {}, { runNode: async ({ kind }) => kind === 'report' ? { report_markdown: rendering } : { count: 1 } });
+    assert.deepEqual(result.output, { count: 1 });
+    assert.equal(result.state.report_markdown, rendering);
+  }
+});
+
+test('a file promised on another route is missing on this run', async () => {
+  const shell = { node: 'call', label: 'render', via: 'shell', command: 'render', as: 'render', produces: [artifact.path], deadline_s: 5 };
+  const choose = { node: 'route', label: 'choose', valuePath: 'mode', branches: { make: { body: shell }, skip: { body: agent } } };
+  const workflow = doc([choose, artifact]);
+  const deps = { runNode: async () => ({}), runEffect: async () => ({ code: 0, stdout: '', stderr: '' }) };
+  assert.equal((await runWorkflow(workflow, { mode: 'make' }, deps)).state.artifact.path, artifact.path);
+  await assert.rejects(runWorkflow(workflow, { mode: 'skip' }, deps), /out\/record.pdf/);
 });

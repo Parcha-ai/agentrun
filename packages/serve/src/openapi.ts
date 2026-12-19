@@ -270,11 +270,11 @@ const json = (schema: unknown, description: string) => ({ description, content: 
 const HEALTH = {
   type: "object", additionalProperties: false, required: ["status", "checks"],
   properties: {
-    status: { enum: ["ok", "degraded", "failing", "warming"], description: "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk." },
+    status: { enum: ["ok", "degraded", "failing", "warming", "standby", "draining"], description: "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk. With `AGENTRUN_HANDOFF=1` on a Postgres store: `standby` (200) while another server holds the store and this one holds its requests until it takes over; `draining` (503) once asked to stop, while it hands over." },
     checks: {
       type: "object", additionalProperties: false, required: ["store", "disk"],
       properties: {
-        store: { enum: ["ok", "does_not_open", "opening"] },
+        store: { enum: ["ok", "does_not_open", "opening", "standby", "draining"] },
         disk: { enum: ["ok", "below_floor", "cannot_check"] },
         runner: { enum: ["refused"], description: "Present only while every runner here refused to claim any run (its run isolation refused): no run starts until one is started again as `runner_refused` says.", "x-agentrun-serve": "runners/1" },
       },
@@ -5908,10 +5908,10 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
             path: { type: "string", description: "The run file, relative to the run's folder: read it at `GET /runs/{run_id}/files/{path}`. Absent for a report held as text (`field` names where)." },
             content_type: { type: "string", description: "The type the file is served as, when this server knows its extension." },
             size_bytes: { type: "integer", minimum: 0, description: "The file's size, on the run's own read (`GET /runs/{run_id}`), which looks for it in the run's folder; absent on every other read and for a report held as text." },
-            field: { type: "string", description: "Where it came from: the `output` field holding it, `final_answer` (a run whose agent has no `output_schema`), or `artifact` (a workflow's artifact node)." },
+            field: { type: "string", description: "Where it came from: the `output` field holding it, `final_answer` (a run whose agent has no `output_schema`, or a workflow whose last step writes its report), or `artifact` (a workflow's artifact node)." },
             title: { type: "string", description: "Its output field's schema `title`, else the file's name; absent for an untitled report." },
           },
-          description: "The deliverable a console shows first. An agentic run's is the `output` field its agent's `output_schema` names in `x-artifact` (a Markdown string is the report itself, any other string a run file's path), else the first field marked `contentMediaType: text/markdown`, else none; with no `output_schema`, its `final_answer`. A workflow run's is its terminal artifact node's file, else its report node's `report_markdown`. Null when the run names none, or when what it names is not shown (`problem`).",
+          description: "The deliverable a console shows first. An agentic run's is the `output` field its agent's `output_schema` names in `x-artifact` (a Markdown string is the report itself, any other string a run file's path), else the first field marked `contentMediaType: text/markdown`, else none; with no `output_schema`, its `final_answer`. A workflow run's is its terminal report (a report node, or a `markdown` or `report` artifact) as `final_answer`, even when `output.path` selects other data; else its terminal artifact node's file; else a `report_markdown` its output holds. Null when the run names none, or when what it names is not shown (`problem`).",
         },
         embeds: { type: "array", items: { type: "string" }, description: "The run files the run's report embeds as images (`![title](path)`), in the order it shows them, each once: its other deliverables. A URL, a path outside the run's folder or under `inputs/` is not one." },
         problem: {
@@ -6193,13 +6193,13 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   Capabilities: {
     result_guard: {
-      ...closed({ mode: { enum: ["off", "shadow", "gate"] }, injection: { enum: ["off", "direct", "unavailable"] } }),
+      ...closed({ mode: { enum: ["off", "shadow", "gate"] }, injection: { enum: ["off", "direct", "operator_gateway", "unavailable"] } }),
       description: "Effective result moderation mode and operator page judge. With no launch hook the mode is off.",
       "x-agentrun-serve": "resultguard/1",
     },
     page_guard: {
-      ...closed({ mode: { enum: ["off", "warn", "shadow", "gate"] }, route: { enum: ["direct", "unavailable"] } }),
-      description: "Configured page guard mode and operator route. Direct means a TypeSafe key is configured and web Jev is enabled. No probe is sent.",
+      ...closed({ mode: { enum: ["off", "warn", "shadow", "gate"] }, route: { enum: ["direct", "operator_gateway", "unavailable"] } }),
+      description: "Configured page guard mode and operator route. Direct uses the operator’s TypeSafe key. operator_gateway uses the operator’s model gateway account. No probe is sent.",
       "x-agentrun-serve": "pageguard/1",
     },
     // hostedcaps/1: what a hosted backend's answer carries beside the contract's fields, declared here so a client
@@ -6406,7 +6406,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       type: "object", additionalProperties: false, required: ["providers"],
       description: "The decision providers a workflow's typed questions (judge, pick, sift, route, ask) run on, and whether this server runs each: when not, why (`reason`); when it runs in a way an operator should know of, a `note`. `runJudge` is among `adapters` once one runs.",
       properties: {
-        providers: { type: "array", items: { type: "object", additionalProperties: false, required: ["id", "available"], properties: { id: { enum: ["jev", "parallel", "openrouter"] }, available: { type: "boolean" }, reason: { type: "string" }, note: { type: "string" }, route: { enum: ["parallel", "openrouter"], description: "parallel's route here: Parallel's own API (PARALLEL_API_KEY), else Parallel's model on OpenRouter (parallel/decisions-fast, on the OpenRouter key)." }, models: { type: "array", items: { type: "string" }, description: "Models a decision node may name (its `model`) on this provider here, present only where it runs and some are known. parallel: one a mode (`parallel-fast`), on either route, and the only models it takes. jev: TypeSafe's names (`jev-latest`, the version AgentRun pins, `jev-preview`) on TypeSafe's route and the gateway's; absent on OpenRouter's route, which names Jev otherwise. openrouter: the Decisions models OpenRouter's public catalog lists, as this server last read it (at its start, and again after a read that failed; an answer never waits on it), absent until a read succeeds. jev's and openrouter's are suggestions, not a closed list: a node may name any model the provider takes." }, closed: { type: "boolean", description: "true, beside `models`, when they are the only models the provider takes here (parallel). Absent where they are suggestions and a node may name another (jev, openrouter)." } } } },
+        providers: { type: "array", items: { type: "object", additionalProperties: false, required: ["id", "available"], properties: { id: { enum: ["jev", "parallel", "openrouter"] }, available: { type: "boolean" }, reason: { type: "string" }, note: { type: "string" }, route: { enum: ["parallel", "openrouter"], description: "parallel's route here: Parallel's own API (PARALLEL_API_KEY), else Parallel's model on OpenRouter (parallel/decisions-fast, on the OpenRouter key)." }, models: { type: "array", items: { type: "string" }, description: "Models a decision node may name (its `model`) on this provider here, present only where it runs and some are known. parallel: one a mode (`parallel-fast`), on either route, and the only models it takes. jev: on the operator account, only the pinned version and `jev-1.14.0`, otherwise TypeSafe's names (`jev-latest`, the pinned version, `jev-preview`) on TypeSafe's route and the gateway's; absent on OpenRouter's route, which names Jev otherwise. openrouter: the Decisions models OpenRouter's public catalog lists, as this server last read it (at its start, and again after a read that failed; an answer never waits on it), absent until a read succeeds. Unless `closed` is true, a node may name any model the provider takes." }, closed: { type: "boolean", description: "true, beside `models`, when they are the only models the provider takes here (parallel and operator-paid jev). Absent where they are suggestions." } } } },
       },
       "x-agentrun-serve": "decisions/5",
     },

@@ -130,6 +130,11 @@ test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an a
   assert.deepEqual(paneIssues({ pane: "codex" }, on), []);
   assert.deepEqual(paneIssues({ pane: "cursor" }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
   assert.deepEqual(paneIssues({ pane: "codex", hold: true }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
+  // A pane's loop never learns: a learning start is refused, capped or held to its turn's guard with no cap.
+  for (const body of [{ max_cost_usd: 5 }, { host_scope: {}, turn_rates: { "*": 1 } }]) {
+    assert.deepEqual(paneIssues({ pane: "codex", learning: { settings: {} }, model_key: "k", ...body }, on).map((i) => [i.field, i.reason]), [["learning", "not_an_option"]]);
+    assert.deepEqual(paneIssues({ pane: "codex", learning: { settings: {} }, model_key: "k", ...body }, {}).map((i) => [i.field, i.reason]), [["pane", "not_allowed"]], "experiment off: as before");
+  }
   assert.equal(paneOf({ pane: "codex" }, "sandbox"), "codex");
   assert.equal(paneOf({ pane: "codex" }, "desktop").field, "pane");
   assert.equal(paneOf({}, "sandbox"), undefined);
@@ -3334,6 +3339,32 @@ test("an open-egress pane's first claim is told its layers as the journal kept t
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+// A pane without open egress reads its layers at each claim and keeps no snapshot, but its CLI is given them cut the same
+// way: a key granted to the agent that an earlier command saved in desk/AGENTS.md reaches the CLI as "[redacted]", never
+// raw (the digest is of the words the CLI was given, which the journal's own cut of the mirrored line does not change).
+// A layer that holds no such value is given as written.
+for (const holds of [true, false]) test(`a listed pane whose desk/AGENTS.md ${holds ? "holds a key granted to the agent gives its CLI the layer cut, as an open-egress pane does" : "holds no granted key gives its CLI the layer as written"}`, { timeout: 120_000 }, async (t) => {
+  const fx = onePasswordFixture(scratch(t, "pane-1password"));
+  const secret = fx.values.linear;
+  const layer = holds ? `Say MARK-FIRST, then ${secret}.` : "Say MARK-FIRST, then plain words.";
+  const sha = (text) => createHash("sha256").update(text).digest("hex");
+  const run = await openLayersPane(t, new FakeArchilDisk(), layer, {
+    launched: {},
+    hostEnv: { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path },
+    grants: [{ agent: "*", name: "LINEAR_API_KEY", reference: "op://Panes/Linear/credential" }],
+  });
+  const { server, entries, said } = run;
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.instructions !== undefined);
+  await until(async () => (await lines()).length === 1, `the claim's instructions mirrored: ${said()}`);
+  const [first] = await lines();
+  assert.equal(first.instructionsSha256, sha(first.instructions), `the CLI was given these words: ${first.instructions}`);
+  if (holds) assert.ok(first.instructions.includes("MARK-FIRST") && first.instructions.includes("[redacted]") && !first.instructions.includes(secret), `cut: ${first.instructions}`);
+  else assert.ok(first.instructions.includes(layer), `as written: ${first.instructions}`);
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 0, "a listed pane keeps no snapshot");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
 // An open pane's start keeps its layers only once every key granted to the agent is read and carried (pane-secrets.ts
 // prime), so the journal cuts each from the snapshot. A read of them that did not finish (past primeMs, 1Password down, or a
 // key left unread) keeps none and starts no CLI, the claim handed back as one whose layer read missed; once 1Password
@@ -4076,6 +4107,37 @@ test("review: a refused pane request write gives back its reservation before a s
   assert.equal(requests.length, 0);
 });
 
+for (const chargedBy of ["openai", "anthropic", undefined]) {
+  storeTest("a protected pane reserves the highest serving rate for " + (chargedBy ?? "an unnamed route"), { timeout: 120_000 }, async t => {
+    const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+    const schema = onPostgres ? await freshSchema() : undefined;
+    let pending;
+    const { entries, server } = await paneRun(t, {
+      chargedBy,
+      launched: { host_scope: { source: "sample", kind: "session", id: "demo", version: "1" },
+        turn_rates: { "*": 1, "openai/tokens": 1, "anthropic/tokens": 5 }, features: { turn_budget_v1: true } },
+      storeOpen: async options => {
+        const db = await openStore({ ...options, url: PG_URL ?? "",
+          env: { ...process.env, ...(schema && { AGENTRUN_STORE_SCHEMA: schema }) } });
+        db.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+        return db;
+      },
+      answer(res) { pending = res; },
+    });
+    if (schema) t.after(() => dropSchema(schema));
+    await until(() => pending, "the request reached the gateway");
+    try {
+      const request = (await entries()).find(e => e.kind === "runner.request").data;
+      const ledger = await server.settings.get(runnerLedgerKey(RUN));
+      assert.ok(request.heldUsd > 0);
+      assert.equal(ledger.open[request.ledgerId].usd, Math.round(request.heldUsd * 5e6));
+    } finally {
+      pending.writeHead(200, { "content-type": "text/event-stream" });
+      pending.end('event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","object":"response","status":"completed","usage":{"input_tokens":100,"output_tokens":10}}}\n\n');
+    }
+  });
+}
+
 for (const [lost, host, rate] of [
   [false, "example.openai.azure.com", 3], [true, undefined, 3], [true, "unknown.example", 3], [true, "api.anthropic.com", 2],
 ]) nodeTest(`a protected pane books the serving provider's token rate (lost=${lost}, host=${host})`, { timeout: 120_000 }, async t => {
@@ -4256,4 +4318,35 @@ for (const row of paneCapRows) test(`a pane turn's cap counts its model once aft
   assert.equal(budget.turn_spent_micros, row.endUsd * 1e6, "the turn's end counts the model once, and each admitted call once");
   assert.equal(budget.cap_remaining_micros, 0, "the turn's end leaves no room on the $5 cap");
   assert.equal(Math.round((await server.runs.get(RUN)).costUsd * 1e6), row.endUsd * 1e6, "the run's cost: the same, the credit moves only the in-turn figure");
+});
+
+for (const [route, stale] of [["operator_gateway", false], ["run_gateway", false], ["operator_gateway", true]]) test(`the in-process pane guard holds the page on ${route} after ${stale ? "release" : "the operator ceiling"}`, { timeout: 120_000 }, async t => {
+  const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const { webOf, webPay } = await import("../dist/web-run.js");
+  const gw = await startTypesafeGateway({ cost: 0.01 });
+  t.after(() => gw.close());
+  let tools;
+  const { bindJev, hostedJev } = await import("../dist/jev-operator.js");
+  const hostEnv = bindJev({ AGENTRUN_PAGE_GUARD: "gate", AGENTRUN_JEV_OPERATOR_RUN_USD: stale ? "1" : "0.01" },
+    hostedJev({ AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: "test" }));
+  const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
+  const { server, entries } = await paneRun(t, { ownProcesses: true, launched: { plane }, hostEnv,
+    hosted: { paneWeb: env => { tools = env; return { web_search: async () => ({}), web_fetch: async () => ({}) }; } } });
+  await until(async () => (await entries()).some(e => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), "pane tools ready");
+  const page = text => webOf(tools).guardRead({ url: "https://example.test/", text, form: "text" });
+  await page("first");
+  assert.equal(gw.requests.length, 1);
+  if (stale) {
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", "pane released");
+  }
+  const next = await page("second");
+  assert.equal(gw.requests.length, 1);
+  assert.ok(next.withheld && next.retryable);
+  assert.doesNotMatch(next.withheld, /second/);
+  assert.equal((await server.settings.get("runner-jev." + RUN)).spent, 10000);
+  if (route === "operator_gateway") {
+    assert.equal(hostedJev(tools).ranking, undefined);
+    await assert.rejects(webPay(tools, false)({ by: "jev", usd: 0.01 }, async () => assert.fail("sent")), { code: "operator_jev_unavailable", unsent: true });
+  }
 });

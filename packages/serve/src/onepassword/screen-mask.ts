@@ -9,6 +9,9 @@
 //     next one to attach gets them;
 //   - `lineMask`: pi's RPC lines, from which a person's pi draws its screen (pi-attach.ts).
 //
+// `bytesHold` says whether a whole file holds a value in a form `byteMask` cuts, so a Codex pane's file read is refused
+// for the same forms (codex-secrets.ts).
+//
 // A stream comes in chunks, which may split a value. A stream mask remembers the head of a value a chunk ended on,
 // and masks its rest at the start of the next chunk. A head shorter than MIN_SECRET at a chunk's end is shown, as the
 // journal's own cut leaves one (redact.ts FRAGMENT_MIN), and the rest after it is masked. A terminal UI may also
@@ -17,10 +20,15 @@
 // masked, and never break a match.
 import { base64Needles, MIN_SECRET } from "../redact/secrets.js";
 
-type Forms = { exact: string[]; hex: string[] };
+/** The forms a value is looked for in. `raw`: as is and inside a JSON string (each as `encode` gives it), its base64 and
+ *  base64url, and the journal's base64 alignments for a value inside a longer blob, matched as the text stands. `seen`:
+ *  each of those as a person sees it (seenForm), matched in what a person sees of a stream or a file. `hex`: lowercase,
+ *  matched in the text with only ASCII A-F lowered, so byte indexes stay put. The stream masks and a whole file's check
+ *  (bytesHold) look for all of these; a whole line's mask (masked) looks for `raw` and `hex` as the text stands. */
+type Forms = { raw: string[]; seen: string[]; hex: string[] };
 
-/** Use the journal's base64 alignments for values in longer blobs. Match standalone encodings too, including
- *  their final partial sextet and padding. Only hex ignores case, and only ASCII so byte indexes stay put. */
+const NO_FORMS: Forms = { raw: [], seen: [], hex: [] };
+
 function formsOf(values: readonly string[], encode: (form: string) => string = (form) => form): Forms {
   const exact = new Set<string>();
   const hex: string[] = [];
@@ -35,7 +43,23 @@ function formsOf(values: readonly string[], encode: (form: string) => string = (
     for (const needle of base64Needles(bytes)) exact.add(needle);
     hex.push(bytes.toString("hex"));
   }
-  return { exact: [...exact], hex };
+  const raw = [...exact];
+  const seen = [...new Set(raw.map(seenForm))].filter((form) => form.length >= MIN_SECRET);
+  return { raw, seen, hex };
+}
+
+/** formsOf over `values` as they are at each call, each form as `encode` gives it, built again only when the values'
+ *  contents change: a mask is called for every chunk or line, and the values seldom change between two. */
+function streamForms(values: () => readonly string[], encode?: (form: string) => string): () => Forms {
+  let last: readonly string[] | undefined;
+  let forms = NO_FORMS;
+  return () => {
+    const given = values();
+    if (last && given.length === last.length && given.every((value, i) => value === last![i])) return forms;
+    last = [...given];
+    forms = formsOf(given, encode);
+    return forms;
+  };
 }
 
 const lowerHex = (text: string) => text.replace(/[A-F]/g, (c) => c.toLowerCase());
@@ -43,8 +67,8 @@ const lowerHex = (text: string) => text.replace(/[A-F]/g, (c) => c.toLowerCase()
 /** Where a stream's scan is between chunks: in an escape sequence or not, and just past a line break. */
 type Scan = { mode: "text" | "esc" | "esc1" | "csi" | "osc" | "oscEsc"; afterBreak: boolean };
 
-/** The characters of `chunk` a person sees, and the index of each in it. */
-function visible(chunk: string, scan: Scan): { text: string; at: number[] } {
+/** The characters of `chunk` a person sees, and the index of each in it (none kept with `keepAt` false). */
+function visible(chunk: string, scan: Scan, keepAt = true): { text: string; at: number[] } {
   let text = "";
   const at: number[] = [];
   for (let i = 0; i < chunk.length; i++) {
@@ -73,7 +97,7 @@ function visible(chunk: string, scan: Scan): { text: string; at: number[] } {
     else {
       scan.afterBreak = false;
       text += c;
-      at.push(i);
+      if (keepAt) at.push(i);
     }
   }
   return { text, at };
@@ -96,7 +120,7 @@ function wholes(text: string, forms: readonly string[], marks: Set<number>, at: 
 
 /** A form as a stream mask looks for it: what a person sees of it, so a value of many lines (a private key) is found
  *  as its output is, past its own line breaks and the spaces that start its lines. */
-const seenForm = (form: string) => visible(form, { mode: "text", afterBreak: false }).text;
+const seenForm = (form: string) => visible(form, { mode: "text", afterBreak: false }, false).text;
 
 /** Where a value a chunk ended in stands: its form, and how much of it came. */
 type Open = { form: string; at: number };
@@ -139,65 +163,48 @@ function matcher(): (text: string, forms: readonly string[]) => Set<number> {
 function formMatcher() {
   const exact = matcher();
   const hex = matcher();
-  return (text: string, forms: Forms) => {
-    const marks = exact(text, forms.exact);
-    for (const i of hex(lowerHex(text), forms.hex)) marks.add(i);
+  return (text: string, forms: readonly string[], hexForms: readonly string[]) => {
+    const marks = exact(text, forms);
+    for (const i of hex(lowerHex(text), hexForms)) marks.add(i);
     return marks;
-  };
-}
-
-/** A stream mask's forms: `raw` as the text stands, `seen` as a person sees them (seenForm). */
-type StreamForms = { raw: Forms; seen: Forms };
-
-/** formsOf over `values` as they are at each call, each form as `encode` gives it, built again only when the values'
- *  contents change: a mask is called for every chunk or line, and the values seldom change between two. */
-function streamForms(values: () => readonly string[], encode: (form: string) => string): () => StreamForms {
-  let last: readonly string[] | undefined;
-  let forms: StreamForms = { raw: { exact: [], hex: [] }, seen: { exact: [], hex: [] } };
-  return () => {
-    const given = values();
-    if (last && given.length === last.length && given.every((value, i) => value === last![i])) return forms;
-    last = [...given];
-    const raw = formsOf(given, encode);
-    forms = { raw, seen: { exact: [...new Set(raw.exact.map(seenForm))].filter((form) => form.length >= MIN_SECRET), hex: raw.hex } };
-    return forms;
   };
 }
 
 /** A stream mask over the forms `forms` gives: one per stream, chunk by chunk. Each chunk is matched twice: as a
  *  person sees it (a value a terminal UI coloured, wrapped or indented), and as it is (a value inside an escape
  *  sequence's payload, a link's URL, which a person does not see but the bytes still carry). */
-function chunks(forms: () => StreamForms): (chunk: string) => string {
+function chunks(forms: () => Forms): (chunk: string) => string {
   const scan: Scan = { mode: "text", afterBreak: false };
   let seenMatch = formMatcher();
   let rawMatch = formMatcher();
   return (chunk) => {
-    const { raw, seen } = forms();
+    const { raw, seen, hex } = forms();
     const { text, at } = visible(chunk, scan);
-    if (!raw.exact.length) {
+    if (!raw.length) {
       seenMatch = formMatcher();
       rawMatch = formMatcher();
       return chunk;
     }
     // A line break or other control character inside a value is never put as `*`: a value of many lines keeps its lines.
-    const marks = new Set([...rawMatch(chunk, raw)].filter((i) => chunk[i]! >= " " && chunk[i] !== "\x7f"));
-    for (const i of seenMatch(text, seen)) marks.add(at[i]!);
+    const marks = new Set([...rawMatch(chunk, raw, hex)].filter((i) => chunk[i]! >= " " && chunk[i] !== "\x7f"));
+    for (const i of seenMatch(text, seen, hex)) marks.add(at[i]!);
     return put(chunk, marks);
   };
 }
 
-const asIs = (form: string) => form;
-
 /** A terminal's output, as text, chunk by chunk. One per terminal. */
 export function streamMask(values: () => readonly string[]): (chunk: string) => string {
-  return chunks(streamForms(values, asIs));
+  return chunks(streamForms(values));
 }
+
+/** A form's UTF-8 bytes, one latin1 character each: latin1 is one character per byte, both ways, so no byte is lost or
+ *  changed. */
+const asBytes = (form: string) => Buffer.from(form, "utf8").toString("latin1");
 
 /** A command's output, as bytes, chunk by chunk: a value's UTF-8 bytes are each put as `*`. Bytes that are not text
  *  pass as they are. One per command. */
 export function byteMask(values: () => readonly string[]): (chunk: Buffer) => Buffer {
-  // latin1 is one character per byte, both ways: no byte is lost or changed.
-  const mask = chunks(streamForms(values, (form) => Buffer.from(form, "utf8").toString("latin1")));
+  const mask = chunks(streamForms(values, asBytes));
   return (chunk) => {
     const text = chunk.toString("latin1");
     const out = mask(text);
@@ -205,10 +212,23 @@ export function byteMask(values: () => readonly string[]): (chunk: Buffer) => Bu
   };
 }
 
+/** Whether `bytes`, read whole, hold a value in any form byteMask cuts from a command's output: the same forms
+ *  (formsOf), as the bytes stand and as a person sees them. */
+export function bytesHold(values: readonly string[], bytes: Buffer): boolean {
+  const { raw, seen, hex } = formsOf(values, asBytes);
+  if (!raw.length) return false;
+  const text = bytes.toString("latin1");
+  const lower = lowerHex(text);
+  if (raw.some((form) => text.includes(form)) || hex.some((form) => lower.includes(form))) return true;
+  const shown = visible(text, { mode: "text", afterBreak: false }, false).text;
+  const shownLower = lowerHex(shown);
+  return seen.some((form) => shown.includes(form)) || hex.some((form) => shownLower.includes(form));
+}
+
 /** `text` with each whole occurrence of each of `forms` put as `*`s. */
 function masked(text: string, forms: Forms): string {
   const marks = new Set<number>();
-  wholes(text, forms.exact, marks);
+  wholes(text, forms.raw, marks);
   wholes(lowerHex(text), forms.hex, marks);
   return put(text, marks);
 }
@@ -287,11 +307,11 @@ export function lineMask(values: () => readonly string[]): (line: string) => str
   // go through a stream mask of their own, from its start to its end; the block's end carries its whole content, which
   // the walk below masks as any string.
   // One set of forms for the line and its blocks, built again only when the values change.
-  const forms = streamForms(values, asIs);
+  const forms = streamForms(values);
   const blocks = new Map<string, (chunk: string) => string>();
   return (line) => {
-    const given = forms().raw;
-    if (!given.exact.length) return line;
+    const given = forms();
+    if (!given.raw.length) return line;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);

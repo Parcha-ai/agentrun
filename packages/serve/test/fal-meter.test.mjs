@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
-import { bookedIn } from "../dist/paid-calls.js";
+import { bookedIn, paidStep } from "../dist/paid-calls.js";
 import { falResults } from "../dist/fal-price.js";
 import { givingBackTwice } from "../dist/fal-batch.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
@@ -76,7 +76,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits } = {}) {
+async function setup(t, { server = "fal", booking, omitCallId, resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -142,8 +142,8 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
     resultGuard,
     run: runId,
     redact,
-    pin: { fal: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
-    credentials: { fal: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
+    pin: { [server]: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
+    credentials: { [server]: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
     work: () => work,
     commit: () => async (change) => change({ appendEntry: async (_conversation, value) => void root.push(value) }),
     capped: capUsd !== null,
@@ -168,10 +168,9 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
     } }),
   });
   let calls = 0;
-  const call = (tool, args, sending) => {
-    const callId = `c${(calls += 1)}`;
-    const send = () => gateway.call("fal", tool, args, { signal: new AbortController().signal, callId, sending });
-    return ledger ? bookedIn({ call: callId, paid }, send) : send();
+  const call = (tool, args, sending, callId = omitCallId ? undefined : `c${(calls += 1)}`) => {
+    const send = () => gateway.call(server, tool, args, { signal: new AbortController().signal, callId, sending });
+    return ledger ? bookedIn({ call: callId, paid: booking ?? paid }, send) : send();
   };
   const records = async () => store.read(cap.TOOL_SESSION);
   const turns = async () => (await records()).filter((r) => r.kind === "runner.turn" && !r.data.givenBack).map((r) => r.data.usd ?? null);
@@ -2706,4 +2705,1422 @@ for (const batch of [false, true]) test(`MCP, a claim change: a turbo-v2.5 ${bat
   assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 0, "no report");
   assert.deepEqual(next.asked.pricing, [], "no price read on the later claim");
   assert.deepEqual(lines, ["event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"]);
+});
+
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { journalSessions } from "../dist/runner/sessions.js";
+import { lostFalReceipt, protectedLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { usageJournalSample } from "../dist/run-usage.js";
+import { turnAdmission } from "../dist/runner/turn-limits.js";
+import { localWorkspace } from "../dist/workspace/index.js";
+import { falJob } from "../dist/fal-gateway.js";
+import { agentWithRevision, storeOn } from "./store-helpers.mjs";
+
+const audio = { audio_url: "https://media.example/sample.mp3" };
+const whisper = "fal-ai/whisper";
+const jobId = "5c0d2e3f-1a4b-4d6c-8e7f-8a9b0c1d2e3f";
+const runId = "run-1";
+async function protectedRun(t, maxCostUsd = 5) {
+  const { store, clock, dir, file } = await storeOn(t);
+  await agentWithRevision(store);
+  if (maxCostUsd === null) maxCostUsd = undefined;
+  const features = { turn_budget_v1: true, live_usage_v1: true };
+  const launch = { turnRates: { "*": 1 }, maxCostUsd, features };
+  const host_scope = { source: "example", kind: "session", id: "host", version: "001" };
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    input: {}, title: "Example", place: { mode: "runner" }, host_scope, turn_rates: launch.turnRates, features, ...(maxCostUsd !== undefined && { max_cost_usd: maxCostUsd }),
+  } });
+  const turnId = (await store.runs.launch(runId)).body.turn_id;
+  const usage = store.usageSnapshots;
+  const claim = await store.claim(runId, "runner", { leaseMs: 250 });
+  for (const [i, source] of ["journal", "gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const sample = { runId, turnId, claimEpoch: claim.epoch, source, revision: i + 1, observedThrough: new Date(clock.now).toISOString(), complete: true, lines: [] };
+    assert.equal(i < 3 ? await usage.recordSource({ ...sample, unmatched: [] }) : await usage.recordTimeSample(sample), "stored");
+  }
+  const open = async (owner, db = store) => {
+    const harness = await Harness.open(db.journal(owner), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
+    t.after(() => harness.close(ctx).catch(() => {}));
+    const sessions = journalSessions(harness, ctx, db);
+    const writer = await sessions.open(cap.TOOL_SESSION);
+    const policy = turnAdmission(launch, db, owner);
+    const local = cap.runCap({ ...policy, sessions, capUsd: () => maxCostUsd, servedBy: () => undefined,
+      modelOf: () => ({ id: "example", api: "anthropic-messages", chargedBy: "a", outputCeiling: 1000, price: { input: 1500, output: 1500, cacheRead: 0, cacheWrite: 0 } }) });
+    const child = await local.tools(writer);
+    const ledger = protectedLedger(db, owner, launch);
+    const paid = ledger.over(child);
+    const snapshot = async refresh => {
+      await writer.sync();
+      await ledger.flush(5000);
+      if (refresh) {
+        clock.now += 5;
+        assert.equal(await usage.recordSource(await usageJournalSample(db, runId, clock.now)), "stored");
+      }
+      const row = await db.settings.get(runnerLedgerKey(runId));
+      return { row, child: sessionSpendOf(await writer.read()).spentUsd };
+    };
+    return { sessions, writer, ledger, child, paid, snapshot, policy, local, harness };
+  };
+  return { store, dir, file, clock, claim, open, ...await open(claim) };
+}
+const another = (id, holdUsd) => ({ id, name: "next", basis: "estimate", chargedBy: "example", holdUsd });
+async function spend(paid, usd) {
+  const step = another("step-" + usd, usd);
+  await paid.admit(step);
+  await paid.settle(step.id, usd);
+}
+
+for (const route of ["direct", "gateway", "open MCP", "closed MCP", "estimate"]) {
+  for (const fresh of [false, true]) for (const cost of route === "estimate" ? [undefined] : [undefined, 4, 0]) {
+    test(`protected ${route} keeps room safe through collection (fresh=${fresh}, cost=${cost ?? "units"})`, async t => {
+      const estimate = route === "estimate";
+      const model = estimate ? "minimax/h3-max/lip-sync/image-to-video" : whisper;
+      const { paid, sessions, dir, snapshot } = await protectedRun(t, estimate ? 180 : 5);
+      const result = cost === undefined ? {} : { usage: { cost } };
+      let checked = false, sent = false, replay;
+      const second = async () => {
+        const pending = await snapshot(fresh);
+        assert.equal(pending.child, estimate ? 172.992 : 3);
+        checked = true;
+        try { await spend(paid, 1.5); sent = true; } catch (error) { assert.match(error.message, /cost of a fal job is still unknown/); }
+      };
+      if (route.endsWith("MCP")) {
+        const mcp = await setup(t, { booking: paid, runId, capUsd: 5,
+          pricing: () => asText({ prices: [{ endpoint_id: model, unit_price: 0.01, unit: "compute seconds", currency: "USD" }] }),
+          run: () => submittedReply(jobId, model), ends: () => waitedReply({ ...completedEntry(jobId, 0), endpoint_id: model,
+            ...(cost === undefined && { billable_units: 400 }), result: { text: "ok", ...result } }) });
+        const reply = await mcp.call("submit_job", { endpoint_id: model, input: audio });
+        assert.ok(!reply.isError, textOf(reply));
+        if (route === "closed MCP") await mcp.settleOpen();
+        await second();
+        replay = async () => {
+          const report = await mcp.call("wait_for_jobs", { request_ids: [jobId] });
+          const [job] = JSON.parse(textOf(report)).jobs;
+          assert.deepEqual([job.endpoint_id, job.request_id, job.status], [model, jobId, "completed"]);
+        };
+        await replay();
+      } else {
+        const json = (body, headers) => Response.json(body, { headers });
+        const fetch = async (url, init = {}) => {
+          const path = String(url);
+          if (path.includes("pricing")) return json({ prices: [{ endpoint_id: model, unit_price: estimate ? 0.05 : 0.01, unit: estimate ? "seconds" : "compute seconds", currency: "USD" }] });
+          if (init.method === "POST") return json({ request_id: jobId });
+          if (path.endsWith("/status")) {
+            if (!checked) await second();
+            return json({ status: "COMPLETED" });
+          }
+          assert.ok(path.includes(jobId));
+          return json({ text: "words", ...result }, cost === undefined ? { "x-fal-billable-units": "400" } : {});
+        };
+        const none = async () => ({ why: "none" });
+        const deps = { base: "https://queue.example", key: () => "fixture", wait: async () => {}, fetch, work: localWorkspace(dir),
+          models: [model], estimate, route: route === "gateway" ? "gateway" : "direct",
+          guard: { lookup: async () => { throw Error("no lookup"); }, fetchImpl: async () => new Response("", { status: 404 }) },
+          lengths: { sizeFor: none, ruleFor: none, worstFor: none } };
+        const call = async args => {
+          const answer = await bookedIn({ call: "job", paid }, () => falJob({ model, ...args }, deps));
+          assert.ok(answer.ok && answer.model === model, JSON.stringify(answer));
+        };
+        await call({ input: estimate ? { image_url: "https://v3b.fal.media/files/b/x/face.png", audio_url: "https://v3b.fal.media/files/b/x/voice.mp4", resolution: "1080P" } : audio });
+        replay = () => call({ request_id: jobId });
+      }
+      assert.equal(checked, true);
+      assert.equal(sent, estimate, "only the known, lowering-only estimate can admit another step");
+      const expected = estimate ? 174.492 : cost ?? 4;
+      const { row, child } = await snapshot(true);
+      assert.equal(child, expected);
+      assert.equal(row.settled, expected * 1e6);
+      if (estimate) return;
+      await replay();
+      assert.equal((await snapshot(true)).row.settled, row.settled);
+      await assert.rejects(spend(paid, 5 - expected + 0.000001));
+      await spend(paid, 5 - expected);
+      const end = await snapshot(true);
+      assert.equal(end.row.settled, 5000000);
+      assert.equal(end.child, 5);
+    });
+  }
+}
+
+const jobs = () => ({ requests: [
+  { index: 0, submission_key: "known-key", endpoint_id: whisper, input: audio },
+  { index: 1, endpoint_id: "fal-ai/ideogram/v3", input: { rendering_speed: "TURBO", prompt: "x" } },
+] });
+const acceptedBatch = () => asText({ results: [
+  { index: 0, endpoint_id: whisper, request_id: jobId, status: "submitted", submission_replayed: false },
+  { index: 1, status: "unknown" },
+] });
+
+for (const phase of ["neither", "runner", "both"]) for (const refresh of (onPostgres ? [false, true] : [false, true, "ended"])) {
+  test(`reclaim refuses further paid work across a split receipt write (${phase}, refresh=${refresh})`, async t => {
+    const old = await protectedRun(t);
+    const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+    const pause = async () => { await old.writer.sync(); paused.resolve(); await resume.promise; };
+    const booking = old.ledger.over({ ...old.child, rememberCharge: async (...args) => {
+      if (phase === "runner") await pause();
+      return old.child.rememberCharge(...args);
+    } });
+    const first = await setup(t, { booking, runId, capUsd: 5, run: async () => {
+      if (phase === "neither") await pause();
+      return acceptedBatch();
+    } });
+    const sent = first.call("submit_jobs", jobs());
+    try {
+      if (phase === "both") await sent;
+      else await Promise.race([paused.promise, sent.then(reply => assert.fail(textOf(reply)))]);
+      await old.snapshot(false);
+      old.clock.now += 251;
+      const owner = await old.store.claim(runId, "successor", { leaseMs: 60000 });
+      assert.ok(owner.epoch > old.claim.epoch);
+      resume.resolve();
+      await sent;
+      await old.ledger.flush(5000);
+      const { store } = await storeOn(t, { file: old.file, clock: old.clock, role: "runner" });
+      const next = await old.open(owner, store);
+      await next.ledger.spentUsd();
+      const { row } = await next.snapshot(refresh);
+      const records = await next.writer.read();
+      const [request] = records.filter(r => r.kind === "runner.request" && r.data.pendingEstimate);
+      const [turn] = records.filter(r => r.kind === "runner.turn" && r.data.turn === request.data.turn);
+      assert.equal(turn.data.usd, null);
+      assert.equal(!!turn.data.awaitingCharge, phase === "both");
+      assert.equal(row.charges[request.data.ledgerId].micros, 3000000);
+      assert.deepEqual(row.open, {});
+      assert.equal(Object.keys(row.awaiting ?? {}).length, phase === "neither" ? 0 : 1);
+      if (refresh === "ended") return await endedReceipt(t, old, owner, phase, store);
+      const ask = () => next.paid.admit(another("test", 0.5));
+      if (refresh === false) await headlessReceipt(t, next, phase);
+      await assert.rejects(ask());
+      const successor = await setup(t, { booking: next.paid, runId, capUsd: 5, run: () => assert.fail("resubmitted"),
+        ends: (args, tool) => {
+          if (tool === "get_submission") return asText({ request_id: jobId, status: "submitted", endpoint_id: whisper, submission_key: args.submission_key });
+          assert.deepEqual(args.request_ids, [jobId]);
+          return waitedReply({ ...completedEntry(jobId, 0), endpoint_id: whisper, result: { text: "ok", usage: { cost: 4 } } });
+        } });
+      const lookup = await successor.call("get_submission", { submission_key: "known-key" });
+      const learned = JSON.parse(textOf(lookup)).request_id;
+      assert.equal(learned, jobId);
+      for (let i = 0; i < 2; i++) {
+        const reply = await successor.call("wait_for_jobs", { request_ids: [learned] });
+        assert.equal(JSON.parse(textOf(reply)).jobs[0].request_id, jobId);
+        assert.equal((await next.snapshot(true)).row.settled, phase === "both" ? 4030000 : 3030000);
+      }
+      if (phase === "both") await spend(next.paid, 0.5);
+      else await assert.rejects(ask());
+    } finally { resume.resolve(); }
+  });
+}
+
+// A real recovered journal and HTTP follow-up. Supply both shapes of the
+// unavailable end sample explicitly so the two API branches are independent.
+async function endedReceipt(t, old, owner, phase, store) {
+  const { serve } = await import("./support.mjs");
+  await store.runs.update(owner, { state: "ended", summary: "Done." });
+  const before = await store.runs.get(runId);
+  await old.store.close();
+  const server = await serve(t, { data: old.dir, runner: false });
+  try {
+    const head = await store.usageSnapshots.head(runId);
+    const body = { content: "Continue.", expect_mode: "follow_up", expected_turn_id: head.turnId,
+      follow_up_after: before.epoch + "." + before.endedAt };
+    for (const gateway of [false, true]) {
+      const sample = { runId, claimEpoch: before.epoch, turnId: head.turnId, source: "journal", revision: (await store.usageSnapshots.head(runId)).sequence + 1,
+        observedThrough: "2100-01-01T00:00:00.000Z", complete: false, unmatched: [],
+        lines: [{ sourceLineId: "fal", turnId: head.turnId, meter: "tools", model: null, provider: "fal", charged_by: "fal",
+          unit: "call", basis: "unpriced", attempt: 1, billable: true, on_model_key: gateway, quantity: "1", providerMicros: null }] };
+      assert.equal(await store.usageSnapshots.recordSource(sample), "stored");
+      const prior = await store.usageSnapshots.head(runId);
+      for (const key of ["same", "same", "fresh"]) {
+        const response = await server.api("POST", "/runs/" + runId + "/messages", body, { "idempotency-key": key + gateway });
+        const error = response.body.error;
+        const lost = phase !== "both";
+        assert.equal(response.status, lost || gateway ? 409 : 503, JSON.stringify(response.body));
+        assert.equal(error.retryable, !lost && !gateway);
+        if (lost) {
+          assert.equal(error.code, "not_continuable");
+          assert.equal(error.details.reason, "fal_receipt_lost");
+          assert.equal(error.message, "This run ended before the cost of a fal job could be confirmed. Start a new run to continue.");
+          assert.equal(response.headers.get("retry-after"), null);
+          assert.deepEqual(error.next_action, { type: "request", method: "POST", path: "/agents/agent-1/runs", caller_supplies: ["input", "Idempotency-Key"] });
+        } else {
+          assert.match(error.message, gateway ? /wait for the cost/ : /Retry with the same key/);
+        }
+        assert.deepEqual(await store.runs.get(runId), before);
+        assert.deepEqual(await store.usageSnapshots.head(runId), prior);
+      }
+    }
+  } finally { await server.stop(); }
+}
+
+for (const pauseAt of ["send", "remember"]) test(`the first job blocks another send during ${pauseAt} and collection restores exact room`, async t => {
+  const run = await protectedRun(t);
+  const resume = Promise.withResolvers(), waiting = Promise.withResolvers();
+  const pause = async () => { waiting.resolve(); await resume.promise; };
+  const booking = run.ledger.over({ ...run.child, rememberCharge: async (...args) => {
+    if (pauseAt === "remember") await pause();
+    return run.child.rememberCharge(...args);
+  } });
+  const mcp = await setup(t, { booking, capUsd: 5, runId, run: async () => {
+    if (pauseAt === "send") await pause();
+    return submittedReply(jobId, whisper);
+  }, ends: () => waitedReply({ ...completedEntry(jobId, 0), endpoint_id: whisper, result: { usage: { cost: 4 } } }) });
+  const sent = mcp.call("submit_job", unknownJob);
+  try {
+    await Promise.race([waiting.promise, sent.then(reply => assert.fail(textOf(reply)))]);
+    const { row } = await run.snapshot(false);
+    const [step] = Object.values(row.open);
+    assert.equal(step.usd, 3000000);
+    assert.equal(!!step.receipt, pauseAt === "remember");
+    await assert.rejects(spend(run.paid, 1.5), /still unknown/);
+    const other = await setup(t, { booking, runId, capUsd: 5, run: () => assert.fail("batch escaped") });
+    await other.call("submit_jobs", jobs());
+    assert.equal(other.received("submit_jobs"), 0);
+    assert.deepEqual((await run.snapshot(false)).row, row);
+  } finally { resume.resolve(); }
+  assert.equal((await sent).isError ?? false, false);
+  await assert.rejects(spend(run.paid, 1.5), /still unknown/);
+  for (let i = 0; i < 2; i++) await mcp.call("wait_for_jobs", { request_ids: [jobId] });
+  const collected = await run.snapshot(true);
+  assert.equal(collected.row.settled, 4000000);
+  assert.equal(collected.child, 4);
+  await spend(run.paid, 1);
+  assert.equal((await run.snapshot(true)).row.settled, 5000000);
+});
+
+for (const server of ["fal", "images"]) for (const omitCallId of [true, false]) test(`only one batch owns its members and a confirmed duplicate settles just its own step (server=${server}, omitCallId=${omitCallId})`, async t => {
+  const run = await protectedRun(t, 20);
+  const pause = Promise.withResolvers(), resume = Promise.withResolvers();
+  const mcp = await setup(t, { server, booking: run.paid, omitCallId, runId, capUsd: 20, run: async ({ requests }) => {
+    assert.deepEqual(requests.map(j => j.index), [0, 1]);
+    pause.resolve();
+    await resume.promise;
+    return asText({ results: [1, 0].map(index => ({ index, endpoint_id: whisper, request_id: jobId,
+      status: "submitted", submission_replayed: index === 1 })) });
+  }, ends: () => waitedReply({ ...completedEntry(jobId, 0), endpoint_id: whisper, result: { usage: { cost: 4 } } }) });
+  const args = { requests: [0, 1].map(index => ({ ...unknownJob, index })) };
+  const sent = mcp.call("submit_jobs", args);
+  try {
+    await Promise.race([pause.promise, sent.then(reply => assert.fail(textOf(reply)))]);
+    const before = await run.snapshot(false);
+    assert.equal(Object.keys(before.row.open).length, 2);
+    const other = await setup(t, { server, booking: run.paid, omitCallId, runId, capUsd: 20 });
+    await other.call("submit_jobs", args);
+    assert.equal(other.received("submit_jobs"), 0);
+    await assert.rejects(spend(run.paid, 1), /still unknown/);
+    assert.deepEqual((await run.snapshot(false)).row, before.row);
+  } finally { resume.resolve(); }
+  await sent;
+  assert.equal(mcp.received("submit_jobs"), 1);
+  const turns = async () => (await run.writer.read()).filter(r => r.kind === "runner.turn" && !r.data.givenBack).map(r => r.data.usd);
+  assert.deepEqual(await turns(), [0]);
+  await assert.rejects(spend(run.paid, 1), /still unknown/);
+  for (let i = 0; i < 2; i++) {
+    await mcp.call("wait_for_jobs", { request_ids: [jobId] });
+    assert.deepEqual(await turns(), [0, 4]);
+    assert.equal((await run.snapshot(false)).row.settled, 4000000);
+  }
+});
+
+for (const server of ["fal", "images"]) test(`a keyless outcome keeps the priced member at its hold and the unpriced member unknown (${server})`, async t => {
+  const run = await protectedRun(t, 8);
+  const mcp = await setup(t, { server, booking: run.paid, runId, capUsd: 8,
+    run: () => asText({ results: [0, 1].map(index => ({ index, status: "unknown" })) }) });
+  await mcp.call("submit_jobs", { requests: [smallJob, unknownJob].map((job, index) => ({ ...job, index })) });
+  await mcp.settleOpen();
+  const turns = (await run.writer.read()).filter(r => r.kind === "runner.turn" && !r.data.givenBack);
+  assert.deepEqual(turns.map(r => r.data.usd), [0.03, null]);
+  assert.equal((await run.snapshot(false)).row.settled, 3030000);
+  await assert.rejects(spend(run.paid, 1));
+});
+
+// The competing writer changes only the journal. An unchanged runner row
+// alone cannot authorize the charge, even on the first take.
+import { client, onPostgres, postgresOnly, schemaOf } from "./store-target.mjs";
+import { until } from "./runner-support.mjs";
+
+for (const first of [false, true]) {
+  test(`a committed tail fences a reservation on a different handle (insert=${first})`, async t => {
+    const run = await protectedRun(t);
+    const { store: other } = await storeOn(t, { file: run.file, clock: run.clock, role: "runner" });
+    if (!first) await run.ledger.spentUsd();
+    const key = runnerLedgerKey(runId);
+    const was = await other.settings.get(key);
+    assert.equal(was === undefined, first);
+    const [journalNextSeq] = await other.runs.timelineActivity(runId);
+    const claim = { ...run.claim, journalNextSeq };
+    const save = at => first ? other.settings.putIfAbsent(key, { epoch: 1 }, undefined, at)
+      : other.settings.replaceIf(key, was, { ...was, settled: 1 }, at);
+    await run.writer.append([{ kind: "runner.pending", data: { turn: 2, awaitingCharge: { key: "late" } } }]);
+    await run.writer.sync();
+    await assert.rejects(save(claim), /journal changed/);
+    assert.deepEqual(await other.settings.get(key), was);
+    const [next] = await other.runs.timelineActivity(runId);
+    assert.ok(next > journalNextSeq);
+    assert.ok(await save({ ...claim, journalNextSeq: next }));
+  });
+
+  test(`a reservation waiting for journal serialization rechecks lease expiry (insert=${first})`, postgresOnly(), async t => {
+    const run = await protectedRun(t);
+    if (!first) await run.ledger.spentUsd();
+    const key = runnerLedgerKey(runId);
+    const before = await run.store.settings.get(key);
+    const [journalNextSeq] = await run.store.runs.timelineActivity(runId);
+    const claim = { ...run.claim, journalNextSeq };
+    const schema = schemaOf(run.file), blocker = await client(schema);
+    try {
+      await blocker.query("BEGIN");
+      const { rows: [{ pid }] } = await blocker.query("SELECT pg_backend_pid() AS pid, pg_advisory_xact_lock(hashtext($1), hashtext($2))", [schema, "journal:" + runId]);
+      const write = first ? run.store.settings.putIfAbsent(key, { epoch: 1 }, undefined, claim)
+        : run.store.settings.replaceIf(key, before, { ...before, settled: 1 }, claim);
+      write.catch(() => {});
+      await until(async () => (await blocker.query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", [pid])).rowCount, "admission waiting behind the journal key");
+      run.clock.now += 251;
+      await blocker.query("COMMIT");
+      await assert.rejects(write, error => error.constructor.name === "Fenced");
+      assert.deepEqual(await run.store.settings.get(key), before);
+    } finally { await blocker.end(); }
+  });
+}
+
+async function competingReceipt(run) {
+  await run.writer.append([
+    { kind: "runner.request", data: { turn: 100, paid: true, charged_by: "fal", ledgerId: "other", pendingEstimate: true } },
+    { kind: "runner.pending", data: { turn: 100, awaitingCharge: { key: "other" } } },
+  ]);
+  await run.writer.sync();
+}
+
+// Append through the real journal after a scan and before the settings CAS.
+// Count whole scans separately from reads of only the newly committed tail.
+function onAdmission(t, run, inject) {
+  const counts = { attempts: 0, scans: 0 };
+  const { settings } = run.store;
+  const replace = settings.replaceIf.bind(settings), read = run.store.readJournal.bind(run.store);
+  t.mock.method(run.store, "readJournal", (...args) => {
+    const journal = read(...args);
+    const scan = journal.scanConversations.bind(journal);
+    t.mock.method(journal, "scanConversations", (...a) => { counts.scans++; return scan(...a); });
+    return journal;
+  });
+  t.mock.method(settings, "replaceIf", async (...args) => {
+    if (args[3]?.journalNextSeq !== undefined) await inject(++counts.attempts);
+    return replace(...args);
+  });
+  return counts;
+}
+
+async function appendTail(run, kind = "mirror", data = {}) {
+  await run.writer.append([{ kind, data }]);
+  await run.writer.sync();
+}
+
+for (const priced of [false, true]) test(`a mirror tail permits one take without rescanning history (priced=${priced})`, async t => {
+  const run = await protectedRun(t);
+  if (priced) await pricedFirst(run.paid);
+  const counts = onAdmission(t, run, n => n <= 4 && appendTail(run));
+  let sent = 0;
+  const answer = await paidStep(run.ledger.over(), "step", { name: "next", holdUsd: 1, basis: "estimate", by: "example" },
+    async () => ++sent, () => 1);
+  assert.deepEqual(answer, { result: 1 });
+  assert.equal(sent, 1);
+  assert.deepEqual(counts, { attempts: 5, scans: 1 });
+  assert.equal((await run.snapshot(false)).row.settled, priced ? 1250000 : 1000000);
+});
+
+for (const cause of ["first receipt", "duplicate id", "second start", "second turn"]) {
+  test(`a competing journal tail forces a full check on a ${cause}`, async t => {
+    const run = await protectedRun(t);
+    if (cause !== "first receipt") await pricedFirst(run.paid);
+    const start = (await run.writer.read()).find(e => e.kind === "runner.request");
+    assert.equal(!!start, cause !== "first receipt");
+    const counts = onAdmission(t, run, async n => {
+      if (n !== 1) return;
+      if (!start) return competingReceipt(run);
+      if (cause === "duplicate id") return appendTail(run, "runner.request", { turn: 101, ledgerId: start.data.ledgerId });
+      return appendTail(run, cause === "second start" ? "runner.request" : "runner.turn", { turn: start.data.turn });
+    });
+    await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+    assert.deepEqual(counts, { attempts: 1, scans: 2 });
+    const after = await run.snapshot(false);
+    assert.deepEqual(after.row.open, {});
+    assert.equal(after.row.settled, start ? 250000 : 0);
+    await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+  });
+}
+
+for (const kind of ["runner.pending", "runner.charge"]) test(`a fal ${kind} tail rechecks the matching paid turn`, async t => {
+  const run = await protectedRun(t);
+  await pricedFirst(run.paid);
+  const { turn } = (await run.writer.read()).find(e => e.kind === "runner.request").data;
+  const counts = onAdmission(t, run, n => n === 1 && appendTail(run, kind, kind === "runner.pending"
+    ? { turn, awaitingCharge: { key: "priced" } } : { turn, key: "priced", usd: 0.1 }));
+  // A child-only correction no longer matches the original runner ceiling.
+  if (kind === "runner.charge") await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+  else await spend(run.ledger.over(), 1);
+  assert.deepEqual(counts, { attempts: kind === "runner.charge" ? 1 : 2, scans: 2 });
+});
+
+for (const fault of ["lost answer", "changed ledger", "expired claim"]) {
+  test(`an admission write is never retried after a failure (${fault})`, async t => {
+    const run = await protectedRun(t);
+    const { settings } = run.store;
+    const replace = settings.replaceIf.bind(settings);
+    let attempts = 0;
+    t.mock.method(settings, "replaceIf", async (key, before, next, claim) => {
+      if (claim?.journalNextSeq === undefined) return replace(key, before, next, claim);
+      attempts++;
+      if (fault === "expired claim") {
+        await appendTail(run);
+        run.clock.now += 251;
+      }
+      if (fault === "changed ledger") assert.ok(await replace(key, before, { ...before, settled: 9 }, run.claim));
+      const result = await replace(key, before, next, claim);
+      if (fault === "lost answer") throw new Error("The journal changed during admission.");
+      return result;
+    });
+    await assert.rejects(spend(run.ledger.over(), 1), /its booking could not be kept/);
+    assert.equal(attempts, 1);
+    const saved = await settings.get(runnerLedgerKey(runId));
+    assert.equal(Object.keys(saved.open).length, fault === "lost answer" ? 1 : 0);
+    assert.equal(saved.settled, fault === "changed ledger" ? 9 : 0);
+  });
+}
+
+test("a continuously moving journal tail refuses the fifth attempt without a hold", async t => {
+  const run = await protectedRun(t);
+  const counts = onAdmission(t, run, () => appendTail(run));
+  await assert.rejects(spend(run.ledger.over(), 1), { forGood: false, message: /Nothing was sent\.$/ });
+  assert.deepEqual(counts, { attempts: 5, scans: 1 });
+  const { row } = await run.snapshot(false);
+  assert.deepEqual(row.open, {});
+  assert.equal(row.settled, 0);
+});
+
+for (const conflict of [false, true]) test(`a binding tail never repeats child admission or strands a hold (settle throws=${conflict})`, async t => {
+  const run = await protectedRun(t);
+  let admitted = 0;
+  const paid = run.ledger.over({ ...run.child,
+    async admit(request) { admitted++; return run.child.admit(request); },
+    async settle(...args) {
+      if (conflict) throw new Error("child unavailable");
+      return run.child.settle(...args);
+    },
+  });
+  const counts = onAdmission(t, run, n => n === 2 && (conflict ? competingReceipt(run) : appendTail(run)));
+  let sent = 0;
+  const answer = await paidStep(paid, "step", { name: "first", holdUsd: 1, basis: "estimate", by: "fal" },
+    async () => ++sent, () => 1);
+  if (conflict) assert.match(answer.refused, /child unavailable/);
+  else assert.deepEqual(answer, { result: 1 });
+  assert.equal(sent, conflict ? 0 : 1);
+  assert.equal(admitted, 1);
+  assert.deepEqual(counts, conflict ? { attempts: 2, scans: 3 } : { attempts: 3, scans: 2 });
+  const { row } = await run.snapshot(false);
+  assert.deepEqual(row.open, {});
+  assert.equal(row.settled, conflict ? 0 : 1000000);
+});
+
+for (const failure of ["once", "twice", "lost reply", "expired"]) test(`a refused binding retries only the unsent child give-back (${failure})`, async t => {
+  const run = await protectedRun(t);
+  const writes = [];
+  const paid = run.ledger.over({ ...run.child, async settle(...args) {
+    writes.push(args);
+    if (writes.length === 1) {
+      if (failure === "lost reply") await run.child.settle(...args);
+      if (failure === "expired") run.clock.now += 251;
+      throw new Error("child unavailable");
+    }
+    if (failure === "twice") throw new Error("child unavailable");
+    return run.child.settle(...args);
+  } });
+  // Exhaust the binding fence with unrelated traffic, without leaving
+  // another receipt that would independently block the next admission.
+  const counts = onAdmission(t, run, n => n > 1 && n <= 6 && appendTail(run));
+  let sends = 0;
+  const result = await paidStep(paid, "step", { name: "first", holdUsd: 1, basis: "estimate", by: "fal" },
+    async () => ++sends, () => 1);
+  assert.equal(sends, 0);
+  assert.equal(counts.attempts, 6);
+  assert.ok(result.refused);
+  assert.deepEqual(writes[0].slice(1), [0, { givenBack: true }]);
+  if (failure === "expired") {
+    assert.equal(writes.length, 1);
+    assert.match(result.refused, /child unavailable/);
+    assert.equal(await run.store.runs.heldAt(runId), undefined);
+    return;
+  }
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[0], writes[1]);
+  const { row, child } = await run.snapshot(false);
+  assert.deepEqual(row.open, {});
+  assert.equal(row.settled, 0);
+  assert.equal(child, failure === "twice" ? 1 : 0);
+  if (failure !== "twice") {
+    if (failure === "once") assert.match(result.refused, /Nothing was sent/);
+    const turns = (await run.writer.read()).filter(e => e.kind === "runner.turn");
+    assert.deepEqual(turns.map(e => [e.data.usd, e.data.givenBack]), [[0, true]]);
+    await spend(run.paid, 1);
+    assert.equal((await run.snapshot(false)).row.settled, 1000000);
+  } else {
+    assert.match(result.refused, /child unavailable/);
+    await assert.rejects(spend(run.paid, 1), /still unknown/);
+  }
+});
+
+for (const before of [true, false]) test(`a receipt arriving between parent take and dispatch blocks the send (before child=${before})`, async t => {
+  const run = await protectedRun(t);
+  const booking = run.ledger.over({ ...run.child, admit: async request => {
+    if (before) await competingReceipt(run);
+    const result = await run.child.admit(request);
+    if (!before) await competingReceipt(run);
+    return result;
+  } });
+  await assert.rejects(spend(booking, 1), before ? /what the run has spent is unknown/ : /still unknown/);
+  const after = await run.snapshot(false);
+  assert.equal(after.row.settled, 0);
+  assert.deepEqual(after.row.open, {});
+  assert.equal(after.child, null);
+  if (before) return; // The child refused before opening its own step.
+  assert.equal((await run.writer.read()).find(e => e.kind === "runner.turn").data.givenBack, true);
+});
+
+for (const [prior, fail] of [[0, false], [2, false], [2, true]]) {
+  test(`a competitor after ${prior} batch members prevents every send (return failure=${fail})`, async t => {
+    const run = await protectedRun(t, 20);
+    const opened = [], returned = [];
+    const booking = { ...run.paid, admit: async request => {
+      if (!request.hold && opened.length === prior) await competingReceipt(run);
+      const result = await run.paid.admit(request);
+      if (!request.hold) opened.push(request.id);
+      return result;
+    }, settle: async (id, usd, options) => {
+      if (opened.includes(id)) {
+        assert.ok(options.givenBack);
+        returned.push(id);
+        if (fail && id === opened[0]) throw Error("write failed");
+      }
+      return run.paid.settle(id, usd, options);
+    } };
+    const mcp = await setup(t, { booking, runId, capUsd: 20 });
+    const reply = await mcp.call("submit_jobs", { requests: [0, 1, 2].map(index => ({ ...unknownJob, index })) });
+    assert.match(textOf(reply), /not sent|Nothing was sent/);
+    assert.equal(mcp.received("submit_jobs"), 0);
+    assert.equal(opened.length, prior);
+    assert.deepEqual(returned, fail ? [opened[0], ...opened] : opened);
+    const { row } = await run.snapshot(false);
+    assert.deepEqual(Object.keys(row.open), fail ? [opened[0]] : []);
+    assert.equal(row.settled, 0);
+    await assert.rejects(spend(run.paid, 1), /still unknown/);
+  });
+}
+
+async function headlessReceipt(t, next, phase) {
+  const { capRun, rootEntries, SONNET } = await import("./adapter-pi-cap-support.mjs");
+  const { closeOpenSessions } = await import("./conformance-pi-adapter.mjs");
+  const { turnPolicy } = await import("../dist/runner/turn-limits.js");
+  const before = await next.snapshot(false);
+  const { row, sent, store } = await capRun(t, {
+    script: [{ say: "never sent" }],
+    cap: turnPolicy({ features: { turn_budget_v1: true }, maxCostUsd: 5 }, {}),
+    runCap: { ...next.policy, modelOf: () => SONNET, capUsd: () => 5 },
+  });
+  t.after(closeOpenSessions);
+  assert.equal(sent.length, 0);
+  if (phase === "both") {
+    assert.equal(row.state, "parked", row.summary);
+    assert.match(row.summary, /usage refreshes/);
+  } else {
+    assert.equal(row.state, "failed", row.summary);
+    assert.equal(row.summary, "This run can’t confirm the cost of a fal job. Start a new run to continue.");
+    const [end] = await rootEntries(store, "agentrun.end");
+    assert.equal(end.cause, "platform");
+    assert.deepEqual(await rootEntries(store, "agentrun.budget"), []);
+  }
+  assert.deepEqual(await next.snapshot(false), before);
+}
+
+for (const capUsd of [10, null]) test(`a lost model answer alone leaves room but a collectible job still blocks it (cap=${capUsd})`, async t => {
+  const { modelPortFor } = await import("@parcha/agentrun-kernel");
+  const run = await protectedRun(t, capUsd);
+  const root = await run.sessions.open("root");
+  const port = await modelPortFor(root, { ...run.policy, key: "root", beforeRequest: run.local.before });
+  const ticket = await port.models.beforeRequest({ key: "root", label: "example", model: "example", turn: 1, maxTurns: null,
+    spentUsd: 0, inFlight: [], inputTokensMax: 1000, outputTokensAsked: 1000, outputTokensLeast: 1000 });
+  await port.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: null }, ticket, { end: "lost", label: "gateway_timeout" });
+  assert.equal((await run.snapshot(true)).row.settled, 3000000);
+  await spend(run.paid, 1.5);
+  assert.equal((await run.snapshot(false)).row.settled, 4500000);
+  const mcp = await setup(t, { booking: run.paid, runId, capUsd, run: () => submittedReply(jobId, whisper),
+    ends: () => waitedReply({ ...completedEntry(jobId, 0), endpoint_id: whisper, result: { usage: { cost: 4 } } }) });
+  const reply = await mcp.call("submit_job", unknownJob);
+  assert.ok(!reply.isError, textOf(reply));
+  await assert.rejects(spend(run.paid, 1), /still unknown/);
+  // Time already owed is booked, and the same ref can be delivered again.
+  const meter = run.ledger.over();
+  const owed = { ...another("owed", 0.25), owed: true, ref: "owed", tool: "compute" };
+  await assert.doesNotReject(meter.admit(owed));
+  await meter.settle(owed.id, 0.25);
+  assert.equal((await meter.admit(owed)).booked, true);
+  await mcp.call("wait_for_jobs", { request_ids: [jobId] });
+  assert.equal((await run.snapshot(true)).row.settled, 8750000);
+  await spend(run.paid, 1);
+  assert.equal((await run.snapshot(false)).row.settled, 9750000);
+});
+
+for (const live of [false, true]) test(`ordinary paid tools keep their existing pending policy (live=${live})`, async t => {
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, features: live ? { live_usage_v1: true } : {} } });
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const policy = turnAdmission({ features: live ? { live_usage_v1: true } : {} }, store, claim);
+  assert.equal(policy.turnBudget, undefined);
+  const sessions = memorySessionStore();
+  const tools = await cap.runCap({ ...policy, sessions, capUsd: () => 5, modelOf: () => undefined }).tools(await sessions.open(cap.TOOL_SESSION));
+  const ledger = runnerLedger(store, claim, 5);
+  const paid = ledger.over(tools);
+  await paid.admit({ ...another("job", 3), chargedBy: "fal", pending: true });
+  await paid.settle("job", null, { awaitingCharge: { key: "awaited", limitUsd: 3 } });
+  await spend(paid, 1.5);
+  assert.equal(await ledger.spentUsd(), 4.5);
+});
+
+for (const amount of [0, 4]) test(`a confirmed correction restores room after a lost reply (cost=${amount})`, async t => {
+  const run = await protectedRun(t);
+  await run.paid.admit({ ...another("job", 3), chargedBy: "fal" });
+  await run.paid.settle("job", null, { awaitingCharge: { key: "receipt" } });
+  const lost = run.ledger.over({ amend: async (...args) => {
+    await run.child.amend(...args);
+    throw Error("lost reply");
+  } });
+  await assert.rejects(lost.amend("receipt", () => amount), /lost reply/);
+  const { row } = await run.snapshot(false);
+  assert.equal(row.awaiting.receipt.reported, amount);
+  await assert.rejects(spend(run.paid, 1), /still unknown/);
+  await run.paid.amend("receipt", () => assert.fail("repriced"));
+  const confirmed = await run.snapshot(true);
+  assert.deepEqual(confirmed.row.awaiting, {});
+  assert.equal(confirmed.row.mismatches, undefined);
+  assert.equal(confirmed.row.settled, amount * 1e6);
+  await spend(run.paid, 5 - amount);
+  assert.equal((await run.snapshot(true)).row.settled, 5000000);
+});
+
+test("a fal reservation blocks an independent step even before the child records the request", async t => {
+  const run = await protectedRun(t);
+  let checked = false;
+  const booking = run.ledger.over({ ...run.child, admit: async request => {
+    const { row } = await run.snapshot(false);
+    assert.equal(Object.keys(row.open).length, 1);
+    await assert.rejects(spend(run.paid, 1), /still unknown/);
+    assert.deepEqual((await run.snapshot(false)).row, row);
+    checked = true;
+    return run.child.admit(request);
+  } });
+  await booking.admit({ ...another("first", 3), chargedBy: "fal" });
+  assert.equal(checked, true);
+  await booking.settle("first", 4);
+  await spend(run.paid, 1);
+});
+
+test("a missing key without a handoff never proves permanent receipt loss", async t => {
+  const run = await protectedRun(t);
+  await run.paid.admit({ ...another("live", 3), chargedBy: "fal", pending: true, pendingEstimate: true, tool: "fal.submit_jobs" });
+  await run.paid.settle("live", null);
+  const before = await run.snapshot(false);
+  const request = (await run.writer.read()).find(r => r.kind === "runner.request").data;
+  assert.equal(request.pendingEstimate, true);
+  assert.equal(before.row.charges[request.ledgerId].micros, 3000000);
+  await assert.rejects(spend(run.paid, 1), /still unknown/);
+  assert.deepEqual(await run.snapshot(false), before);
+});
+
+for (const closed of [true, false]) test(`a collected receipt survives handoff and a replay cannot spend it twice (closed=${closed})`, async t => {
+  const old = await protectedRun(t);
+  const first = await setup(t, { booking: old.paid, runId, capUsd: 5, run: () => submittedReply(jobId, whisper) });
+  const submitted = await first.call("submit_job", unknownJob);
+  assert.ok(!submitted.isError, textOf(submitted));
+  if (closed) await first.settleOpen();
+  await old.snapshot(false);
+  old.clock.now += 251;
+  const owner = await old.store.claim(runId, "new", { leaseMs: 60000 });
+  const { store } = await storeOn(t, { file: old.file, clock: old.clock, role: "runner" });
+  const next = await old.open(owner, store);
+  await assert.rejects(spend(next.paid, 1), /still unknown/);
+  const mcp = await setup(t, { booking: next.paid, runId, capUsd: 5, ends: () => waitedReply({
+    ...completedEntry(jobId, 0), endpoint_id: whisper, result: { text: "ok", usage: { cost: 4 } },
+  }) });
+  for (let i = 0; i < 2; i++) {
+    const reply = await mcp.call("wait_for_jobs", { request_ids: [jobId] });
+    assert.equal(JSON.parse(textOf(reply)).jobs[0].request_id, jobId);
+    const { row, child } = await next.snapshot(true);
+    assert.equal(row.settled, 4000000);
+    assert.equal(child, 4);
+  }
+  await spend(next.paid, 1);
+});
+
+test("a limit on an unresolved job is not a confirmed charge ceiling", async t => {
+  const run = await protectedRun(t);
+  await run.paid.admit({ ...another("job", 3), chargedBy: "fal" });
+  await run.paid.settle("job", null, { awaitingCharge: { key: "job", limitUsd: 3 } });
+  await assert.rejects(spend(run.paid, 1.5), /still unknown/);
+  await run.paid.amend("job", () => 4);
+  await spend(run.paid, 1);
+  assert.equal((await run.snapshot(true)).row.settled, 5000000);
+});
+
+test("a confirmed ceiling can be lowered once while independent work proceeds", async t => {
+  const run = await protectedRun(t);
+  await run.paid.admit({ ...another("priced", 3), chargedBy: "fal" });
+  await run.paid.settle("priced", 3, { awaitingCharge: { key: "priced", ceilingUsd: 3 } });
+  const { row } = await run.snapshot(false);
+  const id = row.awaiting.priced.ledgerId;
+  assert.ok(id);
+  assert.equal(row.charges[id].amendRate, undefined);
+  const turn = (await run.writer.read()).find(e => e.kind === "runner.turn");
+  assert.equal(turn.data.awaitingCharge.key, "priced");
+  assert.equal(turn.data.reservationId, undefined);
+  await spend(run.paid, 1);
+  await run.paid.amend("priced", () => 2);
+  await run.paid.amend("priced", () => assert.fail("priced twice"));
+  assert.equal((await run.snapshot(true)).row.settled, 3000000);
+  await spend(run.paid, 2);
+  assert.equal((await run.snapshot(true)).child, 5);
+});
+
+async function pricedFirst(paid) {
+  await paid.admit({ ...another("priced", 0.25), chargedBy: "fal" });
+  await paid.settle("priced", 0.25, { awaitingCharge: { key: "priced", ceilingUsd: 0.25 } });
+}
+
+test("a full kernel fal ceiling permits work before and after a synced lowering", async t => {
+  const run = await protectedRun(t);
+  await pricedFirst(run.child);
+  const original = await run.snapshot(false);
+  assert.equal(original.row.awaiting, undefined);
+  assert.equal(original.row.settled, 250000);
+  await spend(run.paid, 1);
+  assert.equal(await run.child.amend("priced", () => 0.1), 0.1);
+  await spend(run.paid, 2);
+  const after = await run.snapshot(true);
+  assert.equal(after.row.settled, 3100000);
+  assert.equal(after.child, 3.1);
+  assert.equal(after.row.charges[Object.keys(original.row.charges)[0]].corrected, true);
+});
+
+for (const state of ["original", "lowered", "wrong owner", "missing boundary", "ambiguous boundary", "missing attempt", "equal starts", "split start", "split end"]) {
+  test(`a kernel fal ceiling must belong to the original turn on both sides of a follow-up (${state})`, async t => {
+    const run = await protectedRun(t);
+    const { store } = run;
+    await pricedFirst(run.child);
+    const lowered = state === "lowered";
+    if (lowered) await run.child.amend("priced", () => 0.1);
+    const { child, row } = await run.snapshot(false);
+    await store.runs.update(run.claim, { state: "ended", summary: "Done.", costUsd: child });
+    const { epoch, endedAt } = await store.runs.get(runId);
+    await run.snapshot(true);
+    const answer = { status: 202, body: {} };
+    await store.runs.reopen(runId, { kind: "steer", body: { content: "Continue." } }, {
+      epoch, endedAt, receipt: { scope: "turn." + runId, key: "more", fingerprint: "more", lifetimeMs: null, answer },
+      turn: { expectedTurnId: row.turn.id, acknowledge: () => answer },
+    });
+    const owner = await store.claim(runId, "second", { leaseMs: 60000 });
+    const next = await run.open(owner);
+    const [a, b] = await store.usageSnapshots.turns(runId);
+    assert.equal(a.turnId, row.turn.id);
+    assert.equal(b.afterEpoch, run.claim.epoch);
+    // Supply damaged evidence only after a real turn transition. Even a
+    // booking that agrees with the current turn may have the wrong owner.
+    if (state === "wrong owner" || state === "split start") {
+      const changed = structuredClone(row);
+      changed.turn.id = b.turnId;
+      Object.values(changed.charges)[0].turnId = b.turnId;
+      await store.settings.replaceIf(runnerLedgerKey(runId), row, changed, owner);
+    }
+    if (state === "missing attempt") t.mock.method(store.runAttempts, "forRun", async () => []);
+    if (state === "missing boundary") t.mock.method(store.usageSnapshots, "turns", async () => [b]);
+    if (state === "ambiguous boundary") t.mock.method(store.usageSnapshots, "turns", async () => [{ ...a, turnId: "other" }, a, b]);
+    if (state === "equal starts") {
+      const [first, second] = await store.runAttempts.forRun(runId);
+      t.mock.method(store.runAttempts, "forRun", async () => [first, { ...second, journalFrom: first.journalFrom }]);
+    }
+    if (state.startsWith("split")) {
+      const [first, second] = await store.runAttempts.forRun(runId);
+      const { journalEntries } = await import("../dist/runner/journal-reader.js");
+      const entries = await journalEntries(store.readJournal(runId), ctx);
+      const end = entries.find(e => e.kind === "runner.turn");
+      t.mock.method(store.runAttempts, "forRun", async () => [first, { ...second, journalFrom: Number(end.id) }]);
+    }
+    if (state !== "original" && !lowered) {
+      await assert.rejects(spend(next.ledger.over(), 1), /still unknown/);
+      await assert.rejects(spend(next.paid, 1), /still unknown/);
+      assert.equal((await next.snapshot(false)).row.settled, 250000);
+      return;
+    }
+    await assert.doesNotReject(spend(next.paid, 1));
+    await assert.doesNotReject(spend(next.paid, 2));
+    const after = await next.snapshot(true);
+    assert.equal(after.row.turn.id, b.turnId);
+    assert.equal(after.row.turn.settled, 3000000);
+    assert.equal(after.row.settled, lowered ? 3100000 : 3250000);
+    assert.equal(after.child, lowered ? 3.1 : 3.25);
+  });
+}
+
+// Start from a durable kernel booking. Each fault breaks one link between the
+// paid request, its priced turn and the runner's original charge.
+for (const fault of ["none", "missing id", "wrong id", "unpriced", "empty key", "over hold", "missing hold",
+  "wrong ceiling", "zero", "missing charge", "other turn", "corrected", "inherited", "no rate", "wrong rate",
+  "under", "over", "same key", "same id", "used key", "missing id with receipt", "duplicate id", "duplicate turn", "second start"]) {
+  test(`kernel fal ceiling requires an exact original booking (fault=${fault})`, async t => {
+    const run = await protectedRun(t);
+    const turnId = (await run.store.usageSnapshots.head(runId)).turnId;
+    const usd = fault === "zero" ? 0 : 0.25;
+    const request = { turn: 1, paid: true, charged_by: "fal", ledgerId: "booking", heldUsd: 0.25 };
+    const turn = { turn: 1, usd, reservationId: "booking", awaitingCharge: { key: "receipt", ceilingUsd: usd } };
+    const charge = { turnId, micros: usd * 2000000, amendRate: 2 };
+    const row = { epoch: run.claim.epoch, settled: charge.micros, open: {}, turn: { id: turnId, settled: charge.micros }, charges: { booking: charge } };
+    const other = { turnId, ledgerId: "booking", ceilingUsd: usd, usd: charge.micros, rate: 2 };
+    switch (fault) {
+      case "missing id": delete turn.reservationId; break;
+      case "wrong id": turn.reservationId = "another"; break;
+      case "unpriced": turn.unpricedReservation = true; break;
+      case "empty key": turn.awaitingCharge.key = ""; break;
+      case "over hold": request.heldUsd = 0.2; break;
+      case "missing hold": delete request.heldUsd; break;
+      case "wrong ceiling": turn.awaitingCharge.ceilingUsd = 0.3; break;
+      case "missing charge": delete row.charges.booking; break;
+      case "other turn": charge.turnId = "other"; break;
+      case "corrected": charge.corrected = true; break;
+      case "inherited": charge.inherited = { meter: "tools", rate: 2 }; break;
+      case "no rate": delete charge.amendRate; charge.micros = 250000; break;
+      case "wrong rate": charge.amendRate = 1; break;
+      case "under": charge.micros--; break;
+      case "over": charge.micros++; break;
+      case "used key":
+        row.awaiting = { receipt: { ...other, ledgerId: "earlier" } };
+        await appendTail(run, "runner.request", { ...request, turn: 2, ledgerId: "earlier" });
+        await appendTail(run, "runner.turn", { turn: 2, usd, awaitingCharge: turn.awaitingCharge });
+        break;
+      case "missing id with receipt": delete turn.reservationId; row.awaiting = { receipt: other }; break;
+      case "same key": row.awaiting = { receipt: other }; break;
+      case "same id": row.awaiting = { another: other }; break;
+      case "duplicate id": await appendTail(run, "runner.request", { turn: 2, ledgerId: "booking" }); break;
+      case "duplicate turn": await appendTail(run, "runner.turn", turn); break;
+      case "second start": await appendTail(run, "runner.request", { turn: 1 }); break;
+    }
+    await appendTail(run, "runner.request", request);
+    await appendTail(run, "runner.turn", turn);
+    await run.store.settings.putIfAbsent(runnerLedgerKey(runId), row, undefined, run.claim);
+    const next = spend(run.ledger.over(), 1);
+    if (fault === "none") await assert.doesNotReject(next);
+    else await assert.rejects(next, /still unknown/);
+    assert.equal((await run.snapshot(false)).row.settled, row.settled + (fault === "none" ? 1000000 : 0));
+  });
+}
+
+test("a lowering-only ceiling alone permits work and leaves stale usage retryable", async t => {
+  const run = await protectedRun(t);
+  await pricedFirst(run.paid);
+  await spend(run.paid, 1);
+  await run.store.renew(run.claim, { leaseMs: 60000 });
+  run.clock.now += 16000;
+  assert.equal(await lostFalReceipt(run.store, runId), false);
+  await assert.rejects(run.policy.turnBudget(), { name: "UsageCutUnavailable" });
+});
+
+const singleTools = ["submit_jobs", "submit_job"];
+const losses = [["ceiling", "neither"], ["ceiling", "runner"], ["pending", "neither"],
+  ...singleTools.flatMap(tool => ["neither", "runner"].map(phase => ["ceiling", phase, tool]))];
+for (const [earlier, phase, single] of losses) for (const ended of (onPostgres ? [false] : [false, true])) {
+  test(`an earlier fal ${earlier} cannot hide a later lost batch member (${phase}, ended=${ended}, route=${single ?? "batch"})`, async t => {
+    const old = await protectedRun(t, 10);
+    if (earlier === "ceiling") await pricedFirst(old.paid);
+    const cut = Promise.withResolvers(), resume = Promise.withResolvers();
+    let saves = 0;
+    // Pause either before the runner remembers the key, or between its
+    // durable write and the child's write. The first sibling can still report.
+    const pauseBefore = side => ({ ...side, rememberCharge: async (...args) => {
+      if (++saves === (earlier === "ceiling" ? 1 : 2)) {
+        await old.writer.sync();
+        cut.resolve();
+        await resume.promise;
+      }
+      return side.rememberCharge(...args);
+    } });
+    const booking = phase === "runner" ? old.ledger.over(pauseBefore(old.child)) : pauseBefore(old.paid);
+    const requests = (single ? [0] : [0, 1]).map(index => ({ ...unknownJob, index }));
+    const mixed = earlier === "ceiling" && !single;
+    const mcp = await setup(t, { booking, runId, capUsd: 10, run: () => single === "submit_job" ? submittedReply(jobId, whisper) : mixed ? acceptedBatch() : asText({
+      results: requests.map(({ index }) => ({ index, endpoint_id: whisper, request_id: jobId.slice(0, -1) + index, status: "submitted", submission_replayed: false })),
+    }) });
+    const sent = mcp.call(single ?? "submit_jobs", single === "submit_job" ? unknownJob : mixed ? jobs() : { requests });
+    try {
+      await Promise.race([cut.promise, sent.then(reply => assert.fail(textOf(reply)))]);
+      old.clock.now += 251;
+      const owner = await old.store.claim(runId, "successor", { leaseMs: 60000 });
+      resume.resolve();
+      await sent;
+      const { store } = await storeOn(t, { file: old.file, clock: old.clock, role: "runner" });
+      const next = await old.open(owner, store);
+      await next.ledger.spentUsd();
+      const { row } = await next.snapshot(false);
+      assert.equal(Object.keys(row.awaiting).length, phase === "runner" ? 2 : 1);
+      assert.equal(row.awaiting.priced?.ceilingUsd, earlier === "ceiling" ? 0.25 : undefined);
+      assert.equal(row.settled, single ? 3250000 : mixed ? 3280000 : 6000000);
+      const records = await next.writer.read();
+      const turns = records.filter(e => e.kind === "runner.turn" && e.data.usd === null);
+      assert.deepEqual(turns.map(e => !!e.data.awaitingCharge), earlier === "ceiling" ? [false] : [true, false]);
+      const lost = records.find(r => r.kind === "runner.request" && r.data.turn === turns.at(-1).data.turn);
+      assert.equal(row.charges[lost.data.ledgerId].micros, 3000000);
+      assert.equal(Object.values(row.awaiting).some(r => r.ledgerId === lost.data.ledgerId), phase === "runner");
+      if (ended) return await endedReceipt(t, old, owner, phase, store);
+      old.clock.now += 16000;
+      await assert.rejects(next.policy.turnBudget(), { message: "This run can’t confirm the cost of a fal job. Start a new run to continue." });
+      await assert.rejects(spend(next.paid, 1), /Start a new run/);
+      assert.equal(lost.data.tool, single ? `fal.${single}.single` : "fal.submit_jobs");
+    } finally { resume.resolve(); }
+  });
+}
+
+for (const tool of singleTools) test(`an outstanding single ${tool} member stays collectible and only pauses paid work`, async t => {
+  const run = await protectedRun(t);
+  const mcp = await setup(t, { booking: run.paid, runId, capUsd: 5, run: () => tool === "submit_job" ? submittedReply(jobId, whisper) : asText({ results: [
+    { index: 0, endpoint_id: whisper, request_id: jobId, status: "submitted", submission_replayed: false },
+  ] }), ends: () => waitedReply({ ...completedEntry(jobId, 0), endpoint_id: whisper, result: { usage: { cost: 4 } } }) });
+  const reply = await mcp.call(tool, tool === "submit_job" ? unknownJob : { requests: [{ ...unknownJob, index: 0 }] });
+  assert.ok(!reply.isError, textOf(reply));
+  await mcp.settleOpen();
+  await assert.rejects(spend(run.paid, 1), /still unknown/);
+  assert.equal(await lostFalReceipt(run.store, runId), false);
+  await mcp.call("wait_for_jobs", { request_ids: [jobId] });
+  assert.equal((await run.snapshot(true)).row.settled, 4000000);
+  await spend(run.paid, 1);
+});
+
+for (const tool of singleTools) for (const closed of [false, true]) for (const fresh of [false, true]) {
+  test(`a fal meter under another server name protects ${tool} (closed=${closed}, fresh=${fresh})`, async t => {
+    const run = await protectedRun(t);
+    const mcp = await setup(t, { server: "images", booking: run.paid, runId, capUsd: 5,
+      run: () => tool === "submit_job" ? submittedReply(jobId, whisper) : asText({ results: [
+        { index: 0, endpoint_id: whisper, request_id: jobId, status: "submitted" },
+      ] }), ends: () => waitedReply({ ...completedEntry(jobId, 0), endpoint_id: whisper, result: { usage: { cost: 4 } } }) });
+    const reply = await mcp.call(tool, tool === "submit_job" ? unknownJob : { requests: [{ ...unknownJob, index: 0 }] });
+    assert.ok(!reply.isError, textOf(reply));
+    if (closed) await mcp.settleOpen();
+    const before = await run.snapshot(fresh);
+    assert.equal(before.child, 3);
+    if (!closed && fresh) await assert.rejects(run.policy.turnBudget(), /no usable usage cut/);
+    await assert.rejects(spend(run.paid, 1.5), /still unknown/);
+    if (!closed) assert.equal(Object.values(before.row.open)[0].fal, true);
+    const request = (await run.writer.read()).find(e => e.kind === "runner.request").data;
+    assert.equal(request.charged_by, "images");
+    assert.equal(request.tool, `fal.${tool}.single`);
+    assert.equal((await run.snapshot(false)).child, 3);
+    for (let i = 0; i < 2; i++) {
+      await mcp.call("wait_for_jobs", { request_ids: [jobId] });
+      const end = await run.snapshot(true);
+      assert.equal(end.child, 4);
+      assert.equal(end.row.settled, 4000000);
+    }
+    await spend(run.paid, 1);
+  });
+}
+
+test("a submitted job id on a different MCP server cannot clear the original receipt", async t => {
+  const run = await protectedRun(t);
+  const settings = { booking: run.paid, runId, capUsd: 5, run: () => submittedReply(jobId, whisper),
+    ends: () => waitedReply({ ...completedEntry(jobId, 0), endpoint_id: whisper, result: { usage: { cost: 4 } } }) };
+  const first = await setup(t, { ...settings, server: "images" });
+  const other = await setup(t, { ...settings, server: "video" });
+  await first.call("submit_job", unknownJob);
+  await first.settleOpen();
+  await other.call("wait_for_jobs", { request_ids: [jobId] });
+  assert.equal((await run.snapshot(false)).child, 3);
+  await assert.rejects(spend(run.paid, 1.5), /still unknown/);
+  await first.call("wait_for_jobs", { request_ids: [jobId] });
+  assert.equal((await run.snapshot(false)).child, 4);
+});
+
+test("a fixed-price namesake without the fal meter has no submit marker", async t => {
+  const run = await protectedRun(t);
+  const other = await setup(t, { server: "images", entry: { prices: { submit_job: 1 } }, booking: run.paid, runId,
+    run: () => submittedReply(jobId, whisper) });
+  const reply = await other.call("submit_job", unknownJob);
+  assert.ok(!reply.isError, textOf(reply));
+  const request = (await run.writer.read()).find(e => e.kind === "runner.request").data;
+  assert.equal(request.tool, undefined);
+  await spend(run.paid, 1);
+  assert.equal((await run.snapshot(false)).child, 2);
+});
+
+test("a fal submit marker fences a new request even without a ledger id", async t => {
+  const run = await protectedRun(t);
+  const counts = onAdmission(t, run, n => n === 1 && appendTail(run, "runner.request",
+    { paid: true, turn: 44, tool: "fal.submit_jobs.single", charged_by: "images", pending: true }));
+  await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+  assert.deepEqual(counts, { attempts: 1, scans: 2 });
+});
+
+test("an old unmarked server alias supplies no evidence that the pending request belongs to fal", async t => {
+  const run = await protectedRun(t);
+  await appendTail(run, "runner.request", { paid: true, turn: 44, charged_by: "images", pending: true,
+    model: "paid:mcp:images/submit_job", ledgerId: "other" });
+  await spend(run.ledger.over(), 1);
+});
+
+for (const server of ["fal", "images"]) for (const tool of singleTools) for (const n of [1, 2]) test(`a single ${server} ${tool} counts separately from a second call sharing its id (jobs=${n})`, async t => {
+  const run = await setup(t, { server, run: args => args.requests ? submittedBatch(args) : submittedReply(jobId, smallJob.endpoint_id) });
+  for (const length of [1, n]) {
+    const requests = Array.from({ length }, (_, index) => ({ ...smallJob, index }));
+    const reply = length === 1 && tool === "submit_job" ? await run.call(tool, smallJob, undefined, "c1")
+      : await run.call("submit_jobs", { requests }, undefined, "c1");
+    assert.ok(!reply.isError, textOf(reply));
+    await run.settleOpen();
+  }
+  const calls = (await run.records()).filter(e => e.kind === "runner.request" && !e.data.hold);
+  assert.deepEqual(calls.map(e => e.data.call), Array(n + 1).fill("c1"));
+  assert.deepEqual(calls.map(e => e.data.charged_by), Array(n + 1).fill(server));
+  const line = await batchUsage(run);
+  assert.equal(line.quantity, 2);
+  assert.equal(line.usd, n === 1 ? 0.06 : 0.09);
+  assert.equal(run.spent(), line.usd);
+  const { withPaidCosts } = await import("../dist/store-reads/journal.js");
+  const { timelineOf } = await import("../dist/timeline/index.js");
+  const journal = await journalOf(run);
+  assert.equal(costWordsOf([bookedSpend(journal, "paid")]).usd, line.usd);
+  const projected = withPaidCosts(journal);
+  const single = `mcp:${server}/${tool}`;
+  const names = n === 1 ? [single, single] : [single, "fal.submit_jobs", "fal.submit_jobs"];
+  assert.deepEqual(journal.filter(e => e.kind === "runner.request" && !e.data.hold).map(e => e.data.tool),
+    names.map(name => name === single ? `fal.${tool}.single` : name));
+  assert.deepEqual(projected.filter(e => e.kind === "agentrun.tool_cost").map(e => e.data),
+    names.map(tool => ({ tool, charged_by: server, call: "c1", usd: 0.03 })));
+  const rows = timelineOf(projected).filter(row => row.kind === "phase" && row.usage);
+  assert.deepEqual(rows.map(row => [row.tool_name, row.tool_use_id, row.usage.usd, row.summary]),
+    names.map(name => [name, "c1", 0.03, `Tool cost: ${server} charged $0.0300 for ${name}`]));
+});
+
+// A successful append can lose its reply. Only the journal write retries.
+for (const mode of ["ack", "lost ack", "retry on next page", "conflict on next page"]) {
+  test(`fal turn replay admits exactly the remaining dollar after a priced send (${mode})`, async t => {
+    const run = await protectedRun(t, 2);
+    const fee = { name: "priced", by: "fal", holdUsd: 1, basis: "estimate" };
+    const page = mode.endsWith("next page");
+    const append = run.writer.append.bind(run.writer);
+    let replies = 0, sends = 0;
+    t.mock.method(run.writer, "append", async records => {
+      if (!records.some(e => e.kind === "runner.turn")) return append(records);
+      if (++replies === 1 && page) {
+        const count = (await run.writer.read()).length + records.length;
+        await append(Array.from({ length: 500 - count }, () => ({ kind: "mirror", data: {} })));
+      }
+      await append(records.map(e => e.kind === "runner.turn" && replies === 2 && mode.startsWith("conflict")
+        ? { ...e, data: { ...e.data, usd: 0 } } : e));
+      if (replies === 1 && mode !== "ack") throw new Error("append committed but reply lost");
+    });
+    assert.deepEqual(await paidStep(run.paid, "job", fee, async () => ++sends, () => 1), { result: 1 });
+    const before = await run.snapshot(false);
+    assert.equal(before.row.settled, 1000000);
+    assert.equal(before.child, 1);
+    const records = await run.writer.read();
+    const turns = records.filter(e => e.kind === "runner.turn");
+    assert.deepEqual(turns.map(e => e.data.turn), mode === "ack" ? [1] : [1, 1]);
+    if (page) assert.deepEqual(turns.map(e => records.indexOf(e)), [499, 500]);
+    const next = await paidStep(run.paid, "next", { ...fee, by: "example" }, async () => ++sends, () => 1);
+    if (mode.startsWith("conflict")) {
+      assert.match(next.refused, /still unknown/);
+      assert.equal(sends, 1);
+      assert.deepEqual(await run.snapshot(false), before);
+    } else {
+      assert.deepEqual(next, { result: 2 });
+      assert.equal(sends, 2);
+      const after = await run.snapshot(false);
+      assert.equal(after.row.settled, 2000000);
+      assert.equal(after.child, 2);
+    }
+  });
+}
+
+const falStart = { kind: "runner.request", data: { turn: 1, paid: true, charged_by: "fal", ledgerId: "original" } };
+const rawTurn = data => ({ kind: "runner.turn", data: { turn: 1, usd: 1, ...data } });
+const padNote = ch => "a".repeat(5000) + ch + "a".repeat(5000);
+
+for (const [name, first, last, fits = false] of [
+  ["root timestamp", { at: 1 }, { at: 2 }, true],
+  ["object field order", { future: { a: 1, b: 2 } }, { future: { b: 2, a: 1 } }, true],
+  ["nested timestamp", { evidence: { at: 1 } }, { evidence: { at: 2 } }],
+  ["receipt", { awaitingCharge: { key: "a" } }, { awaitingCharge: { key: "b" } }],
+  ["null versus zero", { usd: 0 }, { usd: null }],
+  ["identical give-back", { usd: 0, givenBack: true }, { usd: 0, givenBack: true }, true],
+  ["missing give-back", { usd: 0, givenBack: true }, { usd: 0 }],
+  ["absent versus null", {}, { unknown: null }],
+  ["provider order", { providerIds: ["p", "q"] }, { providerIds: ["q", "p"] }],
+  ["long field", { note: padNote("x") }, { note: padNote("y") }],
+]) test(`fal turn replay compares every raw copy including the third (${name})`, async t => {
+  const run = await protectedRun(t);
+  await run.writer.append([falStart, rawTurn(first), rawTurn(first), rawTurn(last)]);
+  const take = spend(run.ledger.over(), 1);
+  if (fits) await assert.doesNotReject(take);
+  else await assert.rejects(take, /still unknown/);
+});
+
+for (const mode of ["between", "after", "equal only after fold", "unreported"]) {
+  test(`fal turn replay compares before applying a charge (${mode})`, async t => {
+    const run = await protectedRun(t);
+    const original = rawTurn({ usd: null, awaitingCharge: { key: "job" } });
+    const charge = { kind: "runner.charge", data: { turn: 1, key: "job", usd: 1 } };
+    const retry = mode === "equal only after fold" ? rawTurn({ awaitingCharge: { key: "job" } }) : original;
+    await run.writer.append([falStart, original, ...(mode === "between" || retry !== original ? [charge] : []), retry,
+      ...(mode === "after" ? [charge] : [])]);
+    const take = spend(run.ledger.over(), 1);
+    if (mode === "after" || mode === "between") await assert.doesNotReject(take);
+    else await assert.rejects(take, /still unknown/);
+  });
+}
+
+for (const scope of ["one conversation", "different conversations"]) {
+  test(`fal turn replay keeps two real obligations in ${scope}`, async t => {
+    const run = await protectedRun(t, 3);
+    t.mock.timers.enable({ apis: ["Date"], now: run.clock.now });
+    const book = async (paid, id) => {
+      await paid.admit({ ...another(id, 1), call: "same", chargedBy: "fal" });
+      await paid.settle(id, 1);
+    };
+    await book(run.paid, "first");
+    const writer = scope === "one conversation" ? run.writer : await run.sessions.open("other");
+    const paid = writer === run.writer ? run.paid : run.ledger.over(await run.local.tools(writer));
+    await book(paid, "second");
+    const writers = [...new Set([run.writer, writer])];
+    let total = 0;
+    for (const w of writers) {
+      const records = await w.read();
+      total += sessionSpendOf(records).spentUsd;
+      const turns = records.filter(e => e.kind === "runner.turn");
+      assert.deepEqual(turns.map(e => e.data.turn), writers.length === 1 ? [1, 2] : [1]);
+      await w.append(turns);
+    }
+    const view = await receiptView(run);
+    const turns = view.entries.filter(e => e.kind === "runner.turn");
+    assert.equal(turns.length, 2);
+    assert.deepEqual(turns[1].data, { ...turns[0].data, turn: writers.length === 1 ? 2 : 1 });
+    const { row } = await run.snapshot(false);
+    assert.equal(total, 2);
+    assert.equal(row.settled, 2000000);
+    assert.equal(Object.keys(row.charges).length, 2);
+    await assert.doesNotReject(spend(run.paid, 1));
+    assert.equal((await run.snapshot(false)).row.settled, 3000000);
+    await assert.rejects(spend(run.paid, 0.01), /cap|limit|budget/i);
+  });
+}
+
+for (const mode of ["second start", "another conversation", "late start", "no id", "no owner", "later writer", "later reader"]) {
+  test(`fal turn replay needs a unique start and its original writer (${mode})`, async t => {
+    const run = await protectedRun(t);
+    const start = mode === "no id" ? { ...falStart, data: { turn: 1, paid: true, charged_by: "fal" } } : falStart;
+    await run.writer.append([start, rawTurn()]);
+    if (mode === "second start") await appendTail(run, "runner.request", { turn: 1, ledgerId: "other" });
+    if (mode === "another conversation") {
+      const other = await run.sessions.open("other");
+      await other.append([{ kind: "runner.request", data: { turn: 2, ledgerId: "original" } }]);
+    }
+    if (mode === "no owner") t.mock.method(run.store.runAttempts, "forRun", async () => []);
+    if (mode !== "later writer") await appendTail(run, "runner.turn", rawTurn().data);
+    if (mode === "late start") {
+      await run.writer.append(Array.from({ length: 500 }, () => ({ kind: "mirror", data: {} })));
+      await appendTail(run, "runner.request", { turn: 2, ledgerId: "original" });
+    }
+    let reader = run;
+    if (mode.startsWith("later")) {
+      run.clock.now += 251;
+      const owner = await run.store.claim(runId, "successor", { leaseMs: 60000 });
+      reader = await run.open(owner);
+      if (mode === "later writer") await appendTail(reader, "runner.turn", rawTurn().data);
+    }
+    const view = await receiptView(run);
+    const original = view.rawEntries.find(e => e.kind === "runner.request");
+    assert.equal(view.group(original.conversationId, 1).state, mode === "later reader" ? "retry" : "conflict");
+    const take = spend(reader.ledger.over(), 1);
+    if (mode === "later reader") await assert.doesNotReject(take);
+    else await assert.rejects(take, /still unknown/);
+  });
+}
+
+test("fal turn replay rechecks a third copy that wins the admission race", async t => {
+  const run = await protectedRun(t);
+  await run.writer.append([falStart, rawTurn(), rawTurn()]);
+  const counts = onAdmission(t, run, n => n === 1 && appendTail(run, "runner.turn", { turn: 1, usd: 2 }));
+  await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+  assert.deepEqual(counts, { attempts: 1, scans: 2 });
+  assert.equal((await run.snapshot(false)).row.settled, 0);
+});
+
+for (const mode of ["empty claims", "start split", "boundary regression"]) {
+  test(`fal turn replay checks all claim boundaries including the start (${mode})`, async t => {
+    const run = await protectedRun(t);
+    await run.writer.append([falStart, rawTurn(), rawTurn()]);
+    const [first] = await run.store.runAttempts.forRun(runId);
+    const { journalEntries } = await import("../dist/runner/journal-reader.js");
+    const entries = await journalEntries(run.store.readJournal(runId), ctx);
+    const start = entries.find(e => e.kind === "runner.request");
+    const firstTurn = entries.find(e => e.kind === "runner.turn");
+    const at = mode === "start split" ? firstTurn.id : start.id;
+    const attempts = [first, { ...first, epoch: first.epoch + 1, journalFrom: at },
+      { ...first, epoch: first.epoch + 2, journalFrom: mode === "boundary regression" ? at - 1 : at }];
+    t.mock.method(run.store.runAttempts, "forRun", async () => attempts);
+    const take = spend(run.ledger.over(), 1);
+    if (mode === "empty claims") await assert.doesNotReject(take);
+    else await assert.rejects(take, /still unknown/);
+  });
+}
+
+test("fal turn replay leaves an unknown receipt blocked until its one real report", async t => {
+  const run = await protectedRun(t);
+  await run.paid.admit({ ...another("pending", 3), chargedBy: "fal" });
+  await run.paid.settle("pending", null, { awaitingCharge: { key: "pending" } });
+  const original = (await run.writer.read()).find(e => e.kind === "runner.turn");
+  await run.writer.append([original]);
+  await assert.rejects(spend(run.paid, 1), /still unknown/);
+  await run.paid.amend("pending", () => 4);
+  await run.paid.amend("pending", () => assert.fail("already corrected"));
+  const before = await run.snapshot(false);
+  assert.equal(before.row.settled, 4000000);
+  assert.equal(before.child, 4);
+  await assert.doesNotReject(spend(run.paid, 1));
+  assert.equal((await run.snapshot(false)).row.settled, 5000000);
+});
+
+async function receiptView(run) {
+  const { readReceiptJournal } = await import("../dist/runner/receipt-journal.js");
+  return readReceiptJournal(run.store, runId);
+}
+
+test("fal turn replay retains the original evidence on either side of a correction", async t => {
+  const run = await protectedRun(t);
+  const turn = rawTurn({ usd: null, bookedUsd: 3, awaitingCharge: { key: "receipt" } });
+  const charge = { kind: "runner.charge", data: { turn: 1, key: "receipt", usd: 1 } };
+  const records = [
+    falStart,
+    { kind: "runner.pending", data: { turn: 1, awaitingCharge: { key: "receipt" } } },
+    turn,
+    { kind: "runner.response", data: { turn: 1 } },
+    charge, turn, charge,
+  ];
+  await run.writer.append(records);
+  const other = await run.sessions.open("other");
+  await other.append([{ kind: "agentrun.call.end", data: { callId: "job", status: "done" } }]);
+  const [before] = await run.store.runs.timelineActivity(runId);
+  const view = await receiptView(run);
+  assert.equal(view.position, before);
+  const starts = view.startsByLedger("original");
+  assert.equal(starts.length, 1);
+  const [start] = starts;
+  assert.equal((await view.attemptFor(start)).epoch, run.claim.epoch);
+  const group = view.group(start.conversationId, 1);
+  assert.equal(group.state, "retry");
+  assert.deepEqual(group.raw.map(({ kind, data }) => ({ kind, data })), records);
+  assert.equal(group.canonical.id, group.raw[2].id);
+  assert.deepEqual(group.canonical.data, turn.data);
+  assert.ok(view.rawEntries.some(e => e.kind === "agentrun.call.end" && e.conversationId !== start.conversationId));
+  assert.deepEqual(view.entries.map(e => e.id), view.rawEntries.filter(e => e.id !== group.raw[5].id).map(e => e.id));
+  const corrected = view.entries.filter(e => e.kind === "runner.turn");
+  assert.deepEqual(corrected.map(e => [e.id, e.data.usd, e.data.bookedUsd]), [[group.raw[2].id, 1, undefined]]);
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const original = await journalEntries(run.store.readJournal(runId), ctx);
+  assert.deepEqual(original.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [1, null]);
+  await appendTail(run, "runner.turn", { turn: 1, usd: 2 });
+  const conflict = (await receiptView(run)).group(start.conversationId, 1);
+  assert.equal(conflict.state, "conflict");
+  assert.equal(conflict.canonical, undefined);
+  assert.equal(group.state, "retry");
+});
+
+test("fal turn replay cannot use a turn inherited through a fork as a second append", async t => {
+  const run = await protectedRun(t);
+  await run.writer.append([falStart, rawTurn()]);
+  const view = await receiptView(run);
+  const [start] = view.startsByLedger("original");
+  const first = view.group(start.conversationId, 1);
+  assert.equal(first.state, "single");
+  await run.harness.commit(tx => tx.forkConversation(start.conversationId, first.canonical.id,
+    { ownership: { kind: "ownerless" } }), ctx);
+  const fork = await receiptView(run);
+  const group = fork.group(start.conversationId, 1);
+  assert.deepEqual(group.raw.filter(e => e.kind === "runner.turn").map(e => e.id), [first.canonical.id, first.canonical.id]);
+  assert.equal(group.state, "conflict");
+  assert.equal(group.canonical, undefined);
+  await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+});
+
+for (const [name, change] of [
+  ["no start", null], ["no number", { turn: undefined }], ["invalid number", { turn: 0 }],
+  ["no ledger id", { ledgerId: undefined }], ["sizing hold", { hold: true }], ["other provider", { charged_by: "other" }],
+]) test(`fal turn replay never invents identity for ${name}`, async t => {
+  const run = await protectedRun(t);
+  const data = { ...falStart.data, ...change };
+  const turn = rawTurn({ turn: data.turn });
+  await run.writer.append([...(change ? [{ ...falStart, data }] : []), turn, turn]);
+  const view = await receiptView(run);
+  const turns = view.entries.filter(e => e.kind === "runner.turn");
+  assert.equal(turns.length, 2);
+  if (data.turn === 1) assert.equal(view.group(turns[0].conversationId, 1).state, "conflict");
+});
+
+test("fal turn replay keeps missing, single and ambiguous turns separate across conversations", async t => {
+  const run = await protectedRun(t);
+  await run.writer.append([falStart, rawTurn()]);
+  const other = await run.sessions.open("other");
+  await other.append([falStart]);
+  const view = await receiptView(run);
+  const starts = view.startsByLedger("original");
+  assert.equal(starts.length, 2);
+  const [one, two] = starts.map(e => e.conversationId);
+  assert.notEqual(one, two);
+  assert.equal(view.group(one, 1).state, "single");
+  assert.equal(view.group(two, 1).state, "missing");
+  assert.equal(view.group(two, 1).canonical, undefined);
+  await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+});
+
+test("fal turn replay assigns equal boundaries to the last writer and reads attempts once", async t => {
+  const run = await protectedRun(t);
+  await run.writer.append([falStart, rawTurn(), rawTurn()]);
+  const [first] = await run.store.runAttempts.forRun(runId);
+  const last = { ...first, epoch: first.epoch + 1 };
+  const lookup = t.mock.method(run.store.runAttempts, "forRun", async () => [first, last]);
+  const view = await receiptView(run);
+  const [start] = view.startsByLedger("original");
+  const group = view.group(start.conversationId, 1);
+  assert.equal(group.state, "retry");
+  for (const e of group.raw) assert.equal((await view.attemptFor(e)).epoch, last.epoch);
+  assert.equal(lookup.mock.callCount(), 1);
+});
+
+test("fal turn replay cannot use a turn preceding its start", async t => {
+  const run = await protectedRun(t);
+  await run.writer.append([rawTurn(), falStart, rawTurn()]);
+  const view = await receiptView(run);
+  const [start] = view.startsByLedger("original");
+  assert.equal(view.group(start.conversationId, 1).state, "conflict");
+  await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+});
+
+test("fal turn replay keeps a same-label answer distinct from a second outstanding request", async t => {
+  const run = await protectedRun(t);
+  const start = { ...falStart, data: { ...falStart.data, call: "same" } };
+  const zero = rawTurn({ usd: 0, givenBack: true });
+  await run.writer.append([start, zero, zero]);
+  const other = await run.sessions.open("other");
+  await other.append([{ kind: "agentrun.call.end", data: { callId: "same", status: "done" } }]);
+  await assert.doesNotReject(spend(run.ledger.over(), 1));
+  await other.append([{ ...start, data: { ...start.data, ledgerId: "second" } }]);
+  const view = await receiptView(run);
+  const [first] = view.startsByLedger("original");
+  const [second] = view.startsByLedger("second");
+  assert.equal(view.group(first.conversationId, 1).state, "retry");
+  assert.equal(view.group(second.conversationId, 1).state, "missing");
+  await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+  assert.equal((await run.snapshot(false)).row.settled, 1000000);
 });

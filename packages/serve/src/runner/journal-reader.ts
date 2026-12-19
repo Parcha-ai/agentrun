@@ -77,12 +77,17 @@ export async function journalSubmissions(journal: JournalReads, context: Context
 /** Every entry of the run (the CLI record and pi's entries alike): its conversations and their entries, no task and no
  *  submission read, for a reader of entries alone (an ask, an answer). */
 export async function journalEntries(journal: JournalReads, context: Context): Promise<EntryRecord[]> {
-  const conversations = await scanAll<ConversationRecord>((cursor) => journal.scanConversations({ order: "ascending" } as never, PAGE, cursor as never, context));
   const entries: EntryRecord[] = [];
-  for (const conversation of conversations) {
-    entries.push(...reportedTurns(await scanAll<EntryRecord>((cursor) => journal.scanEntries({ conversationId: conversation.id as ConversationId, order: "ascending" }, PAGE, cursor as never, context))));
-  }
+  for await (const records of rawConversations(journal, context)) entries.push(...reportedTurns(records));
   return entries;
+}
+
+/** Keep conversation boundaries, including across pages. A charge only corrects a turn of its own conversation. */
+export async function* rawConversations(journal: JournalReads, context: Context) {
+  const conversations = await scanAll<ConversationRecord>((cursor) => journal.scanConversations({ order: "ascending" } as never, PAGE, cursor as never, context));
+  for (const conversation of conversations) {
+    yield scanAll<EntryRecord>((cursor) => journal.scanEntries({ conversationId: conversation.id as ConversationId, order: "ascending" }, PAGE, cursor as never, context));
+  }
 }
 
 /** Whether the run's journal holds nothing yet: no entry in any conversation and no submission. At most one row is read
