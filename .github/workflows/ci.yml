@@ -251,7 +251,18 @@ jobs:
           # read from. So does the packages shard (its audit mode).
           fetch-depth: ${{ matrix.shard == 'checks' && '0' || ((github.event_name == 'pull_request' && startsWith(matrix.shard, 'any-')) || matrix.shard == 'packages') && '2' || '1' }}
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      # Node's download from actions/node-versions sometimes stalls: "Request timeout" after six minutes, then the step runs
+      # on until the job's 30-minute cap and the shard is cancelled. Setting Node up takes about 5 s, so the first try gets
+      # 3 minutes and, if it does not succeed, a second one starts.
       - uses: actions/setup-node@v4
+        id: node
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - uses: actions/setup-node@v4
+        if: steps.node.outcome != 'success'
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
