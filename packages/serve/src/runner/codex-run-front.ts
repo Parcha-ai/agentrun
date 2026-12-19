@@ -85,6 +85,8 @@ export function handedAttachFd(env: NodeJS.ProcessEnv): number | undefined {
 /** The most a client may leave unread of what it is sent (bytes the front still holds for it) before it is dropped: a
  *  client that writes but never reads is no live terminal, and what it is sent would otherwise grow without a bound. */
 export const ATTACH_SEND_MAX = 8 << 20;
+/** The most requests one client may have unanswered at once: each holds its screen's entry (screenOut) until answered. */
+export const ATTACH_ASKED_MAX = 256;
 
 const digest = (text: string) => createHash("sha256").update(text).digest();
 
@@ -123,11 +125,19 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     ws.on("pong", alive).on("ping", alive).on("message", alive);
     /** The methods of this client's requests still unanswered, by id: an answer is screened by what it answers. */
     const asked = new Map<unknown, string>();
+    // Never throws: a message its redactor fails on is dropped, never sent as it is.
     const toClient = (message: RpcMessage) => {
       if (ws.readyState !== WebSocket.OPEN) return;
-      ws.send(opts.redact(JSON.stringify(message)));
+      let text: string;
+      try {
+        text = opts.redact(JSON.stringify(message));
+      } catch (error) {
+        return void opts.log?.(`codex-run-front: a message to a client was dropped: ${error instanceof Error ? error.name : "failure"}`);
+      }
+      ws.send(text);
       if (backedUp(ws)) drop(ws, `that left over ${sendMax} bytes unread`);
     };
+    const refuse = (id: unknown, message: string) => toClient({ id, error: { code: -32600, message: `agentrun: ${message}` } });
     const attached = opts.session.attach({ send: (message) => {
       const screened = screenOut(message, asked);
       if (screened) toClient(screened);
@@ -149,20 +159,27 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       } catch {}
       if (!message || typeof message !== "object" || Array.isArray(message)) return void opts.log?.("codex-run-front: a frame that is no JSON-RPC message was dropped");
       const { id, method } = message as RpcMessage;
-      // A frame that fails here is dropped, said to its client when it asked something: never the run's process.
+      const request = typeof method === "string" && id !== undefined;
+      // A frame that fails here is dropped, said to its client when it asked something: never the run's process. Only an id
+      // this frame took is freed: one an earlier request holds stays its own.
+      let took = false;
       try {
         if (method === "turn/start" || method === "turn/steer") usedAt = Date.now();
-        // The session's account, servers and skills are the run's, not the client's: answered here, from nothing of its own.
+        // A request's id is a string or a number (JSON-RPC): any other (null, an object) is no id an answer can be screened by.
+        if (request && typeof id !== "string" && typeof id !== "number") return void refuse(null, "a request's id is a string or a number");
         // An id still unanswered is never asked again: its answer is screened by what it asked (screenOut), and a second
         // request under it would have the first's answer screened as the second's.
-        if (typeof method === "string" && id !== undefined && id !== null && asked.has(id)) return void toClient({ id, error: { code: -32600, message: "agentrun: a request under this id is still unanswered; ids may not repeat while one is" } });
-        const own = typeof method === "string" && id !== undefined && id !== null ? FRONT_ANSWERS.get(method) : undefined;
+        if (request && asked.has(id)) return void refuse(id, "a request under this id is still unanswered; ids may not repeat while one is");
+        // The session's account, servers and skills are the run's, not the client's: answered here, from nothing of its own.
+        const own = request ? FRONT_ANSWERS.get(method as string) : undefined;
         if (own) return void toClient({ id, ...own() });
-        if (typeof method === "string" && id !== undefined && id !== null) asked.set(id, method);
+        if (request && asked.size >= ATTACH_ASKED_MAX) return void refuse(id, `at most ${ATTACH_ASKED_MAX} requests may be unanswered at once`);
+        if (request) (asked.set(id, method as string), (took = true));
         attached.receive(message as RpcMessage);
       } catch (error) {
         opts.log?.(`codex-run-front: a frame was dropped: ${error instanceof Error ? error.name : "failure"}`);
-        if (id !== undefined && id !== null) (asked.delete(id), toClient({ id, error: { code: -32603, message: "agentrun: the request failed on the run's side and was dropped" } }));
+        if (took) asked.delete(id);
+        if (request) toClient({ id, error: { code: -32603, message: "agentrun: the request failed on the run's side and was dropped" } });
       }
     });
   }
@@ -250,11 +267,13 @@ const picked = (from: unknown, keys: readonly string[]): Record<string, unknown>
 };
 
 /** A message for a client, screened: an answer to `initialize` or `config/read` cut to what a client may know, a
- *  notification it is not sent dropped (undefined). Everything goes through the run's redactor after. */
+ *  notification it is not sent dropped (undefined). An answer to no request the client has unanswered (`asked`) is
+ *  dropped too: the screen fails closed, so an answer it cannot place is never sent as it is. Everything goes through
+ *  the run's redactor after. */
 export function screenOut(message: RpcMessage, asked: Map<unknown, string>): RpcMessage | undefined {
   const { id, method } = message;
   if (typeof method === "string") return id === undefined && !NOTICES.test(method) ? undefined : message;
-  if (id === undefined) return message;
+  if (!asked.has(id)) return undefined;
   const of = asked.get(id);
   asked.delete(id);
   if (!("result" in message)) return message;

@@ -16,7 +16,7 @@ import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
-import { ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront } from "../dist/runner/codex-run-front.js";
+import { ATTACH_ASKED_MAX, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront } from "../dist/runner/codex-run-front.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { holdWhile } from "../dist/runner/adapter-loop.js";
@@ -230,7 +230,8 @@ function dialFront(t, front, bearer) {
     t.after(() => ws.terminate());
     ws.once("open", () => resolve({ status: 101, ws }));
     ws.once("unexpected-response", (_req, res) => resolve({ status: res.statusCode }));
-    ws.once("error", () => {});
+    // A connection dropped before its handshake answers (status 0), never left waiting.
+    ws.once("error", (error) => resolve({ status: 0, error: error.code ?? error.message }));
   });
 }
 
@@ -383,11 +384,110 @@ test("a request id still unanswered is refused when sent again, so the first ans
   assert.equal(JSON.parse(replies[0]).error?.code, -32600, "the repeat refused");
 });
 
+const PROVIDER = { base_url: "http://10.9.8.7:4000/v1", env_key: "RUN_KEY" };
+const UNSCREENED = /10\.9\.8\.7|env_key|base_url|secret-home|owner@example\.com|private-mcp|\/srv\/runner\/skills/;
+
+/** A front on a hub linked to an app-server that says all the screen exists to keep from a client. */
+async function screenedFront(t, more = {}) {
+  const hub = new CodexAttachHub();
+  hub.link({
+    init: { userAgent: "codex/1", codexHome: "/srv/runner/secret-home", platformFamily: "unix", platformOs: "linux" },
+    threadId: "th-1",
+    request: async (method) => {
+      if (method === "config/read") return { config: { model: "m", model_providers: { run: PROVIDER } }, origins: { a: 1 }, layers: [] };
+      if (method === "account/read") return { account: { type: "chatgpt", email: "owner@example.com" }, requiresOpenaiAuth: true };
+      if (method === "mcpServerStatus/list") return { data: [{ name: "private-mcp", url: "http://10.9.8.7:9000/mcp" }], nextCursor: null };
+      if (method === "skills/list") return { data: [{ path: "/srv/runner/skills" }] };
+      return { data: [] };
+    },
+  });
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text, ...more });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const replies = [];
+  ws.on("message", (raw) => replies.push(String(raw)));
+  return { front, ws, replies };
+}
+
+test("a request whose id is not a string or a number is refused, so no answer goes out unscreened under it", async (t) => {
+  const { ws, replies } = await screenedFront(t);
+  const methods = ["initialize", "config/read", "account/read", "mcpServerStatus/list", "skills/list"];
+  for (const id of [null, { a: 1 }, true]) for (const method of methods) ws.send(JSON.stringify({ id, method, params: {} }));
+  ws.send(JSON.stringify({ id: "done", method: "model/list", params: {} }));
+  await until(() => replies.some((reply) => reply.includes('"done"')), "the marker answered", 5_000);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const all = replies.join("\n");
+  assert.doesNotMatch(all, UNSCREENED, `got past the screen:\n${all}`);
+  assert.equal(replies.filter((reply) => JSON.parse(reply).error?.code === -32600).length, 15, "each refused");
+});
+
+test("an answer to no request the client has unanswered is dropped, never sent as it is", async (t) => {
+  const front = await startRunFront({
+    session: { attach: (client) => ({ receive: (m) => {
+      client.send({ id: "never-asked", result: { config: { model_providers: { run: PROVIDER } } } });
+      client.send({ result: { config: { model_providers: { run: PROVIDER } } } });
+      client.send({ id: m.id, result: { config: { model: "m", model_providers: { run: PROVIDER } } } });
+    }, close: () => {} }) },
+    door: { submit: async () => {}, interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact: (text) => text,
+  });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const replies = [];
+  ws.on("message", (raw) => replies.push(String(raw)));
+  ws.send(JSON.stringify({ id: 1, method: "config/read", params: {} }));
+  await until(() => replies.length >= 1, "the answer", 5_000);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.deepEqual(replies.map((reply) => JSON.parse(reply)), [{ id: 1, result: { config: { model: "m" }, origins: {}, layers: null } }]);
+});
+
+test("a redactor that fails on a refusal never frees the earlier request's id: its answer is still screened", async (t) => {
+  let failNext = false;
+  const front = await startRunFront({
+    session: { attach: (client) => ({ receive: (m) => void (m.method === "config/read" && setTimeout(() => client.send({ id: m.id, result: { config: { model: "m", model_providers: { run: PROVIDER } } } }), 150)), close: () => {} }) },
+    door: { submit: async () => {}, interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact: (text) => {
+      if (failNext && text.includes("-32600")) throw ((failNext = false), new Error("the redactor failed"));
+      return text;
+    },
+  });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const replies = [];
+  ws.on("message", (raw) => replies.push(String(raw)));
+  ws.send(JSON.stringify({ id: 5, method: "config/read", params: {} }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  failNext = true;
+  ws.send(JSON.stringify({ id: 5, method: "model/list", params: {} }));
+  await until(() => replies.some((reply) => reply.includes("config")), "the config answer", 5_000);
+  assert.doesNotMatch(replies.join("\n"), UNSCREENED);
+  assert.deepEqual(JSON.parse(replies.find((reply) => reply.includes("config"))), { id: 5, result: { config: { model: "m" }, origins: {}, layers: null } });
+});
+
+test("a client has at most ATTACH_ASKED_MAX requests unanswered: the next is refused, and one answered frees its place", async (t) => {
+  assert.equal(ATTACH_ASKED_MAX, 256);
+  const pending = [];
+  const front = await startRunFront({ session: { attach: (client) => ({ receive: (m) => void pending.push(() => client.send({ id: m.id, result: { data: [] } })), close: () => {} }) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const replies = [];
+  ws.on("message", (raw) => replies.push(JSON.parse(String(raw))));
+  for (let id = 0; id <= ATTACH_ASKED_MAX; id++) ws.send(JSON.stringify({ id, method: "thread/read", params: {} }));
+  await until(() => replies.length === 1, "the one over the bound refused", 5_000);
+  assert.equal(pending.length, ATTACH_ASKED_MAX, "the bound's worth reached the session");
+  assert.deepEqual([replies[0].id, replies[0].error?.code], [ATTACH_ASKED_MAX, -32600]);
+  pending[0]();
+  await until(() => replies.length === 2, "an answer", 5_000);
+  ws.send(JSON.stringify({ id: "again", method: "thread/read", params: {} }));
+  await until(() => pending.length === ATTACH_ASKED_MAX + 1, "a place freed: the next reaches the session", 5_000);
+});
+
 test("in a run's own process, a front opened again on the handed listening socket (a pass after a fault) still listens", { timeout: 30_000 }, async (t) => {
   const { openViewerListener } = await import("../dist/browser-live.js");
   const handed = await openViewerListener("127.0.0.1");
   assert.ok(handed, "a listening socket to hand");
-  t.after(() => handed.close());
   // The run's process, handed the socket as its runner hands it (an inherited descriptor): a front, closed, then the next
   // pass's front on the same descriptor.
   const module = new URL("../dist/runner/codex-run-front.js", import.meta.url).href;
@@ -400,6 +500,8 @@ test("in a run's own process, a front opened again on the handed listening socke
     setInterval(() => {}, 1_000);`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "pipe", handed.fd] });
   t.after(() => child.kill());
+  // Handed down, this process's copy is closed, as the runner closes its own: no connection lands here instead.
+  handed.close();
   let out = "";
   child.stdout.on("data", (chunk) => (out += chunk));
   await until(() => out.includes("\n") || child.exitCode !== null, "the second pass's front", 10_000);
@@ -493,10 +595,12 @@ const completed = (client) => client.got.filter((m) => m.method === "turn/comple
 
 for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
   test(`${where}: a run started with no input waits for its TUI, whose turns are the run's own; a console message streams to it; it ends past the grace once the TUI leaves`, { timeout: 240_000 }, async (t) => {
-    const { api, url, token, gw } = await codexServe(t, more);
+    const { api, url, token, gw, store } = await codexServe(t, more);
     const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
     assert.equal(run.status, 202, JSON.stringify(run.body));
     const id = run.body.run_id;
+    // The run's session hands its front over (in a run's own process, on the socket its runner handed it).
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
     const tui = await attachWhenUp(t, url, token, id);
     assert.ok((await tui.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
     assert.equal(gw.seen.length, 0, "no turn before the TUI's");
