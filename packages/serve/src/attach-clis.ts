@@ -51,25 +51,25 @@ export function paneModelRevision<R extends Revision>(revision: R, pane: string 
 export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI];
 
 /** Each CLI as a person says it, and the command on their machine that attaches to its pane. */
-export const PANE_CLI_WORDS: Readonly<Record<AttachCli, { readonly name: string; readonly command: string; readonly where: string }>> = {
+export const PANE_CLI_WORDS = {
   [CODEX_CLI]: { name: "Codex", command: `agentrun ${CODEX_CLI}`, where: "in Codex" },
-  [PI_CLI]: { name: "pi", command: `agentrun ${PI_CLI}`, where: "in its pi session" },
-  [CLAUDE_CLI]: { name: "Claude Code", command: "agentrun claude", where: "in its Claude Code session" },
-  [AGY_CLI]: { name: "agy", command: "agentrun agy", where: "in its agy session" },
-} as Record<AttachCli, { name: string; command: string; where: string }>;
-/** A CLI's words, Codex's for one no pane runs (as before there were others). */
-const wordsOf = (cli: unknown) => (PANE_CLI_WORDS as Record<string, (typeof PANE_CLI_WORDS)[AttachCli] | undefined>)[String(cli)] ?? PANE_CLI_WORDS[CODEX_CLI];
+} as const;
+const wordsOf = (cli: unknown) => cli === CODEX_CLI ? PANE_CLI_WORDS[CODEX_CLI] : undefined;
 
 /** Where a pane of `cli` takes its messages: the words a message sent another way is refused with. */
 export const paneMessageRefusal = (cli: unknown): string => {
   const words = wordsOf(cli);
+  if (!words) return "This pane kind is no longer supported. Stop the run and use a regular run instead.";
   return `A pane takes its messages ${words.where}: attach with \`${words.command} --run <run id>\`.`;
 };
 
-/** A pane start of `asked` on an agent whose live pane (run `runId`) is a session of `live`, another CLI: an agent has one
- *  pane, so the start is refused, in words that say which CLI joins the live one and how to stop it. */
-export const paneCliRefusal = (live: unknown, runId: string, asked: unknown): string =>
-  `This agent's live pane is a ${wordsOf(live).name} session (run ${runId}): \`${wordsOf(live).command}\` joins it. To start a ${wordsOf(asked).name} pane instead, stop it first: \`agentrun runs stop ${runId}\`.`;
+/** A live pane left by an older server may have no attach command. It can still be stopped. */
+export const paneCliRefusal = (live: unknown, runId: string, asked: unknown): string => {
+  const words = wordsOf(live);
+  const stop = `agentrun runs stop ${runId}`;
+  if (!words) return `This agent's live pane (run ${runId}) is no longer supported. Stop it first: \`${stop}\`.`;
+  return `This agent's live pane is a ${words.name} session (run ${runId}): \`${words.command}\` joins it. To start a ${wordsOf(asked)?.name ?? "different"} pane instead, stop it first: \`${stop}\`.`;
+};
 
 /** A run create body's `pane`, each issue: the experiment on, a CLI a pane runs, no hold (a pane's sandbox is made when
  *  its session first runs a command, never held), and nothing a pane never applies. Its session works in the agent's

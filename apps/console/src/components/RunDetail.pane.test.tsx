@@ -31,6 +31,16 @@ describe("RunDetail, a pane run's messages", () => {
     expect(shown).toContain(`attach with agentrun codex --run ${run.run_id}`);
   });
 
+  it("keeps an older server's retired pane read-only without offering a removed command", () => {
+    const run = { ...pane("idle"), pane: "pi" as Run["pane"] };
+    for (const tab of ["timeline", "report"] as const) {
+      const shown = page(run, [], tab);
+      expect(shown).toContain("no longer supported");
+      expect(shown).not.toContain("attach with");
+      expect(shown).not.toContain("Ask a follow-up");
+    }
+  });
+
   it("still offers the box on a run that is no pane", () => {
     expect(page({ ...f.run, status: "completed" } as Run, f.page.rows, "timeline")).toContain("Ask a follow-up");
   });
