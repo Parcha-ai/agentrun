@@ -182,7 +182,6 @@
               "node": "judge",
               "label": "inspect_document",
               "provider": "jev",
-              "model": "jev-1.14.0",
               "timeoutMs": 60000,
               "images": { "<page_1>": "{pages.pages.0.image}" },
               "state": {
@@ -198,7 +197,7 @@
               "node": "code",
               "label": "apply_thresholds",
               "as": "triage",
-              "code": "(s) => {\n  const T = {\"looks_altered\":{\"want\":\"no\",\"pass\":0.6,\"fail\":0.8,\"label\":\"looks altered\"},\"issuer_marks\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.25,\"label\":\"missing the issuer's seal, stamp or header\"},\"signed\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.25,\"label\":\"a signature line is not signed\"},\"name_consistent\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.3,\"label\":\"the company name differs between places\"},\"date_not_future\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.3,\"label\":\"a date is in the future\"}};\n  const raw = (s[\"checks$answers\"] || {}).answers || {};\n  const p = {}; const failed = []; const unsure = [];\n  for (const q of Object.keys(T)) {\n    const t = T[q];\n    const v = raw[q] && typeof raw[q].noul === \"number\" ? raw[q].noul : null;\n    p[q] = v;\n    if (v === null) { unsure.push(q + \": no probability came back\"); continue; }\n    const good = t.want === \"yes\" ? v >= t.pass : v < t.pass;\n    const bad = t.want === \"yes\" ? v < t.fail : v >= t.fail;\n    if (bad) failed.push(t.label + \" (\" + q + \" \" + v.toFixed(2) + \")\");\n    else if (!good) unsure.push(q + \" is unclear (P(yes) \" + v.toFixed(2) + \")\");\n  }\n  const kind = (s.checks || {}).doc_type;\n  const kindRaw = raw.doc_type || {};\n  const kindConf = typeof kindRaw.confidence === \"number\" ? kindRaw.confidence : kindRaw.probabilities && typeof kindRaw.probabilities[kindRaw.choice] === \"number\" ? kindRaw.probabilities[kindRaw.choice] : null;\n  p.doc_type = kindConf;\n  if (kind === \"other\") failed.push(\"not a certificate, EIN notice or bank letter\");\n  // A kind Jev is unsure of is not settled: the page takes the second look.\n  else if (kindConf === null || kindConf < 0.6) unsure.push(\"the kind of document is unclear (doc_type \" + (kindConf === null ? \"unknown\" : kindConf.toFixed(2)) + \")\");\n  return { action: failed.length ? \"fail\" : unsure.length ? \"borderline\" : \"pass\", failed, unsure, unsure_text: unsure.join(\"; \"), p };\n}"
+              "code": "(s) => {\n  const T = {\"looks_altered\":{\"want\":\"no\",\"pass\":0.6,\"fail\":0.8,\"label\":\"looks altered\"},\"issuer_marks\":{\"want\":\"yes\",\"pass\":0.8,\"fail\":0.25,\"label\":\"missing the issuer's seal, stamp or header\"},\"signed\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.25,\"label\":\"a signature line is not signed\"},\"name_consistent\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.3,\"label\":\"the company name differs between places\"},\"date_not_future\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.3,\"label\":\"a date is in the future\"}};\n  const raw = (s[\"checks$answers\"] || {}).answers || {};\n  const p = {}; const failed = []; const unsure = [];\n  for (const q of Object.keys(T)) {\n    const t = T[q];\n    const v = raw[q] && typeof raw[q].noul === \"number\" ? raw[q].noul : null;\n    p[q] = v;\n    if (v === null) { unsure.push(q + \": no probability came back\"); continue; }\n    const good = t.want === \"yes\" ? v >= t.pass : v < t.pass;\n    const bad = t.want === \"yes\" ? v < t.fail : v >= t.fail;\n    if (bad) failed.push(t.label + \" (\" + q + \" \" + v.toFixed(2) + \")\");\n    else if (!good) unsure.push(q + \" is unclear (P(yes) \" + v.toFixed(2) + \")\");\n  }\n  const kind = (s.checks || {}).doc_type;\n  const kindRaw = raw.doc_type || {};\n  const kindConf = typeof kindRaw.confidence === \"number\" ? kindRaw.confidence : kindRaw.probabilities && typeof kindRaw.probabilities[kindRaw.choice] === \"number\" ? kindRaw.probabilities[kindRaw.choice] : null;\n  p.doc_type = kindConf;\n  if (kind === \"other\") failed.push(\"not a certificate, EIN notice or bank letter\");\n  // A kind Jev is unsure of is not settled: the page takes the second look.\n  else if (kindConf === null || kindConf < 0.6) unsure.push(\"the kind of document is unclear (doc_type \" + (kindConf === null ? \"unknown\" : kindConf.toFixed(2)) + \")\");\n  return { action: failed.length ? \"fail\" : unsure.length ? \"borderline\" : \"pass\", failed, unsure, unsure_text: unsure.join(\"; \"), p };\n}"
             },
             {
               "node": "route",
@@ -227,7 +226,6 @@
                     "node": "route",
                     "label": "second_look",
                     "provider": "jev",
-                    "model": "jev-1.14.0",
                     "timeoutMs": 60000,
                     "images": { "<page_1>": "{pages.pages.0.image}" },
                     "state": {
@@ -257,7 +255,7 @@
                         }
                       }
                     },
-                    "unsure": { "branch": "doubtful", "gte": 0.75 },
+                    "unsure": { "branch": "doubtful", "gte": 0.9 },
                     "as": "second_look"
                   }
                 }
