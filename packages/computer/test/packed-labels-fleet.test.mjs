@@ -55,9 +55,17 @@ const FROZEN_P = {
 const withoutDeadlines = ({ "agentrun.computer.deadline": _, "agentrun.computer.max-deadline": __, ...rest }) => rest;
 
 test("a plain machine an old server stored and a dictionary machine side by side are each listed, converged on and swept by a fresh provider; a foreign machine and a broken packed one never are", async (t) => {
-	// The clock stands at the frozen deadlines' day for the whole row: a create's convergence and the janitor both read
-	// deadlines against it, so the row never depends on the real date.
+	// The clock starts at the frozen deadlines' day for the whole row: a create's convergence and the janitor both read
+	// deadlines against it, so the row never depends on the real date. It runs at real speed from there, so a wait the
+	// provider measures with Date.now() still runs out and fails the row rather than hanging it.
 	t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2030-01-01T00:00:00.000Z") });
+	let last = performance.now();
+	const ticking = setInterval(() => {
+		const at = performance.now();
+		t.mock.timers.tick(at - last);
+		last = at;
+	}, 5);
+	t.after(() => clearInterval(ticking));
 	const fake = fakeHost();
 	const roomy = { count: 10, bytes: 1 << 20, packed: { unpacked: true } };
 	const maker = new HostedProvider(packedHost(fake, roomy), { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
