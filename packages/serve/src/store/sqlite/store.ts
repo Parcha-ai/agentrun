@@ -17,7 +17,7 @@ import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX,
 import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { randomUUID } from "node:crypto";
-import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
+import { advanceParkedUsageTurn, advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
 import { JournalPositionChanged, TurnConflict } from "../store.js";
 import { commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
@@ -2543,6 +2543,29 @@ class SqliteStore implements Store, LeaseStore {
         const n = clock();
         const [result] = await db.write([{ sql: `UPDATE runs SET wake_at = ${n.sql} WHERE id = ? AND state = 'parked' RETURNING id`, params: [...n.params, runId] }]);
         return (result?.rows.length ?? 0) > 0;
+      },
+      wakeTurn: async (runId, signal) => {
+        return await db.transaction(async (tx) => {
+          // The commands' lock, then the run's, as a reopen and a raise take them: a raise naming the turn is decided
+          // wholly before or after this.
+          await lockCommandsOf(tx, runId);
+          await d.lockRow(tx, "runs", "id", runId, "update");
+          const n = clock();
+          const row = await tx.get<{ at: number | string; parked: number | string | null; free: number | string }>(
+            `SELECT ${n.sql} AS at, r.left_running_at AS parked, CASE WHEN r.state = 'parked' AND r.purged_at IS NULL AND (r.runner IS NULL OR r.claimed_until < ${n.sql})
+               AND ${d.jsonText(readableJson(d, "l.body"), ["pane"])} IS NOT NULL THEN 1 ELSE 0 END AS free
+             FROM runs r JOIN run_launch l ON l.run_id = r.id WHERE r.id = ?`, ...n.params, ...n.params, runId);
+          // Its cut must reach the park, so what came before it is all in. left_running_at and `at` are on the deadlines'
+          // clock, a sample's times on this server's. Where the store binds its own clock (SQLite, a test clock) the two are
+          // one and `at` is that very read. On Postgres the park on the samples' clock is this server's time, read after the
+          // database's, less how long ago the database says the run parked: any gap between the reads places it later.
+          const sampled = n.params.length ? Number(row?.at) : now();
+          const parked = row?.parked == null ? null : sampled - (Number(row.at) - Number(row.parked));
+          // An attach that gave up, or waited past its bound, wakes the pane on its turn.
+          const advanced = Number(row?.free) === 1 && !signal?.aborted && await advanceParkedUsageTurn(tx, runId, randomUUID(), sampled, parked);
+          const woken = await tx.runCounted(`UPDATE runs SET wake_at = ${n.sql} WHERE id = ? AND state = 'parked'`, ...n.params, runId);
+          return { woken: woken > 0, advanced };
+        }, { full: true });
       },
       claimable: async ({ limit, runner } = {}) => {
         // The claimer's name, where it is a claimer's read (a runner's memory path): a run pinned to another runner is not its.

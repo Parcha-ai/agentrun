@@ -1606,6 +1606,11 @@ export interface Runs {
    *  other state (or none) is left as it is, false. Its claim, if one holds it while it parks, is let go as before: the
    *  release sets wake_at as the loop's end says. */
   wake(runId: string): Promise<boolean>;
+  /** A person's attach to a parked pane: woken as wake wakes it, and, for a run with turn budgets, given a new usage
+   *  turn in the same write when no claim holds it and its cut is final for the park (usage-snapshots.ts
+   *  advanceParkedUsageTurn). Otherwise it keeps its turn, as it does when `signal` has aborted by the time the write holds
+   *  the run's locks (the attach gave up, or waited past its bound): then it is woken as wake wakes it. */
+  wakeTurn(runId: string, signal?: AbortSignal): Promise<{ readonly woken: boolean; readonly advanced: boolean }>;
   /** Ends `failed`, its summary `summary`, every run still queued that no runner ever claimed (epoch 0), each in a
    *  transaction of its own, as an end does: its untaken commands refused and its launch's secrets erased in the same
    *  write. A run a runner claimed (at any epoch since) is left as it is, and so is one a claim takes meanwhile: the

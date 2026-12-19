@@ -10,7 +10,8 @@ type Reader = Pick<Store, "usageSnapshots" | "snapshot"> & {
   readonly runs: Pick<Store["runs"], "get" | "launch">;
 };
 
-async function enabled(store: Reader, runId: string) {
+/** Whether the run was launched with live usage, the only runs whose time is sampled (and whose browser entries are indexed). */
+export async function enabled(store: Reader, runId: string) {
   try {
     const { body } = await store.runs.launch(runId);
     return (body as { features?: { live_usage_v1?: boolean } } | null)?.features?.live_usage_v1 === true;

@@ -1,6 +1,6 @@
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
-import type { AttachHandover, attachRoute } from "../agent-attach.js";
+import { type AttachHandover, attachHandshakeOk, type attachRoute } from "../agent-attach.js";
 import type { OpenViewers } from "../browser-live.js";
 import { type AttachRoutes, denyAttach } from "../computer-attach.js";
 import { abortOnClose } from "../http-reply.js";
@@ -50,6 +50,8 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
       if (workspace === undefined) {
         if (workspaceRequired(req)) return deny("403 Forbidden");
       } else if (!canNameWorkspace(req) || typeof workspace !== "string" || !WORKSPACE.test(workspace)) return deny("403 Forbidden");
+      // The handshake the session will be sent, before anything is read or woken: one it would refuse opens no turn.
+      if (!attachHandshakeOk(req)) return deny("400 Bad Request");
       let piping = false;
       void (async () => {
         // A parked pane is woken, and its session waited for, while the socket stays open: not past the client's end (its

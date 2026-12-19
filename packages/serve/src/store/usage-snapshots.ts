@@ -470,6 +470,30 @@ export async function consumeUsageEndCut(tx: Tx, request: AdvanceUsageTurn): Pro
   return { cut: { ...cut, complete: true, completedTurn }, turnId: nextTurnId, sequence, baselineSequence };
 }
 
+/** A parked pane a person attached to opens a new turn, its boundary after every claim so far, as an ended run's
+ * next turn does. The caller holds the command and run locks and has checked the run is a parked pane no claim holds.
+ * False, nothing written, unless the cut is complete and fresh at `at`, every source observed through `parkedAt` (when the
+ * run left running), both on the clock its samples' times are on, and settles everything: no exposure, open resource or unpriced line keeps the turn open. A source
+ * observed only before the park could miss an exposure made before it, as an ended run's cut must reach its end
+ * (consumeUsageEndCut). Once per park: a claim must work the turn before it advances again. */
+export async function advanceParkedUsageTurn(tx: Tx, runId: string, nextTurnId: string, at: number, parkedAt: number | null): Promise<boolean> {
+  const value = await saved(tx, runId);
+  if (!value?.head.turnBudgetV1 || !nextTurnId || value.turns.some(t => t.turnId === nextTurnId)) return false;
+  const row = await tx.get<{ epoch: number | string | null }>("SELECT MAX(epoch) AS epoch FROM run_attempts WHERE run_id = ?", runId);
+  const afterEpoch = row?.epoch == null ? 0 : Number(row.epoch);
+  if (!(afterEpoch > (value.turns.at(-1)?.afterEpoch ?? 0))) return false;
+  const cut = pinned(value);
+  if (!cut.complete || !(at < Date.parse(cut.validUntil)) || parkedAt === null || !(Date.parse(cut.observedThrough) >= parkedAt) ||
+      cut.falCostUnknown || cut.openBrowsers || cut.unmatched.length ||
+      cut.lines.some(l => l.open_computers || (l.billable && l.providerMicros === null))) return false;
+  value.turns.push({ turnId: nextTurnId, afterEpoch });
+  value.head = { ...value.head, turnId: nextTurnId, sequence: cut.sequence + 1, baselineSequence: cut.sequence };
+  delete value.completedTurn;
+  delete value.closed;
+  await save(tx, value);
+  return true;
+}
+
 /** Called under the run lock. Reject missing proofs, conflicting replays and disappearing
  * bounds. Only the adapter that issued a bound can retire it by exact identity. */
 async function reportCoverage(tx: Tx, owner: CoverageOwner, report: CoverageReport): Promise<Result> {
