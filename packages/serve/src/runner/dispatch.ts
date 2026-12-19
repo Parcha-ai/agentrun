@@ -7,6 +7,7 @@
 // and the claim's start() race): they are buffered here (loop.ts buffers an early steer the same way) and replayed
 // through the inner loop the moment it is chosen. A launch whose harness this runner does not run, or whose body cannot
 // be read, fails the run in words (the dispatch's start() throws, which the runner records as the run failing).
+import type { Store } from "../store/store.js";
 import { harnessOfBody } from "../harness.js";
 import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import type { Claim, Command, CommandOutcome, Loop, LoopDeps, LoopEnd, LoopFactory, StopReason } from "./loop-contract.js";
@@ -18,6 +19,8 @@ export const CLAIM_GONE: unique symbol = Symbol("claim gone");
 
 /** What the dispatch reads of a run at its claim, and how it picks the harness's loop. */
 export interface DispatchDeps {
+  /** Only the runner that holds the claim may restore a local decision before the loop books interrupted requests. */
+  recoveryStore?: Store;
   /** The run's launch row (store.runs.launch): its body names the harness. It throws (StoreLaunchMissing) when the run
    *  was not started with one, which fails the run in words. `epoch`: the claim's (a write it makes is fenced by it).
    *  `signal`: aborted when the claim is lost, the runner closes, or a stop reaches the dispatch before its loop is chosen;
@@ -27,7 +30,7 @@ export interface DispatchDeps {
    *  read the run's revision — a workflow revision runs on the workflow loop whatever its harness name), or undefined when
    *  this runner does not run it (the run fails in words). pi is the adapter loop with adapterRunSpecFromLaunch; the CLI
    *  harnesses name their own. May be async (the revision read). */
-  resolve(harness: string, launch: RunLaunch, runId: string): LoopFactory | undefined | Promise<LoopFactory | undefined>;
+  resolve(harness: string, launch: RunLaunch, runId: string, claim: Claim): LoopFactory | undefined | Promise<LoopFactory | undefined>;
 }
 
 /** A launch naming a harness this runner does not run. */
@@ -97,7 +100,12 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     const launch = read && launchOnItsDisk(read);
     if (!launch) throw new LaunchUnreadable(claim.runId);
     const harness = harnessOfBody(row.body as { harness?: string });
-    const factory = await deps.resolve(harness, launch, claim.runId);
+    if (deps.recoveryStore && claim.epoch > 1) {
+      const { recoverLocalDecisions } = await import("./local-decisions.js");
+      await recoverLocalDecisions(deps.recoveryStore, claim, launch);
+      if (claimGone()) return { state: "interrupted" };
+    }
+    const factory = await deps.resolve(harness, launch, claim.runId, claim);
     if (!factory) throw new UnknownHarness(harness);
     if (claimGone()) return { state: "interrupted" };
     // Set the inner loop and start it before anything awaits: a command() or stop() that interleaves here sees it, so no

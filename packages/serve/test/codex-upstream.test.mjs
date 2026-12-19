@@ -3,14 +3,15 @@
 // initialize, ids of each TUI's own, a thread's events to its subscribers, and each of app-server's own requests to
 // exactly one TUI, answered once, never left with no one to answer it. app-server here is a stand-in on two streams.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { openCodex } from "./fixtures/codex-upstream.mjs";
+import { openCodex, removeCodexHome, startCodex } from "./fixtures/codex-upstream.mjs";
 import { BROADCAST, HOLD_MS, MAX_LINE, startUpstream, upstreamInitialize } from "../dist/runner/codex-upstream.js";
 import { codexBinary, verifyCodexBinary, wellFormed } from "@parcha/agentrun-harness-codex";
 
@@ -462,6 +463,67 @@ test("well formed, through the pinned Codex: a person's command record cut throu
   inject(4, `whole ${EMOJI}`);
   assert.ok(await answer(4), "control: a whole emoji");
   assert.doesNotMatch(stderr.join(""), /Failed to deserialize/);
+});
+
+test("Codex cleanup keeps the home until a CLI stopped mid-write has exited", { timeout: 15_000 }, async (t) => {
+  // Hold a file open between writes. Signal readiness only once the first part is on disk.
+  const writer = `{
+    printf first
+    echo ready >&3
+    sleep 12
+    printf last
+  } 3>&1 > "$HOME/partial"`;
+  const { app, home } = await startCodex(t, "/bin/sh", ["-c", writer]);
+  const file = join(home, "partial");
+  await once(app.stdout, "data");
+  assert.equal(readFileSync(file, "utf8"), "first");
+  const exited = once(app, "exit", { signal: AbortSignal.timeout(10_000) })
+    .then(([, signal]) => ({ signal, kept: existsSync(file) }));
+  // Runs after the fixture's cleanup hook.
+  t.after(async () => {
+    assert.deepEqual(await exited, { signal: "SIGKILL", kept: true });
+    assert.equal(existsSync(home), false);
+  });
+});
+
+for (const late of [false, true]) test(`a writer outlives the CLI and ${late ? "keeps the home past cleanup's deadline" : "writes before cleanup removes the home"}`, { timeout: 15_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "agentrun-upstream-writer-"));
+  const file = join(home, "partial");
+  // The leader exits. Only its child remains, waiting for permission to finish.
+  // Closing the test's pipe without a message also releases the child.
+  const writer = `(
+    printf first > "$1"
+    read -r check <&3 || exit
+    echo ready
+    read -r go <&3 && printf last >> "$1" && echo finished
+  ) &`;
+  const app = spawn("/bin/sh", ["-c", writer, "writer", file], {
+    detached: true, stdio: ["ignore", "pipe", "inherit", "pipe"],
+  });
+  t.after(() => {
+    app.stdio[3].destroy();
+    rmSync(home, { recursive: true, force: true });
+  });
+  let output = "";
+  app.stdout.on("data", chunk => { output += chunk; });
+  const closed = once(app, "close");
+  await once(app, "exit");
+  const cleanup = removeCodexHome(app, home, late ? AbortSignal.timeout(100) : undefined);
+  if (late) await assert.rejects(cleanup, { name: "AbortError" });
+  // Round-trip through the writer after cleanup starts, before allowing its final write.
+  const ready = once(app.stdout, "data");
+  app.stdio[3].write("check\n");
+  await ready;
+  assert.ok(existsSync(file), "the remaining writer still has its home");
+  assert.equal(readFileSync(file, "utf8"), "first");
+  app.stdio[3].end("finish\n");
+  await closed;
+  assert.equal(output, "ready\nfinished\n");
+  if (late) assert.equal(readFileSync(file, "utf8"), "firstlast");
+  else {
+    await cleanup;
+    assert.equal(existsSync(home), false);
+  }
 });
 
 for (const [scenario, phase, action] of [
