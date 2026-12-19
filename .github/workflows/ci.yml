@@ -231,7 +231,9 @@ jobs:
     needs: [build, plan]
     # The build job's runner (a shard takes about half as long on Blacksmith as on GitHub's).
     runs-on: *own-runner
-    timeout-minutes: 30
+    # Up to 3 min of steps before the shard, two tries at setting Node up of 3 min each, the shard's 24 (scripts/ci-shard.mjs)
+    # and 3 to spare.
+    timeout-minutes: 36
     env:
       # The live BuildKit check can land on any serve test shard.
       AGENTRUN_COMPUTER_LIVE_DOCKER: "1"
@@ -251,7 +253,19 @@ jobs:
           # read from. So does the packages shard (its audit mode).
           fetch-depth: ${{ matrix.shard == 'checks' && '0' || ((github.event_name == 'pull_request' && startsWith(matrix.shard, 'any-')) || matrix.shard == 'packages') && '2' || '1' }}
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      # Node's download from actions/node-versions sometimes stalls: "Request timeout" after six minutes, then the step runs
+      # on until the job's cap cancels the shard. Setting Node up takes about 5 s, so each of two tries gets 3 minutes, and
+      # the second starts only when the first did not succeed.
       - uses: actions/setup-node@v4
+        id: node
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - uses: actions/setup-node@v4
+        if: steps.node.outcome != 'success'
+        timeout-minutes: 3
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
@@ -401,7 +415,7 @@ jobs:
     name: test (${{ matrix.node }}, ${{ matrix.shard }})
     needs: [build, plan]
     runs-on: *own-runner
-    timeout-minutes: 30
+    timeout-minutes: 36
     strategy:
       fail-fast: false
       matrix:
@@ -422,7 +436,8 @@ jobs:
     if: needs.plan.outputs.release_only != 'true' && needs.changes.outputs.serve_postgres == 'true'
     # The build job's runner, so the required path is not set by a GitHub-hosted leg.
     runs-on: *own-runner
-    timeout-minutes: 30
+    # 30 min for the shard and the steps around it, and two tries at setting Node up of 3 min each (the test job says why).
+    timeout-minutes: 36
     strategy:
       fail-fast: false
       matrix:
@@ -473,6 +488,15 @@ jobs:
           psql -tAc "SELECT name || '=' || setting FROM pg_settings WHERE name IN ('fsync', 'full_page_writes', 'log_lock_waits', 'deadlock_timeout') ORDER BY name"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
+        id: node
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+      - uses: actions/setup-node@v4
+        if: steps.node.outcome != 'success'
+        timeout-minutes: 3
         with:
           node-version: '24.22.3'
           cache: pnpm
