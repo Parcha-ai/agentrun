@@ -1323,10 +1323,11 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
           await cap.settle(request.id, { end: "charged", usd: finiteUsd(result?.cost_usd) });
           return result;
         } catch (error) {
-          // Sent and maybe billed (its outcome lost, its answer rejected): at what it was charged, else at its hold (null).
-          // One its provider refused unbilled, or that never left, charged nothing: booked at $0 so no later process counts it.
+          // A stop after dispatch can still report the run's share, including an explicit zero.
+          // Keep the hold for a sent failure with no price. An unsent or unbilled request costs nothing.
           const charged = chargedCost(error);
-          await cap.settle(request.id, { end: "charged", usd: charged !== undefined ? charged : unbilled(error) ? 0 : null });
+          const reported = error instanceof DecisionProviderError && error.costBasis === "reported" ? finiteUsd(error.costUsd) : null;
+          await cap.settle(request.id, { end: "charged", usd: charged !== undefined ? charged : unbilled(error) ? 0 : reported });
           throw error;
         }
       }) as F;
