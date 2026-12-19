@@ -997,6 +997,8 @@ export const pushRequestId = (claim: ClaimIdentity) => `${claimRequestId(claim)}
  *  reached (unreachable), or the vendor's own failure that reads as down (a 5xx, a connection refused or reset;
  *  provider-error-words.ts). Never a refused key, quota or capacity, a 4xx, a machine refused or gone, or an abort. */
 export function launchUnreached(error: ComputerError): boolean {
+  // A machine the try made and could not delete (left) was reached: another try would run beside it.
+  if (error.left === true) return false;
   return (error.code === "timeout" || error.code === "unreachable" || error.code === "vendor") && providerErrorClass(error) === "down";
 }
 
@@ -1004,7 +1006,7 @@ export function launchUnreached(error: ComputerError): boolean {
  *  or stale, or refused with the status the vendor answered with. Never a refusal of the spec itself (ComputerError.spec)
  *  or of this server's setup (serverLacks), which no new machine answers otherwise. */
 export function launchMachineGone(error: ComputerError): boolean {
-  if (error.spec === true || error.serverLacks !== undefined) return false;
+  if (error.spec === true || error.serverLacks !== undefined || error.left === true) return false;
   return error.code === "gone" || error.code === "not_found" || error.code === "stale" || (error.code === "refused" && typeof error.status === "number");
 }
 
@@ -1119,6 +1121,8 @@ async function providerLaunch(
       return "kept";
     }
   };
+  // The start's refusal in serve's words: a line it logs of the provider's words is cut of the provider's saved keys.
+  const refusal = (error: ComputerError): Error => createRefusal(error, claim.runId, entry, log, secrets);
   for (let times = 0; ; times++) {
     // A failed try's error, tried again where its provider was not reached, there are tries left, the claim still holds
     // and enough of the budget is left; else what the launch throws.
@@ -1146,13 +1150,13 @@ async function providerLaunch(
     // A stop while the hold is out ends the start with the last try's refusal (none for the first try's), as a stop during
     // a pause does: the meter has let go what it held (compute-cost.ts teeMeter).
     const stoppedHolding = (error: unknown): never => {
-      throw aborted() ? createRefusal(lastFailure ?? { code: "aborted", message: "the run was stopped before its computer started" }, claim.runId, entry, log) : error;
+      throw aborted() ? refusal(lastFailure ?? { code: "aborted", message: "the run was stopped before its computer started" }) : error;
     };
     if (times === 0) ahead = await interval.meter?.before(entry, figuresOf(creating), signal)?.catch(stoppedHolding);
     else {
       const roomMs = (): number => budgetLeft() - Math.max(1, retry.leastMs);
       const endTry = (words: string): never => {
-        throw aborted() ? createRefusal(lastFailure ?? { code: "aborted", message: "the run was stopped before its computer started" }, claim.runId, entry, log) : ownWords(words);
+        throw aborted() ? refusal(lastFailure ?? { code: "aborted", message: "the run was stopped before its computer started" }) : ownWords(words);
       };
       const back = givingBack;
       givingBack = undefined;
@@ -1191,7 +1195,8 @@ async function providerLaunch(
       if (await again(error, cleared)) continue;
       // A create from an image this server built and pinned whose image the vendor no longer holds: built again once from
       // its spec, then started from the new one (heal). Anything else is the create's own refusal.
-      if (heal && !healed && creating.image !== undefined) {
+      // Never past a machine the failed create could not delete (left): the rebuilt image's try would run beside it.
+      if (heal && !healed && creating.image !== undefined && error.left !== true) {
         const fresh = await heal(creating.image, signal);
         // Only a rebuilt image starts the budget over: the rebuild's time is not the start's, so the try from the new image
         // has the launch's whole budget, and what the refused create left is cleared within it as a retry's is. With no
@@ -1217,7 +1222,7 @@ async function providerLaunch(
         log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1}, was answered that its machine is gone or refused (${error.code}); trying once more on a new one: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
         continue;
       }
-      throw createRefusal(error, claim.runId, entry, log);
+      throw refusal(error);
     }
     const ref = { id: created.value.id, name: created.value.name };
     // Its tripwire watched from here, before the connect: one that fails fast deletes it under the connect.

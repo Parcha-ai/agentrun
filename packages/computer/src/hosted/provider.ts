@@ -1445,7 +1445,7 @@ export class HostedProvider implements ComputerProvider {
 			if (!mayHaveMade(code)) return created;
 			this.#end(name);
 			const swept = await this.#deleteNamed(name, nameAsk(this.host, spec));
-			return this.#failAs(created.error, `${this.#label} did not create the machine: ${message}${swept}`);
+			return this.#failAs({ ...created.error, ...(swept.left ? { left: true as const } : {}) }, `${this.#label} did not create the machine: ${message}${swept.words}`);
 		}
 		this.#requests.made(name);
 		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
@@ -1707,7 +1707,10 @@ export class HostedProvider implements ComputerProvider {
 			: gone.error.code === "aborted"
 				? `was deleted, and the wait for it to go was aborted; ${this.#label} ends it at its deadline if the delete did not take`
 				: `could not be deleted (${gone.error.message}); it ends at its deadline`;
-		return this.#failAs(error, `the computer ${ref.name} ${after}: ${error.message}`);
+		// A delete that did not take leaves the machine running: the caller is told (ComputerError.left), never to start
+		// another for the same request beside it.
+		const left = !gone.ok && gone.error.code !== "aborted";
+		return this.#failAs({ ...error, ...(left ? { left: true as const } : {}) }, `the computer ${ref.name} ${after}: ${error.message}`);
 	}
 
 	/**
@@ -1715,26 +1718,29 @@ export class HostedProvider implements ComputerProvider {
 	 * id never came (mayHaveMade), never after a refusal, where a machine under the name is another's. The
 	 * listing shows a new machine a moment after the vendor makes it, so it is read for the name until one shows or
 	 * listedMs passes, as create's listing check reads it. Best effort, in words. `also`: this create's run and epoch
-	 * (nameAsk), which a machine it made carries in its name.
+	 * (nameAsk), which a machine it made carries in its name. `left`: one it found could not be deleted (ComputerError.left);
+	 * none found is not one, as most failed creates made none.
 	 */
-	async #deleteNamed(name: string, also?: Record<string, string>): Promise<string> {
+	async #deleteNamed(name: string, also?: Record<string, string>): Promise<{ readonly words: string; readonly left: boolean }> {
 		const { listedMs, pollMs } = this.#timeouts;
 		const until = Date.now() + listedMs;
 		let found: Machine[];
 		for (let delay = Math.min(LISTED_POLL_MS, pollMs); ; delay = Math.min(delay * 2, pollMs)) {
 			const listed = await foundBy(this.host, "the listing by name", byName(name), this.#timeouts, undefined, also);
-			if (!listed.ok) return `; a machine named ${name} may be left (${listed.error.message}), which ends at its deadline`;
+			if (!listed.ok) return { words: `; a machine named ${name} may be left (${listed.error.message}), which ends at its deadline`, left: false };
 			found = listed.value.filter((machine) => ours(machine.labels, name));
 			if (found.length > 0 || Date.now() >= until) break;
 			await pause(Math.min(delay, until - Date.now()));
 		}
-		if (found.length === 0) return `; no machine named ${name} was listed within ${seconds(listedMs)}, and any it made ends at its deadline`;
+		if (found.length === 0) return { words: `; no machine named ${name} was listed within ${seconds(listedMs)}, and any it made ends at its deadline`, left: false };
 		const said: string[] = [];
+		let left = false;
 		for (const machine of found) {
 			const { gone } = await this.#remove({ id: machine.id, name }, undefined);
+			left ||= !gone.ok;
 			said.push(gone.ok ? `${machine.id} was deleted and read back gone` : `${machine.id} may be left (${gone.error.message}), which ends at its deadline`);
 		}
-		return `; the machine named ${name} it made: ${said.join("; ")}`;
+		return { words: `; the machine named ${name} it made: ${said.join("; ")}`, left };
 	}
 
 	/** The host's delete, never signalled: a delete that cleans up after an abort must outlive it. Not found is done. */

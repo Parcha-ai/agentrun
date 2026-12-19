@@ -586,3 +586,29 @@ test("a retry's hold the run's process never answers within the start's budget s
   for (let i = 0; i < 20 && runner.held.size > 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual([...runner.held], [], "and let it go when the start ran out of room: nothing stays counted against its cap");
 });
+
+test("a create whose machine its provider could not delete (left) is never tried again, gone or not reached: the first may still run, and a second would run and bill beside it", async () => {
+  for (const error of [
+    { code: "not_found", message: "POST /sandboxes answered 404: sandbox not found; the computer computer-0 could not be deleted (503); it ends at its deadline", status: 404, left: true },
+    { code: "gone", message: "the machine is gone; the computer computer-0 could not be deleted (503); it ends at its deadline", left: true },
+    { ...TIMEOUT, left: true },
+    { ...BAD_GATEWAY, left: true },
+  ]) {
+    assert.equal(launchMachineGone(error), false, `gone: ${JSON.stringify(error)}`);
+    assert.equal(launchUnreached(error), false, `not reached: ${JSON.stringify(error)}`);
+    const { made, record, lines } = await claim({ creates: [error] });
+    await assert.rejects(made, /computer_unavailable: /, JSON.stringify(error));
+    assert.deepEqual(record.requests, [REQUEST], `one create only: ${JSON.stringify(error)}`);
+    assert.equal(lines.filter((line) => line.includes("computer start, try") || line.includes("trying once more")).length, 0, lines.join("\n"));
+  }
+});
+
+test("a capacity refusal's log line cuts the provider's saved keys from the provider's words", async () => {
+  const KEY = "opaque0key0with0no0known0shape";
+  const { made, lines } = await claim({ creates: [{ code: "limit", message: `POST /sandboxes answered 429: team over its sandbox quota ${KEY}`, status: 429 }] }, { provider: "e2b", mode: 2, keys: { E2B_API_KEY: KEY } });
+  await assert.rejects(made);
+  const said = lines.filter((line) => line.includes("refused its computer's create for capacity"));
+  assert.equal(said.length, 1, lines.join("\n"));
+  assert.ok(!said[0].includes(KEY), said[0]);
+  assert.match(said[0], /team over its sandbox quota /);
+});

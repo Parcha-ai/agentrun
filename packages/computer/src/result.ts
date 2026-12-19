@@ -48,6 +48,12 @@ export interface ComputerError {
 	 */
 	readonly spec?: true;
 	/**
+	 * A machine this create made may still be running: the provider gave up on it (gone, not found, a step that failed) and
+	 * its delete did not take, so it ends at its deadline. A caller never starts another machine for the same request on
+	 * this answer: a vendor's listing can show the first a moment late, and two would run and bill at once.
+	 */
+	readonly left?: true;
+	/**
 	 * The HTTP status the vendor's API answered with, where the failure is that answer (hosted/rest.ts, orgo-channel.ts):
 	 * absent where no answer came (a socket not opened, a bound passed) or the provider has no HTTP API. A caller reads
 	 * whether the vendor's own server answered from it (a 500) or a gateway did for it (a 502), never from the words.
@@ -86,6 +92,8 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		...(code === "limit" && error.rateLimited === true ? { rateLimited: true as const } : {}),
 		...(code === "limit" && error.sessionLimit !== undefined ? { sessionLimit: error.sessionLimit } : {}),
 		...(code === "refused" && error.code === "refused" && error.spec === true ? { spec: true as const } : {}),
+		// A machine left running stays said whatever the words or code over it: no caller may start another beside it.
+		...(error.left === true ? { left: true as const } : {}),
 	},
 });
 
