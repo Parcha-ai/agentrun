@@ -88,6 +88,10 @@ test("an image's name is dropped when the box holds another case of it the image
   assert.deepEqual(imageEnvNames("Mixed_Name=a1\nMIXED_NAME=b2\n", { Mixed_Name: "a1", MIXED_NAME: "other" }), []);
 });
 
+test("an image's upper-case name is dropped when the box holds a lower or mixed case of it: both sides of the match are folded", () => {
+  for (const other of ["zz_x", "Zz_x"]) assert.deepEqual(imageEnvNames("ZZ_X=a1\n", { ZZ_X: "a1", [other]: "platval" }), [], other);
+});
+
 test("the relay adds the image's names to a process/start's include_only, and touches no other frame or a policy with no list", () => {
   const start = (includeOnly) => JSON.stringify({ id: 1, method: "process/start", params: { argv: ["true"], env: { TERM: "dumb" }, envPolicy: { inherit: "all", exclude: [], includeOnly } } });
   assert.deepEqual(JSON.parse(withImageNames(start(["PATH"]), ["APP_MODE", "PATH"])).params, { argv: ["true"], env: { TERM: "dumb" }, envPolicy: { inherit: "all", exclude: [], includeOnly: ["PATH", "APP_MODE"] } });
