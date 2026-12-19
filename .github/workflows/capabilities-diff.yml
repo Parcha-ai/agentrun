@@ -1,0 +1,38 @@
+name: capabilities-diff
+
+# At a deploy: what two running servers offer, compared (packages/serve/scripts/capabilities-diff.mjs). It reads each
+# server's GET /v2/capabilities, which takes no token, so it needs no secret. It fails on any difference in decision
+# providers, harnesses, tools, what the web tools resolve to, or the browser vendor that
+# packages/serve/scripts/capabilities-diff.allow.json does not name with its why. Run it with the two servers' base URLs,
+# the one being deployed to as b:
+#
+#   gh workflow run capabilities-diff.yml -f a=<base-url> -f b=<base-url>
+#
+# or from a checkout with a build: node packages/serve/scripts/capabilities-diff.mjs --a <base-url> --b <base-url>
+on:
+  workflow_dispatch:
+    inputs:
+      a:
+        description: The first server's base URL
+        required: true
+      b:
+        description: The second server's base URL
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Compare the two servers' capabilities
+        env:
+          A: ${{ inputs.a }}
+          B: ${{ inputs.b }}
+        run: node packages/serve/scripts/capabilities-diff.mjs --a "$A" --b "$B"
