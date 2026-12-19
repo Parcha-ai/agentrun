@@ -1071,7 +1071,7 @@ for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settle
   });
 }
 
-for (const arm of ["absorbed", "absorbed rejected", "absorbed unknown", "absorbed correction", "lost", "protected", "interrupted correction", "stale", "completed", "zero", "unknown", "ordinary", "other epoch", "other decision", "other ticket", "contradictory", "unrelated receipt", "different completed entry", "high hold", "low hold", "no crash", "different price"]) {
+for (const arm of ["absorbed in flight", "run-paid in flight", "absorbed", "absorbed rejected", "absorbed unknown", "absorbed correction", "lost", "protected", "interrupted correction", "stale", "completed", "zero", "unknown", "ordinary", "other epoch", "other decision", "other ticket", "contradictory", "unrelated receipt", "different completed entry", "high hold", "low hold", "no crash", "different price"]) {
   test(`local Jev recovery across runner claims — ${arm}`, async t => {
     const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
     const { decisionJudge } = await import("../dist/runner/workflow-spec.js");
@@ -1079,6 +1079,8 @@ for (const arm of ["absorbed", "absorbed rejected", "absorbed unknown", "absorbe
     const { readLaunchBody } = await import("../dist/run-launch.js");
     const { sessionSpendOf } = await import("@parcha/agentrun-kernel");
     const absorbed = arm.startsWith("absorbed");
+    const dispatched = arm.endsWith("in flight") && Promise.withResolvers();
+    let pending;
     const correction = arm === "interrupted correction" || arm === "absorbed correction";
     const mixed = arm === "contradictory";
     const sibling = arm === "unrelated receipt" || arm === "different completed entry";
@@ -1086,7 +1088,8 @@ for (const arm of ["absorbed", "absorbed rejected", "absorbed unknown", "absorbe
     const held = arm === "low hold" ? 25 : 10000;
     const protectedTurn = journaled || sibling || mixed || arm === "protected" || correction;
     const f = await fixture(t, { absorbed, turnRoom: journaled ? 15000 : sibling ? 20000 : protectedTurn ? 10000 : undefined,
-      gateway: arm === "absorbed rejected" ? { cost: 0.03, observe: body => { body.questions = {}; } }
+      gateway: dispatched ? { cost: 0.03, hold() { dispatched.resolve(); return true; } }
+        : arm === "absorbed rejected" ? { cost: 0.03, observe: body => { body.questions = {}; } }
         : arm.endsWith("unknown") ? { omitUsage: true } : { cost: journaled ? 0.003 : arm === "zero" ? 0 : 0.03 } });
     const first = await f.firstClaim();
     const launch = readLaunchBody((await f.store.runs.launch("run")).body);
@@ -1114,7 +1117,9 @@ for (const arm of ["absorbed", "absorbed rejected", "absorbed unknown", "absorbe
         providers: { default: "jev", providers: { jev: provider }, chargedBy: { jev: "typesafe" } }, park: result => assert.fail(JSON.stringify(result)),
         getCap: () => ({ admit: r => admission(r.id), settle: async () => { throw Error("interrupted before journal settlement"); } }),
       });
-      await assert.rejects(judge({ ...ask, decisionId: "ask" }), /interrupted before journal/);
+      pending = assert.rejects(judge({ ...ask, decisionId: "ask" }), /interrupted before journal/);
+      if (dispatched) await Promise.race([dispatched.promise, pending.then(() => assert.fail("decision ended before dispatch"))]);
+      else await pending;
       if (sibling) await assert.rejects(judge({ ...ask, decisionId: "second" }), /interrupted before journal/);
       if (arm === "different completed entry") {
         const [one, two] = (await f.operator()).local;
@@ -1134,8 +1139,9 @@ for (const arm of ["absorbed", "absorbed rejected", "absorbed unknown", "absorbe
     const receipt = await f.operator();
     if (absorbed) {
       assert.equal(f.gw.requests.length, 1);
-      assert.deepEqual(receipt.local.map(r => r.usd), [0]);
-      if (arm === "absorbed unknown" || arm === "absorbed rejected") assert.equal(receipt.spent, hold);
+      assert.deepEqual(receipt.local?.map(r => r.usd), [0]);
+      if (dispatched) assert.equal(receipt.local[0].operatorUsd, null);
+      if (dispatched || arm === "absorbed unknown" || arm === "absorbed rejected") assert.equal(receipt.spent, hold);
       else assert.equal(receipt.spent, 30000);
     }
     if (arm === "unrelated receipt") {
@@ -1153,6 +1159,12 @@ for (const arm of ["absorbed", "absorbed rejected", "absorbed unknown", "absorbe
       unsent: { [request.ledgerId]: { epoch: first.epoch, turnId: "one" } } });
     await f.store.release(first);
     let next = await f.store.claim("run", "replacement", { leaseMs: 180000 });
+    if (dispatched) {
+      // Only the new claim may settle. The old runner's late answer cannot change the reservation.
+      f.gw.release();
+      await pending;
+      assert.deepEqual(await f.operator(), receipt);
+    }
     const resume = (claim, body) => createDispatchLoop({ recoveryStore: f.store, launchOf: () => f.store.runs.launch("run"),
       resolve: () => () => ({ start: async () => { await body(); return { state: "interrupted" }; } }),
     })({ signal: t.signal, redact: heldRedactor(x => x) }).start(claim);
@@ -1258,6 +1270,13 @@ for (const arm of ["absorbed", "absorbed rejected", "absorbed unknown", "absorbe
     const after = await f.operator();
     assert.equal(after?.decisions, undefined);
     if (absorbed) {
+      if (dispatched) {
+        const usage = await runUsageOverStore(f.store, "run");
+        assert.deepEqual(usage.lines.map(line => [line.usd, line.unpriced ?? 0]), [[0, 0]]);
+        assert.equal(usage.total.usd, 0);
+        const { all, absorbed_usd } = await runCostOverStore(f.store, "run", usage.total.usd);
+        assert.equal(billableOfRead(all.usd, null, absorbed_usd).billable_usd, 0);
+      }
       assert.equal(after.spent, receipt.spent, "recovery cannot debit the operator twice");
       assert.deepEqual(after.local?.map(r => r.usd), [0]);
     }

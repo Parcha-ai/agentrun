@@ -125,7 +125,12 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, tr
   const from = Date.now();
   const rows = {};
   for (const run of runs) {
+    let stopSent = false;
     for (;;) {
+      if (run.stopOnDispatch && gw.requests.length && !stopSent) {
+        await server.command(run.id, { kind: "stop" });
+        stopSent = true;
+      }
       const row = await server.runs.get(run.id);
       if (["ended", "failed", "stopped", "parked"].includes(row.state) && row.runner === null) {
         rows[run.id] = row;
@@ -836,6 +841,21 @@ for (const run of [
   const requests = journal.entries.filter(e => e.kind === "runner.request");
   assert.deepEqual(requests.map(e => e.data.heldUsd), [0, 0, 0]);
   assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0, 0, 0]);
+});
+
+test("cancelling a workflow during an operator-paid decision leaves cap spend and usage at zero", async t => {
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { row, store, journal, gw } = await absorbedWorkflow(t, {
+    gateway: { hold: () => true }, run: { stopOnDispatch: true, cap: 0.000001 },
+  });
+  assert.equal(gw.requests.length, 1);
+  assert.equal(row.state, "stopped");
+  assert.deepEqual(journal.entries.filter(e => e.kind === "runner.request").map(e => e.data.heldUsd), [0]);
+  assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
+  assert.equal(row.costUsd, 0);
+  const usage = await runUsageOverStore(store, "run-1");
+  assert.deepEqual(usage.lines.map(line => [line.usd, line.unpriced ?? 0]), [[0, 0]]);
+  assert.equal(usage.total.usd, 0);
 });
 
 // Answer validation precedes usage validation. A missing answer leaves the operator price unknown.
