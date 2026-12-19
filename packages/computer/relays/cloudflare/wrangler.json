@@ -3,12 +3,12 @@
 	"main": "src/index.ts",
 	"compatibility_date": "2026-11-01",
 	"observability": { "enabled": false },
-	"vars": { "BOX_IMAGE": "ghcr.io/parcha-ai/agentrun-box:864aa1f79834" },
+	"vars": { "BOX_IMAGE": "ghcr.io/parcha-ai/agentrun-box:5679979380c2" },
 	"containers": [
 		{
 			"class_name": "Computer",
 			"scheduling_policy": "durable_object",
-			"images": { "box": { "dockerfile": "./Dockerfile", "build_vars": { "BOX_IMAGE": "ghcr.io/parcha-ai/agentrun-box:864aa1f79834" } } }
+			"images": { "box": { "dockerfile": "./Dockerfile", "build_vars": { "BOX_IMAGE": "ghcr.io/parcha-ai/agentrun-box:5679979380c2" } } }
 		}
 	],
 	"durable_objects": {

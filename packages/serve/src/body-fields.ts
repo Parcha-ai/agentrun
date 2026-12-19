@@ -5,7 +5,7 @@
 
 /** The launch secrets a run's start and a message take beside their own fields (routes/run-launch-secrets.ts handedLaunchSecrets), taken
  *  off the body before its fields are checked. */
-export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth"] as const;
+export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth", "onepassword_token"] as const;
 
 /** A run's start (server.ts runBodyIssues). An inline run takes neither a pinned revision nor pane MCP grants. */
 export const RUN_FIELDS = ["input", "host_scope", "turn_rates", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "cap_pricing", "ceiling_usd", "media_program", "github", "egress", "subagents"] as const;

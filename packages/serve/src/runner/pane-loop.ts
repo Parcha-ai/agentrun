@@ -55,7 +55,7 @@ import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } fro
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
-import { claimMcpGateway, claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
@@ -86,6 +86,8 @@ import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
+import { withRunToken } from "../onepassword/run-token.js";
+import { bashPolicyOf } from "../bash-read-only.js";
 import { claimSubagents } from "../subagents-setting.js";
 import { repoMintOf } from "./repo-token.js";
 import { PANE_SESSION } from "./pane-session.js";
@@ -244,6 +246,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
       },
       start(claim) {
         const work = async () => {
+          // The run's own 1Password token, asked as the claim starts, before anything below awaits: a message that replaces
+          // it while the pane is set up reaches the run's next claim, never this one's commands.
+          const onepasswordAtClaim = claimOnePasswordTokenAtStart({ store: host.store, sealKey: host.sealKey }, claim, (values) => deps.redact!.carry(claim.runId, values));
           const journal = deps.journal(claim);
           const ctx = withAbortSignal(deps.signal, BACKGROUND_CONTEXT);
           // What the journal's writes go under: the claim's signal, but for a runner's shutdown's last mirror (lastMirror).
@@ -630,6 +635,12 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
               : undefined;
             holds.hold({ github: operatorGithub });
+            // The run's own 1Password token (onepassword/run-token.ts): carried into the run's redactor before the CLI starts,
+            // and handed to each command the pane runs beside GitHub's token, cut from what the CLI is shown. Under a bash
+            // policy, carried and handed to no command, as GitHub's token is not.
+            const onepassword = await onepasswordAtClaim;
+            const paneToken = bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined ? onepassword : undefined;
+            const paneCommandEnv = withRunToken(operatorGithub?.commandEnv, paneToken);
             const github = launch.repo === undefined ? undefined : await githubAppAccess(host.store, host.sealKey, launch.input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), repo: launch.repo });
             const repoMint = launch.repo === undefined ? undefined : repoMintOf(github, operatorGithub);
             if (repoMint?.from === "operator") host.log?.(`pane ${claim.runId}: the workspace's run reaches ${launch.repo} with its operator's GitHub token, not the server's App`);
@@ -1114,7 +1125,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const common = {
               serverFacts: host.serverFacts,
               runId: claim.runId,
-              ...(operatorGithub ? { github: { commandEnv: operatorGithub.commandEnv, shown: () => operatorGithub.shown() } } : {}),
+              ...(paneCommandEnv ? { github: { commandEnv: paneCommandEnv, shown: () => [...(operatorGithub?.shown() ?? []), ...(paneToken !== undefined ? [paneToken] : [])] } } : {}),
               claim: {
                 signal: AbortSignal.any([deps.signal, stopping.signal]),
                 underClaim: <T>(operation: () => Promise<T>) => host.store.runs.withBridgeClaim(claim, operation),

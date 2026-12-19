@@ -843,7 +843,7 @@ export class McpServersOverStore {
    *  is done: the values go to this listing alone, and the row keeps the references. Only the owner's credential holds
    *  one (vaultRefIssues refuses it anywhere else). A reference refused is the save's or preview's 422, by header name. */
   private async vaultHeaders(headers: HeaderMap): Promise<{ sent: HeaderMap; values: string[] }> {
-    const lease = new VaultLease({ store: { sealedKeys: this.store.sealedKeys ?? { get: async () => undefined } }, sealKey: this.sealKey, env: this.env });
+    const lease = new VaultLease({ store: { sealedKeys: this.store.sealedKeys ?? { get: async () => undefined }, settings: this.store.settings }, sealKey: this.sealKey, env: this.env });
     try {
       const values: string[] = [];
       const got = await resolveSlots(headers, { lease, carry: (resolved) => values.push(...resolved), to: "listing" });
