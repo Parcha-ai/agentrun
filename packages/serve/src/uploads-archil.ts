@@ -43,7 +43,7 @@ import { ID, type Json } from "./validate.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
 import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
 import { againAfter, archilAnswer, type Backoff, gaveUpWords, writeAgain } from "./workspace/archil-again.js";
-import { redactedProviderText } from "./workspace/provider-error-words.js";
+import { type ProviderTell, redactedProviderText } from "./workspace/provider-error-words.js";
 import { availableDisk, diskNamed, ensureDisk } from "./workspace/archil-disks.js";
 import { stderrLog } from "./workspace/computer-intervals.js";
 import { type ArchilAccount, archilAccount } from "./workspace/archil-key.js";
@@ -541,9 +541,11 @@ export function archilUploads(options: ArchilUploadsOptions) {
     return open && uploadsOn(open, make);
   }
 
-  async function uploadsOn(open: ArchilAccount, make: boolean): Promise<WorkspaceUploads> {
+  /** `tell`: a start's (place), so a failed read of an upload's bytes or write of its mark is said under its run, the
+   *  account key redacted; without, under no run. */
+  async function uploadsOn(open: ArchilAccount, make: boolean, tell?: ProviderTell): Promise<WorkspaceUploads> {
     const diskId = await uploadsDiskId(open, open.control.key(), open.control, make);
-    return diskId === undefined ? new WorkspaceUploads(emptyWorkspace) : new WorkspaceUploads(archilWorkspace(diskOf(open, diskId), UPLOADS_KEY), turnsOf(diskId), { ...(options.backoff ?? ARCHIL_BACKOFF), budgetMs: options.uploadWriteBudgetMs ?? UPLOAD_WRITE_BUDGET_MS });
+    return diskId === undefined ? new WorkspaceUploads(emptyWorkspace) : new WorkspaceUploads(archilWorkspace(diskOf(open, diskId), UPLOADS_KEY, tell ? { tell } : {}), turnsOf(diskId), { ...(options.backoff ?? ARCHIL_BACKOFF), budgetMs: options.uploadWriteBudgetMs ?? UPLOAD_WRITE_BUDGET_MS });
   }
 
   /** In Mode 2, run `runId`'s files (`launch.files`, checked ready) copied into its folder before its row is written: its
@@ -585,8 +587,10 @@ export function archilUploads(options: ArchilUploadsOptions) {
     // deadline: the start answers by then whatever a call to Archil is still waiting on.
     // The start's workspace, read in its request: neither row says it before the start writes them.
     const startedIn = workspaceNow();
+    // Archil's own words for a failed read, write or removal go to the runner log under this run's id, its keys redacted.
+    const tell: ProviderTell = { runId, log: stderrLog, secrets };
     const work = (async () => {
-      const uploads = await uploadsOn(open, false);
+      const uploads = await uploadsOn(open, false, tell);
       // The records and the run's disk are read side by side: neither needs the other. Both settle before either's failure
       // is told, the records' first, so nothing of a refused start is still being made.
       const diskAt = stepNow();
@@ -606,8 +610,6 @@ export function archilUploads(options: ArchilUploadsOptions) {
       signal.throwIfAborted();
       took("run.files.disk", diskAt);
       const runDisk = diskOf(destination, disk.diskId);
-      // Archil's own words for a failed write or removal go to the runner log under this run's id, its key redacted.
-      const tell = { runId, log: stderrLog, secrets };
       const runFolders = archilWorkspace(runDisk, `agents/${agentDirName(agentId)}/runs`, { queueMs: 5_000, tell });
       runs = runFolders;
       // Beside the marks and the copy's look at what inputs/ holds, the run's folders are made from the top down, so each

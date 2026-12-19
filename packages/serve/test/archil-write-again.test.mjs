@@ -15,6 +15,10 @@
 //   its own folder, and a folder it still can't remove is logged ("files: left:") with its disk and key, the account
 //   key redacted there and on each try's line. A start refused at its deadline tries its removal once: its run id is
 //   let go with the refusal, so a later start of that id may have placed its own files there.
+// - a start's failed read of an upload's bytes, or failed write of its marks, is said under its run, the account key
+//   redacted;
+// - a start refused after its files (and a source project's project) were placed is answered only once their removal
+//   has ended (runs-over-store.ts withHeldFiles).
 // Over a loopback S3 server (real SDK, real HTTP) and the Archil fake: nothing leaves this process.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -26,6 +30,7 @@ import { saveArchilSettings } from "../dist/archil-settings.js";
 import { ApiError } from "../dist/errors.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
 import * as placing from "../dist/uploads-archil.js";
+import { withHeldFiles } from "../dist/runs-over-store.js";
 
 const { archilUploads } = placing;
 import { archilDisk, archilWorkspace, WorkspaceError } from "../dist/workspace/index.js";
@@ -176,7 +181,7 @@ async function mode2(t, { backoff = { baseMs: 50, capMs: 50 }, placeTimeoutMs, u
       // Each read of an upload's bytes (the copy's read of its file), counted by key.
       if (typeof name === "string" && name.startsWith("getRange") && typeof value === "function") return (key, ...rest) => {
         if (key.endsWith("/bytes")) reads.set(key, (reads.get(key) ?? 0) + 1);
-        return value.call(target, key, ...rest);
+        return Promise.resolve(failing.read?.(key)).then((failure) => { if (failure) throw failure; return value.call(target, key, ...rest); });
       };
       if (name === "deleteObject" || name === "deleteObjects") return async (keys) => {
         const failure = await failing.remove([keys].flat(), ++deletes);
@@ -459,4 +464,67 @@ test("no runner line of a refused start's removal tries carries the account key"
   await assert.rejects(files.place("run-key2", "agent-key2", launch()));
   const carrying = lines.filter((line) => line.includes(FAKE_ARCHIL));
   assert.deepEqual(carrying, [], `${carrying.length} lines carry the key`);
+});
+
+/** A reset stream whose words carry the account key, as an SDK error that quotes its request could. */
+const keyed = () => new TypeError("fetch failed", { cause: Object.assign(new Error(`Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM for a call made with ${FAKE_ARCHIL}`), { code: "ERR_HTTP2_STREAM_ERROR" }) });
+
+test("no runner line of a start whose copy's reads of its uploads failed on every try carries the account key", async (t) => {
+  const lines = runnerLines(t);
+  const { files, failing, launch } = await mode2(t, { placeTimeoutMs: 600, backoff: { baseMs: 50, capMs: 100 } });
+  failing.read = (key) => (key.endsWith("/bytes") ? keyed() : undefined);
+  await assert.rejects(files.place("run-rd", "agent-rd", launch()));
+  assert.deepEqual(lines.filter((line) => line.includes("run (unknown)")), [], "each line is said under the run");
+  const carrying = lines.filter((line) => line.includes(FAKE_ARCHIL));
+  assert.deepEqual(carrying, [], `${carrying.length} of ${lines.length} lines carry the key: ${JSON.stringify(lines).slice(0, 600)}`);
+});
+
+test("no runner line of a start whose marks failed to write carries the account key", async (t) => {
+  const lines = runnerLines(t);
+  const { files, failing, launch } = await mode2(t, { backoff: { baseMs: 50, capMs: 50 } });
+  failing.fail = (key) => (!key.includes("/work/") && key.includes("run-mk") ? keyed() : undefined);
+  await assert.rejects(files.place("run-mk", "agent-mk", launch()));
+  assert.deepEqual(lines.filter((line) => line.includes("run (unknown)")), [], "each line is said under the run");
+  const carrying = lines.filter((line) => line.includes(FAKE_ARCHIL));
+  assert.deepEqual(carrying, [], `${carrying.length} of ${lines.length} lines carry the key: ${JSON.stringify(lines).slice(0, 600)}`);
+});
+
+test("no runner line of a start whose copy's writes were reset on every try carries the account key", async (t) => {
+  const lines = runnerLines(t);
+  const { files, failing, launch } = await mode2(t, { placeTimeoutMs: 600, backoff: { baseMs: 50, capMs: 100 } });
+  failing.fail = (key) => (key.includes("/work/inputs/") && key.endsWith("triton.whl.02.part") ? keyed() : undefined);
+  await assert.rejects(files.place("run-cp", "agent-cp", launch()));
+  assert.ok(lines.some((line) => line.includes("run run-cp files:") && line.includes("[redacted]")), `the copy's tries are said under the run: ${JSON.stringify(lines).slice(0, 400)}`);
+  const carrying = lines.filter((line) => line.includes(FAKE_ARCHIL));
+  assert.deepEqual(carrying, [], `${carrying.length} of ${lines.length} lines carry the key`);
+});
+
+/** A placing's removal that ends 300 ms after it is asked for, setting `state[name]` then. */
+const slowUndo = (state, name) => () => new Promise((resolve) => setTimeout(() => { state[name] = true; resolve(); }, 300));
+const placedFiles = (state) => ({ place: async (runId, agentId, launch) => ({ launch: { ...launch, filesPlaced: true }, undo: slowUndo(state, "files") }), hold: async () => {}, release: async () => {} });
+
+test("a start whose run write failed after its files were placed ends only once their removal has ended", async () => {
+  const state = {};
+  await assert.rejects(withHeldFiles({ runs: {} }, { files: placedFiles(state) }, "run-w", "agent-w", { id: "rev-w", kind: "agent", body: {} }, { files: ["f1"] }, async () => { throw new Error("write failed"); }), /write failed/);
+  assert.equal(state.files, true, "the removal ended before the start's failure was answered (and its run id let go)");
+});
+
+test("a start whose write answered another run's row ends only once its own placing's removal has ended", async () => {
+  const state = {};
+  const row = await withHeldFiles({ runs: {} }, { files: placedFiles(state) }, "run-w2", "agent-w", { id: "rev-w", kind: "agent", body: {} }, { files: ["f1"] }, async () => ({ id: "another-run" }));
+  assert.equal(row.id, "another-run");
+  assert.equal(state.files, true);
+});
+
+test("a source project's start whose write answered another run's row ends only once its project's and files' removals have ended", async () => {
+  const hex = (c) => c.repeat(64);
+  const sourceSync = { id: hex("a"), snapshot: hex("b"), project: hex("c"), configuration: hex("d") };
+  const revision = { id: "rev-p", kind: "agent", body: { sourceSync } };
+  const state = {};
+  const project = {
+    place: async ({ launch }) => ({ launch: { ...launch, sourceProject: { version: 1, sourceId: sourceSync.id, baselineRevision: revision.id, digest: sourceSync.project, receipt: hex("e") } }, undo: slowUndo(state, "project") }),
+  };
+  const row = await withHeldFiles({ runs: {} }, { files: placedFiles(state), project }, "run-p", "agent-p", revision, { files: ["f1"] }, async () => ({ id: "another-run" }));
+  assert.equal(row.id, "another-run");
+  assert.deepEqual(state, { files: true, project: true }, "both removals ended before the start was answered");
 });
