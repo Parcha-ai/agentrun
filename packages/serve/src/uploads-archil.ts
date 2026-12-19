@@ -20,10 +20,11 @@
 //   whose write got no answer, or a 429 or 5xx, is copied again on ARCHIL_BACKOFF, its turn let go while it waits
 //   (workspace/archil-again.ts). A copy that still fails, or whose next try would start past the deadline, refuses the
 //   start in words (the latter naming the file and its tries, archil-again.ts gaveUpWords), and what it wrote is
-//   removed: tried again on the same backoff for UNDO_BUDGET_MS, and a folder that still can't be removed is logged
-//   ("files: left:", with its disk and key) for a later sweep to find. An upload's writes to the uploads disk are tried
-//   the same way, for UPLOAD_WRITE_BUDGET_MS. The launch then says so
-//   (RunLaunch.filesPlaced) and names the disk, so the claim mounts that disk and copies nothing.
+//   removed: tried again on the same backoff for UNDO_BUDGET_MS while the start still holds its run id, once when the
+//   start was refused at its deadline (the id is let go with that refusal), and a folder that still can't be removed is
+//   logged ("files: left:", with its disk and key) for a later sweep to find. An upload's writes to the uploads disk
+//   are tried the same way, for UPLOAD_WRITE_BUDGET_MS. The launch then says so (RunLaunch.filesPlaced) and names the
+//   disk, so the claim mounts that disk and copies nothing.
 // - Retention (sweepUploads): a file older than the retention (AGENTRUN_UPLOAD_RETENTION, default 7d; "off" keeps every
 //   file) that no run in the store names is deleted. A mark of a run the store no longer has, or keeps only as a deleted
 //   run's tombstone (runKeepsUploads), does not count, but a mark younger than MARK_GRACE_MS does: its run may be
@@ -605,7 +606,9 @@ export function archilUploads(options: ArchilUploadsOptions) {
       signal.throwIfAborted();
       took("run.files.disk", diskAt);
       const runDisk = diskOf(destination, disk.diskId);
-      const runFolders = archilWorkspace(runDisk, `agents/${agentDirName(agentId)}/runs`, { queueMs: 5_000 });
+      // Archil's own words for a failed write or removal go to the runner log under this run's id, its key redacted.
+      const tell = { runId, log: stderrLog, secrets };
+      const runFolders = archilWorkspace(runDisk, `agents/${agentDirName(agentId)}/runs`, { queueMs: 5_000, tell });
       runs = runFolders;
       // Beside the marks and the copy's look at what inputs/ holds, the run's folders are made from the top down, so each
       // file's put lands at once on an Archil that makes no parent for a put (workspace/archil.ts #put). A folder already
@@ -621,8 +624,6 @@ export function archilUploads(options: ArchilUploadsOptions) {
       // No file is written before its marks are: a mark that fails refuses the start, as the copy's own failure does.
       const ready = Promise.allSettled([marked, folders]).then(() => marked).then(() => took("run.files.ready", readyAt));
       ready.catch(() => undefined);
-      // Archil's own words for a failed write go to the runner log under this run's id.
-      const tell = { runId, log: stderrLog, secrets };
       const copyAt = stepNow();
       /** The longest a file of this start waited for a copy slot (PLACE_CONCURRENCY), in ms. */
       let waited = 0;
@@ -641,21 +642,26 @@ export function archilUploads(options: ArchilUploadsOptions) {
       }
       took("run.files.copy", copyAt, { count: files.length, waited: Math.round(waited) });
     })();
-    /** Removes what the placing wrote, once every read and write it started has settled, so none lands after: tried again
-     *  as a copy is (a call that got no answer, a 429 or a 5xx; its session let go, archil-disk.ts) for UNDO_BUDGET_MS. A
-     *  folder still there then is left, and said on the runner log with its disk and key, for a later sweep to find. */
-    const undo = async (): Promise<void> => {
+    /** Removes what the placing wrote, once every read and write it started has settled, so none lands after. With
+     *  `again`, tried again as a copy is (a call that got no answer, a 429 or 5xx; its session let go, archil-disk.ts)
+     *  for UNDO_BUDGET_MS; without, tried once. A folder still there then is left, and said on the runner log with its
+     *  disk and key, for a later sweep to find. */
+    const removeWritten = async (again: boolean): Promise<void> => {
       await work.catch(() => undefined);
       const folders = runs;
       if (folders === undefined) return;
+      const remove = () => folders.remove(runId, { recursive: true, force: true });
       try {
-        await writeAgain(() => folders.remove(runId, { recursive: true, force: true }), { ...backoff, deadlineAt: Date.now() + (options.undoBudgetMs ?? UNDO_BUDGET_MS) });
+        await (again ? writeAgain(remove, { ...backoff, deadlineAt: Date.now() + (options.undoBudgetMs ?? UNDO_BUDGET_MS) }) : remove());
       } catch (error) {
         try {
           stderrLog(`run ${runId} files: left: ${redactedProviderText(`the run's folder agents/${agentDirName(agentId)}/runs/${runId} on Archil disk ${disk?.diskId ?? "(unknown)"} was not removed after its start was refused: ${archilAnswer(error)}`, secrets)}`);
         } catch {}
       }
     };
+    /** The undo of a start still being answered, or whose caller holds its run id until the undo ends (startRun): no
+     *  other start of the same id can have placed files yet, so the removal may be tried again. */
+    const undo = (): Promise<void> => removeWritten(true);
     try {
       await new Promise<void>((resolve, reject) => {
         const onAbort = () => reject(signal.reason);
@@ -666,8 +672,10 @@ export function archilUploads(options: ArchilUploadsOptions) {
       signal.throwIfAborted();
     } catch (error) {
       if (signal.aborted) {
-        // Answered now; what is still in flight is removed once it settles.
-        void undo();
+        // Answered now; what is still in flight is removed once it settles. Tried once: the run id is let go with this
+        // refusal, so a later start of the same id may place its own files there, and a removal tried again for
+        // UNDO_BUDGET_MS would remove them.
+        void removeWritten(false);
         throw refused(`the copy of its files: ${late}`);
       }
       await undo();

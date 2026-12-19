@@ -11,8 +11,10 @@
 //   until its 45 s deadline, letting its copy slot go while it waits; an upload's write for UPLOAD_WRITE_BUDGET_MS. A 4xx
 //   is never tried again. Its pauses double and are jittered (each its lower half and a random part of the rest);
 // - a start's copy that failed until its deadline names the file and its tries, never "Try again in a minute";
-// - a refused start's removal of its folder is tried again on the same backoff, and a folder it still can't remove is
-//   logged ("files: left:") with its disk and key.
+// - a refused start's removal of its folder is tried again on the same backoff, never past its budget nor wider than
+//   its own folder, and a folder it still can't remove is logged ("files: left:") with its disk and key, the account
+//   key redacted there and on each try's line. A start refused at its deadline tries its removal once: its run id is
+//   let go with the refusal, so a later start of that id may have placed its own files there.
 // Over a loopback S3 server (real SDK, real HTTP) and the Archil fake: nothing leaves this process.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -366,4 +368,95 @@ test("a refused start's folder that still can't be removed once its removal's bu
   const left = lines.find((line) => line.includes("run run-left files: left:"));
   assert.ok(left, JSON.stringify(lines));
   assert.match(left, /run run-left files: left: the run's folder agents\/[^ ]+\/runs\/run-left on Archil disk [^ ]+ was not removed after its start was refused: .*ENHANCE_YOUR_CALM/);
+});
+
+test("a refused start's retried removal leaves sibling runs of its agent, one whose id has it as a prefix among them", async (t) => {
+  runnerLines(t);
+  const { files, failing, launch, inputs, deletes } = await mode2(t, { backoff: { baseMs: 50, capMs: 50, jitter: Math.random } });
+  assert.equal((await files.place("abcd", "agent-prefix", launch())).launch.filesPlaced, true);
+  assert.equal((await files.place("ab-x", "agent-prefix", launch())).launch.filesPlaced, true);
+  failing.fail = (key) => (key.includes("/runs/abc/") && key.endsWith("triton.whl.02.part") ? invalidPart() : undefined);
+  const before = deletes();
+  failing.remove = (keys, tries) => (tries - before <= 2 ? resetStream() : undefined);
+  await assert.rejects(files.place("abc", "agent-prefix", launch()), (error) => error instanceof ApiError && error.code === "upstream_failed");
+  assert.ok(deletes() - before >= 3, `the removal was tried again (${deletes() - before})`);
+  assert.deepEqual(inputs("abc"), [], "the refused run's folder is gone");
+  assert.equal(inputs("abcd").length, 2, `the run whose id has the refused one as a prefix keeps its files: ${inputs("abcd")}`);
+  assert.equal(inputs("ab-x").length, 2, "a sibling run keeps its files");
+});
+
+test("a removal that fails on every try ends within its budget, whatever the pauses", async (t) => {
+  runnerLines(t);
+  const { files, failing, launch } = await mode2(t, { backoff: { baseMs: 50, capMs: 50, jitter: Math.random }, undoBudgetMs: 300 });
+  failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? invalidPart() : undefined);
+  failing.remove = () => resetStream();
+  const outcome = await Promise.race([
+    files.place("run-bound", "agent-bound", launch()).then(() => "placed", (error) => (error instanceof ApiError ? "refused" : String(error))),
+    new Promise((resolve) => setTimeout(() => resolve("still removing after 3 s"), 3_000)),
+  ]);
+  assert.equal(outcome, "refused", "the refusal answers once the removal's budget is spent");
+});
+
+test("the files: left line names the folder and never the account key, even when Archil's answer carries it", async (t) => {
+  const lines = runnerLines(t);
+  const { files, failing, launch } = await mode2(t, { backoff: { baseMs: 50, capMs: 50 }, undoBudgetMs: 200 });
+  failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? invalidPart() : undefined);
+  failing.remove = () => new TypeError("fetch failed", { cause: Object.assign(new Error(`Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM for a call made with ${FAKE_ARCHIL}`), { code: "ERR_HTTP2_STREAM_ERROR" }) });
+  await assert.rejects(files.place("run-key", "agent-key", launch()), (error) => error instanceof ApiError && !error.message.includes(FAKE_ARCHIL));
+  const left = lines.find((line) => line.includes("run run-key files: left:"));
+  assert.ok(left, JSON.stringify(lines));
+  assert.match(left, /agents\/agent-key-[0-9a-f]{16}\/runs\/run-key on Archil disk /);
+  assert.ok(!left.includes(FAKE_ARCHIL), `the left line does not carry the key: ${left}`);
+  assert.match(left, /\[redacted\]/);
+});
+
+test("a start whose copy gave up at its deadline is refused, never placed, and its folder is gone", async (t) => {
+  runnerLines(t);
+  const { files, failing, launch, inputs } = await mode2(t, { placeTimeoutMs: 800, backoff: { baseMs: 100, capMs: 200, jitter: () => 0.5 } });
+  failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? resetStream() : undefined);
+  const outcome = await files.place("run-give", "agent-give", launch()).then((placed) => placed, (error) => error);
+  assert.ok(outcome instanceof ApiError && outcome.code === "upstream_failed", `refused, not placed: ${JSON.stringify(outcome?.launch ?? String(outcome))}`);
+  assert.match(outcome.message, /couldn't be written after \d+ tries/);
+  assert.deepEqual(inputs("run-give"), []);
+});
+
+test("a start refused at its deadline whose one removal failed leaves the files a later start of the same run id placed", async (t) => {
+  runnerLines(t);
+  const { files, failing, launch, inputs } = await mode2(t, { placeTimeoutMs: 400, backoff: { baseMs: 300, capMs: 300 } });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  failing.fail = (key, tries) => (key.includes("/runs/run-race/") && key.endsWith("triton.whl.02.part") && tries === 1 ? held.then(() => invalidPart()) : undefined);
+  let removals = 0;
+  failing.remove = (keys) => (keys.some((key) => key.includes("/runs/run-race/")) && ++removals === 1 ? resetStream() : undefined);
+  await assert.rejects(files.place("run-race", "agent-race", launch()), (error) => error instanceof ApiError && /took longer than/.test(error.message));
+  const second = await files.place("run-race", "agent-race", launch());
+  assert.equal(second.launch.filesPlaced, true, "the second start of the id is placed");
+  const placedKeys = inputs("run-race");
+  assert.ok(placedKeys.some((key) => key.endsWith("inputs/head-smoke3.tar")) && placedKeys.some((key) => key.endsWith("inputs/wheels/triton.whl.02.part")), `its files are there: ${placedKeys}`);
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.deepEqual(inputs("run-race"), placedKeys, `the first start's late removal left the second start's files (removals: ${removals})`);
+});
+
+// The budget bounds when a try starts: a try already running is waited for, so the start's run id is let go only once
+// no removal of its folder is in flight.
+test("a refused start answers once its removal's last try has ended, never while it is still removing", async (t) => {
+  runnerLines(t);
+  const { files, failing, launch } = await mode2(t, { backoff: { baseMs: 50, capMs: 50 }, undoBudgetMs: 300 });
+  failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? invalidPart() : undefined);
+  failing.remove = () => new Promise((resolve) => setTimeout(() => resolve(resetStream()), 1_500));
+  const at = Date.now();
+  await assert.rejects(files.place("run-slow", "agent-slow", launch()));
+  const took = Date.now() - at;
+  assert.ok(took >= 1_500 && took < 1_500 + 1_000, `answered after the one try that started inside the budget ended (${took} ms)`);
+});
+
+test("no runner line of a refused start's removal tries carries the account key", async (t) => {
+  const lines = runnerLines(t);
+  const { files, failing, launch } = await mode2(t, { backoff: { baseMs: 50, capMs: 50 }, undoBudgetMs: 200 });
+  failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? invalidPart() : undefined);
+  failing.remove = () => new TypeError("fetch failed", { cause: Object.assign(new Error(`Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM for a call made with ${FAKE_ARCHIL}`), { code: "ERR_HTTP2_STREAM_ERROR" }) });
+  await assert.rejects(files.place("run-key2", "agent-key2", launch()));
+  const carrying = lines.filter((line) => line.includes(FAKE_ARCHIL));
+  assert.deepEqual(carrying, [], `${carrying.length} lines carry the key`);
 });

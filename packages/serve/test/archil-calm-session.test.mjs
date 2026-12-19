@@ -4,7 +4,9 @@
 // session each call came on counted by the gateway):
 // - a write the gateway resets twice and then takes lands, each try after a reset on a new session
 //   (workspace/archil-disk.ts s3Session, renewS3Session);
-// - a write over 16 MiB is a multipart upload, its parts sent one at a time (PART_CONCURRENCY), never one PUT.
+// - a write over 16 MiB is a multipart upload, its parts sent one at a time (PART_CONCURRENCY), never one PUT; a part
+//   reset is sent again under its own number, and a part reset on every try aborts its upload;
+// - a session let go is closed, writes reset together share one new session, and every call keeps its disk and key.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -56,10 +58,15 @@ async function gateway(t, calm = () => false) {
   const objects = new Map();
   const uploads = new Map();
   let parts = 0;
+  let open = 0;
+  const completes = [];
+  const aborts = [];
   let mostParts = 0;
   const s3 = http2.createSecureServer(pem);
   s3.on("session", (session) => {
     sessions.set(session, sessions.size + 1);
+    open++;
+    session.on("close", () => { open--; });
     session.on("error", () => {});
   });
   s3.on("stream", (stream, headers) => {
@@ -69,7 +76,7 @@ async function gateway(t, calm = () => false) {
     const key = url.pathname.slice(DISK.length + 2).split("/").map(decodeURIComponent).join("/");
     const n = (counts.get(`${method} ${key}`) ?? 0) + 1;
     counts.set(`${method} ${key}`, n);
-    const call = { method, key, query: url.search, session: sessions.get(stream.session) };
+    const call = { method, key, query: url.search, session: sessions.get(stream.session), auth: headers.authorization, disk: url.pathname.split("/")[1] };
     calls.push(call);
     if (calm(call, n)) return stream.close(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
     const isPart = method === "PUT" && url.searchParams.has("partNumber");
@@ -95,7 +102,12 @@ async function gateway(t, calm = () => false) {
         uploads.get(url.searchParams.get("uploadId"))[Number(url.searchParams.get("partNumber")) - 1] = body;
         return answer(200, { etag: `"p${url.searchParams.get("partNumber")}"` });
       }
+      if (method === "DELETE" && url.searchParams.has("uploadId")) {
+        aborts.push({ key, uploadId: url.searchParams.get("uploadId") });
+        return answer(204);
+      }
       if (method === "POST" && url.searchParams.has("uploadId")) {
+        completes.push(body.toString());
         objects.set(key, Buffer.concat(uploads.get(url.searchParams.get("uploadId"))));
         return answer(200, { "content-type": "application/xml" }, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Key>${key}</Key><ETag>"whole"</ETag></CompleteMultipartUploadResult>`);
       }
@@ -113,16 +125,16 @@ async function gateway(t, calm = () => false) {
     await Promise.all([new Promise((resolve) => control.close(resolve)), new Promise((resolve) => s3.close(resolve))]);
   });
   const disk = archilDisk({ disk: DISK, region: "aws-us-east-1", key: async () => "loopback-dummy", baseUrl: `http://127.0.0.1:${control.address().port}`, s3BaseUrl: `https://127.0.0.1:${s3.address().port}/` });
-  return { disk, calls, objects, mostParts: () => mostParts };
+  return { disk, calls, objects, mostParts: () => mostParts, open: () => open, sessionCount: () => sessions.size, completes, aborts };
 }
 
 test("a write the S3 gateway reset twice with ENHANCE_YOUR_CALM lands on the third try, each try after a reset on a new HTTP/2 session", async (t) => {
-  const at = "runs/r1/work/inputs/inputs_godot/godot472.xz.part00";
+  const at = "runs/r1/work/inputs/big.bin.part00";
   const gw = await gateway(t, (call, n) => call.method === "PUT" && call.key === at && n <= 2);
   if (gw === undefined) return t.skip("the openssl CLI could not make a self-signed certificate");
   t.mock.method(console, "error", () => {});
   const bytes = Buffer.alloc(256 * 1024, 0x61);
-  const outcome = await archilWorkspace(gw.disk, "runs/r1/work").write("inputs/inputs_godot/godot472.xz.part00", bytes).then(() => "written", (error) => error);
+  const outcome = await archilWorkspace(gw.disk, "runs/r1/work").write("inputs/big.bin.part00", bytes).then(() => "written", (error) => error);
   assert.equal(outcome, "written");
   const puts = gw.calls.filter((call) => call.method === "PUT" && call.key === at);
   assert.equal(puts.length, 3, "2 reset, then the one that landed");
@@ -132,16 +144,74 @@ test("a write the S3 gateway reset twice with ENHANCE_YOUR_CALM lands on the thi
 });
 
 test("a write over 16 MiB is a multipart upload whose parts go one at a time, never one PUT of it all", async (t) => {
-  const at = "runs/r1/work/inputs/inputs_godot/godot472.xz.part01";
+  const at = "runs/r1/work/inputs/big.bin.part01";
   const gw = await gateway(t);
   if (gw === undefined) return t.skip("the openssl CLI could not make a self-signed certificate");
   const bytes = Buffer.alloc(40 * MiB);
   for (let i = 0; i < bytes.length; i += 4096) bytes[i] = (i / 4096) % 251;
-  await archilWorkspace(gw.disk, "runs/r1/work").write("inputs/inputs_godot/godot472.xz.part01", bytes);
+  await archilWorkspace(gw.disk, "runs/r1/work").write("inputs/big.bin.part01", bytes);
   const ofIt = gw.calls.filter((call) => call.key === at);
   assert.deepEqual(ofIt.filter((call) => call.method === "PUT" && call.query === ""), [], "no single PUT of the whole file");
   assert.equal(ofIt.filter((call) => call.method === "POST" && call.query === "?uploads=").length, 1, "one multipart upload begun");
   assert.deepEqual(ofIt.filter((call) => call.method === "PUT").map((call) => new URLSearchParams(call.query).get("partNumber")).sort(), ["1", "2", "3"], "16 MiB parts");
   assert.equal(gw.mostParts(), 1, "one part in flight at a time");
   assert.ok(gw.objects.get(at)?.equals(bytes), "assembled whole");
+});
+
+test("sessions let go after resets are closed, not kept: after 9 resets over 3 writes at most one is open, and every call kept its disk and key", async (t) => {
+  const gw = await gateway(t, (call, n) => call.method === "PUT" && n <= 3);
+  if (gw === undefined) return t.skip("no openssl");
+  t.mock.method(console, "error", () => {});
+  const ws = archilWorkspace(gw.disk, "runs/r1/work");
+  for (const name of ["a.bin", "b.bin", "c.bin"]) assert.equal(await ws.write(`inputs/${name}`, Buffer.alloc(1024, 1)).then(() => "written", (error) => error), "written", name);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(gw.sessionCount() >= 10, `a new session after each reset (${gw.sessionCount()})`);
+  assert.ok(gw.open() <= 1, `old sessions closed: ${gw.open()} of ${gw.sessionCount()} still open`);
+  assert.deepEqual([...new Set(gw.calls.map((call) => `${call.disk} ${call.auth}`))], [`${DISK} Bearer loopback-dummy`], "every call, before and after a renewal, on the same disk with the same key");
+});
+
+test("8 writes reset at once share one new session, the storm not multiplied by its writers", async (t) => {
+  const gw = await gateway(t, (call, n) => call.method === "PUT" && n === 1);
+  if (gw === undefined) return t.skip("no openssl");
+  t.mock.method(console, "error", () => {});
+  const ws = archilWorkspace(gw.disk, "runs/r1/work");
+  // One write first, so the 8 meet a session that is already open.
+  await ws.write("inputs/warm.bin", Buffer.alloc(16, 1)).catch(() => undefined);
+  const before = gw.sessionCount();
+  const outcomes = await Promise.all(Array.from({ length: 8 }, (_, i) => ws.write(`inputs/s${i}.bin`, Buffer.alloc(1024, i)).then(() => "written", (error) => String(error))));
+  assert.deepEqual(outcomes, Array(8).fill("written"));
+  assert.ok(gw.sessionCount() - before <= 2, `sessions opened for 8 writes reset together: ${gw.sessionCount() - before}`);
+});
+
+test("a part reset twice is sent again under its own number, and the completion names each part's etag in order", async (t) => {
+  let part2 = 0;
+  const gw = await gateway(t, (call) => call.method === "PUT" && new URLSearchParams(call.query).get("partNumber") === "2" && ++part2 <= 2);
+  if (gw === undefined) return t.skip("no openssl");
+  t.mock.method(console, "error", () => {});
+  const at = "runs/r1/work/inputs/big.bin";
+  const bytes = Buffer.alloc(40 * MiB);
+  for (let i = 0; i < bytes.length; i += 4096) bytes[i] = (i / 4096) % 251;
+  await archilWorkspace(gw.disk, "runs/r1/work").write("inputs/big.bin", bytes);
+  const partCalls = gw.calls.filter((call) => call.key === at && call.method === "PUT").map((call) => new URLSearchParams(call.query).get("partNumber"));
+  assert.deepEqual(partCalls, ["1", "2", "2", "2", "3"], "part 2 again under its own number");
+  assert.equal(gw.calls.filter((call) => call.key === at && call.method === "POST" && call.query === "?uploads=").length, 1, "one upload begun");
+  assert.equal(gw.completes.length, 1);
+  assert.deepEqual([...gw.completes[0].matchAll(/<PartNumber>(\d+)<\/PartNumber>/g)].map((m) => m[1]), ["1", "2", "3"], "each part once, in order");
+  for (const n of ["1", "2", "3"]) assert.match(gw.completes[0], new RegExp(`<PartNumber>${n}</PartNumber><ETag>[^<]*p${n}[^<]*</ETag>`), `part ${n} with its own etag`);
+  assert.deepEqual(gw.aborts, [], "nothing aborted");
+  assert.ok(gw.objects.get(at)?.equals(bytes), "assembled whole");
+});
+
+test("a multipart write whose part is reset on every try fails and aborts its upload, leaving nothing staged", async (t) => {
+  const gw = await gateway(t, (call) => call.method === "PUT" && new URLSearchParams(call.query).get("partNumber") === "2");
+  if (gw === undefined) return t.skip("no openssl");
+  t.mock.method(console, "error", () => {});
+  const at = "runs/r1/work/inputs/never.bin";
+  const outcome = await archilWorkspace(gw.disk, "runs/r1/work").write("inputs/never.bin", Buffer.alloc(40 * MiB, 7)).then(() => "written", (error) => error);
+  assert.notEqual(outcome, "written");
+  const begun = gw.calls.filter((call) => call.key === at && call.method === "POST" && call.query === "?uploads=").length;
+  assert.equal(begun, 1);
+  assert.deepEqual(gw.aborts, [{ key: at, uploadId: "up-1" }], "the upload it began is aborted");
+  assert.equal(gw.completes.length, 0, "never completed");
+  assert.equal(gw.objects.has(at), false);
 });
