@@ -19,8 +19,6 @@
   ],
   "dependencies": {
     "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0",
     "@parcha/agentrun-serve": "0.1.0-beta.83"
   },
   "scripts": {
