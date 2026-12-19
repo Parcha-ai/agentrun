@@ -12,7 +12,7 @@ import { runnerLedgerKey } from "./runner-ledger.js";
 import { journalSessions } from "./sessions.js";
 import { turnAdmission } from "./turn-limits.js";
 
-// The operator settled, but the claim may have ended before the customer journal recorded the answer.
+// A claim can end after the run share is known but before the journal records it.
 // Restore only the price of the original admission. The workflow still owns the outcome of the decision.
 export async function recoverLocalDecisions(store: Store, claim: Claim, launch: RunLaunch) {
   const { runId } = claim;

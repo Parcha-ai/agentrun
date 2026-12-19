@@ -28,18 +28,9 @@ const READ_MS = 2_000;
 /** How often the run is read while a TUI is attached: its end ends the TUI, which would only try to reconnect. */
 export const WATCH_MS = 5_000;
 export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
-/** How long a pane's command, its TUI gone, leaves this process to end on its own before it exits with its code. */
-export const LEAVE_EXIT_MS = 1_000;
 /** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
 const CAP_READ_MS = 3_000;
 
-/** `code`, a pane's command's once its TUI is gone (a leave, the run's end), and with `io` the process's own an exit
- *  with it after `ms` unless the process ended first. Node's WebSocket waits for the server's answer to its close with
- *  no bound, and its socket holds the process open meanwhile. The timer holds nothing open; a test's io, which has no exit, is untouched. */
-export function leaveWith(io, code, ms = LEAVE_EXIT_MS) {
-  if (typeof io.exit === "function") setTimeout(() => io.exit(code), ms).unref();
-  return code;
-}
 /** A client's WebSocket close: final, masked (a zero mask), status 1000. */
 const CLOSE_FRAME = Buffer.from([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]);
 
@@ -410,8 +401,8 @@ export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkou
  *  with the agent's live pane (of the name `body.pane_name` asks; none, its newest), which this CLI joins. A name other
  *  than main is checked first against a server with named panes off (namedPaneCheck); a read of its panes refused
  *  otherwise (a 500, a 429) stops the start too, nothing posted (paneReadFailed). A refused start fails the command
- *  with the server's words (a live pane of the other CLI's says how to reach or stop it), on a line led by `say` (the
- *  command: "agentrun agy") as the command's other lines are; `missing`, said after them when the server has no such agent. */
+ *  with the server's words on a line led by `say` ("agentrun codex"). If the server has no such agent, the line ends
+ *  with `missing`. */
 export async function startPane({ cli, target, io, say, agent, body, missing }) {
   const unread = await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
   if (unread) throw paneReadFailed({ cli, say, name: body.pane_name, refused: unread, missing });
@@ -445,8 +436,7 @@ export function capKeptLine(say, runId, asked, kept) {
 
 /** Says capKeptLine for `runId`, a run this command attaches to without starting it, when --max-cost-usd `cap` was given:
  *  the run read for its cap (`cost.cap_usd`, absent when it has none), for CAP_READ_MS at most. No cap given: no read,
- *  nothing said. The line said, for the command to say again once its TUI is gone (a TUI clears the screen it starts on,
- *  as agy does), else undefined. */
+ *  nothing said. Returns the line to print again once the TUI is gone, else undefined. */
 export async function sayCapKept({ cli, target, io, say, runId, cap }) {
   if (cap === undefined) return;
   const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.timeout(CAP_READ_MS) }).catch(() => undefined);

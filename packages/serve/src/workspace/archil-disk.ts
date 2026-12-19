@@ -51,7 +51,8 @@ import { GREP_FILE_MAX } from "./workspace.js";
 
 /** One object of a listing: its whole key, its size in bytes, and its time (S3's lastModified, in ms) when the listing
  *  gives one. */
-export type ArchilObject = { readonly key: string; readonly size: number; readonly mtimeMs?: number };
+/** `etag`: the S3 ETag the listing gave, unquoted and in lower case. */
+export type ArchilObject = { readonly key: string; readonly size: number; readonly mtimeMs?: number; readonly etag?: string };
 /** One page of a listing: objects at that level, and the "<prefix>…/" directories below it (with a delimiter). */
 export type ArchilListPage = { readonly objects: readonly ArchilObject[]; readonly commonPrefixes: readonly string[]; readonly next?: string };
 export type ArchilGrepRequest = {
@@ -630,7 +631,9 @@ class SdkArchilDisk implements ArchilDisk {
     }));
     const next = page.isTruncated ? page.nextContinuationToken : undefined;
     return {
-      objects: page.objects.map(({ key, size, lastModified }) => ({ key, size, ...(lastModified === undefined ? {} : { mtimeMs: lastModified.getTime() }) })),
+      objects: page.objects.map(({ key, size, lastModified, etag }) => ({
+        key, size, ...(lastModified === undefined ? {} : { mtimeMs: lastModified.getTime() }), ...(etag ? { etag: etag.replaceAll('"', "").toLowerCase() } : {}),
+      })),
       commonPrefixes: page.commonPrefixes, ...(next === undefined ? {} : { next }),
     };
   }

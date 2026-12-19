@@ -4173,7 +4173,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   const workspaceDisks = workspaceRoutes({
     archil, store, needAgent, listAgents: agents.list, boxesAgain,
-    jsonBody, bodyOf, bytesOf,
+    jsonBody, bodyOf, bytesOf, byHost,
   });
 
   const { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
@@ -4836,6 +4836,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "deleteWorkspaceDiskFile": {
         return await workspaceDisks.deleteFile(res, first!);
+      }
+      case "importWorkspaceDiskFolder": {
+        return await workspaceDisks.importFolder(req, res);
       }
       case "listRunFiles":
         return await files.listRunFiles(res, url, id);

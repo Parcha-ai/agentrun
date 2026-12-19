@@ -5879,6 +5879,38 @@ export interface operations {
       console_url: string;
     };
   };
+  importWorkspaceDiskFolder: {
+    body: {
+      from_disk: string;
+      from_region?: string;
+      from_agent_id: string;
+      runs: string[];
+      external: {
+        source: string;
+        kind: string;
+        id: string;
+      };
+    };
+    answer: {
+      agent_id: string;
+      disk_id: string;
+      files: {
+        path: string;
+        size: number;
+        source_etag: string | null;
+        md5: string;
+        written: {
+          size: number;
+          etag: string | null;
+          md5: string;
+        };
+      }[];
+      not_copied: {
+        path: string;
+        reason: string;
+      }[];
+    };
+  };
   listAgentPanes: {
     body: never;
     answer: {
