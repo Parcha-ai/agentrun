@@ -855,8 +855,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // the session's records) runs now through the bridge under its own id (gate, intent, run, result); one the log
         // finished is answered with its recorded result; one with an intent and no outcome is left to the recovery below,
         // never run again. Each answer is its function_call_output line in the mirrored rollout, which Codex resumes from.
-        // A call the gate parks rejects here, nothing written.
-        await resumeUnstartedCalls(ctx, bridge, danglingCalls(lines), async (call, outcome) => {
+        // A call the gate parks rejects here, nothing written. A drive with nothing to do but hold for clients (an attach
+        // between turns: no submission waiting, no turn to recover) runs none: a client's attach is no turn, and a call its
+        // stopped turn left unstarted is the next turn's to settle, on that turn's own drive.
+        const forClientsOnly = ctx.pending().length === 0 && !recoveryNote(ctx.state());
+        if (!forClientsOnly) await resumeUnstartedCalls(ctx, bridge, danglingCalls(lines), async (call, outcome) => {
           const settled = settleCall(lines, call.callId, outcome);
           journal.append(rolloutStream(resume.threadId), settled.at(-1));
           await journal.flush();

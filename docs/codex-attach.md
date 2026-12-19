@@ -48,7 +48,7 @@ app-server.
    waits for the next submission instead of exiting. It lets go when the last client has been gone for a grace period
    (default 30 s), or near the invocation's deadline, after which the hub relinks the next drive. A client that
    attaches to an idle session starts a drive with no turn: it rebuilds the home from the journal, resumes the thread
-   and holds. A fresh thread is given its rollout at once (an `other` item, which Codex keeps out of the model's input),
+   and holds. That drive runs nothing: a call a stopped turn left unstarted is not run for an attach. A fresh thread is given its rollout at once (an `other` item, which Codex keeps out of the model's input),
    so the client can resume it before the first turn.
 6. **Detach and reattach.** Detaching drops a client and nothing else. A turn in flight goes on and is journaled. A
    client that reattaches, to the same drive or a later one, resumes the run's thread and sees every turn: its own, the

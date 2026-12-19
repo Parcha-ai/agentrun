@@ -19,7 +19,7 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-attach-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 let n = 0;
 
-async function attachedSession(t, { graceMs = 300, script, env = {} } = {}) {
+async function attachedSession(t, { graceMs = 300, script, env = {}, attach = true } = {}) {
   const dir = mkdtempSync(join(ROOT, `t${n++}-`));
   // `script`: what each turn does in order, in place of its text (fake-app-server.mjs FAKE_CODEX_SCRIPT).
   if (script) writeFileSync(join(dir, 'script.json'), JSON.stringify(script));
@@ -36,7 +36,7 @@ async function attachedSession(t, { graceMs = 300, script, env = {} } = {}) {
     sessionsDir: join(dir, 'sessions'),
     standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'remote', FAKE_CODEX_RESUMES: resumes, ...(script ? { FAKE_CODEX_SCRIPT: join(dir, 'script.json') } : {}), ...(typeof env === 'function' ? env(dir) : env) } },
     fetch,
-    attach: { graceMs, linkWaitMs: 20_000 },
+    ...(attach ? { attach: { graceMs, linkWaitMs: 20_000 } } : {}),
   });
   const spec = { key: `step:attach-${n}`, label: 'attach', system: [], tools: [], context: 'fresh' };
   const store = memorySessionStore();
@@ -550,4 +550,75 @@ test("a client naming another client's waiting id gets an id of its own: it cann
   assert.equal(b.find((m) => m.id === 1)?.result?.turn?.id, 'turn-b');
   one.close();
   two.close();
+});
+
+test("a send followed at once by an interrupt, with no turn running and no clients, is the session's next turn, as it was before attach: the interrupt finds no turn to stop", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { attach: false });
+  await s.session.send('first');
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  const sent = s.session.send('second');
+  const stopped = s.session.interrupt();
+  await Promise.all([sent, stopped]);
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  assert.deepEqual(texts(await s.transcript(), 'assistant'), ['echo: first', 'echo: second']);
+});
+
+test("a subscribed client that resumes again and leaves before the answer is not subscribed again by it", async () => {
+  const h = bareHub();
+  h.attached.receive({ id: 1, method: 'turn/start', params: { input: [{ type: 'text', text: 'subscribes' }] } });
+  await h.tick();
+  h.attached.receive({ id: 2, method: 'thread/resume', params: {} });
+  await h.tick();
+  h.attached.close();
+  const before = h.got.length;
+  h.release();
+  await h.tick();
+  h.turn();
+  await h.tick();
+  assert.equal(h.got.length, before, 'nothing is sent to a client that left');
+});
+
+test("a client attaching after a stopped turn's call never started runs no call: the attach is no turn", { timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(ROOT, 'unstarted-'));
+  const file = join(dir, 'script.json');
+  writeFileSync(file, JSON.stringify(['call lookup {"q":"x"}']));
+  const ran = [];
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'never', call: async (args) => { ran.push(args); return { text: 'found' }; } };
+  const adapter = codexAdapter({
+    model: 'luna-test',
+    provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
+    price: () => 0,
+    sessionsDir: join(dir, 'sessions'),
+    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_SCRIPT: file } },
+    attach: { graceMs: 300, linkWaitMs: 20_000 },
+  });
+  const spec = { key: 'u1', label: 'root', system: [], tools: [lookup], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} };
+  // The first claim: the gate parks the call before its intent, and the claim lets the session go.
+  const first = new AbortController();
+  let parked;
+  const wasParked = new Promise((resolve) => (parked = resolve));
+  const a = await adapter.open(spec, { writer: await store.open('u1'), models, signal: first.signal, onEvent: () => {}, gate: async () => (parked(), { park: true }) });
+  await a.send('go');
+  await wasParked;
+  first.abort();
+  await a.turnEnd().catch(() => undefined);
+  await a.close();
+  // The next claim settles the stopped turn, and a client attaches with no turn of its own.
+  const b = await adapter.open(spec, { writer: await store.open('u1'), models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
+  t.after(() => b.close());
+  assert.equal(b.state, 'open_turn');
+  await b.settleOpenTurn();
+  const tui = client(b, { submit: (text, id) => b.send(text, { id }), interrupt: async () => {} });
+  const read = await tui.ask('thread/read', {});
+  assert.ok(read.result?.thread, JSON.stringify(read));
+  await new Promise((r) => setTimeout(r, 500));
+  assert.deepEqual(ran, [], 'the attach ran no call');
+  // The client's own turn is a turn: the held drive takes it, and the stopped turn's call stays unrun.
+  const started = await tui.ask('turn/start', { input: [{ type: 'text', text: 'now' }] });
+  assert.ok(started.result?.turn?.id, JSON.stringify(started));
+  assert.equal((await b.turnEnd()).status, 'completed');
+  assert.deepEqual(ran, []);
+  tui.close();
 });

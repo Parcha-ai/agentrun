@@ -257,7 +257,8 @@ export class CodexAttachHub implements AttachPoint {
         /** This resume answered: once it is the client's last, what was kept goes out and the client is subscribed. */
         const settled = (subscribes: boolean) => {
           if (!resume) {
-            if (subscribes) this.subscribed.add(client);
+            // A client gone before its answer (closed) is never subscribed again.
+            if (subscribes && open) this.subscribed.add(client);
             return;
           }
           resume.ok ||= subscribes;
