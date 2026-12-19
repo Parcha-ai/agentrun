@@ -18,7 +18,7 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-attach-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 let n = 0;
 
-async function attachedSession(t, { graceMs = 300, script } = {}) {
+async function attachedSession(t, { graceMs = 300, script, env = {} } = {}) {
   const dir = mkdtempSync(join(ROOT, `t${n++}-`));
   // `script`: what each turn does in order, in place of its text (fake-app-server.mjs FAKE_CODEX_SCRIPT).
   if (script) writeFileSync(join(dir, 'script.json'), JSON.stringify(script));
@@ -33,7 +33,7 @@ async function attachedSession(t, { graceMs = 300, script } = {}) {
     provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
     price: (_model, usage) => (usage.input + usage.output) / 1e6,
     sessionsDir: join(dir, 'sessions'),
-    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'remote', FAKE_CODEX_RESUMES: resumes, ...(script ? { FAKE_CODEX_SCRIPT: join(dir, 'script.json') } : {}) } },
+    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'remote', FAKE_CODEX_RESUMES: resumes, ...(script ? { FAKE_CODEX_SCRIPT: join(dir, 'script.json') } : {}), ...(typeof env === 'function' ? env(dir) : env) } },
     fetch,
     attach: { graceMs, linkWaitMs: 20_000 },
   });
@@ -59,7 +59,7 @@ async function attachedSession(t, { graceMs = 300, script } = {}) {
       if (session.state === 'open_turn') await session.settleOpenTurn();
     },
   };
-  return { session, folded, transcript, booked, events, door, resumed };
+  return { session, folded, transcript, booked, events, door, resumed, dir };
 }
 
 /** A client: what it was sent, and a request that resolves with its answer. */
@@ -223,3 +223,82 @@ test("a client's turn whose app-server dies mid-turn is recovered from the log l
   await until(() => tui.got.some((m) => m.method === 'turn/completed' && m.params?.turn?.id !== started.result.turn.id && m.params?.turn?.status === 'completed'));
   tui.close();
 });
+
+test("a client's turn whose app-server dies before answering its start is answered by the recovered turn", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { env: (dir) => ({ FAKE_CODEX_DIE_ON: `turn/start ${join(dir, 'died')}` }) });
+  const tui = client(s.session, s.door);
+  const started = await tui.ask('turn/start', { input: [{ type: 'text', text: 'hello' }], clientUserMessageId: 'tui-lost' });
+  assert.equal(typeof started.result?.turn?.id, 'string', JSON.stringify(started));
+  assert.ok(existsSync(join(s.dir, 'died')), 'the first app-server died on the turn/start');
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  assert.equal((await s.folded()).submissions.filter((x) => x.id === 'tui-lost').length, 1);
+  tui.close();
+});
+
+test("a client's id that an earlier turn took is replaced, and its turn/start is still answered", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  const tui = client(s.session, s.door);
+  const one = await tui.ask('turn/start', { input: [{ type: 'text', text: 'one' }], clientUserMessageId: 'same' });
+  assert.ok(one.result.turn.id);
+  await s.session.turnEnd();
+  const two = await tui.ask('turn/start', { input: [{ type: 'text', text: 'two' }], clientUserMessageId: 'same' });
+  assert.ok(two.result?.turn?.id, JSON.stringify(two));
+  assert.notEqual(two.result.turn.id, one.result.turn.id);
+  await s.session.turnEnd();
+  const ids = (await s.folded()).submissions.map((x) => x.id);
+  assert.equal(ids.length, 2);
+  assert.equal(ids[0], 'same');
+  assert.notEqual(ids[1], 'same');
+  tui.close();
+});
+
+test("a close with a drive held for a client returns once that drive's app-server is gone", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { env: (dir) => ({ FAKE_CODEX_PID: join(dir, 'pid') }) });
+  await s.session.send('first');
+  await s.session.turnEnd();
+  const tui = client(s.session, s.door);
+  await tui.ask('thread/resume', {});
+  // Held for the client past its turn: app-server is alive.
+  const pid = Number(readFileSync(join(s.dir, 'pid'), 'utf8'));
+  assert.ok(alive(pid));
+  await s.session.close();
+  assert.ok(!alive(pid), 'the held drive let its app-server go before the close returned');
+  tui.close();
+});
+
+test("a client's thread/unsubscribe is its own: the session's connection stays subscribed and its next turn ends", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  await s.session.send('first');
+  await s.session.turnEnd();
+  const tui = client(s.session, s.door);
+  const { result } = await tui.ask('thread/resume', {});
+  assert.deepEqual((await tui.ask('thread/unsubscribe', { threadId: result.thread.id })).result, { status: 'unsubscribed' });
+  await s.session.send('after the unsubscribe');
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  assert.equal(texts(await s.transcript(), 'assistant').at(-1), 'echo: after the unsubscribe');
+  tui.close();
+});
+
+test("a client's stop naming a turn that already ended stops nothing; one naming the running turn stops it", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  const tui = client(s.session, s.door);
+  const one = await tui.ask('turn/start', { input: [{ type: 'text', text: 'one' }] });
+  await s.session.turnEnd();
+  const busy = await tui.ask('turn/start', { input: [{ type: 'text', text: 'busy lines' }] });
+  const late = await tui.ask('turn/interrupt', { threadId: 'x', turnId: one.result.turn.id });
+  assert.match(late.error?.message ?? '', /not running/, JSON.stringify(late));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(s.events.filter((e) => e.type === 'turn_end').length, 1, 'the running turn was not stopped');
+  assert.deepEqual((await tui.ask('turn/interrupt', { threadId: 'x', turnId: busy.result.turn.id })).result, {});
+  assert.equal((await s.session.turnEnd()).status, 'interrupted');
+  tui.close();
+});
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -23,10 +23,12 @@ app-server.
    the session's clients across drives, so an app-server restart or a new drive is a relink and the TUI does not see it.
 2. **Every turn has one door.** A client's `turn/start` and `turn/steer` are never forwarded raw. The hub hands their
    text to the host's door (the run's message queue, the same one the console posts to), under the client's
-   `clientUserMessageId`. The host sends it to the session as a follow-up, and the drive places the submission
-   (durable) before it calls `turn/start` itself. The hub answers the client's `turn/start` with that turn once the
-   drive has started it. So the harness drives every turn. No turn is "observed": recovery after a crash sees a placed
-   submission and an intent for every effect, exactly as for a console turn.
+   `clientUserMessageId` (a fresh id when the session already holds that one). The host sends it to the session as a
+   follow-up, and the drive places the submission (durable) before it calls `turn/start` itself. The hub answers the
+   client's `turn/start` with that turn once the drive has started it, or with an error once no turn will (the turn
+   failed or stopped, the session closed); a turn recovered after a crash answers the clients whose submissions it
+   carries. So the harness drives every turn. No turn is "observed": recovery after a crash sees a placed submission
+   and an intent for every effect, exactly as for a console turn.
 3. **One run, one thread.** `thread/start` and `thread/fork` are refused ("a new conversation is a new run").
    `thread/resume` and `thread/read` name the run's thread, whatever id the client sent. `thread/list` answers only that
    thread, so `codex resume --last` finds it. `turn/interrupt` is the host's interrupt of the run's turn (the console's

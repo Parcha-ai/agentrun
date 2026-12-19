@@ -10,7 +10,8 @@
 //   one the console posts to), under the client's message id. The host sends it to the session, the drive places it
 //   (durable) and starts the Codex turn itself, and the client's `turn/start` is answered with that turn. Every turn has
 //   one writer and an intent before it starts, whoever typed it.
-// - `turn/interrupt` is the host's interrupt of the run's turn.
+// - `turn/interrupt` is the host's interrupt of the run's turn, when it names the turn running (or none).
+// - `thread/unsubscribe` is the client's own: answered here, the harness's one connection kept subscribed.
 // - `thread/start` and `thread/fork` are refused: a new conversation is a new run. `thread/resume` and `thread/read` name
 //   the run's thread whatever id was sent, and `thread/list` lists it alone.
 // - A few read-only methods pass as asked. Every other is refused.
@@ -71,9 +72,9 @@ export const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 export const NEW_RUN = 'agentrun: a new conversation is a new run: start one with `agentrun codex`. This run keeps one thread.';
 
 /** Methods passed to app-server as asked: they read and change nothing of the session's. */
-const PASS = new Set(['model/list', 'account/read', 'account/rateLimits/read', 'config/read', 'configRequirements/read', 'collaborationMode/list', 'experimentalFeature/list', 'permissionProfile/list', 'mcpServerStatus/list', 'skills/list', 'thread/loaded/list', 'thread/turns/list', 'thread/items/list', 'thread/unsubscribe']);
+const PASS = new Set(['model/list', 'account/read', 'account/rateLimits/read', 'config/read', 'configRequirements/read', 'collaborationMode/list', 'experimentalFeature/list', 'permissionProfile/list', 'mcpServerStatus/list', 'skills/list', 'thread/loaded/list', 'thread/turns/list', 'thread/items/list']);
 /** Every method a client may ask: PASS, and those the hub answers itself. */
-export const CLIENT_METHODS: readonly string[] = ['initialize', 'thread/start', 'thread/fork', 'thread/resume', 'thread/read', 'thread/list', 'turn/start', 'turn/steer', 'turn/interrupt', ...PASS];
+export const CLIENT_METHODS: readonly string[] = ['initialize', 'thread/start', 'thread/fork', 'thread/resume', 'thread/read', 'thread/list', 'turn/start', 'turn/steer', 'turn/interrupt', 'thread/unsubscribe', ...PASS];
 
 const METHOD_NOT_FOUND = -32601;
 const INVALID_PARAMS = -32602;
@@ -104,10 +105,16 @@ export class CodexAttachHub implements AttachPoint {
   private linked: { promise: Promise<AttachLink>; resolve: (link: AttachLink) => void };
   private leftAt = -Infinity;
   private graceTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The Codex turn running, as app-server's notifications say (`turn/started` to its end). */
+  private turnId: string | undefined;
   /** Clients' turns not yet started, by submission id. */
   private readonly starts = new Map<string, (answer: unknown) => void>();
 
-  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; wake?: () => void; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
+  /**
+   * `used`: whether the session already holds a submission with this id (one an earlier turn took): a client's
+   * repeated id is replaced, as the session would replace it, before its start is waited on.
+   */
+  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; wake?: () => void; used?: (id: string) => boolean; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
     this.linked = this.waiting();
   }
 
@@ -144,19 +151,35 @@ export class CodexAttachHub implements AttachPoint {
   unlink(link: AttachLink): void {
     if (this.live !== link) return;
     this.live = undefined;
+    // That app-server's turn went with it: a recovered one is announced anew.
+    this.turnId = undefined;
     this.linked = this.waiting();
     // Clients still here: the next drive is wanted now, not at their next request.
     if (this.clients.size) this.options.wake?.();
   }
 
   notify(notification: { method: string; params?: unknown }): void {
+    const turn = (notification.params as { turn?: { id?: unknown } } | undefined)?.turn?.id;
+    if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
+    else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
     for (const client of this.clients) client.send({ method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) });
   }
 
   started(id: string, answer: unknown): void {
+    // Codex answers turn/start before it announces the turn: a client's stop right after its answer names this turn.
+    const turn = (answer as { turn?: { id?: unknown } } | undefined)?.turn?.id;
+    if (typeof turn === 'string') this.turnId = turn;
     const resolve = this.starts.get(id);
     this.starts.delete(id);
     resolve?.(answer);
+  }
+
+  /** No turn will start for the clients still waiting (the turn failed or was stopped, its input settled, the session
+   *  closed): each is answered now, with an error. */
+  drop(): void {
+    const waiting = [...this.starts.values()];
+    this.starts.clear();
+    for (const resolve of waiting) resolve(undefined);
   }
 
   /** A client joins, its turns going through `door`. With no drive live, the host is asked for one (`wake`): a session
@@ -218,7 +241,7 @@ export class CodexAttachHub implements AttachPoint {
       case 'turn/steer': {
         const text = textOf(params.input);
         const given = params.clientUserMessageId;
-        const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.starts.has(given) ? given : randomUUID();
+        const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.starts.has(given) && !this.options.used?.(given) ? given : randomUUID();
         if (method === 'turn/steer') {
           // Steered or not, it is the run's next message: answered once queued, with the turn the client named.
           await door.submit(text, id);
@@ -234,12 +257,20 @@ export class CodexAttachHub implements AttachPoint {
         }
         const answer = await started;
         own.delete(id);
-        if (answer === undefined) throw new Refused(INVALID_REQUEST, 'agentrun: the turn ended before Codex started it');
+        if (answer === undefined) throw new Refused(INVALID_REQUEST, 'agentrun: no start was seen for this turn (it failed, was stopped, or its answer was lost): read the thread for what ran');
         return answer;
       }
-      case 'turn/interrupt':
+      case 'turn/interrupt': {
+        // A stop for a turn that already ended (sent late, or another client's turn runs now) stops nothing.
+        const named = params.turnId;
+        if (typeof named === 'string' && named !== this.turnId) throw new Refused(INVALID_REQUEST, 'agentrun: that turn is not running');
         await door.interrupt();
         return {};
+      }
+      case 'thread/unsubscribe':
+        // app-server's subscription is the harness's connection, which every client shares: unsubscribing it would
+        // stop the turn's own notifications. A client that leaves closes its socket.
+        return { status: 'unsubscribed' };
     }
     if (method !== 'initialize' && !CLIENT_METHODS.includes(method)) throw new Refused(METHOD_NOT_FOUND, `agentrun: ${method.slice(0, 80)} is not offered to an attached client`);
     const link = await this.whenLinked();

@@ -315,7 +315,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // web_search setting allows it, read before each request (a deny or ask set mid-run drops it from the next one).
       const searchAllowed = options.webSearch && io.permission ? async () => (await io.permission!("web_search")) === "allow" : undefined;
       // The session's attach point: its clients outlive each drive (attach.ts). `wake` starts a drive with no turn for them.
-      const hub = options.attach ? new CodexAttachHub({ ...options.attach, wake: () => wake(), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      const hub = options.attach ? new CodexAttachHub({ ...options.attach, wake: () => wake(), used: (id) => drive.state().submissions.some((s) => s.id === id), ...(options.log ? { log: options.log } : {}) }) : undefined;
       /** Each told once a session turn's end is in the log: a drive that holds for clients runs on past it. */
       const turnEnded = new Set<() => void>();
       const harnessOptions: CodexHarnessOptions = {
@@ -460,6 +460,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
               }
               // Halted by anything else: failed, naming why.
               else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
+              // The drive is gone (a rebuilt one would have left no outcome yet): no client's turn starts on it.
+              if (outcome) hub?.drop();
             }
           }
           finish(next);
@@ -578,7 +580,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         halt: (reason) => drive.halt?.(reason),
         holdsTurn: () => holdsTurn(drive.state()),
         releaseWarm: initialState === "new" && !io.signal.aborted ? harness.warm(drive) : undefined,
-        closeHost,
+        // A drive held for clients is not the turn's (`running`): its cleanup (its machine, its lease) is in before the close returns.
+        closeHost: async () => {
+          await driving?.done.catch(() => {});
+          hub?.drop();
+          await closeHost();
+        },
       });
       return {
         get state() { return session.state; },
@@ -608,9 +615,16 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout).clientIds).map((s) => s.id);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
+          // Its input is carried into the next message, under that message's id: no client's turn starts under its own.
+          hub?.drop();
         },
         turnEnd: session.turnEnd,
-        interrupt: session.interrupt,
+        // As close: a held drive's cleanup is in before the interrupt returns (the drive it halted, not one a client wakes after).
+        async interrupt() {
+          const held = driving;
+          await session.interrupt();
+          await held?.done.catch(() => {});
+        },
         close: session.close,
         // The session's one model route, for the host's own request beside Codex's: the session's host port, which never
         // restarts once closed.

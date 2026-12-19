@@ -133,9 +133,13 @@ const typeMs = Number(process.env.FAKE_CODEX_TYPE_MS ?? 2);
 const thinkMs = Number(process.env.FAKE_CODEX_THINK_MS ?? 10);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
-const notify = (method, params) => send({ method, params });
+// After `thread/unsubscribe` the connection hears nothing of the thread, as app-server's subscriber does.
+let unsubscribed = false;
+const notify = (method, params) => void (unsubscribed || send({ method, params }));
 const methodLog = process.env.FAKE_CODEX_LOG;
 const frameLog = process.env.FAKE_CODEX_FRAMES;
+// `FAKE_CODEX_PID`: a file this process writes its pid to, the latest app-server's.
+if (process.env.FAKE_CODEX_PID) writeFileSync(process.env.FAKE_CODEX_PID, String(process.pid));
 
 let thread; // { id, path, dynamicTools, lines: [] }
 let active; // { id, steers: [] }
@@ -704,6 +708,7 @@ async function handle(m) {
       return reply({ thread: { id, path }, approvalPolicy: p.approvalPolicy, sandbox: { type: 'readOnly' } });
     }
     case 'thread/resume': {
+      unsubscribed = false;
       const path = findRollout(p.threadId);
       if (!path) return fail(-32600, `no rollout found for thread id ${p.threadId}`);
       const lines = readFileSync(path, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -715,6 +720,9 @@ async function handle(m) {
       if (process.env.FAKE_CODEX_RESUMES) appendFileSync(process.env.FAKE_CODEX_RESUMES, `${p.threadId}\n`);
       return reply({ thread: { id: p.threadId, path, ...(p.excludeTurns ? {} : { turns: turnsOf(lines) }) } });
     }
+    case 'thread/unsubscribe':
+      unsubscribed = true;
+      return reply({ status: 'unsubscribed' });
     case 'thread/list': {
       const ids = [];
       const walk = (d) => existsSync(d) && readdirSync(d).forEach((name) => (statSync(join(d, name)).isDirectory() ? walk(join(d, name)) : /^rollout-.*-([0-9a-f-]{36})\.jsonl$/.test(name) && ids.push(/([0-9a-f-]{36})\.jsonl$/.exec(name)[1])));

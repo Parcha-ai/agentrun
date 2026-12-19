@@ -1556,7 +1556,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // Steers Codex refused (their turn ended first): each gets the next Codex turn of the same session turn.
       const carry: Submission[] = [];
       /** One Codex turn, to its end line. The session's turn ends in `turn`. */
-      const codexTurn = async (text: string, clientId: string): Promise<TurnOutcome> => {
+      const codexTurn = async (text: string, clientId: string, answers: readonly string[] = []): Promise<TurnOutcome> => {
         // A Codex turn of its own: the model proxy, which refuses answer requests once a turn's answer stopped, admits them.
         machine.openTurn?.();
         // The invocation's first message carries, once, what the model must hear about the sandbox (its files were lost).
@@ -1589,8 +1589,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         starting.catch(() => undefined);
         const started = await guard(Promise.race([starting, completed.then(() => undefined)]));
         t.id ??= started?.turn?.id;
-        // A client waiting on this turn's start (attach.ts) is answered with it.
-        options.attach?.started(clientId, started);
+        // A client waiting on this turn's start (attach.ts) is answered with it, as is one whose submission a recovered turn
+        // carries or had placed (`answers`).
+        for (const id of new Set([clientId, ...answers])) options.attach?.started(id, started);
         const steering = steer(t);
         let result: Awaited<ActiveTurn['completed']>;
         try {
@@ -1640,8 +1641,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
        * placed in this turn, so the turn ends only after them: a crash in
        * one of them is recovered as part of it.
        */
-      const turn = async (text: string, clientId: string) => {
-        let outcome = await codexTurn(text, clientId);
+      const turn = async (text: string, clientId: string, answers: readonly string[] = []) => {
+        let outcome = await codexTurn(text, clientId, answers);
         // A script the code-mode host did not run fails the whole session turn: a carried steer's Codex turn that completes
         // after it does not end the turn completed.
         let hostFailure = hostFailures.has(outcome) ? outcome : undefined;
@@ -1725,6 +1726,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           const unrun = await code.unrunInLastTurn(lines);
           // This app-server is a new one: what the turn's host said went with the one that crashed.
           await endTurn(unrun === undefined ? { status: 'completed' } : hostFailedEnd(unrun));
+          // A client waiting on this turn's start: its turn ran, but the answer went with the app-server that crashed.
+          for (const id of note.turn.placed) options.attach?.started(id, undefined);
         } else {
           let text = note.text;
           if (owed.length) {
@@ -1737,7 +1740,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           // Codex answers again from the interrupted step: what a reader saw of its reply is replaced by what the log kept.
           ctx.live(restartEvent(note.turn));
           // Its client id names the submissions the note carries: once Codex has recorded it, they are not owed again.
-          await turn(text, recoveryClientId(n, [...owed, ...note.pending]));
+          await turn(text, recoveryClientId(n, [...owed, ...note.pending]), [...note.turn.placed, ...note.pending.map((s) => s.id)]);
         }
       }
 
