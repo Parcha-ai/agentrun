@@ -1087,7 +1087,7 @@ async function local(entry, argv, env, io) {
 const EXTERNAL_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 /** Names of removed commands. An older CLI installed agentrun-NAME programs for them, so PATH is never searched for these. */
-const RETIRED = new Set(["pi"]);
+const RETIRED = new Set(["pi", "claude", "agy"]);
 
 /** The extensions a program has on Windows, tried in this order (.bat and .cmd to refuse them by name: external). */
 const WINDOWS_PROGRAMS = [".com", ".exe", ".bat", ".cmd"];
