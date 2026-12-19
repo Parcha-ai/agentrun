@@ -339,15 +339,19 @@ for (const [i, file] of [
   });
 }
 
-test("a file read holding a held value base64, base64url or hex encoded is refused", async () => {
+test("a file read holding a held value base64, base64url or hex encoded, or wrapped as base64 (76 characters) and xxd -p (60) print it, is refused", async () => {
   const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
-  // Bytes that make base64 use + and / and base64url use - and _.
+  // Bytes that make base64 use + and / and base64url use - and _; long enough that both wraps apply.
   const value = `??>??/${FORMED}${FORMED}`;
   const bytes = Buffer.from(value);
+  const base64 = bytes.toString("base64");
+  const hex = bytes.toString("hex");
   const files = {
-    base64: `token=${bytes.toString("base64")}\n`,
+    base64: `token=${base64}\n`,
     base64url: `token=${bytes.toString("base64url")}\n`,
-    hex: `${bytes.toString("hex").toUpperCase()}\n`,
+    hex: `${hex.toUpperCase()}\n`,
+    "base64 wrapped": `${base64.slice(0, 76)}\n${base64.slice(76)}\n`,
+    "hex wrapped": `${hex.slice(0, 60)}\n${hex.slice(60, 120)}\n${hex.slice(120)}\n`,
   };
   for (const [name, file] of Object.entries(files)) {
     assert.equal(file.includes(value), false, `${name}: the file never holds the value as written`);
@@ -355,6 +359,20 @@ test("a file read holding a held value base64, base64url or hex encoded is refus
     assert.equal(held.error?.code, -32000, name);
     assert.equal(held.result, undefined, name);
   }
+});
+
+test("a file read holding a held value's hex only inside a terminal link's URL, which a person never sees, is refused, as command output masks it", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const { byteMask } = await import("../dist/onepassword/screen-mask.js");
+  const value = FORMED;
+  const hex = Buffer.from(value).toString("hex");
+  // An OSC 8 link: the URL is in the bytes, and only "open" is shown.
+  const file = `\x1b]8;;https://example.test/?k=${hex}\x1b\\open\x1b]8;;\x1b\\\n`;
+  assert.equal(file.includes(value), false, "the file never holds the value as written");
+  assert.equal(byteMask(() => [value])(Buffer.from(file)).toString(), file.replace(hex, "*".repeat(hex.length)), "command output masks the URL's hex");
+  const held = await fileRead(codexRelay({ shown: () => [value] }), 1, file);
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
 });
 
 test("a file read with no held value in it comes back byte for byte: text, binary bytes, an empty file and control bytes", async () => {

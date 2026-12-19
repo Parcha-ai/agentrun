@@ -134,6 +134,31 @@ test("live masks recognize distinct base64 alphabets, padding and mixed-case hex
   }
 });
 
+/** `text` cut into lines of `width` characters, each ended by a line break, as `base64` (76) and `xxd -p` (60) print. */
+const wrapAt = (text, width) => text.match(new RegExp(`.{1,${width}}`, "g")).map((line) => `${line}\n`).join("");
+
+test("an encoding a tool wraps across lines (base64 at 76 characters, xxd -p at 60) is masked on every view, over and under the wrap, its line breaks kept", () => {
+  // made() is 28 bytes: one is under both wraps, three (84 bytes) over both.
+  for (const [tool, width, encode] of [["base64", 76, (bytes) => bytes.toString("base64")], ["xxd -p", 60, (bytes) => bytes.toString("hex")]]) {
+    for (const value of [made(), made() + made() + made()]) {
+      const form = encode(Buffer.from(value));
+      const printed = wrapAt(form, width);
+      const over = form.length > width;
+      assert.equal(printed.split("\n").length - 1, over ? Math.ceil(form.length / width) : 1, `${tool}: the rows of the case`);
+      const line = `out\n${printed}end`;
+      const shown = `out\n${printed.replace(/[^\n]/g, "*")}end`;
+      const name = `${tool} ${over ? "over" : "under"} the wrap`;
+      assert.equal(byteMask(() => [value])(Buffer.from(line)).toString(), shown, `${name}: bytes`);
+      assert.equal(streamMask(() => [value])(line), shown, `${name}: screen`);
+      const result = JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text: line }] } });
+      assert.equal(JSON.parse(lineMask(() => [value])(result)).result.content[0].text, shown, `${name}: pi result`);
+      assert.equal(lineMask(() => [value])(line), shown, `${name}: a pi line that is not JSON`);
+      const editor = JSON.stringify({ type: "extension_ui_request", method: "editor", prefill: line });
+      assert.equal(JSON.parse(lineMask(() => [value])(editor)).prefill, shown, `${name}: editor prefill`);
+    }
+  }
+});
+
 test("pi's RPC lines: a value as is and inside a JSON string, each masked", () => {
   const value = `${made()}"\\q`;
   const line = JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text: `out ${value}\n` }] } });
@@ -155,7 +180,7 @@ test("pi masks the JSON-escaped spelling of a held value inside a decoded RPC st
   assert.equal(dialogAnswer(request, { value: shown }, [value]).value, escaped);
 });
 
-test("a value of many lines (a private key) is found as it is printed or read back, across chunks, its line breaks kept", () => {
+test("a value of many lines (a private key) is found as it is printed or read back, across chunks and in pi's lines, its line breaks kept", () => {
   const lines = [made(), made(), made()];
   const key = `-----BEGIN KEY-----\n${lines.join("\n")}\n-----END KEY-----`;
   const masked = (text) => text.replace(/[^\n]/g, "*");
@@ -167,6 +192,10 @@ test("a value of many lines (a private key) is found as it is printed or read ba
   assert.equal(mask(drawn.slice(0, cut)) + mask(drawn.slice(cut)), drawn.replace(/[^\r\n]/g, "*"));
   const bytes = Buffer.from(`${key}\n`, "utf8");
   assert.equal(byteMask(() => [key])(bytes).toString("utf8"), `${masked(key)}\n`);
+  // pi's lines: a string that holds it whole, and a line that is not JSON, keep its line breaks too.
+  const result = JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text: `out:\n${key}\n` }] } });
+  assert.equal(JSON.parse(lineMask(() => [key])(result)).result.content[0].text, `out:\n${masked(key)}\n`, "pi result");
+  assert.equal(lineMask(() => [key])(`out:\n${key}\n`), `out:\n${masked(key)}\n`, "a pi line that is not JSON");
 });
 
 test("a split the longest head would miss: a value whose start repeats, ended part way twice, is still caught in the next chunk", () => {
@@ -217,13 +246,16 @@ test("a person's answer to a dialog that went out masked goes back with what the
   assert.equal(dialogAnswer(select, asOffered, [value]), asOffered);
   const cancel = { type: "extension_ui_response", id: "d1", cancelled: true };
   assert.equal(dialogAnswer(select, cancel, [value]), cancel);
-  // An editor: the person's text, each run of *s as long as one value the prefill held put back; a run as long as two
-  // values the prefill held stays, as does a run the person typed of another length.
+  // An editor: the person's text, each run of *s as long as one value the prefill held put back; runs as long as two
+  // values the prefill held go back by their order while the answer keeps the prefill's runs, and stay once it does
+  // not (which of the two the person kept could not be told), as does a run the person typed of another length.
   const editor = JSON.stringify({ type: "extension_ui_request", id: "d2", method: "editor", title: "Edit", prefill: `a=${value}\nb=${longer}` });
   assert.deepEqual(dialogAnswer(editor, { type: "extension_ui_response", id: "d2", value: `a=${stars(value)}\nb=${stars(longer)}\nc=***` }, [value, longer]).value, `a=${value}\nb=${longer}\nc=***`);
   const both = JSON.stringify({ type: "extension_ui_request", id: "d3", method: "editor", title: "Edit", prefill: `${value} ${other}` });
   const kept = { type: "extension_ui_response", id: "d3", value: `${stars(value)} ${stars(other)}` };
-  assert.equal(dialogAnswer(both, kept, [value, other]), kept);
+  assert.equal(dialogAnswer(both, kept, [value, other]).value, `${value} ${other}`);
+  const one = { type: "extension_ui_response", id: "d3", value: `${stars(value)} gone` };
+  assert.equal(dialogAnswer(both, one, [value, other]), one);
   // An input's text, and a request that is not JSON: as sent.
   const input = JSON.stringify({ type: "extension_ui_request", id: "d4", method: "input", title: "Name", placeholder: value });
   const typed = { type: "extension_ui_response", id: "d4", value: stars(value) };
@@ -243,8 +275,37 @@ test("pi's editor restores the exact encoded prefill and never substitutes a raw
     const other = "x".repeat(form.length);
     const both = JSON.stringify({ method: "editor", prefill: `${prefill} other=${other}` });
     const answer = { value: JSON.parse(lineMask(() => [value, other])(both)).prefill };
-    assert.equal(dialogAnswer(both, answer, [value, other]), answer);
-    assert.equal(dialogAnswer(both.replace(other, stars(form)), answer, [value]), answer);
+    // The prefill's runs, in order: each goes back as the text it stood for, a literal run of stars as itself.
+    assert.equal(dialogAnswer(both, answer, [value, other]).value, `${prefill} other=${other}`);
+    assert.equal(dialogAnswer(both.replace(other, stars(form)), answer, [value]).value, `${prefill} other=${stars(form)}`);
+    // One run left of two alike in length: which one could not be told, so it stays.
+    const one = { value: `key=${stars(form)}` };
+    assert.equal(dialogAnswer(both, one, [value, other]), one);
+    assert.equal(dialogAnswer(both.replace(other, stars(form)), one, [value]), one);
+  }
+});
+
+test("pi's editor: an answer whose runs of *s are the prefill's, in order, goes back with each as the text it hid, when two hid texts are alike in length", () => {
+  // 36 bytes, so base64 has no padding and base64url is as long; ? and > make the two differ.
+  const value = `??>??/${made()}xx`;
+  const bytes = Buffer.from(value);
+  assert.notEqual(bytes.toString("base64"), bytes.toString("base64url"));
+  assert.equal(bytes.toString("base64").length, bytes.toString("base64url").length);
+  // 84 bytes: its hex, as xxd -p prints it, is two rows of 60 and one of 48.
+  const long = made() + made() + made();
+  const hex = Buffer.from(long).toString("hex");
+  for (const [name, held, prefill] of [
+    ["base64 and base64url", value, `a=${bytes.toString("base64")}\nb=${bytes.toString("base64url")}\n`],
+    ["xxd -p rows", long, `${hex.slice(0, 60)}\n${hex.slice(60, 120)}\n${hex.slice(120)}\n`],
+  ]) {
+    const request = JSON.stringify({ type: "extension_ui_request", method: "editor", prefill });
+    const shown = JSON.parse(lineMask(() => [held])(request)).prefill;
+    assert.equal(shown, prefill.replace(/(?<=^|\n)(?:[ab]=)?[^\n]+/g, (line) => line.replace(/^([ab]=)?(.*)$/, (_, key = "", rest) => key + stars(rest))), `${name}: shown`);
+    assert.equal(dialogAnswer(request, { value: shown }, [held]).value, prefill, `${name}: unchanged`);
+    assert.equal(dialogAnswer(request, { value: `${shown}more\n` }, [held]).value, `${prefill}more\n`, `${name}: edited past its runs`);
+    // As many runs as the prefill's, of other lengths: typed, never put back.
+    const typed = { value: shown.split("\n").map((line) => (line ? "a=***" : line)).join("\n") };
+    assert.equal(dialogAnswer(request, typed, [held]), typed, `${name}: runs of other lengths stay`);
   }
 });
 

@@ -22,9 +22,10 @@ import { base64Needles, MIN_SECRET } from "../redact/secrets.js";
 
 /** The forms a value is looked for in. `raw`: as is and inside a JSON string (each as `encode` gives it), its base64 and
  *  base64url, and the journal's base64 alignments for a value inside a longer blob, matched as the text stands. `seen`:
- *  each of those as a person sees it (seenForm), matched in what a person sees of a stream or a file. `hex`: lowercase,
- *  matched in the text with only ASCII A-F lowered, so byte indexes stay put. The stream masks and a whole file's check
- *  (bytesHold) look for all of these; a whole line's mask (masked) looks for `raw` and `hex` as the text stands. */
+ *  each of those as a person sees it (seenForm), matched in what a person sees of the text, so an encoding a tool wraps
+ *  (base64 at 76 characters, `xxd -p` at 60) is found whole. `hex`: lowercase, matched in the text with only ASCII A-F
+ *  lowered, so byte indexes stay put, both as it stands and as a person sees it. Every mask here and a whole file's check
+ *  (bytesHold) look for these. */
 type Forms = { raw: string[]; seen: string[]; hex: string[] };
 
 const NO_FORMS: Forms = { raw: [], seen: [], hex: [] };
@@ -103,11 +104,12 @@ function visible(chunk: string, scan: Scan, keepAt = true): { text: string; at: 
   return { text, at };
 }
 
-/** `text` with each index in `marks` (of its characters, not code points) put as `*`. */
+/** `text` with each index in `marks` (of its characters, not code points) put as `*`. A line break or other control
+ *  character inside a value is never put as `*`: a value of many lines keeps its lines. */
 function put(text: string, marks: ReadonlySet<number>): string {
   if (!marks.size) return text;
   let out = "";
-  for (let i = 0; i < text.length; i++) out += marks.has(i) ? "*" : text[i];
+  for (let i = 0; i < text.length; i++) out += marks.has(i) && text[i]! >= " " && text[i] !== "\x7f" ? "*" : text[i];
   return out;
 }
 
@@ -185,8 +187,7 @@ function chunks(forms: () => Forms): (chunk: string) => string {
       rawMatch = formMatcher();
       return chunk;
     }
-    // A line break or other control character inside a value is never put as `*`: a value of many lines keeps its lines.
-    const marks = new Set([...rawMatch(chunk, raw, hex)].filter((i) => chunk[i]! >= " " && chunk[i] !== "\x7f"));
+    const marks = rawMatch(chunk, raw, hex);
     for (const i of seenMatch(text, seen, hex)) marks.add(at[i]!);
     return put(chunk, marks);
   };
@@ -225,11 +226,16 @@ export function bytesHold(values: readonly string[], bytes: Buffer): boolean {
   return seen.some((form) => shown.includes(form)) || hex.some((form) => shownLower.includes(form));
 }
 
-/** `text` with each whole occurrence of each of `forms` put as `*`s. */
+/** `text` with each whole occurrence of each of `forms` put as `*`s: as the text stands, and in what a person sees of
+ *  it, where an encoding a tool wrapped across lines is whole. */
 function masked(text: string, forms: Forms): string {
   const marks = new Set<number>();
   wholes(text, forms.raw, marks);
   wholes(lowerHex(text), forms.hex, marks);
+  const { text: shown, at } = visible(text, { mode: "text", afterBreak: false });
+  const where = (i: number) => at[i]!;
+  wholes(shown, forms.seen, marks, where);
+  wholes(lowerHex(shown), forms.hex, marks, where);
   return put(text, marks);
 }
 
@@ -261,8 +267,11 @@ function shownOptions(options: readonly string[], given: Forms): string[] {
  *  - `select`: a value pi offered as an option, picked by its masked text, goes back as pi offered it (pi finds the
  *    option it offered by its text). Two options the mask made alike were shown apart (shownOptions), and each goes
  *    back as its own.
- *  - `editor`: a run of `*`s goes back as the exact text it hid in the prefill, when its length identifies that
- *    text unambiguously. A literal run of stars of the same length also makes the choice ambiguous.
+ *  - `editor`: when the answer's runs of `*`s are the masked prefill's, in order and each as long, each goes back as
+ *    the text it stood for there, whatever else was edited: two runs alike in length (a value's base64 and base64url,
+ *    the rows of its wrapped hex) are told apart by their order. Otherwise a run goes back as the exact text it hid,
+ *    when its length identifies that text unambiguously. A literal run of stars of the same length also makes the
+ *    choice ambiguous.
  *
  *  Anything else (an input's text, a confirm, a cancel) goes as the person sent it. `request`: the dialog's line, as pi
  *  wrote it. Never throws. */
@@ -285,13 +294,17 @@ export function dialogAnswer(request: string, answer: Record<string, unknown>, v
   }
   if (asked?.method === "editor" && typeof asked.prefill === "string") {
     const prefill = asked.prefill;
-    const original = new Map<number, string | undefined>();
-    for (const match of masked(prefill, formsOf(given)).matchAll(/\*+/g)) {
-      const length = match[0].length;
-      const text = prefill.slice(match.index, match.index + length);
-      original.set(length, original.has(length) && original.get(length) !== text ? undefined : text);
+    const hid = [...masked(prefill, formsOf(given)).matchAll(/\*+/g)].map((match) => prefill.slice(match.index, match.index + match[0].length));
+    const sent = value.match(/\*+/g) ?? [];
+    let out: string;
+    if (sent.length === hid.length && sent.every((stars, i) => stars.length === hid[i]!.length)) {
+      let at = 0;
+      out = value.replace(/\*+/g, () => hid[at++]!);
+    } else {
+      const original = new Map<number, string | undefined>();
+      for (const text of hid) original.set(text.length, original.has(text.length) && original.get(text.length) !== text ? undefined : text);
+      out = value.replace(/\*+/g, (stars) => original.get(stars.length) ?? stars);
     }
-    const out = value.replace(/\*+/g, (stars) => original.get(stars.length) ?? stars);
     return out === value ? answer : { ...answer, value: out };
   }
   return answer;
