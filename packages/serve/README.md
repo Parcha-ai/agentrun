@@ -4182,6 +4182,26 @@ A pane is told the names it may ask for: its instructions end with a generated "
 LINEAR_API_KEY.`, and the command), read from the grants at each claim. It holds names only, never a reference or a
 value. An agent granted nothing gets no such section.
 
+#### A run's own token
+
+A host that keeps one service account per workspace (a hosted backend in front of this server) starts each run with
+its workspace's token instead: `onepassword_token` on `POST /agents/{agent_id}/runs`, `POST /runs` or a message
+(`capabilities.features.run_onepassword`). It is a launch secret, as `model_key` is: taken off the body before anything
+reads it, sealed with the run's launch, erased when the run ends, and never in the run's saved body, its timeline, its
+view, a log or an Idempotency-Key's fingerprint. Each claim of the run opens it and carries it into the run's redactor
+before any command runs, so the token, its base64 and its hex are cut from what the run writes. Then every shell
+command of the run (bash, a background command, a computer's shell, a pane's commands) gets it as
+`OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, and the box image's `op` (the 1Password CLI's shim) signs
+in with it: `op read op://Vault/Item/field` and `op run -- cmd` work as they do on a laptop. Nothing writes it to a file,
+the image or the run's folder. A shell under a bash policy is handed none. The run's 1Password references (an MCP
+header, a pane's grants) are read with the run's token too, never the server's own: a server that sets
+`OP_SERVICE_ACCOUNT_TOKEN` where it starts serves its own runs with it, and a run that brings its own reads with that.
+An API-only server (`AGENTRUN_API_ONLY=1`), which hosts many workspaces, never reads with its own token: a run there
+that brings none reads no 1Password, and its commands get no `OP_SERVICE_ACCOUNT_TOKEN`. Its runners learn it from the
+store, where the server holds it at start. A self-hosted server keeps its own token for runs that bring none.
+A message that brings a token replaces the run's from its next claim on; one that brings none keeps it. A run that
+ended has its token erased with its launch secrets, so a message that opens it again brings the token afresh.
+
 ## MCP servers
 
 Add a remote MCP server once, with its credential, and see its tools before you keep it. An agent that grants one of

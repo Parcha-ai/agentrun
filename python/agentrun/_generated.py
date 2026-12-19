@@ -10180,6 +10180,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
+    onepassword_token: str
     mcp_auth: dict[str, RunCreateInlineMcpAuthValue | ComposioRunBinding]
     labels: dict[str, str]
     workflow_first: bool
@@ -10742,6 +10743,7 @@ class MessageCreate(_MessageCreateRequired, total=False):
     model_key: str
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     trigger_firing: MessageCreateTriggerFiring
+    onepassword_token: str
     keys: dict[str, str]
 
 
@@ -10864,6 +10866,7 @@ class RunCreate(_RunCreateRequired, total=False):
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
+    onepassword_token: str
     mcp_auth: dict[str, RunCreateMcpAuthValue | ComposioRunBinding]
     labels: dict[str, str]
     workflow_first: bool
@@ -11594,6 +11597,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quotas: bool
     run_tool_denies: bool
     tool_quota_check: bool
+    run_onepassword: bool
     github_operator: bool
     operator_system: bool
     egress_open: bool

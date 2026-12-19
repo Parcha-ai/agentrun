@@ -1246,6 +1246,7 @@ export type RunCreateInline = {
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
+  onepassword_token?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1318,6 +1319,7 @@ export type MessageCreate = {
     trigger_id: string;
     firing_id: string;
   };
+  onepassword_token?: string;
   keys?: Record<string, string>;
 };
 
@@ -1371,6 +1373,7 @@ export type RunCreate = {
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
+  onepassword_token?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1835,6 +1838,7 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  run_onepassword?: boolean;
   github_operator?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
