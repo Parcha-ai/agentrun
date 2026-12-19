@@ -1,9 +1,10 @@
 // EXPERIMENTAL: one agent's folder copied from another Archil disk onto the request's workspace's own disk (POST
 // /v2/workspace/disk/import), so an agent whose runs kept their files on a disk of their own moves onto its workspace's.
 // The disk read from is opened through ReadOnlyDisk, which can list and read and nothing else: nothing is written to it,
-// renamed on it or deleted from it, so it stays as it was and can be used again. Every regular file under
-// agents/<from agent>/ is copied, at any depth and whatever its name (a dot-name too), to the same path under
-// agents/<to agent>/; folders are made by the files in them. Each file is read once as a stream, its MD5 taken as it
+// renamed on it or deleted from it, so it stays as it was and can be used again. Under agents/<from agent>/, every
+// regular file in home/, workspace/ and runs/<run>/ for each run the caller lists is copied, at any depth and whatever its
+// name (a dot-name too), to the same path under agents/<to agent>/; folders are made by the files in them. Any other file
+// is named in not_copied with why: a run not listed is not this workspace's to take. Each file is read once as a stream, its MD5 taken as it
 // goes, and written whole (one PUT up to 16 MiB, else a multipart upload of 16 MiB parts); then the copy is listed once
 // and each file read back, so the answer gives, per file, its size and etag as the source listed it, the MD5 of the
 // bytes read, and the size, etag and MD5 of what the destination holds. A caller compares them: this module says what
@@ -122,8 +123,16 @@ async function writeWhole(to: ArchilDisk, key: string, chunks: AsyncIterable<Uin
 
 const words = (error: unknown): string => String((error as Error)?.message ?? error).slice(0, 300);
 
-/** Agent `fromAgent`'s folder on `from` copied to agent `toAgent`'s folder on `to` (this module's header). */
-export async function copyAgentFolder(from: ReadOnlyDisk, fromAgent: string, to: ArchilDisk, toAgent: string): Promise<{ files: CopiedFile[]; not_copied: NotCopied[] }> {
+/** Why `path` (in an agent's folder) is not copied for runs `runs`, or undefined when it is. */
+function notTaken(path: string, runs: ReadonlySet<string>): string | undefined {
+  const [top, run, ...rest] = path.split("/");
+  if (top === "runs") return run !== undefined && rest.length > 0 && runs.has(run) ? undefined : "not a listed run";
+  return (top === "home" || top === "workspace") && run !== undefined ? undefined : "not under home/, workspace/ or a listed run";
+}
+
+/** Agent `fromAgent`'s folder on `from` copied to agent `toAgent`'s folder on `to`, its runs/ for `runs` alone (this
+ *  module's header). */
+export async function copyAgentFolder(from: ReadOnlyDisk, fromAgent: string, to: ArchilDisk, toAgent: string, runs: ReadonlySet<string>): Promise<{ files: CopiedFile[]; not_copied: NotCopied[] }> {
   const source = `${agentFolderKey(fromAgent)}/`;
   const target = `${agentFolderKey(toAgent)}/`;
   const sent: { path: string; size: number; etag: string | null; md5: string }[] = [];
@@ -135,6 +144,11 @@ export async function copyAgentFolder(from: ReadOnlyDisk, fromAgent: string, to:
     const path = inside ? object.key.slice(source.length) : object.key;
     if (!inside || path.split("/").some((part) => part === "" || part === "." || part === "..")) {
       notCopied.push({ path, reason: "outside the agent's folder" });
+      continue;
+    }
+    const why = notTaken(path, runs);
+    if (why !== undefined) {
+      notCopied.push({ path, reason: why });
       continue;
     }
     try {

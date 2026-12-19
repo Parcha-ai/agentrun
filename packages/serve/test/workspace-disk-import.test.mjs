@@ -1,7 +1,8 @@
 // An agent's folder copied from another disk onto the workspace's own (POST /v2/workspace/disk/import,
 // workspace/disk-import.ts): every file at any depth, dot-names too, a large one in parts; each file's size, etag and MD5
-// on both sides; the disk read from never written; the refusals, provenance among them (a disk only this workspace's runs
-// used); and the agent id reserved for a reference, which two imports at once share and the reference's first run takes.
+// on both sides; of runs/ only the listed runs' folders; the disk read from never written; the refusals, provenance among
+// them (the listed runs the agent's, in this workspace or none, on the disk; no run of the agent another workspace's);
+// and the agent id reserved for a reference, which two imports at once share and the reference's first run takes.
 // Then the copy itself over stub disks: every write under the agent's folder, the read-back, a short read, an abort.
 // Over the fake control plane and fake disks.
 import assert from "node:assert/strict";
@@ -61,8 +62,14 @@ async function setup(t, { archil = true } = {}) {
     if (!disks.has(id)) makeDisk({ disk: id, region: REGION });
     return disks.get(id);
   };
-  const importInto = (workspace, body, options = {}) => send("POST", "/v2/workspace/disk/import", { workspace, body, ...options });
-  return { ...server, disks, made, send, diskOf, agentWithRunOn, source, importInto };
+  /** The ids of agent `agentId`'s runs, those that named `disk` when given. */
+  const runsOf = async (agentId, disk) => (await server.store.runs.list({ agentId, purged: true })).filter((run) => disk === undefined || run.disk === disk).map((run) => run.id);
+  /** An import; with no `runs`, it lists the agent's runs on the disk (else its runs, else one no agent has). */
+  const importInto = async (workspace, body, options = {}) => {
+    const runs = body.runs ?? [(await runsOf(body.from_agent_id, body.from_disk)), (await runsOf(body.from_agent_id))].find((ids) => ids.length) ?? ["run-none"];
+    return send("POST", "/v2/workspace/disk/import", { workspace, body: { ...body, runs }, ...options });
+  };
+  return { ...server, disks, made, send, diskOf, agentWithRunOn, runOn, runsOf, source, importInto };
 }
 
 /** The source disk's files and the calls that change a disk, to compare before and after. */
@@ -72,16 +79,20 @@ test("an agent's folder is copied whole onto the workspace's disk, each file wit
   const env = await setup(t);
   const target = await env.diskOf(W1);
   const old = await env.agentWithRunOn(SOURCE, undefined);
+  const [run] = await env.runsOf(old);
   const disk = env.source();
   const big = randomBytes(16 * 1024 * 1024 + 1234);
   const files = {
-    "AGENTS.md": Buffer.from("You own billing.\n"),
-    ".config/settings.json": Buffer.from("{\"a\":1}\n"),
-    "a/b/c/d/e/f/deep.txt": Buffer.from("deep\n"),
-    "empty.txt": Buffer.alloc(0),
-    "big.bin": big,
+    "home/AGENTS.md": Buffer.from("You own billing.\n"),
+    "home/.config/settings.json": Buffer.from("{\"a\":1}\n"),
+    "workspace/a/b/c/d/e/deep.txt": Buffer.from("deep\n"),
+    [`runs/${run}/work/empty.txt`]: Buffer.alloc(0),
+    [`runs/${run}/work/big.bin`]: big,
   };
   for (const [path, bytes] of Object.entries(files)) await disk.putObject(`${agentFolderKey(old)}/${path}`, bytes);
+  // Not taken: a run the caller does not list, and a file outside home/, workspace/ and runs/.
+  await disk.putObject(`${agentFolderKey(old)}/runs/run-unlisted/work/x.txt`, Buffer.from("not listed\n"));
+  await disk.putObject(`${agentFolderKey(old)}/notes.md`, Buffer.from("loose\n"));
   await disk.putObject(`${agentFolderKey(randomUUID())}/other.txt`, Buffer.from("another agent's\n"));
   await disk.putObject("desk/AGENTS.md", Buffer.from("not an agent's\n"));
   const before = snapshot(disk);
@@ -90,7 +101,7 @@ test("an agent's folder is copied whole onto the workspace's disk, each file wit
   assert.equal(reply.status, 200, reply.text);
   assert.deepEqual(snapshot(disk), before, "nothing written to the disk read from");
   assert.equal(reply.body.disk_id, target);
-  assert.deepEqual(reply.body.not_copied, []);
+  assert.deepEqual(reply.body.not_copied, [{ path: "notes.md", reason: "not under home/, workspace/ or a listed run" }, { path: "runs/run-unlisted/work/x.txt", reason: "not a listed run" }]);
   assert.deepEqual(reply.body.files.map((file) => file.path).sort(), Object.keys(files).sort());
   const to = env.disks.get(target);
   for (const file of reply.body.files) {
@@ -119,8 +130,8 @@ test("an import is refused unless it is the server's token in a workspace, from 
   const theirs = await env.agentWithRunOn("dsk-00000000000000b3", W2);
   const elsewhere = await env.agentWithRunOn("dsk-00000000000000b2", undefined);
   const disk = env.source();
-  for (const agent of [old, elsewhere]) await disk.putObject(`${agentFolderKey(agent)}/AGENTS.md`, Buffer.from(`${agent}\n`));
-  await env.source("dsk-00000000000000b3").putObject(`${agentFolderKey(theirs)}/AGENTS.md`, Buffer.from("theirs\n"));
+  for (const agent of [old, elsewhere]) await disk.putObject(`${agentFolderKey(agent)}/home/AGENTS.md`, Buffer.from(`${agent}\n`));
+  await env.source("dsk-00000000000000b3").putObject(`${agentFolderKey(theirs)}/home/AGENTS.md`, Buffer.from("theirs\n"));
   const before = snapshot(disk);
   const to = env.disks.get(target);
   const held = [...to.files.keys()].sort();
@@ -148,8 +159,9 @@ test("an import is refused unless it is the server's token in a workspace, from 
   await refused(await env.importInto(W1, { ...body, from_disk: "dsk-00000000000000b3", from_agent_id: theirs }), /the agent is another workspace's/);
   // No run of the agent ever named the disk.
   await refused(await env.importInto(W1, { ...body, from_agent_id: elsewhere }), /no run of the agent used that disk/);
-  // A body this route does not take.
+  // A body this route does not take: another field, or no run listed.
   await refused(await env.importInto(W1, { ...body, to_disk: target }), undefined, 422);
+  await refused(await env.importInto(W1, { ...body, runs: [] }), undefined, 422);
 
   assert.deepEqual([...to.files.keys()].sort(), held, "nothing copied");
   assert.equal(await env.store.settings.get(importAgentKey("crm:agent:refused")), undefined, "no id reserved");
@@ -157,14 +169,14 @@ test("an import is refused unless it is the server's token in a workspace, from 
   // The same request, allowed, copies.
   const allowed = await env.importInto(W1, body);
   assert.equal(allowed.status, 200, allowed.text);
-  assert.deepEqual(allowed.body.files.map((file) => file.path), ["AGENTS.md"]);
+  assert.deepEqual(allowed.body.files.map((file) => file.path), ["home/AGENTS.md"]);
 });
 
 test("two imports of one reference at once copy to one agent id, and the reference's first run takes it", { timeout: 120_000 }, async (t) => {
   const env = await setup(t);
   await env.diskOf(W1);
   const old = await env.agentWithRunOn(SOURCE, undefined);
-  await env.source().putObject(`${agentFolderKey(old)}/AGENTS.md`, Buffer.from("x\n"));
+  await env.source().putObject(`${agentFolderKey(old)}/home/AGENTS.md`, Buffer.from("x\n"));
   const external = { source: "crm", kind: "agent", id: "raced" };
   const both = await Promise.all([0, 1].map(() => env.importInto(W1, { from_disk: SOURCE, from_agent_id: old, external })));
   for (const reply of both) assert.equal(reply.status, 200, reply.text);
@@ -191,7 +203,7 @@ test("two imports of one reference at once copy to one agent id, and the referen
   assert.notEqual(theirs.body.agent_id, mine.body.agent_id);
 });
 
-test("only a disk this workspace's runs alone used is imported from: a run of another workspace or of none on it, or another workspace's agent owning it, refuses", { timeout: 120_000 }, async (t) => {
+test("the runs listed must be the agent's, in this workspace or none, on the disk; no run of the agent may be another workspace's; another workspace's agent's own disk refuses", { timeout: 120_000 }, async (t) => {
   const env = await setup(t);
   const target = await env.diskOf(W1);
   const to = env.disks.get(target);
@@ -208,48 +220,74 @@ test("only a disk this workspace's runs alone used is imported from: a run of an
     await env.store.settings.put(agentDiskKey(id), { diskId });
     return id;
   };
+  /** A second run of `agentId` on `diskId`, in `ran`. */
+  const another = async (diskId, agentId, ran) => {
+    const before = await env.runsOf(agentId);
+    await env.runOn(diskId, agentId, (await env.store.agents.get(agentId)).currentRevision, ran);
+    return (await env.runsOf(agentId)).find((id) => !before.includes(id));
+  };
   const sources = [];
   const filed = async (diskId, agentId) => {
     const source = env.source(diskId);
-    await source.putObject(`${agentFolderKey(agentId)}/runs/r1/work/out.txt`, Buffer.from(`${diskId}\n`));
+    await source.putObject(`${agentFolderKey(agentId)}/home/AGENTS.md`, Buffer.from(`${diskId}\n`));
+    for (const run of await env.runsOf(agentId, diskId)) await source.putObject(`${agentFolderKey(agentId)}/runs/${run}/work/out.txt`, Buffer.from(`${run}\n`));
     sources.push([source, snapshot(source)]);
   };
+  const body = async (n, agentId, runs) => ({ from_disk: disk(n), from_agent_id: agentId, runs: runs ?? await env.runsOf(agentId, disk(n)), external: ext(n) });
 
-  // An agent in no workspace whose only run on the disk was another workspace's, the disk bound to no one.
-  const shared = await env.agentWithRunOn(disk("c1"), undefined, W2);
+  // An agent in no workspace, its W1 run listed: another run of it was W2's, on this disk or any.
+  const shared = await env.agentWithRunOn(disk("c1"), undefined, W1);
+  const [mineOnShared] = await env.runsOf(shared);
+  await another(disk("c1"), shared, W2);
   await filed(disk("c1"), shared);
   assert.equal(await env.store.settings.get(launchDiskKey(disk("c1"))), undefined);
-  await refused(await env.importInto(W1, { from_disk: disk("c1"), from_agent_id: shared, external: ext("c1") }), /a run of another workspace, or of none, used the disk/);
-  // A run in no workspace on it.
-  const unscoped = await env.agentWithRunOn(disk("c2"), undefined, null);
-  await filed(disk("c2"), unscoped);
-  await refused(await env.importInto(W1, { from_disk: disk("c2"), from_agent_id: unscoped, external: ext("c2") }), /a run of another workspace, or of none, used the disk/);
-  // The agent's own run was this workspace's, and another workspace's run of another agent used the disk too.
-  const mine = await env.agentWithRunOn(disk("c3"), undefined, W1);
-  await env.agentWithRunOn(disk("c3"), undefined, W2);
-  await filed(disk("c3"), mine);
-  await refused(await env.importInto(W1, { from_disk: disk("c3"), from_agent_id: mine, external: ext("c3") }), /a run of another workspace, or of none, used the disk/);
-  // Another workspace's agent's own disk, named by a run in that workspace of an agent in no workspace.
+  await refused(await env.importInto(W1, await body("c1", shared, [mineOnShared])), /a run of the agent is another workspace's/);
+  const roaming = await env.agentWithRunOn(disk("c8"), undefined, W1);
+  await env.agentWithRunOn(disk("c9"), undefined, W1);
+  await env.runOn(disk("cc"), roaming, (await env.store.agents.get(roaming)).currentRevision, W2);
+  await filed(disk("c8"), roaming);
+  await refused(await env.importInto(W1, await body("c8", roaming)), /a run of the agent is another workspace's/);
+  // A listed run of another workspace, of another agent, or one that never named the disk.
+  const split = await env.agentWithRunOn(disk("c4"), undefined, W1);
+  const theirs = await another(disk("c4"), split, W2);
+  await filed(disk("c4"), split);
+  await refused(await env.importInto(W1, await body("c4", split, [...await env.runsOf(split, disk("c4"))])), new RegExp(`listed run ${theirs} is another workspace's`));
+  const one = await env.agentWithRunOn(disk("c9"), undefined, W1);
+  const other = (await env.runsOf(await env.agentWithRunOn(disk("c9"), undefined, W1)))[0];
+  await filed(disk("c9"), one);
+  await refused(await env.importInto(W1, await body("c9", one, [...await env.runsOf(one, disk("c9")), other])), new RegExp(`listed run ${other} is not a run of the agent`));
+  const twice = await env.agentWithRunOn(disk("ca"), undefined, W1);
+  const elsewhere = await another(disk("cb"), twice, W1);
+  await filed(disk("ca"), twice);
+  await refused(await env.importInto(W1, await body("ca", twice, [...await env.runsOf(twice, disk("ca")), elsewhere])), new RegExp(`listed run ${elsewhere} never named the disk`));
+  // Another workspace's agent's own disk, named by a run in that workspace of an agent in no workspace; and when only
+  // this workspace's runs named it.
   await ownedBy(disk("c5"), W2);
   const visitor = await env.agentWithRunOn(disk("c5"), undefined, W2);
   await filed(disk("c5"), visitor);
-  await refused(await env.importInto(W1, { from_disk: disk("c5"), from_agent_id: visitor, external: ext("c5") }), /another workspace's agent's own disk/);
-  // ... even when only this workspace's runs named it.
+  await refused(await env.importInto(W1, await body("c5", visitor)), /another workspace's agent's own disk/);
   await ownedBy(disk("c6"), W2);
   const named = await env.agentWithRunOn(disk("c6"), undefined, W1);
   await filed(disk("c6"), named);
-  await refused(await env.importInto(W1, { from_disk: disk("c6"), from_agent_id: named, external: ext("c6") }), /another workspace's agent's own disk/);
+  await refused(await env.importInto(W1, await body("c6", named)), /another workspace's agent's own disk/);
 
   assert.deepEqual([...to.files.keys()].sort(), held, "nothing copied");
-  for (const id of ["c1", "c2", "c3", "c5", "c6"]) assert.equal(await env.store.settings.get(importAgentKey(`crm:agent:${id}`)), undefined, id);
+  for (const id of ["c1", "c8", "c4", "c9", "ca", "c5", "c6"]) assert.equal(await env.store.settings.get(importAgentKey(`crm:agent:${id}`)), undefined, id);
   for (const [source, before] of sources) assert.deepEqual(snapshot(source), before);
-  // This workspace's agent's own disk, named by this workspace's runs alone, imports.
+
+  // A run in no workspace, listed by the caller, is copied; so is this workspace's agent's own disk's.
+  const unscoped = await env.agentWithRunOn(disk("c2"), undefined, null);
+  const [unscopedRun] = await env.runsOf(unscoped);
+  await filed(disk("c2"), unscoped);
+  const vouched = await env.importInto(W1, await body("c2", unscoped));
+  assert.equal(vouched.status, 200, vouched.text);
+  assert.deepEqual(vouched.body.files.map((file) => file.path), ["home/AGENTS.md", `runs/${unscopedRun}/work/out.txt`]);
   await ownedBy(disk("c7"), W1);
   const ours = await env.agentWithRunOn(disk("c7"), undefined, W1);
   await filed(disk("c7"), ours);
-  const allowed = await env.importInto(W1, { from_disk: disk("c7"), from_agent_id: ours, external: ext("c7") });
+  const allowed = await env.importInto(W1, await body("c7", ours));
   assert.equal(allowed.status, 200, allowed.text);
-  assert.deepEqual(allowed.body.files.map((file) => file.path), ["runs/r1/work/out.txt"]);
+  assert.deepEqual(allowed.body.files.map((file) => file.path), ["home/AGENTS.md", `runs/${(await env.runsOf(ours))[0]}/work/out.txt`]);
 });
 
 test("in Mode 1 an import is 412 before any disk is opened or any id reserved", { timeout: 60_000 }, async (t) => {
@@ -268,7 +306,7 @@ test("two workspaces importing one reference at once: one copies, the reservatio
   const agents = {};
   for (const workspace of [W1, W2]) {
     agents[workspace] = await env.agentWithRunOn(from[workspace], undefined, workspace);
-    await env.source(from[workspace]).putObject(`${agentFolderKey(agents[workspace])}/a.txt`, Buffer.from(workspace));
+    await env.source(from[workspace]).putObject(`${agentFolderKey(agents[workspace])}/home/a.txt`, Buffer.from(workspace));
   }
   const before = Object.fromEntries([W1, W2].map((workspace) => [workspace, [...env.disks.get(into[workspace]).files.keys()].sort()]));
   const external = { source: "crm", kind: "agent", id: "contested" };
@@ -285,14 +323,14 @@ test("a link in the agent's folder is named in not_copied and its target never r
   await env.diskOf(W1);
   const old = await env.agentWithRunOn(SOURCE, undefined);
   const disk = env.source();
-  await disk.putObject(`${agentFolderKey(old)}/a.txt`, Buffer.from("a"));
+  await disk.putObject(`${agentFolderKey(old)}/home/a.txt`, Buffer.from("a"));
   await disk.putObject("desk/notes.txt", Buffer.from("not the agent's\n"));
-  disk.links.set(`${agentFolderKey(old)}/escape`, "../../desk/notes.txt");
+  disk.links.set(`${agentFolderKey(old)}/home/escape`, "../../../desk/notes.txt");
   const before = snapshot(disk);
   const reply = await env.importInto(W1, { from_disk: SOURCE, from_agent_id: old, external: { source: "crm", kind: "agent", id: "linked" } });
   assert.equal(reply.status, 200, reply.text);
-  assert.deepEqual(reply.body.files.map((file) => file.path), ["a.txt"]);
-  assert.deepEqual(reply.body.not_copied.map((file) => file.path), ["escape"]);
+  assert.deepEqual(reply.body.files.map((file) => file.path), ["home/a.txt"]);
+  assert.deepEqual(reply.body.not_copied.map((file) => file.path), ["home/escape"]);
   assert.deepEqual(snapshot(disk), before);
   assert.ok(!disk.calls.some((call) => call.op === "getRangeStream" && call.key === "desk/notes.txt"), "the link's target is never read");
 });
@@ -302,27 +340,28 @@ test("a file the destination refuses is named in not_copied with nothing left at
   const target = await env.diskOf(W1);
   const old = await env.agentWithRunOn(SOURCE, undefined);
   const disk = env.source();
-  await disk.putObject(`${agentFolderKey(old)}/ok.txt`, Buffer.from("ok"));
-  await disk.putObject(`${agentFolderKey(old)}/sub/blocked.txt`, Buffer.from("blocked"));
+  await disk.putObject(`${agentFolderKey(old)}/home/ok.txt`, Buffer.from("ok"));
+  await disk.putObject(`${agentFolderKey(old)}/workspace/sub/blocked.txt`, Buffer.from("blocked"));
   const external = { source: "crm", kind: "agent", id: "blocked" };
   const first = await env.importInto(W1, { from_disk: SOURCE, from_agent_id: old, external });
   assert.equal(first.status, 200, first.text);
   const to = env.disks.get(target);
   const folder = agentFolderKey(first.body.agent_id);
-  await to.deleteObject(`${folder}/sub/blocked.txt`);
-  const release = to.delegate(`${folder}/sub`);
+  await to.deleteObject(`${folder}/workspace/sub/blocked.txt`);
+  const release = to.delegate(`${folder}/workspace/sub`);
   const again = await env.importInto(W1, { from_disk: SOURCE, from_agent_id: old, external });
   release();
   assert.equal(again.status, 200, again.text);
-  assert.deepEqual(again.body.files.map((file) => file.path), ["ok.txt"]);
-  assert.deepEqual(again.body.not_copied.map((file) => file.path), ["sub/blocked.txt"]);
-  assert.equal(to.files.has(`${folder}/sub/blocked.txt`), false);
+  assert.deepEqual(again.body.files.map((file) => file.path), ["home/ok.txt"]);
+  assert.deepEqual(again.body.not_copied.map((file) => file.path), ["workspace/sub/blocked.txt"]);
+  assert.equal(to.files.has(`${folder}/workspace/sub/blocked.txt`), false);
 });
 
 // The copy over stub disks (copyAgentFolder).
 
 const FROM = "0f0e0d0c-0000-4000-8000-00000000000a";
 const TO = "0f0e0d0c-0000-4000-8000-00000000000b";
+const RUNS = new Set(["run-1"]);
 
 /** A list-and-read disk whose listing gives `entries` ([key, bytes]) as they are, whatever the prefix. */
 const listing = (entries) => ({
@@ -366,43 +405,43 @@ test("the disk read from is seen through a view that can list and read and nothi
 test("every write stays under the destination agent's folder: a listed key outside the source folder, or with a '..', '.' or empty segment, is not copied", async () => {
   const source = `${agentFolderKey(FROM)}/`, folder = `${agentFolderKey(TO)}/`;
   const from = listing([
-    [`${source}ok.txt`, Buffer.from("ok")],
+    [`${source}home/ok.txt`, Buffer.from("ok")],
     [`${source}../../desk/AGENTS.md`, Buffer.from("planted")],
-    [`${source}a/./b.txt`, Buffer.from("dot")],
-    [`${source}a//b.txt`, Buffer.from("empty")],
+    [`${source}home/./b.txt`, Buffer.from("dot")],
+    [`${source}home//b.txt`, Buffer.from("empty")],
     ["agents/someone-else/x.txt", Buffer.from("other")],
   ]);
   const to = keeping();
-  const answer = await copyAgentFolder(from, FROM, to, TO);
-  assert.deepEqual([...to.files.keys()], [`${folder}ok.txt`]);
-  assert.deepEqual(answer.files.map((file) => file.path), ["ok.txt"]);
+  const answer = await copyAgentFolder(from, FROM, to, TO, RUNS);
+  assert.deepEqual([...to.files.keys()], [`${folder}home/ok.txt`]);
+  assert.deepEqual(answer.files.map((file) => file.path), ["home/ok.txt"]);
   assert.deepEqual(answer.not_copied, [
     { path: "../../desk/AGENTS.md", reason: "outside the agent's folder" },
-    { path: "a/./b.txt", reason: "outside the agent's folder" },
-    { path: "a//b.txt", reason: "outside the agent's folder" },
+    { path: "home/./b.txt", reason: "outside the agent's folder" },
+    { path: "home//b.txt", reason: "outside the agent's folder" },
     { path: "agents/someone-else/x.txt", reason: "outside the agent's folder" },
   ]);
-  assert.ok(!from.calls.some((call) => call.op === "getRangeStream" && call.key !== `${source}ok.txt`), "no refused key is read");
+  assert.ok(!from.calls.some((call) => call.op === "getRangeStream" && call.key !== `${source}home/ok.txt`), "no refused key is read");
 });
 
 test("a multipart write that fails part-way is aborted on the destination and never completed; the source is only listed and read", async () => {
   const source = `${agentFolderKey(FROM)}/`;
-  const from = listing([[`${source}big.bin`, randomBytes(16 * 1024 * 1024 * 2 + 10)], [`${source}small.txt`, Buffer.from("s")]]);
+  const from = listing([[`${source}home/big.bin`, randomBytes(16 * 1024 * 1024 * 2 + 10)], [`${source}home/small.txt`, Buffer.from("s")]]);
   const to = keeping();
   to.failPart = 2;
-  const answer = await copyAgentFolder(from, FROM, to, TO);
-  assert.deepEqual(answer.not_copied.map((file) => file.path), ["big.bin"]);
-  assert.deepEqual(answer.files.map((file) => file.path), ["small.txt"]);
+  const answer = await copyAgentFolder(from, FROM, to, TO, RUNS);
+  assert.deepEqual(answer.not_copied.map((file) => file.path), ["home/big.bin"]);
+  assert.deepEqual(answer.files.map((file) => file.path), ["home/small.txt"]);
   assert.ok(to.calls.some((call) => call.op === "abortUpload" && call.id === "upload-1"), "aborted");
   assert.ok(!to.calls.some((call) => call.op === "completeUpload"), "never completed");
   assert.deepEqual([...new Set(from.calls.map((call) => call.op))].sort(), ["getRangeStream", "listPage"]);
-  assert.equal(to.files.has(`${agentFolderKey(TO)}/big.bin`), false);
+  assert.equal(to.files.has(`${agentFolderKey(TO)}/home/big.bin`), false);
 });
 
 test("the destination's MD5 is of the bytes read back, not of the bytes sent", async () => {
   const bytes = Buffer.from("the bytes sent\n");
   const flipped = (body) => Buffer.from(body.map((byte) => byte ^ 1));
-  const answer = await copyAgentFolder(listing([[`${agentFolderKey(FROM)}/f.txt`, bytes]]), FROM, keeping(flipped), TO);
+  const answer = await copyAgentFolder(listing([[`${agentFolderKey(FROM)}/home/f.txt`, bytes]]), FROM, keeping(flipped), TO, RUNS);
   assert.equal(answer.files.length, 1);
   assert.equal(answer.files[0].md5, md5(bytes));
   assert.equal(answer.files[0].written.md5, md5(flipped(bytes)));
@@ -411,12 +450,29 @@ test("the destination's MD5 is of the bytes read back, not of the bytes sent", a
 test("a source that streams fewer bytes than it listed is not copied, and nothing is left at its path", async () => {
   const from = {
     id: "dsk-0000000000000f02",
-    async listPage() { return { objects: [{ key: `${agentFolderKey(FROM)}/short.txt`, size: 100 }], commonPrefixes: [] }; },
+    async listPage() { return { objects: [{ key: `${agentFolderKey(FROM)}/home/short.txt`, size: 100 }], commonPrefixes: [] }; },
     async *getRangeStream() { yield Buffer.from("forty bytes of the hundred it listed...."); },
   };
   const to = keeping();
-  const answer = await copyAgentFolder(from, FROM, to, TO);
+  const answer = await copyAgentFolder(from, FROM, to, TO, RUNS);
   assert.deepEqual(answer.files, []);
-  assert.deepEqual(answer.not_copied.map((file) => file.path), ["short.txt"]);
+  assert.deepEqual(answer.not_copied.map((file) => file.path), ["home/short.txt"]);
   assert.equal(to.files.size, 0);
+});
+
+test("of runs/, only the folders of the runs listed are copied; home/ and workspace/ are, and nothing else", async () => {
+  const source = `${agentFolderKey(FROM)}/`;
+  const keys = ["home/h.txt", "workspace/repo/w.txt", "runs/run-1/work/a.txt", "runs/run-2/work/b.txt", "runs/run-1", "runs/run-10/work/c.txt", "home", "learning/note.md", "AGENTS.md"];
+  const to = keeping();
+  const answer = await copyAgentFolder(listing(keys.map((key) => [`${source}${key}`, Buffer.from(key)])), FROM, to, TO, RUNS);
+  assert.deepEqual(answer.files.map((file) => file.path), ["home/h.txt", "workspace/repo/w.txt", "runs/run-1/work/a.txt"]);
+  assert.deepEqual(answer.not_copied, [
+    { path: "runs/run-2/work/b.txt", reason: "not a listed run" },
+    { path: "runs/run-1", reason: "not a listed run" },
+    { path: "runs/run-10/work/c.txt", reason: "not a listed run" },
+    { path: "home", reason: "not under home/, workspace/ or a listed run" },
+    { path: "learning/note.md", reason: "not under home/, workspace/ or a listed run" },
+    { path: "AGENTS.md", reason: "not under home/, workspace/ or a listed run" },
+  ]);
+  assert.deepEqual([...to.files.keys()].sort(), answer.files.map((file) => `${agentFolderKey(TO)}/${file.path}`).sort());
 });

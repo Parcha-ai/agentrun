@@ -5880,6 +5880,7 @@ export interface operations {
       from_disk: string;
       from_region?: string;
       from_agent_id: string;
+      runs: string[];
       external: {
         source: string;
         kind: string;

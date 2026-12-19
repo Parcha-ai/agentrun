@@ -71,6 +71,9 @@ registerNotSecretWrite("deleteWorkspaceArchil", "Turning Archil off keeps its ke
 registerNotSecretWrite("testWorkspaceArchil", "A connection test reads the saved key and writes none.");
 registerNotSecretWrite("writeWorkspaceDiskFile", "A file people write on the workspace's disk (desk/, agents/<agent>/) is no secret, and the disk keeps no token.");
 registerNotSecretWrite("deleteWorkspaceDiskFile", "A file people delete on the workspace's disk (desk/, agents/<agent>/) is no secret, and the disk keeps no token.");
+/** The most runs one import names. */
+const IMPORT_RUNS_MAX = 1000;
+
 registerNotSecretWrite("importWorkspaceDiskFolder", "An import copies an agent's files between disks and reads the saved key: no secret is written.");
 registerNotSecretWrite("ensureWorkspaceDisk", "Making the workspace's disk reads the saved key and writes none: the disk keeps no token.");
 
@@ -466,14 +469,15 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
   /** Agent `from_agent_id`'s folder on disk `from_disk` copied onto the request's workspace's own disk, into the folder
    *  of the workspace's agent with external reference `external` (workspace/disk-import.ts). Only a request in a
    *  workspace, and only from a disk that is no workspace's own, no other workspace's agent's own and no other workspace's
-   *  launch disk, of an agent in no workspace or this one, one of whose runs named that disk, when every run that named it
-   *  is this workspace's: so a workspace copies only an agent's own folder from a disk its own runs alone used. The disk
-   *  read from is opened read only. */
+   *  launch disk, of an agent in no workspace or this one none of whose runs is another workspace's. `runs` are the runs
+   *  the caller attests are this workspace's: each must be a run of the agent, in this workspace or none, that named the
+   *  disk, and of the agent's runs/ only theirs are copied (with home/ and workspace/). The disk read from is opened read
+   *  only. */
   async function importAgentFolder(workspace: string | null, body: unknown): Promise<{ agent_id: string; disk_id: string; files: CopiedFile[]; not_copied: NotCopied[] }> {
     if (workspace === null) throw new ApiError("forbidden", "An import copies into a workspace's disk: send it in a workspace (AgentRun-Workspace).");
     const given = (typeof body === "object" && body !== null && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
     const issues: InputIssue[] = unknownFields(given, BODY_FIELDS.importWorkspaceDiskFolder);
-    const { from_disk: fromDisk, from_agent_id: fromAgent, from_region: fromRegion, external } = given;
+    const { from_disk: fromDisk, from_agent_id: fromAgent, from_region: fromRegion, external, runs } = given;
     const ref = external as Record<string, unknown> | undefined;
     if (typeof fromDisk !== "string" || !ARCHIL_DISK_ID.test(fromDisk)) issues.push({ field: "from_disk", reason: "invalid", message: "an Archil disk id, dsk-<16 hex digits>" });
     if (fromRegion !== undefined && (typeof fromRegion !== "string" || !Object.hasOwn(ARCHIL_S3_URLS, fromRegion))) issues.push({ field: "from_region", reason: "invalid", message: `one of ${Object.keys(ARCHIL_S3_URLS).join(", ")}` });
@@ -481,7 +485,11 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     if (typeof ref !== "object" || ref === null || !["source", "kind", "id"].every((field) => typeof ref[field] === "string" && ref[field] !== "") || /:/.test(`${ref.source}${ref.kind}`)) {
       issues.push({ field: "external", reason: "invalid", message: "{ source, kind, id }: the reference of the workspace's agent the folder is copied to" });
     }
+    if (!Array.isArray(runs) || runs.length === 0 || runs.length > IMPORT_RUNS_MAX || !runs.every((run) => typeof run === "string" && ID.test(run))) {
+      issues.push({ field: "runs", reason: "invalid", message: `the ids of the agent's runs this workspace's caller vouches for, 1 to ${IMPORT_RUNS_MAX}` });
+    }
     if (issues.length) throw invalid(issues);
+    const listed = new Set(runs as string[]);
     const fromDiskId = fromDisk as string;
     const fromAgentId = fromAgent as string;
     const refKey = externalKey(ref as { source: string; kind: string; id: string });
@@ -502,11 +510,17 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     const agentWorkspace = await store.agents.workspace(fromAgentId);
     if (agentWorkspace !== null && agentWorkspace !== workspace) refuse("the agent is another workspace's");
     if ((await store.runs.list({ agentId: fromAgentId, disk: fromDiskId, purged: true, limit: 1 })).length === 0) refuse("no run of the agent used that disk");
-    // Every run that named the disk, of any agent, is this workspace's: a run's mount reaches the whole disk, so a run of
-    // another workspace, or of none, may have written into the agent's folder.
-    for (const run of await store.runs.list({ disk: fromDiskId, purged: true })) {
-      if (((await store.runs.workspace(run.id)) ?? null) !== workspace) refuse("a run of another workspace, or of none, used the disk");
+    // The runs listed are the agent's, in this workspace or none (the caller vouches for those), on the disk; and no run of
+    // the agent at all is another workspace's, so the agent's home/ and workspace/ hold no other workspace's work.
+    const ofAgent = new Map((await store.runs.list({ agentId: fromAgentId, purged: true })).map((run) => [run.id, run]));
+    const ranIn = new Map<string, string | null>();
+    for (const id of ofAgent.keys()) ranIn.set(id, (await store.runs.workspace(id)) ?? null);
+    for (const id of listed) {
+      if (!ofAgent.has(id)) refuse(`listed run ${id} is not a run of the agent`);
+      if (ranIn.get(id) !== null && ranIn.get(id) !== workspace) refuse(`listed run ${id} is another workspace's`);
+      if (ofAgent.get(id)!.disk !== fromDiskId) refuse(`listed run ${id} never named the disk`);
     }
+    for (const ran of ranIn.values()) if (ran !== null && ran !== workspace) refuse("a run of the agent is another workspace's");
     const mapped = await store.agents.byExternal(refKey);
     if (mapped && (await store.agents.workspace(mapped.id)) !== workspace) throw new ApiError("not_found", "no agent for this external reference");
     const agentId = mapped?.id ?? await reserveImportAgent(store.settings, refKey, workspace, uuidv7());
@@ -518,7 +532,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     const from = readOnly(make({ disk: fromDiskId, region: sourceRegion, s3BaseUrl: sourceAccount.s3Url, key: sourceAccount.control.key }));
     const to = make({ disk: target.diskId, region: target.region, s3BaseUrl: targetAccount.s3Url, key: targetAccount.control.key });
     try {
-      return { agent_id: agentId, disk_id: target.diskId, ...(await copyAgentFolder(from, fromAgentId, to, agentId)) };
+      return { agent_id: agentId, disk_id: target.diskId, ...(await copyAgentFolder(from, fromAgentId, to, agentId, listed)) };
     } catch (error) {
       const words = describe(error).split(sourceAccount.control.key()).join("[the key]").split(targetAccount.control.key()).join("[the key]");
       throw new ApiError("upstream_failed", `The import did not finish (what was written is kept; import again): ${words}`);
