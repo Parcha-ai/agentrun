@@ -1254,7 +1254,12 @@ for (const arm of ["absorbed", "absorbed rejected", "absorbed unknown", "absorbe
       }
     });
     assert.equal(f.gw.requests.length, arm === "ordinary" ? 0 : sibling ? 2 : 1);
-    assert.equal((await f.operator())?.decisions, undefined);
+    const after = await f.operator();
+    assert.equal(after?.decisions, undefined);
+    if (absorbed) {
+      assert.equal(after.spent, receipt.spent, "recovery cannot debit the operator twice");
+      assert.deepEqual(after.local?.map(r => r.usd), [0]);
+    }
   });
 }
 
@@ -1956,3 +1961,140 @@ test("an absorbed journal decision leaves web prices and authorization intact", 
   assert.deepEqual(calls, ["decision", "decision", "web_fetch"]);
   assert.equal((await f.operator()).spent, 30000);
 });
+
+async function localDecisions(t, { list = "typesafe", gateway = { cost: 0.03 }, count = 1,
+  capUsd = 1, absorbs = false, turnRoom, failure, charge } = {}) {
+  const { decisionJudge } = await import("../dist/runner/workflow-spec.js");
+  const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+  const { readLaunchBody } = await import("../dist/run-launch.js");
+  const { DecisionProviderError } = await import("@parcha/agentrun-dsl");
+  const f = await fixture(t, { gateway, turnRoom });
+  f.env.AGENTRUN_ABSORBED_PROVIDERS = list;
+  const claim = await f.firstClaim();
+  const { sessions, close } = await openToolSession(f.store, "run", claim.epoch, claim.runner);
+  t.after(close);
+  const limits = turnRoom && turnAdmission(readLaunchBody((await f.store.runs.launch("run")).body), f.store, claim);
+  const cap = runCap({ sessions, capUsd: () => capUsd, modelOf: () => undefined, hostDecisionCharger: "typesafe",
+    ...(absorbs && { absorbs: by => by === "typesafe" }), ...limits });
+  const writer = await sessions.open(DECISION_SESSION);
+  const decisions = await cap.decisions(writer, { flush: () => f.store.flush() });
+  const binding = hostedJev(f.env);
+  const raw = binding.provider;
+  // Fail after the gateway received the request, with or without a final price.
+  const transport = failure ? { ...raw, async decide(...args) {
+    await raw.decide(...args);
+    throw new DecisionProviderError(failure, "stopped after dispatch", charge);
+  } } : raw;
+  const { child: { provider } } = heldJev({ ...binding, provider: transport }, f.store, claim, f.env, "journal", () => {}, async () => true);
+  const judge = decisionJudge(p => provider.decide(ask, { decisionId: p.decisionId, signal: t.signal, deadlineMs: 5000 }), {
+    providers: { default: "jev", providers: { jev: provider }, chargedBy: { jev: "typesafe" } },
+    getCap: () => decisions, park: result => assert.fail(JSON.stringify(result)),
+  });
+  const costs = [];
+  for (let i = 0; i < count; i++) {
+    const decision = judge({ ...ask, decisionId: "local-" + i });
+    if (failure) await assert.rejects(decision, error => {
+      assert.equal(error.code, failure);
+      costs.push(error.costUsd);
+      return true;
+    });
+    else costs.push((await decision).cost_usd);
+  }
+  await f.store.flush();
+  assert.equal(f.gw.requests.length, count);
+  const turns = (await writer.read()).filter(r => r.kind === "runner.turn").map(r => r.data.usd);
+  return { f, claim, limits, decisions, costs, turns, operator: await f.operator() };
+}
+
+for (const absorbs of [false, true]) {
+  test(`three operator-paid decisions leave a cap smaller than one price intact (absorbing cap=${absorbs})`, async t => {
+    const capUsd = 2 * hold / 1e6;
+    const { decisions, costs, turns, operator } = await localDecisions(t, { count: 3, capUsd, absorbs });
+    assert.deepEqual(costs, [0, 0, 0]);
+    assert.deepEqual(turns, [0, 0, 0]);
+    assert.equal(decisions.spentUsd(), 0);
+    const model = { id: "next", api: "openrouter", chargedBy: "example", price: { input: 1, output: 0 }, outputCeiling: null };
+    await decisions.admit({ kind: "decision", id: "next", model, inputTokens: 2 * hold });
+    assert.equal(operator.spent, 90000);
+    assert.deepEqual(operator.local?.map(r => [r.usd, r.operatorUsd]), [[0, 0.03], [0, 0.03], [0, 0.03]]);
+    assert.equal(operator.decisions, undefined);
+  });
+}
+
+for (const [cost, micros] of [[0.0123456, 12346], [0.000001, 1]]) {
+  test(`operator spend rounds each decision up and retains the exact price of ${cost}`, async t => {
+    const { operator, turns, costs } = await localDecisions(t, { count: 2, gateway: { cost } });
+    assert.deepEqual(costs, [0, 0]);
+    assert.deepEqual(turns, [0, 0]);
+    assert.equal(operator.spent, 2 * micros);
+    assert.deepEqual(operator.local?.map(r => r.operatorUsd), [cost, cost]);
+  });
+}
+
+for (const list of ["", "jev", "parallel"]) {
+  test(`the run pays local decisions unless the charger is absorbed (providers=${JSON.stringify(list)})`, async t => {
+    const { operator, decisions, costs, turns } = await localDecisions(t, { count: 2, list });
+    assert.deepEqual(costs, [0.03, 0.03]);
+    assert.deepEqual(turns, [0.03, 0.03]);
+    assert.equal(decisions.spentUsd(), 0.06);
+    assert.equal(operator.spent, 60000);
+    assert.deepEqual(operator.local?.map(r => r.usd), [0.03, 0.03]);
+    assert.ok(operator.local.every(r => !("operatorUsd" in r)));
+  });
+}
+
+for (const status of ["answered", "aborted", "unpriced"]) {
+  test(`operator-paid decisions leave a protected turn its full tool budget when ${status}`, async t => {
+    const turnRoom = 2 * hold;
+    const { f, limits, decisions, turns, operator } = await localDecisions(t, {
+      turnRoom, capUsd: turnRoom / 1e6, count: 3, absorbs: true,
+      gateway: status === "unpriced" ? { omitUsage: true } : { cost: 0.03 },
+      failure: status === "aborted" ? status : undefined,
+    });
+    assert.deepEqual(turns, [0, 0, 0]);
+    assert.equal(decisions.spentUsd(), 0);
+    assert.equal(operator.spent, 3 * (status === "answered" ? 30000 : hold));
+    const ledger = await f.ledger();
+    assert.equal(ledger?.settled ?? 0, 0);
+    assert.deepEqual(Object.values(ledger?.open ?? {}).filter(o => o.usd > 0), []);
+    const budget = await limits.turnBudget();
+    const step = await budget.reserve({ meter: "tools", holdUsd: turnRoom / 1e6 });
+    assert.ok(step.id);
+    await step.settle(0);
+  });
+}
+
+for (const failure of ["aborted", "http", "timeout"]) for (const absorbs of [false, true]) {
+  test(`a sent operator decision ending in ${failure} records a priced zero (absorbing cap=${absorbs})`, async t => {
+    const { f, claim, operator, turns, decisions, costs } = await localDecisions(t, { failure, absorbs });
+    assert.deepEqual(costs, [0]);
+    assert.deepEqual(turns, [0]);
+    assert.equal(decisions.spentUsd(), 0);
+    assert.equal(operator.spent, hold);
+    assert.deepEqual(operator.local?.map(r => [r.usd, r.operatorUsd]), [[0, null]]);
+    await f.store.runs.update(claim, { state: "ended" });
+    const usage = await runUsageOverStore(f.store, "run");
+    assert.deepEqual(usage.lines.map(l => [l.meter, l.usd, l.unpriced ?? 0]), [["tokens", 0, 0]]);
+    assert.equal(usage.total.usd, 0);
+    assert.equal(usage.total.unpriced ?? 0, 0);
+    const { all, absorbed_usd } = await runCostOverStore(f.store, "run", usage.total.usd);
+    assert.equal(billableOfRead(all.usd, null, absorbed_usd).billable_usd, 0);
+  });
+}
+
+test("a stopped operator decision with a final price charges only the operator", async t => {
+  const charge = { costBasis: "reported", costUsd: 0.03 };
+  const { operator, turns, decisions } = await localDecisions(t, { failure: "aborted", charge, absorbs: true });
+  assert.deepEqual(turns, [0]);
+  assert.equal(decisions.spentUsd(), 0);
+  assert.equal(operator.spent, 30000);
+  assert.deepEqual(operator.local?.map(r => [r.usd, r.operatorUsd]), [[0, 0.03]]);
+});
+
+for (const [basis, price, expected] of [["reported", 0.03, 0.03], ["estimate", 0.03, null], ["reported", Infinity, null]]) {
+  test(`a sent run-paid decision settles only a finite reported price (${basis} ${price})`, async t => {
+    const charge = { costBasis: basis, costUsd: price };
+    const { turns } = await localDecisions(t, { list: "", failure: "http", charge });
+    assert.deepEqual(turns, [expected]);
+  });
+}
