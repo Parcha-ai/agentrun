@@ -34,7 +34,9 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     const rank = currentRanking.getStore();
     const admittedRank = rankTag !== undefined && rank?.tag === rankTag && rank.admittedBy === ledger;
     const booking = guard || admittedRank ? undefined : paid;
-    const settle = await reserve(holdUsd).catch(error => {
+    const ticket = ledger === "journal" && !guard && !rankTag ? admittingDecision.getStore()?.ticket : undefined;
+    const operatorPaid = operatorPaysLocal(rankTag);
+    const settle = await reserve(holdUsd, operatorPaid ? ticket : undefined).catch(error => {
       if (guard && error.code === "operator_jev_ceiling") {
         // Web can retry the page read. An MCP tool already ran, so only a live hold warrants retry advice.
         if (guard === "page" && ledger === "journal" && jevOperatorLimit(env) > 0) throw jevCeilingError(true);
@@ -75,11 +77,8 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
           if (admitted) await booking?.settle(id, actual, actual === 0 ? { givenBack: true } : {});
         } finally {
           const record = ledger !== "journal" && !guard && sent && (!failure || actual !== 0);
-          const operatorPaid = operatorPaysLocal(rankTag);
-          const local = ledger === "journal" && !guard && !rankTag && sent &&
-            (!failure || actual !== 0 || (operatorPaid && !failure.unsent));
-          const ticket = local ? admittingDecision.getStore()?.ticket : undefined;
-          await settle(actual, record ? !!paid : undefined, ledgerId, rankTag, ticket && { ticket, operatorPaid });
+          const local = sent && (!failure || actual !== 0 || (operatorPaid && !failure.unsent));
+          await settle(actual, record ? !!paid : undefined, ledgerId, rankTag, local ? ticket : undefined);
         }
       } catch (error) {
         if (guard || !sent) throw error;

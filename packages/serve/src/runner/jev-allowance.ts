@@ -41,7 +41,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
   // The stored spend includes all reservations. Only micros still held by live
   // calls on this claim can return room. Lost or unknown outcomes stay spent.
   let live = 0;
-  const change = (delta: number | null, settling?: number, decision?: { usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string }, local?: LocalReceipt) => {
+  const change = (delta: number | null, settling?: number, decision?: { usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string }, local?: LocalReceipt, pending?: DecisionTicket) => {
     const turn = queue.then(async () => {
       const reserve = settling === undefined;
       if (!reserve) live -= settling;
@@ -56,7 +56,9 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       // Keep exact provider dollars beside the rounded safety ceiling, grouped by the claim that spent them.
       // Recovery precedes the new claim’s first reservation. A crash during recovery must leave its evidence intact.
       if (prior?.epoch !== claim.epoch) delete next.local;
-      if (local) next.local = [...(next.local ?? []), local];
+      // A settlement replaces only its own provisional receipt. An unsent call leaves none.
+      if (pending && next.local) next.local = next.local.filter(r => r.entry !== pending.entry);
+      if (local && !refused) next.local = [...(next.local ?? []), local];
       if (decision) {
         const prev = prior?.decisions?.[claim.epoch];
         const known = (prev?.usd ?? prev?.so_far_usd ?? 0) + (decision.usd ?? 0);
@@ -88,27 +90,23 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
     queue = turn.catch(() => {});
     return turn;
   };
-  return async (usd: number) => {
+  return async (usd: number, operatorTicket?: DecisionTicket) => {
     const hold = micros(usd);
     if (!Number.isSafeInteger(hold) || hold <= 0) throw new Error("Invalid operator Jev hold");
-    await change(hold);
-    return async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string, local?: { ticket: DecisionTicket; operatorPaid: boolean }) => {
-      // Recovery uses the original run share even if the next claim has a different payer.
-      const receipt = (usd: number | null): LocalReceipt | undefined => {
-        if (!local) return;
-        const identity = { ...local.ticket, runId: claim.runId, epoch: claim.epoch };
-        if (local.operatorPaid) return { ...identity, usd: 0, operatorUsd: usd };
-        return usd === null ? undefined : { ...identity, usd };
-      };
+    // Persist the run share with the reservation, before dispatch. A lost claim keeps the operator hold.
+    const pending = operatorTicket && { ...operatorTicket, runId: claim.runId, epoch: claim.epoch, usd: 0, operatorUsd: null };
+    await change(hold, undefined, undefined, pending);
+    return async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string, ticket?: DecisionTicket) => {
       if (actual === null || !Number.isFinite(actual) || actual < 0) {
         // Leave the reservation intact. Only decisions, never page guards, contribute to run usage.
-        if (local?.operatorPaid) return change(0, hold, undefined, receipt(null));
+        if (pending) return change(0, hold);
         return billable === undefined ? change(null, hold) : change(0, hold, { usd: null, billable, rankTag });
       }
       const reported = micros(actual);
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
+      const local = ticket && (pending ? { ...pending, operatorUsd: actual } : { ...ticket, runId: claim.runId, epoch: claim.epoch, usd: actual });
       await change(reported - hold, hold, billable !== undefined ? { usd: actual, billable, ledgerId, rankTag } : undefined,
-        receipt(actual));
+        local, pending);
     };
   };
 }

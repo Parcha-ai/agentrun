@@ -1271,6 +1271,7 @@ for (const arm of ["absorbed in flight", "run-paid in flight", "absorbed", "abso
     assert.equal(after?.decisions, undefined);
     if (absorbed) {
       if (dispatched) {
+        await f.store.runs.update(next, { state: "ended" });
         const usage = await runUsageOverStore(f.store, "run");
         assert.deepEqual(usage.lines.map(line => [line.usd, line.unpriced ?? 0]), [[0, 0]]);
         assert.equal(usage.total.usd, 0);
