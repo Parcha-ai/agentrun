@@ -926,7 +926,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // process never picks where the server connects. In the runner's own, its live address or loopback.
     const fd = sealKey ? undefined : handedAttachFd(process.env);
     const live = fd === undefined ? await claimLiveAt(deps, claim.runId) : undefined;
-    if (!sealKey && fd === undefined) throw new Error("a Codex session's front needs the listening socket its runner hands its process");
+    // None handed (its runner could not make one, and said so): the run goes on with no front, as its runner hands none
+    // over, so no client attaches and it holds for none.
+    if (!sealKey && fd === undefined) {
+      log("codex-run-front: no listening socket was handed to this process: the session has no front");
+      return async () => {};
+    }
     const bounds = codexStandIn(env);
     const opened = await startRunFront({
       session,

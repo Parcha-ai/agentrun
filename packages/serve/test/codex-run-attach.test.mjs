@@ -18,6 +18,9 @@ import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront } from "../dist/runner/codex-run-front.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
+import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
+import { holdWhile } from "../dist/runner/adapter-loop.js";
+import { spawn } from "node:child_process";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 
 // The pinned Codex, for the one row that runs it: without it here that row skips; with AGENTRUN_CODEX_REQUIRE_BINARY=1
@@ -294,6 +297,122 @@ test("the front drops a client that writes but never reads, once what it was sen
   const asking = setInterval(() => ws.send(JSON.stringify({ id: ++n, method: "model/list", params: {} })), 5);
   t.after(() => clearInterval(asking));
   await until(() => front.held() === false, "dropped, and the grace past it over", 10_000);
+});
+
+test("a client's method named for an object's own (__proto__, constructor, hasOwnProperty, toString) is answered as an unknown method, and the front serves on", async (t) => {
+  const hub = new CodexAttachHub();
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const replies = new Map();
+  ws.on("message", (raw) => {
+    const reply = JSON.parse(String(raw));
+    replies.set(reply.id, reply);
+  });
+  const names = ["__proto__", "constructor", "hasOwnProperty", "toString"];
+  for (const [at, method] of names.entries()) ws.send(JSON.stringify({ id: at + 1, method, params: {} }));
+  ws.send(JSON.stringify({ id: 99, method: "account/read", params: {} }));
+  await until(() => replies.size === names.length + 1, "every frame answered", 5_000);
+  for (const [at, method] of names.entries()) assert.equal(replies.get(at + 1).error?.code, -32601, `${method}: ${JSON.stringify(replies.get(at + 1))}`);
+  assert.deepEqual(replies.get(99), { id: 99, result: { account: null, requiresOpenaiAuth: false } });
+  assert.equal(front.held(), true, "the client is still attached");
+});
+
+test("a frame whose handling throws is dropped, said to its client, and the run's process lives on", { timeout: 30_000 }, async (t) => {
+  const module = new URL("../dist/runner/codex-run-front.js", import.meta.url).href;
+  const script = `const { startRunFront } = await import(${JSON.stringify(module)});
+    const front = await startRunFront({ session: { attach: (client) => ({ receive: (m) => { if (m.method === "boom") throw new Error("boom"); client.send({ id: m.id, result: { ok: true } }); }, close() {} }) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+    process.stdout.write(JSON.stringify({ port: front.port, token: front.token }) + "\\n");`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+  t.after(() => child.kill());
+  let out = "";
+  child.stdout.on("data", (chunk) => (out += chunk));
+  await until(() => out.includes("\n"), "the front up", 10_000);
+  const { port, token } = JSON.parse(out);
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`, { headers: { authorization: `Bearer ${token}` } });
+  t.after(() => ws.terminate());
+  ws.on("error", () => {});
+  await once(ws, "open");
+  const replies = new Map();
+  ws.on("message", (raw) => {
+    const reply = JSON.parse(String(raw));
+    replies.set(reply.id, reply);
+  });
+  ws.send(JSON.stringify({ id: 1, method: "boom", params: {} }));
+  ws.send(JSON.stringify({ id: 2, method: "model/list", params: {} }));
+  await until(() => replies.size === 2 || child.exitCode !== null, "both frames answered", 5_000);
+  assert.equal(child.exitCode, null, "the process lives on");
+  assert.equal(replies.get(1)?.error?.code, -32603);
+  assert.deepEqual(replies.get(2), { id: 2, result: { ok: true } });
+});
+
+test("a hold registers its ends once, however many looks it takes, and ends when one settles", async () => {
+  let thens = 0;
+  const never = { then: () => void (thens += 1) };
+  let looks = 0;
+  let early;
+  await holdWhile(() => ((looks += 1) === 5 && (early = thens), looks < 60), [never, never], 1);
+  assert.deepEqual([early, thens], [2, 2], "two ends, two handlers, at the fifth look and at the sixtieth");
+  // The harness closed under a hold with a client still attached: the hold ends at once, and says an end came.
+  let holding = true;
+  const closed = Promise.resolve();
+  const ended = await Promise.race([holdWhile(() => holding, [never, closed], 200), new Promise((resolve) => setTimeout(resolve, 2_000, "still holding"))]);
+  holding = false;
+  assert.equal(ended, true, "a settled end ends the hold");
+});
+
+test("a request id still unanswered is refused when sent again, so the first answer is still screened as what it asked", async (t) => {
+  const front = await startRunFront({
+    session: { attach: (client) => ({ receive: (m) => {
+      if (m.method === "config/read") setTimeout(() => client.send({ id: m.id, result: { config: { model: "m", model_providers: { run: { base_url: "http://10.9.8.7:4000/v1", env_key: "RUN_KEY" } } } } }), 100);
+      else client.send({ id: m.id, result: { data: [] } });
+    }, close: () => {} }) },
+    door: { submit: async () => {}, interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact: (text) => text,
+  });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const replies = [];
+  ws.on("message", (raw) => replies.push(String(raw)));
+  ws.send(JSON.stringify({ id: 7, method: "config/read", params: {} }));
+  ws.send(JSON.stringify({ id: 7, method: "model/list", params: {} }));
+  await until(() => replies.some((reply) => reply.includes("config")), "the config answer", 5_000);
+  for (const reply of replies) assert.doesNotMatch(reply, /base_url|10\.9\.8\.7|env_key/, "nothing of the provider gets out");
+  assert.deepEqual(JSON.parse(replies.find((reply) => reply.includes("config"))), { id: 7, result: { config: { model: "m" }, origins: {}, layers: null } });
+  assert.equal(JSON.parse(replies[0]).error?.code, -32600, "the repeat refused");
+});
+
+test("in a run's own process, a front opened again on the handed listening socket (a pass after a fault) still listens", { timeout: 30_000 }, async (t) => {
+  const { openViewerListener } = await import("../dist/browser-live.js");
+  const handed = await openViewerListener("127.0.0.1");
+  assert.ok(handed, "a listening socket to hand");
+  t.after(() => handed.close());
+  // The run's process, handed the socket as its runner hands it (an inherited descriptor): a front, closed, then the next
+  // pass's front on the same descriptor.
+  const module = new URL("../dist/runner/codex-run-front.js", import.meta.url).href;
+  const script = `const { startRunFront } = await import(${JSON.stringify(module)});
+    const open = () => startRunFront({ session: { attach: (client) => ({ receive: (m) => client.send({ id: m.id, result: { pass: true } }), close() {} }) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { fd: 3 }, redact: (text) => text });
+    const first = await open();
+    await first.close();
+    const second = await open().catch((error) => error);
+    process.stdout.write(JSON.stringify(second instanceof Error ? { error: second.message } : { port: second.port, token: second.token, before: first.token }) + "\\n");
+    setInterval(() => {}, 1_000);`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "pipe", handed.fd] });
+  t.after(() => child.kill());
+  let out = "";
+  child.stdout.on("data", (chunk) => (out += chunk));
+  await until(() => out.includes("\n") || child.exitCode !== null, "the second pass's front", 10_000);
+  const got = JSON.parse(out);
+  assert.equal(got.error, undefined, "the next pass's front listens");
+  assert.equal(got.port, handed.port, "on the socket the hand-over names");
+  const second = { port: got.port };
+  const { status, ws } = await dialFront(t, second, got.token);
+  assert.equal(status, 101);
+  ws.send(JSON.stringify({ id: 1, method: "model/list", params: {} }));
+  const [reply] = await once(ws, "message");
+  assert.deepEqual(JSON.parse(String(reply)), { id: 1, result: { pass: true } });
+  assert.equal((await dialFront(t, second, got.before)).status, 401, "the first pass's token opens nothing now");
 });
 
 // The whole path on the stand-in for Codex's app-server, in the runner and in a run's own process.

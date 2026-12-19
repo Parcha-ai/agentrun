@@ -567,6 +567,22 @@ export interface AdapterLoopOptions {
 const TURN_ERROR_MAX = 500;
 /** How often a run holding for its clients looks again (holdForClients): their message, a stop, the hold's end. */
 const HOLD_LOOK_MS = 250;
+
+/** Waits while `go()` holds, looking again every `lookMs`, or until one of `ends` settles: each end heard by one handler,
+ *  registered once for the whole wait, however many looks it takes (a hold lasts as long as a client is attached). An end
+ *  that settled ends the wait at once and for good, never raced again: true when one did. */
+export async function holdWhile(go: () => boolean, ends: readonly PromiseLike<unknown>[], lookMs = HOLD_LOOK_MS): Promise<boolean> {
+  let over = false;
+  let wake: (() => void) | undefined;
+  const end = () => ((over = true), wake?.());
+  for (const one of ends) one.then(end, end);
+  while (!over && go()) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await new Promise<void>((resolve) => ((wake = resolve), (timer = setTimeout(resolve, lookMs))));
+    clearTimeout(timer);
+  }
+  return over;
+}
 /** A client's message id (the Codex adapter's CLIENT_ID): what its message is sent to the session under. */
 const CLIENT_MESSAGE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 /** The end of a run started with no input that no client sent a first message while it held for one. */
@@ -1219,12 +1235,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const attached = specNow?.attached;
     if (!attached) return false;
     attached.used();
-    while (attached.held() && afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([new Promise<void>((resolve) => (timer = setTimeout(resolve, HOLD_LOOK_MS))), stopping, closed.then(() => undefined, () => undefined)]);
-      clearTimeout(timer);
-    }
-    return afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted;
+    // A stop, or the harness closed under the hold (a session with clients still attached): the hold is over, and no
+    // message is sent on it.
+    const ended = await holdWhile(() => attached.held() && afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed, [stopping, closed.then(() => undefined, () => undefined)]);
+    return !ended && afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted;
   };
 
   /** A person's message placed (steer): as the run's next turn, into the turn in flight, or after it. */

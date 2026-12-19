@@ -441,9 +441,9 @@ test("in a GitHub checkout, agentrun codex runs the agent whose repo it is, read
   const { seen, base } = await projectServer(t, {
     agents: [
       { agent_id: "codex", definition: { id: "codex", computer: { kind: "sandbox", provider: "e2b" } } },
-      { agent_id: "gadget", definition: { id: "gadget", repo: "acme/gadget" } },
-      { agent_id: "widget-new", definition: { id: "widget-new", repo: "acme/widget" } },
-      { agent_id: "widget-dev", definition: { id: "widget-dev", repo: "Acme/Widget" } },
+      { agent_id: "gadget", definition: { id: "gadget", harness: "codex", repo: "acme/gadget" } },
+      { agent_id: "widget-new", definition: { id: "widget-new", harness: "codex", repo: "acme/widget" } },
+      { agent_id: "widget-dev", definition: { id: "widget-dev", harness: "codex", repo: "Acme/Widget" } },
     ],
   });
   const { codex, env } = codexIn(dir, base0);
@@ -452,6 +452,21 @@ test("in a GitHub checkout, agentrun codex runs the agent whose repo it is, read
   assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&cursor=2", "POST /v2/agents/widget-dev/runs"], "the list read to its end, then the run started: no agent made");
   assert.deepEqual(seen.agents, []);
   assert.match(out.err, /agentrun codex: agent widget-dev, bound to acme\/widget \(also bound to it: widget-new; --agent picks another\)\n/, "the first made (the list is newest first), said once with the others");
+});
+
+test("in a GitHub checkout whose bound agents are on another harness, agentrun codex refuses in words, with or without --task: no run, no agent made", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-other-harness");
+  const cwd = checkout(dir, "https://github.com/acme/widget", base0);
+  const { seen, base } = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }, { agent_id: "widget-cc", definition: { id: "widget-cc", harness: "claude-agent", repo: "acme/widget" } }] });
+  const { codex, env } = codexIn(dir, base0);
+  for (const more of [[], ["--task", "fix the build"]]) {
+    const out = await cli(env, ["codex", "--base-url", base, "--codex", codex, ...more], { cwd });
+    assert.equal(out.code, 2, out.err);
+    assert.match(out.err, /agentrun codex: the agents bound to acme\/widget, widget-cc \(on claude-agent\), widget \(on pi\), are not on codex's harness, and agentrun codex attaches only to a run on it, so no run was started\. Name an agent on codex's harness with --agent AGENT_ID, or set "harness": "codex" in the definition of the one bound to acme\/widget\./);
+  }
+  assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100"], "the list read, nothing started or made");
+  assert.deepEqual([seen.runs, seen.agents, seen.attaches], [[], [], []]);
+  assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
 });
 
 test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes one: Codex on a sandbox, the repo bound, an id of its own", { timeout: 60_000 }, async (t) => {
@@ -487,7 +502,7 @@ test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes
 test("each start is a new run: two starts of the same agent make two runs, neither with a pane, each attached through its own run's route", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-two");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
-  const { seen, base } = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }] });
+  const { seen, base } = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", harness: "codex", repo: "acme/widget" } }] });
   const { codex, env, saw } = codexIn(dir, base0);
   const one = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd });
   assert.equal(one.code, 0, one.err);
@@ -503,7 +518,7 @@ test("each start is a new run: two starts of the same agent make two runs, neith
 
 test("--agent still names the agent in a checkout; outside one, or with an origin not on GitHub, the default codex agent runs as before", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-not-bound");
-  const { seen, base } = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }] });
+  const { seen, base } = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", harness: "codex", repo: "acme/widget" } }] });
   const { codex, env } = codexIn(dir, base0);
   const run = (cwd, more = []) => cli(env, ["codex", "--base-url", base, "--codex", codex, ...more], { cwd });
 
@@ -742,7 +757,7 @@ test("on AgentRun cloud, two agentrun codex the same member starts at once make 
 test("a server of one's own (capabilities without hosted, none at all, a read not answered within its bound, or its connection dropped): agentrun codex with no --agent picks its agent as before", { timeout: 60_000 }, async (t) => {
   for (const capabilities of [LOCAL_CAPABILITIES, null, "hang", "reset"]) {
     const { dir, env: base0 } = scratch("codex-local-same");
-    const { seen, base } = await projectServer(t, { capabilities, agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }] });
+    const { seen, base } = await projectServer(t, { capabilities, agents: [{ agent_id: "widget", definition: { id: "widget", harness: "codex", repo: "acme/widget" } }] });
     const { codex, env } = codexIn(dir, base0);
     const bound = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: checkout(dir, "https://github.com/acme/widget", base0) });
     assert.equal(bound.code, 0, bound.err);
@@ -1095,7 +1110,7 @@ test("agentrun codex: --max-cost-usd on a run already started (--run) is said no
 test("agentrun codex: an agent's id is the server's (widget.prod, from --agent or the checkout); .widget, widget/x, 129 letters and a dotted run id are refused before any request", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-dotted");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
-  const agents = [{ agent_id: "widget.prod", definition: { id: "widget.prod", repo: "acme/widget" } }];
+  const agents = [{ agent_id: "widget.prod", definition: { id: "widget.prod", harness: "codex", repo: "acme/widget" } }];
   const { codex, env } = codexIn(dir, base0);
   for (const [argv, at] of [[["--agent", "widget.prod"], dir], [[], cwd]]) {
     const server = await projectServer(t, { agents });
@@ -1115,7 +1130,7 @@ test("agentrun codex: an agent's id is the server's (widget.prod, from --agent o
 test("agentrun codex: the --effort given is in the exit line, and run again it attaches the same run; none given (Codex's own config's effort included), none in the line", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-again-effort");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
-  const agents = [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }];
+  const agents = [{ agent_id: "widget", definition: { id: "widget", harness: "codex", repo: "acme/widget" } }];
   const { codex, env } = codexIn(dir, base0);
   const server = await projectServer(t, { agents });
   const out = await cli(env, ["codex", "--effort", "high", "--base-url", server.base, "--codex", codex], { cwd });
@@ -1140,7 +1155,7 @@ test("agentrun codex: the --effort given is in the exit line, and run again it a
 test("agentrun codex: the exit line never carries the token, whether it comes from the environment or from the config kept for the server; only --base-url and --data", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-again-token");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
-  const agents = [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }];
+  const agents = [{ agent_id: "widget", definition: { id: "widget", harness: "codex", repo: "acme/widget" } }];
   const { codex, env: withKey } = codexIn(dir, base0);
   const server = await projectServer(t, { agents });
   const data = join(dir, "data");
@@ -1167,7 +1182,7 @@ test("agentrun codex: a relative --data is named in the exit line as the absolut
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
   const elsewhere = join(dir, "elsewhere");
   mkdirSync(elsewhere);
-  const agents = [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }];
+  const agents = [{ agent_id: "widget", definition: { id: "widget", harness: "codex", repo: "acme/widget" } }];
   const { codex, env } = codexIn(dir, base0);
   const server = await projectServer(t, { agents });
   // The data folder's server record names the stand-in (this process, alive, its pid): --data alone reaches it.
@@ -1187,7 +1202,7 @@ test("agentrun codex: a relative --data is named in the exit line as the absolut
 test("agentrun codex: the exit line names the server the command did (--base-url, --data), quoted for a shell, and never a token; run, it reaches that server", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-again-target");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
-  const agents = [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }];
+  const agents = [{ agent_id: "widget", definition: { id: "widget", harness: "codex", repo: "acme/widget" } }];
   const { codex, env } = codexIn(dir, base0);
   const data = join(dir, "it's data");
   mkdirSync(data);

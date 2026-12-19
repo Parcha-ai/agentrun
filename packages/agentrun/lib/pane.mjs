@@ -131,12 +131,16 @@ async function agentsOf(cli, target, io, { archived = false } = {}) {
   return all;
 }
 
+/** An agent's harness as its listed definition names it: none named is the server's default, pi. */
+const harnessOf = (agent) => (typeof agent?.definition?.harness === "string" ? agent.definition.harness : "pi");
+
 /** The agents bound to `repo` (their definition's `repo`, as GitHub names compare: in any case), oldest first: the list
  *  is newest first. */
 const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definition?.repo === "string" && agent.definition.repo.toLowerCase() === repo.toLowerCase() && typeof agent.agent_id === "string").reverse();
 
-/** The agent `repo` is, for the pane CLI `name`: the first made of those bound to it, whichever CLI made it,
- *  else one made now. A new one runs `harness` on a sandbox with the repo bound (the pane checks it out in its workspace),
+/** The agent `repo` is, for the CLI `name`: the first made of those bound to it on `harness`, whichever CLI made it,
+ *  else one made now. Agents bound to it on other harnesses alone refuse the start, in words, before any run: a run of
+ *  one runs its own harness, which the CLI's client never attaches to. A new one runs `harness` on a sandbox with the repo bound (the pane checks it out in its workspace),
  *  on the computer and model of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is
  *  a sandbox (a pane needs both), else an E2B sandbox and the server's model. Its id is the repo's name, made unique
  *  (agentIdOf); an id taken meanwhile (by an archived agent, or another pane CLI in the same checkout) reads the list
@@ -151,7 +155,12 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
   let checked = false;
   for (let tries = 0, taken = new Set(); tries < ID_TRIES; tries++) {
     const agents = await agentsOf(cli, target, io);
-    const [bound, ...others] = boundTo(agents, repo);
+    const all = boundTo(agents, repo);
+    const [bound, ...others] = all.filter((agent) => harnessOf(agent) === harness);
+    if (!bound && all.length) {
+      const which = all.map((agent) => `${printable(agent.agent_id)} (on ${printable(harnessOf(agent))})`).join(", ");
+      throw cli.fail(REFUSED, `${say}: the agent${all.length > 1 ? "s" : ""} bound to ${repo}, ${which}, ${all.length > 1 ? "are" : "is"} not on ${harness}'s harness, and ${say} attaches only to a run on it, so no run was started. Name an agent on ${harness}'s harness with --agent AGENT_ID, or set "harness": "${harness}" in the definition of the one bound to ${repo}.`);
+    }
     if (bound) {
       io.stderr.write(`agentrun ${name}: agent ${bound.agent_id}, bound to ${repo}${others.length ? ` (also bound to it: ${others.map((agent) => agent.agent_id).join(", ")}; --agent picks another)` : ""}\n`);
       return bound.agent_id;

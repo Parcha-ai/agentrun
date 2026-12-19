@@ -12,7 +12,7 @@
 // lets go, and so is one that never reads what it is sent (past ATTACH_SEND_MAX unsent). With no client the run holds only ATTACH_HOLD_GRACE_MS past the last one (a TUI that reconnects finds the same
 // session) or, started with no input, ATTACH_FIRST_MS for its first: with nobody there, nobody pays for a box.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { createServer, type IncomingMessage } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS } from "@parcha/agentrun-computer";
@@ -104,8 +104,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   let joined = false;
   let leftAt = -Infinity;
   let usedAt = openedAt;
-  const http = createServer((_req, res) => res.writeHead(426, { connection: "close" }).end());
-  http.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+  const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     // The session's token alone (the attach route's, put in place of the person's bearer), compared in constant time.
     const given = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
     if (!timingSafeEqual(digest(given), expected)) {
@@ -114,7 +113,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => join(ws));
-  });
+  };
 
   function join(ws: WebSocket): void {
     clients.add(ws);
@@ -150,12 +149,21 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       } catch {}
       if (!message || typeof message !== "object" || Array.isArray(message)) return void opts.log?.("codex-run-front: a frame that is no JSON-RPC message was dropped");
       const { id, method } = message as RpcMessage;
-      if (method === "turn/start" || method === "turn/steer") usedAt = Date.now();
-      // The session's account, servers and skills are the run's, not the client's: answered here, from nothing of its own.
-      const own = typeof method === "string" && id !== undefined && id !== null ? FRONT_ANSWERS[method] : undefined;
-      if (own) return void toClient({ id, ...own() });
-      if (typeof method === "string" && id !== undefined && id !== null) asked.set(id, method);
-      attached.receive(message as RpcMessage);
+      // A frame that fails here is dropped, said to its client when it asked something: never the run's process.
+      try {
+        if (method === "turn/start" || method === "turn/steer") usedAt = Date.now();
+        // The session's account, servers and skills are the run's, not the client's: answered here, from nothing of its own.
+        // An id still unanswered is never asked again: its answer is screened by what it asked (screenOut), and a second
+        // request under it would have the first's answer screened as the second's.
+        if (typeof method === "string" && id !== undefined && id !== null && asked.has(id)) return void toClient({ id, error: { code: -32600, message: "agentrun: a request under this id is still unanswered; ids may not repeat while one is" } });
+        const own = typeof method === "string" && id !== undefined && id !== null ? FRONT_ANSWERS.get(method) : undefined;
+        if (own) return void toClient({ id, ...own() });
+        if (typeof method === "string" && id !== undefined && id !== null) asked.set(id, method);
+        attached.receive(message as RpcMessage);
+      } catch (error) {
+        opts.log?.(`codex-run-front: a frame was dropped: ${error instanceof Error ? error.name : "failure"}`);
+        if (id !== undefined && id !== null) (asked.delete(id), toClient({ id, error: { code: -32603, message: "agentrun: the request failed on the run's side and was dropped" } }));
+      }
     });
   }
 
@@ -169,11 +177,14 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     }
   }, Math.min(heartbeatMs, silentMs));
   beat.unref();
-  await new Promise<void>((resolve, reject) => {
-    http.once("error", (error) => (clearInterval(beat), reject(error)));
-    if ("fd" in opts.listen) http.listen({ fd: opts.listen.fd }, () => resolve());
-    else http.listen(0, opts.listen.bind, () => resolve());
-  });
+  let http: Server;
+  try {
+    http = "fd" in opts.listen ? await handedServer(opts.listen.fd) : await listening(createServer(answer426), (server, done) => server.listen(0, (opts.listen as { bind: string }).bind, done));
+  } catch (error) {
+    clearInterval(beat);
+    throw error;
+  }
+  http.on("upgrade", onUpgrade);
   return {
     port: (http.address() as AddressInfo).port,
     token,
@@ -184,20 +195,46 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       await endClients(clients, end);
       for (const ws of clients) ws.terminate();
       wss.close();
-      await new Promise<void>((resolve) => http.close(() => resolve()));
+      http.off("upgrade", onUpgrade);
+      // The listening socket a run's process was handed stays open for the next pass's front (handedServer).
+      if (!("fd" in opts.listen)) await new Promise<void>((resolve) => http.close(() => resolve()));
     },
   };
 }
 
+const answer426 = (_req: IncomingMessage, res: ServerResponse) => void res.writeHead(426, { connection: "close" }).end();
+
+const listening = (server: Server, listen: (server: Server, done: () => void) => void): Promise<Server> =>
+  new Promise((resolve, reject) => {
+    server.once("error", reject);
+    listen(server, () => (server.off("error", reject), resolve(server)));
+  });
+
+/** The listening socket a run's process was handed (handedAttachFd), as one server for the life of the process: each
+ *  pass's front (a session opened again after a fault) takes its upgrades while it is open and lets them go at its close,
+ *  never the socket, which its runner made once for the claim and named in the hand-over. Unref'd: it keeps no process
+ *  alive; a client's connection does. */
+const handedServers = new Map<number, Promise<Server>>();
+function handedServer(fd: number): Promise<Server> {
+  let made = handedServers.get(fd);
+  if (!made) {
+    made = listening(createServer(answer426), (server, done) => server.listen({ fd }, done)).then((server) => (server.unref(), server));
+    made.catch(() => handedServers.delete(fd));
+    handedServers.set(fd, made);
+  }
+  return made;
+}
+
 /** Requests the front answers itself, never asking the session: what they would return is the session's own (its account,
  *  its MCP servers and their state, its skills' folders on the runner). */
-const FRONT_ANSWERS: Readonly<Record<string, () => RpcMessage>> = {
-  "account/read": () => ({ result: { account: null, requiresOpenaiAuth: false } }),
-  "account/rateLimits/read": () => ({ error: { code: -32601, message: "agentrun: the run's account is not a client's to read" } }),
-  "mcpServerStatus/list": () => ({ result: { data: [], nextCursor: null } }),
-  "configRequirements/read": () => ({ result: { requirements: null } }),
-  "skills/list": () => ({ result: { data: [] } }),
-};
+// A Map, never an object: a client's method is looked up in it, and `__proto__` or `constructor` is no answer of ours.
+const FRONT_ANSWERS: ReadonlyMap<string, () => RpcMessage> = new Map<string, () => RpcMessage>([
+  ["account/read", () => ({ result: { account: null, requiresOpenaiAuth: false } })],
+  ["account/rateLimits/read", () => ({ error: { code: -32601, message: "agentrun: the run's account is not a client's to read" } })],
+  ["mcpServerStatus/list", () => ({ result: { data: [], nextCursor: null } })],
+  ["configRequirements/read", () => ({ result: { requirements: null } })],
+  ["skills/list", () => ({ result: { data: [] } })],
+]);
 
 /** What a client is told of app-server's `initialize` answer: who answers, never where its home is on the runner. */
 const INIT_KEPT = ["userAgent", "platformFamily", "platformOs"] as const;

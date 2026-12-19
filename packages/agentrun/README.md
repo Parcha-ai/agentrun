@@ -213,7 +213,8 @@ as one list.
 `agentrun codex` starts a new run of the agent bound to the checkout's GitHub repo, on Codex's harness, and puts your
 own Codex TUI on its session; each start is a new run, and `--run RUN_ID` attaches to one still going. The run holds
 while the TUI is attached and ends a short while after it leaves; a message (`agentrun runs message`, the console)
-continues it.
+continues it. A repo whose bound agents are all on another harness is refused before any run starts: name a Codex
+agent with `--agent`.
 
 A pane is an earlier kind of Codex run, a live session of its own. `agentrun panes ls` lists the agent's panes (name,
 run, CLI, state, folder), and `agentrun panes rm NAME` removes an ended pane and its folder. The server refuses that
