@@ -12,10 +12,15 @@ import { fauxTable, runOf, standIn } from "./template-decision-support.mjs";
 test("certificate-check: clear pages pass or fail on the thresholds, and an unsure one is accepted on a confident second look or goes to a person", { timeout: 240_000 }, async (t) => {
   const dir = await scratch(t);
   const clear = { is_certificate: 0.95, looks_altered: 0.1, seal_present: 0.9, signature_present: 0.9, name_consistent: 0.9, date_not_future: 0.9 };
+  const boundary = { ...clear, is_certificate: 0.6, name_consistent: 0.65 };
+  const second = { choice: "valid", confidence: 0.9 };
   const fauxJev = fauxTable(dir, {
     "cert-pass.pdf": clear,
-    "cert-fail.pdf": { ...clear, signature_present: 0.1 },
-    "cert-second-look.pdf": { ...clear, seal_present: 0.5, branch: { choice: "valid", confidence: 0.9 } },
+    "cert-boundary.pdf": { ...boundary, branch: second },
+    "cert-type-unclear.pdf": { ...boundary, is_certificate: 0.59, branch: second },
+    "cert-name-unclear.pdf": { ...boundary, name_consistent: 0.64, branch: second },
+    "cert-fail.pdf": { ...boundary, signature_present: 0.1 },
+    "cert-second-look.pdf": { ...clear, seal_present: 0.5, branch: second },
     "cert-review.pdf": { ...clear, seal_present: 0.5, branch: { choice: "valid", confidence: 0.6 } },
   });
   withEnv(t, { TYPESAFE_API_KEY: standIn(), AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS: "0" }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY"]);
@@ -29,6 +34,9 @@ test("certificate-check: clear pages pass or fail on the thresholds, and an unsu
   };
   const verdict = ({ result }) => [result.output.verdict, result.output.decided_by, result.output.reasons];
   assert.deepEqual(verdict(await decided("cert-pass.pdf")), ["valid", "thresholds", []]);
+  assert.deepEqual(verdict(await decided("cert-boundary.pdf")), ["valid", "thresholds", []]);
+  assert.deepEqual(verdict(await decided("cert-type-unclear.pdf")), ["valid", "second_look", []]);
+  assert.deepEqual(verdict(await decided("cert-name-unclear.pdf")), ["valid", "second_look", []]);
   assert.deepEqual(verdict(await decided("cert-fail.pdf")), ["invalid", "thresholds", ["a signature is missing (signature_present 0.10)"]]);
   assert.deepEqual(verdict(await decided("cert-second-look.pdf")), ["valid", "second_look", []]);
   const review = await decided("cert-review.pdf");

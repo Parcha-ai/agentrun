@@ -1,5 +1,5 @@
-// The Jev model each bundled workflow package's decision nodes are sent with. document-review-batch and
-// certificate-check pin every Jev node to jev-1.14.0; every other package leaves the model to Jev's provider, whose
+// The Jev model each bundled workflow package's decision nodes are sent with. Only document-review-batch pins
+// its Jev nodes to jev-1.14.0. The other packages leave the model to Jev's provider, whose
 // TypeSafe default is jev-1.16.0 and whose OpenRouter default is ~typesafe/jev-latest. The model is read where it leaves
 // the host: the request body Jev's provider sends (its `fetch` seam), and the faux System One's call log in a served run.
 import assert from "node:assert/strict";
@@ -12,7 +12,7 @@ import { readPackages, TEMPLATES_DIR } from "../dist/templates.js";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { FAUX_DECISIONS, fauxTable, runOf, standIn } from "./template-decision-support.mjs";
 
-const PINNED = { "document-review-batch": "jev-1.14.0", "certificate-check": "jev-1.14.0" };
+const PINNED = { "document-review-batch": "jev-1.14.0" };
 const TYPESAFE_DEFAULT = "jev-1.16.0";
 const OPENROUTER_DEFAULT = "~typesafe/jev-latest";
 // A 1x1 PNG: the bytes an image node's page would be.
@@ -66,7 +66,7 @@ function recorded(route) {
 
 const ask = (provider, node) => provider.decide(requestOf(node), { decisionId: `d-${node.label}`, signal: AbortSignal.timeout(10_000), deadlineMs: 10_000 });
 
-test("each bundled package's Jev nodes go out on TypeSafe's route with jev-1.14.0 (batch review, certificate check) or the jev-1.16.0 default (the rest)", async () => {
+test("each bundled package's Jev nodes go out on TypeSafe's route with jev-1.14.0 (batch review) or the jev-1.16.0 default (the rest)", async () => {
   const seen = packages().map((p) => p.name).sort();
   assert.deepEqual(seen, ["certificate-check", "document-review-batch", "gambling-jury", "kyb-documents", "merchant-risk", "stream-router"]);
   for (const p of packages()) {
@@ -80,7 +80,7 @@ test("each bundled package's Jev nodes go out on TypeSafe's route with jev-1.14.
   }
 });
 
-test("on OpenRouter's route the pinned image nodes are refused unsent with or without their pin, and the unpinned nodes go out on ~typesafe/jev-latest", async () => {
+test("on OpenRouter's route image nodes are refused unsent and text nodes go out on ~typesafe/jev-latest", async () => {
   for (const p of packages()) {
     for (const node of jevNodes(p.workflow)) {
       const { sent, provider } = recorded("openrouter");
@@ -100,7 +100,7 @@ test("on OpenRouter's route the pinned image nodes are refused unsent with or wi
   }
 });
 
-test("served runs send the pin on the wire: batch review's and certificate check's first passes and second looks on jev-1.14.0, kyb-documents on jev-1.16.0, and no check refuses the pinned packages", { timeout: 240_000 }, async (t) => {
+test("served runs send both certificate decisions and KYB on the TypeSafe default and both batch decisions on their pinned model", { timeout: 240_000 }, async (t) => {
   const dir = await scratch(t);
   const calls = join(dir, "calls.jsonl");
   const fauxJev = fauxTable(dir, {
@@ -115,7 +115,7 @@ test("served runs send the pin on the wire: batch review's and certificate check
   const kyb = readPackages(TEMPLATES_DIR).find((p) => p.name === "kyb-documents").workflow;
   const cases = [
     ["document-review-batch", { documents: ["inputs/pin-batch.pdf"], as_of: "2026-10-30" }, "jev-1.14.0", true],
-    ["certificate-check", { documents: ["inputs/pin-cert.pdf"], as_of: "2026-10-30" }, "jev-1.14.0", true],
+    ["certificate-check", { documents: ["inputs/pin-cert.pdf"], as_of: "2026-10-30" }, TYPESAFE_DEFAULT, true],
     ["kyb-documents", kyb.schemas[kyb.input.schemaId].examples[0], TYPESAFE_DEFAULT, false],
   ];
   for (const [name, input, model, secondLook] of cases) {

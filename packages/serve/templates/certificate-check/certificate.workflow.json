@@ -110,7 +110,6 @@
         "node": "judge",
         "label": "inspect_certificate",
         "provider": "jev",
-        "model": "jev-1.14.0",
         "timeoutMs": 60000,
         "images": { "<page_1>": "{pages.pages.0.image}" },
         "state": { "file": "{pages.name}", "page_image": "<page_1>", "as_of": "{as_of}", "text_layer": "{pages.text}" },
@@ -121,7 +120,7 @@
         "node": "code",
         "label": "apply_thresholds",
         "as": "triage",
-        "code": "(s) => {\n  const T = {\"is_certificate\":{\"want\":\"yes\",\"pass\":0.8,\"fail\":0.2,\"label\":\"not a certificate of incorporation\"},\"looks_altered\":{\"want\":\"no\",\"pass\":0.6,\"fail\":0.8,\"label\":\"looks altered\"},\"seal_present\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.25,\"label\":\"no seal or certification stamp\"},\"signature_present\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.25,\"label\":\"a signature is missing\"},\"name_consistent\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.3,\"label\":\"the company name differs between places\"},\"date_not_future\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.3,\"label\":\"a date is in the future\"}};\n  const raw = (s[\"checks$answers\"] || {}).answers || {};\n  const p = {}; const failed = []; const unsure = [];\n  for (const q of Object.keys(T)) {\n    const t = T[q];\n    const v = raw[q] && typeof raw[q].noul === \"number\" ? raw[q].noul : null;\n    p[q] = v;\n    if (v === null) { unsure.push(q + \": no probability came back\"); continue; }\n    const good = t.want === \"yes\" ? v >= t.pass : v < t.pass;\n    const bad = t.want === \"yes\" ? v < t.fail : v >= t.fail;\n    if (bad) failed.push(t.label + \" (\" + q + \" \" + v.toFixed(2) + \")\");\n    else if (!good) unsure.push(q + \" is unclear (P(yes) \" + v.toFixed(2) + \")\");\n  }\n  \n  return { action: failed.length ? \"fail\" : unsure.length ? \"borderline\" : \"pass\", failed, unsure, unsure_text: unsure.join(\"; \"), p };\n}"
+        "code": "(s) => {\n  const T = {\"is_certificate\":{\"want\":\"yes\",\"pass\":0.6,\"fail\":0.2,\"label\":\"not a certificate of incorporation\"},\"looks_altered\":{\"want\":\"no\",\"pass\":0.6,\"fail\":0.8,\"label\":\"looks altered\"},\"seal_present\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.25,\"label\":\"no seal or certification stamp\"},\"signature_present\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.25,\"label\":\"a signature is missing\"},\"name_consistent\":{\"want\":\"yes\",\"pass\":0.65,\"fail\":0.3,\"label\":\"the company name differs between places\"},\"date_not_future\":{\"want\":\"yes\",\"pass\":0.7,\"fail\":0.3,\"label\":\"a date is in the future\"}};\n  const raw = (s[\"checks$answers\"] || {}).answers || {};\n  const p = {}; const failed = []; const unsure = [];\n  for (const q of Object.keys(T)) {\n    const t = T[q];\n    const v = raw[q] && typeof raw[q].noul === \"number\" ? raw[q].noul : null;\n    p[q] = v;\n    if (v === null) { unsure.push(q + \": no probability came back\"); continue; }\n    const good = t.want === \"yes\" ? v >= t.pass : v < t.pass;\n    const bad = t.want === \"yes\" ? v < t.fail : v >= t.fail;\n    if (bad) failed.push(t.label + \" (\" + q + \" \" + v.toFixed(2) + \")\");\n    else if (!good) unsure.push(q + \" is unclear (P(yes) \" + v.toFixed(2) + \")\");\n  }\n  \n  return { action: failed.length ? \"fail\" : unsure.length ? \"borderline\" : \"pass\", failed, unsure, unsure_text: unsure.join(\"; \"), p };\n}"
       },
       {
         "node": "route",
@@ -150,7 +149,6 @@
               "node": "route",
               "label": "second_look",
               "provider": "jev",
-              "model": "jev-1.14.0",
               "timeoutMs": 60000,
               "images": { "<page_1>": "{pages.pages.0.image}" },
               "state": {
