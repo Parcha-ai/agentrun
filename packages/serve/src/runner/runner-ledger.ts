@@ -102,7 +102,7 @@ function sampled(booked: Metered, through: number) {
   if (micros) pending[end] = micros;
   return { pending, micros };
 }
-type Row = { readonly by?: Record<string, number>; readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+export type Row = { readonly by?: Record<string, number>; readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
 
 /** Only positive durable charges from this turn can cover unknowns. Failed writes and releases cannot. */
 export async function keptCharges(store: Pick<Store, "settings">, runId: string, turnId: string) {
@@ -322,7 +322,7 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
 }
 
 // Round each protected hold up. Decimal multiplication reserves exactly 110 micros for 100 at 1.1x.
-function protectedMicros(usd: number, rate = 1): number {
+export function protectedMicros(usd: number, rate = 1): number {
   let coefficient = 1n, power = 6;
   for (const part of [usd, rate]) {
     const [mantissa, exponent = "0"] = String(part).split("e");
