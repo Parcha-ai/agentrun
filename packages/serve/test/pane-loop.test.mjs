@@ -1567,6 +1567,51 @@ test("a pane under a bash policy started with its own 1Password token: no comman
   assert.ok(!journal.includes(token), "carried into the run's redactor all the same");
 });
 
+// A message that replaces the run's own 1Password token while a pane's claim is still set up (its run and revision read,
+// its sandbox, its CLI) reaches the run's next claim: this claim's commands and lease share the token it started with.
+test("a pane whose run's token is replaced while its claim is set up uses, for this claim, the token it started with; the next claim gets the replacement", { timeout: 120_000 }, async (t) => {
+  const { claimRunToken, dropLease } = await import("../dist/onepassword/lease.js");
+  const first = `ops_pane-first-token-${"a1B2c".repeat(8)}`;
+  const replacement = `ops_pane-later-token-${"d3E4f".repeat(8)}`;
+  let held = first;
+  let runs;
+  let revisions = 0;
+  const { store, requests } = await paneRun(t, {
+    handed: { onepassword: first },
+    // The runner's store reads the run's launch as the server holds it at each read: its token is the one held then. A
+    // message lands as the pane's claim reads the run's revision in its setup: the launch holds the replacement from there
+    // on.
+    storeOpen: async (options) => {
+      const opened = await openSqliteStore(options);
+      if (options.role === "runner") {
+        const read = opened.runs.launch.bind(opened.runs);
+        opened.runs.launch = async (id) => {
+          const now = held;
+          return { ...(await read(id)), sealed: sealRunLaunch(SEAL_KEY, id, { onepassword: now }) };
+        };
+        const revision = opened.agents.revision.bind(opened.agents);
+        opened.agents.revision = async (id) => {
+          revisions += 1;
+          // The runner reads the revision once as it takes the claim; the second read is the pane's own, in its setup.
+          if (revisions === 2) held = replacement;
+          return revision(id);
+        };
+        runs = opened.runs;
+      }
+      return opened;
+    },
+  });
+  await until(() => requests.length > 0, "the pane's CLI started on its claim");
+  assert.equal(held, replacement, "the replacement landed while the claim was set up");
+  assert.ok(revisions >= 2, "the pane read its revision in its setup");
+  const claim = { runId: RUN, epoch: (await store.runs.get(RUN)).epoch };
+  // The claim's token, read from its open while the claim still holds it: the one its commands and its lease share.
+  assert.ok((await claimRunToken(claim, { runs, sealKey: SEAL_KEY })) === first, "SETUP (pane): the claim holds the token it started with, never the replacement");
+  const next = { runId: RUN, epoch: claim.epoch + 1 };
+  assert.ok((await claimRunToken(next, { runs, sealKey: SEAL_KEY })) === replacement, "the next claim opens the replacement");
+  dropLease(next);
+});
+
 /** An MCP server on loopback (fixtures/fake-mcp-server.mjs) saved on the server as `name`, and a revision granted its add,
  *  pinned as a save pins it (with the owner's `prices`, when given), with `body` beside (unattended by default: its calls
  *  need no person's approval). `fake.log` holds what reached it. */

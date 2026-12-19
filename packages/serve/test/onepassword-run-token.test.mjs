@@ -7,6 +7,7 @@
 // every store row, the disk) holds the token, its base64 or its hex. Every token here is made at random.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,7 +16,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
-import { agent, client, FAUX, follow, launchOf, serve, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+import { agent, client, FAUX, follow, launchOf, linkHarnesses, serve, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
@@ -29,7 +30,7 @@ const { answerText } = await import("../dist/workspace/executors.js");
 const { runHands } = await import("../dist/workspace/run-tools.js");
 const { withRunToken, openRunOnePassword } = await import("../dist/onepassword/run-token.js");
 const { operatorGithubTokens } = await import("../dist/runner/operator-github.js");
-const { VaultLease, NO_RUN_TOKEN, leaseFor, dropLease } = await import("../dist/onepassword/lease.js");
+const { VaultLease, NO_RUN_TOKEN, claimRunToken, leaseFor, dropLease } = await import("../dist/onepassword/lease.js");
 const { API_ONLY_MCP_ORIGINS_KEY } = await import("../dist/mcp-api-only-origins.js");
 const { fakeMaker } = await import("../dist/onepassword/fake.js");
 const { openRunLaunch, sealRunLaunch } = await import("../dist/store/seal.js");
@@ -310,6 +311,117 @@ test("two stores in one process, each claiming a run of the same id at the same 
   assert.equal((await leaseTwo.grant(["op://Ops/Deploy Host/credential"])).get("op://Ops/Deploy Host/credential").value, fx.values.ops);
   assert.deepEqual(spy.made, [fx.token, theirs], "each lease's reader is made with its own store's token");
   dropLease(claim);
+});
+
+/** A launch reader whose sealed column holds `box.held` at each read, counting its reads. */
+function launchHolding(sealKey, box) {
+  return { reads: 0, async launch(id) {
+    this.reads += 1;
+    return { sealed: sealRunLaunch(sealKey, id, { onepassword: box.held }) };
+  } };
+}
+
+test("a claim's release forgets its run's token and lease in every store that holds them for that run and epoch: each store's next ask opens its launch again, and a later epoch's is kept", async () => {
+  const fx = onePasswordFixture(scratchDir("run-op-release-"));
+  const sealKey = randomBytes(32);
+  const claim = { runId: "run_release_all", epoch: 2 };
+  const later = { runId: claim.runId, epoch: 3 };
+  const a = { held: token() };
+  const b = { held: token() };
+  const c = { held: token() };
+  const runsA = launchHolding(sealKey, a);
+  const runsB = launchHolding(sealKey, b);
+  const runsC = launchHolding(sealKey, c);
+  await claimRunToken(claim, { runs: runsA, sealKey });
+  await claimRunToken(claim, { runs: runsB, sealKey });
+  await claimRunToken(later, { runs: runsC, sealKey });
+  const storeOf = (runs) => ({ sealedKeys: { get: async () => undefined }, runs, settings: { get: async () => undefined } });
+  const leaseA = leaseFor(claim, { store: storeOf(runsA), sealKey, env: {}, maker: fakeMaker(fx.path) });
+  const leaseB = leaseFor(claim, { store: storeOf(runsB), sealKey, env: {}, maker: fakeMaker(fx.path) });
+  dropLease(claim);
+  a.held = token();
+  b.held = token();
+  assert.equal(await claimRunToken(claim, { runs: runsA, sealKey }), a.held, "the first store's released token is never served again");
+  assert.equal(await claimRunToken(claim, { runs: runsB, sealKey }), b.held, "nor the second store's");
+  assert.deepEqual([runsA.reads, runsB.reads], [2, 2], "each store opens its launch again");
+  for (const dropped of [leaseA, leaseB]) assert.ok("refused" in (await dropped.grant(["op://Panes/Linear/credential"])).get("op://Panes/Linear/credential"), "each store's released lease refuses");
+  assert.equal(await claimRunToken(later, { runs: runsC, sealKey }), c.held);
+  assert.equal(runsC.reads, 1, "a later epoch's token is not this release's");
+  dropLease(claim);
+  dropLease(later);
+});
+
+test("the token asked at a claim's start, its open failing before the claim awaits it, raises no unhandled rejection in a process with no handler for one, and the await that hands it on gets the failure", () => {
+  const module = new URL("../dist/runner/claim-secrets.js", import.meta.url).href;
+  const code = `
+    const seen = [];
+    process.on("unhandledRejection", (reason) => seen.push(String(reason?.message ?? reason)));
+    const { claimOnePasswordTokenAtStart } = await import(${JSON.stringify(module)});
+    const runs = { launch: async () => { throw new Error("the launch store is down"); } };
+    const asked = claimOnePasswordTokenAtStart({ store: { runs }, sealKey: Buffer.alloc(32) }, { runId: "run_unawaited", epoch: 1 }, () => {});
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const late = await asked.then(() => "resolved", (error) => "rejected: " + error.message);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    process.stdout.write(JSON.stringify({ seen, late }));
+  `;
+  const ran = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(ran.status, 0, ran.stderr);
+  const { seen, late } = JSON.parse(ran.stdout);
+  assert.deepEqual(seen, [], "no unhandled rejection while the claim is set up");
+  assert.equal(late, "rejected: the launch store is down");
+});
+
+test("a CLI harness's claim whose run's token is replaced while its computer is set up uses the token it started with; the next claim gets the replacement", { timeout: 120_000 }, async (t) => {
+  const { startRunner } = await import("../dist/runner/runner.js");
+  const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+  const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+  const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
+  const { FAUX_ENV } = await import("../dist/model.js");
+  const dir = scratchDir("run-op-cli-setup-");
+  await linkHarnesses(dir);
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  let runner;
+  t.after(async () => {
+    await runner?.close().catch(() => {});
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+  });
+  const model = { provider: "anthropic", modelId: "claude-sonnet-5.5" };
+  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Run it.", harness: "claude-agent", tools: [] } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Go." }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model } });
+  const sealKey = randomBytes(32);
+  const first = token();
+  const replacement = token();
+  let held = first;
+  const bound = (target, overrides) => new Proxy(target, { get: (object, key) => (key in overrides ? overrides[key] : typeof object[key] === "function" ? object[key].bind(object) : object[key]) });
+  const runs = bound(store.runs, { launch: async (id) => {
+    const now = held;
+    return { ...(await store.runs.launch(id)), sealed: sealRunLaunch(sealKey, id, { onepassword: now }) };
+  } });
+  const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => `not-a-secret-${"r"}` }, fetch: scriptedOrigin([{ say: "done" }], []) };
+  // A message lands while the claim's computer is being set up: the launch holds the replacement from here on.
+  const computerForClaim = async () => {
+    held = replacement;
+    return { release: async () => {} };
+  };
+  const deps = { env: { [FAUX_ENV]: new URL("./fixtures/faux-probe.mjs", import.meta.url).pathname, ANTHROPIC_API_KEY: `not-a-secret-${"k"}` }, data: dir, journal: (claim) => store.journal(claim), store: bound(store, { runs }), sealKey, routeOf: async () => route, computerForClaim, installSettled: async () => "installed" };
+  let got;
+  const built = new Promise((resolve) => (got = resolve));
+  // The claim's token, read from its open while the claim still holds it: the one its commands and its lease share.
+  const build = (given, run, claim) => cliRunSpecFromLaunch(given, run, deps, claim).then(
+    async (spec) => (got({ claim, token: await claimRunToken(claim, { runs, sealKey }) }), spec),
+    (error) => (got({ claim, error }), Promise.reject(error)),
+  );
+  runner = startRunner({ store, name: "runner-a", leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30,
+    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop((claim, run) => build(given, run, claim)) }) });
+  const { claim, token: claimed, error } = await built;
+  assert.equal(error, undefined, `the CLI's spec was built: ${error?.message}`);
+  assert.equal(held, replacement, "the replacement landed during the claim's setup");
+  assert.ok(claimed === first, "SETUP (CLI): the claim's commands and lease hold the token the claim started with, never the replacement");
+  const next = { runId: claim.runId, epoch: claim.epoch + 1 };
+  assert.ok((await claimRunToken(next, { runs, sealKey })) === replacement, "the next claim opens the replacement");
+  dropLease(next);
 });
 
 test("a message that replaces the run's token while its claim's computer is set up reaches the next claim: this claim's commands carry the token it started with", { timeout: 60_000 }, async (t) => {

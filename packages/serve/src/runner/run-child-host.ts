@@ -1016,6 +1016,9 @@ interface ClaimReads {
    *  its claim never moves it onto a login its claim did not check; one, and the runner reads the setting again at the
    *  run's start (claudeLogin), handing it only when both reads name the same folder. */
   readonly login: ClaudeAgentLogin | undefined;
+  /** The run's own 1Password token as the runner opened it when it took the claim (claimRunToken), before the run's
+   *  process started: what runOnePassword hands the process. None: opened at the process's ask. */
+  readonly onepassword?: Promise<string | undefined>;
   /** The listener this runner made for the run's browser viewer and handed its process (openRunViewer): where every
    *  hand-over of the claim says its viewer answers, whatever the process names. None: no viewer is handed over. */
   readonly viewer?: ViewerListener;
@@ -1602,7 +1605,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     runModelKey: () => openRunModelKey(keys, claim.runId),
     // The claim's own run's 1Password token alone, held in the runner's redactor for the run before the process gets it.
     runOnePassword: async () => {
-      const token = await claimRunToken(claim, { runs: store.runs, sealKey });
+      const token = await (reads.onepassword ?? claimRunToken(claim, { runs: store.runs, sealKey }));
       if (token !== undefined) cut.carry(claim.runId, [token]);
       return token;
     },
@@ -2429,6 +2432,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // left behind by an earlier throw is an unhandled rejection.
         const rowRead = deps.store.runs.get(claim.runId);
         const launchRead = deps.store.runs.launch(claim.runId);
+        // The run's own 1Password token, opened from that launch as the claim is taken (claimRunToken), before its
+        // process starts: the process asks for it at its start (claimOnePasswordTokenAtStart, held.ts runOnePassword),
+        // and is handed this one, the token its run held when the claim was taken.
+        const onepasswordRead = deps.sealKey ? claimRunToken(claim, { runs: deps.store.runs, sealKey: deps.sealKey }, launchRead) : undefined;
         // Every secret the server keeps sealed held by the runner's one redactor before the run's process starts, as a claim
         // run in the runner holds them (adapter-run-spec.ts, workflow-spec.ts): the process holds none of them, so the words
         // it tells this runner for the server to show (a key's refusal, its log lines) are cut here.
@@ -2437,7 +2444,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // The model gateway saved in the console, read from the store now and laid over this claim's environment, as a run
         // in this process has it laid (harness-loops.ts): the run's process reads no store row of it and holds no seal key.
         const gatewayRead = withSavedGatewayDeps(deps);
-        for (const pending of [launchRead, storedHeld, revisionRead, gatewayRead]) pending.catch(() => undefined);
+        for (const pending of [launchRead, storedHeld, revisionRead, gatewayRead, onepasswordRead]) pending?.catch(() => undefined);
         const runRow = await rowRead;
         if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
         // The launch as this run runs it: on a named disk, with nothing learned on another disk (launchOnItsDisk).
@@ -2568,7 +2575,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.

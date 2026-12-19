@@ -319,13 +319,15 @@ const runTokens = new Map<string, Map<StoreScope, { epoch: number; read: Promise
  *  (runner/claim-secrets.ts claimOnePasswordToken) and its lease: a message that replaces the token between the two
  *  reaches both at the run's next claim, never one of them in this one. Kept by the store the launch is read from
  *  (`deps.runs`): a claim of the same run id and epoch in another store opens its own. An open that throws is not kept;
- *  an earlier claim's ask opens it unkept. Forgotten at the claim's release (dropLease). */
-export function claimRunToken(claim: { readonly runId: string; readonly epoch: number }, deps: { readonly runs: RunLaunchReader; readonly sealKey: Buffer }): Promise<string | undefined> {
+ *  an earlier claim's ask opens it unkept. Forgotten at the claim's release (dropLease). `launch`: the claim's launch as
+ *  a read already asked for it (the runner's claim read, run-child-host.ts), opened in place of a read of its own when
+ *  this is the claim's first ask. */
+export function claimRunToken(claim: { readonly runId: string; readonly epoch: number }, deps: { readonly runs: RunLaunchReader; readonly sealKey: Buffer }, launch?: Promise<{ readonly sealed: Uint8Array | null }>): Promise<string | undefined> {
   const scoped = inScope(runTokens, claim.runId);
   const had = scoped.get(deps.runs);
   if (had?.epoch === claim.epoch) return had.read;
   if (had && had.epoch > claim.epoch) return openRunOnePassword(deps, claim.runId);
-  const kept = { epoch: claim.epoch, read: openRunOnePassword(deps, claim.runId) };
+  const kept = { epoch: claim.epoch, read: openRunOnePassword(deps, claim.runId, launch) };
   kept.read.catch(() => forget(runTokens, claim.runId, deps.runs, kept));
   scoped.set(deps.runs, kept);
   return kept.read;

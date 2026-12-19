@@ -53,9 +53,10 @@ export function withRunToken(inner: CommandEnv | undefined, token: string | unde
 export type RunLaunchReader = { launch(runId: string): Promise<{ readonly sealed: Uint8Array | null }> };
 
 /** Run `runId`'s own token as its launch's sealed column holds it, opened under `deps.sealKey`: none for a launch that
- *  holds none (or no launch row). Throws, in words, where the launch does not open. */
-export async function openRunOnePassword(deps: { readonly runs: RunLaunchReader; readonly sealKey: Buffer }, runId: string): Promise<string | undefined> {
-  const sealed = await deps.runs.launch(runId).then((launch) => launch.sealed, (error: unknown) => {
+ *  holds none (or no launch row). Throws, in words, where the launch does not open. `launch`: that launch as a read
+ *  already asked for it (a runner's claim read), in place of a read of its own. */
+export async function openRunOnePassword(deps: { readonly runs: RunLaunchReader; readonly sealKey: Buffer }, runId: string, launch: Promise<{ readonly sealed: Uint8Array | null }> = deps.runs.launch(runId)): Promise<string | undefined> {
+  const sealed = await launch.then((read) => read.sealed, (error: unknown) => {
     if (error instanceof StoreLaunchMissing) return null;
     throw error;
   });
