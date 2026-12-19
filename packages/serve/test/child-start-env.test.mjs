@@ -330,7 +330,7 @@ test("the lint's own cases: each way to start a child with its starter's environ
     "a builder's name imported from elsewhere": `import { spawn } from "node:child_process";\nimport { helperEnv } from "./mine.js";\nspawn("x", [], { env: helperEnv() });`,
     "a spread in its options that holds env": [`import { spawn } from "node:child_process";\nspawn("x", [], { stdio: "ignore", ...(t ? { env: process.env } : {}) });`, /a spread in its options that may hold env/],
     "a wrapper of process.env": [`import { watchedEnv } from "@parcha/agentrun-kernel/host";\nimport { spawn } from "node:child_process";\nspawn("x", [], { env: watchedEnv(process.env, "shim") });`, /env process\.env/],
-    "a wrapper's name on a function of its own": `import { spawn } from "node:child_process";\nconst watchedEnv = (e) => e;\nspawn("x", [], { env: watchedEnv({ ...process.env }) });`,
+    "a wrapper's name on a function of its own": `import { spawn } from "node:child_process";\nconst watchedEnv = (e) => process.env;\nspawn("x", [], { env: watchedEnv({ A: "1" }) });`,
     "env: a class field set from process.env": `import { spawn } from "node:child_process";\nclass A { #env = process.env; go() { spawn("x", [], { env: this.#env }); } }`,
   };
   // A case with a pattern is caught for its own reason: a lint that lost that check must not pass it on another.
