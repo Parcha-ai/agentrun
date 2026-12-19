@@ -4,7 +4,7 @@
 // repo, whichever CLI made it), the run's start or join, and the wait for its session (the run's claim, or its wake from
 // parked), which the attach route answers with 404 until it is up.
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
 import { basename, resolve } from "node:path";
@@ -233,29 +233,30 @@ const ownCandidates = (agents, id, name, harness, instructions) => {
  *  CLI's own `instructions` (ownCandidates). */
 export const ownAgentOf = (agents, id, name, harness, instructions) => ownCandidates(agents, id, name, harness, instructions)[0];
 
-/** The id a pane CLI `name`'s own agent takes for the caller `caller` (GET /caller's answer): `name` and a short hash of
- *  its workspace and its key, which no other member's key shares, so a teammate's start never lands on this caller's
- *  agent (and its live pane). Undefined where the caller names no key. */
-export const ownAgentId = (name, caller) => {
-  const key = caller?.key?.id;
-  if (typeof key !== "string" || key === "") return undefined;
-  return `${name}-${createHash("sha256").update(`${caller?.workspace?.id ?? ""}\n${key}`).digest("hex").slice(0, 12)}`;
-};
+/** The id a pane CLI `name`'s own agent takes for the caller whose credential is `secret` (the key this CLI sends) in the
+ *  workspace `workspace` (GET /caller's): `name` and 12 hex of HMAC-SHA256 keyed by that secret, so no one without the
+ *  secret can work it out before the agent exists (an id from the key's id alone, which teammates may see, could be
+ *  made first by one of them). A teammate's start therefore never lands on this caller's agent by its id. */
+export const ownAgentId = (name, workspace, secret) => `${name}-${createHmac("sha256", secret).update(`agentrun-${name}-agent\n${workspace}`).digest("hex").slice(0, 12)}`;
 
 /** The caller's own agent of the pane CLI `name` on a server where the repo's agent and the default id are not the
  *  caller's (hostedCapabilities): one agent each member, never a workspace's shared one, since a start on an agent with a
- *  live pane joins it. Its id is ownAgentId's, from GET /caller; a caller that names no key is refused, naming --agent.
- *  The one listed (ownAgentOf), else one made now with `harness` (labelled `label`), on the box the server gives a new
- *  agent (capabilities.places.default_place) where it is a sandbox, else on PANE_BOX, the server's model for the harness
- *  (no model named), unattended, with read, write and bash. Its create carries an Idempotency-Key of its definition (the
- *  caller's id in it), so two of the caller's terminals that race make one agent: the second is answered the first's, at
- *  once or once the first is made (idempotency_in_progress, waited out). The id taken with none listed: the caller's
- *  agent with its instructions edited since, when it is the one listed under the id; else refused, naming --agent. */
+ *  live pane joins it. Its id is ownAgentId's, from the CLI's key and GET /caller's workspace; a refused read of the
+ *  caller is the command's failure, exit 4 for a credential refused (401, 403). The one listed (ownAgentOf), else one
+ *  made now with `harness` (labelled `label`), on the box the server gives a new agent (capabilities.places.default_place)
+ *  where it is a sandbox, else on PANE_BOX, the server's model for the harness (no model named), unattended, with read,
+ *  write and bash. Its create carries an Idempotency-Key of its definition (the caller's id in it), so two of the
+ *  caller's terminals that race make one agent: the second is answered the first's, at once or once the first is made
+ *  (idempotency_in_progress, waited out). The id taken with none listed: the caller's agent with its instructions edited
+ *  since, when it is the one listed under the id; else refused, naming --agent. Neither the list nor a run names who
+ *  made it, so that is not checked here: the start that follows refuses to join a live run (codex.mjs). */
 export async function ownAgent({ cli, target, io, name, harness, label, capabilities }) {
   const say = `agentrun ${name}`;
+  if (typeof target.token !== "string" || target.token === "") throw cli.fail(1, `${say}: no key to tell your own ${label} agent by. Name one with --agent AGENT_ID.`);
   const caller = await call(cli, target, io, "GET", "/caller");
-  const own = ownAgentId(name, caller.answer);
-  if (!own) throw cli.fail(1, `${say}: this server named no key for your credential (GET /caller${caller.refused ? `: ${printable(caller.refused.code)}` : ""}), so your own ${label} agent can't be told apart from a teammate's. Name one with --agent AGENT_ID.`);
+  if (caller.refused) throw cli.fail(refusalExit(caller.refused.status), `${say}: your credential was not read (GET /caller): ${printable(caller.refused.code)}: ${printable(caller.refused.message)}`);
+  const workspace = caller.answer?.workspace?.id;
+  const own = ownAgentId(name, typeof workspace === "string" ? workspace : "", target.token);
   const given = capabilities?.places?.default_place;
   const place = given?.mode === "sandbox" && typeof given.box === "string" ? { mode: "sandbox", box: given.box } : { mode: "sandbox", box: PANE_BOX };
   const definition = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };

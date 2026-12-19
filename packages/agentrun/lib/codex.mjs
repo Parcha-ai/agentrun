@@ -405,12 +405,19 @@ export const CODEX = {
       const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
       const fallback = env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT;
       const hosted = values.agent === undefined && (repo || !env.AGENTRUN_CODEX_AGENT) ? await hostedCapabilities({ cli, target, io }) : undefined;
+      // The caller's own agent on cloud, which this command chose itself: a start answered with a live run on it is
+      // refused below, never joined.
+      const own = values.agent === undefined && hosted !== undefined && !env.AGENTRUN_CODEX_AGENT;
       agent = values.agent ?? (hosted ? env.AGENTRUN_CODEX_AGENT || (await ownAgent({ cli, target, io, name: "codex", harness: "codex", label: "Codex", capabilities: hosted })) : repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback, pane: values.pane }) : fallback);
       if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CODEX_AGENT ${agent}: not an id.`);
       const body = { input: { content: values.task ?? paneTitle("Codex", env) }, pane: "codex", ...paneNamed(values), ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
       const missing = values.agent === undefined && !repo && !hosted ? noAgentHint("codex", "AGENTRUN_CODEX_AGENT") : undefined;
       const started = await startPane({ cli, target, io, say: "agentrun codex", agent, body, missing });
+      // Every start of the caller's own agent is a run of its own: a live one the server answered with is not attached,
+      // since who started it can't be checked (neither the agents nor a run name it), and a teammate may start runs on
+      // any agent of the workspace.
+      if (own && started.existing) throw cli.fail(1, `agentrun codex: the server answered with run ${started.runId}, already live on agent ${agent}, not a new run. It was not attached: who started it can't be checked. If it is yours, attach with \`agentrun codex --run ${started.runId}\`; else end it (\`agentrun runs stop ${started.runId}\`) or name another agent with --agent AGENT_ID.`);
       runId = started.runId;
       joined = started.existing;
       // The agent's pane already live (of the name asked; none, its newest): this TUI joins its session, as --run does.
