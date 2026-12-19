@@ -24,7 +24,10 @@ import { LOCAL } from "./local.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { apiBase, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
 
-export const NOUNS = new Set(["api", "help", ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
+/** Names of removed commands. An older CLI installed agentrun-NAME programs for them, so PATH is never searched for these.
+ *  They stay CLI words, so a launcher flag before one (--base-url URL pi) still gets the CLI's unknown-command refusal. */
+const RETIRED = new Set(["pi", "claude", "agy"]);
+export const NOUNS = new Set(["api", "help", ...RETIRED, ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
 const DEFAULT_BASE_URL = "http://127.0.0.1:7340/v2"; // key-gate: loopback-rule the default address of the server started on this machine
 const START = "start it with `npx @parcha/agentrun`, or pass --base-url (or set AGENTRUN_BASE_URL) to the address the server printed";
 const GLOBAL = { "base-url": { type: "string" }, data: { type: "string" }, help: { type: "boolean", short: "h" } };
@@ -1085,9 +1088,6 @@ async function local(entry, argv, env, io) {
 
 /** An external command's name: one plain word, so agentrun-NAME is a file in a folder of PATH, never a path below one. */
 const EXTERNAL_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-
-/** Names of removed commands. An older CLI installed agentrun-NAME programs for them, so PATH is never searched for these. */
-const RETIRED = new Set(["pi", "claude", "agy"]);
 
 /** The extensions a program has on Windows, tried in this order (.bat and .cmd to refuse them by name: external). */
 const WINDOWS_PROGRAMS = [".com", ".exe", ".bat", ".cmd"];

@@ -281,9 +281,12 @@ test("help: agentrun help lists the commands, a noun lists its verbs, a command'
   assert.match(help.out, /^ {2}codex +/m);
   assert.doesNotMatch(help.out, /^ {2}(pi|claude|agy) +/m);
   for (const name of ["pi", "claude", "agy"]) {
-    const removed = cli([name, "--help"], { extra: { PATH: "" } });
-    assert.equal(removed.code, 2, removed.err);
-    assert.ok(removed.err.startsWith(`agentrun has no command ${name}.`), removed.err);
+    // A launcher flag first still reaches the CLI's refusal, never the launcher's help or a server start.
+    for (const args of [[name, "--help"], ["--base-url", "http://127.0.0.1:9/v2", name, "--help"], ["--base-url", "http://127.0.0.1:9/v2", name]]) {
+      const removed = cli(args, { extra: { PATH: "" } });
+      assert.equal(removed.code, 2, `${args.join(" ")}: ${removed.out}${removed.err}`);
+      assert.ok(removed.err.startsWith(`agentrun has no command ${name}.`), removed.err);
+    }
   }
   assert.match(cli(["runs"]).out, /agentrun runs start AGENT_ID/);
   const start = cli(["runs", "start", "--help"]);
