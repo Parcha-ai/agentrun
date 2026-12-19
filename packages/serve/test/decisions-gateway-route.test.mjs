@@ -19,7 +19,8 @@ import { test } from "node:test";
 import { startTypesafeGateway, SYSTEMONE_PATH } from "./fixtures/faux-typesafe-gateway.mjs";
 import { asked } from "./fixtures/loopback-only-fetch.mjs";
 import { CANARY as PARALLEL_KEY } from "./fixtures/faux-parallel.mjs";
-import { toolLedger } from "./support.mjs";
+import { serve, toolLedger, withEnv } from "./support.mjs";
+import { atTestEnd, dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 
 const { openSqliteStore, sealRunLaunch } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -82,15 +83,16 @@ async function gatewayFor(t, options) {
  *  the gateway's origin, or none) through the runner's real dispatch (harness-loops.ts resolveRunnerLoop, as main.ts runs
  *  it), on a runner whose environment is `env` and whose store seals `sealed` (name -> value). No --faux: a run's own
  *  model key is opened only where its model is real. Each run's row once all end. */
-async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, triple, placement }) {
+async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, triple, placement, service }) {
   const workflow = structuredClone(FLOW);
   if (triple) for (const as of ["second", "third"]) workflow.root.steps.push({ ...workflow.root.steps[0], as, label: as });
   if (model !== undefined) workflow.root.steps[0].model = model;
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-jev-gateway-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const dir = service?.data ?? mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-jev-gateway-"));
+  const server = service?.store ?? await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = service?.store ?? await openSqliteStore({ dataDir: dir, role: "runner" });
   let runner;
   t.after(async () => {
+    if (service) return;
     await runner?.close();
     await store.close().catch(() => {});
     await server.close().catch(() => {});
@@ -119,6 +121,7 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, tr
     ? (await import("../dist/runner/run-child-host.js")).childLoops({ deps, isolation: { kind: "process", why: "test" }, log: line => isolated.push(line) })
     : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps) });
   runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop });
+  if (service) service.runner = runner;
   const from = Date.now();
   const rows = {};
   for (const run of runs) {
@@ -893,3 +896,66 @@ for (const [name, gateway] of [["answered", {}], ["failed", rejectedAnswer], ["u
     assert.equal(row.costUsd, 0);
   });
 }
+
+test(`absorbed local decision owes zero at the usage endpoint and leaves run-other unchanged (store=${onPostgres ? "postgres" : "sqlite"})`, async t => {
+  clearEnv(t);
+  if (onPostgres) {
+    const schema = await freshSchema();
+    atTestEnd(() => dropSchema(schema));
+    withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
+  }
+  const service = await serve(t, { runner: false, log: () => {} });
+  const { api, store } = service;
+  assert.equal(store.where.startsWith("postgres:"), onPostgres);
+  const usage = async id => {
+    const response = await api("GET", `/runs/${id}/usage`);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.run_id, id);
+    assert.equal(response.body.reason, null);
+    return response.body;
+  };
+
+  // A positive charge in the same store makes accidental cross-run updates visible.
+  const { openToolSession } = await import("./tool-admission-support.mjs");
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const other = "run-other";
+  await store.runs.createInline({
+    agent: { id: "other-agent", name: "Other", ref: "example:other" },
+    revision: { id: "other-rev", version: "1", kind: "agentic", body: { instructions: "Read." } },
+    run: { id: other }, launch: { body: { title: "Other", input: { content: "Read." } } },
+  });
+  const claim = await store.claim(other, "other-runner", { leaseMs: 60000 });
+  const session = await openToolSession(store, other, claim.epoch, claim.runner);
+  try {
+    await session.paid.admit({ id: "tool", name: "example", tool: "job", chargedBy: "example", holdUsd: 0.02, basis: "quoted" });
+    await session.paid.settle("tool", 0.02);
+  } finally { await session.close(); }
+  await store.runs.update(claim, { state: "ended", costUsd: 0.02 });
+  await store.release(claim);
+  const before = await usage(other);
+  assert.equal(before.total.usd, 0.02);
+  // An ended run can have a cached response. Check its uncached store read too.
+  const persisted = await runUsageOverStore(store, other);
+  assert.equal(persisted.total.usd, 0.02);
+
+  const gw = await gatewayFor(t, { keys: [OPERATOR], cost: 0.01 });
+  const env = { ...hosted(gw), TYPESAFE_BASE_URL: undefined, PATH: process.env.PATH, AGENTRUN_ABSORBED_PROVIDERS: "jev,typesafe" };
+  assert.equal(await store.settings.get("runner-jev.run-1"), undefined);
+  try {
+    const { rows } = await workflowRuns(t, { service, gw, env, isolated: [], placement: "documents", runs: [{ id: "run-1", doc: "sample" }] });
+    assert.equal(rows["run-1"].state, "ended", rows["run-1"].summary);
+    assert.equal(gw.requests.length, 1);
+    const allowance = await store.settings.get("runner-jev.run-1");
+    assert.equal(allowance.spent, 10000);
+    assert.deepEqual(allowance.local.map(r => [r.operatorUsd, r.usd]), [[0.01, 0]]);
+    const result = await usage("run-1");
+    const owed = result.lines.filter(line => line.billable).reduce((sum, line) => sum + line.usd, 0);
+    assert.equal(owed, 0, "run-1 owes no billable usage");
+    assert.equal(result.total.usd, 0, "the operator price is absent even as a nonbillable residual");
+    assert.deepEqual(result.lines.map(line => [line.meter, line.requests, line.usd]), [["tokens", 1, 0]]);
+    assert.equal((await api("GET", "/runs/run-1")).body.cost.billable_usd, 0);
+    assert.equal(rows["run-1"].costUsd, 0);
+    assert.deepEqual(await usage(other), before);
+    assert.deepEqual(await runUsageOverStore(store, other), persisted);
+  } finally { await service.runner?.close(); }
+});
