@@ -48,7 +48,11 @@ async function unawaitedWrite(t) {
     write.settledAt = Date.now();
     return { text: 'written-once' };
   } };
-  const read = { name: 'read', description: 'Read a thing.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async () => ({ text: 'read' }) };
+  const read = { name: 'read', description: 'Read a thing.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async () => {
+    // The script ends once this read settles: hold it until the write it did not wait for has reached the host.
+    for (let i = 0; i < 250 && write.calls === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+    return { text: 'read' };
+  } };
   const spec = { key: 's1', label: 'root', system: [], tools: [write, read], context: 'fresh' };
   const store = memorySessionStore();
   const booked = [];
