@@ -1046,7 +1046,7 @@ for (const split of [true, false]) test(`a matching bound assigns a host-only de
   assert.deepEqual(parts.exactBill, split ? undefined : { usd: 1.375, billable_usd: 0.375 });
 });
 
-for (const { name, workerMs, duration = 1_000, tags = [], learner = "measured", legacy, unknownMemory, free, short, expect } of [
+for (const { name, workerMs, duration = 1_000, tags = [], firstRequest, learner = "measured", legacy, unknownMemory, free, short, expect } of [
   { name: "learning only", expect: 0.25 },
   { name: "zero duration", workerMs: 0, duration: 0, expect: 0.25 },
   { name: "zero duration with unknown memory", workerMs: 0, duration: 0, unknownMemory: true },
@@ -1062,6 +1062,9 @@ for (const { name, workerMs, duration = 1_000, tags = [], learner = "measured", 
   { name: "booking only", tags: ["vcpu", "memory"], learner: "booking only", expect: 0.375 },
   { name: "legacy worker", workerMs: 1_000, tags: ["vcpu", "memory"], legacy: true, learner: "none", expect: 0.375 },
   { name: "worker only", workerMs: 1_000, tags: ["vcpu", "memory"], learner: "none", expect: 0.375 },
+  { name: "shared charge only", workerMs: 1_000, firstRequest: "vcpu", tags: ["memory"], learner: "booking only" },
+  { name: "shared charge then vcpu", workerMs: 1_000, firstRequest: "vcpu", tags: ["memory", "vcpu"], learner: "booking only" },
+  { name: "shared charge then memory", workerMs: 1_000, firstRequest: "memory", tags: ["vcpu", "memory"], learner: "booking only" },
   { name: "worker plus learner booking", workerMs: 1_000, tags: ["vcpu", "memory"], learner: "booking only", expect: 0.375 },
   { name: "another computer's memory", workerMs: 1_000, tags: ["vcpu"], learner: "booking only" },
   { name: "another computer's charges", workerMs: 1_000, learner: "booking only" },
@@ -1082,7 +1085,9 @@ for (const { name, workerMs, duration = 1_000, tags = [], learner = "measured", 
     };
     if (workerMs !== undefined) await measure("worker", workerMs, unknownMemory ? null : 1024, free ? "docker" : "e2b");
     if (learner === "measured") await measure("learner", 1_000, 1024);
-    return tags.flatMap((tag, i) => charge(i + 1, "worker", tag));
+    const records = tags.flatMap((tag, i) => charge(i + 1, "worker", tag));
+    if (firstRequest) records.unshift(charge(1, "worker", firstRequest)[0]);
+    return records;
   }, learning);
   assert.deepEqual(parts.exactBill, expect === undefined ? undefined : { usd: 1 + expect, billable_usd: expect });
 });

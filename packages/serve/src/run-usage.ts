@@ -749,8 +749,12 @@ export function computeCovered(entries: readonly EntryLike[], rows: readonly Com
     const data = (entry.data ?? {}) as Record<string, unknown>;
     const { turn, tag, charged_by, ref } = data;
     if (typeof turn !== "number") continue;
-    if (entry.kind === RUNNER_RECORDS.request && data.tool === COMPUTE_TOOL && typeof tag === "string" && typeof charged_by === "string")
+    if (entry.kind === RUNNER_RECORDS.request && data.tool === COMPUTE_TOOL && typeof tag === "string" && typeof charged_by === "string") {
+      // The charge names only the turn. It cannot distinguish competing resource requests.
+      const prior = requests.get(turn);
+      if (prior && (prior.provider !== charged_by || prior.tag !== tag || prior.ref !== ref)) return false;
       requests.set(turn, { provider: charged_by, tag, ref });
+    }
     if (entry.kind !== RUNNER_RECORDS.turn || seen.has(turn)) continue;
     seen.add(turn);
     const request = requests.get(turn);
