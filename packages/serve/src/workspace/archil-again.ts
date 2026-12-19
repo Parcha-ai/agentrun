@@ -24,6 +24,7 @@
 import { isWorkspaceError, WorkspaceError } from "./workspace.js";
 import { type ProviderAt, type ProviderSaid, providerErrorWords } from "./provider-error-words.js";
 import { ArchilDiskMissing } from "./archil-disk.js";
+import { redactSecrets } from "../redact/secrets.js";
 
 /** The most characters of an error body archilAnswer keeps. */
 export const ANSWER_BODY_MAX = 300;
@@ -31,8 +32,10 @@ export const ANSWER_BODY_MAX = 300;
  *  stream's or session's. */
 const NETWORK_CODE = /^(?:E[A-Z]+|UND_ERR_[A-Z_]+|ERR_HTTP2_[A-Z_]+)$/;
 const field = (value: unknown, name: string): unknown => (value !== null && typeof value === "object" ? (value as Record<string, unknown>)[name] : undefined);
-const oneLine = (text: string, max: number): string => {
-  const flat = text.replace(/\s+/g, " ").trim();
+/** `text` on one line, cut of `secrets` and every secret shape FIRST, then shortened to `max`: shortening first could cut
+ *  a key across the boundary and leave most of it where redaction no longer matches it. */
+const oneLine = (text: string, max: number, secrets: readonly string[] = []): string => {
+  const flat = redactSecrets(text, secrets, Number.POSITIVE_INFINITY).replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 };
 
@@ -43,31 +46,31 @@ function* layers(error: unknown): Generator<unknown> {
 }
 
 /** One layer of a failure, said: its name and message, then what else it carries (status, code, request id, body). */
-function layerWords(layer: unknown): string {
-  if (typeof layer !== "object" || layer === null) return oneLine(String(layer), 300);
+function layerWords(layer: unknown, secrets: readonly string[] = []): string {
+  if (typeof layer !== "object" || layer === null) return oneLine(String(layer), 300, secrets);
   const name = typeof field(layer, "name") === "string" ? (field(layer, "name") as string) : "Error";
-  const message = typeof field(layer, "message") === "string" ? oneLine(field(layer, "message") as string, 300) : "";
+  const message = typeof field(layer, "message") === "string" ? oneLine(field(layer, "message") as string, 300, secrets) : "";
   const parts = [`${name}${message ? `: ${message}` : ""}`];
   const status = field(layer, "status") ?? field(layer, "statusCode");
   if (typeof status === "number") parts.push(`status ${status}`);
   const code = field(layer, "code");
   if (typeof code === "string" || typeof code === "number") parts.push(`code ${code}`);
   const requestId = field(layer, "requestId");
-  if (typeof requestId === "string" && requestId) parts.push(`request id ${oneLine(requestId, 120)}`);
+  if (typeof requestId === "string" && requestId) parts.push(`request id ${oneLine(requestId, 120, secrets)}`);
   const retryAfter = field(layer, "retryAfterMs");
   if (typeof retryAfter === "number") parts.push(`retry-after ${retryAfter} ms`);
   const body = field(layer, "raw") ?? field(layer, "body");
-  if (typeof body === "string" && body.trim()) parts.push(`body ${oneLine(body, ANSWER_BODY_MAX)}`);
+  if (typeof body === "string" && body.trim()) parts.push(`body ${oneLine(body, ANSWER_BODY_MAX, secrets)}`);
   const ms = field(layer, "archilMs");
   if (typeof ms === "number") parts.push(`after ${ms} ms`);
   return parts.join(" | ");
 }
 
 /** A failed Archil call as one line: every layer of it, a WorkspaceError's own words left out (they are serve's, and
- *  the caller says them). */
-export function archilAnswer(error: unknown): string {
-  const said = [...layers(error)].filter((layer) => !isWorkspaceError(layer)).map(layerWords);
-  return said.length ? said.join(" <- ") : layerWords(error);
+ *  the caller says them). Each part is cut of `secrets` (the account key) before it is shortened. */
+export function archilAnswer(error: unknown, secrets: readonly string[] = []): string {
+  const said = [...layers(error)].filter((layer) => !isWorkspaceError(layer)).map((layer) => layerWords(layer, secrets));
+  return said.length ? said.join(" <- ") : layerWords(error, secrets);
 }
 
 /** The HTTP status Archil answered a call with: the first one in the error or a cause under it. Undefined for a call it

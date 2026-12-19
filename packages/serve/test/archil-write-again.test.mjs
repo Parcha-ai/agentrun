@@ -99,6 +99,20 @@ test("a write Archil refused logs all it answered on the runner log, under no ru
   assert.match(line, /\| status 400 \| code InvalidArgument \| request id req-7 \| body <\?xml .*<Code>InvalidArgument<\/Code>.* \| after \d+ ms$/);
 });
 
+test("a key Archil's error body echoes across the cut at 300 characters is redacted before the cut: no 8 characters of it reach the runner log", async (t) => {
+  const lines = [];
+  const key = "kXq7Lr2Vw9Zt4Mn8Pb3Hj6Fd1Gs5Ac0Ye";
+  // "body " follows the other parts, but the body itself is cut at its own 300th character: start the key 10 before it.
+  const body = `<Error><Code>InvalidArgument</Code><Message>${"m".repeat(300 - "<Error><Code>InvalidArgument</Code><Message>".length - 10)}${key} was refused</Message></Error>`;
+  const { disk } = await s3(t, () => ({ status: 400, body }));
+  const ws = archilWorkspace(disk, "runs/r1/work", { tell: { runId: "r1", log: (line) => lines.push(line), secrets: [key] } });
+  await assert.rejects(ws.write("inputs/a.bin", Buffer.alloc(16, 0x61)));
+  const line = lines.find((one) => one.startsWith("run r1 files:"));
+  assert.ok(line, JSON.stringify(lines));
+  for (let at = 0; at + 8 <= key.length; at++) assert.ok(!line.includes(key.slice(at, at + 8)), `"${key.slice(at, at + 8)}" (key characters ${at}-${at + 8}) reached the runner log: ${line}`);
+  assert.match(line, /\| body <Error><Code>InvalidArgument/, "the body is still in the line");
+});
+
 test("a write that got no answer says Archil didn't answer, with the cause's code; its log line has the cause under undici's \"fetch failed\" and how long it ran; it is worth another try", async (t) => {
   const lines = runnerLines(t);
   // The SDK tries a PUT 4 times (3 retries): every one is reset.

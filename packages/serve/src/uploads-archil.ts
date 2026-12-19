@@ -657,7 +657,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
         await (again ? writeAgain(remove, { ...backoff, deadlineAt: Date.now() + (options.undoBudgetMs ?? UNDO_BUDGET_MS) }) : remove());
       } catch (error) {
         try {
-          stderrLog(`run ${runId} files: left: ${redactedProviderText(`the run's folder agents/${agentDirName(agentId)}/runs/${runId} on Archil disk ${disk?.diskId ?? "(unknown)"} was not removed after its start was refused: ${archilAnswer(error)}`, secrets)}`);
+          stderrLog(`run ${runId} files: left: ${redactedProviderText(`the run's folder agents/${agentDirName(agentId)}/runs/${runId} on Archil disk ${disk?.diskId ?? "(unknown)"} was not removed after its start was refused: ${archilAnswer(error, secrets)}`, secrets)}`);
         } catch {}
       }
     };
