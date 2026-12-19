@@ -222,6 +222,111 @@ test("a self-hosted server (not API-only) keeps its own token for a run that car
   assert.equal((await lease.grant(["op://Ops/Deploy Host/credential"])).get("op://Ops/Deploy Host/credential").value, base.fx.values.ops);
 });
 
+/** A maker over the fake 1Password that records the token each reader is made with. */
+function spyMaker(path) {
+  const made = [];
+  const inner = fakeMaker(path);
+  return { made, maker: async (tokenIn, ...rest) => (made.push(tokenIn), inner(tokenIn, ...rest)) };
+}
+
+test("on a server that hosts many workspaces, no reader is ever made with the runner's token: a held or unreadable setting, asked again, and a run's token that does not open", async () => {
+  const fx = onePasswordFixture(scratchDir("run-op-spy-"));
+  const install = token();
+  fx.edit((fixture) => (fixture.tokens[install] = { vaults: ["Ops"], environments: [] }));
+  const sealKey = randomBytes(32);
+  const ref = "op://Ops/Deploy Host/credential";
+  for (const settings of [settingsOf(true), { get: async () => { throw new Error("store down"); } }, { get: () => Promise.reject(new Error("timeout")) }]) {
+    const spy = spyMaker(fx.path);
+    const lease = new VaultLease({ store: { sealedKeys: { get: async () => "sealed" }, runs: { launch: async () => ({ sealed: null }) }, settings }, sealKey, env: { OP_SERVICE_ACCOUNT_TOKEN: install }, runId: "run_1", maker: spy.maker });
+    for (let ask = 0; ask < 2; ask++) assert.deepEqual((await lease.grant([ref])).get(ref), { refused: NO_RUN_TOKEN });
+    assert.deepEqual(spy.made, [], "no reader made at all");
+  }
+  // A run whose sealed token does not open under the runner's key: refused, and still no reader with the runner's token.
+  const spy = spyMaker(fx.path);
+  const broken = new VaultLease({ store: { sealedKeys: { get: async () => undefined }, runs: { launch: async () => ({ sealed: sealRunLaunch(randomBytes(32), "run_1", { onepassword: fx.token }) }) }, settings: settingsOf(true) }, sealKey, env: { OP_SERVICE_ACCOUNT_TOKEN: install }, runId: "run_1", maker: spy.maker });
+  assert.ok("refused" in (await broken.grant([ref])).get(ref));
+  assert.ok(!spy.made.includes(install));
+});
+
+test("on a server that hosts many workspaces, listing a saved MCP server never resolves its header's 1Password reference with the runner's token, and the server is never asked; self-hosted, it is", { timeout: 60_000 }, async (t) => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const { registryListing } = await import("../dist/mcp-pin-first.js");
+  const { sealMcpCredential } = await import("../dist/store/index.js");
+  const fx = onePasswordFixture(scratchDir("run-op-listing-"));
+  const key = randomBytes(32);
+  const { store } = await storeOn(t);
+  const fake = await startFakeMcp({ token: fx.values.github });
+  t.after(() => fake.close());
+  await store.mcp.put({ name: "echo", url: fake.url, auth: "headers", tools: [], sealed: sealMcpCredential(key, "echo", { type: "headers", headers: { authorization: "Bearer op://Panes/GitHub Token/password" } }, fake.url) });
+  await store.settings.put(API_ONLY_MCP_ORIGINS_KEY, { origins: [new URL(fake.url).origin] });
+  const runnerEnv = { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path };
+  const listed = () => fake.log.filter((entry) => entry.method === "tools/list").length;
+  await assert.rejects(registryListing(store, key, { loopback: true, vault: runnerEnv })("echo", []), /authorization/i);
+  assert.equal(listed(), 0, "never listed with a value the runner's token read");
+  await store.settings.remove(API_ONLY_MCP_ORIGINS_KEY);
+  await registryListing(store, key, { loopback: true, vault: runnerEnv })("echo", []);
+  assert.equal(listed(), 1, "listed with the runner's token once self-hosted");
+});
+
+test("the run's redactor, carried the token at its claim, cuts it raw, base64, base64url, hex in both cases, percent-encoded and JSON-escaped", () => {
+  // Every base64 symbol in it, so its percent-encoded and JSON forms differ from it.
+  const run = `ops_${randomBytes(48).toString("base64")}+/="x`;
+  const encoded = [...forms(run), Buffer.from(run).toString("hex").toUpperCase(), encodeURIComponent(run), encodeURI(run), JSON.stringify(run).slice(1, -1)];
+  assert.ok(new Set(encoded).size === encoded.length, "each form differs");
+  const redact = heldRedactor(secretRedactor([]));
+  redact.carry("run_1", [run]);
+  const cut = redact.carried("run_1")(encoded.map((form, i) => `f${i}=${form}`).join("\n"));
+  for (const form of encoded) assert.ok(!cut.includes(form), `a form survives: ${form.slice(0, 12)}`);
+});
+
+test("the claim carries the token into the run's redactor before it hands it on: a carry that fails hands nothing", async () => {
+  const { claimOnePasswordToken } = await import("../dist/runner/claim-secrets.js");
+  const sealKey = randomBytes(32);
+  const runs = { launch: async (id) => ({ sealed: sealRunLaunch(sealKey, id, { onepassword: token() }) }) };
+  // A carry that failed later, after the token was handed, would reach the process as an uncaught error: held here as one.
+  const late = [];
+  const held = process.listeners("uncaughtException");
+  process.removeAllListeners("uncaughtException");
+  process.on("uncaughtException", (error) => late.push(error));
+  try {
+    await assert.rejects(claimOnePasswordToken({ store: { runs }, sealKey }, "run_1", () => { throw new Error("the redactor refused"); }), /the redactor refused/);
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    process.removeAllListeners("uncaughtException");
+    for (const listener of held) process.on("uncaughtException", listener);
+  }
+  assert.deepEqual(late, [], "the carry ran before the claim answered");
+});
+
+test("a message's token replaces the run's from its next claim, the one it replaced kept sealed only to be cut; a message with none keeps the run's", { timeout: 60_000 }, async (t) => {
+  const { launchSecrets } = await import("../dist/runner/store-secrets.js");
+  const sealKey = randomBytes(32);
+  withEnv(t, { AGENTRUN_SEAL_KEY: sealKey.toString("base64") }, ["OP_SERVICE_ACCOUNT_TOKEN"]);
+  const server = await serve(t, { runner: false });
+  assert.equal((await server.api("POST", "/agents", agent("builder", { harness: "pi" }))).status, 201);
+  const first = token();
+  const started = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: first });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  const store = await openSqliteStore({ dataDir: server.data, role: "runner" });
+  t.after(() => store.close());
+  const sealed = async () => (await store.runs.launch(runId)).sealed;
+  const second = token();
+  const replaced = await server.api("POST", `/runs/${runId}/messages`, { content: "again", onepassword_token: second });
+  assert.equal(replaced.status, 202, JSON.stringify(replaced.body));
+  assert.ok(!JSON.stringify(replaced.body).includes(second), "the answer holds no token");
+  const after = openRunLaunch(sealKey, runId, await sealed());
+  assert.equal(after?.onepassword, second, "the message's token is the run's now");
+  assert.deepEqual(after?.retired, [first], "the one it replaced is kept to be cut");
+  // What a served read of the run cuts: the launch's values, the live token and the one it replaced.
+  const cut = launchSecrets(JSON.stringify(after));
+  assert.ok(cut.includes(second) && cut.includes(first), "both are cut from what the run is read as");
+  const none = await server.api("POST", `/runs/${runId}/messages`, { content: "and again" });
+  assert.equal(none.status, 202, JSON.stringify(none.body));
+  assert.equal(openRunLaunch(sealKey, runId, await sealed())?.onepassword, second, "a message with none keeps the run's");
+});
+
 const REGION = "aws-us-east-1";
 const UNSET = ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_UPLOAD_RETENTION"];
 const FAUX_CALLS = new URL("./fixtures/faux-email-each.mjs", import.meta.url).pathname;

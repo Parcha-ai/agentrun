@@ -46,9 +46,22 @@ process.stdin.on("data", (chunk) => {
 const [{ url, auth_bearer_token }] = parseToml(readFileSync(join(home, "environments.toml"), "utf8")).environments;
 const env = new WebSocket(url, { headers: { authorization: `Bearer ${auth_bearer_token}` } });
 env.on("open", () => env.send(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "codex-environment", resumeSessionId: null } })));
+// `[fake: run printenv NAME into PATH]` in the agent's instructions: once its environment answers, it starts `printenv NAME`
+// there as Codex starts a command (exec-server's process/start, no variables of its own), and writes what it was sent of
+// that command, its output then its exit, to PATH, as Codex would show it to its model and its person.
+const shown = [];
 env.on("message", (data) => {
   report(`environment answered ${data.toString()}`);
-  env.close();
+  const runs = /\[fake: run printenv ([A-Z_]+) into ([^\]\s]+)\]/.exec(config);
+  const message = JSON.parse(data.toString());
+  if (!runs) return void env.close();
+  if (message.id === 1) return void env.send(JSON.stringify({ id: 2, method: "process/start", params: { processId: "proc-printenv", argv: ["printenv", runs[1]], cwd: "/workspace", env: {}, tty: false } }));
+  if (message.method === "process/output") shown.push(Buffer.from(message.params.chunk, "base64").toString("utf8"));
+  if (message.method === "process/exited") shown.push(`exit ${message.params.exitCode}`);
+  if (message.method === "process/closed") {
+    writeFileSync(runs[2], shown.join(""));
+    env.close();
+  }
 });
 env.on("error", (error) => report(`environment error ${error.message}`));
 
