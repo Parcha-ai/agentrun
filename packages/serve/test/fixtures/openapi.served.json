@@ -69524,8 +69524,8 @@
               "null"
             ],
             "minimum": 0,
-            "description": "On the run read (GET /v2/runs/{run_id}) alone: `usd` less what its absorbed usage lines cost (`absorbed` on GET /v2/runs/{run_id}/usage: the time of a browser a create race left running that the run never held, the infrastructure's own), the figure a caller bills the run's owner by. `usd`, `total` and `all_in_usd` keep the absorbed time, so the run's cost record is whole; this alone leaves it out. With no absorbed line it is exactly `usd` (an imported, native or SDK run has none), so a run whose `usd` is known never has this null for want of a race. While the run is at work it is `usd` less the absorbed time booked so far. While `usd` is only a bound (`upper_bound`), this is that bound less the absorbed time, a bound too. Null only when `usd` is null or an absorbed line's cost is unknown: never `usd` for unknown. Since `billable/2`, one exception: an ended run whose every unknown part is a paid call absorbed with no figure (`absorbed: \"cut_unpriced\"`) reports its known billable lines here, those calls left out, while its `usd` and `unpriced` stay as they are.",
-            "x-agentrun-serve": "billable/2"
+            "description": "On GET /v2/runs/{run_id}, `usd` less every usage line with `billable: false`, counted once whether or not it has an `absorbed` tag. This excludes an unfinished request retried on a later attempt. When the journal matches an ended job's bound and every bounded line is excluded with evidence of a priced retry, this is the exact sum of billable lines. In that case `usd` is null, `upper_bound` is absent, and `so_far_usd` and `unpriced` still describe gross cost. The usage total retains its bound. Otherwise, while `upper_bound` is true, this field retains the entire bound. As in billable/2, when an ended run's only unknowns are paid calls marked `cut_unpriced` and all remaining costs are exact, this is the sum of the known billable lines even though `usd` is null. Otherwise null if `usd` or any excluded cost is unknown.",
+            "x-agentrun-serve": "billable/3"
           },
           "all_in_usd": {
             "type": [
@@ -69598,7 +69598,7 @@
                   "null"
                 ],
                 "minimum": 0,
-                "description": "What the run's cap left its learning after its job: `cap_usd` less `usd`, never below 0 (on a run with `limits.rates`, the cap read at its highest rate, so in `usd`'s dollars). Null for a run with no cap (every line billable, none absorbed), or one whose `usd` is unknown or only a bound, or whose `cost.repair` is `pending` (every split figure null)."
+                "description": "What the run's cap left its learning after its job: `cap_usd` less `usd`, never below 0 (on a run with `limits.rates`, the cap read at its highest rate, so in `usd`'s dollars). With an exact bill beside a null gross cost, reserve the full job bound when only excluded lines are bounded, or the known job spend for absorbed unpriced calls. Null without a cap, during pending repair or when the job cannot be split."
               },
               "billable_usd": {
                 "type": [
@@ -69622,7 +69622,7 @@
                   "null"
                 ],
                 "minimum": 0,
-                "description": "The run's bill on this server's figures, never more than its cap: the job's `cost.billable_usd`, at most the cap (read as `room_usd` reads it, in `usd`'s dollars), and this object's `billable_usd`. With `cap_pricing: \"expected\"`, a cache miss can book the job alone past its cap, so `cost.billable_usd` can be above it. That excess is the host's, as absorbed learning is (RunCreate `cap_pricing`), and this leaves it out. With no cap: `cost.billable_usd` and every line. Null when the job's `billable_usd`, `usd` or a line is unknown, or `usd` is only a bound: never $0 for unknown. Null too while `cost.repair` is `pending`: what the repair writes may still move it, so hold the run until it lands (then it is what an on-time end gives)."
+                "description": "The run's bill on this server's figures, never more than its cap: the job's `cost.billable_usd`, at most the cap (read as `room_usd` reads it, in `usd`'s dollars), and this object's `billable_usd`. With `cap_pricing: \"expected\"`, a cache miss can book the job alone past its cap, so `cost.billable_usd` can be above it. That excess is the host's, as absorbed learning is (RunCreate `cap_pricing`), and this leaves it out. With no cap: `cost.billable_usd` and every line. An exact `cost.billable_usd` can be used even when gross `usd` is null. Null if the billable job or a learning line is unknown or `upper_bound` is present. Null too while `cost.repair` is `pending`: what the repair writes may still move it, so hold the run until it lands (then it is what an on-time end gives)."
               },
               "lines": {
                 "type": "array",
