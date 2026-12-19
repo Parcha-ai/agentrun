@@ -5,6 +5,7 @@
 // exits.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash, createHmac } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -317,21 +318,46 @@ function checkout(dir, url, env) {
   return join(repo, "src");
 }
 
+/** Who each token is (GET /caller): TOKEN a member's own key in a team workspace. */
+const CALLERS = { [TOKEN]: { kind: "personal_key", key: { id: "key-a", name: "AgentRun CLI sign-in" }, workspace: { id: "team-1", name: "Team" } } };
+
+/** A server of one's own: its capabilities say nothing of `hosted`. */
+const LOCAL_CAPABILITIES = { places: { default_place: { mode: "sandbox", box: "docker" } } };
+/** AgentRun cloud's capabilities (hostedcaps/1): `hosted`, and no default box for a new agent. */
+const CLOUD_CAPABILITIES = { backend: "hosted", hosted: true, places: { modes: ["runner", "sandbox"], default_place: null, default_reason: "This server has no default box for a new agent: name its place." } };
+
 /** A server with agents (listed `page` at a time, by cursor), their creation (409 agent_exists for `taken` ids), a pane's
  *  start of any of them (answered `existing: true` when `existing`), the run's read (its cap `cap`, null for none) and its attach. `seen.requests`: every
- *  request but the run's reads and the attach, in order. With `panes`, an agent's panes read answers that body; without
- *  it, a bare 404 as a server with no such route. */
-async function projectServer(t, { agents = [], page = 2, taken = [], existing = false, missing = [], cap, panes } = {}) {
-  const seen = { requests: [], agents: [], runs: [] };
+ *  request but the run's reads, the capabilities read (counted in `seen.capabilities`) and the attach, in order. With
+ *  `panes`, an agent's panes read answers that body; without it, a bare 404 as a server with no such route.
+ *  `capabilities`: GET /capabilities's answer (null: a bare 404, an older server's). `hosted`, as AgentRun cloud: a
+ *  create's id is put behind the workspace's prefix (`hosted.prefix`), one that binds a repo is refused, its
+ *  Idempotency-Key (`seen.keys`) answers a create made under it again (409 idempotency_in_progress while it is made, which
+ *  takes `hosted.createMs`), and a start of an agent not listed is 403, as an id of another workspace's is. `seen.created`:
+ *  the agents a create made. */
+async function projectServer(t, { agents = [], page = 2, taken = [], existing = false, missing = [], cap, panes, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused } = {}) {
+  const seen = { requests: [], agents: [], runs: [], capabilities: 0, keys: [], created: [], callers: 0, starts: [] };
+  // On a hosted server, each agent's live pane, by its run: a start on an agent with one joins it (existing: true).
+  const live = new Map();
+  let runs = 0;
   const listed = [...agents];
+  const kept = new Map();
+  // Capabilities reads held unanswered (`capabilities: "hang"`), let go at the test's end; or their connection dropped
+  // unanswered (`capabilities: "reset"`).
+  const hung = [];
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
-    if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
+    const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
+    if (!Object.hasOwn(callers, token ?? "")) return res.writeHead(401).end();
     const url = new URL(req.url, "http://x");
     const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+    if (req.method === "GET" && url.pathname === "/v2/caller") return (seen.callers += 1), callerRefused ? json(callerRefused.status, { error: { code: callerRefused.code, message: callerRefused.message } }) : json(200, callers[token]);
+    if (hosted && req.method === "GET" && /^\/v2\/runs\/run-\d+$/.test(url.pathname)) return json(200, { run_id: url.pathname.split("/").at(-1), status: "running" });
     if (req.method === "GET" && url.pathname === "/v2/runs/run-7") return json(200, { run_id: "run-7", status: "running", ...(cap === undefined ? {} : { cost: { usd: 0.1, ...(cap === null ? {} : { cap_usd: cap }) } }) });
+    if (req.method === "GET" && url.pathname === "/v2/capabilities") return (seen.capabilities += 1), capabilities === "hang" ? void hung.push(res) : capabilities === "reset" ? void req.socket.destroy() : capabilities === null ? res.writeHead(404).end() : json(200, capabilities);
     seen.requests.push(`${req.method} ${req.url}`);
+    if (req.method === "GET" && url.pathname === "/v2/agents" && url.searchParams.get("archived") === "true") return json(200, { agents: archived, next_cursor: null });
     if (req.method === "GET" && url.pathname === "/v2/agents") {
       const from = Number(url.searchParams.get("cursor") ?? 0);
       return json(200, { agents: listed.slice(from, from + page), next_cursor: from + page < listed.length ? String(from + page) : null });
@@ -339,6 +365,23 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
     if (req.method === "POST" && url.pathname === "/v2/agents") {
       const made = JSON.parse(body);
       seen.agents.push(made);
+      if (createRefused) return json(createRefused.status, { error: { code: createRefused.code, message: createRefused.message, ...(createRefused.details ? { details: createRefused.details } : {}) } });
+      if (hosted) {
+        const key = req.headers["idempotency-key"];
+        seen.keys.push(key ?? null);
+        if (made.definition.repo !== undefined) return json(422, { error: { code: "input_invalid", message: "AgentRun cloud doesn't bind an agent to a GitHub repository: it connects no GitHub account." } });
+        if (key !== undefined && kept.get(key) === "making") return json(409, { error: { code: "idempotency_in_progress", message: "the first request with this Idempotency-Key is still in flight", retry_after_ms: 50 } });
+        if (key !== undefined && kept.has(key)) return json(201, kept.get(key));
+        if (key !== undefined) kept.set(key, "making");
+        await new Promise((resolve) => setTimeout(resolve, hosted.createMs ?? 0));
+        const id = `${hosted.prefix}${made.definition.id}`;
+        if ([...listed, ...archived].some((agent) => agent.agent_id === id) || taken.includes(id)) return kept.delete(key), json(409, { error: { code: "agent_exists", message: `an agent ${id} exists here` } });
+        const answer = { agent_id: id, definition: { ...made.definition, id } };
+        listed.unshift(answer);
+        seen.created.push(id);
+        if (key !== undefined) kept.set(key, answer);
+        return json(201, answer);
+      }
       if (taken.includes(made.definition.id)) return json(409, { error: { code: "agent_exists", message: `an agent ${made.definition.id} exists here` } });
       listed.unshift({ agent_id: made.definition.id, definition: made.definition });
       return json(201, { agent_id: made.definition.id, definition: made.definition });
@@ -347,19 +390,30 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
     const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(url.pathname);
     if (req.method === "POST" && start) {
       seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });
+      if (hosted && !listed.some((agent) => agent.agent_id === decodeURIComponent(start[1]))) return json(403, { error: { code: "forbidden", message: "Access forbidden" } });
+      if (hosted) {
+        const agent = decodeURIComponent(start[1]);
+        // `hosted.joins: false`: the server every start of which is a run of its own (none joins a live one).
+        const joined = hosted.joins === false ? undefined : live.get(agent);
+        const run_id = joined ?? `run-${7 + runs++}`;
+        live.set(agent, run_id);
+        seen.starts.push({ token, agent, run_id, existing: joined !== undefined });
+        return json(joined ? 200 : 201, { run_id, status: joined ? "running" : "queued", ...(joined ? { existing: true } : {}) });
+      }
       if (missing.includes(decodeURIComponent(start[1]))) return json(404, { error: { code: "not_found", message: `no agent ${decodeURIComponent(start[1])}` } });
       return json(existing ? 200 : 201, { run_id: "run-7", status: existing ? "running" : "queued", ...(existing ? { existing: true } : {}) });
     }
     res.writeHead(404).end();
   });
   server.on("upgrade", (req, socket) => {
-    if (req.url !== "/v2/runs/run-7/attach/codex" || req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
+    if (!(hosted ? /^\/v2\/runs\/run-\d+\/attach\/codex$/ : /^\/v2\/runs\/run-7\/attach\/codex$/).test(req.url) || !Object.hasOwn(callers, token ?? "")) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
     socket.pipe(socket);
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => server.close());
+  t.after(() => (hung.forEach((res) => res.destroy()), server.close()));
   return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
 }
 
@@ -504,6 +558,300 @@ test("agentrun codex outside a GitHub checkout, on a server with no agent codex:
   assert.equal(named.code, 1, named.err);
   assert.match(named.err, /agentrun codex: the run was not started: not_found: no agent named/);
   assert.doesNotMatch(named.err, /GitHub/);
+});
+
+// On AgentRun cloud (its capabilities' `hosted`), which binds no agent to a repo and scopes agent ids to the workspace:
+// with no --agent, the caller's own codex agent, one each member (a start on an agent with a live pane joins it), made
+// once.
+
+/** The id `agentrun codex` gives the agent it makes for the member whose key (its secret, as the CLI sends it) is
+ *  `secret`, in `workspace` (GET /caller): HMAC-SHA256 keyed by the secret, which no teammate can work out. */
+const memberId = (workspace, secret) => `codex-${createHmac("sha256", secret).update(`agentrun-codex-agent\n${workspace}`).digest("hex").slice(0, 12)}`;
+/** The id a teammate could work out from the key's id alone, which they may see: never the CLI's. */
+const keyIdOnly = (workspace, keyId) => `codex-${createHash("sha256").update(`${workspace}\n${keyId}`).digest("hex").slice(0, 12)}`;
+/** Member A (TOKEN) and member B of one team workspace, and their agents as the server reports them. */
+const TOKEN_B = "cli-test-token-member-b-9876543210";
+const TEAM = { ...CALLERS, [TOKEN_B]: { kind: "personal_key", key: { id: "key-b", name: "AgentRun CLI sign-in" }, workspace: { id: "team-1", name: "Team" } } };
+const A_ID = memberId("team-1", TOKEN);
+const A_AGENT = `wabc-${A_ID}`;
+const B_AGENT = `wabc-${memberId("team-1", TOKEN_B)}`;
+/** The agent `agentrun codex` makes for member A on cloud, on `place`. */
+const cloudCodex = (place) => ({ id: A_ID, name: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace.", harness: "codex", place, approvals: "never", tools: ["read", "write", "bash"] });
+const CLOUD = { prefix: "wabc-" };
+/** Cloud as it will be: every start a run of its own, none joined. */
+const CLOUD_NEW_RUNS = { ...CLOUD, joins: false };
+
+test("on AgentRun cloud in a GitHub checkout, agentrun codex with no --agent makes the caller's own codex agent (no repo bound, the server's model) and reuses it after", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-cloud-checkout");
+  const cwd = checkout(dir, "https://github.com/acme/widget", base0);
+  const { seen, base } = await projectServer(t, {
+    capabilities: CLOUD_CAPABILITIES,
+    hosted: CLOUD_NEW_RUNS,
+    agents: [
+      // Not the caller's own: another member's, and agents named codex that are not under the caller's id.
+      { agent_id: "wabc-codex", definition: { id: "wabc-codex", name: "codex", harness: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace." } },
+      { agent_id: B_AGENT, definition: { id: B_AGENT, name: "codex", harness: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace." } },
+      { agent_id: "wabc-team-codex", definition: { id: "wabc-team-codex", name: "codex", harness: "codex", instructions: "Review pull requests." } },
+    ],
+  });
+  const { codex, env } = codexIn(dir, base0);
+  const out = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd });
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual([seen.capabilities, seen.callers], [1, 1], "the server's capabilities and the caller read once, before any agent");
+  assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&cursor=2", "GET /v2/agents?limit=100&archived=true", "POST /v2/agents", `POST /v2/agents/${A_AGENT}/runs`], "listed, made once, started: no repo agent asked for");
+  assert.deepEqual(seen.agents, [{ definition: cloudCodex({ mode: "sandbox", box: "archil" }) }], "no repo, no model (the harness's own on the server), the pane box where the server names no default");
+  assert.match(seen.keys[0] ?? "", /^agentrun-codex-[0-9a-f]{32}$/, "the create carries an Idempotency-Key of its definition");
+  assert.ok(out.err.includes(`agentrun codex: made agent ${A_AGENT} for you\n`), out.err);
+  assert.deepEqual(seen.runs, [{ agent: A_AGENT, body: { input: { content: "Codex · acme/widget" }, pane: "codex" } }], "the run still titled by the checkout's repo");
+
+  const before = seen.requests.length;
+  const again = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd });
+  assert.equal(again.code, 0, again.err);
+  assert.deepEqual(seen.requests.slice(before), ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&cursor=2", `POST /v2/agents/${A_AGENT}/runs`], "found under the caller's id, however the server reports it: none made");
+  assert.deepEqual(seen.created, [A_AGENT]);
+  assert.ok(again.err.includes(`agentrun codex: agent ${A_AGENT}, made for you\n`), again.err);
+});
+
+test("on AgentRun cloud, a teammate's agentrun codex while the first member's pane is live gets an agent and a run of their own, never the first's session; the first, again, finds their own agent and never joins a live run on it", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-cloud-members");
+  mkdirSync(join(dir, "plain"));
+  // A teammate has made, ahead of A, an agent under the id A's key id alone would give (A's own definition copied):
+  // A's id is from A's key's secret, so it is not that one.
+  const squat = `wabc-${keyIdOnly("team-1", "key-a")}`;
+  const copied = { agent_id: squat, definition: { id: squat, name: "codex", harness: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace." } };
+  const { seen, base } = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, callers: TEAM, agents: [copied] });
+  const { codex, env, saw } = codexIn(dir, base0);
+  const run = (token, more = []) => cli({ ...env, AGENTRUN_API_KEY: token }, ["codex", "--base-url", base, "--codex", codex, ...more], { cwd: join(dir, "plain") });
+
+  const a = await run(TOKEN);
+  assert.equal(a.code, 0, a.err);
+  assert.notEqual(A_AGENT, squat);
+  // A's pane goes on after its TUI left: B starts now.
+  const b = await run(TOKEN_B);
+  assert.equal(b.code, 0, b.err);
+  assert.deepEqual(seen.created, [A_AGENT, B_AGENT], "one agent each member, the copied one not taken for A's");
+  assert.deepEqual(seen.starts.map(({ token, agent, run_id, existing }) => [token, agent, run_id, existing]), [[TOKEN, A_AGENT, "run-7", false], [TOKEN_B, B_AGENT, "run-8", false]], "B's start is a run of B's own agent, not A's live pane");
+  assert.ok(b.err.includes(`agentrun codex: made agent ${B_AGENT} for you\n`), b.err);
+  assert.doesNotMatch(b.err, /joining/);
+  assert.deepEqual(saw().args.slice(2), ["-C", "/workspace"], "a new conversation, none of A's");
+
+  // A again, A's run live: A's own agent found, and the run the server answers with (existing) is refused, not joined.
+  writeFileSync(join(dir, "saw.json"), "{}");
+  const again = await run(TOKEN);
+  assert.equal(again.code, 1, again.err);
+  assert.ok(again.err.includes(`agentrun codex: agent ${A_AGENT}, made for you\n`), again.err);
+  assert.ok(again.err.includes(`agentrun codex: the server answered with run run-7, already live on agent ${A_AGENT}, not a new run. It was not attached: who started it can't be checked. If it is yours, attach with \`agentrun codex --run run-7 --base-url ${base}\``), again.err);
+  assert.deepEqual(saw(), {}, "no TUI attached");
+  assert.deepEqual(seen.created, [A_AGENT, B_AGENT], "A's own reused: none made");
+});
+
+test("on AgentRun cloud, a run another key started on the caller's own agent is refused, never joined: the caller's input never reaches it", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-cloud-squat-run");
+  mkdirSync(join(dir, "plain"));
+  const mine = { agent_id: A_AGENT, definition: { id: A_AGENT, name: "codex", harness: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace." } };
+  const { seen, base } = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, callers: TEAM, agents: [mine] });
+  const { codex, env, saw } = codexIn(dir, base0);
+  // B names A's agent (its id is in the workspace's list) and starts a run on it, which stays live.
+  const b = await cli({ ...env, AGENTRUN_API_KEY: TOKEN_B }, ["codex", "--agent", A_AGENT, "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
+  assert.equal(b.code, 0, b.err);
+  writeFileSync(join(dir, "saw.json"), "{}");
+  const a = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
+  assert.equal(a.code, 1, a.err);
+  assert.match(a.err, /the server answered with run run-7, already live on agent wabc-codex-[0-9a-f]{12}, not a new run\. It was not attached/);
+  assert.deepEqual(saw(), {}, "no TUI attached to B's run");
+  assert.deepEqual(seen.starts.map(({ token, existing }) => [token, existing]), [[TOKEN_B, false], [TOKEN, true]]);
+});
+
+test("on AgentRun cloud outside a checkout, agentrun codex runs the caller's own agent, not the bare codex id the server refuses; AGENTRUN_CODEX_AGENT still names one", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-cloud-plain");
+  mkdirSync(join(dir, "plain"));
+  // A server that names a sandbox for a new agent: that box, not the CLI's.
+  const { seen, base } = await projectServer(t, { capabilities: { ...CLOUD_CAPABILITIES, places: { default_place: { mode: "sandbox", box: "daytona" } } }, hosted: CLOUD, agents: [{ agent_id: "wabc-mine", definition: { id: "wabc-mine", name: "mine", harness: "codex" } }] });
+  const { codex, env } = codexIn(dir, base0);
+  const out = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&archived=true", "POST /v2/agents", `POST /v2/agents/${A_AGENT}/runs`]);
+  assert.deepEqual(seen.agents, [{ definition: cloudCodex({ mode: "sandbox", box: "daytona" }) }]);
+  assert.doesNotMatch(out.err, /GitHub/);
+
+  // AGENTRUN_CODEX_AGENT, outside a checkout and in one: run as named, nothing listed or made, no repo agent asked for.
+  const before = seen.requests.length;
+  const named = await cli({ ...env, AGENTRUN_CODEX_AGENT: "wabc-mine" }, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
+  assert.equal(named.code, 0, named.err);
+  const inCheckout = await cli({ ...env, AGENTRUN_CODEX_AGENT: "wabc-mine" }, ["codex", "--base-url", base, "--codex", codex], { cwd: checkout(dir, "https://github.com/acme/widget", base0) });
+  assert.equal(inCheckout.code, 0, inCheckout.err);
+  assert.deepEqual(seen.requests.slice(before), ["POST /v2/agents/wabc-mine/runs", "POST /v2/agents/wabc-mine/runs"]);
+  assert.equal(seen.capabilities, 2, "read in the checkout alone: outside one the named agent needs no read");
+  assert.equal(seen.callers, 1, "the caller read only to make or find the caller's own agent");
+
+  // The caller's read refused (a credential the server no longer takes): the server's words, exit 4 as every refused
+  // credential's, nothing listed or made.
+  for (const [status, code] of [[401, "unauthorized"], [403, "forbidden"]]) {
+    const { dir: dir4, env: env4 } = scratch("codex-cloud-caller-refused");
+    const refusing = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, callerRefused: { status, code, message: "The key was revoked." } });
+    const four = codexIn(dir4, env4);
+    const none = await cli(four.env, ["codex", "--base-url", refusing.base, "--codex", four.codex], { cwd: dir4 });
+    assert.equal(none.code, 4, none.err);
+    assert.ok(none.err.includes(`agentrun codex: your credential was not read (GET /caller): ${code}: The key was revoked.`), none.err);
+    assert.deepEqual([refusing.seen.requests, refusing.seen.agents], [[], []]);
+  }
+
+  // A member whose role can't deploy agents: the create refused 403, reason role_denied (in details.reason, as the hosted
+  // API sends it). What it needs and who can give it, with --agent, and the server's own words after; exit 4. A 403 for
+  // anything else (a key without the deploy scope): the server's words alone, never the role line; exit 4 too. Nothing
+  // started either way.
+  {
+    const { dir: dir5, env: env5 } = scratch("codex-cloud-no-deploy");
+    const five = codexIn(dir5, env5);
+    const role = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, createRefused: { status: 403, code: "forbidden", message: "Your role in this workspace cannot do this.", details: { reason: "role_denied" } } });
+    const out = await cli(five.env, ["codex", "--base-url", role.base, "--codex", five.codex], { cwd: dir5 });
+    assert.equal(out.code, 4, out.err);
+    assert.ok(out.err.includes("agentrun codex: making the Codex agent for you needs a workspace role that can deploy agents; ask a workspace admin for one, or name an agent with --agent AGENT_ID. The server answered forbidden: Your role in this workspace cannot do this.\n"), out.err);
+    assert.doesNotMatch(out.err, /no agent was made|GitHub/);
+    assert.deepEqual(role.seen.runs, []);
+    const scope = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, createRefused: { status: 403, code: "forbidden", message: "This key cannot deploy agents. Sign in with `agentrun login --to cloud`.", details: { reason: "scope_denied", required_scope: "agentrun:deploy" } } });
+    const keyed = await cli(five.env, ["codex", "--base-url", scope.base, "--codex", five.codex], { cwd: dir5 });
+    assert.equal(keyed.code, 4, keyed.err);
+    assert.ok(keyed.err.includes("agentrun codex: no agent was made: forbidden: This key cannot deploy agents. Sign in with `agentrun login --to cloud`. Name one with --agent AGENT_ID.\n"), keyed.err);
+    assert.doesNotMatch(keyed.err, /workspace role|workspace admin/);
+    assert.deepEqual(scope.seen.runs, []);
+  }
+
+  // A create the server refuses: its words, and --agent, never the GitHub hint.
+  const { dir: dir2, env: env2 } = scratch("codex-cloud-refused");
+  const refusing = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, taken: [A_AGENT] });
+  const two = codexIn(dir2, env2);
+  const refused = await cli(two.env, ["codex", "--base-url", refusing.base, "--codex", two.codex], { cwd: dir2 });
+  assert.equal(refused.code, 1, refused.err);
+  assert.ok(refused.err.includes(`agentrun codex: the id of the Codex agent made for you, ${A_ID}, is reserved by a removed agent; name another with --agent AGENT_ID.`), refused.err);
+  assert.deepEqual(refusing.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&archived=true", "POST /v2/agents", "GET /v2/agents?limit=100"], "the archived ones read once, the list read again once, never posted again, no other id tried");
+  assert.deepEqual([refusing.seen.runs, refusing.seen.created], [[], []]);
+
+  // An agent under the caller's id that this CLI didn't make (another name), listed or archived: not the removed-agent
+  // line, the one naming it as not this CLI's.
+  for (const where of ["agents", "archived"]) {
+    const stranger = { agent_id: A_AGENT, definition: { id: A_AGENT, name: "notes", harness: "codex", instructions: "Notes." } };
+    const held = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, [where]: [stranger] });
+    const out = await cli(two.env, ["codex", "--base-url", held.base, "--codex", two.codex], { cwd: dir2 });
+    assert.equal(out.code, 1, out.err);
+    assert.ok(out.err.includes(`agentrun codex: an agent ${A_ID} is here that is not this CLI's Codex agent. Name one with --agent AGENT_ID.`), `${where}: ${out.err}`);
+    assert.deepEqual(held.seen.runs, []);
+  }
+
+  // The caller's agent with its instructions edited since: its id still taken, it is the one agent under the id, so it
+  // runs; two under it, which is meant is not guessed.
+  const edited = { agent_id: A_AGENT, definition: { id: A_AGENT, name: "codex", harness: "codex", instructions: "Work on the API." } };
+  const { dir: dir3, env: env3 } = scratch("codex-cloud-edited");
+  const one = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [edited] });
+  const three = codexIn(dir3, env3);
+  const kept = await cli(three.env, ["codex", "--base-url", one.base, "--codex", three.codex], { cwd: dir3 });
+  assert.equal(kept.code, 0, kept.err);
+  assert.ok(kept.err.includes(`agentrun codex: agent ${A_AGENT}, made for you (its instructions edited)\n`), kept.err);
+  assert.deepEqual(one.seen.runs.map((run) => run.agent), [A_AGENT]);
+  assert.deepEqual(one.seen.created, []);
+  const other = `wabc-team-${A_ID}`;
+  const two2 = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [edited, { agent_id: other, definition: { id: other, name: "codex", harness: "codex", instructions: "Review." } }] });
+  const unsure = await cli(three.env, ["codex", "--base-url", two2.base, "--codex", three.codex], { cwd: dir3 });
+  assert.equal(unsure.code, 1, unsure.err);
+  assert.ok(unsure.err.includes(`is not this CLI's Codex agent (agents under it: ${other}, ${A_AGENT}). Name one with --agent AGENT_ID.`), unsure.err);
+  assert.deepEqual(two2.seen.runs, []);
+});
+
+test("on AgentRun cloud, the caller's own agent archived: said, with how to unarchive it, and nothing made or started; the exit line after a --pane start attaches by the run, never by --agent and --pane", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-cloud-archived");
+  mkdirSync(join(dir, "plain"));
+  const mine = { agent_id: A_AGENT, definition: { id: A_AGENT, name: "codex", harness: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace." }, archived_at: "2026-12-18T00:00:00Z" };
+  const { seen, base } = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, archived: [mine] });
+  const { codex, env } = codexIn(dir, base0);
+  const out = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
+  assert.equal(out.code, 1, out.err);
+  assert.ok(out.err.includes(`agentrun codex: the Codex agent made for you, ${A_AGENT}, is archived. A workspace admin can unarchive it with \`agentrun agents unarchive ${A_AGENT} --base-url ${base}\`, or name another with --agent AGENT_ID.`), out.err);
+  assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&archived=true"], "nothing posted");
+  assert.deepEqual(seen.agents, []);
+
+  // A --pane start of the caller's own agent: the line to attach again names the run (the caller's), not --agent and
+  // --pane, which would start or join that pane on whoever's run holds it then.
+  const { dir: dir2, env: env2 } = scratch("codex-cloud-named-line");
+  mkdirSync(join(dir2, "plain"));
+  const named = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, panes: { panes: [], max_panes: 4 } });
+  const two = codexIn(dir2, env2);
+  const started = await cli(two.env, ["codex", "--pane", "feat-x", "--base-url", named.base, "--codex", two.codex], { cwd: join(dir2, "plain") });
+  assert.equal(started.code, 0, started.err);
+  assert.equal(named.seen.runs[0].body.pane_name, "feat-x");
+  assert.ok(started.err.includes(`To attach again: agentrun codex --run run-7 --base-url ${named.base}\n`), started.err);
+  assert.doesNotMatch(started.err, /--agent/);
+
+  // The refusal of a live run names the server the command did, in both commands it gives.
+  const { dir: dir3, env: env3 } = scratch("codex-cloud-refusal-target");
+  mkdirSync(join(dir3, "plain"));
+  const live = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD });
+  const three = codexIn(dir3, env3);
+  const first = await cli(three.env, ["codex", "--base-url", live.base, "--codex", three.codex], { cwd: join(dir3, "plain") });
+  assert.equal(first.code, 0, first.err);
+  const refused = await cli(three.env, ["codex", "--base-url", live.base, "--codex", three.codex], { cwd: join(dir3, "plain") });
+  assert.equal(refused.code, 1, refused.err);
+  assert.ok(refused.err.includes(`attach with \`agentrun codex --run run-7 --base-url ${live.base}\`; else end it (\`agentrun runs stop run-7 --base-url ${live.base}\`)`), refused.err);
+});
+
+test("on AgentRun cloud, two agentrun codex the same member starts at once make one agent: the second create, under the same key, is answered the first's", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-cloud-race");
+  mkdirSync(join(dir, "plain"));
+  const { seen, base } = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: { ...CLOUD_NEW_RUNS, createMs: 1_500 } });
+  const { codex, env } = codexIn(dir, base0);
+  const [one, two] = await Promise.all([0, 1].map(() => cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") })));
+  assert.equal(one.code, 0, one.err);
+  assert.equal(two.code, 0, two.err);
+  assert.deepEqual(seen.created, [A_AGENT], "one agent made");
+  assert.equal(seen.keys.length >= 2, true, `both posted while neither was listed: ${seen.keys.length}`);
+  assert.match(String(seen.keys[0]), /^agentrun-codex-[0-9a-f]{32}$/);
+  assert.deepEqual(seen.keys, seen.keys.map(() => seen.keys[0]), "every create under the one key");
+  assert.deepEqual(seen.runs.map((run) => run.agent), [A_AGENT, A_AGENT]);
+});
+
+test("a server of one's own (capabilities without hosted, none at all, a read not answered within its bound, or its connection dropped): agentrun codex with no --agent picks its agent as before", { timeout: 60_000 }, async (t) => {
+  for (const capabilities of [LOCAL_CAPABILITIES, null, "hang", "reset"]) {
+    const { dir, env: base0 } = scratch("codex-local-same");
+    const { seen, base } = await projectServer(t, { capabilities, agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }] });
+    const { codex, env } = codexIn(dir, base0);
+    const bound = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: checkout(dir, "https://github.com/acme/widget", base0) });
+    assert.equal(bound.code, 0, bound.err);
+    mkdirSync(join(dir, "plain"));
+    const plain = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
+    assert.equal(plain.code, 0, plain.err);
+    assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents/widget/runs", "POST /v2/agents/codex/runs"], "the repo's agent, then the default codex: none made");
+    assert.deepEqual(seen.agents, []);
+    assert.deepEqual([seen.capabilities, seen.callers], [2, 0]);
+  }
+  // No server at the address at all: the capabilities read is no answer, and the request after it says so, exit 3.
+  const gone = createServer();
+  gone.listen(0, "127.0.0.1");
+  await once(gone, "listening");
+  const port = gone.address().port;
+  await new Promise((resolve) => gone.close(resolve));
+  const { dir, env: base0 } = scratch("codex-local-gone");
+  mkdirSync(join(dir, "plain"));
+  const { codex, env } = codexIn(dir, base0);
+  const out = await cli(env, ["codex", "--base-url", `http://127.0.0.1:${port}/v2`, "--codex", codex], { cwd: join(dir, "plain") });
+  assert.equal(out.code, 3, out.err);
+  assert.match(out.err, /Cannot reach the server at http:\/\/127\.0\.0\.1:\d+\/v2/);
+});
+
+test("the caller's own pane agent: its id an HMAC keyed by the key's secret over its workspace, never one from the key's id; in a list, the one under that id (plain or behind the workspace's prefix) with its name, harness and instructions; the plain id first, else the first made", async () => {
+  const { ownAgentId, ownAgentOf, ownInstructions } = await import("../lib/pane.mjs");
+  assert.equal(ownAgentId("codex", "team-1", TOKEN), A_ID);
+  assert.equal(A_ID, `codex-${createHmac("sha256", TOKEN).update("agentrun-codex-agent\nteam-1").digest("hex").slice(0, 12)}`);
+  assert.notEqual(ownAgentId("codex", "team-1", TOKEN_B), A_ID, "a teammate's key, another id");
+  assert.notEqual(ownAgentId("codex", "team-2", TOKEN), A_ID, "the same key in another workspace, another id");
+  assert.notEqual(A_ID, keyIdOnly("team-1", "key-a"), "not the id a teammate could work out from the key's id");
+  assert.notEqual(A_ID, `codex-${createHash("sha256").update(TOKEN).digest("hex").slice(0, 12)}`, "not a plain hash of the secret");
+  assert.match(A_ID, /^codex-[0-9a-f]{12}$/);
+  const own = ownInstructions("codex", "Codex");
+  const agent = (agent_id, name = "codex", harness = "codex", instructions = own) => ({ agent_id, definition: { name, harness, instructions } });
+  const of = (agents) => ownAgentOf(agents, A_ID, "codex", "codex", own);
+  assert.equal(of([agent(`wabc-${A_ID}`), agent(A_ID)]), A_ID);
+  assert.equal(of([agent(`wb-${A_ID}`), agent(`wa-${A_ID}`)]), `wa-${A_ID}`, "the list is newest first");
+  assert.equal(of([agent("wabc-codex"), agent(B_AGENT), agent(`wabc-${A_ID}`, "hc"), agent(`wabc-${A_ID}`, "codex", "pi"), agent(`wabc-${A_ID}x`), agent(`wabc-${A_ID}`, "codex", "codex", "Review pull requests.")]), undefined, "another member's, the workspace's shared id, or another agent under the id: none the caller's");
+  assert.equal(of([{ agent_id: 7 }, null, agent(`wabc-${A_ID}`)]), `wabc-${A_ID}`);
 });
 
 // The Codex the TUI runs: the person's own when it is the session's version, else the pinned one.

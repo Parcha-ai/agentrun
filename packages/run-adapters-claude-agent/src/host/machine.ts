@@ -16,7 +16,7 @@ import { spawn as spawnChild, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
-import { parentWatched, peerModeOf, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { AcquireMachine, CacheDir, KillSignal, MachineSpawn, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
 import { anthropicPolicy, type AnthropicPolicyOptions, withWebSearches } from "./policy.js";
@@ -120,7 +120,7 @@ export function startChild(options: MachineSpawn, from: Readonly<Record<string, 
   const run = launchCommand({ command: options.command, args: options.args ?? [] }, confine, watch);
   const child = spawnChild(run.command, run.args, {
     cwd: options.cwd ?? cwd,
-    env: { ...childEnv(from, options.env), ...(ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {}) },
+    env: watchedEnv({ ...childEnv(from, options.env), ...(ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {}) }, watch),
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });

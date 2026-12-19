@@ -115,7 +115,7 @@ const runJudge = createJevRunner({ provider: "openrouter" });             // key
 const byEnv = createJevRunner({ provider: jevProviderFromEnv(process.env) }); // OpenRouter only when only OPENROUTER_API_KEY is set
 ```
 
-`provider: "openrouter"` sends to `https://openrouter.ai/api/v1/systemone` (an explicit `baseURL` wins) and defaults the model to `~typesafe/jev-latest`; pin `typesafe/jev-1.14` when a result must be reproducible. It never falls back to `TYPESAFE_API_KEY`: with no OpenRouter key it is a configuration error. `provider` cannot be combined with `client`.
+`provider: "openrouter"` sends to `https://openrouter.ai/api/v1/systemone` (an explicit `baseURL` wins) and defaults to `typesafe/jev-1.16`. Set `model` to select another version. It never falls back to `TYPESAFE_API_KEY`: with no OpenRouter key it is a configuration error. `provider` cannot be combined with `client`.
 
 Cost: when the response reports `usage.cost` (USD) it is `cost_usd`; otherwise a configured `pricing` estimate is used; otherwise `cost_usd` is `null`, never 0. A `usage` with a cost and no token counts is accepted and returns `usage: null`.
 

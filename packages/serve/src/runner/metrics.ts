@@ -6,7 +6,7 @@
 // passes its decisions. `effort` is the level the run ran at and `model`, on a harness other than pi, the model its
 // revision named — both as storedMetrics added them, resolved by the caller from the run's launch and harness.
 import { type DecisionLike, type EntryLike, runMetricsWithDecisions, type RunMetrics, timelineOf } from "../timeline/index.js";
-import { billedToPlan, costOfParts, type CostParts, type RateOf, ratedRecords, rebooked, RUNNER_RECORDS, type SessionRecord, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { billedToPlan, chargersOf, costOfParts, type CostParts, type RateOf, ratedRecords, rebooked, RUNNER_RECORDS, type SessionRecord, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { KINDS, WORKFLOW_SESSION } from "./journal-kinds.js";
 import { servedProviderOfHost } from "../model-charger.js";
@@ -395,15 +395,28 @@ export function costIsBooked(entries: readonly EntryLike[], cli: boolean): boole
  *  runs list says bookedListSpend). Null when one session's is unknown, never 0 for it. On a run with rates (`rateOf`,
  *  its limits' rateOfLimits), the host's dollars: each session's records at their providers' rates (the kernel's
  *  ratedRecords), as its cap reads them. */
-export function bookedCapSpend(entries: readonly EntryLike[], rateOf?: RateOf): number | null {
+export function bookedCapSpend(entries: readonly EntryLike[], rateOf?: RateOf, byMicros?: Map<string, number>): number | null {
   let spent = 0;
+  const sessions = byMicros && sessionConversations(entries);
   // Every conversation that holds booking records, keyed or not, as bookedSpend reads them.
   const booking = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn).map((e) => Number(e.conversationId)));
   for (const conversation of booking) {
     const records = entries.filter((e) => Number(e.conversationId) === conversation && e.kind !== KINDS.sessionKey).map((e) => ({ kind: e.kind, data: (e.data ?? null) as SessionRecord["data"] }));
-    const read = sessionSpendOf(rateOf ? ratedRecords(records, rateOf, servedProviderOfHost) : records).spentUsd;
-    if (read === null) return null;
-    spent += read;
+    const read = sessionSpendOf(rateOf ? ratedRecords(records, rateOf, servedProviderOfHost) : records);
+    if (read.spentUsd === null) return null;
+    spent += read.spentUsd;
+    if (byMicros) {
+      // Tools and decisions have fixed payers. For models, only a recognized
+      // deployment can release an allowance. The request names a fallback.
+      const fixed = conversation === sessions?.get(TOOL_SESSION) || conversation === sessions?.get(DECISION_SESSION);
+      const evidence = fixed ? records : records.filter(r =>
+        r.kind === RUNNER_RECORDS.turn && !(r.data as { cut?: boolean } | null)?.cut);
+      const chargers = chargersOf(evidence, servedProviderOfHost);
+      for (const { turn, usd } of read.figures) {
+        const provider = chargers.get(turn);
+        if (provider && usd !== null) byMicros.set(provider, (byMicros.get(provider) ?? 0) + usd * 1e6);
+      }
+    }
   }
   return spent;
 }
@@ -489,7 +502,7 @@ export function withoutRunnerBookings(entries: readonly EntryLike[], counted: Re
 /** The rest of the run beside the host ledger. A delegated paid tool is already held there, as is
  *  Jev itself (including the request the kernel may have just opened). Count all other child work
  *  with the kernel cap reader, including the holds on outstanding model requests. */
-export function besideHostSpend(entries: readonly EntryLike[], absorbed: ReadonlySet<string>, rateOf?: RateOf) {
+export function besideHostSpend(entries: readonly EntryLike[], absorbed: ReadonlySet<string>, rateOf?: RateOf, byMicros?: Map<string, number>) {
   const sessions = sessionConversations(entries);
   const paid = sessions.get(TOOL_SESSION), decisions = sessions.get(DECISION_SESSION);
   const omit = new Set<string>();
@@ -500,7 +513,7 @@ export function besideHostSpend(entries: readonly EntryLike[], absorbed: Readonl
     if ((id === paid && data.ledgerId) || (data.charged_by && (absorbed.has(data.charged_by) ||
         (data.charged_by === "typesafe" && (id === paid || id === decisions))))) omit.add(turnOf(entry));
   }
-  return bookedCapSpend(entries.filter(e => !omit.has(turnOf(e))), rateOf);
+  return bookedCapSpend(entries.filter(e => !omit.has(turnOf(e))), rateOf, byMicros);
 }
 
 /** What a run whose cost is its booking has spent, as the runs list says it while the run goes on: every booked request at

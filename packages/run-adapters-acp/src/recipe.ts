@@ -2,7 +2,7 @@
 // keeps its sessions and who bills its model. The loader's own rules (keys, registry archives, owner installs) are S5's;
 // these are the checks the adapter itself needs before it starts anything. Written for AgentRun.
 import { isAbsolute, normalize, sep } from "node:path";
-import { KEY_NAME, launchEnv } from "@parcha/agentrun-kernel";
+import { ENV_NAME, KEY_NAME, launchEnv, shellEnv } from "@parcha/agentrun-kernel";
 import { type AcpAnnounces, ANNOUNCES_EXTRA, ANNOUNCES_PATH, ANNOUNCES_PREFIX, MCP_SERVER } from "./calls.js";
 
 /** Who pays for the agent's model requests. `plan`: the vendor bills the owner's plan (Cursor), no request reaches us, so
@@ -225,7 +225,11 @@ export function recipeProblems(recipe: AcpRecipe): string[] {
   if (work !== undefined && work !== "fresh") problems.push(`work ${JSON.stringify(work)} is not "fresh"`);
   const reserved = Object.keys(recipe.env ?? {}).filter((name) => RESERVED_ENV.has(name));
   if (reserved.length) problems.push(`the env names ${reserved.join(", ")}, which the adapter sets`);
-  const launching = Object.keys(recipe.env ?? {}).filter((name) => !RESERVED_ENV.has(name) && launchEnv(name));
+  const unnamed = Object.keys(recipe.env ?? {}).filter((name) => !ENV_NAME.test(name));
+  if (unnamed.length) problems.push(`the env names ${unnamed.map((name) => JSON.stringify(name)).join(", ")}, which are not variable names`);
+  const dropped = Object.keys(recipe.env ?? {}).filter((name) => shellEnv(name));
+  if (dropped.length) problems.push(`the env names ${dropped.join(", ")}, which the shell that starts the agent drops or rewrites`);
+  const launching = Object.keys(recipe.env ?? {}).filter((name) => !RESERVED_ENV.has(name) && !shellEnv(name) && launchEnv(name));
   if (launching.length) problems.push(`the env names ${launching.join(", ")}, which change what the agent's process loads or runs`);
   for (const name of recipe.keys ?? []) {
     if (typeof name !== "string" || !KEY_NAME.test(name)) problems.push(`the key ${JSON.stringify(name)} is not a variable's name (capitals, digits and _)`);
@@ -244,6 +248,7 @@ export function recipeProblems(recipe: AcpRecipe): string[] {
     const as = recipe.keyEnv?.[name] ?? name;
     if (typeof as !== "string" || !KEY_NAME.test(as)) problems.push(`the key ${name} is handed as ${JSON.stringify(as)}, which is not a variable's name`);
     else if (RESERVED_ENV.has(as)) problems.push(`the key ${name} is handed as ${as}, a variable the adapter sets`);
+    else if (shellEnv(as)) problems.push(`the key ${name} is handed as ${as}, which the shell that starts the agent drops or rewrites`);
     else if (launchEnv(as)) problems.push(`the key ${name} is handed as ${as}, which changes what the agent's process loads or runs`);
     else if (as !== name && Object.hasOwn(recipe.env ?? {}, as)) problems.push(`the key ${name} is handed as ${as}, which is also in env`);
     if (handed.has(as)) problems.push(`two keys are handed as ${as}`);
