@@ -1086,6 +1086,9 @@ async function local(entry, argv, env, io) {
 /** An external command's name: one plain word, so agentrun-NAME is a file in a folder of PATH, never a path below one. */
 const EXTERNAL_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
+/** Names of removed commands. An older CLI installed agentrun-NAME programs for them, so PATH is never searched for these. */
+const RETIRED = new Set(["pi"]);
+
 /** The extensions a program has on Windows, tried in this order (.bat and .cmd to refuse them by name: external). */
 const WINDOWS_PROGRAMS = [".com", ".exe", ".bat", ".cmd"];
 
@@ -1103,7 +1106,7 @@ const isFile = (file) => {
  *  (its file names match in any case there); PATHEXT is not read. `platform` is for the tests; the paths are this
  *  machine's. */
 export function externalOf(name, env, platform = process.platform) {
-  if (!EXTERNAL_NAME.test(name)) return undefined;
+  if (!EXTERNAL_NAME.test(name) || RETIRED.has(name.toLowerCase())) return undefined;
   const stem = `agentrun-${name}`;
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!isAbsolute(dir)) continue;
