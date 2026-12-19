@@ -499,6 +499,58 @@ class EarlyCaptureSetupTests(unittest.TestCase):
         self.assertIn("not authorized", comp_other["cmd-proj-other-sess"]["error"])
         self.assertNotIn("setup_bundle", comp_other["cmd-proj-other-sess"])
 
+    def test_capture_setup_project_id_selects_one_of_multiple_subscribed_projects(self):
+        first = _write_project(
+            self.root,
+            "first-proj",
+            instruction_file="CLAUDE.md",
+            instruction_text="First project guidelines.",
+            skill_name="first-skill",
+        )
+        second = _write_project(
+            self.root,
+            "second-proj",
+            instruction_file="CLAUDE.md",
+            instruction_text="Second project guidelines.",
+            skill_name="second-skill",
+        )
+        now = time.time()
+        _write_claude_session(self.claude_dir, "first", "sess-first", first, mtime=now - 120)
+        _write_claude_session(self.claude_dir, "second", "sess-second", second, mtime=now - 2)
+        state, queue = self._connected_state("state-two-projects", [])
+        first_id = state.project("claude", str(first))
+        second_id = state.project("claude", str(second))
+        selections = [
+            {
+                "source_id": project_id,
+                "harness": "claude",
+                "mode": "project",
+                "external_session_id": None,
+                "include_future_sessions": True,
+            }
+            for project_id in (first_id, second_id)
+        ]
+        state.complete_connection({**state.data, "selections": selections, "approved_selections": selections})
+
+        with mock.patch("agentrun_connector.adapters.command_json", return_value=None):
+            _, completions = self._run_commands(
+                state,
+                queue,
+                [{
+                    "command_id": "cmd-first",
+                    "lease_id": "l-1",
+                    "kind": "capture_setup",
+                    "harness": "claude",
+                    "external_session_id": None,
+                    "project_id": first_id,
+                }],
+            )
+
+        bundle = completions["cmd-first"]["setup_bundle"]
+        self.assertEqual(bundle["project_name"], "first-proj")
+        self.assertIn("First project guidelines.", bundle["instructions"])
+        self.assertNotIn("Second project guidelines.", bundle["instructions"])
+
     def test_early_capture_setup_subscribe_project_without_session_uses_project_dir_or_fails_if_missing(self):
         sub_proj = _write_project(
             self.root,

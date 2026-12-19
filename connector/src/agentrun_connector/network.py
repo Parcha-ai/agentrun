@@ -54,6 +54,7 @@ class Capabilities(Envelope):
     privacy: dict
     token_usage: dict | None = None
     session_labels: bool = False
+    project_identity: bool = False
     session_details: bool = False
     commands: bool = False
     session_replies: bool = False
