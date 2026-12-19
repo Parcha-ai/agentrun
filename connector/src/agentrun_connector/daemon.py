@@ -459,27 +459,28 @@ def _selection_shares_project_name(selections, harness, external_session_id, pro
 
 def _resolve_subscribed_project_target(state, selections, harness, project_id=None):
     """Resolve an authorized project directory directly from --subscribe-project selections."""
+    requested_project_id = project_id
     projects = state.data.get("projects", {})
     if not isinstance(projects, dict):
         return None
     prefix = f"{harness}:"
     cwd_by_project_id = {}
-    for key, project_id in projects.items():
-        if isinstance(key, str) and key.startswith(prefix) and isinstance(project_id, str):
-            cwd_by_project_id[project_id] = key[len(prefix):]
+    for key, saved_project_id in projects.items():
+        if isinstance(key, str) and key.startswith(prefix) and isinstance(saved_project_id, str):
+            cwd_by_project_id[saved_project_id] = key[len(prefix):]
     for source in reversed(selections):
         if (
             source.get("harness") == harness
             and source.get("mode") == "project"
             and source.get("include_future_sessions") is True
-            and (project_id is None or source.get("source_id") == project_id)
+            and (requested_project_id is None or source.get("source_id") == requested_project_id)
         ):
-            project_id = source.get("source_id")
-            cwd = cwd_by_project_id.get(project_id)
+            selected_project_id = source.get("source_id")
+            cwd = cwd_by_project_id.get(selected_project_id)
             if isinstance(cwd, str) and bool(cwd) and Path(cwd).is_dir():
                 return {
                     "harness": harness,
-                    "project_id": project_id,
+                    "project_id": selected_project_id,
                     "project_path": cwd,
                 }
     return None

@@ -91,6 +91,7 @@ class LeasedCommand(Envelope):
     kind: Literal["reply", "start_session", "capture_setup"]
     harness: HarnessLiteral
     external_session_id: Identifier | None = None
+    project_id: Identifier | None = None
     message: str | None = None
 
 

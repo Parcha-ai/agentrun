@@ -14,6 +14,7 @@ from unittest import mock
 from agentrun_connector import adapters, daemon
 from agentrun_connector.daemon import process_commands, run, stop
 from agentrun_connector.harnesses import ALL_HARNESSES
+from agentrun_connector.network import response_payload
 from agentrun_connector.queue import Queue
 from agentrun_connector.state import State
 
@@ -151,7 +152,7 @@ class EarlyCaptureSetupTests(unittest.TestCase):
 
         def fake_request(_origin, _token, method, path, body=None):
             if path.endswith("/commands/poll"):
-                return {"commands": list(commands)}
+                return response_payload(json.dumps({"commands": list(commands)}), method, path)
             if path.endswith("/complete"):
                 assert body is not None
                 cid = path.split("/commands/", 1)[1].split("/", 1)[0]
