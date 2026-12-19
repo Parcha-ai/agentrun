@@ -60,7 +60,7 @@ import {
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
 import { operatorDecisions } from "./runner/jev-allowance.js";
-import { operatorExtra, absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { operatorExtra, billedEntries, paidForCost, unpricedPaidCalls, receiptProjection, usageReports, withoutModelKeyed } from "./run-usage.js";
 import type { ReceiptReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
@@ -967,8 +967,7 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // cut of a held value, so its ends are the fixed floor's, never the view's.
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
-  const absorbed_usd = await absorbedOfRecords(store, runId, records, ended, launch);
-  if (!ended) return { tools_usd: null, absorbed_usd };
+  if (!ended) return { tools_usd: null, absorbed_usd: await absorbedOfRecords(store, runId, records, ended, launch) };
   const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL)) : new Set<string>();
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
@@ -976,24 +975,10 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // was refused is read at the runner's recorded amount (billedEntries), as its usage line is.
   const reports = reportsFor(runRow, checked);
   const paid = await billedEntries(store, runId, entries, reports, unpricedPaidCalls(entries).size > 0);
-  const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
-  const billable = withoutAbsorbed(paid, true, pending);
-  if (pending?.size) return { tools_usd: null, absorbed_usd };
+  const { billable, absorbed_usd } = await paidForCost(store, runId, paid, launch, { raw: entries });
+  if (!billable) return { tools_usd: null, absorbed_usd };
   const words = costWordsOf([bookedSpend(withoutModelKeyed(billable), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
   return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd };
-}
-
-// A non-billable host decision is already in the run total whether the journal
-// mirrors it or not. The payer belongs to its claim, independent of today's settings.
-async function absorbedWithOperator(store: Store, runId: string, absorbed: number) {
-  const operator = await operatorDecisions(store, runId);
-  if (!operator) return absorbed;
-  for (const part of Object.values(operator)) {
-    if (part.billable) continue;
-    if (part.usd === null) return null;
-    absorbed += part.usd;
-  }
-  return Math.round(absorbed * 1e12) / 1e12;
 }
 
 /** A run's job and follow-up turns (each round's end-of-run turn left out), as its `usd` reads them (learn/ledger.ts
@@ -1007,10 +992,7 @@ function jobEntriesOf(records: Awaited<ReturnType<typeof journalRecords>>): Entr
  *  with its claims' attempts, which name each absorbed line as /usage does (a store that keeps none, a test's, reads as
  *  none): 0 with none, null while one's cost is unknown. */
 async function absorbedOfRecords(store: Store, runId: string, records: Awaited<ReturnType<typeof journalRecords>>, ended = false, launch?: RunLaunch): Promise<number | null> {
-  const entries = jobEntriesOf(records);
-  const attempts = holdsAbsorbed(entries, ended) && store.runAttempts ? await store.runAttempts.forRun(runId) : [];
-  const absorbed = absorbedUsdOf(entries, attempts, ended, undefined, launch);
-  return ended && absorbed !== null ? absorbedWithOperator(store, runId, absorbed) : absorbed;
+  return (await paidForCost(store, runId, jobEntriesOf(records), launch, { ended })).absorbed_usd;
 }
 
 /** The known lines of an ended run `runId` whose every unknown part is a paid call it absorbs with no figure (run-usage.ts
@@ -1036,9 +1018,8 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   // The tools line retains an unchecked receipt, but its ceiling cannot establish a bill.
   if (reports === null) return undefined;
   const billed = await billedEntries(store, runId, entries, reports);
-  const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
-  const billable = withoutAbsorbed(billed, true, pending);
-  if (pending?.size) return undefined;
+  const { billable, absorbed_usd: absorbed } = await paidForCost(store, runId, billed, launch, { leaving: "cut_unpriced" });
+  if (!billable) return undefined;
   // A CLI run whose model worked with nothing booked (its requests went past its proxy) has no known model cost, as its
   // booking reads it (bookedCostOf): never a known bill without it.
   const journalCost = runCostOf(billable, { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
@@ -1046,12 +1027,10 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   const known = extra ? withOperatorCost(journalCost, extra) : journalCost;
   // Any other part with no figure leaves the booking unknown (usd null); a bound leaves it a bound (atMost).
   if (known.usd === null || known.atMost > 0) return undefined;
-  const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
-  const absorbed = absorbedUsdOf(billed, attempts, true, "cut_unpriced", launch);
   if (absorbed === null) return undefined;
-  const customer = billableUsdOf(known.usd, extra ? extra.absorbedInKnownLines : 0);
+  const customer = billableUsdOf(known.usd, extra?.absorbedExtra ?? 0);
   if (customer === null) return undefined;
-  return { usd: Math.round((known.usd + absorbed) * 1e12) / 1e12, billable_usd: customer };
+  return { usd: Math.round((customer + absorbed) * 1e12) / 1e12, billable_usd: customer };
 }
 
 /** The run read's `cost.billable_usd` and the job's figure its learning's room is read against (`usd`): `usd` less
@@ -1115,7 +1094,8 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   // The runner ledger row's mismatches (run-usage.ts usageReports), which billedEntries reads.
   if (ended) await operatorDecisions(store, runId);
   if (ended && reportsFor(runRow, checked) === undefined) await usageReports(store, runId, jobEntriesOf(records));
-  if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
+  const operator = await operatorDecisions(store, runId);
+  if (ended || operator) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
 }
 
 /** How a run's cost was reached (metrics.ts CostBasis): by how its model requests were priced, as its booking says, while

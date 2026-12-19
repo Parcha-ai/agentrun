@@ -478,7 +478,7 @@ test("a guard drops earlier charges even when the new journal has no matching bo
 
 const jevStep = (id, usd) => ({ ...job(id, usd), chargedBy: "typesafe", tag: "operator_jev" });
 
-test("operator Jev keeps its admitted booking id through two reclaims and an unproved decision receives no overlap credit", async () => {
+for (const proved of [true, false]) test(`operator Jev keeps its booking through two reclaims and credits only proved spend (proved=${proved})`, async () => {
   const { claim, turn, read } = ledgerFixture(undefined, undefined);
   turn.guardUsd = 1;
   const first = claim(1);
@@ -497,19 +497,22 @@ test("operator Jev keeps its admitted booking id through two reclaims and an unp
   await booking.admit({ ...job("tool", 0.2), chargedBy: "parallel" });
   await booking.settle("tool", 0.2);
   await next.spentUsd();
-  // Two measured lines, 300000 micros total. Only the tool carries a matching journal id.
-  Object.assign(turn, { spentUsd: 0.3, ledgerCharges: { [tool]: { turnId: "now", micros: 200000 } },
-    ledgerProof: { count: 1, hash: "tool-only" } });
+  // Both lines are measured. With no decision proof only the tool may offset a host charge.
+  const ledgerCharges = { [tool]: { turnId: "now", micros: 200000 } };
+  if (proved) ledgerCharges[id] = { turnId: "now", micros: 100000 };
+  Object.assign(turn, { spentUsd: 0.3, ledgerCharges,
+    ledgerProof: proved ? { count: 2, hostCount: 1, hash: "both" } : { count: 1, hash: "tool-only" } });
   const third = claim(3);
   const reclaimed = third.over();
-  await assert.rejects(reclaimed.admit(jevStep("over", 0.600001)), error => {
-    assert.equal(error.figures.spentUsd, 0.4);
+  const room = proved ? 0.7 : 0.6;
+  await assert.rejects(reclaimed.admit(jevStep("over", room + 0.000001)), error => {
+    assert.equal(error.figures.spentUsd, proved ? 0.3 : 0.4);
     assert.equal(error.figures.heldUsd, 0);
     return true;
   });
-  await reclaimed.admit(jevStep("fits", 0.6));
-  assert.equal(read().folded.turn, 200000);
-  assert.deepEqual(read().charges, { [id]: { turnId: "now", micros: 100000 } });
+  await reclaimed.admit(jevStep("fits", room));
+  assert.equal(read().folded.turn, proved ? 300000 : 200000);
+  assert.deepEqual(read().charges, proved ? {} : { [id]: { turnId: "now", micros: 100000 } });
   assert.equal(read().by.typesafe, 100000);
   assert.equal(read().turn.settled, 300000);
   assert.equal(read().settled, 300000);
@@ -648,6 +651,7 @@ test("a protected pane cannot read a budget at the public rate when its stamp is
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runCap, TOOL_SESSION, DECISION_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { ratedRecords } from "@parcha/agentrun-kernel";
+import { protectedLedger } from "../dist/runner/runner-ledger.js";
 import { turnAdmission } from "../dist/runner/turn-limits.js";
 
 function sharedRoom(maxCostUsd = 0.1, rates) {
@@ -755,7 +759,6 @@ test("shared rated model reservations follow the journal and the logical turn ac
 });
 
 test("shared rated parent and child share the exact booking only", async t => {
-  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
   const { turn, store, launch, claim, read } = sharedRoom(0.1);
   const parent = protectedLedger(store, { runId: "r", runner: "runner", epoch: 1, until: 30000 }, launch);
   const policy = claim(1);
@@ -788,6 +791,32 @@ test("a paid request in flight retains its tool rate beside the next request", a
   await child.admit({ ...job("pending", 0.02), chargedBy: "a", pending: true });
   await child.admit({ ...job("next", 0.08), chargedBy: "a" });
   assert.deepEqual(Object.values(read().open).map(o => o.usd), [20_000, 80_000]);
+});
+
+for (const [rate, price, cap, providers, sends] of [
+  [8, 1.26e-6, 21e-6, ["a", "a"], 1],
+  [8, 0.26e-6, 5e-6, ["a", "a"], 1],
+  [1, 1.25e-6, 5e-6, ["a", "b", "a", "b"], 2],
+]) test(`fractional MCP calls keep their rated room before sampling: ${price} at ${rate}x`, async t => {
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const { mcpGateway } = await import("../dist/mcp-gateway.js");
+  const { keepText } = await import("../dist/runner/redact.js");
+  const { bookedIn } = await import("../dist/paid-calls.js");
+  const fake = await startFakeMcp({ token: "fixture" });
+  t.after(() => fake.close());
+  const pin = { url: fake.url, tools: [{ name: "paid", inputSchema: { type: "object" } }], prices: { paid: price } };
+  const auth = { url: fake.url, headers: { authorization: "Bearer fixture" } };
+  const gateway = mcpGateway({ pin: { a: pin, b: pin }, credentials: { a: auth, b: auth }, redact: keepText, work: (await import("node:os")).tmpdir });
+  const { store, launch, claim } = sharedRoom(cap, { "*": rate });
+  const sessions = memorySessionStore();
+  const child = await runCap({ ...claim(1), sessions, capUsd: () => cap, modelOf: () => model }).tools(await sessions.open(TOOL_SESSION));
+  const paid = protectedLedger(store, { runId: "r", epoch: 1 }, launch).over(child);
+  for (const [i, provider] of providers.entries()) {
+    const callId = "call" + i;
+    const result = await bookedIn({ call: callId, paid }, () => gateway.call(provider, "paid", { query: "example" }, { signal: t.signal, callId }));
+    if (i >= sends) assert.match(result.content[0].text, /spend_cap_reached/);
+  }
+  assert.equal(fake.log.filter(entry => entry.method === "tools/call").length, sends);
 });
 
 test("concurrent channels cannot spend a positive fraction of a micro for free", async () => {
@@ -892,7 +921,6 @@ test("an isolated booking cannot acknowledge a report saved before delivery", as
 });
 
 test("concurrent MCP admissions only share their own parent booking once", { timeout: 10000 }, async () => {
-  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
   const { bookToolDecision } = await import("../dist/paid-calls.js");
   const { store, launch, claim, read } = sharedRoom(0.1, { "*": 1 });
   const owner = protectedLedger(store, { runId: "r", epoch: 1 }, launch);
@@ -934,7 +962,6 @@ test("the store owns the reservation queue even when its settings accessor wraps
   const second = await ask();
   await first.settle(0.04);
   await second.settle(0.04);
-  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
   const owner = protectedLedger(store, { runId: "r", epoch: 1 }, { turnRates: { "*": 1 }, maxCostUsd: 0.1 });
   await owner.flush(5000);
   assert.equal((await settings.get()).settled, 80000);
@@ -1245,4 +1272,25 @@ test("a serving resolver leaves a decision at its named token rate", async () =>
   assert.deepEqual(Object.values(read().open).map(step => step.usd), [80_000]);
   await decisions.settle("choose", { usd: 0.06 });
   assert.equal(decisions.capSpentUsd(), 0.06);
+});
+
+test("a Jev decision admitted inside a paid tool's admission owns its own reservation", async () => {
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { store, launch, claim, read } = sharedRoom(1, { "*": 1 });
+  const parent = protectedLedger(store, { runId: "r", runner: "runner", epoch: 1, until: 30000 }, launch);
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...claim(1), sessions, modelOf: () => model, capUsd: () => 1, hostDecisionCharger: "typesafe" });
+  const child = await cap.tools(await sessions.open(TOOL_SESSION));
+  const decisions = await cap.decisions(await sessions.open(DECISION_SESSION));
+  const both = parent.over({ ...child, async admit(request) {
+    await decisions.admit({ kind: "decision", id: "nested", inputTokens: 100,
+      model: { ...model, id: "jev", chargedBy: "typesafe", price: { input: 1, output: 0 }, outputCeiling: null } });
+    const { ledgerId, charged_by } = (await sessions.read(DECISION_SESSION)).find(r => r.kind === "runner.request").data;
+    assert.equal(charged_by, "typesafe");
+    assert.ok(request.ledgerId && ledgerId && request.ledgerId !== ledgerId);
+    assert.equal(read().open[ledgerId].meter, "tokens");
+    return child.admit(request);
+  } });
+  await both.admit({ ...job("outer", 0.05), chargedBy: "typesafe" });
+  assert.equal(Object.keys(read().open).length, 2);
 });

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { bookedIn } from "../dist/paid-calls.js";
-import { toolLedger, withEnv } from "./support.mjs";
+import { paidBookings, toolLedger, withEnv } from "./support.mjs";
 import { logRecordOf } from "../dist/otel/logs.js";
 import { claimSecrets } from "../dist/runner/claim-secrets.js";
 import { paneFetch, paneSearch } from "../dist/runner/pane-web.js";
@@ -675,4 +675,77 @@ test("a long browser location keeps its host and a bounded path on both runner r
   assert.ok(JSON.stringify(local.arguments).length <= 4000);
   assert.deepEqual(checkedResultOf(local, who, "run-a"), local);
   assert.throws(() => checkedResultOf({ ...local, arguments: { host: "public.example", path } }, who, "run-a"), /web result/);
+});
+
+for (const route of ["operator_gateway", "run_gateway"]) test(`hosted guards use the operator with or without a run key on ${route}`, async t => {
+  const { startTypesafeGateway, SYSTEMONE_PATH } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const { withJevRunKey, pageGuardStatus, jevWebWhy } = await import("../dist/decisions.js");
+  const gw = await startTypesafeGateway({ keys: ["operator-test"] });
+  t.after(() => gw.close());
+  for (const mode of ["gate", "shadow", "warn", "off"]) {
+    const env = { ...await claimed(mode), AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url,
+      AGENTRUN_JEV_OPERATOR_KEY: "operator-test", AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname };
+    delete env.TYPESAFE_API_KEY;
+    const ledger = await toolLedger();
+    const before = gw.requests.length;
+    const fetch = await bookedIn({ call: "fetch", paid: ledger }, () => fetchPage(env));
+    withJevRunKey(env, () => "run-test");
+    const browser = await bookedIn({ call: "read", paid: ledger }, () => browserPage(env, { form: "snapshot" }));
+    assert.equal(gw.requests.length - before, mode === "off" ? 0 : 2);
+    assert.ok(!fetch.page.withheld && !browser.page.withheld);
+    assert.equal(pageGuardStatus(env).route, "operator_gateway");
+    if (mode !== "off") assert.match(jevWebWhy(env, "browser"), /operator/);
+    assert.deepEqual(paidBookings(await ledger.records()), []);
+  }
+  assert.ok(gw.requests.every(r => r.path === SYSTEMONE_PATH && r.bearer === "operator-test" && r.model === "jev-1.16.0"));
+});
+
+for (const status of [400, 429]) test(`a ${status} operator budget refusal holds later page checks for this run`, async t => {
+  const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const gw = await startTypesafeGateway({ exhausted: ["operator-test"], exhaustedStatus: status });
+  t.after(() => gw.close());
+  const env = { ...await claimed("gate"), AGENTRUN_JEV_ROUTE: "operator_gateway", AGENT_MODEL_BASE_URL: gw.url,
+    AGENTRUN_JEV_OPERATOR_KEY: "operator-test", AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname };
+  assert.ok((await fetchPage(env)).page.withheld);
+  for (const text of ["Second page", "Third page"]) assert.ok((await browserPage(env, { text })).page.withheld);
+  assert.deepEqual(gw.requests.map(r => r.bearer), ["operator-test"]);
+});
+
+test("hosted guards withhold on refusal or missing operator without falling through to the ranker", async t => {
+  const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const { withJevRunKey } = await import("../dist/decisions.js");
+  const gw = await startTypesafeGateway({ keys: ["operator-test"] });
+  t.after(() => gw.close());
+  for (const key of ["operator-test", undefined, "revoked"]) {
+    const env = withJevRunKey({ ...await claimed("gate", undefined, "0.75"), AGENTRUN_JEV_ROUTE: "run_gateway",
+      AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: key,
+      AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname }, () => "run-test");
+    const before = gw.requests.length;
+    for (const read of [fetchPage, browserPage]) {
+      const answer = await read(env);
+      assert.ok(answer.page.withheld);
+      assert.doesNotMatch(answer.message, /Plain notes/);
+    }
+    assert.deepEqual(gw.requests.slice(before).map(r => r.bearer), key === "revoked" ? [key] : key ? [key, key] : []);
+  }
+});
+
+test("the operator ceiling is unjudged in warn and shadow and non-retryable in gate", async t => {
+  const { bindJev } = await import("../dist/jev-operator.js");
+  const logs = [];
+  t.mock.method(process.stderr, "write", chunk => { logs.push(String(chunk)); return true; });
+  for (const mode of ["warn", "shadow", "gate", "off"]) {
+    const env = bindJev(await claimed(mode), { route: "run_gateway", guard: async () => {
+      throw Object.assign(new Error("limit"), { code: "operator_jev_ceiling" });
+    } });
+    const { page, message } = await fetchPage(env);
+    if (mode === "gate") {
+      assert.ok(page.withheld && !page.retryable);
+      assert.match(message, /operator.*ceiling/i);
+      assert.doesNotMatch(message, /Plain notes/);
+    } else assert.ok(!page.withheld);
+    const lines = logs.splice(0).filter(line => line.includes("page_guard") && line.includes("operator_jev_ceiling"));
+    assert.equal(lines.length, mode === "off" ? 0 : 1);
+    if (lines.length) assert.match(lines[0], /unjudged/);
+  }
 });

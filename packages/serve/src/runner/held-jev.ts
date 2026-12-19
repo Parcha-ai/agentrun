@@ -9,9 +9,10 @@ import { JEV_MODEL, type Hit, type WebDecider } from "@parcha/agentrun-web";
 import { GUARD_CHARS, judgeRequest, pageGuardRequest, siftRequest } from "@parcha/agentrun-web/server";
 import { absorbedProviders } from "../absorbed.js";
 import { jevHoldUsd } from "../decision-cap.js";
-import { type HostedJev } from "../jev-operator.js";
+import { OPERATOR_JEV_MODELS, ranking as currentRanking, type HostedJev } from "../jev-operator.js";
 import type { Store } from "../store/store.js";
-import { decisionDigest, jevAllowance } from "./jev-allowance.js";
+import { admittingDecision } from "./decision-ticket.js";
+import { decisionDigest, jevAllowance, jevCeilingError, jevOperatorLimit } from "./jev-allowance.js";
 import type { Claim } from "./loop-contract.js";
 import type { RunnerLedger } from "./runner-ledger.js";
 
@@ -48,21 +49,29 @@ async function learningBoundary(store: Store, claim: Claim) {
 
 /** Only the metered decision adapter goes in init. The runner handles page verdicts separately. */
 export function heldJev(binding: HostedJev | undefined, store: Store, claim: Claim, env: NodeJS.ProcessEnv,
-  ledger: RunnerLedger, log: (line: string) => void, authorized: (kind: "decision" | "page" | "web_search" | "web_fetch") => Promise<boolean>, stop?: AbortSignal) {
+  ledger: RunnerLedger | "journal", log: (line: string) => void, authorized: (kind: "decision" | "page" | "web_search" | "web_fetch") => Promise<boolean>, stop?: AbortSignal) {
   if (binding?.provider) store.settings.bindOperatorJev?.(claim);
   const reserve = jevAllowance(store, claim, binding ? env : {}, log,
     binding?.provider && claim.epoch > 1 ? () => learningBoundary(store, claim) : undefined);
-  const paid = absorbedProviders(env).has("typesafe") ? undefined : ledger.over(undefined);
+  // In the runner process the journal owns customer charges. The operator reservation still covers every send.
+  const charger = "typesafe";
+  const absorbed = absorbedProviders(env).has(charger);
+  const paid = ledger === "journal" || absorbed ? undefined : ledger.over(undefined);
   let blocked = false;
   async function send<T>(holdUsd: number, guard: boolean, signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null, rankTag?: string, digest?: string) {
     if (blocked) throw refusal("The operator Jev account refused this run.");
     signal.throwIfAborted();
-    const settle = await reserve(holdUsd, !guard).catch(error => {
-      if (guard && error.code === "operator_jev_ceiling") throw error;
+    const rank = currentRanking.getStore();
+    const admittedRank = rankTag !== undefined && rank?.tag === rankTag && rank.admittedBy === ledger;
+    const settle = await reserve(holdUsd, !guard && ledger !== "journal").catch(error => {
+      if (guard && error.code === "operator_jev_ceiling") {
+        if (ledger === "journal" && jevOperatorLimit(env) > 0) throw jevCeilingError(true);
+        throw error;
+      }
       throw refusal(error.code === "operator_jev_ceiling" ? error.message : "Operator Jev spend is unavailable.");
     });
     const { id } = settle;
-    const booking = guard || settle.operatorOnly ? undefined : paid;
+    const booking = guard || admittedRank || settle.operatorOnly ? undefined : paid;
     let result: T;
     let operatorPaid = false;
     let actual: number | null = 0;
@@ -71,7 +80,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     let sent = false;
     let failure: DecisionProviderError | undefined;
     try {
-      const admission = await booking?.admit({ id, name: "Jev decision", chargedBy: "typesafe", tag: "operator_jev", holdUsd, basis: "Jev input at the published price" });
+      const admission = await booking?.admit({ id, name: "Jev decision", chargedBy: charger, tag: "operator_jev", holdUsd, basis: "Jev input at the published price" });
       if (admission && typeof admission === "object" && "ledgerId" in admission && typeof admission.ledgerId === "string") ledgerId = admission.ledgerId;
       admitted = true;
       signal.throwIfAborted();
@@ -90,9 +99,9 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     } finally {
       try {
         try {
-          // An unsent or refused call releases room without reporting a zero-price answer.
-          const released = actual === 0 && (!sent || failure !== undefined);
-          operatorPaid = await settle(actual, guard || released ? undefined : !!paid, ledgerId, rankTag, digest) === true;
+          const record = ledger !== "journal" && !guard && sent && (!failure || actual !== 0);
+          const local = ledger === "journal" && !guard && !rankTag && sent && (!failure || actual !== 0);
+          operatorPaid = await settle(actual, record ? !!paid : undefined, ledgerId, rankTag, local ? admittingDecision.getStore()?.ticket : undefined, digest) === true;
           if (operatorPaid && failure) Object.assign(failure, { costUsd: 0, costBasis: "reported", operatorPaid: "jev" });
         } finally {
           // Only this booking can be released. Keep the host's actual on
@@ -117,14 +126,17 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
   const decide = (rankTag?: string): DecisionProvider["decide"] => {
     let used = false;
     return async (request, ctx) => {
-      const { label, kind, state, questions, images } = request;
+      const { label, kind, state, questions, images, model = JEV_MODEL } = request;
       const tool = kind === "sift" ? "web_search" : "web_fetch";
       if (rankTag && used) throw new DecisionProviderError("invalid_request", "This ranking booking is spent.", { unsent: true });
       used = true;
-      if (!raw || !await authorized(rankTag ? tool : "decision") || (request.model !== undefined && request.model !== JEV_MODEL)) {
+      if (!raw || !await authorized(rankTag ? tool : "decision") || !OPERATOR_JEV_MODELS.includes(model)) {
         throw new DecisionProviderError("invalid_request", "This decision is unavailable on the operator route.", { unsent: true });
       }
-      const asked = structuredClone({ label, kind, state, questions, ...(images && { images }), model: JEV_MODEL });
+      if (!rankTag && ledger === "journal" && binding?.route === "operator_gateway" && absorbed) {
+        throw refusal("Not sent: this decision runs in process, and the operator route can't record its payer there.");
+      }
+      const asked = structuredClone({ label, kind, state, questions, ...(images && { images }), model });
       if (rankTag) {
         const first = Number(Object.keys(asked.questions)[0]?.slice(1));
         const input = asked.state as { query: string; task: string; url: string; results?: Record<string, Hit>; passages?: Record<string, string> };

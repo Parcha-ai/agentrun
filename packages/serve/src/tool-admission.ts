@@ -30,6 +30,7 @@ export interface Admission {
   read: ReadTurnLimits;
   runner: RunnerLedger;
   paid: PaidBooking;
+  operatorRank?: string;
   host: ToolHost;
   /** The trusted sender fences host room at the claim. No remote reads under the store lock. */
   roomRevision: () => number;
@@ -168,7 +169,7 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     if (decision.decision !== "allow") return { decision: { ...decision, replayed: !owner || reply.replayed === true } };
     if (!owner) return await recover(decision);
 
-    const booking = await bookToolDecision(options.runner, options.paid, c, decision);
+    const booking = await bookToolDecision(options.runner, options.paid, c, decision, options.operatorRank);
     let claim;
     try {
       await options.beforeClaim?.(structuredClone(c), structuredClone(decision));

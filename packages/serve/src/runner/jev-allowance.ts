@@ -1,6 +1,7 @@
 // One operator account allowance per run. Only the claim holder can reserve or refund. A reservation is already
 // spend: losing the runner, the answer or the settle leaves it counted, including after a reclaim.
 import { createHash, randomUUID } from "node:crypto";
+import type { DecisionTicket, LocalReceipt } from "./decision-ticket.js";
 import type { CostWords } from "./metrics.js";
 import type { Claim } from "./loop-contract.js";
 import { Fenced, type Store } from "../store/store.js";
@@ -19,7 +20,7 @@ export function jevOperatorLimit(env: NodeJS.ProcessEnv): number {
   throw new Error("AGENTRUN_JEV_OPERATOR_RUN_USD must be a non-negative decimal USD amount representable in safe integer microdollars.");
 }
 
-function jevCeilingError(retryable = false) {
+export function jevCeilingError(retryable = false) {
   return Object.assign(new Error("The operator Jev spending ceiling for this run has been reached."), { code: "operator_jev_ceiling", retryable, unsent: true });
 }
 
@@ -27,10 +28,10 @@ function jevCeilingError(retryable = false) {
 // of that correlation, separate from the private id used for provider dispatch.
 export const decisionDigest = (id: string) => createHash("sha256").update(id).digest("hex");
 
-type Usage = CostWords & { bound?: true; ids?: string[]; operatorPaid?: string[]; calls: number; billable: boolean; bookings?: { id: string; usd: number }[]; unpricedRanks?: string[] };
+type Usage = CostWords & { bound?: true; ids?: string[]; operatorPaid?: string[]; calls: number; billable: boolean; bookings?: { id: string; usd: number }[]; unpricedRanks?: string[]; pricedRanks?: string[]; rankUsd?: Record<string, number> };
 type Decision = { digest?: string; usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string };
 export type JevAllowanceRow = {
-  write: string; epoch: number; spent: number; reported?: true;
+  local?: LocalReceipt[]; write: string; epoch: number; spent: number; reported?: true;
   learning?: { turnId?: string };
   pending?: Record<string, { epoch: number; hold: number; frozen?: { turnId?: string } }>;
   decisions?: Record<number, Usage>;
@@ -46,8 +47,6 @@ export async function operatorDecisions(store: Pick<Store, "settings">, runId: s
 
 // Keep exact provider dollars beside the rounded ceiling, grouped by the claim that spent them.
 function recordDecision(next: JevAllowanceRow, epoch: number, decision: Decision) {
-  // A reported zero needs frozen payer evidence, but adds no job spend.
-  if (decision.usd === 0) return;
   const prev = next.decisions?.[epoch];
   const known = (prev?.usd ?? prev?.so_far_usd ?? 0) + (decision.usd ?? 0);
   const unpriced = (prev?.unpriced ?? 0) + (decision.usd === null ? 1 : 0);
@@ -55,9 +54,13 @@ function recordDecision(next: JevAllowanceRow, epoch: number, decision: Decision
     ? [...(prev?.bookings ?? []), { id: decision.ledgerId, usd: decision.usd }] : prev?.bookings;
   const unpricedRanks = decision.rankTag && decision.usd === null
     ? [...(prev?.unpricedRanks ?? []), decision.rankTag] : prev?.unpricedRanks;
+  const pricedRanks = decision.rankTag && decision.usd !== null
+    ? [...(prev?.pricedRanks ?? []), decision.rankTag] : prev?.pricedRanks;
+  const rankUsd = decision.rankTag && decision.usd !== null
+    ? { ...prev?.rankUsd, [decision.rankTag]: decision.usd } : prev?.rankUsd;
   next.decisions = { ...next.decisions, [epoch]: { ...prev, billable: decision.billable,
     ...(decision.digest && { ids: [...(prev?.ids ?? []), decision.digest] }),
-    calls: (prev?.calls ?? 0) + 1, ...(bookings && { bookings }), ...(unpricedRanks && { unpricedRanks }),
+    calls: (prev?.calls ?? 0) + 1, ...(bookings && { bookings }), ...(unpricedRanks && { unpricedRanks }), ...(pricedRanks && { pricedRanks }), ...(rankUsd && { rankUsd }),
     ...(unpriced ? { usd: null, so_far_usd: known, unpriced } : { usd: known }) } };
 }
 
@@ -92,7 +95,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
   let queue = Promise.resolve();
   // Only this claim's live calls can return room. Unknown outcomes and a lost claim keep their holds.
   let live = 0;
-  const change = (id: string, delta: number, reserve: boolean, decision?: Decision, bound = false) => {
+  const change = (id: string, delta: number, reserve: boolean, decision?: Decision, bound = false, local?: LocalReceipt) => {
     const turn = queue.then(async () => {
       if (!reserve) live--;
       const late = async (answer: Decision) => {
@@ -115,6 +118,8 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
         const spent = prior?.spent ?? 0;
         const refused = reserve && spent + delta > limit;
         const next: JevAllowanceRow = { ...prior, write: randomUUID(), epoch: claim.epoch, spent: refused ? spent : spent + delta };
+        if (prior?.epoch !== claim.epoch) delete next.local;
+        if (local) next.local = [...(next.local ?? []), local];
         const pending = { ...prior?.pending };
         // Recover only on the first decision of this bound claim. Publish the
         // index with admission. A concurrent job end changes the CAS target.
@@ -167,7 +172,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
     const id = randomUUID();
     const operatorOnly = await change(id, hold, true, undefined, bound);
     let settled = false;
-    const settle = async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string, digest?: string) => {
+    const settle = async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string, ticket?: DecisionTicket, digest?: string) => {
       if (settled) return;
       settled = true;
       if (actual === null || !Number.isFinite(actual) || actual < 0) {
@@ -176,7 +181,8 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       }
       const reported = micros(actual);
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
-      return change(id, reported - hold, false, billable !== undefined ? { usd: actual, billable, ledgerId, digest } : undefined);
+      return change(id, reported - hold, false, billable !== undefined ? { usd: actual, billable, ledgerId, rankTag, digest } : undefined, false,
+        ticket && { ...ticket, runId: claim.runId, epoch: claim.epoch, usd: actual });
     };
     return Object.assign(settle, { id, operatorOnly });
   };
