@@ -1108,6 +1108,7 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
   await dropToolContent(tx, runId, purge);
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
   await dropTimeEvidence(tx, runId);
+  await tx.run("DELETE FROM settings WHERE key = ?", "fal-submissions." + runId);
   await tx.run("DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND value = ?", JSON.stringify({ runId }));
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
   await tx.run("DELETE FROM idempotency WHERE scope IN (?, ?)", messageScope(runId), turnScope(runId));

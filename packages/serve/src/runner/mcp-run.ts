@@ -81,6 +81,7 @@ export interface McpForClaimOptions {
   readonly sealKey: Buffer;
   /** The run's granted tools, by catalog name (`mcp:<server>/<tool>` among them), as its revision grants them. */
   readonly grants: readonly string[];
+  readonly falEvidence?: Omit<NonNullable<McpGatewayOptions["falEvidence"]>, "generation">;
   readonly paneMcpPin?: McpClaimOptions["paneMcpPin"];
   /** The loop's Harness for this pass (AdapterRun.harness): a call's records (not metered) go on the run's root through it. */
   readonly harness: Pick<Harness, "commit">;
@@ -316,6 +317,9 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
     const strictAtClaim = new Set<string>();
     for (const [server, pinned] of Object.entries(pin)) if (await strictNow(pinned.url, server)) strictAtClaim.add(server);
     gateway = mcpGateway({
+      ...(options.falEvidence && step.generation && !options.protectedMcp && {
+        falEvidence: { ...options.falEvidence, generation: step.generation },
+      }),
       ...(options.protectedMcp ? {
         mcpTools,
         approved: async (id: string) => {
