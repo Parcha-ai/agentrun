@@ -322,3 +322,38 @@ test("a listing the request is wrong about stays 422 input_invalid, listed once,
   assert.equal(unsaved.json.error.code, "input_invalid");
   assert.deepEqual(trace, [["nosuch", null]]);
 });
+
+/** The fixture with math and extra saved, math's check running out of time each time. */
+async function mathLate(t) {
+  const fixed = await fixture(t);
+  await fixed.register("math");
+  await fixed.register("extra");
+  ceilingAt(t, 100);
+  const slow = pastTheCeiling();
+  return { ...fixed, math: async () => (await slow(), listing()) };
+}
+
+test("a start granting a server not saved here beside one whose check ran out of time twice is 422 naming the unsaved server, not a 503 to send it again unchanged", async (t) => {
+  const { request, trace, source, math } = await mathLate(t);
+  // nosuch has no row: pinListing's undefined.
+  source.list = (name) => name === "math" ? math() : undefined;
+  const unsaved = await request("POST", "/runs", undefined, INLINE([add, "mcp:nosuch/add"]));
+  assert.equal(unsaved.status, 422, unsaved.text);
+  assert.equal(unsaved.json.error.code, "input_invalid");
+  assert.equal(unsaved.json.error.retryable, false);
+  assert.deepEqual(unsaved.json.error.fields.map(({ field }) => field), ["definition.tools[1]"]);
+  assert.match(unsaved.json.error.message, /No MCP server nosuch is saved/);
+  assert.equal(trace.filter(([name]) => name === "math").length, 2, "math was listed again");
+});
+
+test("a start granting a tool a listed server lacks beside one whose check ran out of time twice is 422 naming the tool, not a 503 to send it again unchanged", async (t) => {
+  const { request, trace, source, math } = await mathLate(t);
+  source.list = (name) => name === "math" ? math() : { ...listing(), tools: [tool("zero")] };
+  const missing = await request("POST", "/runs", undefined, INLINE([add, "mcp:extra/add"]));
+  assert.equal(missing.status, 422, missing.text);
+  assert.equal(missing.json.error.code, "input_invalid");
+  assert.equal(missing.json.error.retryable, false);
+  assert.deepEqual(missing.json.error.fields.map(({ field }) => field), ["definition.tools[1]"]);
+  assert.match(missing.json.error.message, /The MCP server extra has no tool add/);
+  assert.deepEqual(trace.filter(([name]) => name === "extra"), [["extra", null]], "extra answered: listed once");
+});

@@ -64,10 +64,11 @@ export function mcpRevisionPins(deps: PinDeps) {
    *  that cannot be listed keeps the agent's `previous` pin for it when every tool the save grants from it is already
    *  there (an edit that grants nothing new from it, its instructions say); else the save is refused (422) in words naming
    *  it: nothing is saved, and saving again once it answers pins it. A server whose listing's check ran out of time
-   *  (ListingCheckLate: the host's load, not the request) is listed once more; out of time again, the save is refused as
-   *  one to send again (503 unavailable, Retry-After), unless another server refuses it as above. Each server is the one
-   *  `workspace` (the revision's agent's, whoever asks) means by its name (metaOf). */
-  async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof deps.mcpTools>; url: (server: string) => string | undefined; pin: () => McpPin | undefined }> {
+   *  (ListingCheckLate: the host's load, not the request) is listed once more; out of time again, it is in `lateServers`
+   *  and `late` is the refusal of a save to send again (503 unavailable, Retry-After), which the save throws once nothing
+   *  else refuses it (a server refused as above, a server not saved, a tool a listing lacks: 422) and pin() throws.
+   *  Each server is the one `workspace` (the revision's agent's, whoever asks) means by its name (metaOf). */
+  async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof deps.mcpTools>; url: (server: string) => string | undefined; late: ApiError | undefined; lateServers: ReadonlySet<string>; pin: () => McpPin | undefined }> {
     const tools = revision.kind === "agentic" ? ((revision.body as { tools?: readonly string[] }).tools ?? []) : [];
     // Each MCP grant: one tool's (mcp:<server>/<tool>) or a server's wildcard (mcp:<server>/*), whose server is listed too.
     const granted = tools.filter((tool) => mcpServerOf(tool) !== undefined);
@@ -111,12 +112,12 @@ export function mcpRevisionPins(deps: PinDeps) {
       }
     }, workspace);
     if (refused.length) throw invalid(refused.sort((a, b) => a.field.localeCompare(b.field)));
-    if (late.length) {
-      // No fault of the request's: the same save may pass once the host's listing checks finish in time.
-      late.sort((a, b) => a.at - b.at);
-      const seconds = Math.ceil(listingCheck.ms / 1000);
-      throw new ApiError("unavailable", late[0]!.message, { retry_after_ms: seconds * 1000, details: { servers: late.map(({ server }) => server) } }, { "retry-after": String(seconds) });
-    }
+    // No fault of the request's: the same save may pass once the host's listing checks finish in time. Thrown by the save
+    // only once its other checks find nothing wrong with the request (a 422 names what is), and by pin() before it pins.
+    late.sort((a, b) => a.at - b.at);
+    const seconds = Math.ceil(listingCheck.ms / 1000);
+    const lateRefusal = late.length ? new ApiError("unavailable", late[0]!.message, { retry_after_ms: seconds * 1000, details: { servers: late.map(({ server }) => server) } }, { "retry-after": String(seconds) }) : undefined;
+    const lateServers: ReadonlySet<string> = new Set(late.map(({ server }) => server));
     const toolsCarried = (kept: McpPin[string], name: string) => carriedTools(kept, deps.metaOf(name, workspace)?.url);
     const bound = (server: string) => {
       const kept = carried.get(server);
@@ -129,7 +130,10 @@ export function mcpRevisionPins(deps: PinDeps) {
       tools: revision.kind === "agentic" ? bound : deps.mcpTools,
       // The address each server's tools are judged at (a meta tool of its host): the pin's carried, else the listing's.
       url: (server) => carried.get(server)?.url ?? listings.get(server)?.url,
+      late: lateRefusal,
+      lateServers,
       pin: () => {
+        if (lateRefusal) throw lateRefusal;
         if (!granted.length) return undefined;
         try {
           // A wildcard leaves out a tool the revision's harness would drop or retype, as the save's check does (runnable.ts).
