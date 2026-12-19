@@ -395,7 +395,7 @@ export async function paidForCost(store: Store, runId: string, entries: EntryLik
   if (operator && basis !== paid.priced) await linesOf(paid.priced, absorbedTurns);
   const absorbed_usd = infraUsdOf(lines.filter(line => leaving === undefined || line.absorbed !== leaving));
   const billable = !ended || paid.pending.size ? undefined : withoutAbsorbed(paid.priced, true, undefined, absorbedTurns);
-  return { billable, absorbed_usd, lines };
+  return { billable, absorbed_usd, lines, priced: paid.priced };
 }
 
 function priceRanks(entries: EntryLike[], pending: Set<string>, attempts: readonly RunAttemptRow[],
@@ -1030,15 +1030,6 @@ export function withoutModelKeyed(entries: readonly EntryLike[]): EntryLike[] {
   }
   if (keyed.size === 0) return [...entries];
   return entries.filter((e) => !((e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) && Number(e.conversationId) === paidConv && keyed.has(turnOf(e))));
-}
-
-/** The job costs excluded from the run's bill. An unfinished request redone on a later attempt has
- *  billable false even without an absorbed tag. Use the same line classification and sum as /usage. */
-export function nonBillableUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], ended = false, launch?: Pick<RunLaunch, "model" | "features">): number | null {
-  // A retry needs two attempts. In a single attempt only absorbed entries can be non-billable.
-  if (attempts.length < 2 && !holdsAbsorbed(entries, ended)) return 0;
-  const { lines } = usageLinesOf(entries, launch, new Map(), { rows: [], at: 0 }, attempts, entries, { ended });
-  return infraUsdOf(lines);
 }
 
 /** A takeover can handle a stop without sending anything. Require a priced request

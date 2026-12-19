@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { billAtBound, billedEntries, computeCovered, includeOperatorDecisions, infraUsdOf, paidForCost, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutModelKeyed, type OperatorOverlap } from "./run-usage.js";
+import { billAtBound, billedEntries, computeCovered, includeOperatorDecisions, infraUsdOf, paidForCost, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed, type OperatorOverlap } from "./run-usage.js";
 import type { ReceiptReports as LedgerReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { operatorDecisions } from "./runner/jev-allowance.js";
@@ -1047,18 +1047,19 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   // The tools line retains an unchecked receipt, but its ceiling cannot establish a bill.
   if (reports === null) return undefined;
   const billed = await billedEntries(store, runId, entries, reports);
-  const { billable, absorbed_usd: absorbed, lines } = await paidForCost(store, runId, billed, launch, { leaving: "cut_unpriced" });
+  const { billable, absorbed_usd: absorbed, lines, priced } = await paidForCost(store, runId, billed, launch, { leaving: "cut_unpriced" });
   if (!billable) return undefined;
   // A CLI run whose model worked with nothing booked (its requests went past its proxy) has no known model cost, as its
   // booking reads it (bookedCostOf): never a known bill without it.
   const known = runCostOf(billable, { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
   // Any other part with no figure leaves the booking unknown (usd null); a bound leaves it a bound (atMost).
   if (known.usd === null || known.atMost > 0) return undefined;
-  // The bill above leaves out unpriced calls, unheld browser time and the turns the operator settled as not billable.
-  // Restore the last two to the gross amount. Untagged retries are already in known.usd.
-  const restored = infraUsdOf(lines.filter(line => line.absorbed === "create_race" || (!line.absorbed && line.charged_by === "typesafe")));
-  if (restored === null || absorbed === null) return undefined;
-  const usd = Math.round((known.usd + restored) * 1e12) / 1e12;
+  // The gross keeps every priced line but the unpriced calls and unheld browser time: the operator's turns and untagged
+  // retries are in it once each, whatever their charger. Unheld browser time is restored from its own lines.
+  const gross = runCostOf(withoutAbsorbed(priced, true), { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
+  const restored = infraUsdOf(lines.filter(line => line.absorbed === "create_race"));
+  if (gross.usd === null || gross.atMost > 0 || restored === null || absorbed === null) return undefined;
+  const usd = Math.round((gross.usd + restored) * 1e12) / 1e12;
   const billable_usd = billableUsdOf(usd, absorbed);
   return billable_usd === null ? undefined : { usd, billable_usd };
 }
