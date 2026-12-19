@@ -43,16 +43,19 @@ process.stdin.on("data", (chunk) => {
   }
 });
 
-const [{ url, auth_bearer_token }] = parseToml(readFileSync(join(home, "environments.toml"), "utf8")).environments;
-const env = new WebSocket(url, { headers: { authorization: `Bearer ${auth_bearer_token}` } });
-env.on("open", () => env.send(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "codex-environment", resumeSessionId: null } })));
-env.on("message", (data) => {
-  report(`environment answered ${data.toString()}`);
-  env.close();
-});
-env.on("error", (error) => report(`environment error ${error.message}`));
-
 const config = readFileSync(join(home, "config.toml"), "utf8");
+// The busy publication test counts work starts. Environment initialization is work of its own.
+if (!config.includes("[fake: model requests only]")) {
+  const [{ url, auth_bearer_token }] = parseToml(readFileSync(join(home, "environments.toml"), "utf8")).environments;
+  const env = new WebSocket(url, { headers: { authorization: `Bearer ${auth_bearer_token}` } });
+  env.on("open", () => env.send(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "codex-environment", resumeSessionId: null } })));
+  env.on("message", (data) => {
+    report(`environment answered ${data.toString()}`);
+    env.close();
+  });
+  env.on("error", (error) => report(`environment error ${error.message}`));
+}
+
 const base = /base_url = "([^"]+)"/.exec(config)[1];
 const model = /^model = "([^"]+)"/m.exec(config)[1];
 const key = process.env[/env_key = "([^"]+)"/.exec(config)[1]];
