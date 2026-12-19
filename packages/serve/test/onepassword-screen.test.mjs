@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { byteMask, dialogAnswer, lineMask, streamMask } from "../dist/onepassword/screen-mask.js";
+import { byteMask, bytesHold, dialogAnswer, lineMask, streamMask } from "../dist/onepassword/screen-mask.js";
 
 const made = () => `tok_${randomBytes(12).toString("hex")}`;
 const stars = (text) => "*".repeat(text.length);
@@ -346,6 +346,14 @@ test("pi's editor: an answer whose runs of *s are the prefill's, in order, goes 
   }
 });
 
+test("a value beyond ASCII with a slash in it, written in JSON with \\/, is cut from a command's bytes, and a file holding it so is held", () => {
+  const value = `${made()}é/ü`;
+  const escaped = value.replaceAll("/", "\\/");
+  const text = `{"k":"${escaped}"}`;
+  assert.equal(byteMask(() => [value])(Buffer.from(text)).toString(), `{"k":"${"*".repeat(Buffer.byteLength(escaped))}"}`);
+  assert.equal(bytesHold([value], Buffer.from(text)), true);
+});
+
 test("pi's editor: runs go back by their order only while the text between them is the prefill's; moved lines with values alike in length stay as *s", () => {
   const one = made();
   const two = made();
@@ -359,6 +367,17 @@ test("pi's editor: runs go back by their order only while the text between them 
   assert.equal(dialogAnswer(request, swapped, [one, two]), swapped, "lines swapped: which value went where could not be told");
   const between = { value: `a=${stars(one)}\nc=${stars(two)}\n` };
   assert.equal(dialogAnswer(request, between, [one, two]), between, "text between the runs edited: alike in length, they stay");
+});
+
+test("pi's editor: three values alike in length, their lines in any other order, each line keeps its own value or stays as *s, never another's", () => {
+  const values = [made(), made(), made()];
+  const prefill = values.map((value, i) => `k${i}=${value}\n`).join("");
+  const request = JSON.stringify({ type: "extension_ui_request", method: "editor", prefill });
+  for (const order of [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+    const sent = order.map((i) => `k${i}=${stars(values[i])}\n`).join("");
+    const lines = dialogAnswer(request, { value: sent }, values).value.split("\n");
+    order.forEach((i, row) => assert.ok([`k${i}=${values[i]}`, `k${i}=${stars(values[i])}`].includes(lines[row]), `order ${order}: ${lines[row]}`));
+  }
 });
 
 test("a select's options that the mask makes alike stay apart: a later twin gets its count, past a text already offered, and a pick goes back as the option it was", () => {
