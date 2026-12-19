@@ -345,10 +345,10 @@ export async function runToolDeniesKnown(runners: Pick<Runners, "live">, build: 
  *  opens the token from the run's launch at each claim, hands it to the run's commands and reads the run's 1Password
  *  references with it. A runner before it ignores the sealed token: its commands get none, and on a server where the
  *  runner holds a token of its own it would read the run's references with that one. By RUN_TOOL_DENIES_FLOOR's rule:
- *  at least two past the newest release tag when the change lands (v0.1.0-beta.1077 when this was written), so no
+ *  at least two past the newest release tag when the change lands (v0.1.0-beta.1086 when this was written), so no
  *  release cut before it lands counts as knowing it; once it has shipped, the floor moves down to the first release tag
  *  that carries it. A floor too high only makes runners that know the token wait as if earlier. */
-export const RUN_ONEPASSWORD_FLOOR = "0.1.0-beta.1079";
+export const RUN_ONEPASSWORD_FLOOR = "0.1.0-beta.1089";
 
 /** Whether a runner whose row says `version` knows a run's own 1Password token (RUN_ONEPASSWORD_FLOOR), by knowsLearn's
  *  rule. */
