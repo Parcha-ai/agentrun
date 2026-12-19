@@ -50,14 +50,21 @@ const ENV_BUILDERS = {
   loginEnv: [["run-adapters-claude-agent/src/login.ts"], "the CLI's credential and profile folders"],
 };
 
+/** The functions that rename the names of the environment they are given (their first argument) and add none, each with
+ *  the files that may define it and why. A call of one, defined in one of its files (or imported from one), is an `env`
+ *  the lint takes where its first argument is one. */
+const ENV_WRAPPERS = {
+  watchedEnv: [["run-adapters/src/host/parent-death.ts"], "the parent watch's: under its shim, Node's start-up names (and any already under the shim's prefix) under one prefix more, which the shim takes off for the child"],
+};
+
 /** Each workspace package's name, to its folder under packages/. */
 const PACKAGE_DIRS = new Map(readdirSync(PACKAGES).flatMap((dir) => {
   try { return [[JSON.parse(readFileSync(join(PACKAGES, dir, "package.json"), "utf8")).name, dir]]; } catch { return []; }
 }));
 
-/** Whether `call` calls a builder of ENV_BUILDERS where one of its files defines it: `source` (file `file`) is one, or it
- *  imports the name from one, or from the package one is in. */
-function builds(file, source, call) {
+/** Whether `call` calls a function of `table` (default ENV_BUILDERS) where one of its files defines it: `source` (file
+ *  `file`) is one, or it imports the name from one, or from the package one is in. */
+function builds(file, source, call, table = ENV_BUILDERS) {
   const target = unwrap(call.expression);
   if (!ts.isIdentifier(target)) return false;
   for (const statement of source.statements) {
@@ -66,14 +73,14 @@ function builds(file, source, call) {
     if (!clause?.namedBindings || clause.isTypeOnly || !ts.isNamedImports(clause.namedBindings)) continue;
     const binding = clause.namedBindings.elements.find((element) => !element.isTypeOnly && element.name.text === target.text);
     if (!binding) continue;
-    const [files] = ENV_BUILDERS[(binding.propertyName ?? binding.name).text] ?? [];
+    const [files] = table[(binding.propertyName ?? binding.name).text] ?? [];
     if (!files) return false;
     const spec = statement.moduleSpecifier.text;
     if (spec.startsWith(".")) return files.some((one) => one.replace(/\.ts$/, "") === join(dirname(file), spec).replace(/\.js$/, ""));
     const pkg = PACKAGE_DIRS.get(/^(@[^/]+\/[^/]+|[^/]+)/.exec(spec)?.[1]);
     return files.some((one) => one.startsWith(`${pkg}/`));
   }
-  return ENV_BUILDERS[target.text]?.[0].includes(file) ?? false;
+  return table[target.text]?.[0].includes(file) ?? false;
 }
 
 /** The starts whose `env` the lint can't resolve, by file, each with why. Only shrinks. */
@@ -143,7 +150,11 @@ function constsOf(source, name, at) {
 function envProblem(file, source, expr, depth = 0) {
   const node = unwrap(expr);
   if (!node || depth > 6) return "an env the lint can't follow";
-  if (ts.isCallExpression(node)) return builds(file, source, node) ? undefined : `env from ${node.expression.getText(source).slice(0, 40)}(), not a builder of names`;
+  if (ts.isCallExpression(node)) {
+    if (builds(file, source, node)) return undefined;
+    if (builds(file, source, node, ENV_WRAPPERS)) return node.arguments.length ? envProblem(file, source, node.arguments[0], depth + 1) : "a wrapper given no env";
+    return `env from ${node.expression.getText(source).slice(0, 40)}(), not a builder of names`;
+  }
   if (ts.isConditionalExpression(node)) return envProblem(file, source, node.whenTrue, depth + 1) ?? envProblem(file, source, node.whenFalse, depth + 1);
   if (ts.isObjectLiteralExpression(node)) {
     for (const property of node.properties) {
@@ -318,6 +329,8 @@ test("the lint's own cases: each way to start a child with its starter's environ
     "a builder's name on a function of its own": `import { spawn } from "node:child_process";\nconst helperEnv = () => ({ ...process.env });\nspawn("x", [], { env: helperEnv() });`,
     "a builder's name imported from elsewhere": `import { spawn } from "node:child_process";\nimport { helperEnv } from "./mine.js";\nspawn("x", [], { env: helperEnv() });`,
     "a spread in its options that holds env": [`import { spawn } from "node:child_process";\nspawn("x", [], { stdio: "ignore", ...(t ? { env: process.env } : {}) });`, /a spread in its options that may hold env/],
+    "a wrapper of process.env": [`import { watchedEnv } from "@parcha/agentrun-kernel/host";\nimport { spawn } from "node:child_process";\nspawn("x", [], { env: watchedEnv(process.env, "shim") });`, /env process\.env/],
+    "a wrapper's name on a function of its own": `import { spawn } from "node:child_process";\nconst watchedEnv = (e) => e;\nspawn("x", [], { env: watchedEnv({ ...process.env }) });`,
     "env: a class field set from process.env": `import { spawn } from "node:child_process";\nclass A { #env = process.env; go() { spawn("x", [], { env: this.#env }); } }`,
   };
   // A case with a pattern is caught for its own reason: a lint that lost that check must not pass it on another.
@@ -329,6 +342,7 @@ test("the lint's own cases: each way to start a child with its starter's environ
   }
   const passes = {
     "a builder": `import { helperEnv } from "./helper-env.js";\nimport { execFile } from "node:child_process";\nexecFile("x", ["a"], { env: helperEnv() }, () => {});`,
+    "a wrapper of a builder": `import { watchedEnv } from "@parcha/agentrun-kernel/host";\nimport { helperEnv } from "./helper-env.js";\nimport { spawn } from "node:child_process";\nspawn("x", [], { env: watchedEnv(helperEnv(), how) });`,
     "a trusted builder imported under another name": `import { helperEnv as picked } from "./helper-env.js";\nimport { spawn } from "node:child_process";\nspawn("x", [], { env: picked() });`,
     "a quoted env name written directly": `import { spawn } from "node:child_process";\nspawn("x", [], { "env": { PATH: "/bin" } });`,
     "written names": `import { spawn } from "node:child_process";\nspawn("x", [], { env: { PATH: process.env.PATH, LC_ALL: "C" } });`,

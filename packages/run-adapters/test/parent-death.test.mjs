@@ -180,26 +180,21 @@ for (const how of ['pdeathsig', 'shim']) {
   });
 }
 
-// The shim is a node: Node's start-up variables given for the child are moved aside while it starts and handed back. A
-// name under the kept prefix that the caller's environment already had is dropped, so it never becomes the child's
-// NODE_OPTIONS: a recipe refused NODE_OPTIONS (LAUNCH_ENV) cannot hand it in under the shim's name.
-test('under the shim, the child gets NODE_OPTIONS and NODE_PATH as given and nothing under the kept prefix; under setpriv the environment is as given', { skip: !linux && 'needs /proc', timeout: 30_000 }, () => {
+// The shim is a node: Node's start-up variables given for the child are put under a prefix of the shim's own while it
+// starts, and taken out again. A name the child is given under that prefix (a recipe's key, say) gets one prefix more, so
+// it comes back as itself: never as NODE_OPTIONS, and never lost. A name such as __proto__ stays a name.
+test('under the shim, the child gets every name and value as given, NODE_OPTIONS, NODE_PATH, names under the kept prefix and __proto__ included; under setpriv the environment is as given', { skip: !linux && 'needs /proc', timeout: 30_000 }, () => {
   assert.deepEqual(SHIM_NODE_ENV, ['NODE_OPTIONS', 'NODE_PATH']);
-  const given = { PATH: '/usr/bin:/bin', NODE_OPTIONS: '--require=/nonexistent/agentrun-node-options.js', NODE_PATH: '/nonexistent/np', KEEP: 'kept' };
-  const smuggled = { ...given, [`${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: '--require=/nonexistent/smuggled.js', [`${SHIM_KEPT_PREFIX}OTHER`]: 'x' };
-  assert.deepEqual(watchedEnv(smuggled, 'pdeathsig'), smuggled, 'setpriv: nothing between the spawn and the child reads it');
-  const forShim = watchedEnv(smuggled, 'shim');
-  assert.deepEqual(forShim, { PATH: '/usr/bin:/bin', KEEP: 'kept', [`${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: given.NODE_OPTIONS, [`${SHIM_KEPT_PREFIX}NODE_PATH`]: given.NODE_PATH });
-  assert.deepEqual(shimChildEnv(forShim), given);
-  const env = (vars) => {
-    const watched = parentWatched({ command: '/usr/bin/env', args: [] }, 'shim');
-    const out = spawnSync(watched.command, watched.args, { env: watchedEnv(vars, 'shim'), encoding: 'utf8', timeout: 10_000 });
-    assert.equal(out.status, 0, `the shim did not start its child: ${out.stderr}`);
-    return Object.fromEntries(out.stdout.trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
-  };
-  assert.deepEqual(env(given), given);
-  const { NODE_OPTIONS: _o, NODE_PATH: _p, ...plain } = given;
-  assert.deepEqual(env({ ...plain, [`${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: '--require=/nonexistent/smuggled.js' }), plain, 'a kept name the caller had is dropped, never handed back');
+  const given = JSON.parse(JSON.stringify({ PATH: '/usr/bin:/bin', NODE_OPTIONS: '--require=/nonexistent/agentrun-node-options.js', NODE_PATH: '/nonexistent/np', KEEP: 'kept', [`${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: '--require=/nonexistent/its-own.js', [`${SHIM_KEPT_PREFIX}API_KEY`]: 'k-1' }).replace('"KEEP"', '"__proto__":"p","KEEP"'));
+  assert.equal(Object.hasOwn(given, '__proto__'), true);
+  assert.deepEqual({ ...watchedEnv(given, 'pdeathsig') }, given, 'setpriv: nothing between the spawn and the child reads it');
+  const forShim = watchedEnv(given, 'shim');
+  assert.deepEqual({ ...forShim }, JSON.parse(JSON.stringify({ PATH: '/usr/bin:/bin', [`${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: given.NODE_OPTIONS, [`${SHIM_KEPT_PREFIX}NODE_PATH`]: given.NODE_PATH, KEEP: 'kept', [`${SHIM_KEPT_PREFIX}${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: '--require=/nonexistent/its-own.js', [`${SHIM_KEPT_PREFIX}${SHIM_KEPT_PREFIX}API_KEY`]: 'k-1' }).replace('"KEEP"', '"__proto__":"p","KEEP"')));
+  assert.deepEqual({ ...shimChildEnv(forShim) }, given);
+  const watched = parentWatched({ command: '/usr/bin/env', args: [] }, 'shim');
+  const out = spawnSync(watched.command, watched.args, { env: watchedEnv(given, 'shim'), encoding: 'utf8', timeout: 10_000 });
+  assert.equal(out.status, 0, `the shim did not start its child: ${out.stderr}`);
+  assert.deepEqual(Object.fromEntries(out.stdout.trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)])), given);
 });
 
 // The shell between setpriv and the child is dash's /bin/sh, given the child's environment: a hostile one runs nothing

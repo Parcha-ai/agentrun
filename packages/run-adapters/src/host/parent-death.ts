@@ -69,30 +69,27 @@ export const SHIM_NODE_ENV: readonly string[] = Object.freeze(["NODE_OPTIONS", "
 export const SHIM_KEPT_PREFIX = "AGENTRUN_PARENT_WATCH_KEPT_";
 
 /** The environment to spawn parentWatched's command with, for a child whose environment is `env` (`how`, default what
- *  this machine supports): `env` as given under the parent-death signal, which nothing between the spawn and the child
- *  reads; under the shim, `env` with each SHIM_NODE_ENV variable moved under SHIM_KEPT_PREFIX, for the shim to hand back.
- *  Any name under the prefix in `env` is dropped first, so the child gets back only what was moved here. */
+ *  this machine supports): under the parent-death signal, `env` as given, since nothing between the spawn and the child
+ *  reads it; under the shim, `env` with SHIM_KEPT_PREFIX put once more in front of each SHIM_NODE_ENV name and each name
+ *  that already starts with it. The shim takes one prefix off every name that has one (shimChildEnv), so the child gets
+ *  every name and value as given, a name of its own under the prefix included, and Node starts the shim with none of
+ *  SHIM_NODE_ENV. A record with no prototype, so a name such as `__proto__` stays a name. */
 export function watchedEnv(env: Readonly<Record<string, string>>, how: ParentWatch = parentWatchHere()): Record<string, string> {
-  if (how === "pdeathsig") return { ...env };
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const [name, value] of Object.entries(env)) {
-    if (name.startsWith(SHIM_KEPT_PREFIX)) continue;
-    out[SHIM_NODE_ENV.includes(name) ? SHIM_KEPT_PREFIX + name : name] = value;
+    const kept = how === "shim" && (SHIM_NODE_ENV.includes(name) || name.startsWith(SHIM_KEPT_PREFIX));
+    out[kept ? SHIM_KEPT_PREFIX + name : name] = value;
   }
   return out;
 }
 
-/** The child's environment, from the shim's own (`env`, which watchedEnv made): each SHIM_NODE_ENV variable kept under
- *  SHIM_KEPT_PREFIX back under its own name, nothing under the prefix, and everything else as it is. */
+/** The child's environment, from the shim's own (`env`, which watchedEnv made): one SHIM_KEPT_PREFIX taken off every name
+ *  that starts with it, and every other name as it is. A record with no prototype, as watchedEnv's. */
 export function shimChildEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const [name, value] of Object.entries(env)) {
-    if (value === undefined || name.startsWith(SHIM_KEPT_PREFIX)) continue;
-    out[name] = value;
-  }
-  for (const name of SHIM_NODE_ENV) {
-    const kept = env[SHIM_KEPT_PREFIX + name];
-    if (kept !== undefined) out[name] = kept;
+    if (value === undefined) continue;
+    out[name.startsWith(SHIM_KEPT_PREFIX) ? name.slice(SHIM_KEPT_PREFIX.length) : name] = value;
   }
   return out;
 }
