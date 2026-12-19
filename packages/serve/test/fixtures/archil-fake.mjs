@@ -36,6 +36,7 @@
 //   where the default makes the parents as the SDK's documentation says.
 // Every call is recorded in `calls`: { op, key | prefix | directory | mounts, ... }; every exec's materialized file keys
 // (per mount, relative to its folder) in `materialized`.
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -447,7 +448,10 @@ export class FakeArchilDisk {
     return {
       objects: page.filter((e) => e.key !== undefined).map(({ key }) => {
         const size = this.files.get(key)?.length ?? this.links.get(key)?.length ?? 0;
-        return { key, size, ...(this.files.times.has(key) ? { mtimeMs: this.files.times.get(key) } : {}) };
+        // A file's etag is its MD5, as S3 gives an object put in one request.
+        const bytes = this.files.get(key);
+        const etag = bytes === undefined ? {} : { etag: createHash("md5").update(bytes).digest("hex") };
+        return { key, size, ...(this.files.times.has(key) ? { mtimeMs: this.files.times.get(key) } : {}), ...etag };
       }),
       commonPrefixes: page.filter((e) => e.prefix !== undefined).map((e) => e.prefix),
       ...(next === undefined ? {} : { next }),

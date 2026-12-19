@@ -30,7 +30,7 @@
 // key_set_by_server: they are changed where the server is started, as a tool key its launcher sets is, never saved here
 // to no effect.
 // archilRoute holds the routes' rules, so serve's dispatch only calls it and sends the answer, or the ApiError's status.
-import { type AgentDisk, agentDiskOf, agentDiskRow, agentsOnDisk, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacementEnabled, placedDiskRegion, archilRegionsEnabled, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, sharedLaunchDiskWords, storeAgentDisk, workspaceOfDisk } from "./archil-settings.js";
+import { ARCHIL_DISK_ID, launchDiskKey, type AgentDisk, agentDiskOf, agentDiskRow, agentsOnDisk, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacementEnabled, placedDiskRegion, archilRegionsEnabled, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, sharedLaunchDiskWords, storeAgentDisk, workspaceOfDisk } from "./archil-settings.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { envValue, type KeyEnv, type KeyMeta, keyMetaOf } from "./key-meta.js";
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretName } from "./secret-writes.js";
@@ -38,7 +38,10 @@ import { type LaunchDisk, readLaunchBody } from "./run-launch.js";
 import { putSealedKey, removeSealedKey } from "./server-keys.js";
 import { clearLastStart } from "./workspace/provider-last-start.js";
 import type { RunState, Store } from "./store/index.js";
-import { unknownFields } from "./validate.js";
+import { ID, unknownFields } from "./validate.js";
+import { externalKey } from "./agents-store.js";
+import { uuidv7 } from "./ids.js";
+import { copyAgentFolder, type CopiedFile, type NotCopied, readOnly, reserveImportAgent } from "./workspace/disk-import.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
 import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
 import { deleteDisk, getDisk, listOneDisk } from "./workspace/archil-disks.js";
@@ -68,6 +71,7 @@ registerNotSecretWrite("deleteWorkspaceArchil", "Turning Archil off keeps its ke
 registerNotSecretWrite("testWorkspaceArchil", "A connection test reads the saved key and writes none.");
 registerNotSecretWrite("writeWorkspaceDiskFile", "A file people write on the workspace's disk (desk/, agents/<agent>/) is no secret, and the disk keeps no token.");
 registerNotSecretWrite("deleteWorkspaceDiskFile", "A file people delete on the workspace's disk (desk/, agents/<agent>/) is no secret, and the disk keeps no token.");
+registerNotSecretWrite("importWorkspaceDiskFolder", "An import copies an agent's files between disks and reads the saved key: no secret is written.");
 registerNotSecretWrite("ensureWorkspaceDisk", "Making the workspace's disk reads the saved key and writes none: the disk keeps no token.");
 
 /** The account key as its one SecretMeta: named "workspace:archil", set by ARCHIL_API_KEY or its sealed row. */
@@ -459,7 +463,59 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     return { ...(await workspaceDiskView(workspace, agents)), made: ensured.made, created: ensured.created };
   }
 
-  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles };
+  /** Agent `from_agent_id`'s folder on disk `from_disk` copied onto the request's workspace's own disk, into the folder
+   *  of the workspace's agent with external reference `external` (workspace/disk-import.ts). Only a request in a
+   *  workspace, and only from a disk that is no workspace's own and no other workspace's launch disk, of an agent in no
+   *  workspace or this one, one of whose runs named that disk: so a workspace copies only an agent's own folder from a
+   *  disk its runs used. The disk read from is opened read only. */
+  async function importAgentFolder(workspace: string | null, body: unknown): Promise<{ agent_id: string; disk_id: string; files: CopiedFile[]; not_copied: NotCopied[] }> {
+    if (workspace === null) throw new ApiError("forbidden", "An import copies into a workspace's disk: send it in a workspace (AgentRun-Workspace).");
+    const given = (typeof body === "object" && body !== null && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
+    const issues: InputIssue[] = unknownFields(given, BODY_FIELDS.importWorkspaceDiskFolder);
+    const { from_disk: fromDisk, from_agent_id: fromAgent, from_region: fromRegion, external } = given;
+    const ref = external as Record<string, unknown> | undefined;
+    if (typeof fromDisk !== "string" || !ARCHIL_DISK_ID.test(fromDisk)) issues.push({ field: "from_disk", reason: "invalid", message: "an Archil disk id, dsk-<16 hex digits>" });
+    if (fromRegion !== undefined && (typeof fromRegion !== "string" || !Object.hasOwn(ARCHIL_S3_URLS, fromRegion))) issues.push({ field: "from_region", reason: "invalid", message: `one of ${Object.keys(ARCHIL_S3_URLS).join(", ")}` });
+    if (typeof fromAgent !== "string" || !ID.test(fromAgent)) issues.push({ field: "from_agent_id", reason: "invalid", message: "an agent id of this server" });
+    if (typeof ref !== "object" || ref === null || !["source", "kind", "id"].every((field) => typeof ref[field] === "string" && ref[field] !== "") || /:/.test(`${ref.source}${ref.kind}`)) {
+      issues.push({ field: "external", reason: "invalid", message: "{ source, kind, id }: the reference of the workspace's agent the folder is copied to" });
+    }
+    if (issues.length) throw invalid(issues);
+    const fromDiskId = fromDisk as string;
+    const fromAgentId = fromAgent as string;
+    const refKey = externalKey(ref as { source: string; kind: string; id: string });
+    const settings = await loadArchilSettings(store, env);
+    if (settings === undefined) throw new ApiError("precondition_failed", `An import is onto a workspace's Archil disk, and ${OFF}`);
+    const target = await workspaceDiskOf(store, workspace, settings.region, archilPlacementEnabled(env));
+    if (target === undefined || target.pending) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk.");
+    if (fromDiskId === target.diskId) throw new ApiError("bad_request", "from_disk is this workspace's own disk: there is nothing to copy.");
+    const refuse = (why: string): never => { throw new ApiError("forbidden", `${fromAgentId}'s folder on ${fromDiskId} can't be imported here: ${why}.`); };
+    if (await workspaceOfDisk(store, fromDiskId) !== undefined) refuse("the disk is a workspace's own disk");
+    const launch = await store.settings.get(launchDiskKey(fromDiskId)) as { workspace?: unknown; shared?: unknown } | null | undefined;
+    if (launch && (launch.shared === true || (launch.workspace !== undefined && launch.workspace !== workspace))) refuse("the disk is held by another workspace");
+    if (await store.agents.get(fromAgentId) === undefined) refuse("no such agent");
+    const agentWorkspace = await store.agents.workspace(fromAgentId);
+    if (agentWorkspace !== null && agentWorkspace !== workspace) refuse("the agent is another workspace's");
+    if ((await store.runs.list({ agentId: fromAgentId, disk: fromDiskId, purged: true, limit: 1 })).length === 0) refuse("no run of the agent used that disk");
+    const mapped = await store.agents.byExternal(refKey);
+    if (mapped && (await store.agents.workspace(mapped.id)) !== workspace) throw new ApiError("not_found", "no agent for this external reference");
+    const agentId = mapped?.id ?? await reserveImportAgent(store.settings, refKey, workspace, uuidv7());
+    if (agentId === undefined) throw new ApiError("not_found", "no agent for this external reference");
+    const make = options.control?.makeDisk ?? archilDisk;
+    const sourceRegion = (fromRegion as string | undefined) ?? settings.region;
+    const sourceAccount = await accountFor(settings, sourceRegion, "The disk to import from can't be read");
+    const targetAccount = await accountFor(settings, target.region, "The workspace's Archil disk can't be written");
+    const from = readOnly(make({ disk: fromDiskId, region: sourceRegion, s3BaseUrl: sourceAccount.s3Url, key: sourceAccount.control.key }));
+    const to = make({ disk: target.diskId, region: target.region, s3BaseUrl: targetAccount.s3Url, key: targetAccount.control.key });
+    try {
+      return { agent_id: agentId, disk_id: target.diskId, ...(await copyAgentFolder(from, fromAgentId, to, agentId)) };
+    } catch (error) {
+      const words = describe(error).split(sourceAccount.control.key()).join("[the key]").split(targetAccount.control.key()).join("[the key]");
+      throw new ApiError("upstream_failed", `The import did not finish (what was written is kept; import again): ${words}`);
+    }
+  }
+
+  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles, importAgentFolder };
 }
 
 export type ArchilRoutes = ReturnType<typeof createArchilRoutes>;
