@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse } from "smol-toml";
+import { IMAGE_ENV_FILE } from "@parcha/agentrun-computer";
 import { git, gitHttp, pullRepo } from "./fixtures/git-http.mjs";
 
 const { startPaneMcp, PANE_MCP_NAME, PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
@@ -95,41 +96,140 @@ test("an image's upper-case name is dropped when the box holds a lower or mixed 
   for (const other of ["zz_x", "Zz_x"]) assert.deepEqual(imageEnvNames("ZZ_X=a1\n", { ZZ_X: "a1", [other]: "platval" }), [], other);
 });
 
-test("the relay logs the image names it drops as a count for each reason, never by name: a name that is a value a command was given, on every reason, never reaches the log", async (t) => {
-  // A command given these values can write each into image.env as a name (the box's user may have sudo). One for each reason.
-  const secret = (prefix) => `${prefix}${randomBytes(18).toString("hex")}`;
-  const byReason = {
-    "not-a-plain-name": secret("sk-live-"),
-    excluded: secret("ghs_TOKEN"),
-    "box-value-differs": secret("ghs_"),
-    "other-case-in-box": secret("ghs_"),
+// The texts a box's user could put in image.env and the box's environment, each a secret-like text with a random part:
+// a name for each reason a name is dropped (and HARNESS_, the second excluded), a name kept, a name only the box holds, and
+// every value. A text shows in a sink when any 8 characters of its random part do, in any case.
+function imageEnvTexts() {
+  const parts = [];
+  const make = (label, prefix) => {
+    const part = randomBytes(12).toString("hex");
+    parts.push({ label, part });
+    return `${prefix}${part}`;
   };
-  assert.deepEqual(Object.keys(byReason), [...DROP_REASONS], "a name for each reason");
-  const values = Object.values(byReason);
-  const file = values.map((name) => `${name}=x\n`).join("");
-  const other = byReason["other-case-in-box"];
-  // The box holds each value as a granted key's, the declared names that pass the value check, and another case of one.
-  const box = { ...Object.fromEntries(values.map((value, i) => [`GRANTED_${i}`, value])), [byReason["not-a-plain-name"]]: "x", [byReason.excluded]: "x", [other]: "x", [other.toUpperCase()]: "y" };
-  const b64 = (text) => Buffer.from(text).toString("base64");
+  const s = {
+    plain: make("not-a-plain-name", "sk-live-"),
+    token: make("excluded *TOKEN*", "ghs_TOKEN"),
+    harness: make("excluded HARNESS_", "HARNESS_"),
+    differs: make("box-value-differs", "ghs_"),
+    cased: make("other-case-in-box", "ghs_"),
+    kept: make("kept name", "ghk_"),
+    boxOnly: make("box-only name", "BOXONLY_"),
+    vPlain: make("declared value, not-a-plain-name", ""),
+    vToken: make("declared value, excluded", ""),
+    vDiffers: make("declared value, box-value-differs", ""),
+    vBoxDiffers: make("box value, box-value-differs", ""),
+    vCased: make("declared value, other-case-in-box", ""),
+    vBoxCased: make("box value of the other case", ""),
+    vKept: make("kept value", ""),
+    vBoxOnly: make("box-only value", ""),
+  };
+  const declared = [[s.plain, s.vPlain], [s.token, s.vToken], [s.harness, s.vToken], [s.differs, s.vDiffers], [s.cased, s.vCased], [s.kept, s.vKept]].map(([name, value]) => `${name}=${value}\n`).join("");
+  const names = [s.plain, s.token, s.harness, s.differs, s.cased, s.kept, s.boxOnly];
+  // The box holds each name as a granted key's value too: a name in image.env may be a value a command was given.
+  const box = { PATH: "/usr/bin:/bin", ...Object.fromEntries(names.map((name, i) => [`GRANTED_${i}`, name])), [s.plain]: s.vPlain, [s.token]: s.vToken, [s.harness]: s.vToken, [s.differs]: s.vBoxDiffers, [s.cased]: s.vCased, [s.cased.toUpperCase()]: s.vBoxCased, [s.kept]: s.vKept, [s.boxOnly]: s.vBoxOnly };
+  return { s, parts, declared, box };
+}
+
+function shown(text, parts) {
+  const low = text.toLowerCase();
+  return parts.filter(({ part }) => {
+    for (let i = 0; i + 8 <= part.length; i++) if (low.includes(part.slice(i, i + 8).toLowerCase())) return true;
+    return false;
+  }).map(({ label }) => label);
+}
+
+const b64 = (text) => Buffer.from(text).toString("base64");
+const envOutput = (box) => b64(Object.entries(box).map(([name, value]) => `${name}=${value}\0`).join(""));
+const readAnswer = (declared) => ({ ok: true, value: { data: b64(declared), eof: true, size: Buffer.byteLength(declared) } });
+const envAnswer = (box, more = {}) => ({ ok: true, value: { exitCode: 0, stdout: envOutput(box), truncated: false, ...more } });
+// A call the computer never answers until it is given up.
+const unanswered = (options) => new Promise((resolve) => options?.signal?.addEventListener("abort", () => resolve({ ok: false, error: { message: "aborted" } })));
+
+/** One relay connection over a fake computer (`answer(method, params, options)` answers a call, or leaves it to the
+ *  default), Codex's initialize and one process/start sent. Returns how it went ("start": exec-server started; "closed":
+ *  the connection closed first), the relay's log, what reached console and the process's stdout and stderr meanwhile, and
+ *  what was written to exec-server. */
+async function relayImageEnv(t, answer, { closeAfter } = {}) {
+  const lines = [];
+  const printed = [];
+  const own = { log: console.log, warn: console.warn, error: console.error, info: console.info, debug: console.debug, out: process.stdout.write, err: process.stderr.write };
+  const consoles = ["log", "warn", "error", "info", "debug"];
+  for (const k of consoles) console[k] = (...args) => void printed.push(args.map(String).join(" "));
+  process.stdout.write = function (chunk, ...rest) { printed.push(String(chunk)); return own.out.call(this, chunk, ...rest); };
+  process.stderr.write = function (chunk, ...rest) { printed.push(String(chunk)); return own.err.call(this, chunk, ...rest); };
+  const restore = () => { for (const k of consoles) console[k] = own[k]; process.stdout.write = own.out; process.stderr.write = own.err; };
+  t.after(restore);
+  const written = [];
   const started = Promise.withResolvers();
+  const closed = Promise.withResolvers();
   const client = {
-    async call(method) {
-      if (method === "files.read") return { ok: true, value: { data: b64(file), eof: true, size: Buffer.byteLength(file) } };
-      if (method === "exec.run") return { ok: true, value: { exitCode: 0, stdout: b64(Object.entries(box).map(([name, value]) => `${name}=${value}\0`).join("")), truncated: false } };
-      if (method === "process.start") return started.resolve(), { ok: true, value: { id: "p1" } };
-      if (method === "process.read") return { ok: true, value: { data: "", nextOffset: 0, exited: true } };
+    async call(method, params, options) {
+      const answered = await answer(method, params, options);
+      if (answered !== undefined) return answered;
+      if (method === "process.start") return started.resolve("start"), { ok: true, value: { id: "p1" } };
+      if (method === "process.write") return written.push(Buffer.from(params.data, "base64").toString()), { ok: true, value: {} };
+      if (method === "process.read") return unanswered(options);
       return { ok: true, value: {} };
     },
   };
-  const ws = Object.assign(new EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, send() {}, close() { this.readyState = 3; this.emit("close"); } });
+  const ws = Object.assign(new EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, send() {}, close() { if (this.readyState === 3) return; this.readyState = 3; this.emit("close"); closed.resolve("closed"); } });
   t.after(() => ws.close());
-  const lines = [];
   bridgeConnection(ws, { get: async () => ({ client, codex: "/fake/codex" }) }, new Set(), { underClaim: (operation) => operation(), clock: activityClock(), log: (line) => lines.push(line) });
   ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize" })));
-  await started.promise;
-  assert.ok(lines.includes("codex-attach: dropped 4 image env names: 1 not-a-plain-name, 1 excluded, 1 box-value-differs, 1 other-case-in-box"), lines.join("\n"));
-  const logged = lines.join("\n").toLowerCase();
-  for (const [why, name] of Object.entries(byReason)) assert.ok(!logged.includes(name.slice(0, 16).toLowerCase()), `${why}: the dropped name reached the log`);
+  ws.emit("message", Buffer.from(JSON.stringify({ id: 2, method: "process/start", params: { processId: "x", argv: ["true"], env: {}, envPolicy: { inherit: "all", exclude: [], includeOnly: ["PATH"] } } })));
+  if (closeAfter) setTimeout(() => ws.close(), closeAfter);
+  const how = await Promise.race([started.promise, closed.promise, new Promise((resolve) => setTimeout(() => resolve("neither"), 5_000))]);
+  // Let the queued write, or the end, go out.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  restore();
+  return { how, lines, printed, written: written.join("") };
+}
+
+function noneShown(r, parts) {
+  assert.deepEqual(shown(r.lines.join("\n"), parts), [], `a name or value reached the relay's log:\n${r.lines.join("\n")}`);
+  assert.deepEqual(shown(r.printed.join("\n"), parts), [], "a name or value reached console, stdout or stderr");
+}
+
+test("the relay logs the image names it drops as a count for each reason, never by name: no name dropped or kept, and no value, reaches its log or the process's output, in any case or any part", async (t) => {
+  const { s, parts, declared, box } = imageEnvTexts();
+  const r = await relayImageEnv(t, async (method) => {
+    if (method === "files.read") return readAnswer(declared);
+    if (method === "exec.run") return envAnswer(box);
+  });
+  assert.equal(r.how, "start", r.lines.join("\n"));
+  assert.ok(r.written.includes(`"${s.kept}"`), "the kept name did go to exec-server, in the process/start's include_only");
+  for (const name of [s.plain, s.token, s.harness, s.differs, s.cased, s.boxOnly]) assert.equal(r.written.includes(name), false, "a name not kept went nowhere");
+  noneShown(r, parts);
+  assert.deepEqual(r.lines, ["codex-attach: dropped 5 image env names: 1 not-a-plain-name, 2 excluded, 1 box-value-differs, 1 other-case-in-box", "codex-attach: the sandbox's exec-server p1 started"], "the count line, reason keys and integers alone, and nothing else");
+  assert.deepEqual(DROP_REASONS, ["not-a-plain-name", "excluded", "box-value-differs", "other-case-in-box"]);
+});
+
+// Each way the read can fail after the box's user wrote names into image.env: none is taken, and neither a name nor a value
+// reaches a sink on the way out.
+const NOT_READ = "codex-attach: model commands get none of the image's env: the box's environment could not be read";
+const failedReads = [
+  { why: "exec.run refused", exec: () => ({ ok: false, error: { kind: "internal", message: "refused" } }) },
+  { why: "env exits 1, its output on stdout", exec: (box) => envAnswer(box, { exitCode: 1 }) },
+  { why: "env's output truncated", exec: (box) => envAnswer(box, { truncated: true }) },
+  { why: "env never answers, given up at the read's deadline", exec: (_box, options) => unanswered(options) },
+  { why: "exec.run throws", exec: () => { throw new Error("socket gone"); } },
+  { why: "the connection closes during the read", exec: (_box, options) => unanswered(options), closeAfter: 300, lines: ["codex-attach: the sandbox's exec-server - ends (connection closed)", NOT_READ] },
+  { why: "image.env longer than one read, its first bytes holding the names", read: (declared) => ({ ok: true, value: { data: b64(declared), eof: false, size: 400 * 1024 } }), lines: [`codex-attach: model commands get none of the image's env: ${IMAGE_ENV_FILE} is longer than ${IMAGE_ENV_MAX_BYTES} bytes`, "codex-attach: the sandbox's exec-server p1 started"] },
+];
+test("when the image's env cannot be read, the relay takes none of its names and logs a fixed line: no name or value reaches its log or the process's output, on any way the read fails", { timeout: 60_000 }, async (t) => {
+  for (const { why, read, exec, closeAfter, lines = [NOT_READ, "codex-attach: the sandbox's exec-server p1 started"] } of failedReads) {
+    await t.test(why, async (t) => {
+      const { s, parts, declared, box } = imageEnvTexts();
+      const r = await relayImageEnv(t, async (method, _params, options) => {
+        if (method === "files.read") return read ? read(declared) : readAnswer(declared);
+        if (method === "exec.run") return exec ? exec(box, options) : envAnswer(box);
+      }, { closeAfter });
+      assert.equal(r.how, closeAfter ? "closed" : "start", r.lines.join("\n"));
+      assert.equal(r.written.includes(s.kept), false, "no image name taken");
+      noneShown(r, parts);
+      assert.deepEqual(r.lines.toSorted(), lines.toSorted(), "fixed lines alone");
+    });
+  }
 });
 
 test("the relay adds the image's names to a process/start's include_only, and touches no other frame or a policy with no list", () => {

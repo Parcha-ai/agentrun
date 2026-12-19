@@ -169,7 +169,9 @@ async function relayed(t, secrets, github, boxEnv, files) {
   const run = async (command, shell, envPolicy) => {
     const processId = `proc-${++id}`;
     send(startFrame(id, processId, command, folder, shell, envPolicy));
+    // exec-server sends process/exited and process/closed in either order: wait for both before reading the exit code.
     await until((m) => m.method === "process/closed" && m.params.processId === processId, `${command}'s end`);
+    await until((m) => m.method === "process/exited" && m.params.processId === processId, `${command}'s exit`);
     const mine = frames().filter((m) => m.params?.processId === processId);
     const output = Buffer.concat(mine.filter((m) => m.method === "process/output").sort((a, b) => a.params.seq - b.params.seq).map((m) => Buffer.from(m.params.chunk, "base64"))).toString("utf8");
     return { processId, output, exitCode: mine.find((m) => m.method === "process/exited")?.params.exitCode };
