@@ -28,7 +28,7 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.mjs";
-import { AGENT_ID, againCommand, attachPath, call, dial, ENDED, githubRepo, hostedCapabilities, ID, noAgentHint, originOf, ownAgent, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, call, dial, ENDED, githubRepo, hostedCapabilities, ID, noAgentHint, originOf, ownAgent, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
@@ -399,15 +399,17 @@ export const CODEX = {
     let joined = runId !== undefined;
     // The agent the start resolved, which the exit line names so it reaches the same pane from any folder.
     let agent;
+    // The caller's own agent on cloud, which this command chose itself: a start answered with a live run on it is
+    // refused, never joined, and the exit line attaches again by the run alone (never by --agent and --pane, which a
+    // teammate's start of that pane would answer).
+    let own = false;
     if (runId === undefined) {
       // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default codex agent. On AgentRun
       // cloud, which binds no repo and scopes ids to the workspace: AGENTRUN_CODEX_AGENT, else the caller's own.
       const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
       const fallback = env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT;
       const hosted = values.agent === undefined && (repo || !env.AGENTRUN_CODEX_AGENT) ? await hostedCapabilities({ cli, target, io }) : undefined;
-      // The caller's own agent on cloud, which this command chose itself: a start answered with a live run on it is
-      // refused below, never joined.
-      const own = values.agent === undefined && hosted !== undefined && !env.AGENTRUN_CODEX_AGENT;
+      own = values.agent === undefined && hosted !== undefined && !env.AGENTRUN_CODEX_AGENT;
       agent = values.agent ?? (hosted ? env.AGENTRUN_CODEX_AGENT || (await ownAgent({ cli, target, io, name: "codex", harness: "codex", label: "Codex", capabilities: hosted })) : repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback, pane: values.pane }) : fallback);
       if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CODEX_AGENT ${agent}: not an id.`);
       const body = { input: { content: values.task ?? paneTitle("Codex", env) }, pane: "codex", ...paneNamed(values), ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
@@ -417,7 +419,7 @@ export const CODEX = {
       // Every start of the caller's own agent is a run of its own: a live one the server answered with is not attached,
       // since who started it can't be checked (neither the agents nor a run name it), and a teammate may start runs on
       // any agent of the workspace.
-      if (own && started.existing) throw cli.fail(1, `agentrun codex: the server answered with run ${started.runId}, already live on agent ${agent}, not a new run. It was not attached: who started it can't be checked. If it is yours, attach with \`agentrun codex --run ${started.runId}\`; else end it (\`agentrun runs stop ${started.runId}\`) or name another agent with --agent AGENT_ID.`);
+      if (own && started.existing) throw cli.fail(1, `agentrun codex: the server answered with run ${started.runId}, already live on agent ${agent}, not a new run. It was not attached: who started it can't be checked. If it is yours, attach with \`agentrun codex --run ${started.runId}${targetFlags(values)}\`; else end it (\`agentrun runs stop ${started.runId}${targetFlags(values)}\`) or name another agent with --agent AGENT_ID.`);
       runId = started.runId;
       joined = started.existing;
       // The agent's pane already live (of the name asked; none, its newest): this TUI joins its session, as --run does.
@@ -496,7 +498,7 @@ export const CODEX = {
     const thread = tap.thread();
     // Said before Codex drew its screen, which hid it: said again, now the TUI is gone.
     if (capLine) io.stderr.write(`${capLine}\n`);
-    const back = againCommand("agentrun codex", values, runId, agent);
+    const back = againCommand("agentrun codex", own ? { ...values, pane: undefined } : values, runId, agent);
     const again = thread ? `To reopen this conversation: ${back} resume ${thread}\n  A new one: ${back} --new` : `To attach again: ${back}`;
     io.stderr.write(`agentrun codex: run ${runId}'s session goes on. ${again}\n  To end it: agentrun runs stop ${runId}\n`);
     return code === 0 ? 0 : 1;

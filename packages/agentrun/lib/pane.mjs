@@ -127,11 +127,11 @@ export async function call(cli, target, io, method, path, value, { signal, heade
 }
 
 /** Every agent the server lists (not archived), page by page. */
-async function agentsOf(cli, target, io) {
+async function agentsOf(cli, target, io, { archived = false } = {}) {
   const all = [];
   let cursor;
   for (let pages = 0; pages < 1000; pages++) {
-    const listed = await call(cli, target, io, "GET", `/agents?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+    const listed = await call(cli, target, io, "GET", `/agents?limit=100${archived ? "&archived=true" : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
     // The server's words printable; a token refused (401, 403) exits as every command's does (4).
     if (listed.refused) throw cli.fail(refusalExit(listed.refused.status), `The agents were not listed: ${printable(listed.refused.code)}: ${printable(listed.refused.message)}`);
     all.push(...(Array.isArray(listed.answer?.agents) ? listed.answer.agents : []));
@@ -262,12 +262,20 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
   const definition = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };
   const key = `agentrun-${name}-${createHash("sha256").update(JSON.stringify(definition)).digest("hex").slice(0, 32)}`;
   let taken = false;
+  let archivedRead = false;
   for (const until = Date.now() + IN_FLIGHT_BUDGET_MS; ; ) {
     const agents = await agentsOf(cli, target, io);
     const listed = ownAgentOf(agents, own, name, harness, definition.instructions);
     if (listed) {
       io.stderr.write(`${say}: agent ${listed}, your own\n`);
       return listed;
+    }
+    // The caller's agent archived (the list leaves it out): its id is held, and a create under the key would answer it
+    // again. Said, with how to have it back, before anything is made.
+    if (!archivedRead) {
+      archivedRead = true;
+      const archived = ownCandidates(await agentsOf(cli, target, io, { archived: true }), own, name, harness)[0];
+      if (archived) throw cli.fail(1, `${say}: your ${label} agent ${printable(archived)} is archived. Unarchive it with \`agentrun agents unarchive ${printable(archived)}\`, or name another with --agent AGENT_ID.`);
     }
     const made = await call(cli, target, io, "POST", "/agents", { definition }, { headers: { "Idempotency-Key": key } });
     const id = made.answer?.agent_id;
