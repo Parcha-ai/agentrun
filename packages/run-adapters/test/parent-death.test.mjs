@@ -170,7 +170,7 @@ for (const how of ['pdeathsig', 'shim']) {
     const dir = mkdtempSync(join(tmpdir(), 'parent-check-confine-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const ran = join(dir, 'ran');
-    const watched = parentWatched({ command: process.execPath, args: ['-e', 'require("node:fs").writeFileSync(process.argv[1], "")', ran] }, how);
+    const watched = parentWatched({ command: process.execPath, args: ['-e', 'require("node:fs").writeFileSync(process.argv.at(-1), "")', ran] }, how);
     const under = (script) => spawnSync('/bin/sh', ['-c', script, 'sh', watched.command, ...watched.args], { stdio: 'ignore', timeout: 10_000 });
     assert.equal(under('exec "$@"').status, 0, 'in place: the child ran and exited 0');
     assert.ok(existsSync(ran), 'in place: the child ran its command');
