@@ -1,6 +1,6 @@
 import { raiseTurn } from "./turn-raise.js";
 import { PHONE_IN_USE } from "./computer-capacity.js";
-import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
+import { harnessAttach, paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { attachUpgradeRoutes } from "./routes/attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { paneNameIssues, panesPerAgentOf } from "./pane-names.js";
@@ -182,7 +182,7 @@ import { keptRunUsage, purgedRunUsage, servedLiveUsage, servedRunUsage } from ".
 import { KeptAnswers } from "./kept-answers.js";
 import { createIdempotency, type Kept, replayed } from "./idempotency.js";
 import { learningViews } from "./run-learning-served.js";
-import { cutHanded, launchValuesOf, WITHHELD_MESSAGE } from "./handed-values.js";
+import { cutHeldOver } from "./message-guards.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
 import { mediaLaunch, readLaunchBody, type StartCheck } from "./run-launch.js";
@@ -2746,10 +2746,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  a message (sendMessage, and a trigger's message_run) and an approval's note (answerApproval). A seal that doesn't
    *  open here refuses the words (409 not_continuable, reason withheld, WITHHELD_MESSAGE) and nothing is written: unread
    *  values can't be cut. */
-  async function cutHeld(runId: string, text: string, handed: readonly string[] = []): Promise<string> {
-    const held = launchValuesOf(sealKey, runId, (await store.runs.launch(runId)).sealed);
-    if (held === "unreadable") throw new ApiError("not_continuable", WITHHELD_MESSAGE, { details: { reason: "withheld" } });
-    return cutHanded(text, [...handed, ...held]);
+  function cutHeld(runId: string, text: string, handed: readonly string[] = []): Promise<string> {
+    return cutHeldOver(store, sealKey, runId, text, handed);
   }
   const triggerDeps: TriggerTargetDeps = {
     ...(options.beforeSubmit ? { beforeSubmit: options.beforeSubmit } : {}),
@@ -5295,6 +5293,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     workspaceRequired,
     canNameWorkspace: (req) => options.apiOnly === true && byServerToken(req),
     pane: (runId, cli, signal) => paneAttach(store, sealKey, runId, cli, { signal }),
+    harnessRun: (runId, cli) => harnessAttach(store, runId, cli),
+    panes: () => process.env[CODEX_TUI_FLAG] === "1",
+    harnessOff: async (cli) => harnessRefusal(await harnessesAllowed(), paneHarnessOf(cli)),
     runOver: (runId) => runOver(store, runId),
     proxy: (req, socket, head, handover, runId, piped) => proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), piped),
   });

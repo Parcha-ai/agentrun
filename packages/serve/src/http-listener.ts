@@ -4,7 +4,7 @@ import { ATTACH_PATH } from "@parcha/agentrun-computer";
 import { attachRoute } from "./agent-attach.js";
 import { answerOf, clientGone, logged } from "./agents.js";
 import { apiOnlyRefusal, servedApiOnly, servedScoped } from "./api-only.js";
-import { CODEX_TUI_FLAG } from "./attach-clis.js";
+import { CODEX_CLI, CODEX_TUI_FLAG } from "./attach-clis.js";
 import type { LiveFamily } from "./browser-live.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { ApiError } from "./errors.js";
@@ -179,8 +179,10 @@ export function httpListener(deps: ListenerDeps) {
     if (deps.shareHost) return deny("404 Not Found");
     // The owner attaches to a live Codex session. The runner hands it over in the store, its token sealed.
     // The socket ends with the session's claim.
+    // Codex's attach is a Codex-harness run's own session too (runner/codex-run-front.ts), which needs no experiment: its
+    // route is always there, and a run that takes no client is answered 404 by it.
     const agentAttach = attachRoute(raw);
-    if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
+    if (agentAttach && (process.env[CODEX_TUI_FLAG] === "1" || agentAttach[2] === CODEX_CLI)) {
       return upgrades.paneUpgrade(req, socket, head, raw, agentAttach, deny);
     }
     // The attach handler checks the pairing against the API server's reservations.

@@ -49,6 +49,12 @@ const forbidden = denied("403 Forbidden");
 const bare = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 0\r\n\r\n";
 const detailed = "HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nx-first: A\r\nx-second: B\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 5\r\n\r\nCafé";
 
+/** Until the route has asked for the pane: past its checks, which read the store and the harnesses offered. */
+async function asked(check) {
+  for (let i = 0; i < 400 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(check(), "the route never asked for the pane");
+}
+
 function attempt(upgrade, url, headers = {}) {
   const req = { url, headers: { host: "127.0.0.1", ...headers } };
   const finished = Promise.withResolvers();
@@ -128,11 +134,12 @@ async function setup(t, shareHost = false) {
   return { server, scoped, dial, trace, pending, listeners };
 }
 
-test("host, flag, id, token and workspace guards precede pane lookup", { timeout: 30_000 }, async (t) => {
+test("host, id, token and workspace guards precede pane lookup; Codex's route needs no experiment flag", { timeout: 30_000 }, async (t) => {
   const { scoped, dial, trace } = await setup(t);
   assert.deepEqual(dial(pane, { host: "other.example" }).output, [forbidden]);
+  // A Codex-harness run's own session takes the TUI with no experiment: the route is served, its guards first.
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "0";
-  assert.deepEqual(dial().output, [absent]);
+  assert.deepEqual(dial(pane, { authorization: undefined }).output, [denied("401 Unauthorized")]);
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
   assert.deepEqual(dial("/v2/runs/bad%/attach/codex", { authorization: undefined }).output, [absent]);
   assert.deepEqual(dial(pane, { authorization: undefined }).output, [denied("401 Unauthorized")]);
@@ -142,7 +149,7 @@ test("host, flag, id, token and workspace guards precede pane lookup", { timeout
   await missing.finished; // A valid workspace now checks the run's membership in the store.
   assert.deepEqual(missing.output, [forbidden]);
   assert.deepEqual(dial("/v2/runs/desk/browser/live/v/fixture/ws").output, [absent]);
-  assert.deepEqual(trace, ["agent_attach"]);
+  assert.deepEqual(trace, ["agent_attach", "agent_attach"]);
 });
 
 test("a share host refuses both upgrades before dispatch", async (t) => {
@@ -156,6 +163,7 @@ test("a pane is watched before piping and a missing handover is a 404", async (t
   const { dial, pending, trace } = await setup(t);
   const first = dial(pane + "?view=small");
   const second = dial();
+  await asked(() => trace.length === 2);
   assert.deepEqual(trace, [["desk", "codex"], ["desk", "codex"]]);
   pending[0].resolve(handover);
   pending[1].resolve(undefined);
@@ -170,6 +178,7 @@ test("a pane is watched before piping and a missing handover is a 404", async (t
 test("end and close separately abort only their own pane wait", async (t) => {
   const { dial, pending } = await setup(t);
   const one = dial(), two = dial(), three = dial();
+  await asked(() => pending.length === 3);
   one.emit("end");
   assert.deepEqual(pending.map((p) => p.signal.aborted), [true, false, false]);
   two.emit("close");
@@ -185,6 +194,7 @@ test("end and close separately abort only their own pane wait", async (t) => {
 test("shutdown aborts a wait and closing is read again when its handover arrives", async (t) => {
   const { server, dial, pending, trace } = await setup(t);
   const socket = dial();
+  await asked(() => pending.length === 1);
   await server.stop();
   assert.equal(pending[0].signal.aborted, true);
   pending[0].resolve(handover);
@@ -198,6 +208,7 @@ test("only failure before piping can write an HTTP status", async (t) => {
   const { dial, pending } = await setup(t);
   const before = dial(pane, { fail: "before" });
   const after = dial(pane, { fail: "after" });
+  await asked(() => pending.length === 2);
   for (const gate of pending) gate.resolve(handover);
   await Promise.all(pending.map((gate) => gate.promise));
   assert.deepEqual(before.output, [denied("500 Internal Server Error")]);

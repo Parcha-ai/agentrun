@@ -57,7 +57,7 @@ export function createTurnMessages(live: {
    *  order they came: each is sent as a turn of its own once the turn in flight ends, its row taken once the session holds
    *  it (sendAfterTurn) (#2174: refused here, a message the API had accepted was lost). Kept across a pass's restart; a row still here
    *  when the claim ends is untaken, so the run's next claim takes it again, or the run's end refuses it in the end's words. */
-  const afterTurn: { commandId: number; text: string; requestId: string; origin?: MessageOrigin }[] = [];
+  const afterTurn: { commandId: number; text: string; requestId: string; sendId?: string; origin?: MessageOrigin }[] = [];
 
   /** The request ids of the messages placed as steers into a turn in flight (a harness that steers: pi), in order. pi
    *  answers one in the turn it steered, or, placed as that turn answered, in a run of its own right after it: the turn's
@@ -182,7 +182,8 @@ export function createTurnMessages(live: {
         : writesEntry(KINDS.message, (data) => data.role === "person" && data.text === next.text);
     const taken = theGate.expect(match, { take: [next.commandId] });
     taken.catch(() => undefined);
-    await live.session!.send(next.text, { id: next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
+    // A client's message (sendId, adapter-loop.ts clientIdOf) goes under the client's id, which its turn/start waits on.
+    await live.session!.send(next.text, { id: next.sendId ?? next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
     await live.specNow?.hooks?.afterMessageSent?.();
     await live.cliRecord?.message(next.text, next.origin);
     return live.session!.turnEnd();

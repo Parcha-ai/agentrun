@@ -1,0 +1,6 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun
+kind: feature
+---
+`agentrun codex` now starts a regular run of the agent on Codex's harness, with no pane, and attaches your Codex TUI to that run's session through `GET /v2/runs/{run_id}/attach/codex`. Each start is a new run; `--run RUN_ID` attaches to a run still going. The run's input is `--task`, else none: a run started with none waits up to 120 s for the TUI's first message. While a client is attached the run holds between turns and takes each message as its next turn. There is no cap on the hold while a client is attached; a client silent for 60 s, or one that leaves more than 8 MiB unread, is dropped. It ends 30 s after the last client leaves, and a message from the console or `agentrun runs message` continues it. The attach route serves Codex-harness runs without `AGENTRUN_EXPERIMENTAL_CODEX_TUI`, with the checks of a message to the run, and a client's turn passes a message's guards. An open attach closes within 2 s once its caller's key is revoked. With panes off, the route no longer attaches to a pane run.
+- `agentrun codex` no longer takes `--pane` or `--new` (a new conversation is a new run), and its run's input is no longer a "Codex · repo" title.

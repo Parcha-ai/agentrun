@@ -178,6 +178,12 @@ export interface Held {
   /** A browser session's viewer handed over, and taken back (browser-live.ts). */
   liveViewerPut(handover: ViewerPublication): Promise<boolean>;
   liveViewerDrop(receipt: ViewerReceipt): Promise<void>;
+  /** The claim's Codex session's front handed over for the attach route (codex-run-front.ts), and taken back: its token
+   *  alone, on the listener its runner made and handed the process. */
+  codexAttachPut(token: string): Promise<boolean>;
+  codexAttachDrop(): Promise<void>;
+  /** A client's turn on the claim's Codex session: the run's next message, as a console's (codex-run-front.ts attachMessage). */
+  codexAttachMessage(text: string, id: string): Promise<void>;
   /** A change of the claim's computer's hold, committed to the run's journal here: signalled on the runner, whose live
    *  view of the computer tells its open viewer (computer-journal.ts heardComputerHold). */
   computerHold(change: ComputerHoldChange): Promise<void>;

@@ -1,0 +1,250 @@
+// The Codex TUI on a Codex-harness run (docs/codex-attach.md): a client of the run's own session. The session's hub
+// (@parcha/agentrun-harness-codex attach.ts) speaks app-server's protocol to each client and keeps app-server to the
+// harness; this is its door on the runner: a WebSocket behind a token minted for the session (32 random bytes), handed
+// over sealed under the run's claim (store.agentAttaches) as a pane's is. The server's attach route
+// (GET /v2/runs/{id}/attach/codex) checks the person and proxies their socket here with the session's token in place of
+// their bearer (agent-attach.ts): the person never holds the token, and the session never sees the person's key.
+//
+// A client's turn is the run's next message, written through the console's own door (attachMessage), and the run holds
+// between turns for as long as a client is attached, as a Codex TUI left open on one's own machine keeps its session: no
+// cap while a live terminal is there. "Live" is checked: each client is pinged every ATTACH_HEARTBEAT_MS and dropped
+// once nothing is heard from it for ATTACH_IDLE_MS (spec/computer/attach.md, Liveness), so a laptop closed mid-session
+// lets go, and so is one that never reads what it is sent (past ATTACH_SEND_MAX unsent). With no client the run holds only ATTACH_HOLD_GRACE_MS past the last one (a TUI that reconnects finds the same
+// session) or, started with no input, ATTACH_FIRST_MS for its first: with nobody there, nobody pays for a box.
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS } from "@parcha/agentrun-computer";
+import { WebSocket, WebSocketServer } from "ws";
+import type { Store } from "../store/store.js";
+import { endClients, SESSION_GONE, type SessionEnd } from "./codex-front.js";
+
+type RpcMessage = Record<string, unknown>;
+
+/** The session's side, as the Codex adapter gives it with `attach` on (CodexAttachHub.join). */
+export interface AttachableSession {
+  attach(client: { send(message: RpcMessage): void }, door: AttachDoor): { receive(message: RpcMessage): void; close(): void };
+}
+
+/** The run's ways in for a client: its message (the run's next turn, under the client's id) and its stop of the turn. */
+export interface AttachDoor {
+  submit(text: string, id: string): Promise<void>;
+  interrupt(): Promise<void>;
+}
+
+/** Whether `session` takes clients (an adapter made with `attach`). */
+export const attachable = (session: unknown): session is AttachableSession => typeof (session as { attach?: unknown } | null)?.attach === "function";
+
+/** How long the run holds between turns after its last client left: a TUI that reconnects finds the same session. */
+export const ATTACH_HOLD_GRACE_MS = 30_000;
+/** How long a run started with no input waits for its first client (`agentrun codex`: the run, then its TUI). */
+export const ATTACH_FIRST_MS = 120_000;
+
+/** The front: its port and token, and the hold it gives the run's loop (AdapterRunSpec.attached). */
+export interface RunFront {
+  readonly port: number;
+  readonly token: string;
+  /** Whether the run holds between turns: a client attached, the last left under the grace ago, or (`firstMs`) none yet
+   *  under that long since the front opened; and, only when a caller named an idle bound (`idleMs`), a turn under it ago. */
+  held(now?: number): boolean;
+  /** A turn: a named idle bound counts from now. */
+  used(now?: number): void;
+  close(end?: SessionEnd): Promise<void>;
+}
+
+export interface RunFrontOptions {
+  readonly session: AttachableSession;
+  readonly door: AttachDoor;
+  /** Where it listens: a listening socket its runner made and handed this process (`fd`), else `bind` on a port the
+   *  system picks. */
+  readonly listen: { readonly fd: number } | { readonly bind: string };
+  /** The run's redactor, applied to every message a client is sent. */
+  readonly redact: (text: string) => string;
+  /** A run started with no input: held this long for its first client. */
+  readonly firstMs?: number;
+  readonly graceMs?: number;
+  /** None by default: a caller (a test) that names one ends the hold that long after a turn, clients attached or not. */
+  readonly idleMs?: number;
+  /** A client's liveness (a test's): pinged every `heartbeatMs`, dropped after `silentMs` with nothing heard, or with
+   *  more than `sendMax` bytes sent it still unsent. */
+  readonly liveness?: { readonly heartbeatMs: number; readonly silentMs: number; readonly sendMax?: number };
+  readonly log?: (line: string) => void;
+}
+
+/** The variable that tells a run's own process which descriptor holds its front's listening socket: its runner made the
+ *  socket and handed it down at the process's start (run-child-host.ts), so the hand-over names an address it chose. */
+export const ATTACH_FD_ENV = "AGENTRUN_CODEX_ATTACH_FD";
+
+/** The descriptor `env` names (ATTACH_FD_ENV), in a run's own process; else undefined. */
+export function handedAttachFd(env: NodeJS.ProcessEnv): number | undefined {
+  const said = env[ATTACH_FD_ENV];
+  return said !== undefined && /^[1-9]\d{0,3}$/.test(said) ? Number(said) : undefined;
+}
+
+/** The most a client may leave unread of what it is sent (bytes the front still holds for it) before it is dropped: a
+ *  client that writes but never reads is no live terminal, and what it is sent would otherwise grow without a bound. */
+export const ATTACH_SEND_MAX = 8 << 20;
+
+const digest = (text: string) => createHash("sha256").update(text).digest();
+
+export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
+  const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
+  const idleMs = opts.idleMs ?? Infinity;
+  const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
+  const backedUp = (ws: WebSocket) => ws.bufferedAmount > sendMax;
+  const drop = (ws: WebSocket, why: string) => (opts.log?.(`codex-run-front: a client ${why} was dropped`), ws.terminate());
+  /** When each client was last heard from: any frame, a ping or a pong. */
+  const heard = new Map<WebSocket, number>();
+  const token = randomBytes(32).toString("base64url");
+  const expected = digest(`Bearer ${token}`);
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 << 20 });
+  const clients = new Set<WebSocket>();
+  const openedAt = Date.now();
+  let joined = false;
+  let leftAt = -Infinity;
+  let usedAt = openedAt;
+  const http = createServer((_req, res) => res.writeHead(426, { connection: "close" }).end());
+  http.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    // The session's token alone (the attach route's, put in place of the person's bearer), compared in constant time.
+    const given = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+    if (!timingSafeEqual(digest(given), expected)) {
+      opts.log?.(`codex-run-front: refused a caller ${given ? "with another bearer" : "with no bearer"} (401)`);
+      socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => join(ws));
+  });
+
+  function join(ws: WebSocket): void {
+    clients.add(ws);
+    heard.set(ws, Date.now());
+    joined = true;
+    const alive = () => void heard.set(ws, Date.now());
+    ws.on("pong", alive).on("ping", alive).on("message", alive);
+    /** The methods of this client's requests still unanswered, by id: an answer is screened by what it answers. */
+    const asked = new Map<unknown, string>();
+    const toClient = (message: RpcMessage) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      ws.send(opts.redact(JSON.stringify(message)));
+      if (backedUp(ws)) drop(ws, `that left over ${sendMax} bytes unread`);
+    };
+    const attached = opts.session.attach({ send: (message) => {
+      const screened = screenOut(message, asked);
+      if (screened) toClient(screened);
+    } }, opts.door);
+    let gone = false;
+    const leave = () => {
+      if (gone) return;
+      gone = true;
+      clients.delete(ws);
+      heard.delete(ws);
+      if (clients.size === 0) leftAt = Date.now();
+      attached.close();
+    };
+    ws.on("close", leave).on("error", () => (leave(), ws.terminate()));
+    ws.on("message", (data, binary) => {
+      let message: unknown;
+      try {
+        message = binary ? undefined : JSON.parse(String(data));
+      } catch {}
+      if (!message || typeof message !== "object" || Array.isArray(message)) return void opts.log?.("codex-run-front: a frame that is no JSON-RPC message was dropped");
+      const { id, method } = message as RpcMessage;
+      if (method === "turn/start" || method === "turn/steer") usedAt = Date.now();
+      // The session's account, servers and skills are the run's, not the client's: answered here, from nothing of its own.
+      const own = typeof method === "string" && id !== undefined && id !== null ? FRONT_ANSWERS[method] : undefined;
+      if (own) return void toClient({ id, ...own() });
+      if (typeof method === "string" && id !== undefined && id !== null) asked.set(id, method);
+      attached.receive(message as RpcMessage);
+    });
+  }
+
+  // A client gone without a close (a laptop shut, a network dropped) is dropped once nothing is heard from it: the hold is
+  // for a live terminal alone.
+  const beat = setInterval(() => {
+    for (const ws of clients) {
+      if (Date.now() - (heard.get(ws) ?? 0) >= silentMs) drop(ws, `silent for ${Math.round(silentMs / 1000)} s`);
+      else if (backedUp(ws)) drop(ws, `that left over ${sendMax} bytes unread`);
+      else if (ws.readyState === WebSocket.OPEN) ws.ping();
+    }
+  }, Math.min(heartbeatMs, silentMs));
+  beat.unref();
+  await new Promise<void>((resolve, reject) => {
+    http.once("error", (error) => (clearInterval(beat), reject(error)));
+    if ("fd" in opts.listen) http.listen({ fd: opts.listen.fd }, () => resolve());
+    else http.listen(0, opts.listen.bind, () => resolve());
+  });
+  return {
+    port: (http.address() as AddressInfo).port,
+    token,
+    held: (now = Date.now()) => now - usedAt < idleMs && (clients.size > 0 || now - leftAt < graceMs || (!joined && now - openedAt < (opts.firstMs ?? 0))),
+    used: (now = Date.now()) => void (usedAt = now),
+    close: async (end = SESSION_GONE) => {
+      clearInterval(beat);
+      await endClients(clients, end);
+      for (const ws of clients) ws.terminate();
+      wss.close();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+    },
+  };
+}
+
+/** Requests the front answers itself, never asking the session: what they would return is the session's own (its account,
+ *  its MCP servers and their state, its skills' folders on the runner). */
+const FRONT_ANSWERS: Readonly<Record<string, () => RpcMessage>> = {
+  "account/read": () => ({ result: { account: null, requiresOpenaiAuth: false } }),
+  "account/rateLimits/read": () => ({ error: { code: -32601, message: "agentrun: the run's account is not a client's to read" } }),
+  "mcpServerStatus/list": () => ({ result: { data: [], nextCursor: null } }),
+  "configRequirements/read": () => ({ result: { requirements: null } }),
+  "skills/list": () => ({ result: { data: [] } }),
+};
+
+/** What a client is told of app-server's `initialize` answer: who answers, never where its home is on the runner. */
+const INIT_KEPT = ["userAgent", "platformFamily", "platformOs"] as const;
+/** What a client is told of the session's config (`config/read`): the run's model and how it runs, never its provider's
+ *  address, its key's name, its environment, its servers or its profiles. */
+const CONFIG_KEPT = ["model", "model_reasoning_effort", "model_reasoning_summary", "model_verbosity", "approval_policy", "sandbox_mode", "personality"] as const;
+/** The notifications a client is sent: its thread's, its turns', their items', and errors. */
+const NOTICES = /^(thread|turn|item|model)\/|^error$/;
+
+const picked = (from: unknown, keys: readonly string[]): Record<string, unknown> => {
+  const source = from && typeof from === "object" && !Array.isArray(from) ? (from as Record<string, unknown>) : {};
+  return Object.fromEntries(keys.filter((key) => source[key] !== undefined).map((key) => [key, source[key]]));
+};
+
+/** A message for a client, screened: an answer to `initialize` or `config/read` cut to what a client may know, a
+ *  notification it is not sent dropped (undefined). Everything goes through the run's redactor after. */
+export function screenOut(message: RpcMessage, asked: Map<unknown, string>): RpcMessage | undefined {
+  const { id, method } = message;
+  if (typeof method === "string") return id === undefined && !NOTICES.test(method) ? undefined : message;
+  if (id === undefined) return message;
+  const of = asked.get(id);
+  asked.delete(id);
+  if (!("result" in message)) return message;
+  if (of === "initialize") return { id, result: picked(message.result, INIT_KEPT) };
+  if (of === "config/read") return { id, result: { config: picked((message.result as { config?: unknown } | undefined)?.config, CONFIG_KEPT), origins: {}, layers: null } };
+  return message;
+}
+
+/** A client's id, as the hub gives it: what the run's message is sent to the session under. */
+const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** A client's turn as the run's next message (the runner's, with the store and its seal key): the console's message
+ *  (runs-over-store.ts message), with its checks (a run paused at its cap, one cancelled or archived) and its one row,
+ *  under the client's id. A message the run takes as something else (the decline of an approval it waits on) is no turn
+ *  of the client's: refused to it, in words. */
+export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>): Promise<void> {
+  // The server's own modules, loaded where this runs (the runner), never in a run's own process.
+  const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js")]);
+  if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a turn needs some text");
+  if (text.length > MAX_MESSAGE) throw new Error(`agentrun: a message is at most ${MAX_MESSAGE} characters`);
+  if (typeof id !== "string" || !CLIENT_ID.test(id)) throw new Error("agentrun: a turn's id is not a client's");
+  const moment = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
+  if (!moment) throw new Error("agentrun: the run is gone");
+  // A console message's guards (message-guards.ts): its harness offered, in its agent's delete turn, cut of what the run
+  // holds read there. A client's turn hands no secret of its own (a message's mcp_auth, model_key or keys), so none is cut.
+  const guards = runnerMessageGuards(store, sealKey, refuseHarness);
+  await guards.refuseHarness(moment.harness ?? DEFAULT_HARNESS);
+  const sent = await guards.runWrite(moment.agentId, runId, async () => message(store, moment, await guards.cutHeld(runId, text), { requestId: id }));
+  if (sent.messageId !== id) throw new Error("agentrun: the message declined the call the run waits on; no turn of its own starts. Read the thread for what ran.");
+}
