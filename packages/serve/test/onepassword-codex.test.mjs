@@ -389,7 +389,8 @@ test("an image's env declaring a name the platform sets with another value (ZZ_P
   assert.equal(got.APP_MODE, "eval", "the control: a matching value arrives");
   assert.equal("ZZ_PLATFORM_SECRET" in got, false, "the platform's value of a name the image declares");
   assert.equal(ran.output.includes("platval") || ran.output.includes("imgval"), false);
-  assert.ok(codex.lines.some((line) => line.includes('"ZZ_PLATFORM_SECRET"') && line.includes("not the one the image declares")), "told by name");
+  assert.ok(codex.lines.includes("codex-attach: dropped 1 image env name: 1 box-value-differs"), "told by count");
+  assert.equal(codex.lines.join("\n").includes("ZZ_PLATFORM_SECRET"), false, "never by name");
   assert.equal(codex.lines.join("\n").includes("platval") || codex.lines.join("\n").includes("imgval"), false, "never by value");
 });
 
@@ -403,7 +404,8 @@ test("an image's env naming a glob (*, *TOKEN*) or a credential's name (FOO_TOKE
   assert.equal(ran.exitCode, 0, ran.output);
   noneOf({ ...held, FOO_TOKEN: image.FOO_TOKEN }, ran.output, "a name the image declares");
   assert.deepEqual(codex.forwarded().filter((m) => m.method === "process/start").at(-1).params.envPolicy.includeOnly, [...PANE_COMMAND_ENV], "no name of the image's was added");
-  for (const name of ["*", "*TOKEN*"]) assert.ok(codex.lines.some((line) => line.includes(JSON.stringify(name)) && line.includes("not a plain variable name")), `${name}, told by name`);
+  assert.ok(codex.lines.includes("codex-attach: dropped 4 image env names: 2 not-a-plain-name, 2 excluded"), `told by count: ${codex.lines.join("\n")}`);
+  for (const name of ["*TOKEN*", "FOO_TOKEN", PANE_MODEL_KEY_ENV]) assert.equal(codex.lines.join("\n").includes(name), false, `${name}, never by name`);
 });
 
 test("the exclude is a second guard: a list widened by a *TOKEN* name (FOO_TOKEN) still keeps it from a Codex pane model command", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {

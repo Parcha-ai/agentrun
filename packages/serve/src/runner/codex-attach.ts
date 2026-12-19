@@ -516,30 +516,36 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
  *  room for their names. */
 export const IMAGE_ENV_MAX_BYTES = 320 * 1024;
 
+/** Why imageEnvNames drops a name: not a plain variable name; a name an exclude pattern or the session's key name
+ *  matches; the box holds another value under it; the box holds another case of it the image does not declare with the
+ *  box's value. */
+export const DROP_REASONS = Object.freeze(["not-a-plain-name", "excluded", "box-value-differs", "other-case-in-box"] as const);
+type DropReason = (typeof DROP_REASONS)[number];
+
 /** The names of the image's declared env (`declared`: image.env, one NAME=value a line, as computerd reads it) a model
  *  command is also given. A name is taken only when it is a plain variable name, no exclude pattern or session key name
  *  matches it, and the box's own environment (`box`) holds the value the image declares: a name the platform sets over
  *  the image's (computerd lays HOME, USER, LOGNAME and the proxy variables after it) keeps the platform's value, which is
  *  not the image's to pass on. Codex matches an include_only entry case-insensitively, so a name is dropped too when the
- *  box holds another case of it that the image does not declare with the box's value. Each name dropped is told by name
- *  (`drop`), never with its value.
+ *  box holds another case of it that the image does not declare with the box's value. Each name dropped is told to
+ *  `drop` with one of DROP_REASONS, never with its value.
  *
  *  image.env is written by the image's build as root (image-spec.ts imageEnvStep, under `USER root`), but that does not
  *  keep a model command from rewriting it: the box's user may have passwordless sudo (boxd's exec user does: computer
  *  boxd.ts). A rewrite counts from the next exec-server start, so the name check and the value checks are what hold the
  *  line: a rewritten name still has to be a plain name, not a credential's, and hold in the box's env, in each of its
  *  cases, the value the file says. */
-export function imageEnvNames(declared: string, box: Readonly<Record<string, string>>, drop: (name: string, why: string) => void = () => {}): string[] {
+export function imageEnvNames(declared: string, box: Readonly<Record<string, string>>, drop: (name: string, why: DropReason) => void = () => {}): string[] {
   const names: string[] = [];
   const lines = new Set(declared.split("\n"));
   for (const line of declared.split("\n")) {
     const at = line.indexOf("=");
     if (at <= 0) continue;
     const name = line.slice(0, at);
-    if (!ENV_NAME.test(name)) drop(name, "not a plain variable name");
-    else if (excludedName(name) || name.toUpperCase() === PANE_MODEL_KEY_ENV) drop(name, "a name the policy excludes");
-    else if (box[name] !== line.slice(at + 1)) drop(name, "the box's value is not the one the image declares");
-    else if (Object.keys(box).some((other) => other !== name && other.toUpperCase() === name.toUpperCase() && !lines.has(`${other}=${box[other]}`))) drop(name, "the box holds another case of the name, which the image does not declare with the box's value");
+    if (!ENV_NAME.test(name)) drop(name, "not-a-plain-name");
+    else if (excludedName(name) || name.toUpperCase() === PANE_MODEL_KEY_ENV) drop(name, "excluded");
+    else if (box[name] !== line.slice(at + 1)) drop(name, "box-value-differs");
+    else if (Object.keys(box).some((other) => other !== name && other.toUpperCase() === name.toUpperCase() && !lines.has(`${other}=${box[other]}`))) drop(name, "other-case-in-box");
     else if (!names.includes(name)) names.push(name);
   }
   return names;
@@ -553,7 +559,9 @@ export const IMAGE_ENV_READ_MS = 2_000;
 /** The image's names for a box's model commands (imageEnvNames), read once when its exec-server starts: the image's env
  *  file (one bounded read) and the box's own environment (`env -0`, which computerd starts with the same list it starts
  *  exec-server with), both given up at the session's stop (`stop`) or IMAGE_ENV_READ_MS. Unreadable, too long, absent
- *  or not answered in time: none, so a model command gets PANE_COMMAND_ENV alone, told in the log. No value is logged. */
+ *  or not answered in time: none, so a model command gets PANE_COMMAND_ENV alone, told in the log. The names dropped are
+ *  logged as a count for each reason, never by name: the box's user can write image.env, so a name is text a command
+ *  chose, and could be a value it was given. No value is logged either. */
 async function boxImageNames(client: ComputerClient, stop: AbortSignal, log?: (line: string) => void): Promise<string[]> {
   const none = (why: string) => (log?.(`codex-attach: model commands get none of the image's env: ${why}`), []);
   const options = { signal: AbortSignal.any([stop, AbortSignal.timeout(IMAGE_ENV_READ_MS)]) };
@@ -570,7 +578,11 @@ async function boxImageNames(client: ComputerClient, stop: AbortSignal, log?: (l
   if (!ran || ran.exitCode !== 0 || ran.truncated) return none("the box's environment could not be read");
   const box: Record<string, string> = {};
   for (const kv of unb64(ran.stdout).split("\0")) if (kv.indexOf("=") > 0) box[kv.slice(0, kv.indexOf("="))] = kv.slice(kv.indexOf("=") + 1);
-  return imageEnvNames(declared, box, (name, why) => log?.(`codex-attach: the image's ${JSON.stringify(name.slice(0, 64))} is not given to model commands: ${why}`));
+  const dropped = new Map<DropReason, number>();
+  const names = imageEnvNames(declared, box, (_name, why) => dropped.set(why, (dropped.get(why) ?? 0) + 1));
+  const count = [...dropped.values()].reduce((sum, n) => sum + n, 0);
+  if (count) log?.(`codex-attach: dropped ${count} image env name${count === 1 ? "" : "s"}: ${DROP_REASONS.filter((why) => dropped.has(why)).map((why) => `${dropped.get(why)} ${why}`).join(", ")}`);
+  return names;
 }
 
 /** A process/start frame whose policy cuts a command's environment to a list (include_only), with `names` added to the

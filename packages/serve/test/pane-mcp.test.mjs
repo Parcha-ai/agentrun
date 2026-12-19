@@ -4,6 +4,8 @@
 // is journaled as a tool call with every secret redacted. Git's HTTP server on loopback and a fake REST API stand in for
 // GitHub.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -15,7 +17,8 @@ import { git, gitHttp, pullRepo } from "./fixtures/git-http.mjs";
 
 const { startPaneMcp, PANE_MCP_NAME, PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { cloneAgentRepo } = await import("../dist/runner/agent-repo.js");
-const { IMAGE_ENV_MAX_BYTES, imageEnvNames, PANE_COMMAND_ENV, PANE_MODEL_KEY_ENV, sessionConfig, withImageNames } = await import("../dist/runner/codex-attach.js");
+const { bridgeConnection, DROP_REASONS, IMAGE_ENV_MAX_BYTES, imageEnvNames, PANE_COMMAND_ENV, PANE_MODEL_KEY_ENV, sessionConfig, withImageNames } = await import("../dist/runner/codex-attach.js");
+const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { excludedName, SHELL_ENVIRONMENT_POLICY } = await import("@parcha/agentrun-harness-codex/facts");
 const { localWorkspace } = await import("../dist/workspace/local.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
@@ -90,6 +93,43 @@ test("an image's name is dropped when the box holds another case of it the image
 
 test("an image's upper-case name is dropped when the box holds a lower or mixed case of it: both sides of the match are folded", () => {
   for (const other of ["zz_x", "Zz_x"]) assert.deepEqual(imageEnvNames("ZZ_X=a1\n", { ZZ_X: "a1", [other]: "platval" }), [], other);
+});
+
+test("the relay logs the image names it drops as a count for each reason, never by name: a name that is a value a command was given, on every reason, never reaches the log", async (t) => {
+  // A command given these values can write each into image.env as a name (the box's user may have sudo). One for each reason.
+  const secret = (prefix) => `${prefix}${randomBytes(18).toString("hex")}`;
+  const byReason = {
+    "not-a-plain-name": secret("sk-live-"),
+    excluded: secret("ghs_TOKEN"),
+    "box-value-differs": secret("ghs_"),
+    "other-case-in-box": secret("ghs_"),
+  };
+  assert.deepEqual(Object.keys(byReason), [...DROP_REASONS], "a name for each reason");
+  const values = Object.values(byReason);
+  const file = values.map((name) => `${name}=x\n`).join("");
+  const other = byReason["other-case-in-box"];
+  // The box holds each value as a granted key's, the declared names that pass the value check, and another case of one.
+  const box = { ...Object.fromEntries(values.map((value, i) => [`GRANTED_${i}`, value])), [byReason["not-a-plain-name"]]: "x", [byReason.excluded]: "x", [other]: "x", [other.toUpperCase()]: "y" };
+  const b64 = (text) => Buffer.from(text).toString("base64");
+  const started = Promise.withResolvers();
+  const client = {
+    async call(method) {
+      if (method === "files.read") return { ok: true, value: { data: b64(file), eof: true, size: Buffer.byteLength(file) } };
+      if (method === "exec.run") return { ok: true, value: { exitCode: 0, stdout: b64(Object.entries(box).map(([name, value]) => `${name}=${value}\0`).join("")), truncated: false } };
+      if (method === "process.start") return started.resolve(), { ok: true, value: { id: "p1" } };
+      if (method === "process.read") return { ok: true, value: { data: "", nextOffset: 0, exited: true } };
+      return { ok: true, value: {} };
+    },
+  };
+  const ws = Object.assign(new EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, send() {}, close() { this.readyState = 3; this.emit("close"); } });
+  t.after(() => ws.close());
+  const lines = [];
+  bridgeConnection(ws, { get: async () => ({ client, codex: "/fake/codex" }) }, new Set(), { underClaim: (operation) => operation(), clock: activityClock(), log: (line) => lines.push(line) });
+  ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize" })));
+  await started.promise;
+  assert.ok(lines.includes("codex-attach: dropped 4 image env names: 1 not-a-plain-name, 1 excluded, 1 box-value-differs, 1 other-case-in-box"), lines.join("\n"));
+  const logged = lines.join("\n").toLowerCase();
+  for (const [why, name] of Object.entries(byReason)) assert.ok(!logged.includes(name.slice(0, 16).toLowerCase()), `${why}: the dropped name reached the log`);
 });
 
 test("the relay adds the image's names to a process/start's include_only, and touches no other frame or a policy with no list", () => {
