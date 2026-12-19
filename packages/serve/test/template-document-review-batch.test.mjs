@@ -4,19 +4,17 @@ import { test } from "node:test";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable, runOf, standIn } from "./template-decision-support.mjs";
 
-// document-review-batch's rule over a batch, each document's outcome chosen (fauxTable, keyed on its file name): clear
-// checks are valid, a page that looks altered (0.9) invalid, an unsure issuer mark (0.5) accepted on a 0.9-confidence
-// second look or held for review at 0.6, under the 0.75 gate, and so is a page whose kind Jev is unsure of (0.5, under
-// 0.6); a decision Jev refuses sends its document to review, not to the unreadable list; a file no PDF reader opens is
-// listed unreadable and the batch goes on. The code-built report has a row for each, a "|" in a name escaped.
+// An issuer mark at 0.80 clears the first pass. At 0.79 the second look must confirm the page at 0.90 or higher.
+// A valid choice at 0.89 goes to review. An uncertain document kind also triggers a second look.
+// An unreadable file stays separate and the batch continues.
 test("document-review-batch: each document is valid, invalid, accepted on a second look or held for review, a refused one sent to review, an unreadable one listed, and the tally and report say so", { timeout: 240_000 }, async (t) => {
   const dir = await scratch(t);
   const clear = { doc_type: { choice: "certificate_of_incorporation", confidence: 0.95 }, looks_altered: 0.1, issuer_marks: 0.9, signed: 0.9, name_consistent: 0.9, date_not_future: 0.9 };
   const fauxJev = fauxTable(dir, {
-    "batch|clean.pdf": clear,
+    "batch|clean.pdf": { ...clear, issuer_marks: 0.80 },
     "batch-forged.pdf": { ...clear, looks_altered: 0.9 },
-    "batch-cleared.pdf": { ...clear, issuer_marks: 0.5, branch: { choice: "valid", confidence: 0.9 } },
-    "batch-held.pdf": { ...clear, issuer_marks: 0.5, branch: { choice: "valid", confidence: 0.6 } },
+    "batch-cleared.pdf": { ...clear, issuer_marks: 0.79, branch: { choice: "valid", confidence: 0.90 } },
+    "batch-held.pdf": { ...clear, issuer_marks: 0.5, branch: { choice: "valid", confidence: 0.89 } },
     "batch-kind.pdf": { ...clear, doc_type: { choice: "certificate_of_incorporation", confidence: 0.5 }, branch: { choice: "valid", confidence: 0.6 } },
     "batch-refused.pdf": { ...clear, looks_altered: "refusal" },
   });
