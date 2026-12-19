@@ -1,4 +1,4 @@
-// What `agentrun codex` and `agentrun pi` share (EXPERIMENTAL, the server's AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane is
+// What the pane commands share (EXPERIMENTAL, the server's AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane is
 // a run that is a live session of one CLI's, started with `pane: "<cli>"`, reached through the server's
 // GET /v2/runs/{run_id}/attach/<cli>, a WebSocket on this CLI's token. Here: the agent a GitHub checkout is (one agent a
 // repo, whichever CLI made it), the run's start or join, and the wait for its session (the run's claim, or its wake from
@@ -35,8 +35,7 @@ const CAP_READ_MS = 3_000;
 
 /** `code`, a pane's command's once its TUI is gone (a leave, the run's end), and with `io` the process's own an exit
  *  with it after `ms` unless the process ended first. Node's WebSocket waits for the server's answer to its close with
- *  no bound, and its socket holds the process open meanwhile: on a deployed server `agentrun pi` said how to attach again
- *  and then did not exit for 20 s and more. The timer holds nothing open; a test's io, which has no exit, is untouched. */
+ *  no bound, and its socket holds the process open meanwhile. The timer holds nothing open; a test's io, which has no exit, is untouched. */
 export function leaveWith(io, code, ms = LEAVE_EXIT_MS) {
   if (typeof io.exit === "function") setTimeout(() => io.exit(code), ms).unref();
   return code;
@@ -82,7 +81,7 @@ export function agentIdOf(repo, taken) {
 }
 
 /** A pane run's title when --task names none: the TUI's name and where it was started, the GitHub repo of the
- *  checkout's origin (owner/name), else the folder's name ("Codex · acme/widget", "pi · notes"); "<TUI> session" where
+ *  checkout's origin (owner/name), else the folder's name ("Codex · acme/widget", "Codex · notes"); "<TUI> session" where
  *  neither is known. Read from this machine alone: the run's record names it, and its session is never told it. */
 export function paneTitle(label, env, cwd = process.cwd()) {
   const where = githubRepo(originOf(env)) ?? basename(cwd);
@@ -145,7 +144,7 @@ async function agentsOf(cli, target, io, { archived = false } = {}) {
  *  is newest first. */
 const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definition?.repo === "string" && agent.definition.repo.toLowerCase() === repo.toLowerCase() && typeof agent.agent_id === "string").reverse();
 
-/** The agent `repo` is, for the pane CLI `name` (codex, pi): the first made of those bound to it, whichever CLI made it,
+/** The agent `repo` is, for the pane CLI `name`: the first made of those bound to it, whichever CLI made it,
  *  else one made now. A new one runs `harness` on a sandbox with the repo bound (the pane checks it out in its workspace),
  *  on the computer and model of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is
  *  a sandbox (a pane needs both), else an E2B sandbox and the server's model. Its id is the repo's name, made unique
@@ -403,7 +402,7 @@ const paneReadFailed = ({ cli, say, name, refused, missing }) => {
   return cli.fail(refusalExit(refused.status), `${say}: --pane ${name}: the server's panes were not read: ${words}${next}`);
 };
 
-/** What a pane CLI `name` (codex, pi) adds to a server's not_found for the agent it chose itself (no --agent, no GitHub
+/** What a pane CLI `name` adds to a server's not_found for the agent it chose itself (no --agent, no GitHub
  *  checkout): where the agent comes from instead. */
 export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkout whose origin is on GitHub (its agent is made for you), or name an agent with --agent AGENT_ID (or ${envName}).`;
 
