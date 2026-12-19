@@ -3169,6 +3169,7 @@ const flag = (value: unknown) => typeof value === "boolean";
 const empty = (value: unknown) => value === null || (Array.isArray(value) && !value.length);
 const queueStatus = (value: unknown) => value === "IN_QUEUE" || value === "IN_PROGRESS";
 const pendingStatus = (value: unknown) => queueStatus(value) || value === "submitted" || value === "queued" || value === "in_progress" || value === "pending";
+export { pendingStatus as falPendingStatus };
 const RECEIPT_FIELDS: Record<string, (value: unknown) => boolean> = {
   index: count, queue_position: count, position: count, poll_after_ms: count, retry_after_ms: count,
   retry_after: value => typeof value === "number" && Number.isFinite(value) && value >= 0,

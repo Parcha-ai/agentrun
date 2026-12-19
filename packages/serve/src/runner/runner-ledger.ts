@@ -104,7 +104,7 @@ function sampled(booked: Metered, through: number) {
   return { pending, micros };
 }
 // `booked`: the host booking ids of ordinary steps (no turn) closed, at any charge. A turn's keep theirs in `charges`.
-type Row = { readonly booked?: readonly string[]; readonly by?: Record<string, number>; readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+export type Row = { readonly booked?: readonly string[]; readonly by?: Record<string, number>; readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
 
 /** The host booking ids this ledger answers for: its open steps', its turns' positive charges' and its ordinary closed
  *  steps' (`booked`), whatever they closed at. A step closed at 0 is the host's still: its child's hold under that id
@@ -335,7 +335,7 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
 }
 
 // Round each protected hold up. Decimal multiplication reserves exactly 110 micros for 100 at 1.1x.
-function protectedMicros(usd: number, rate = 1): number {
+export function protectedMicros(usd: number, rate = 1): number {
   let coefficient = 1n, power = 6;
   for (const part of [usd, rate]) {
     const [mantissa, exponent = "0"] = String(part).split("e");

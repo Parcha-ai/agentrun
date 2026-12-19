@@ -18,7 +18,7 @@ import { type Allowance, type TurnBudget, admissionLimit, beforeRequestOf, capRe
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
-type Verdict = { refuse?: string; forGood?: boolean; figures?: RefusalFigures; holdUsd?: number };
+type Verdict = { reservation?: { id: string }; refuse?: string; forGood?: boolean; figures?: RefusalFigures; holdUsd?: number };
 
 /** The session a run's workflow decisions book under. */
 export const DECISION_SESSION = "decisions";
@@ -37,6 +37,9 @@ export interface RunCapOptions {
   compiling?(): boolean;
   /** Read under the booking's admission queue, including on every retry. */
   turnBudget?(): Promise<TurnBudget>;
+  /** The in-process owner can join a synced pending receipt to its live kernel
+   *  reservation. A shared booking has no reservation of its own. */
+  pendingTickets?: Map<string, { ledgerId: string; turn: number; heldUsd: number; key: string }>;
   amendReservation?: ModelPortOptions["amendReservation"];
   recoverReservation?: ModelPortOptions["recoverReservation"];
   /** The run's model requests' models, by id and route (BeforeRequestOptions.modelOf; its decisions' are the cap's own). */
@@ -324,7 +327,7 @@ export function runCap(options: RunCapOptions): RunCap {
 
   const forget = (key: string) => void deciding.delete(key);
   // On a run with rates, its decisions' and paid calls' bookings keep the cap's reading of their spend beside their own.
-  const rating = options.rateOf ? { rateOf: options.rateOf, ...(options.amendReservation && { amendReservation: options.amendReservation }), ...(options.recoverReservation && { recoverReservation: options.recoverReservation }), ...(options.servedBy ? { servedBy: options.servedBy } : {}) } : undefined;
+  const rating = options.rateOf ? { rateOf: options.rateOf, ...(options.turnBudget && options.pendingTickets && { pendingTickets: options.pendingTickets }), ...(options.amendReservation && { amendReservation: options.amendReservation }), ...(options.recoverReservation && { recoverReservation: options.recoverReservation }), ...(options.servedBy ? { servedBy: options.servedBy } : {}) } : undefined;
   return {
     before,
     asked: (request) => capRequestOf("asked", request, pricing),
@@ -447,7 +450,7 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
 }
 
 /** On a run with rates, how its steps' bookings read their figures for the cap (ModelPortOptions.rateOf, servedBy). */
-type StepRating = { readonly amendReservation?: ModelPortOptions["amendReservation"]; readonly recoverReservation?: ModelPortOptions["recoverReservation"]; readonly rateOf: RateOf; readonly servedBy?: (host: string) => string | undefined };
+type StepRating = { pendingTickets?: RunCapOptions["pendingTickets"]; readonly amendReservation?: ModelPortOptions["amendReservation"]; readonly recoverReservation?: ModelPortOptions["recoverReservation"]; readonly rateOf: RateOf; readonly servedBy?: (host: string) => string | undefined };
 
 /** Steps that are no model request of the run's own (its decisions, its paid tool calls) booked on `writer` under `before`:
  *  each a runner.request before it is sent (flushed when `flush` is given) and a runner.turn once settled. */
@@ -480,7 +483,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
     // Each step admitted on this claim and not yet booked. One whose settle is asked counts in the booking's spend from
     // then on (afterRequest counts it before it writes), so it holds nothing (`settled`). It leaves only once its
     // runner.turn is written: one whose write failed stays, settled again on the same ticket (afterRequest books it once).
-    const open = new Map<string, { ticket: ModelTicket; key: string; heldUsd: number; stays?: true; settled?: true; settling?: Promise<number | null> }>();
+    const open = new Map<string, { ticket: ModelTicket; reservation?: string; key: string; heldUsd: number; stays?: true; settled?: true; settling?: Promise<number | null> }>();
     /** What the steps under way hold, each at its hold times `rate` of it (heldUsd; capHeldUsd at its provider's rate). */
     const heldAt = (rate: (step: { ticket: ModelTicket }) => number, flying?: (holdsUsd: readonly number[]) => number): number => {
       const under = [...open.values()].filter((step) => !step.settled);
@@ -504,7 +507,8 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         if (!ticket) throw new Error(`${what} ${id}: its booking gave it no ticket`);
         const admitted = takeVerdict();
         const held = typeof admitted?.holdUsd === "number" ? admitted.holdUsd : 0;
-        open.set(id, { ticket, key, heldUsd: held, ...(asked.paid?.hold || asked.paid?.pending ? { stays: true as const } : {}) });
+        const reservation = rating?.pendingTickets && asked.paid?.pending && admitted?.reservation?.id;
+        open.set(id, { ticket, ...(reservation && { reservation }), key, heldUsd: held, ...(asked.paid?.hold || asked.paid?.pending ? { stays: true as const } : {}) });
         // Held below its price (a paid call's least, what the cap had left): said, so its sender sends no more than that.
         // A run with no cap holds nothing (no verdict): never a fit.
         const fit = admitted !== undefined && typeof asked.feeUsd === "number" && held < asked.feeUsd;
@@ -517,6 +521,9 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         await writer.append([{ kind: "runner.pending", data: { turn: step.ticket.turn, awaitingCharge: receipt } }]);
         await writer.sync();
         await flush?.();
+        if (step.reservation && !step.settled && open.get(id) === step) {
+          rating?.pendingTickets?.set(id, { ledgerId: step.reservation, turn: step.ticket.turn, heldUsd: step.heldUsd, key: receipt.key });
+        }
       },
       async settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<number | null> {
         const step = open.get(id);
@@ -526,6 +533,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         step.settled = true;
         const settling = booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd, ...(options?.trackOverage ? { trackOverage: true as const } : {}), ...(options?.awaitingCharge ? { awaitingCharge: options.awaitingCharge } : {}), ...(options?.givenBack ? { givenBack: true as const } : {}) }, step.ticket).then(() => {
           open.delete(id);
+          rating?.pendingTickets?.delete(id);
           forget(step.key);
           return usd ?? step.heldUsd;
         });
