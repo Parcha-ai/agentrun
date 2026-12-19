@@ -129,7 +129,14 @@ export async function copyAgentFolder(from: ReadOnlyDisk, fromAgent: string, to:
   const sent: { path: string; size: number; etag: string | null; md5: string }[] = [];
   const notCopied: NotCopied[] = [];
   for (const object of await listAll(from, source)) {
-    const path = object.key.slice(source.length);
+    // A key the listing gives outside the agent's folder, or with an empty, "." or ".." segment, is not copied: every
+    // write stays under the destination agent's folder.
+    const inside = object.key.startsWith(source);
+    const path = inside ? object.key.slice(source.length) : object.key;
+    if (!inside || path.split("/").some((part) => part === "" || part === "." || part === "..")) {
+      notCopied.push({ path, reason: "outside the agent's folder" });
+      continue;
+    }
     try {
       sent.push({ path, size: object.size, etag: object.etag ?? null, md5: await writeWhole(to, target + path, whole(from, object.key, object.size)) });
     } catch (error) {

@@ -465,9 +465,10 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
 
   /** Agent `from_agent_id`'s folder on disk `from_disk` copied onto the request's workspace's own disk, into the folder
    *  of the workspace's agent with external reference `external` (workspace/disk-import.ts). Only a request in a
-   *  workspace, and only from a disk that is no workspace's own and no other workspace's launch disk, of an agent in no
-   *  workspace or this one, one of whose runs named that disk: so a workspace copies only an agent's own folder from a
-   *  disk its runs used. The disk read from is opened read only. */
+   *  workspace, and only from a disk that is no workspace's own, no other workspace's agent's own and no other workspace's
+   *  launch disk, of an agent in no workspace or this one, one of whose runs named that disk, when every run that named it
+   *  is this workspace's: so a workspace copies only an agent's own folder from a disk its own runs alone used. The disk
+   *  read from is opened read only. */
   async function importAgentFolder(workspace: string | null, body: unknown): Promise<{ agent_id: string; disk_id: string; files: CopiedFile[]; not_copied: NotCopied[] }> {
     if (workspace === null) throw new ApiError("forbidden", "An import copies into a workspace's disk: send it in a workspace (AgentRun-Workspace).");
     const given = (typeof body === "object" && body !== null && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
@@ -491,12 +492,21 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     if (fromDiskId === target.diskId) throw new ApiError("bad_request", "from_disk is this workspace's own disk: there is nothing to copy.");
     const refuse = (why: string): never => { throw new ApiError("forbidden", `${fromAgentId}'s folder on ${fromDiskId} can't be imported here: ${why}.`); };
     if (await workspaceOfDisk(store, fromDiskId) !== undefined) refuse("the disk is a workspace's own disk");
+    for (const owner of await agentsOnDisk(store, fromDiskId)) {
+      const ownerWorkspace = await store.agents.workspace(owner);
+      if (ownerWorkspace != null && ownerWorkspace !== workspace) refuse("the disk is another workspace's agent's own disk");
+    }
     const launch = await store.settings.get(launchDiskKey(fromDiskId)) as { workspace?: unknown; shared?: unknown } | null | undefined;
     if (launch && (launch.shared === true || (launch.workspace !== undefined && launch.workspace !== workspace))) refuse("the disk is held by another workspace");
     if (await store.agents.get(fromAgentId) === undefined) refuse("no such agent");
     const agentWorkspace = await store.agents.workspace(fromAgentId);
     if (agentWorkspace !== null && agentWorkspace !== workspace) refuse("the agent is another workspace's");
     if ((await store.runs.list({ agentId: fromAgentId, disk: fromDiskId, purged: true, limit: 1 })).length === 0) refuse("no run of the agent used that disk");
+    // Every run that named the disk, of any agent, is this workspace's: a run's mount reaches the whole disk, so a run of
+    // another workspace, or of none, may have written into the agent's folder.
+    for (const run of await store.runs.list({ disk: fromDiskId, purged: true })) {
+      if (((await store.runs.workspace(run.id)) ?? null) !== workspace) refuse("a run of another workspace, or of none, used the disk");
+    }
     const mapped = await store.agents.byExternal(refKey);
     if (mapped && (await store.agents.workspace(mapped.id)) !== workspace) throw new ApiError("not_found", "no agent for this external reference");
     const agentId = mapped?.id ?? await reserveImportAgent(store.settings, refKey, workspace, uuidv7());
