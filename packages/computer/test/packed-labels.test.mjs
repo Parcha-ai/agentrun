@@ -4,8 +4,10 @@
 // and are packed the same today, so a sweep still knows every sandbox already running; and a hosted Modal computer's labels
 // (UUID run and agent ids, the default 7-host allow list, an Archil mount) fit Modal's 10 tags and 512 bytes.
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { inflateRawSync } from "node:zlib";
 import { packLabels, unpackLabels } from "../dist/hosted/values.js";
 
 /** Modal's room for a sandbox's tags (modal.ts): 10 tags, 512 bytes of names and values. */
@@ -137,4 +139,29 @@ test("a stored map with mixed, unknown or broken wrappers is no packed map (unde
 	const cut = { ...dict };
 	delete cut[`agentrun-${Object.keys(dict).length - 2}`];
 	assert.equal(unpackLabels(cut), undefined, "a dictionary map missing its last part");
+});
+
+// The "d" dictionary's bytes, as the built packer holds them: sha256 of all 564. A "d" map reads back only with these.
+const DICTIONARY_SHA256 = "7c61dacf2a6e0f8f1113aad1014dab459ef5251353a01d55ee2c68b7bbe71b92";
+
+test("the dictionary a \"d\" map is packed against is frozen: its bytes are the ones machines were written with, and they read a \"d\" pack back", () => {
+	// Read from the built module, which is what ships: the array DICTIONARY is joined from.
+	const js = readFileSync(new URL("../dist/hosted/values.js", import.meta.url), "utf8");
+	const at = js.indexOf("const DICTIONARY = Buffer.from([");
+	assert.notEqual(at, -1, "values.js declares DICTIONARY as Buffer.from([...].join(\"\"))");
+	const open = js.indexOf("[", at);
+	const close = js.indexOf('].join("")', open);
+	const dictionary = Buffer.from(new Function(`return ${js.slice(open, close + 1)};`)().join(""));
+	assert.equal(
+		createHash("sha256").update(dictionary).digest("hex"),
+		DICTIONARY_SHA256,
+		"the dictionary is frozen once shipped: a change needs a new codec letter, never new bytes under \"d\"",
+	);
+	// These are the bytes the codec uses: a "d" pack inflates against them to the map it was made of.
+	const labels = { "agentrun.run": randomUUID(), "agentrun.computer": "1", "agentrun.computer.name": "computer-0123456789ab", "agentrun.computer.network": `allow:${DEFAULT_ALLOW.join(",")}`, note: randomBytes(160).toString("base64url") };
+	const plain = Object.entries(packLabels(labels, "computer-0123456789ab", { count: 10 }).labels).reduce((sum, [key, value]) => sum + key.length + value.length, 0);
+	const packed = packLabels(labels, "computer-0123456789ab", { count: 10, bytes: plain - 1 }).labels;
+	assert.equal(packed["agentrun-0"][0], "d");
+	const payload = Object.keys(packed).filter((key) => key !== "agentrun").sort((a, b) => Number(a.slice(9)) - Number(b.slice(9))).map((key) => packed[key].slice(1, -1)).join("");
+	assert.deepEqual(JSON.parse(inflateRawSync(Buffer.from(payload, "base64url"), { dictionary }).toString()), labels);
 });
