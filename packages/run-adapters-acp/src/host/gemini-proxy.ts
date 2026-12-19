@@ -601,12 +601,90 @@ export function streamFailureOf(text: string, cut = false): { status: number; af
   return { status, afterWords: cut || events.length > 1 };
 }
 
-/** A turn's 200 body, passed on as it came; once it ends, `ended` is told the error it ended in (streamFailureOf), or
- *  undefined when it ended clean. A stream that does not end (its reader gone, the proxy's abort) tells nothing. */
-function watchStreamEnd(ended: (failure: { status: number; afterWords: boolean } | undefined) => void): TransformStream<Uint8Array, Uint8Array> {
+/** Strips SSE comment lines (`:` lines, such as `: keepalive` or `: OPENROUTER PROCESSING`) and non-`data:` SSE
+ *  control lines (`event:`, `id:`, `retry:`) from a Gemini `text/event-stream` body, collapsing blank separators that
+ *  belonged solely to stripped lines and normalizing `data:<non-space>` to `data: <value>`. Google's Go genai SDK
+ *  (`iterateResponseStream`) rejects any non-empty SSE line that does not start with `data: `. */
+export function stripSseComments(): TransformStream<Uint8Array, Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let pending = "";
+  let inEvent = false;
+  const processLine = (rawLine: string, eol: string): string => {
+    if (rawLine === "") {
+      if (!inEvent) return "";
+      inEvent = false;
+      return eol;
+    }
+    if (rawLine.startsWith(":")) return "";
+    if (/^(?:event|id|retry):/i.test(rawLine)) return "";
+    inEvent = true;
+    if (rawLine.startsWith("data:") && !rawLine.startsWith("data: ")) return `data: ${rawLine.slice(5)}${eol}`;
+    return `${rawLine}${eol}`;
+  };
+  const drain = (end: boolean): string => {
+    let out = "";
+    for (;;) {
+      const nl = pending.indexOf("\n");
+      if (nl === -1) break;
+      const hasCr = nl > 0 && pending[nl - 1] === "\r";
+      const line = pending.slice(0, hasCr ? nl - 1 : nl);
+      const eol = hasCr ? "\r\n" : "\n";
+      pending = pending.slice(nl + 1);
+      out += processLine(line, eol);
+    }
+    if (end && pending.length > 0) {
+      const line = pending.endsWith("\r") ? pending.slice(0, -1) : pending;
+      pending = "";
+      out += processLine(line, "");
+    }
+    return out;
+  };
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      pending += decoder.decode(chunk, { stream: true });
+      const out = drain(false);
+      if (out) controller.enqueue(encoder.encode(out));
+    },
+    flush(controller) {
+      pending += decoder.decode();
+      const out = drain(true);
+      if (out) controller.enqueue(encoder.encode(out));
+    },
+  });
+}
+
+/** Wraps `fetch` so every 200 `text/event-stream` Gemini response has SSE comments and non-`data:` control lines
+ *  stripped before reaching agy. */
+export function stripSseCommentResponses(base: typeof fetch = fetch): typeof fetch {
+  return async (input, init) => {
+    const response = await base(input, init);
+    if (!response.ok || !response.body) return response;
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!/^text\/event-stream\b/i.test(contentType)) return response;
+    return new Response(response.body.pipeThrough(stripSseComments()), {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  };
+}
+
+/** Whether `tail` carries a completed Gemini candidate (`finishReason`) or `streamFailureOf` error. */
+const hasStreamFinish = (text: string): boolean => /"finishReason"\s*:/.test(text);
+
+/** A turn's 200 body, passed on as it came; once it ends, `ended` is told the error it ended in (streamFailureOf),
+ *  undefined when it ended clean, or `{ status: NO_ANSWER_STATUS, afterWords }` when the stream errored or the reader
+ *  cancelled before EOF and before any candidate finished (for example, agy aborting on a client-side stream parse error). */
+function watchStreamEnd(
+  source: ReadableStream<Uint8Array>,
+  ended: (failure: { status: number; afterWords: boolean } | undefined) => void,
+): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
   const decoder = new TextDecoder();
   let tail = "";
   let cut = false;
+  let settled = false;
   const keep = (text: string) => {
     tail += text;
     if (tail.length > STREAM_TAIL) {
@@ -614,14 +692,33 @@ function watchStreamEnd(ended: (failure: { status: number; afterWords: boolean }
       cut = true;
     }
   };
-  return new TransformStream({
-    transform(chunk, controller) {
-      controller.enqueue(chunk);
-      keep(decoder.decode(chunk, { stream: true }));
+  const settle = (failure: { status: number; afterWords: boolean } | undefined) => {
+    if (settled) return;
+    settled = true;
+    ended(failure);
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          keep(decoder.decode());
+          settle(streamFailureOf(tail, cut));
+          controller.close();
+          return;
+        }
+        keep(decoder.decode(value, { stream: true }));
+        controller.enqueue(value);
+      } catch (error) {
+        if (hasStreamFinish(tail)) settle(undefined);
+        else settle({ status: NO_ANSWER_STATUS, afterWords: cut || tail.includes("data:") });
+        controller.error(error);
+      }
     },
-    flush() {
-      keep(decoder.decode());
-      ended(streamFailureOf(tail, cut));
+    async cancel(reason) {
+      if (hasStreamFinish(tail)) settle(undefined);
+      else settle({ status: NO_ANSWER_STATUS, afterWords: cut || tail.includes("data:") });
+      await reader.cancel(reason).catch(() => {});
     },
   });
 }
@@ -676,11 +773,11 @@ export function watchTurnFailures(halt: (reason: Error) => void, base: typeof fe
       failedInARow = 0;
       return response;
     }
-    // A 200 is the turn's answer only once its stream ends clean: one that ends in an error event failed it.
-    const body = response.body.pipeThrough(watchStreamEnd((failure) => {
+    // A 200 is the turn's answer only once its stream ends clean: one that ends in an error event or aborts early failed it.
+    const body = watchStreamEnd(response.body, (failure) => {
       if (failure) failed(failure.status, { inStream: true, afterWords: failure.afterWords });
       else failedInARow = 0;
-    }));
+    });
     return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
   };
 }
@@ -832,6 +929,8 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
   return {
     id: "agy-gemini",
     routes: geminiRoutes(options.model, options.sideModels),
+    // agy 1.5.14 uses Google's Go genai SDK (iterateResponseStream), which rejects SSE comment keepalives (`: keepalive`).
+    keepAlive: false,
     keyOf: (headers) => String(headers["x-goog-api-key"] ?? ""),
     authHeaders: (credential): Record<string, string> => (options.auth === "x-goog-api-key" ? { "x-goog-api-key": credential } : { authorization: `Bearer ${credential}` }),
     apply: (body) => {
@@ -1070,9 +1169,15 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
       ...(options.log ? { log: options.log } : {}),
+      // Strip upstream SSE comment/control lines (for example `: keepalive` or `: OPENROUTER PROCESSING`) so agy's
+      // strict Go genai stream reader never rejects valid upstream keepalives.
       // Behind a gateway: where agy gives up on its turn's request, the run fails (watchTurnFailures).
       // The replies agy cuts off kept for its next requests (interruptedReplies).
-      fetch: replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch)),
+      fetch: replies.fetch(
+        options.provider.auth === "x-goog-api-key"
+          ? stripSseCommentResponses(options.fetch)
+          : watchTurnFailures((reason) => session.halt(reason), stripSseCommentResponses(options.fetch)),
+      ),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
       // A turn's request the proxy refuses before it is sent, with or without a gateway: the refusal is the runner's own.
