@@ -14,7 +14,7 @@ const {
 } = await import("../dist/learn/check.js");
 const { repickRewrite } = await import("../dist/learn/repick.js");
 const compile = await import("../dist/learn/compile.js");
-const { STATIC_REF_STATE_MAX_CHARS, runLearned } = await import("../dist/learned-workflow.js");
+const { LEARNED_MODEL_CONCURRENCY, STATIC_REF_STATE_MAX_CHARS, runLearned } = await import("../dist/learned-workflow.js");
 const { runnableDecisionProvidersIn } = await import("../dist/decisions.js");
 
 const QUOTES_NESTED = { predicate: "quote_missing", path: "decision.answer.evidence", field: "quote", pages: ["page"] };
@@ -174,7 +174,7 @@ test("compactStateProblems allows constant-argument static reference calls direc
 });
 
 test("runtime defense-in-depth caps off-fast-tier state to STATIC_REF_STATE_MAX_CHARS when a workflow uses static reference calls", async () => {
-  assert.equal(STATIC_REF_STATE_MAX_CHARS, 64_000);
+  assert.equal(STATIC_REF_STATE_MAX_CHARS, 120_000);
   const flowDoc = {
     v: 2, name: "ref-cap",
     schemas: {
@@ -228,19 +228,25 @@ test("runtime defense-in-depth caps off-fast-tier state to STATIC_REF_STATE_MAX_
     [],
     {
       memo: async (_k, fn) => fn(),
-      call: async () => ({ fresh: true, text: JSON.stringify({ blob: "A".repeat(120_000) }) }),
+      call: async () => ({ fresh: true, text: JSON.stringify({ blob: "A".repeat(200_000) }) }),
     },
   );
   assert.equal(result.ended, "complete", result.text);
   assert.ok(seenUser.length <= STATIC_REF_STATE_MAX_CHARS + 500, `expected capped state, got ${seenUser.length} chars`);
-  assert.match(seenUser, /\[cut at \d+ of 120000 characters\]/);
+  assert.match(seenUser, /\[cut at \d+ of 200000 characters\]/);
 });
 
-test("compilePrompt teaches static reference lookups, calibrated uncertainty escalation, anti-overfitting revise, and preserves large current workflows", () => {
+test("compilePrompt teaches static reference lookups, per-source map extraction, full-output legwork, calibrated uncertainty escalation, anti-overfitting revise, and preserves large current workflows", () => {
   const ref = compile.compileReference(dsl, { tools: ["web_fetch"], judges: false });
   assert.match(ref, /constant-argument call/i);
   assert.match(ref, /uncertain\/ambiguous/i);
-  assert.match(ref, /adaptive follow-up/i);
+  assert.match(ref, /per source/i);
+  assert.match(ref, /maxConcurrency: 2/);
+  assert.match(ref, /compact evidence summary/i);
+  assert.match(ref, /cheap plain reads/i);
+  assert.match(ref, /next_offset/i);
+  assert.match(ref, /absence\/missing flag/i);
+  assert.match(ref, /ad-hoc exclusions/i);
 
   const bigCurrent = JSON.stringify({ v: 2, pad: "p".repeat(36_000) });
   const prompt = compile.compilePrompt({
@@ -376,4 +382,169 @@ test("learnedHost teaches compact workflow size and avoids tight intermediate sc
   assert.equal(seenResults.length, 2);
   assert.match(seenResults[0], /\/note: must not have more than 10 characters/);
   assert.ok(!seenResults[0].includes("x".repeat(100)), "concise rejection omits raw long value payload");
+});
+
+test("traceFrom keeps up to 50 calls (head+tail when over) and full 2400-char structured answers; traceText preserves answer and feedback under TRACE_MAX", async () => {
+  const { traceFrom } = await import("../dist/runner/learning-end.js");
+  const timeline = [
+    { kind: "user_message", text: "Classify Acme", summary: "Classify Acme", agent_label: null, conversation_id: 1, seq: 1 },
+    ...Array.from({ length: 58 }, (_, i) => ({
+      kind: "tool_use",
+      tool_name: "fetch_page",
+      tool_use_id: `tu-${i + 1}`,
+      tool_input_preview: `{"url":"https://example.test/page-${i + 1}","offset":${i * 1000}}`,
+      agent_label: null,
+      conversation_id: 1,
+      seq: i + 2,
+    })),
+    { kind: "final_answer", text: JSON.stringify({ code: "5734", tier: "medium", flags: ["subscription", "digital_goods"], pad: "z".repeat(1_400), tailMarker: "END_OK" }), agent_label: null, conversation_id: 1, seq: 90 },
+    { kind: "user_message", text: "Good job, keep the refund rule.", summary: "Good job", agent_label: null, conversation_id: 1, seq: 91 },
+  ];
+  const trace = traceFrom(timeline, []);
+  assert.equal(trace.calls.length, 51, "keeps 30 head + 1 omitted marker + 20 tail calls");
+  assert.match(trace.calls[0].input, /page-1"/);
+  assert.match(trace.calls[29].input, /page-30"/);
+  assert.equal(trace.calls[30].tool, "(omitted)");
+  assert.match(trace.calls[30].input, /8 middle tool call\(s\) omitted/);
+  assert.match(trace.calls[50].input, /page-58"/);
+  assert.match(trace.answer, /END_OK/, "preserves trailing fields of long structured answers");
+  assert.deepEqual(trace.feedback, ["Good job, keep the refund rule."]);
+
+  // Even with oversized call inputs exceeding TRACE_MAX, compilePrompt preserves Answered and feedback.
+  const hugeTrace = {
+    input: "Classify Big",
+    calls: Array.from({ length: 45 }, (_, i) => ({ tool: "fetch_page", input: `{"url":"https://example.test/p${i}","extra":"${"x".repeat(350)}"}` })),
+    answer: '{"code":"5734","tail":"KEEP_ANSWER"}',
+    feedback: ["KEEP_FEEDBACK"],
+  };
+  const prompt = compile.compilePrompt({
+    mode: "new",
+    reference: compile.compileReference(dsl, { tools: ["fetch_page"], judges: false }),
+    traces: [hugeTrace],
+    tools: ["fetch_page"],
+    judges: false,
+  });
+  assert.match(prompt, /KEEP_ANSWER/);
+  assert.match(prompt, /KEEP_FEEDBACK/);
+  assert.match(prompt, /tool call\(s\) omitted for length/);
+});
+
+test("compactStateProblems accepts two-map per-source extraction (raw pages kept for quote_missing, compact notes read by off-fast-tier answer)", () => {
+  const doc = {
+    v: 2,
+    name: "per-source",
+    schemas: {},
+    output: { schemaId: "A", path: "answer" },
+    root: {
+      node: "chain",
+      steps: [
+        { node: "call", label: "codes", via: "tool", tool: "mcp:ref/codes", args: {}, out: "C", as: "codes", deadline_s: 30 },
+        { node: "map", label: "fetch_r1", itemsPath: "urls", as: "r1_pages", onItemFailure: "collect", failedAs: "r1_failed",
+          body: { node: "call", label: "fetch_one", via: "tool", tool: "mcp:web/fetch_page", args: { url: "{item}" }, out: "P", as: "page", deadline_s: 30 } },
+        { node: "map", label: "note_r1", itemsPath: "r1_pages", as: "r1_notes", onItemFailure: "collect", failedAs: "r1_notes_failed",
+          body: { node: "extract", label: "note_one", tier: "fast", instructions: "Extract per-source notes.", state: { page: "{item}" }, out: "N", as: "note" } },
+        { node: "decide", label: "answer", instructions: "Decide from per-source notes.", state: { notes: "{r1_notes}", codes: "{codes}" }, out: "A", as: "answer" },
+      ],
+    },
+  };
+  assert.equal(hasStaticReferenceCalls(doc), true);
+  assert.deepEqual(compactStateProblems(doc), []);
+});
+
+test("runLearned bounds concurrent model-node invocations per run to LEARNED_MODEL_CONCURRENCY even across parallel maps and honors abort while queued", async () => {
+  assert.equal(LEARNED_MODEL_CONCURRENCY, 2);
+  const flowDoc = {
+    v: 2,
+    name: "bounded-model-concurrency",
+    schemas: {
+      In: { type: "object", properties: { a: { type: "array", items: { type: "string" } }, b: { type: "array", items: { type: "string" } } }, required: ["a", "b"] },
+      Note: { type: "object", properties: { v: { type: "string" } }, required: ["v"] },
+      Out: { type: "object", properties: { count: { type: "integer" } }, required: ["count"] },
+    },
+    input: { schemaId: "In" },
+    output: { schemaId: "Out", path: "answer" },
+    root: {
+      node: "chain",
+      steps: [
+        {
+          node: "parallel",
+          label: "both",
+          branches: [
+            { node: "map", label: "m1", itemsPath: "a", maxConcurrency: 4, as: "n1", body: { node: "extract", label: "e1", tier: "fast", instructions: "Copy item.", state: { x: "{item}" }, out: "Note", as: "note" } },
+            { node: "map", label: "m2", itemsPath: "b", maxConcurrency: 4, as: "n2", body: { node: "extract", label: "e2", tier: "fast", instructions: "Copy item.", state: { x: "{item}" }, out: "Note", as: "note" } },
+          ],
+        },
+        { node: "decide", label: "answer", instructions: "Count notes.", state: { n1: "{n1}", n2: "{n2}" }, out: "Out", as: "answer" },
+      ],
+    },
+  };
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let calls = 0;
+  const fakeModel = { id: "faux", provider: "faux", api: "anthropic-messages", name: "faux", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 4096 };
+  const makeRun = (delayMs) => ({
+    work: process.cwd(),
+    granted: [],
+    policy: () => "allow",
+    denyFrom: () => "default",
+    env: {},
+    redact: (t) => t,
+    workflows: [],
+    modelOf: () => ({ provider: "faux", modelId: "faux" }),
+    models: {
+      getModel: () => fakeModel,
+      getModels: () => [fakeModel],
+      completeSimple: async (_m, ctx, opts) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        calls++;
+        const n = calls;
+        try {
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(resolve, delayMs);
+            opts?.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(opts.signal.reason ?? new Error("aborted")); }, { once: true });
+          });
+          const userText = (ctx.messages ?? []).map((m) => (typeof m.content === "string" ? m.content : (m.content ?? []).map((b) => b.text ?? "").join(""))).join("");
+          const val = userText.includes('"n1"') ? { count: 6 } : { v: `ok-${n}` };
+          return {
+            role: "assistant",
+            stopReason: "toolUse",
+            content: [{ type: "toolCall", id: `tc-${n}`, name: "submit", arguments: { value: val } }],
+            usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            timestamp: Date.now(),
+          };
+        } finally {
+          inFlight--;
+        }
+      },
+    },
+  });
+
+  const result = await runLearned(
+    makeRun(25),
+    { name: "bounded-model-concurrency", description: "test", workflow: JSON.stringify(flowDoc) },
+    { a: ["a1", "a2", "a3"], b: ["b1", "b2", "b3"] },
+  );
+  assert.equal(result.ended, "complete", result.text);
+  assert.equal(calls, 7);
+  assert.equal(maxInFlight, LEARNED_MODEL_CONCURRENCY, `expected peak concurrency ${LEARNED_MODEL_CONCURRENCY}, got ${maxInFlight}`);
+
+  // Aborting while 4 items are queued behind 2 active slots stops cleanly without hanging.
+  inFlight = 0;
+  maxInFlight = 0;
+  calls = 0;
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(new Error("stop-test")), 15);
+  try {
+    const aborted = await runLearned(
+      makeRun(500),
+      { name: "bounded-model-concurrency", description: "test", workflow: JSON.stringify(flowDoc) },
+      { a: ["a1", "a2", "a3"], b: ["b1", "b2", "b3"] },
+      ac.signal,
+    );
+    assert.notEqual(aborted.ended, "complete");
+  } catch (err) {
+    assert.match(String(err), /stop-test|abort/i);
+  }
+  assert.ok(maxInFlight <= LEARNED_MODEL_CONCURRENCY);
 });

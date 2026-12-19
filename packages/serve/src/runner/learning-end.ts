@@ -891,9 +891,12 @@ export async function recordDraftFailed(deps: Pick<LearningEndDeps, "store" | "l
   }
 }
 
-/** The most tool calls of one run a trace keeps, and the most of a call's input or a message it holds, in characters. */
-const TRACE_CALLS = 20;
+/** The most tool calls of one run a trace keeps (head + tail when over the cap so late follow-ups stay visible), and
+ *  the character bounds for inputs/previews vs the final structured answer. */
+const TRACE_CALLS = 50;
+const TRACE_CALLS_HEAD = 30;
 const TRACE_TEXT = 600;
+const TRACE_ANSWER_TEXT = 2_400;
 
 /** One earlier run as the compile turn reads it (learn/compile.ts CompileTrace), from its timeline (traceFrom). */
 export async function traceOf(store: Store, runId: string, refuse: readonly string[]): Promise<CompileTrace> {
@@ -911,17 +914,25 @@ export async function traceOf(store: Store, runId: string, refuse: readonly stri
 export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly string[], taken: readonly TakenMessage[] = []): CompileTrace {
   const rows = withoutFeedbackRounds(timeline).filter((row) => row.agent_label !== LEARNING_LABEL);
   const shown = { text: (text: string) => redactSecrets(text, refuse, Number.POSITIVE_INFINITY).replace(/\s+/g, " ").trim() };
-  const cut = (text: string | null | undefined) => excerptShown(String(text ?? ""), shown, TRACE_TEXT);
+  const cut = (text: string | null | undefined, max = TRACE_TEXT) => excerptShown(String(text ?? ""), shown, max);
   // A subagent's rows (parent_tool_use_id, its spawning call) are its own: its task prompt is the model's, never the
   // person's, and its answer, however late it came, is never the run's.
   const messages = rows.filter((row) => !row.parent_tool_use_id && isMessageRow(row));
   const failed = new Set(rows.filter((row) => row.kind === "tool_result" && row.tool_status === "failed").map((row) => row.tool_use_id));
   const models = modelsOwn(rows);
-  const calls = rows.filter((row) => row.kind === "tool_use" && models(row)).slice(0, TRACE_CALLS).map((row) => ({ tool: cut(row.tool_name), input: cut(row.tool_input_preview), ...(failed.has(row.tool_use_id) ? { failed: true as const } : {}) }));
+  const allCalls = rows.filter((row) => row.kind === "tool_use" && models(row));
+  const formatCall = (row: TimelineEvent) => ({ tool: cut(row.tool_name), input: cut(row.tool_input_preview), ...(failed.has(row.tool_use_id) ? { failed: true as const } : {}) });
+  const calls = allCalls.length <= TRACE_CALLS
+    ? allCalls.map(formatCall)
+    : [
+        ...allCalls.slice(0, TRACE_CALLS_HEAD).map(formatCall),
+        { tool: "(omitted)", input: `${allCalls.length - TRACE_CALLS} middle tool call(s) omitted` },
+        ...allCalls.slice(-(TRACE_CALLS - TRACE_CALLS_HEAD)).map(formatCall),
+      ];
   const answer = rootAnswerRow(rows)?.text;
   const first = messages[0];
   const words = personWords(messages.slice(1), taken);
-  return { input: first ? cut(first.text ?? first.summary) : "", calls, answer: cut(answer), feedback: messages.slice(1).filter((row) => row.kind === "user_message" && words.get(row) !== null).map((row) => cut(words.get(row))) };
+  return { input: first ? cut(first.text ?? first.summary) : "", calls, answer: cut(answer, TRACE_ANSWER_TEXT), feedback: messages.slice(1).filter((row) => row.kind === "user_message" && words.get(row) !== null).map((row) => cut(words.get(row))) };
 }
 
 /** Whether a correction merged into agent `agentId`'s learning after `since`: a time (ms), or a save (`seed`, a run's

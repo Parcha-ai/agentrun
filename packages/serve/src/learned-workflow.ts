@@ -469,10 +469,56 @@ const learnedRunsNoCode = async (node: { readonly label: string }): Promise<neve
 };
 
 /** Defense-in-depth character ceiling on an off-fast-tier node's serialized state when the workflow includes a static
- *  reference call (check.ts hasStaticReferenceCalls): normal reference tables (~10–25 KB) pass untouched; a runaway
- *  static payload is bounded via capState rather than blowing up strong-tier tokens. */
-export const STATIC_REF_STATE_MAX_CHARS = 64_000;
+ *  reference call (check.ts hasStaticReferenceCalls): normal reference tables (~10–25 KB) plus structured per-source
+ *  notes (~20–60 KB) pass untouched; a runaway static payload is bounded via capState rather than blowing up strong-tier
+ *  tokens. */
+export const STATIC_REF_STATE_MAX_CHARS = 120_000;
 const STATIC_REF_STATE_REFUSED = "learned workflow node state past static reference ceiling";
+
+/** Maximum concurrent model-node invocations within one learned workflow run, preventing nested `parallel` + `map`
+ *  extractions from stampeding upstream model rate limits or concurrency budgets during multi-run replay checks. */
+export const LEARNED_MODEL_CONCURRENCY = 2;
+
+function createConcurrencyLimiter(limit: number) {
+  let active = 0;
+  const queue: Array<() => void> = [];
+  const release = () => {
+    const next = queue.shift();
+    if (next) next();
+    else active--;
+  };
+  return async <T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> => {
+    if (signal?.aborted) throw signal.reason ?? new Error("The operation was aborted");
+    if (active < limit) {
+      active++;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const onWake = () => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          const idx = queue.indexOf(onWake);
+          if (idx !== -1) queue.splice(idx, 1);
+          reject(signal?.reason ?? new Error("The operation was aborted"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        queue.push(onWake);
+      });
+    }
+    try {
+      if (signal?.aborted) throw signal.reason ?? new Error("The operation was aborted");
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+}
 
 export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow, input: unknown, signal?: AbortSignal, ledger?: Ledger, nodes: LearnedNode[] = [], nested?: NestedCalls, loops: LoopRow[] = []): Promise<{ text: string; isError: boolean; nodes: LearnedNode[]; ended: LearnedEnded; refused?: true }> {
   const refuse = (why: string) => ({ text: `The learned workflow ${flow.name} was not run: ${why}`, isError: true, nodes, ended: "failed" as const, refused: true as const });
@@ -571,6 +617,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   // Each model node's model and tier by its execution path, as it runs: its node.end (the same path) puts them on its
   // trace. Never by its label, which a workflow may repeat. Only a model node runs here: a call node never has one.
   const ranOn = new Map<string, { model: string; tier?: string }>();
+  const limitModel = createConcurrencyLimiter(LEARNED_MODEL_CONCURRENCY);
   const runNode = async (request: Parameters<NonNullable<Parameters<typeof dsl.runWorkflow>[2]["runNode"]>>[0]) => {
     if (request.tools?.length) throw new Error(`${NODE_TOOLS_REFUSED}: its node "${request.label}" names ${request.tools.join(", ")}`);
     const tier = typeof request.tier === "string" ? request.tier : undefined;
@@ -587,7 +634,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     const system = run.operatorSystem ? [run.operatorSystem, ...request.system] : request.system;
     const sent = { ...request, user, system };
     // Its own signal, which the DSL ties to the call's (a sibling's failure, a deadline, the call's stop).
-    return fixed(`node:${nestedKey(request.label, request.executionPath, request.item)}`, async () => (await runnerFor(request.tier as string | undefined))(sent));
+    return fixed(`node:${nestedKey(request.label, request.executionPath, request.item)}`, () => limitModel(request.signal, async () => (await runnerFor(request.tier as string | undefined))(sent)));
   };
   type EffectRequest = { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; attempt?: number; executionPath?: string; item?: { index: number } };
   // Each MCP node's last attempt's record key, by its node key, in this run: a retry marks the attempt it follows.
