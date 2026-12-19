@@ -40,9 +40,9 @@ const { sha256Hex } = await import("../dist/computer-attach.js");
 const { OpenViewers } = await import("../dist/browser-live.js");
 hooks.deregister();
 
-const pane = "/v2/runs/desk/attach/pi";
+const pane = "/v2/runs/desk/attach/codex";
 const front = Buffer.from([0, 254, 1]);
-const handover = { cli: "pi", token: "synthetic-pane-value" };
+const handover = { cli: "codex", token: "synthetic-pane-value" };
 const denied = (status) => "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 const absent = denied("404 Not Found");
 const forbidden = denied("403 Forbidden");
@@ -134,7 +134,7 @@ test("host, flag, id, token and workspace guards precede pane lookup", { timeout
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "0";
   assert.deepEqual(dial().output, [absent]);
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
-  assert.deepEqual(dial("/v2/runs/bad%/attach/pi", { authorization: undefined }).output, [absent]);
+  assert.deepEqual(dial("/v2/runs/bad%/attach/codex", { authorization: undefined }).output, [absent]);
   assert.deepEqual(dial(pane, { authorization: undefined }).output, [denied("401 Unauthorized")]);
   assert.deepEqual(dial(pane, { "agentrun-workspace": "bad/team" }).output, [forbidden]);
   assert.deepEqual(dial(pane, { authorization: "Bearer " + scoped }).output, [forbidden]);
@@ -156,7 +156,7 @@ test("a pane is watched before piping and a missing handover is a 404", async (t
   const { dial, pending, trace } = await setup(t);
   const first = dial(pane + "?view=small");
   const second = dial();
-  assert.deepEqual(trace, [["desk", "pi"], ["desk", "pi"]]);
+  assert.deepEqual(trace, [["desk", "codex"], ["desk", "codex"]]);
   pending[0].resolve(handover);
   pending[1].resolve(undefined);
   await Promise.all(pending.map((gate) => gate.promise));
@@ -191,7 +191,7 @@ test("shutdown aborts a wait and closing is read again when its handover arrives
   await pending[0].promise;
   assert.equal(socket.destroyed, true);
   assert.deepEqual(socket.output, []);
-  assert.deepEqual(trace, [["desk", "pi"]]);
+  assert.deepEqual(trace, [["desk", "codex"]]);
 });
 
 test("only failure before piping can write an HTTP status", async (t) => {

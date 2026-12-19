@@ -1067,7 +1067,7 @@ export interface components {
     poll_after_ms: number;
     completed_turn?: string;
     existing?: true;
-    pane?: "codex" | "pi" | "claude" | "agy";
+    pane?: string;
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;
@@ -1533,7 +1533,7 @@ export interface components {
     tool_settings?: Record<string, {
       permission: "deny";
     }>;
-    pane?: "codex" | "pi" | "claude" | "agy";
+    pane?: "codex";
     pane_name?: string;
     mcp_grants?: {
       server: string;
@@ -1612,7 +1612,7 @@ export interface components {
     tool_settings?: Record<string, {
       permission: "deny";
     }>;
-    pane?: "codex" | "pi" | "claude" | "agy";
+    pane?: "codex";
     pane_name?: string;
   };
   RunCreateMedia: {

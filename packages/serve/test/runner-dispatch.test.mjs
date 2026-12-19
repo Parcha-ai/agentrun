@@ -134,6 +134,16 @@ test("a launch body the store cannot read as one fails the run in words", async 
   await assert.rejects(dispatch.start(CLAIM), /launch record could not be read/);
 });
 
+test("dispatch refuses a retired pane before choosing a loop, even for an otherwise runnable launch", async () => {
+  for (const pane of ["pi", "claude", "agy", "unknown"]) {
+    const dispatch = createDispatchLoop({
+      launchOf: async () => ({ body: { ...piBody, pane } }),
+      resolve: () => assert.fail("a saved pane cannot run as a regular run"),
+    })(deps);
+    await assert.rejects(dispatch.start(CLAIM), /pane kind is no longer supported/, pane);
+  }
+});
+
 test("a run with no launch record fails the run in words (store.runs.launch throws)", async () => {
   class StoreLaunchMissing extends Error {}
   const dispatch = createDispatchLoop({
