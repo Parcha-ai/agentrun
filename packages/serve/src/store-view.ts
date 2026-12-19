@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { billAtBound, billedEntries, computeCovered, includeOperatorDecisions, infraUsdOf, nonBillableUsdOf, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { billAtBound, billedEntries, computeCovered, includeOperatorDecisions, infraUsdOf, paidForCost, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutModelKeyed, type OperatorOverlap } from "./run-usage.js";
 import type { ReceiptReports as LedgerReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { operatorDecisions } from "./runner/jev-allowance.js";
@@ -97,6 +97,7 @@ import { type Command, FINAL_STATES, type KeptListing, type RunListing, type Run
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
 import type { RecordingView } from "./run-recordings.js";
+import { workflowReport, type WorkflowBody } from "./workflow-run.js";
 import { runArtifactOf, withArtifactFile } from "./run-artifact.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
 import { readAudits } from "./learn/audit.js";
@@ -380,6 +381,7 @@ interface StoreRun {
   readonly outputSchema: unknown;
   /** A workflow run's `output.path`, the state its output selects (`artifact`: its artifact node's file); else undefined. */
   readonly outputSelects: string | undefined;
+  readonly writesReport?: boolean;
   /** What the run's decisions booked (their own session, metrics.ts bookedSpend), undefined when it booked none: the run's cost
    *  adds it to its usage row's, as the timeline adds their receipts. */
   readonly decisions: BookedSpend | undefined;
@@ -607,7 +609,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // Whether the run ran unattended, from the revision it is pinned to (approvals "never"), else the default (ask).
   const approvalsMode = approvalsOf((revision?.body as { approvals?: unknown } | undefined)?.approvals);
   const outputSchema = row.kind === "agentic" && !launch?.mediaProgram ? (revision?.body as { outputSchema?: unknown } | undefined)?.outputSchema : undefined;
-  const selects = row.kind === "workflow" ? (revision?.body as { workflow?: { output?: { path?: unknown } } } | undefined)?.workflow?.output?.path : undefined;
+  const workflow = row.kind === "workflow" ? (revision?.body as WorkflowBody | undefined)?.workflow : undefined;
+  const selects = workflow?.output?.path;
+  const last = workflow?.root?.node === "chain" ? workflow.root.steps?.at(-1) : workflow?.root;
+  const writesReport = last?.node === "report" || (last?.node === "artifact" && (last.type === "markdown" || last.type === "report"));
   const outputSelects = typeof selects === "string" ? selects : undefined;
   const terminal = row.state !== "running";
   // Its structured answer, from the final answer as the journal keeps it: never the served text, which a held value
@@ -833,7 +838,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     children: terminal || FINAL_STATES.includes(runRow.state) || unshown ? [] : await factoryChildren(store, runId, records, (text) => withoutLoopback(redacted(text, values))),
   } : undefined;
   const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -957,7 +962,7 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
   const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
-  if (!ended) return { tools_usd: null, absorbed_usd: nonBillableUsdOf(entries, attempts, ended, launch) };
+  if (!ended) return { tools_usd: null, absorbed_usd: (await paidForCost(store, runId, entries, launch, { ended, attempts })).absorbed_usd };
   // The job, its full bound and the tools split must use the same checked receipts.
   const full = records.entries as unknown as EntryLike[];
   const atBound = bound && runRow.costAtMostUsd === bound.usd;
@@ -974,8 +979,8 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const rows = checkBound && store.computerIntervals ? await store.computerIntervals.forRun(runId) : [];
   const computers = { rows, at: Date.now() };
   const book = (journal: EntryLike[], bookedOnly = false) => {
-    const absorbedRanks = new Map<number, Set<string>>();
-    return { absorbedRanks, ...usageLinesOf(journal, launch, receipts, { ...computers, bookedOnly }, attempts, full, { ended, operator, absorbedRanks }) };
+    const overlap: OperatorOverlap = { rankTags: new Map(), pending: new Set() };
+    return { ...overlap, ...usageLinesOf(journal, launch, receipts, { ...computers, bookedOnly }, attempts, full, { ended, operator, overlap }) };
   };
   const split = entries.length !== full.length;
   // Price the bound once, then remove learning. A missing learning price can
@@ -998,16 +1003,17 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // A redirect can price the last missing call. Count absorbed time on
   // those same lines so the original gap cannot hide a known bill.
   const reconciled = rawGap && reports && hasRedirect(reports) ? paid : entries;
-  const absorbed_usd = booked ? infraUsdOf(booked.lines) : nonBillableUsdOf(reconciled, attempts, ended, launch);
   const parallel = parallelChargedDecisions(decisions);
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
-  const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
   // A fully priced journal's gross cost applies committed ceiling reductions only.
   // Check redirects for the bound above, but keep this split on the same basis as gross.
   const tools = !rawGap && reports && hasRedirect(reports) ? receiptProjection(entries)?.(reports) ?? entries : paid;
-  const billable = withoutAbsorbed(exactBill && fullGap ? job : tools, true, pending);
-  if (pending?.size) return { tools_usd: null, absorbed_usd };
+  // The host's ranked prices and its payer rule apply to the split; a pending report leaves it unknown.
+  const cost = await paidForCost(store, runId, exactBill && fullGap ? job : tools, launch, { raw: reconciled, attempts });
+  const absorbed_usd = booked ? infraUsdOf(booked.lines) : cost.absorbed_usd;
+  const billable = cost.billable;
+  if (!billable) return { tools_usd: null, absorbed_usd };
   const words = costWordsOf([bookedSpend(withoutModelKeyed(billable), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
   return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd, ...(exactBill !== undefined ? { exactBill } : {}) };
 }
@@ -1021,9 +1027,8 @@ function jobEntriesOf(records: Awaited<ReturnType<typeof journalRecords>>, entri
 
 /** Read the attempts in the same snapshot as the job entries. A later attempt on the same turn
  *  determines whether to exclude the cost of an unfinished request. */
-async function nonBillableOfRecords(store: Store, runId: string, records: Awaited<ReturnType<typeof journalRecords>>, ended = false): Promise<number | null> {
-  const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
-  return nonBillableUsdOf(jobEntriesOf(records), attempts, ended);
+async function nonBillableOfRecords(store: Store, runId: string, records: Awaited<ReturnType<typeof journalRecords>>, ended = false, launch?: RunLaunch): Promise<number | null> {
+  return (await paidForCost(store, runId, jobEntriesOf(records), launch, { ended })).absorbed_usd;
 }
 
 /** Only paid calls marked cut_unpriced may be unknown. Reconstruct the known job cost for
@@ -1043,22 +1048,19 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   // The tools line retains an unchecked receipt, but its ceiling cannot establish a bill.
   if (reports === null) return undefined;
   const billed = await billedEntries(store, runId, entries, reports);
-  const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
-  const billable = withoutAbsorbed(billed, true, pending);
-  if (pending?.size) return undefined;
+  const { billable, absorbed_usd: absorbed, lines } = await paidForCost(store, runId, billed, launch, { leaving: "cut_unpriced" });
+  if (!billable) return undefined;
   // A CLI run whose model worked with nothing booked (its requests went past its proxy) has no known model cost, as its
   // booking reads it (bookedCostOf): never a known bill without it.
   const known = runCostOf(billable, { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
   // Any other part with no figure leaves the booking unknown (usd null); a bound leaves it a bound (atMost).
   if (known.usd === null || known.atMost > 0) return undefined;
-  const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
-  // withoutAbsorbed removed both unpriced calls and unheld browser time. Restore only
-  // the latter to the gross amount. Untagged retries are already in known.usd.
-  const { lines } = usageLinesOf(billed, launch, new Map(), { rows: [], at: 0 }, attempts, entries, { ended: true });
-  const browser = infraUsdOf(lines.filter(line => line.absorbed === "create_race"));
-  if (browser === null) return undefined;
-  const usd = Math.round((known.usd + browser) * 1e12) / 1e12;
-  const billable_usd = billableUsdOf(usd, infraUsdOf(lines.filter(line => line.absorbed !== "cut_unpriced")));
+  // The bill above leaves out unpriced calls, unheld browser time and the turns the operator settled as not billable.
+  // Restore the last two to the gross amount. Untagged retries are already in known.usd.
+  const restored = infraUsdOf(lines.filter(line => line.absorbed === "create_race" || (!line.absorbed && line.charged_by === "typesafe")));
+  if (restored === null || absorbed === null) return undefined;
+  const usd = Math.round((known.usd + restored) * 1e12) / 1e12;
+  const billable_usd = billableUsdOf(usd, absorbed);
   return billable_usd === null ? undefined : { usd, billable_usd };
 }
 
@@ -1123,11 +1125,9 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   if (ended && reportsFor(runRow, checked) === undefined) {
     await usageReports(store, runId, atBound ? records.entries as readonly EntryLike[] : jobEntriesOf(records));
   }
-  if (atBound) {
-    await operatorDecisions(store, runId);
-    if (store.computerIntervals) await store.computerIntervals.forRun(runId);
-  }
-  if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
+  const operator = await operatorDecisions(store, runId);
+  if (atBound && store.computerIntervals) await store.computerIntervals.forRun(runId);
+  if (ended || operator) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
 }
 
 /** How a run's cost was reached (metrics.ts CostBasis): by how its model requests were priced, as its booking says, while
@@ -1287,7 +1287,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // was cut; else the rows' redactor over what was never cut): served again through redactedAnswer once per that set.
   const servedAnswer = (text: string | null): string | null => (text ? servedOnce(store, runId, text, values, run.since) : text);
 
-  const finalAnswer = part !== "view" || status !== "completed" || row.kind === "workflow" || unshown ? null : answerOf(run.rows) ?? row.summary ?? null;
+  const finalAnswer = part !== "view" || status !== "completed" || unshown ? null
+    : row.kind !== "workflow" ? answerOf(run.rows) ?? row.summary ?? null
+    : run.writesReport ? await workflowReport(store.readJournal(runId), runId, BACKGROUND_CONTEXT) : null;
   // A workflow or media program's output, as its end kept it; an agentic run's, its final answer's structured part when its agent has
   // an output schema and the answer's json block (answer-json.ts jsonBlockOf) meets it (storeRunOf's `structured`), else none. Served as
   // runs.ts serves it (servedOutput): read whole first, so a held value split across two of its fields withholds it as

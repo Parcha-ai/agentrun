@@ -114,11 +114,12 @@ test("a hand-over that is not a session's is refused before it is written", asyn
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 1, token: token(), host: "a b" }), /host/);
 });
 
-test("the attach route names a run and a CLI a run attaches: Codex's, pi's and a Claude Code pane's, nothing else", () => {
+test("the attach route accepts only a Codex pane", () => {
   assert.deepEqual(attachRoute("/v2/runs/r1/attach/codex"), ["/v2/runs/r1/attach/codex", "r1", "codex"]);
-  assert.deepEqual(attachRoute("/v2/runs/r1/attach/pi")?.slice(1), ["r1", "pi"]);
-  assert.deepEqual(attachRoute("/v2/runs/r1/attach/claude")?.slice(1), ["r1", "claude"]);
-  for (const path of ["/v2/runs/r1/attach/cursor", "/v2/runs/r1/attach/", "/v2/runs/r1/attach/pi/x", "/v2/runs/a/b/attach/pi", "/runs/r1/attach/pi"]) assert.equal(attachRoute(path), undefined, path);
+  for (const cli of ["pi", "claude", "agy", "cursor", ""]) {
+    assert.equal(attachRoute(`/v2/runs/r1/attach/${cli}`), undefined, cli);
+  }
+  for (const path of ["/v2/runs/r1/attach/codex/x", "/v2/runs/a/b/attach/codex", "/runs/r1/attach/codex"]) assert.equal(attachRoute(path), undefined, path);
 });
 
 test("the server's proxy sends the session's token in place of the owner's bearer, drops Origin, and pipes both ways", async (t) => {
@@ -213,17 +214,17 @@ test("the server's proxy refuses a bad handshake and a session host it does not 
   assert.equal(await ask(randomBytes(16).toString("base64")), "HTTP/1.1 404 Not Found", "a runner host outside the server's reach is never dialled");
 });
 
-test("an unknown Codex or pi pane gets 403 in a workspace or with a required workspace missing, and 404 unscoped", async (t) => {
+test("an unknown Codex pane gets 403 in a workspace or with a required workspace missing, and 404 unscoped", async (t) => {
   const [scoped, free] = [token(), token()];
   const before = process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI;
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
   t.after(() => (before === undefined ? delete process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI : (process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = before)));
   const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "scoped", token: scoped }, { id: "free", token: free }], workspaceTokens: ["scoped"] });
   const { port } = new URL(server.url);
-  const status = async (bearer, extra = [], cli = "codex") => {
+  const status = async (bearer, extra = []) => {
     const client = connect(Number(port), "127.0.0.1");
     await once(client, "connect");
-    client.write([`GET /v2/runs/run-none/attach/${cli} HTTP/1.1`, `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${bearer}`, ...extra, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+    client.write([`GET /v2/runs/run-none/attach/codex HTTP/1.1`, `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${bearer}`, ...extra, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
     let text = "";
     client.on("data", (chunk) => (text += chunk));
     await once(client, "close");
@@ -233,11 +234,6 @@ test("an unknown Codex or pi pane gets 403 in a workspace or with a required wor
   assert.equal(await status(scoped, ["AgentRun-Workspace: org-1"]), "HTTP/1.1 403 Forbidden", "that token, naming one");
   assert.equal(await status(free, ["AgentRun-Workspace: org-1"]), "HTTP/1.1 403 Forbidden", "a free token naming one");
   assert.equal(await status(free), "HTTP/1.1 404 Not Found", "a free token naming none reaches the run's lookup (no such run)");
-  // pi's attach is the same route, refused the same way.
-  assert.equal(await status(scoped, [], "pi"), "HTTP/1.1 403 Forbidden", "pi: a token that must name a workspace, naming none");
-  assert.equal(await status(scoped, ["AgentRun-Workspace: org-1"], "pi"), "HTTP/1.1 403 Forbidden", "pi: that token, naming one");
-  assert.equal(await status(free, ["AgentRun-Workspace: org-1"], "pi"), "HTTP/1.1 403 Forbidden", "pi: a free token naming one");
-  assert.equal(await status(free, [], "pi"), "HTTP/1.1 404 Not Found", "pi: a free token naming none reaches the run's lookup");
 });
 
 test("the session's policy admits the tools each request offers, a namespace's among them, and nothing it does not", () => {
@@ -411,6 +407,38 @@ test("a box whose image carries the pinned Codex under the baked folder runs tha
   const wrongVersion = spawnSync("bash", ["-c", other], { encoding: "utf8", env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin` } });
   assert.notEqual(wrongVersion.status, 0, "a baked Codex of another version is not the pinned one: the script fetches");
   assert.ok(existsSync(join(dir, "npm-called")));
+});
+
+test("a server image baked by the script itself (its copy under pinned/) runs that one and fetches nothing, ahead of a package/ copy", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { spawnSync } = await import("node:child_process");
+  const triple = { "linux-x64": "x86_64-unknown-linux-musl", "linux-arm64": "aarch64-unknown-linux-musl", "darwin-x64": "x86_64-apple-darwin", "darwin-arm64": "aarch64-apple-darwin" }[`${process.platform}-${process.arch}`];
+  if (!triple) return t.skip("no pinned Codex for this machine");
+  const dir = mkdtempSync(join(tmpdir(), "baked-codex-pinned-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "bin"));
+  writeFileSync(join(dir, "bin", "npm"), `#!/bin/sh\ntouch "${join(dir, "npm-called")}"\nexit 9\n`, { mode: 0o755 });
+  // A folder with a space, as the root may be: the script quotes it.
+  const baked = join(dir, "baked root");
+  const at = (layout) => join(baked, "0.172.0", layout, "vendor", triple, "bin", "codex");
+  const lay = (path) => {
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "#!/bin/sh\n", { mode: 0o755 });
+  };
+  const run = () => spawnSync("bash", ["-c", boxCodexScript("0.172.0", ATTACH_CODEX_INTEGRITY, JSON.stringify(join(dir, "home")), JSON.stringify(baked))], { encoding: "utf8", env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin` } });
+
+  lay(at("pinned"));
+  const used = run();
+  assert.equal(used.status, 0, used.stderr);
+  assert.equal(used.stdout, at("pinned"), "the baked binary's path is printed");
+  assert.ok(!existsSync(join(dir, "npm-called")), "npm is never called");
+  assert.ok(!existsSync(join(dir, "home")), "nothing is written under the root");
+
+  lay(at("package"));
+  assert.equal(run().stdout, at("pinned"), "with both, the pinned/ copy is the one run");
+  assert.ok(!existsSync(join(dir, "npm-called")));
 });
 
 /** A stand-in app-server on its stdio (the one connection the front shares, codex-upstream.ts): a thread whose folder

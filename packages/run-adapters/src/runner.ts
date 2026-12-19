@@ -10,7 +10,7 @@ import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
-import { evidenceOf, limitsOf, pricedReceipt, reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
+import { evidenceOf, limitsOf, pricedReceipt, reportedTurns, wasAmended, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead } from "./booking.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
@@ -134,6 +134,8 @@ export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd:
   /** On a refusal for good that ends the run (a host tool's stop): the class of the run's failure when it is the
    *  platform's, not the run's (`platform`); absent, the run was refused. */
   ends?: "platform";
+  /** A parent has reserved room but has yet to enter this session's booking. */
+  sharedWait?: true;
   waits?: true };
 
 /** A request admitted and not yet answered, as a budget holds it: at what its host held for it (`holdUsd`), when it held
@@ -319,7 +321,7 @@ export function paidMeter(tool: string | undefined): RateMeter {
 }
 
 /** The same request numbering and meter on restore, rerating and amendment. */
-function metersOf(records: readonly SessionRecord[], numbered?: Map<SessionRecord, number>) {
+export function metersOf(records: readonly SessionRecord[], numbered?: Map<SessionRecord, number>) {
   const meters = new Map<number, RateMeter>();
   records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
     const data = r.data as { turn?: unknown; tool?: string; paid?: boolean; model?: unknown; charged_by?: unknown } | undefined;
@@ -1278,7 +1280,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   // Claims fence writers. Within a claim, serialize two collectors of the same receipt
   // and read the durable answer before changing the running totals.
   let reporting = Promise.resolve();
-  const amend: AmendCharge = (key, price) => {
+  const amend: AmendCharge = (key, price, delivery) => {
     const report = reporting.then(async () => {
       const records = reportedTurns(await writer.read());
       for (const record of records) {
@@ -1294,9 +1296,11 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         const id = data.reservationId;
         if (data.usd !== null && !priced) {
           // After a sync or ledger failure, retry only the journaled amount without repricing.
-          if (id && options.amendReservation && typeof data.usd === "number") {
+          const acknowledge = wasAmended(record) && delivery?.acknowledge;
+          if (typeof data.usd === "number" && (acknowledge || (id && options.amendReservation))) {
             await writer.sync();
-            await options.amendReservation(id, data.usd, data.unpricedReservation);
+            if (id && options.amendReservation) await options.amendReservation(id, data.usd, data.unpricedReservation);
+            if (acknowledge && await acknowledge(key, data.usd)) return data.usd;
           }
           return;
         }

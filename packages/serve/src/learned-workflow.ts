@@ -48,7 +48,7 @@ import { isMcpName } from "./tool-names.js";
 import type { Complete } from "./llm.js";
 import type { SearchOn } from "./web-search.js";
 import type { Workspace } from "./workspace/workspace.js";
-import type { DecisionProvider } from "@parcha/agentrun-dsl";
+import { type DecisionProvider, placeholdersOf } from "@parcha/agentrun-dsl";
 import type { JsonValue, NestedCalls, Refusal } from "@parcha/agentrun-kernel";
 import type { RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { workflowNodes } from "./model.js";
@@ -72,7 +72,8 @@ const LEARNED_ASK_CARD_BYTES = ARGS_PREVIEW_BYTES - 128;
  *  arguments are filled in, then each action with its arguments' shape, as many as the card's preview shows whole
  *  (LEARNED_ASK_CARD_BYTES). The card leads with these (the call's own input after them), so they are never cut behind a
  *  long input. An action past the bound is not named, so its call asks on its own as it runs, never approved unseen; and
- *  since an approval passes by tool (learnedApprovedTools), a tool with any action past the bound is not named at all. */
+ *  since an action shown can match one of the same tool that is not (learnedCardCovers: a `{name}` takes any value), a tool
+ *  with any action past the bound is not named at all. */
 export function learnedAskShown(asks: readonly LearnedAction[]): Record<string, unknown> {
   const shown: LearnedAction[] = [];
   for (const action of asks) {
@@ -87,12 +88,60 @@ export function learnedAskShown(asks: readonly LearnedAction[]): Record<string, 
  *  call's input, which the model wrote, is never shown on its card. */
 export const LEARNED_CARD_FIELDS: ReadonlySet<string> = new Set(["mcp_arguments", "mcp_calls"]);
 
-/** The MCP tools an approval card names (learnedAskShown's `mcp_calls`, read from the card a person approved): a call
- *  nested in the approved one whose tool is among them passes its ask. None for a card that named none. */
-export const learnedApprovedTools = (card: unknown): ReadonlySet<string> => {
+/** The MCP actions an approval card names (learnedAskShown's `mcp_calls`); none for a card that named none. */
+const cardActions = (card: unknown): LearnedAction[] => {
   const named = card && typeof card === "object" ? (card as { mcp_calls?: unknown }).mcp_calls : undefined;
-  return new Set(Array.isArray(named) ? named.flatMap((one) => (one && typeof one === "object" && typeof one.tool === "string" ? [one.tool as string] : [])) : []);
+  return Array.isArray(named) ? named.filter((one): one is LearnedAction => !!one && typeof one === "object" && typeof one.tool === "string") : [];
 };
+
+/** The MCP tools an approval card names: what the card is about (whether any is destructive), never what it approves
+ *  (learnedCardCovers). */
+export const learnedCardTools = (card: unknown): ReadonlySet<string> => new Set(cardActions(card).map((one) => one.tool));
+
+/** Whether `text` is `template` with each of its `{name}`s filled in: the words around them as written, in order. */
+const filledFrom = (template: string, text: string): boolean => {
+  const fixed: string[] = [];
+  let rest = template;
+  for (const { path } of placeholdersOf(template)) {
+    const at = rest.indexOf(`{${path}}`);
+    fixed.push(rest.slice(0, at));
+    rest = rest.slice(at + path.length + 2);
+  }
+  if (fixed.length === 0) return text === template;
+  const [first, ...between] = fixed as [string, ...string[]];
+  if (!text.startsWith(first)) return false;
+  let from = first.length;
+  for (const words of between) {
+    const at = text.indexOf(words, from);
+    if (at < 0) return false;
+    from = at + words.length;
+  }
+  return text.length - rest.length >= from && text.endsWith(rest);
+};
+
+/** Whether `value` is what the workflow's argument `shape` can fill in to (the engine's interpolateValue): a string that
+ *  is one `{name}` is any value, one with `{name}`s among its words is those words with them filled in, and everything
+ *  else, an object's keys and a list's length included, is as written. */
+const fillsShape = (shape: unknown, value: unknown): boolean => {
+  if (typeof shape === "string") {
+    const [only] = placeholdersOf(shape);
+    if (only && shape === `{${only.path}${only.optional ? "?" : ""}}`) return true;
+    return typeof value === "string" && filledFrom(shape, value);
+  }
+  if (Array.isArray(shape)) return Array.isArray(value) && value.length === shape.length && shape.every((one, at) => fillsShape(one, value[at]));
+  if (shape && typeof shape === "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const keys = Object.keys(shape);
+    return Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key) && fillsShape((shape as Record<string, unknown>)[key], (value as Record<string, unknown>)[key]));
+  }
+  return shape === value;
+};
+
+/** Whether the card a person approved covers a call of `tool` with `args` nested in the approved one: it names an action
+ *  of that tool whose arguments' shape the call's fill in (fillsShape). Any other call, one of a tool the card names with
+ *  other arguments included, asks on its own. */
+export const learnedCardCovers = (card: unknown, tool: string, args: unknown): boolean =>
+  cardActions(card).some((one) => one.tool === tool && one.args !== undefined && fillsShape(one.args, args ?? {}));
 
 /** The MCP actions a learned workflow's call nodes name (`via: "tool"`, `tool: "mcp:<server>/<tool>"`), each with its
  *  arguments as written, once per distinct pair; none for one that does not read. The run's gate asks about them before

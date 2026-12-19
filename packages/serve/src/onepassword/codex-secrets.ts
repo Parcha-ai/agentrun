@@ -15,12 +15,12 @@
 // Codex sent or to its own environment, and never to a file, an argv, $HOME or a git config. A refused command gets none.
 // The pane gets no `github` under a bash policy (pane-loop.ts), so such a pane's commands get none either.
 //
-// Codex's own file operations through exec-server (`fs/readFile`: an @-mentioned file, a patch's read) are not cut: a
-// patch writes back what it read, and a cut there would write `*`s over the key.
+// Refuse a file that contains a held value in any form a command's output is cut for (screen-mask.ts bytesHold). A patch
+// can write its input back, so never substitute masked bytes.
 import type { FrontRun } from "../runner/codex-front.js";
 import type { PaneGithub } from "../runner/pane-bridge.js";
 import type { PaneSecrets } from "./pane-secrets.js";
-import { byteMask } from "./screen-mask.js";
+import { byteMask, bytesHold } from "./screen-mask.js";
 import { SECRET_PROGRAM, secretAsk, secretExec, shellQuote } from "./secret-command.js";
 
 /** The most chunks of one process's stream kept as they were cut, so a read answering chunks Codex was already sent
@@ -94,8 +94,8 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
     const env = { ...(objectOf(sent) as Record<string, string> | undefined), ...granted };
     return github ? github.commandEnv(env) : env;
   };
-  // A read's request id, to its process: its answer names none.
-  const reads = new Map<string, string>();
+  // Replies carry only the request ID. A file read has no process.
+  const reads = new Map<string, string | null>();
   // Each process's stream: its mask (a value split across chunks is caught in order) and its chunks as they were cut, by
   // seq, since exec-server sends each chunk twice (a notification, and in a read's answer).
   const streams = new Map<string, { mask: (chunk: Buffer) => Buffer; last: number; cut: Map<number, string> }>();
@@ -124,10 +124,11 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
   };
   return {
     async inbound(frame) {
-      if (!frame.includes(SECRET_PROGRAM) && !(cutting && frame.includes('"process/read"')) && !(github && frame.includes('"process/start"'))) return frame;
+      if (!frame.includes(SECRET_PROGRAM) && !(cutting && /"(process|fs)\/read(File)?"/.test(frame)) && !(github && frame.includes('"process/start"'))) return frame;
       const message = parse(frame);
       const params = objectOf(message?.params);
       if (!message || !params) return frame;
+      if (cutting && message.method === "fs/readFile" && message.id !== undefined) reads.set(JSON.stringify(message.id), null);
       if (message.method === "process/read" && message.id !== undefined && typeof params.processId === "string") reads.set(JSON.stringify(message.id), params.processId);
       const argv = params.argv;
       if (message.method !== "process/start" || !Array.isArray(argv) || !argv.every((arg): arg is string => typeof arg === "string")) return frame;
@@ -173,6 +174,12 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       const processId = reads.get(read);
       reads.delete(read);
       const result = objectOf(message.result);
+      if (processId === null) {
+        if (typeof result?.dataBase64 !== "string") return frame;
+        const file = Buffer.from(result.dataBase64, "base64");
+        if (!bytesHold(values(), file)) return frame;
+        return JSON.stringify({ id: message.id, error: { code: -32000, message: "The pane cannot read a file containing a held value." } });
+      }
       if (processId === undefined || !result || !Array.isArray(result.chunks) || !values().length) return frame;
       let changed = false;
       const chunks = result.chunks.map((item) => {

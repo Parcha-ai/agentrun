@@ -33,6 +33,8 @@ export interface RunCapOptions {
   capUsd(): number | undefined;
   /** The admission ceiling during host-funded learning, otherwise the run cap. */
   learningCeilingUsd?(capUsd: number): number;
+  /** Host scope, checked again by the reservation owner under its lock. */
+  compiling?(): boolean;
   /** Read under the booking's admission queue, including on every retry. */
   turnBudget?(): Promise<TurnBudget>;
   amendReservation?: ModelPortOptions["amendReservation"];
@@ -192,6 +194,7 @@ export function runCap(options: RunCapOptions): RunCap {
   const pricing = { modelOf: (id: string, route?: string) => deciding.get(id) ?? (id.startsWith(DECISION_KEY) ? undefined : options.modelOf(id, route)), ...(options.capPricing ? { capPricing: options.capPricing } : {}), ...(options.rateOf ? { rateOf: options.rateOf } : {}) };
   const makeRule = (turn?: TurnBudget) => beforeRequestOf({
     turn,
+    ...(options.servedBy && turn?.routedRate && { routedRate: turn.routedRate }),
     capUsd: options.capUsd,
     ...(options.learningCeilingUsd && { learningCeilingUsd: options.learningCeilingUsd }),
     ...pricing,
@@ -249,13 +252,14 @@ export function runCap(options: RunCapOptions): RunCap {
     const charged = by === undefined ? answer : { ...(answer ?? {}), chargedBy: by };
     if (!free && turn?.reserve && !options.absorbs?.(request.paid?.charged_by ?? by ?? "")) {
       const provider = request.paid?.charged_by ?? by;
+      const model = !request.paid && !request.model.startsWith(DECISION_KEY);
       const reservation = await turn.reserve({
         holdUsd: answer?.holdUsd ?? (request.paid ? request.feeUsd ?? 0 : null),
         meter: request.paid ? paidMeter(request.paid.tool) : modelMeter(request.model, provider),
-        ...(!request.paid && options.servedBy && !request.model.startsWith(DECISION_KEY) && { routed: true as const }),
+        ...(model && options.servedBy && { routed: true as const }),
         ...(provider !== undefined && { provider }),
         ...(request.paid?.ledgerId && { ledgerId: request.paid.ledgerId }),
-      });
+      }, model && options.compiling?.() ? options.compiling : undefined);
       if (reservation && "refuse" in reservation) return { ...reservation, limit: "usd" };
       if (reservation) return { ...charged, reservation };
     }
@@ -289,7 +293,7 @@ export function runCap(options: RunCapOptions): RunCap {
     }
     const alone = await without({ ...request, inFlight });
     if (!(alone && "refuse" in alone)) return { ...refused, waits: true };
-    const { capUsd } = admissionLimit(options, turn);
+    const { capUsd } = admissionLimit(options, turn, !request.paid && !request.model.startsWith(DECISION_KEY));
     if (alone.forGood !== false || !alone.figures || capUsd === undefined) return alone;
     const figures = { ...alone.figures, heldUsd: refused.figures.heldUsd ?? 0 };
     // Refused under the run's allowances: in their words, which say what its provider's allowance and the pool leave it
@@ -298,9 +302,11 @@ export function runCap(options: RunCapOptions): RunCap {
     return { ...alone, refuse: aloneRefusal(capUsd, figures), figures };
   };
   // On a run with rates, the run's records as its cap reads them: each charge at its provider's rate.
-  const keyRate = options.modelKeyUsd && options.keyRateOf;
-  const separate = keyRate && options.rateOf;
-  const sessions = options.rateOf && !separate ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
+  // Even with one rate card, a lost routed answer can count at a different rate against the key.
+  const turnRate = options.rateOf ?? (() => 1);
+  const separate = options.keyRateOf;
+  const keyRate: RateOf | undefined = options.modelKeyUsd && (separate ? by => separate(by) : options.servedBy && turnRate);
+  const sessions = options.rateOf && !keyRate ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
   const reports = new PendingCharges();
   const reportSignal = options.reportSignal ?? options.stopped;
   const before = runBooking(sessions, options.judged ? async (request) => {
@@ -309,9 +315,10 @@ export function runCap(options: RunCapOptions): RunCap {
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
   } : judge, {
-    ...(keyRate && separate && { keyPricing: {
-      turn: separate,
-      key: (by: string | undefined) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by),
+    ...(keyRate && { keyPricing: {
+      turn: turnRate,
+      ...(options.servedBy && { servedBy: options.servedBy }),
+      key: (by, meter) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by, meter),
     } }),
     reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
 
@@ -420,13 +427,15 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
     },
     // A receipt stays available to a later claim if this one stops while the
     // runner is returning its price over the channel.
-    async amend(key, price) {
+    async amend(key, price, delivery) {
       if (options.stopped?.aborted) return;
       return reports.track(() => steps.amend(key, async (unitUsd, _receipt, ceilingUsd, evidence, limits) => {
         if (options.stopped?.aborted) return;
         const amount = await chargeWithin(Promise.resolve(price(unitUsd, key, ceilingUsd, evidence, limits)));
         return options.stopped?.aborted ? undefined : amount;
-      }));
+      }, delivery?.acknowledge ? { ...delivery, acknowledge: async (receipt, usd) =>
+        !options.stopped?.aborted && await delivery.acknowledge!(receipt, usd, options.stopped) && !options.stopped?.aborted,
+      } : delivery));
     },
     rememberCharge: steps.rememberCharge,
     settle: (id, usd, options) => steps.settle(id, options?.givenBack ? 0 : usd, options),

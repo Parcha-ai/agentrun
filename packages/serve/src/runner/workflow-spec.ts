@@ -40,6 +40,7 @@ import { loadArchilSettings } from "../archil-settings.js";
 import { DOCUMENTS_ENV, imageLoader } from "../pdf-pages.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { COMPUTER_ROOT, runFolder, runTempFolder } from "../workspace/paths.js";
+import { runZone } from "../environment.js";
 import { held as runnerSeam } from "./held.js";
 import { mountRefused, openRunWorkspace } from "../workspace/run-workspace.js";
 import { readOwnFolderMark, writeOwnFolderMark } from "./own-folder-mark.js";
@@ -65,6 +66,7 @@ import { type ModelRoute, routeOf } from "./model-route.js";
 import { capModelOf, PI_WIRES, storeSettings, traceOfRoute } from "./adapter-run-spec.js";
 import { policyFor } from "./adapters/pi.js";
 import { sessionProvider } from "../port-models.js";
+import { admittingDecision } from "./decision-ticket.js";
 import { journalSessions } from "./sessions.js";
 import { allowancesNowOf, type BudgetData, type EndData, KINDS, NODE_LOG_SESSION, type RaiseData, WORKFLOW_SESSION } from "./journal-kinds.js";
 import type { NodeLine } from "../pause.js";
@@ -180,7 +182,7 @@ export interface WorkflowSpecDeps extends DirectDeps {
   /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
    *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
   readonly keyHeardFor?: (runId: string) => KeyHeard;
-  readonly store: Pick<Store, "runs" | "agents" | "flush" | "sealedKeys" | "settings" | "sealedSecrets" | "readJournal" | "commands">;
+  readonly store: Pick<Store, "runs" | "agents" | "triggers" | "flush" | "sealedKeys" | "settings" | "sealedSecrets" | "readJournal" | "commands">;
   readonly env?: NodeJS.ProcessEnv;
   /** The runner's seal key, for reading a claim's sealed secrets from the store (claim-secrets.ts). Given in production, so
    *  the default decision providers and image loader read the run's own stored keys; a test that injects decisionProvidersOf
@@ -511,6 +513,9 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     const operatorSystem = read.launch?.operatorSystem;
     const complete = completer(models as never, (tier) => modelOf(tier as string | undefined), undefined as never, operatorSystem);
 
+    // In a run's own process only its parent runner can read the trigger.
+    const seam = deps.sealKey ? undefined : runnerSeam();
+    const zone = seam ? await seam.runZone() : await runZone(deps.store, read.launch?.inputOrigin);
     let booking: Awaited<ReturnType<typeof modelPortFor>> | undefined;
 
     const spec: WorkflowRunSpec = {
@@ -532,6 +537,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         hooks.setPark(loopHooks);
         const hostDeps: WorkflowHostDeps = {
           operatorSystem,
+          zone,
           modelOf,
           // Each model node's execution, kept on the node log (KINDS.nodeModel) before it runs: its path, the tier it asked
           // for and the model id that tier's route sends it to, so the run's graph says what each execution ran on, and a
@@ -975,7 +981,7 @@ function reservedBooking(held: Reservation): PaidBooking {
     },
     settle: async (_id, usd, options) => settleReservation(held, usd, options),
     rememberCharge: async (_id, receipt) => held.paid.rememberCharge?.(held.id, receipt),
-    amend: async (key, price) => held.paid.amend?.(key, price),
+    amend: async (key, price, delivery) => held.paid.amend?.(key, price, delivery),
   };
 }
 
@@ -1298,8 +1304,9 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
         const request = priced.get(params);
         const cap = deps.getCap();
         if (!request || !cap) return judge(params);
+        const admission = { decisionId: request.id };
         try {
-          await cap.admit(request);
+          await admittingDecision.run(admission, () => cap.admit(request));
         } catch (error) {
           // A refusal the cap read: told to `before` (which parks or fails the run once the driver has ended the request),
           // and thrown here as a request that never left, so the driver ends it failed with nothing spent.
@@ -1312,7 +1319,7 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
           throw error;
         }
         try {
-          const result = await judge(params);
+          const result = await admittingDecision.run(admission, () => judge(params));
           await cap.settle(request.id, { end: "charged", usd: finiteUsd(result?.cost_usd) });
           return result;
         } catch (error) {

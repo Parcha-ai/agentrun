@@ -163,7 +163,11 @@ async function relayed(t, secrets, github) {
   };
   // What the relay sent exec-server: each frame of Codex's as it went on.
   const forwarded = () => client.written.join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-  return { run, read, folder, sent: () => ws.sent.join("\n"), forwarded };
+  const readFile = async (path) => {
+    send({ id: ++id, method: "fs/readFile", params: { path: pathToFileURL(path).href } });
+    return until((m) => m.id === id && (m.result || m.error), "file answer");
+  };
+  return { run, read, readFile, folder, sent: () => ws.sent.join("\n"), forwarded };
 }
 
 test("a Codex pane's command gets its granted keys in its own process's environment through the exec-server relay; what it prints reaches Codex as *s; ls lists the names", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
@@ -230,6 +234,12 @@ test("a value granted to a Codex pane's agent is cut from what any of its comman
   await secrets.prime();
   const codex = await relayed(t, secrets);
   writeFileSync(join(codex.folder, "held.txt"), `token=${fx.values.github}\n`);
+  const held = await codex.readFile(join(codex.folder, "held.txt"));
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+  const plain = join(codex.folder, "plain.txt");
+  writeFileSync(plain, "unchanged");
+  assert.equal(Buffer.from((await codex.readFile(plain)).result.dataBase64, "base64").toString(), "unchanged");
   const shown = await codex.run("cat held.txt");
   assert.equal(shown.output, `token=${stars(fx.values.github)}\n`);
   const split = await codex.run("head -c 18 held.txt; sleep 0.4; tail -c +19 held.txt");
@@ -278,6 +288,121 @@ test("a chunk Codex reads again after its cut form is no longer kept comes back 
   const again = read.result.chunks.map((one) => text(one.chunk));
   assert.deepEqual(again.map((one) => one.length), [head, tail].map((one) => text(one.chunk).length), "each chunk keeps its length");
   for (const piece of again) assert.equal(piece.includes(value.slice(10)) || piece.includes(value.slice(0, 10)), false, `no piece of the value: ${piece}`);
+});
+
+test("a file read whose content holds a value only in its JSON-escaped form (a quote and a newline escaped) is refused; a read of other content passes", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const value = 'ghp_quote"and\nnewline0123456789';
+  const relay = codexRelay({ shown: () => [value] });
+  const file = JSON.stringify({ token: value });
+  assert.equal(file.includes(value), false, "the file holds only the escaped form");
+  const answer = async (id, content) => {
+    await relay.inbound(JSON.stringify({ id, method: "fs/readFile", params: { path: "/tmp/settings.json" } }));
+    return JSON.parse(relay.outbound(JSON.stringify({ id, result: { dataBase64: Buffer.from(content).toString("base64") } })));
+  };
+  const held = await answer(1, file);
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+  const plain = await answer(2, JSON.stringify({ token: "other" }));
+  assert.equal(Buffer.from(plain.result.dataBase64, "base64").toString(), '{"token":"other"}');
+});
+
+/** The relay's answer to an `fs/readFile` whose file is `bytes`, as the Codex side gets it. */
+async function fileRead(relay, id, bytes) {
+  await relay.inbound(JSON.stringify({ id, method: "fs/readFile", params: { path: "/tmp/file" } }));
+  return JSON.parse(relay.outbound(JSON.stringify({ id, result: { dataBase64: Buffer.from(bytes).toString("base64") } })));
+}
+
+test("a file read holding a held value as written is refused, a value with a quote and a backslash in it too", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  for (const value of ["ghp_written0123456789abcdefghij", 'ghp_wr"itten\\0123456789abcdefg']) {
+    const held = await fileRead(codexRelay({ shown: () => [value] }), 1, `token=${value}\n`);
+    assert.equal(held.error?.code, -32000, value);
+    assert.equal(held.result, undefined);
+  }
+});
+
+const FORMED = "ghp_forms0123456789abcdefghij";
+for (const [i, file] of [
+  `token=${FORMED.slice(0, 12)}\n${FORMED.slice(12)}\n`,
+  `token=${FORMED.slice(0, 12)}\r\n    ${FORMED.slice(12)}\n`,
+  `token=${FORMED.slice(0, 12)}\x1b[1m${FORMED.slice(12)}\x1b[0m\n`,
+].entries()) {
+  test(`a file read holding a held value in a form command output masks is refused (form ${i + 1})`, async () => {
+    const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+    const { byteMask } = await import("../dist/onepassword/screen-mask.js");
+    assert.equal(file.includes(FORMED), false, "the file never holds the value as written");
+    assert.notEqual(byteMask(() => [FORMED])(Buffer.from(file)).toString(), file, "command output masks it");
+    const held = await fileRead(codexRelay({ shown: () => [FORMED] }), 1, file);
+    assert.equal(held.error?.code, -32000);
+    assert.equal(held.result, undefined);
+  });
+}
+
+test("a file read holding a held value base64, base64url or hex encoded, or wrapped as base64 (76 characters) and xxd -p (60) print it, is refused", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  // Bytes that make base64 use + and / and base64url use - and _; long enough that both wraps apply.
+  const value = `??>??/${FORMED}${FORMED}`;
+  const bytes = Buffer.from(value);
+  const base64 = bytes.toString("base64");
+  const hex = bytes.toString("hex");
+  const files = {
+    base64: `token=${base64}\n`,
+    base64url: `token=${bytes.toString("base64url")}\n`,
+    hex: `${hex.toUpperCase()}\n`,
+    "base64 wrapped": `${base64.slice(0, 76)}\n${base64.slice(76)}\n`,
+    "hex wrapped": `${hex.slice(0, 60)}\n${hex.slice(60, 120)}\n${hex.slice(120)}\n`,
+  };
+  for (const [name, file] of Object.entries(files)) {
+    assert.equal(file.includes(value), false, `${name}: the file never holds the value as written`);
+    const held = await fileRead(codexRelay({ shown: () => [value] }), 1, file);
+    assert.equal(held.error?.code, -32000, name);
+    assert.equal(held.result, undefined, name);
+  }
+});
+
+test("a file read holding a held value's hex only inside a terminal link's URL, which a person never sees, is refused, as command output masks it", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const { byteMask } = await import("../dist/onepassword/screen-mask.js");
+  const value = FORMED;
+  const hex = Buffer.from(value).toString("hex");
+  // An OSC 8 link: the URL is in the bytes, and only "open" is shown.
+  const file = `\x1b]8;;https://example.test/?k=${hex}\x1b\\open\x1b]8;;\x1b\\\n`;
+  assert.equal(file.includes(value), false, "the file never holds the value as written");
+  assert.equal(byteMask(() => [value])(Buffer.from(file)).toString(), file.replace(hex, "*".repeat(hex.length)), "command output masks the URL's hex");
+  const held = await fileRead(codexRelay({ shown: () => [value] }), 1, file);
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+});
+
+test("a file read holding a held value's base64 with its slashes escaped (\\/) is refused, as command output masks it", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const { byteMask } = await import("../dist/onepassword/screen-mask.js");
+  // ? is 0x3f: its base64 is full of slashes.
+  const value = `??????${FORMED}`;
+  const escaped = Buffer.from(value).toString("base64").replaceAll("/", "\\/");
+  const file = `{"token":"${escaped}"}\n`;
+  assert.equal(byteMask(() => [value])(Buffer.from(file)).toString().includes(escaped), false, "command output masks it");
+  const held = await fileRead(codexRelay({ shown: () => [value] }), 1, file);
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+});
+
+test("a file read with no held value in it comes back byte for byte: text, binary bytes, an empty file and control bytes", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const value = "ghp_clean0123456789abcdefghij";
+  const relay = codexRelay({ shown: () => [value] });
+  const files = [
+    Buffer.from("plain text, with a line\nand another\n"),
+    Buffer.from(Array.from({ length: 256 }, (_, i) => 255 - i)),
+    Buffer.alloc(0),
+    Buffer.from(`\x1b[31mred\x1b[0m\r\n\x00\x07\x08\t${value.slice(0, 7)}\n`),
+  ];
+  for (const [i, file] of files.entries()) {
+    const back = await fileRead(relay, i + 1, file);
+    assert.equal(back.error, undefined, `file ${i + 1}: not refused`);
+    assert.deepEqual(Buffer.from(back.result.dataBase64, "base64"), file, `file ${i + 1}: byte for byte`);
+  }
 });
 
 test("a command whose grant the pane's keys don't answer in time is refused at the relay's deadline, so the frames after it go on; the late answer is not used", { timeout: 10_000 }, async () => {

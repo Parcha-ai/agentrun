@@ -784,7 +784,7 @@ export type Run = {
   poll_after_ms: number;
   completed_turn?: string;
   existing?: true;
-  pane?: "codex" | "pi" | "claude" | "agy";
+  pane?: string;
   sdk?: {
     runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
     model: string | null;
@@ -1270,7 +1270,7 @@ export type RunCreateInline = {
   tool_settings?: Record<string, {
     permission: "deny";
   }>;
-  pane?: "codex" | "pi" | "claude" | "agy";
+  pane?: "codex";
   pane_name?: string;
 };
 
@@ -1413,7 +1413,7 @@ export type RunCreate = {
   tool_settings?: Record<string, {
     permission: "deny";
   }>;
-  pane?: "codex" | "pi" | "claude" | "agy";
+  pane?: "codex";
   pane_name?: string;
   mcp_grants?: Array<{
     server: string;
@@ -1570,11 +1570,11 @@ export type Capabilities = {
   limits: Limits;
   result_guard: {
     mode: "off" | "shadow" | "gate";
-    injection: "off" | "direct" | "unavailable";
+    injection: "off" | "direct" | "operator_gateway" | "unavailable";
   };
   page_guard: {
     mode: "off" | "warn" | "shadow" | "gate";
-    route: "direct" | "unavailable";
+    route: "direct" | "operator_gateway" | "unavailable";
   };
   hosted?: boolean;
   deployments?: boolean;
@@ -7434,9 +7434,9 @@ export type GetCapabilitiesResponse = Capabilities;
 
 /** Whether this server can serve (GET /health). */
 export type GetHealthResponse = {
-  status: "ok" | "degraded" | "failing" | "warming";
+  status: "ok" | "degraded" | "failing" | "warming" | "standby" | "draining";
   checks: {
-    store: "ok" | "does_not_open" | "opening";
+    store: "ok" | "does_not_open" | "opening" | "standby" | "draining";
     disk: "ok" | "below_floor" | "cannot_check";
     runner?: "refused";
   };

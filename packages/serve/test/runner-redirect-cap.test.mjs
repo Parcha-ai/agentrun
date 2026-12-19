@@ -237,6 +237,7 @@ for (const hold of [1, 2]) {
     assert.equal(await run.own(0.4), 0.4);
     const { line, total } = await run.usage();
     assert.deepEqual([line("fal").usd, line("other").usd, total.usd], [1.5, 0.4, 1.9], "/usage");
+    assert.equal((await paidPartsOverStore(run.store, runId)).absorbed_usd, null, "the raw journal still lacks the source price");
     assert.deepEqual(await readOf(run), { tools_usd: 1.9, lines: { usd: 1.9, billable_usd: 1.9 }, billable: 1.9 }, "the read, at /usage's figures");
   });
   test(`the run read, source held ${hold} redirected at 1.5 and refused, C never reports: the read bills 1.5, C absorbed, as /usage`, async (t) => {
@@ -501,15 +502,26 @@ async function turned(t) {
 }
 const turnFacts = (row) => ({ turn: row.turn ? { id: row.turn.id, settled: row.turn.settled } : null, charges: Object.values(row.charges ?? {}).map((c) => c.micros).sort((a, b) => a - b), settled: row.settled });
 
+test("an outstanding fal source prevents buying a redirect destination", async t => {
+  const r = await turned(t);
+  const ledger = r.make();
+  const both = ledger.over(await r.open());
+  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
+  await both.settle(A, null, { awaitingCharge: { key: A } });
+  await assert.rejects(both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true }), /still unknown/);
+  await ledger.spentUsd();
+  assert.deepEqual(turnFacts(await r.row()), { turn: { id: "turn-1", settled: 2000000 }, charges: [2000000], settled: 2000000 });
+});
+
 test("with a turn budget, a refused redirect writes no turn charge, and the source's own report commits its amount once", async (t) => {
   const r = await turned(t);
   const paid = await r.open();
   const ledger = r.make();
   const both = ledger.over(paid);
-  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
-  await both.settle(A, null, { awaitingCharge: { key: A } });
   await both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
   await both.settle(C, null, { awaitingCharge: { key: C } });
+  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
+  await both.settle(A, null, { awaitingCharge: { key: A } });
   // A settle's write lands after it returns: wait for it before the first read of the row.
   await ledger.spentUsd();
   const before = turnFacts(await r.row());
@@ -534,10 +546,10 @@ test("with a turn budget, a refused redirect above the source's hold raises the 
   const paid = await r.open();
   const ledger = r.make(r.claim, { timeUsd: 0, otherUsd: 0, allowances: [{ provider: "fal", usd: 2 }] });
   const both = ledger.over(paid);
-  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
-  await both.settle(A, null, { awaitingCharge: { key: A } });
   await both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
   await both.settle(C, null, { awaitingCharge: { key: C } });
+  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
+  await both.settle(A, null, { awaitingCharge: { key: A } });
   await ledger.spentUsd();
   const before = turnFacts(await r.row());
   const ledgerIdA = (await r.row()).awaiting[A]?.ledgerId;
@@ -669,10 +681,10 @@ test("with a turn budget, a source held at 1 whose own 1.5 report was committed 
   const paid = await r.open();
   const ledger = r.make();
   const both = ledger.over(paid);
-  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
-  await both.settle(A, null, { awaitingCharge: { key: A } });
   await both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
   await both.settle(C, null, { awaitingCharge: { key: C } });
+  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
+  await both.settle(A, null, { awaitingCharge: { key: A } });
   await ledger.spentUsd();
   const id = (await r.row()).awaiting[A].ledgerId;
   const lost = ledger.over({ ...paid, amend: async (key, price) => { await price(undefined, key); throw new Error("the acknowledgement was lost"); } });

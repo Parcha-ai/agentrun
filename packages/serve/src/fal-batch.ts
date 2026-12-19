@@ -1,3 +1,4 @@
+import { batchMembers } from "./runner/paid-receipts.js";
 import type { McpCallResult } from "@parcha/agentrun-kernel";
 import { FAL_UNPRICED_HOLD_USD, FAL_UNPRICED_LEAST_USD, falReplyBody, type FalBatchItem } from "./fal-price.js";
 import { GIVEN_BACK, LEFT_OPEN, paidStep, type PaidBooking } from "./paid-calls.js";
@@ -124,8 +125,8 @@ export async function sendFalBatch(options: {
     for (const [at, share] of shares.entries()) {
       if ("rejected" in share) continue;
       const item = items[at]!;
-      const step = await paidStep(paid, call, { name, by, holdUsd: share.usd, basis: item.basis, pending: true, ...(item.holdUsd === null || item.estimate ? { pendingEstimate: true } : {}), tool: "fal.submit_jobs" },
-        async () => undefined, () => LEFT_OPEN);
+      const step = await batchMembers.run(new Set(held.map(h => h.id)), () => paidStep(paid, call, { name, by, holdUsd: share.usd, basis: item.basis, pending: true, ...(item.holdUsd === null || item.estimate ? { pendingEstimate: true } : {}), tool: "fal.submit_jobs" },
+        async () => undefined, () => LEFT_OPEN));
       if ("refused" in step) return step;
       if (!step.open) return { refused: "A job could not be reserved. Nothing was sent." };
       if (item.holdUsd === null || item.estimate) unknown++;

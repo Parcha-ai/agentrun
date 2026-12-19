@@ -153,11 +153,11 @@ export interface components {
     limits: components["Limits"];
     result_guard: {
       mode: "off" | "shadow" | "gate";
-      injection: "off" | "direct" | "unavailable";
+      injection: "off" | "direct" | "operator_gateway" | "unavailable";
     };
     page_guard: {
       mode: "off" | "warn" | "shadow" | "gate";
-      route: "direct" | "unavailable";
+      route: "direct" | "operator_gateway" | "unavailable";
     };
     hosted?: boolean;
     deployments?: boolean;
@@ -1067,7 +1067,7 @@ export interface components {
     poll_after_ms: number;
     completed_turn?: string;
     existing?: true;
-    pane?: "codex" | "pi" | "claude" | "agy";
+    pane?: string;
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;
@@ -1533,7 +1533,7 @@ export interface components {
     tool_settings?: Record<string, {
       permission: "deny";
     }>;
-    pane?: "codex" | "pi" | "claude" | "agy";
+    pane?: "codex";
     pane_name?: string;
     mcp_grants?: {
       server: string;
@@ -1612,7 +1612,7 @@ export interface components {
     tool_settings?: Record<string, {
       permission: "deny";
     }>;
-    pane?: "codex" | "pi" | "claude" | "agy";
+    pane?: "codex";
     pane_name?: string;
   };
   RunCreateMedia: {
@@ -3697,9 +3697,9 @@ export interface operations {
   getHealth: {
     body: never;
     answer: {
-      status: "ok" | "degraded" | "failing" | "warming";
+      status: "ok" | "degraded" | "failing" | "warming" | "standby" | "draining";
       checks: {
-        store: "ok" | "does_not_open" | "opening";
+        store: "ok" | "does_not_open" | "opening" | "standby" | "draining";
         disk: "ok" | "below_floor" | "cannot_check";
         runner?: "refused";
       };

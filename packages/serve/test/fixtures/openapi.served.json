@@ -2128,7 +2128,7 @@
           "runs"
         ],
         "summary": "End the current turn",
-        "description": "Aborts the turn that is running. The run stays open: its status becomes `input_required` with state `idle`,\nand a message within `limits.input_wait_s` starts a new turn (after that the run ends `input_expired`). Stopping a run with no turn running changes nothing and answers\n`stopped: false`.\n\nA TUI pane's run (`agentrun claude`, `codex`, `pi` or `agy`) takes no messages, so a stop ends it for good, as a cancel\ndoes: it ends `cancelled`, whether a turn was running or not.\nHere its status becomes `input_required` with state `idle` and `pending` kind `stopped`, in the run's read, in the run list and in its `run.needs_input` webhook, until a message starts its next turn.\n",
+        "description": "Aborts the turn that is running. The run stays open: its status becomes `input_required` with state `idle`,\nand a message within `limits.input_wait_s` starts a new turn (after that the run ends `input_expired`). Stopping a run with no turn running changes nothing and answers\n`stopped: false`.\n\nA pane run (`agentrun codex`) takes no messages, so a stop ends it for good, as a cancel\ndoes: it ends `cancelled`, whether a turn was running or not.\nHere its status becomes `input_required` with state `idle` and `pending` kind `stopped`, in the run's read, in the run list and in its `run.needs_input` webhook, until a message starts its next turn.\n",
         "x-agentrun-backends": [
           "hosted",
           "local"
@@ -3436,9 +3436,11 @@
                         "ok",
                         "degraded",
                         "failing",
-                        "warming"
+                        "warming",
+                        "standby",
+                        "draining"
                       ],
-                      "description": "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk."
+                      "description": "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk. With `AGENTRUN_HANDOFF=1` on a Postgres store: `standby` (200) while another server holds the store and this one holds its requests until it takes over; `draining` (503) once asked to stop, while it hands over."
                     },
                     "checks": {
                       "type": "object",
@@ -3452,7 +3454,9 @@
                           "enum": [
                             "ok",
                             "does_not_open",
-                            "opening"
+                            "opening",
+                            "standby",
+                            "draining"
                           ]
                         },
                         "disk": {
@@ -3524,9 +3528,11 @@
                         "ok",
                         "degraded",
                         "failing",
-                        "warming"
+                        "warming",
+                        "standby",
+                        "draining"
                       ],
-                      "description": "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk."
+                      "description": "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk. With `AGENTRUN_HANDOFF=1` on a Postgres store: `standby` (200) while another server holds the store and this one holds its requests until it takes over; `draining` (503) once asked to stop, while it hands over."
                     },
                     "checks": {
                       "type": "object",
@@ -3540,7 +3546,9 @@
                           "enum": [
                             "ok",
                             "does_not_open",
-                            "opening"
+                            "opening",
+                            "standby",
+                            "draining"
                           ]
                         },
                         "disk": {
@@ -6976,7 +6984,7 @@
                               "string",
                               "null"
                             ],
-                            "description": "The pane's CLI (codex, pi, claude, agy); null when its launch can't be read."
+                            "description": "The pane's CLI (codex); null when its launch can't be read."
                           },
                           "state": {
                             "type": "string"
@@ -7173,7 +7181,7 @@
           "runs"
         ],
         "summary": "EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece",
-        "description": "A pane run's pieces of its CLI's own session files (a Codex thread, a pi session), in the order they were appended, after `after` (the `cursor` of an earlier page; absent, from the start). Each piece is `path` (under the CLI's sessions folder) and `text` (what was appended there), with its `entry_id`. A piece's `text` is the run's journal text cut by the run's secrets at this read (as its timeline is): a granted secret value comes back cut, never raw, and a run whose cut cannot be read is 403. A page holds at most `limit` pieces (1 to 500, default 500) and about 4 MiB of text (it stops before the piece that would pass it, and always holds at least one), and looks through at most 5000 journal entries; `has_more` says a next page may hold more, and `cursor` is where it starts. A reader keeps one cursor per run. 404 for a run that is no pane run.",
+        "description": "A pane run's pieces of its Codex thread files, in the order they were appended, after `after` (the `cursor` of an earlier page; absent, from the start). Each piece is `path` (under the CLI's sessions folder) and `text` (what was appended there), with its `entry_id`. A piece's `text` is the run's journal text cut by the run's secrets at this read (as its timeline is): a granted secret value comes back cut, never raw, and a run whose cut cannot be read is 403. A page holds at most `limit` pieces (1 to 500, default 500) and about 4 MiB of text (it stops before the piece that would pass it, and always holds at least one), and looks through at most 5000 journal entries; `has_more` says a next page may hold more, and `cursor` is where it starts. A reader keeps one cursor per run. 404 for a run that is no pane run.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RunId"
@@ -7221,7 +7229,7 @@
                     },
                     "harness": {
                       "type": "string",
-                      "description": "The pane's CLI (codex, pi, claude, agy)."
+                      "description": "The pane's CLI (codex)."
                     },
                     "rollouts": {
                       "type": "array",
@@ -63367,6 +63375,7 @@
                 "enum": [
                   "off",
                   "direct",
+                  "operator_gateway",
                   "unavailable"
                 ]
               }
@@ -63393,11 +63402,12 @@
               "route": {
                 "enum": [
                   "direct",
+                  "operator_gateway",
                   "unavailable"
                 ]
               }
             },
-            "description": "Configured page guard mode and operator route. Direct means a TypeSafe key is configured and web Jev is enabled. No probe is sent.",
+            "description": "Configured page guard mode and operator route. Direct uses the operator’s TypeSafe key. operator_gateway uses the operator’s model gateway account. No probe is sent.",
             "x-agentrun-serve": "pageguard/1"
           },
           "hosted": {
@@ -64446,11 +64456,11 @@
                           "items": {
                             "type": "string"
                           },
-                          "description": "Models a decision node may name (its `model`) on this provider here, present only where it runs and some are known. parallel: one a mode (`parallel-fast`), on either route, and the only models it takes. jev: TypeSafe's names (`jev-latest`, the version AgentRun pins, `jev-preview`) on TypeSafe's route and the gateway's; absent on OpenRouter's route, which names Jev otherwise. openrouter: the Decisions models OpenRouter's public catalog lists, as this server last read it (at its start, and again after a read that failed; an answer never waits on it), absent until a read succeeds. jev's and openrouter's are suggestions, not a closed list: a node may name any model the provider takes."
+                          "description": "Models a decision node may name (its `model`) on this provider here, present only where it runs and some are known. parallel: one a mode (`parallel-fast`), on either route, and the only models it takes. jev: on the operator account, only the pinned version and `jev-1.14.0`, otherwise TypeSafe's names (`jev-latest`, the pinned version, `jev-preview`) on TypeSafe's route and the gateway's; absent on OpenRouter's route, which names Jev otherwise. openrouter: the Decisions models OpenRouter's public catalog lists, as this server last read it (at its start, and again after a read that failed; an answer never waits on it), absent until a read succeeds. Unless `closed` is true, a node may name any model the provider takes."
                         },
                         "closed": {
                           "type": "boolean",
-                          "description": "true, beside `models`, when they are the only models the provider takes here (parallel). Absent where they are suggestions and a node may name another (jev, openrouter)."
+                          "description": "true, beside `models`, when they are the only models the provider takes here (parallel and operator-paid jev). Absent where they are suggestions."
                         }
                       }
                     }
@@ -68730,12 +68740,9 @@
           "pane": {
             "type": "string",
             "enum": [
-              "codex",
-              "pi",
-              "claude",
-              "agy"
+              "codex"
             ],
-            "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). A start joins the agent's live pane of the name it asks (`pane_name`; none, its newest live pane): of its CLI it answers that run (`existing`), and of the other CLI it is 409 `agent_not_runnable`. An agent has at most one live pane unless the server says more (`AGENTRUN_PANES_PER_AGENT`), and a start past that is 409 `pane_limit`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits` and `cap_pricing`. A pane prices requests at their worst case against `max_cost_usd`. If `capabilities.budgets.pane_ceiling` is true, `ceiling_usd` can bound future raises of that cap. Joining an existing pane keeps its budget.",
+            "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a Codex session for an agent whose computer is a sandbox. Its model uses a Responses route. Attach with `agentrun codex` through GET /v2/runs/{run_id}/attach/codex. Its agent loop runs on the runner. Every command runs in a sandbox made when the session first needs one, with the agent's workspace mounted. A start joins the live pane named by `pane_name`, or the newest live pane when no name is given, and returns that run (`existing`). An agent has at most one live pane unless the server says more (`AGENTRUN_PANES_PER_AGENT`), and a start past that is 409 `pane_limit`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits` and `cap_pricing`. A pane prices requests at their worst case against `max_cost_usd`. If `capabilities.budgets.pane_ceiling` is true, `ceiling_usd` can bound future raises of that cap. Joining an existing pane keeps its budget.",
             "x-agentrun-serve": "pane/1"
           },
           "pane_name": {
@@ -68900,14 +68907,14 @@
                   },
                   "field": {
                     "type": "string",
-                    "description": "Where it came from: the `output` field holding it, `final_answer` (a run whose agent has no `output_schema`), or `artifact` (a workflow's artifact node)."
+                    "description": "Where it came from: the `output` field holding it, `final_answer` (a run whose agent has no `output_schema`, or a workflow whose last step writes its report), or `artifact` (a workflow's artifact node)."
                   },
                   "title": {
                     "type": "string",
                     "description": "Its output field's schema `title`, else the file's name; absent for an untitled report."
                   }
                 },
-                "description": "The deliverable a console shows first. An agentic run's is the `output` field its agent's `output_schema` names in `x-artifact` (a Markdown string is the report itself, any other string a run file's path), else the first field marked `contentMediaType: text/markdown`, else none; with no `output_schema`, its `final_answer`. A workflow run's is its terminal artifact node's file, else its report node's `report_markdown`. Null when the run names none, or when what it names is not shown (`problem`)."
+                "description": "The deliverable a console shows first. An agentic run's is the `output` field its agent's `output_schema` names in `x-artifact` (a Markdown string is the report itself, any other string a run file's path), else the first field marked `contentMediaType: text/markdown`, else none; with no `output_schema`, its `final_answer`. A workflow run's is its terminal report (a report node, or a `markdown` or `report` artifact) as `final_answer`, even when `output.path` selects other data; else its terminal artifact node's file; else a `report_markdown` its output holds. Null when the run names none, or when what it names is not shown (`problem`)."
               },
               "embeds": {
                 "type": "array",
@@ -69605,14 +69612,8 @@
           },
           "pane": {
             "type": "string",
-            "enum": [
-              "codex",
-              "pi",
-              "claude",
-              "agy"
-            ],
-            "description": "EXPERIMENTAL: the CLI a pane run is a live session of (its start's `pane`). A pane takes its messages in that CLI, attached with `agentrun <cli> --run <run id>`: POST /runs/{run_id}/messages refuses them (409 not_continuable). Absent on every other run.",
-            "x-agentrun-serve": "pane/3"
+            "description": "EXPERIMENTAL: the CLI named at pane start. Saved runs keep the original name even when that CLI is no longer supported. For a live Codex pane, attach with `agentrun codex --run <run id>`. POST /runs/{run_id}/messages refuses pane messages (409 not_continuable). Absent on every other run.",
+            "x-agentrun-serve": "pane/4"
           },
           "sdk": {
             "x-agentrun-python-preserve-object": true,
@@ -76145,12 +76146,9 @@
           "pane": {
             "type": "string",
             "enum": [
-              "codex",
-              "pi",
-              "claude",
-              "agy"
+              "codex"
             ],
-            "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). A start joins the agent's live pane of the name it asks (`pane_name`; none, its newest live pane): of its CLI it answers that run (`existing`), and of the other CLI it is 409 `agent_not_runnable`. An agent has at most one live pane unless the server says more (`AGENTRUN_PANES_PER_AGENT`), and a start past that is 409 `pane_limit`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits` and `cap_pricing`. A pane prices requests at their worst case against `max_cost_usd`. If `capabilities.budgets.pane_ceiling` is true, `ceiling_usd` can bound future raises of that cap. Joining an existing pane keeps its budget.",
+            "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a Codex session for an agent whose computer is a sandbox. Its model uses a Responses route. Attach with `agentrun codex` through GET /v2/runs/{run_id}/attach/codex. Its agent loop runs on the runner. Every command runs in a sandbox made when the session first needs one, with the agent's workspace mounted. A start joins the live pane named by `pane_name`, or the newest live pane when no name is given, and returns that run (`existing`). An agent has at most one live pane unless the server says more (`AGENTRUN_PANES_PER_AGENT`), and a start past that is 409 `pane_limit`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits` and `cap_pricing`. A pane prices requests at their worst case against `max_cost_usd`. If `capabilities.budgets.pane_ceiling` is true, `ceiling_usd` can bound future raises of that cap. Joining an existing pane keeps its budget.",
             "x-agentrun-serve": "pane/1"
           },
           "pane_name": {

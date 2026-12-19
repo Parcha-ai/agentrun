@@ -98,10 +98,12 @@ describe("NodeForm, generated from the schema", () => {
         kinds.add(String(node.node));
         if (node.node === "route" && node.valuePath !== undefined) byValue = true;
         const host = mount(doc, path);
-        expect(shownFields(host).sort(), `${path} (${String(node.node)})`).toEqual([...editableFields(node)].sort());
+        // The document accepts a legacy Markdown path, but only a file artifact can edit it.
+        const visible = editableFields(node).filter(name => !(node.node === "artifact" && node.type === "markdown" && name === "path"));
+        expect(shownFields(host).sort(), `${path} (${String(node.node)})`).toEqual(visible.slice().sort());
         for (const slot of CHILD_SLOTS) expect(host.querySelector(`[data-field="${slot}"]`), `${path} ${slot}`).toBeNull();
         const required = requiredFields(node);
-        for (const name of editableFields(node)) {
+        for (const name of visible) {
           const field = fieldOf(host, name);
           expect(field.hasAttribute("data-required"), `${path} ${name} marked required`).toBe(required.includes(name));
           if (required.includes(name)) expect(field.querySelector('[id$="-label"]')?.textContent, `${path} ${name}`).toContain("*");
@@ -113,6 +115,21 @@ describe("NodeForm, generated from the schema", () => {
     }
     expect([...kinds].sort()).toEqual([...WORKFLOW_NODE_KINDS].sort());
     expect(byValue, "a route by value as well as a judged route").toBe(true);
+  });
+  it("keeps a prose download name through a type change and requires Path for a file", async () => {
+    const path = "/root/steps/1";
+    const doc = setField(artifact, path, "path", "notes.md").doc;
+    const host = mount(doc, path);
+    const kind = textControl(host, "type");
+    expect(shownFields(host)).not.toContain("path");
+    await type(kind, "pdf");
+    await leave(kind);
+    expect(fieldOf(host, "path").hasAttribute("data-required")).toBe(true);
+    expect(textControl(host, "path").value).toBe("notes.md");
+    await type(kind, "report");
+    await leave(kind);
+    expect(shownFields(host)).not.toContain("path");
+    drop(host);
   });
   it("labels each field in words, the raw name being what the document says, not what a person reads", () => {
     const labelOf = (host: Element, name: string) => fieldOf(host, name).querySelector("label, [id$='-label']")?.firstChild?.textContent ?? null;
@@ -915,11 +932,12 @@ describe("NodeForm, a decision node's rule on its answers", () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, SIFT, { onDoc });
     expect(fieldOf(host, "keep").getAttribute("data-choice")).toBe("rule");
-    const path = picker(fieldOf(host, "keep"), "Keep path")!;
+    const path = picker(fieldOf(host, "keep"), "question")!;
     const options = await optionsOf(path);
     expect(options.map((option) => option.value)).toEqual(["", "valid", "valid.confidence"]);
     expect(options.find((option) => option.value === "valid")!.text).toContain("Does the text name a real thing?");
     await pick(path, "valid");
+    expect(gteOf(host, "keep").value).toBe("0.5");
     const kept = setField(allKinds, SIFT, "keep", { path: "valid" });
     expect(onDoc.mock.calls[0]).toEqual([kept.doc, kept]);
     await type(gteOf(host, "keep"), "0.8");
@@ -933,7 +951,7 @@ describe("NodeForm, a decision node's rule on its answers", () => {
   });
   it("keeps a rule's part that names nothing the node has, picked", async () => {
     const doc = setField(setField(allKinds, SIFT, "keep", { path: "gone", gte: 2 }).doc, ROUTE, "unsure", { branch: "lost", gte: 0.5 }).doc;
-    const keep = picker(fieldOf(mount(doc, SIFT), "keep"), "Keep path")!;
+    const keep = picker(fieldOf(mount(doc, SIFT), "keep"), "question")!;
     expect(keep.getAttribute("data-value")).toBe("gone");
     expect((await optionsOf(keep)).map((option) => option.value)).toEqual(["", "valid", "valid.confidence", "gone"]);
     drop(document.querySelector("[data-node-form]")!.parentElement!);
@@ -1948,5 +1966,138 @@ describe("the node form's stories", () => {
     expect(Object.fromEntries(drawn).WithIssues).toContain("{cert.txt} names nothing in the state.");
     expect(Object.fromEntries(drawn).WithIssues).toContain("data-node-issues");
     expect(Object.fromEntries(drawn).JudgeFromPalette).toContain("Add a question");
+  });
+});
+
+describe("conditions and required fields in the step panel", () => {
+  const gate = "/root/steps/12";
+  it("shows a new decision's format and reveals a configured agent's advanced issue", () => {
+    const next = insert(allKinds, "/root", "steps", 1, placeholderNode(allKinds, "decide"));
+    const host = mount(next.doc, "/root/steps/1");
+    expect(fieldOf(host, "out").closest("details")).toBeNull();
+    drop(host);
+    const agent = mount(allKinds, "/root/steps/1", { issues: [{ path: "/root/steps/1/out", message: "Choose a format" }] });
+    const out = fieldOf(agent, "out");
+    expect(out.closest("details")?.open).toBe(true);
+    expect(out.contains(document.activeElement)).toBe(true);
+  });
+
+  it("does not add a rule to an existing sift, even on blur", async () => {
+    const onDoc = vi.fn<Edit>();
+    const original = JSON.stringify(allKinds);
+    const host = mount(allKinds, "/root/steps/6", { onDoc });
+    expect(fieldOf(host, "keep").closest("details")).toBeNull();
+    expect(fieldOf(host, "keep").textContent).toContain("Without a keep rule");
+    await leave(textControl(host, "keep"));
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(JSON.stringify(allKinds)).toBe(original);
+  });
+
+  it.each([
+    { predicate: "field_true", path: "" },
+    { predicate: "field_equals", path: "", value: "" },
+    { predicate: "in", path: "", values: [""] },
+    { predicate: "count_gte", path: "", n: 1 },
+    { predicate: "gte", path: "", n: 1 },
+    { predicate: "lt", path: "", n: 1 },
+    { predicate: "empty", path: "" },
+    { predicate: "no_new_items", key: "" },
+    { predicate: "field_type", path: "", type: "string" },
+    { predicate: "quote_missing", path: "", pages: [""] },
+    { predicate: "not", of: { predicate: "field_true", path: "" } },
+    { predicate: "ask", instructions: "" },
+  ])("writes the fields for $predicate and drops the old rule's fields", async expected => {
+    const base = setField(allKinds, gate, "when", { predicate: "" }).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(base, gate, { onDoc });
+    const when = fieldOf(host, "when");
+    await pick(picker(when, "Condition")!, expected.predicate);
+    expect(at(onDoc.mock.calls[0]![0], gate).when).toEqual(expected);
+    if ("path" in expected || "key" in expected) {
+      await pick(picker(when, "Field")!, "topic");
+      expect(at(onDoc.mock.lastCall![0], gate).when).toEqual({ ...expected, ["key" in expected ? "key" : "path"]: "topic" });
+    }
+    await press(buttonNamed(when, "JSON"));
+    expect(JSON.parse(textControl(host, "when").value)).toEqual(at(onDoc.mock.lastCall![0], gate).when);
+  });
+
+  it("builds a loop threshold and edits a typed comparison without coercing it to text", async () => {
+    const path = "/root/steps/11";
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, path, { onDoc });
+    const until = fieldOf(host, "until");
+    await pick(picker(until, "Condition")!, "gte");
+    const number = until.querySelector<HTMLInputElement>("input")!;
+    const edits = onDoc.mock.calls.length;
+    await type(number, "-");
+    expect(number.value).toBe("-");
+    await type(number, "2.5e");
+    expect(number.value).toBe("2.5e");
+    await leave(number);
+    expect(onDoc.mock.calls).toHaveLength(edits);
+    expect(errorOf(host, "until")).toContain("takes a number");
+    await press(buttonNamed(until, "JSON"));
+    expect(document.activeElement).toBe(number);
+    expect(number.value).toBe("2.5e");
+    await type(number, "2.5e0");
+    await enter(number);
+    expect(at(onDoc.mock.lastCall![0], path).until).toEqual({ predicate: "gte", path: "", n: 2.5 });
+    await pick(picker(until, "Condition")!, "field_equals");
+    await pick(picker(until, "Value type")!, "number");
+    const scalar = until.querySelector<HTMLInputElement>("input")!;
+    await type(scalar, "-");
+    expect(scalar.value).toBe("-");
+    await type(scalar, "-1e2");
+    await leave(scalar);
+    expect(at(onDoc.mock.lastCall![0], path).until).toEqual({ predicate: "field_equals", path: "", value: -100 });
+    await pick(picker(until, "Value type")!, "boolean");
+    await pick(picker(until, "Value")!, "false");
+    expect(at(onDoc.mock.lastCall![0], path).until).toEqual({ predicate: "field_equals", path: "", value: false });
+  });
+
+  it("keeps an unfinished number with its value when another row is removed", async () => {
+    const rule = { predicate: "in", path: "topic", values: [1, 2, 3] };
+    const doc = setField(allKinds, gate, "when", rule).doc;
+    const onDoc = vi.fn<Edit>();
+    const when = fieldOf(mount(doc, gate, { onDoc }), "when");
+    const numbers = () => [...when.querySelectorAll<HTMLInputElement>("input[inputmode=decimal]")];
+    const second = numbers()[1]!;
+    await type(second, "2e");
+    await leave(second);
+    await press(buttonNamed(when, "Remove value"));
+    expect(numbers().map(input => input.value)).toEqual(["2e", "3"]);
+    await type(second, "2e1");
+    await enter(second);
+    expect(at(onDoc.mock.lastCall![0], gate).when).toEqual({ ...rule, values: [20, 3] });
+  });
+
+  it("keeps both poll tests mechanical and preserves the interval and deadline", async () => {
+    const path = "/root/steps/1";
+    const call = { node: "call", label: "fetch", via: "tool", tool: "fetch", as: "result", out: "Verdict", deadline_s: 60 };
+    const doc = insert(allKinds, "/root", "steps", 1, call).doc;
+    const onDoc = vi.fn<Edit>();
+    const field = fieldOf(mount(doc, path, { onDoc }), "poll");
+    await press(buttonNamed(field, "Check repeatedly"));
+    const controls = field.querySelectorAll<HTMLButtonElement>('button[aria-label="Condition"]');
+    expect(controls).toHaveLength(2);
+    for (const control of controls) expect((await optionsOf(control)).map(o => o.value)).not.toContain("ask");
+    await pick(controls[0]!, "empty");
+    await pick(controls[1]!, "lt");
+    expect(at(onDoc.mock.lastCall![0], path).poll).toEqual({
+      until: { predicate: "empty", path: "" }, fail_when: { predicate: "lt", path: "", n: 1 }, interval_s: 1, deadline_s: 60,
+    });
+  });
+
+  it("preserves untouched predicates and offers mechanical checks alone within not", async () => {
+    const doc = setField(allKinds, gate, "when", { predicate: "not", of: { predicate: "field_true", path: "seen" } }).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, gate, { onDoc });
+    const when = fieldOf(host, "when");
+    const nested = when.querySelectorAll<HTMLButtonElement>('button[aria-label="Condition"]')[1]!;
+    expect((await optionsOf(nested)).map(o => o.value)).not.toContain("ask");
+    await press(buttonNamed(when, "JSON"));
+    await leave(textControl(host, "when"));
+    await press(buttonNamed(when, "Use controls"));
+    expect(onDoc).not.toHaveBeenCalled();
   });
 });

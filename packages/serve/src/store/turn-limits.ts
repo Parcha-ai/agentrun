@@ -8,12 +8,12 @@ import { hasActiveBalanceStop } from "./balance-stop.js";
 import { claimFence, storeNow } from "./fence.js";
 import type { Tx } from "./sqlite/connection.js";
 import { type Claim, Fenced } from "./store.js";
-import { readUsageCut, readUsageHead, UsageCutUnavailable } from "./usage-snapshots.js";
+import { readUsageCut, readUsageHead, UsageCutUnavailable, type UsageCutLine } from "./usage-snapshots.js";
 
-async function current(tx: Tx, runId: string) {
+async function current(tx: Tx, runId: string, journal?: UsageCutLine[]) {
   const head = await readUsageHead(tx, runId);
   if (!head) throw new UsageCutUnavailable(runId);
-  const observation = await readUsageCut(tx, runId, head.sequence);
+  const observation = await readUsageCut(tx, runId, head.sequence, journal);
   const cut = observation.admission ?? observation;
   const row = await tx.get<{ state: string; runner: string | null; body: string; raised: string | null }>(
     `SELECT r.state, r.runner, l.body,
@@ -51,13 +51,32 @@ export async function readTurnLimits(tx: Tx, runId: string) {
 /** The runner receives only the amounts, never a scope or a reusable permission. */
 export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoch">, now: () => number) {
   await tx.dialect.lockRow(tx, "runs", "id", claim.runId, "update");
-  const { head, cut, stopped, rated, limits } = await current(tx, claim.runId);
+  const journal: UsageCutLine[] = [];
+  const { head, cut, stopped, rated, limits } = await current(tx, claim.runId, journal);
   const clock = storeNow(tx.dialect, now);
   const fence = claimFence(claim, clock);
   const row = await tx.get<{ at: number | string }>(`SELECT ${clock.sql} AS at FROM runs WHERE ${fence.where}`, ...clock.params, ...fence.params);
   if (!row || stopped) throw new Fenced(claim.runId, claim.epoch);
   if (!head.turnBudgetV1 || !cut.complete || !(Number(row.at) < Date.parse(cut.validUntil))) throw new UsageCutUnavailable(claim.runId);
   const rate = turnRate(cut.turnRates, claim.runId);
+  // A reserved projection can have null public spend. Its holds already
+  // reduce room. Only measured child charges release a provider allowance.
+  const journalBy = new Map<string, number>();
+  if (limits && (!cut.ledgerProof || cut.ledgerProof.mirroredBy)) {
+    // A proof without totals can hide folded mirrors. Otherwise consume
+    // each provider/meter's mirrors once across all its journal lines.
+    const mirrors = new Map(Object.entries(cut.ledgerProof?.mirroredBy ?? {}));
+    for (const line of journal) {
+      const provider = line.charged_by ?? line.provider;
+      if (!provider || !line.billable || line.absorbed || line.providerMicros === null) continue;
+      const meter = channel(line.meter);
+      const key = provider + "/" + meter;
+      const mirrored = mirrors.get(key) ?? 0;
+      const net = line.providerMicros - mirrored;
+      if (mirrored) mirrors.set(key, Math.max(0, -net));
+      if (net > 0) journalBy.set(provider, (journalBy.get(provider) ?? 0) + net * rate(provider, meter));
+    }
+  }
   const compute = cut.lines.filter(line => line.meter === "compute_time");
   const { reservations, ...measured } = cut;
   const time = ratedTurn({ ...measured, lines: compute, unmatched: [] }, limits);
@@ -65,6 +84,7 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
     [one.callId, one.reservedProviderMicros! * (rate(one.charged_by ?? one.provider ?? undefined, channel(one.meter))) / 1e6]));
   return {
     turnId: head.turnId, baselineSequence: head.baselineSequence, heldByFlight,
+    ...(journalBy.size && { journalBy }),
     ...(reservations && { reservationOverlap: reservations.overlap, raiseUnavailable: () => new UsageCutUnavailable(claim.runId) }),
     compute: { through: Date.parse(compute[0]?.measured_to ?? "") || 0, turn: time.spentMicros, run: time.runMicros },
     ...(cut.journalThrough && { journalThrough: cut.journalThrough }),

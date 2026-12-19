@@ -1,6 +1,6 @@
 import { format, kindLabel, type Labels, workflowLabels } from "../labels";
 // The workflow graph, drawn into an SVG, with what the
-// console adds on top. The shape comes from the paths alone: a chain is a spine, an escalate step an exit pill off it, a
+// console adds on top. The shape comes from the paths alone: a chain is a spine, an escalate card has a short side exit, a
 // route or a parallel fans its branches out under its card and joins them, and a map, a loop or a child workflow is a
 // frame around its body. The console adds: a decision node's provider and model, its question count and its image and
 // web badges; a map's items as a grid of cells, one per item, each in its state; a decision's verdict on its card; and
@@ -30,7 +30,7 @@ export type GraphMarks = {
 };
 
 const NS = "http://www.w3.org/2000/svg";
-const PAD = 16, W = 240, H = 40, HD = 58, GAP = 16, ROW = 26, PILL = 18, TICK = 14, FAN = 16, NAMES = 26, JOIN = 14, BRANCH_GAP = 22, FRAME = 14, LINE = 16;
+const PAD = 16, W = 240, H = 40, HD = 58, GAP = 16, TICK = 14, FAN = 16, NAMES = 26, JOIN = 14, BRANCH_GAP = 22, FRAME = 14, LINE = 16;
 const CELL = 16, CELL_GAP = 4, COLS = 10, CAPTION = 18;
 // A map of up to RICH items draws named cells: the item's name, its outcome and the probability behind it.
 const RICH = 30, RCOLS = 5, RW = 124, RH = 34, RGAP = 4, NAME = 10 * 0.6;
@@ -55,15 +55,16 @@ const cardState = (words: Labels, state: string) => state === "pending" || state
 
 type Node = { path: string; kind: string; label: string; via: string };
 type Kid = { node: Node; order: number; name: string | null };
-type Box = { w: number; h: number; cx: number; exit?: boolean; place: (x: number, y: number) => void };
+type Box = { w: number; h: number; cx: number; place: (x: number, y: number) => void };
 /** The room around the nodes: the drawing's edge, between a chain's steps, between branches, over a branch's name,
  *  under the branches, inside a frame. An editor asks for more, for the controls it draws between the nodes. */
 type Room = { pad: number; gap: number; branchGap: number; names: number; join: number; frame: number };
 const ROOM: Room = { pad: PAD, gap: GAP, branchGap: BRANCH_GAP, names: NAMES, join: JOIN, frame: FRAME };
-const ROOMY: Room = { pad: 32, gap: 36, branchGap: 48, names: NAMES + 22, join: JOIN + 14, frame: FRAME + 16 };
+// Across a frame or branch join, controls on either side are 20px tall even at the editor's minimum scale (0.55).
+const ROOMY: Room = { pad: 32, gap: 36, branchGap: 48, names: NAMES + 22, join: 40, frame: 40 };
 
 type Rect = { x: number; y: number; w: number; h: number };
-/** Where the drawing put each node: its whole box (`cx` its spine, from the box's left), and its card or exit pill. A
+/** Where the drawing put each node: its whole box (`cx` its spine, from the box's left), and its card. A
  *  chain with steps has a box and no card. */
 export type GraphLayout = { w: number; h: number; boxes: Record<string, Rect & { cx: number }>; cards: Record<string, Rect> };
 type Ctx = { words: Labels; svg: SVGSVGElement; kids: Record<string, Kid[]>; marks: GraphMarks; taken: Set<string>; room: Room; boxes: GraphLayout["boxes"]; cards: GraphLayout["cards"] };
@@ -115,6 +116,7 @@ function treeOf(nodes: Node[]) {
 // The legend and the SVG must agree, including provider overrides and routes that ask no model.
 function whoOf(node: Node, marks: GraphMarks) {
   const meta = marks.meta?.[node.path];
+  if (node.kind === "escalate") return "exit";
   if (meta?.decision && meta.provider) return meta.provider === "parallel" || meta.provider === "openrouter" ? meta.provider : "jev";
   if (node.kind === "route" && meta && !meta.decision) return "control";
   return WHO[node.kind] ?? "code";
@@ -141,6 +143,7 @@ function group(ctx: Ctx, node: Node, shape: string) {
   const ran = ctx.marks.ran?.[node.path];
   const shownModel = meta?.decision ? (ran?.model ?? meta.model) : meta?.model;
   let title = `${node.label} (${kindLabel(ctx.words, node.kind).toLowerCase()}${mcp ? `: ${format(ctx.words.onServer, mcp)}, ${ctx.words.mcpHint.charAt(0).toLowerCase() + ctx.words.mcpHint.slice(1)}` : node.via ? ` ${ctx.words.viaLabel} ${node.via}` : ""}${meta?.provider ? `, ${meta.provider}${shownModel ? ` ${shownModel}` : ""}` : ""}${ran && !meta?.decision ? `, ${ranOnWords(ran, ctx.words)}` : ""})`;
+  if (meta?.condition) title += `\n${meta.condition}`;
   if (l.state) title += `: ${stateWord(ctx.words, l.state)}`;
   if (l.caption) title += `${l.state ? ", " : ": "}${l.caption.toLowerCase()}`;
   if (meta?.questions?.length) title += `\n${meta.questions.map((q) => `• ${q.text}`).join("\n")}`;
@@ -163,7 +166,7 @@ function tag(g: SVGElement, x: number, y: number, word: string, cls = "tag") {
 }
 
 const isDecision = (ctx: Ctx, node: Node) => !!ctx.marks.meta?.[node.path]?.decision;
-const cardH = (ctx: Ctx, node: Node) => (isDecision(ctx, node) ? HD : H);
+const cardH = (ctx: Ctx, node: Node) => (isDecision(ctx, node) ? HD : H) + (ctx.marks.meta?.[node.path]?.condition ? LINE : 0);
 
 /** A card: a square coloured by who works, the label, the kind (and a call's transport or tool: an MCP server's tool as
  *  "<tool> on <server>" with an MCP badge), the state's word or the verdict, the diff's tag on its top edge. A decision card adds a row: its provider, its model, and badges for images and
@@ -173,7 +176,8 @@ function card(ctx: Ctx, g: SVGElement, node: Node, x: number, y: number) {
   const meta = ctx.marks.meta?.[node.path];
   const h = cardH(ctx, node);
   const verdict = ctx.marks.verdict?.[node.path];
-  const word = cardState(ctx.words, l.state);
+  const word = node.kind === "escalate" && l.state === "done" ? ctx.words.passed
+    : node.kind === "escalate" && l.state === "not-run" ? ctx.words.notRun : cardState(ctx.words, l.state);
   const nq = meta?.questions?.length ?? 0;
   // An MCP server's tool (`mcp:<server>/<tool>`) reads as "<tool> on <server>", with an MCP badge; any other by its name.
   // A model node a run ran names its tier and the model it ran on; a decision's model is on its chip row.
@@ -204,62 +208,51 @@ function card(ctx: Ctx, g: SVGElement, node: Node, x: number, y: number) {
     if (model && room > 24) g.appendChild(el("text", { x: x + 24 + pw + 6, y: y + 47.5, class: "model" }, clip(model, fits(room, SMALL))));
     if (v) g.appendChild(el("text", { x: x + W - 10, y: y + 47.5, class: "verdict", "text-anchor": "end" }, v));
   } else if (verdict) g.appendChild(el("text", { x: x + W - 10, y: y + 17, class: "verdict", "text-anchor": "end" }, verdict));
+  if (meta?.condition) g.appendChild(el("text", { x: x + 10, y: y + h - 9, class: "kind" }, clip(meta.condition, fits(W - 20, SMALL))));
   if (l.caption) tag(g, x + W - tagWidth(l.caption), y - 7, l.caption);
 }
 
 function leaf(ctx: Ctx, node: Node): Box {
-  return { w: W, h: cardH(ctx, node), cx: W / 2, place: (x, y) => card(ctx, group(ctx, node, "card"), node, x, y) };
+  const h = cardH(ctx, node);
+  const exit = node.kind === "escalate";
+  return { w: W + (exit ? TICK + 5 : 0), h, cx: W / 2, place: (x, y) => {
+    const g = group(ctx, node, "card");
+    card(ctx, g, node, x, y);
+    if (exit) {
+      const end = x + W + TICK, mid = y + h / 2;
+      add(g, [wire(x + W, mid, end, mid, "exit-wire"), el("circle", { cx: end, cy: mid, r: 3, class: "exit-box" })]);
+    }
+  } };
 }
 
-/** An exit: a pill off the spine at x, then its tag and its state's word. */
-function exitRow(ctx: Ctx, node: Node, alone: boolean): Box {
-  const l = look(ctx, node.path);
-  // An exit that is done was passed by: its condition did not hold.
-  const word = l.state === "done" ? ctx.words.passed : cardState(ctx.words, l.state);
-  const text = clip(node.label === node.kind ? ctx.words.exit.toLowerCase() : `${ctx.words.exit.toLowerCase()}: ${node.label}`, 40);
-  const pill = wide(text, SMALL) + 16;
-  return {
-    w: TICK + pill + (l.caption ? 6 + tagWidth(l.caption) : 0) + (word ? 6 + wide(word, TAG) : 0), h: ROW, cx: 0, exit: true,
-    place: (x, y) => {
-      const g = group(ctx, node, "exit");
-      const mid = y + ROW / 2;
-      let at = x + TICK + pill;
-      ctx.cards[node.path] = { x: x + TICK, y: mid - PILL / 2, w: pill, h: PILL };
-      if (alone) g.appendChild(wire(x, y, x, y + ROW, "spine"));
-      if (l.selected) g.appendChild(el("rect", { x: x + TICK - 3, y: mid - PILL / 2 - 3, width: pill + 6, height: PILL + 6, class: "sel" }));
-      add(g, [
-        wire(x, mid, x + TICK, mid, "exit-wire"),
-        el("rect", { x: x + TICK, y: mid - PILL / 2, width: pill, height: PILL, class: "exit-box" }),
-        el("text", { x: x + TICK + 8, y: mid + 3.5, class: "exit-text" }, text),
-      ]);
-      if (l.caption) { tag(g, at + 6, mid - 6.5, l.caption); at += 6 + tagWidth(l.caption); }
-      if (word) g.appendChild(el("text", { x: at + 6, y: mid + 3.5, class: "state" }, word));
-    },
-  };
-}
-
-/** A chain: its steps down one spine, from each card's bottom to the next card's top through the exits' rows between. */
+/** A chain connects each card to the next down one spine. */
 function chainBox(ctx: Ctx, node: Node, kids: Kid[]): Box {
-  const parts = kids.map((k) => (k.node.kind === "escalate" ? tracked(ctx, k.node.path, exitRow(ctx, k.node, false)) : layout(ctx, k.node)));
+  const parts = kids.map(k => layout(ctx, k.node));
   const { gap } = ctx.room;
+  // Only a chain that is itself a step has insert points both inside and outside its ends.
+  const inset = ctx.room === ROOMY && /\/steps\/\d+$/.test(node.path) ? ctx.room.frame : 0;
   let left = W / 2, right = W / 2, h = -gap;
   for (const p of parts) { left = Math.max(left, p.cx); right = Math.max(right, p.w - p.cx); h += p.h + gap; }
+  const w = left + right + 2 * inset;
   return {
-    w: left + right, h, cx: left,
+    w, h: h + 2 * inset, cx: left + inset,
     place: (x, y) => {
       const g = group(ctx, node, "chain");
-      const spine = x + left;
-      let at = y;
-      let from: number | null = null;
-      parts.forEach((p, i) => {
-        if (i) at += gap;
-        if (p.exit) { if (from === null) from = at; }
-        else if (from !== null) g.appendChild(wire(spine, from, spine, at, "spine"));
-        p.place(p.exit ? spine : spine - p.cx, at);
-        at += p.h;
-        if (!p.exit) from = at;
+      const spine = x + left + inset;
+      let at = y + inset;
+      if (inset) {
+        g.appendChild(el("rect", { x, y, width: w, height: h + 2 * inset, class: "frame" }));
+        g.appendChild(wire(spine, y, spine, at, "spine"));
+      }
+      parts.forEach((part, i) => {
+        if (i) {
+          g.appendChild(wire(spine, at, spine, at + gap, "spine"));
+          at += gap;
+        }
+        part.place(spine - part.cx, at);
+        at += part.h;
       });
-      if (parts[parts.length - 1].exit && from !== null) g.appendChild(wire(spine, from, spine, at, "spine"));
+      if (inset) g.appendChild(wire(spine, at, spine, at + inset, "spine"));
     },
   };
 }
@@ -401,10 +394,9 @@ function frameBox(ctx: Ctx, node: Node, body: Node): Box {
   };
 }
 
-/** How a node is drawn: an exit, a card with nothing inside, a chain (only the line its steps sit on, no box of its own),
+/** How a node is drawn: a card with nothing inside, a chain (only the line its steps sit on, no box of its own),
  *  a fan of branches under its card, or a frame round its one body. The drawing and its node count both read it. */
-function drawnAs(node: Node, kids: Kid[]): "exit" | "leaf" | "chain" | "fan" | "frame" {
-  if (node.kind === "escalate") return "exit";
+function drawnAs(node: Node, kids: Kid[]): "leaf" | "chain" | "fan" | "frame" {
   if (!kids.length) return "leaf";
   if (node.kind === "chain") return "chain";
   if (node.kind === "route" || node.kind === "parallel") return "fan";
@@ -423,14 +415,13 @@ function layout(ctx: Ctx, node: Node): Box {
 function layoutOf(ctx: Ctx, node: Node): Box {
   const kids = ctx.kids[node.path] ?? [];
   const as = drawnAs(node, kids);
-  if (as === "exit") return exitRow(ctx, node, true);
   if (as === "leaf") return leaf(ctx, node);
   if (as === "chain") return chainBox(ctx, node, kids);
   if (as === "fan") return fanBox(ctx, node, kids);
   return frameBox(ctx, node, kids[0].node);
 }
 
-/** The nodes the drawing shows as boxes of their own (a card or an exit), laid out from the root: every node but a chain
+/** The nodes the drawing shows as boxes of their own (a card), laid out from the root: every node but a chain
  *  with steps, and a frame's one body only. The count every page prints beside a graph. */
 function drawnNodes(graph: GraphInput | null | undefined) {
   const { byPath, kids } = treeOf(nodesOf(graph));
