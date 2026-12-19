@@ -30,7 +30,7 @@ async function started(t, { pane, clock }) {
   await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read." } });
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
     body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", maxCostUsd: CAP, turnRates: { "*": 1 },
-      features: { turn_budget_v1: true, live_usage_v1: true }, initialTurnId: "one", ...(pane ? { pane: "claude" } : {}),
+      features: { turn_budget_v1: true, live_usage_v1: true }, initialTurnId: "one", ...(pane ? { pane: "codex" } : {}),
       hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }),
   });
   const claim = await store.claim("run", "runner-a", { leaseMs: LEASE });

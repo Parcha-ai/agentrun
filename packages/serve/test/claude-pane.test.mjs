@@ -24,7 +24,7 @@ const { runTops } = await import("../dist/runner/run-child-host.js");
 const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { MCP_SERVER_NAME } = await import("../dist/tool-names.js");
-const { CLAUDE_CLI, paneIssues, paneMessageRefusal } = await import("../dist/attach-clis.js");
+const { CLAUDE_CLI, paneMessageRefusal } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
 
 const MODEL = "claude-sonnet-5-5";
@@ -84,7 +84,6 @@ test("a wake goes on with the conversation written last, a subagent's file its p
 
 test("a Claude Code pane: its CLI's words, its driver, its conversations' folder and the sandbox's paths", () => {
   assert.equal(CLAUDE_CLI, "claude");
-  assert.deepEqual(paneIssues({ pane: "claude" }, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" }), []);
   assert.match(paneMessageRefusal("claude"), /agentrun claude --run/);
   assert.equal(paneDriverOf("claude"), claudeDriver);
   assert.equal(claudeProjectFolder("/srv/data/pane-workspace"), join(".claude", "projects", "-srv-data-pane-workspace"));

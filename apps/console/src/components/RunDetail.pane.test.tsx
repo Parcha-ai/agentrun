@@ -18,17 +18,17 @@ const foot = (html: string, title: string) => {
 };
 
 const f = runFixture("run.with-files");
-const pane = (cli: NonNullable<Run["pane"]>, state: Run["state"]): Run => ({ ...f.run, status: "working", state, pane: cli, result: null, ended_at: null }) as Run;
+const pane = (state: Run["state"]): Run => ({ ...f.run, status: "working", state, pane: "codex", result: null, ended_at: null }) as Run;
 
 // A pane run (Run.pane) takes its messages in its CLI: the server refuses POST /runs/{id}/messages for it (409
 // not_continuable), so the page offers no message box and says where its messages go.
 describe("RunDetail, a pane run's messages", () => {
   it("offers no follow-up box, and says to attach in the CLI instead", () => {
-    const run = pane("claude", "idle");
+    const run = pane("idle");
     const shown = page(run, f.page.rows, "timeline");
     expect(shown).not.toContain("Ask a follow-up");
     expect(shown).not.toContain("Steer the run");
-    expect(shown).toContain(`attach with agentrun claude --run ${run.run_id}`);
+    expect(shown).toContain(`attach with agentrun codex --run ${run.run_id}`);
   });
 
   it("still offers the box on a run that is no pane", () => {
@@ -40,27 +40,22 @@ describe("RunDetail, a pane run's messages", () => {
 // spinner, never "The run is starting".
 describe("RunDetail, a pane run with nothing on its timeline yet", () => {
   it("reads Between turns while idle", () => {
-    const shown = page(pane("codex", "idle"), [], "timeline");
+    const shown = page(pane("idle"), [], "timeline");
     expect(shown).toContain("Between turns");
     expect(shown).toContain("The session waits for you in Codex.");
+    expect(shown).toContain("Steps appear here a few seconds after Codex takes them.");
     expect(shown).not.toContain("The run is starting");
   });
 
   it("reads Working in its CLI mid-turn", () => {
-    const shown = page(pane("pi", "working"), [], "timeline");
-    expect(shown).toContain("Working in pi");
+    const shown = page(pane("working"), [], "timeline");
+    expect(shown).toContain("Working in Codex");
     expect(shown).not.toContain("The run is starting");
   });
 
-  it("says an agy pane's steps appear as any pane's do", () => {
-    const shown = page(pane("agy", "idle"), [], "timeline");
-    expect(shown).toContain("Steps appear here a few seconds after agy takes them.");
-    expect(shown).not.toContain("stays in agy");
-  });
-
   it("says Between turns on the Report tab, not Writing the answer", () => {
-    const shown = page(pane("claude", "idle"), [], "report");
-    expect(shown).toContain("The session waits for your next message in Claude Code.");
+    const shown = page(pane("idle"), [], "report");
+    expect(shown).toContain("The session waits for your next message in Codex.");
     expect(shown).not.toContain("Writing the answer");
   });
 
@@ -73,25 +68,25 @@ describe("RunDetail, a pane run with nothing on its timeline yet", () => {
 // working, so no "Working" spinner under its steps.
 describe("RunDetail, a pane run with steps on its timeline", () => {
   it("reads Between turns below the steps while idle", () => {
-    const shown = page(pane("claude", "idle"), f.page.rows, "timeline");
+    const shown = page(pane("idle"), f.page.rows, "timeline");
     expect(shown).toContain("Between turns");
-    expect(shown).toContain("The session waits for you in Claude Code.");
+    expect(shown).toContain("The session waits for you in Codex.");
     expect(shown).not.toContain("Steps appear as the agent takes them.");
   });
 
   it("draws no spinner in the foot while idle, and one mid-turn", () => {
-    expect(foot(markup(pane("claude", "idle"), f.page.rows, "timeline"), "Between turns")).not.toContain("animate-spin");
-    expect(foot(markup(pane("claude", "working"), f.page.rows, "timeline"), "Working in Claude Code")).toContain("animate-spin");
+    expect(foot(markup(pane("idle"), f.page.rows, "timeline"), "Between turns")).not.toContain("animate-spin");
+    expect(foot(markup(pane("working"), f.page.rows, "timeline"), "Working in Codex")).toContain("animate-spin");
   });
 
   it("reads Working in its CLI below the steps mid-turn", () => {
-    const shown = page(pane("agy", "working"), f.page.rows, "timeline");
-    expect(shown).toContain("Working in agy");
-    expect(shown).toContain("Steps appear here a few seconds after agy takes them.");
+    const shown = page(pane("working"), f.page.rows, "timeline");
+    expect(shown).toContain("Working in Codex");
+    expect(shown).toContain("Steps appear here a few seconds after Codex takes them.");
   });
 
   it("says which CLI the run is a session in, with no a/an to get wrong", () => {
-    expect(page(pane("agy", "idle"), f.page.rows, "timeline")).toContain("This run is a session in agy. Send it messages there");
+    expect(page(pane("idle"), f.page.rows, "timeline")).toContain("This run is a session in Codex. Send it messages there");
   });
 
   it("leaves a live run that is no pane as it was", () => {
@@ -112,7 +107,7 @@ describe("a pane run's Files tab", () => {
     const readPaneFolder = async () => answers[Math.min(reads++, answers.length - 1)]!;
     const host = document.body.appendChild(document.createElement("div"));
     const root = createRoot(host);
-    await act(async () => root.render(createElement(RunDetail, { run: pane("agy", "idle"), agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: {}, onMessage: () => {}, tab: "timeline", readPaneFolder } as never)));
+    await act(async () => root.render(createElement(RunDetail, { run: pane("idle"), agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: {}, onMessage: () => {}, tab: "timeline", readPaneFolder } as never)));
     const settle = () => act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
     await settle();
     const tabNamed = (name: string) => [...host.querySelectorAll("button, [role=tab]")].find((b) => b.textContent!.trim().toLowerCase().startsWith(name)) as HTMLElement;

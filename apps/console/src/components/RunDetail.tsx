@@ -119,14 +119,11 @@ const NOT_THE_ASK = {
  *  PANE_CLI_WORDS). A pane takes its messages in its CLI: the server refuses them here (409 not_continuable). */
 const PANE_CLI: Record<NonNullable<Run["pane"]>, { name: string; command: string }> = {
   codex: { name: "Codex", command: "agentrun codex" },
-  pi: { name: "pi", command: "agentrun pi" },
-  claude: { name: "Claude Code", command: "agentrun claude" },
-  agy: { name: "agy", command: "agentrun agy" },
 };
 
 /** What a pane run's timeline says while the run has not ended, empty or below its last step: between its person's turns
  *  (working, idle) nothing is starting or working, so no spinner; mid-turn, its steps arrive as the runner mirrors the
- *  CLI's transcript (agy's, its conversation stores), every few seconds. */
+ *  CLI's transcript every few seconds. */
 export function paneTimelineLive(run: Pick<Run, "pane" | "status" | "state">): { title: string; note: string; spin: boolean } | undefined {
   const cli = run.pane ? PANE_CLI[run.pane] : undefined;
   if (!cli || (run.status !== "working" && run.status !== "queued")) return undefined;

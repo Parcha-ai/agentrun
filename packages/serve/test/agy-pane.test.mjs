@@ -22,7 +22,7 @@ const { claudeBinOf } = await import("../dist/runner/claude-attach.js");
 const { startAgyAttach, agyCapWords, agyCapCutWords, agyJailed, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_LISTENS, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_PANE_BASE_INPUT_TOKENS, AGY_SETTINGS_DIR, AGY_TITLE } = await import("../dist/runner/agy-attach.js");
 const { agyDriver, agyCwd, AGY_STATE_PATHS, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
 const { runTops } = await import("../dist/runner/run-child-host.js");
-const { AGY_CLI, paneIssues, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
+const { AGY_CLI, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { fakeMaker } = await import("../dist/onepassword/fake.js");
@@ -84,7 +84,6 @@ function runTestPtyPane(t, run, options) {
 
 test("an agy pane: its CLI's words, its driver, its agent file and its flags", () => {
   assert.equal(AGY_CLI, "agy");
-  assert.deepEqual(paneIssues({ pane: "agy" }, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" }), []);
   assert.match(paneMessageRefusal("agy"), /agentrun agy --run/);
   assert.match(paneCliRefusal("agy", "run-1", "pi"), /live pane is a agy session|live pane is an? agy session/);
   assert.equal(paneDriverOf("agy"), agyDriver);
