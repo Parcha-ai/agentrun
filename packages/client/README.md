@@ -2,7 +2,7 @@
 
 A typed TypeScript client for an AgentRun server you host yourself, the open platform's server: one method per operation of
 its API, typed from the OpenAPI document it serves, plus waiting for a run and following its timeline. The base API client has no dependencies: it
-uses `fetch`, on Node.js 24.22.3 or newer. Optional workflow helpers use the peers documented below.
+uses `fetch`, on Node.js 24.24.0 or newer. Optional workflow helpers use the peers documented below.
 
 ## Install
 

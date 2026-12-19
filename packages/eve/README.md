@@ -4,7 +4,7 @@ An additive extension for an existing [eve](https://github.com/vercel/eve) agent
 model, tools, credentials, permissions, channels and durable execution. AgentRun records each
 turn and supplies the owner's corrections and opt-in learned workflows to later turns.
 
-Targets **eve 1.0.0** and **Node 24.22.3 or newer**. The AgentRun server must support the `eve`
+Targets **eve 1.0.0** and **Node 24.24.0 or newer**. The AgentRun server must support the `eve`
 SDK runtime and have a compilation model route and key configured before Self-improving can be
 enabled, even for a mount without workflow bindings. Such a mount supplies owner corrections but
 does not itself make a compilation call.

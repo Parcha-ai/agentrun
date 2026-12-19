@@ -57,7 +57,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       # Newer than npm's latest @parcha/agentrun-serve and the newest GitHub release; equal or older stops here, naming
       # both. A release that stopped partway is finished by re-running its failed jobs, not by a new dispatch.
       - name: The tag is newer than what is out, and is the version at the tag
@@ -111,7 +111,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       # The npm the publish job publishes with, and pnpm at package.json's packageManager, installed from the registry by npm.
       - name: Install npm and the repository's pnpm
         run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
@@ -214,7 +214,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Install OIDC-capable npm
         run: npm install --global npm@11.21.0 --ignore-scripts
       - name: Take the verified archives
@@ -609,7 +609,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       # The npm the publish job published with; pnpm installs the root's devDependencies, whose yaml reads the lockfile's pins.
       - name: Install npm and the repository's pnpm
         run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
@@ -664,7 +664,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.13'
@@ -729,7 +729,7 @@ jobs:
           path: ${{ runner.temp }}/pypi-dist
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.13'
@@ -1016,7 +1016,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Check that npm lists the release's serve
         run: node scripts/image-serve.mjs published --tag "$RELEASE_TAG"
       # The image holds the verified archives (the Dockerfile's layout stage), so it is tagged only for a serve npm serves byte for
@@ -1106,7 +1106,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       # pnpm at package.json's packageManager, from the registry, never a third-party action: this job publishes the image.
       - name: Install the repository's pnpm
         run: npm install --global "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
@@ -1319,7 +1319,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-changelog
@@ -1406,7 +1406,7 @@ jobs:
       - if: steps.app.outputs.ready == 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - if: steps.app.outputs.ready == 'true'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:

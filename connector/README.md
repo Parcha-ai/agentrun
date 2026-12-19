@@ -17,7 +17,7 @@ pipx install parcha-agentrun-connector     # or: uv tool install parcha-agentrun
 agentrun-connector --help
 ```
 
-Until a release publishes it to PyPI, install it from a checkout of this repository. Remote execution (`remote`) always uses the same reviewed source checkout as the OSS server, with Node 24.22.3+ for its runtime; live execution also needs the source machine’s existing signed-in Claude Code or Codex CLI. History-only import reads the selected project’s local logs without requiring native sign-in.
+Until a release publishes it to PyPI, install it from a checkout of this repository. Remote execution (`remote`) always uses the same reviewed source checkout as the OSS server, with Node 24.24.0+ for its runtime; live execution also needs the source machine’s existing signed-in Claude Code or Codex CLI. History-only import reads the selected project’s local logs without requiring native sign-in.
 
 ```sh
 git clone https://github.com/Parcha-ai/agentrun && cd agentrun

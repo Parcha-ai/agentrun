@@ -66,7 +66,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
       # The day the cuts are dated, which the smoke cuts them on again.
       - name: The day of the cuts
@@ -145,7 +145,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
       # The day the cuts are dated, which the smoke cuts them on again.
       - name: The day of the cuts
@@ -235,7 +235,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
       # The day the cuts are dated, which the smoke cuts them on again.
       - name: The day of the cuts
@@ -394,7 +394,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
       # On the day and on the release its pack job cut it on: the release of the commit release-cut.yml was cutting then is tagged
       # here first unless it is tagged on GitHub by now, and the tags made since are deleted in this checkout, so a release tagged
@@ -456,7 +456,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
       # On the day and on the release its pack job cut it on: the release of the commit release-cut.yml was cutting then is tagged
       # here first unless it is tagged on GitHub by now, and the tags made since are deleted in this checkout, so a release tagged
@@ -528,7 +528,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
       # On the day and on the release its pack job cut it on: the release of the commit release-cut.yml was cutting then is tagged
       # here first unless it is tagged on GitHub by now, and the tags made since are deleted in this checkout, so a release tagged
