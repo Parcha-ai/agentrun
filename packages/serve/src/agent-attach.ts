@@ -97,6 +97,12 @@ const refuse = (socket: Duplex, status: string): void => {
   else socket.destroy();
 };
 
+/** The person's upgrade carries a WebSocket handshake the session can take (a key, version 13). The pane route checks it
+ *  before a parked pane is woken, so an upgrade refused for its handshake never wakes the pane or opens its turn. */
+export function attachHandshakeOk(req: IncomingMessage): boolean {
+  return /^[A-Za-z0-9+/]{22}==$/.test(String(req.headers["sec-websocket-key"] ?? "")) && String(req.headers["sec-websocket-version"] ?? "") === "13";
+}
+
 /** The person's WebSocket handshake, checked by the caller (the owner's bearer), re-sent to the session with its own token
  *  in place of the bearer and no Origin, then piped both ways unread. A session on a runner on another host is dialled
  *  only when `reach` counts that host among this server's runners' (live-reach.ts dialHost); else 404. `onPiping`: once
@@ -106,8 +112,7 @@ const refuse = (socket: Duplex, status: string): void => {
  */
 export function proxyAgentAttach(req: IncomingMessage, socket: Duplex, head: Buffer, handover: AttachHandover, reach: LiveReach | undefined, onPiping?: () => void, dial: (options: { host: string; port: number; noDelay: boolean }) => Socket = (options) => connect(options)): void {
   const key = String(req.headers["sec-websocket-key"] ?? "");
-  const version = String(req.headers["sec-websocket-version"] ?? "");
-  if (!/^[A-Za-z0-9+/]{22}==$/.test(key) || version !== "13") return refuse(socket, "400 Bad Request");
+  if (!attachHandshakeOk(req)) return refuse(socket, "400 Bad Request");
   const host = dialHost(handover.host, reach);
   if (host === undefined) return refuse(socket, "404 Not Found");
   (socket as Partial<Socket>).setNoDelay?.(true);

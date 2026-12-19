@@ -118,7 +118,7 @@ async function setup(t, shareHost = false) {
     },
   });
   const upgrade = listeners.at(-1);
-  const owner = { authorization: "Bearer " + server.token };
+  const owner = { authorization: "Bearer " + server.token, "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-version": "13" };
   const dial = (url = pane, headers) => attempt(upgrade, url, { ...owner, ...headers });
   t.after(() => {
     const text = JSON.stringify([stderr.text(), logs]);
@@ -142,6 +142,9 @@ test("host, flag, id, token and workspace guards precede pane lookup", { timeout
   await missing.finished; // A valid workspace now checks the run's membership in the store.
   assert.deepEqual(missing.output, [forbidden]);
   assert.deepEqual(dial("/v2/runs/desk/browser/live/v/fixture/ws").output, [absent]);
+  // A handshake the session would refuse is refused before the pane is looked up or woken.
+  assert.deepEqual(dial(pane, { "sec-websocket-key": "not a key" }).output, [denied("400 Bad Request")]);
+  assert.deepEqual(dial(pane, { "sec-websocket-version": "8" }).output, [denied("400 Bad Request")]);
   assert.deepEqual(trace, ["agent_attach"]);
 });
 

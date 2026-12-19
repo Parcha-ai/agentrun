@@ -5,7 +5,9 @@
 // turn, and the wake, as they were. On the real store (SQLite here, Postgres with AGENTRUN_TEST_PG_URL).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { EventEmitter } from "node:events";
 import { paneAttach } from "../dist/agent-attach.js";
+import { attachUpgradeRoutes } from "../dist/routes/attach.js";
 import { PANE_WAKE_SAMPLE_MS, paneWake } from "../dist/pane-wake.js";
 import { readTurnLimits } from "../dist/store/turn-limits.js";
 import { TURN_GUARD_MICROS } from "../dist/turn-budget.js";
@@ -595,6 +597,37 @@ test("an attach that gave up before its wake began wakes the pane at once, on it
   assert.equal(await Promise.race([woken, waiting]), true, "woken at once, not at the head read or the bound");
   assert.deepEqual(calls, ["wake"]);
   assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
+});
+
+// The pane route as the server wires it (server.ts): the person's attach, its wake the person's.
+function paneRoute(store, clock) {
+  const { paneUpgrade } = attachUpgradeRoutes({
+    stopping: new AbortController(), bearer: () => true, serverToken: () => true, workspaceRequired: () => false,
+    pane: (runId, cli, signal) => paneAttach(store, Buffer.alloc(32), runId, cli, { signal, waitMs: 0, wake: paneWake(store, process.env, () => clock.now) }),
+  });
+  return (headers) => {
+    const denied = Promise.withResolvers();
+    const path = `/v2/runs/${RUN}/attach/codex`;
+    paneUpgrade(Object.assign(new EventEmitter(), { headers: { authorization: "Bearer OWNER", ...headers } }), new EventEmitter(), Buffer.alloc(0), path, [path, RUN, "codex"], denied.resolve);
+    return denied.promise;
+  };
+}
+
+test("an upgrade whose WebSocket handshake is refused opens no turn: the settled parked pane keeps its turn, and a sound one opens it", async (t) => {
+  const { store, clock } = await paneRun(t);
+  await interaction(store, clock, 1_000_000);
+  clock.now += 1_000;
+  const attach = paneRoute(store, clock);
+  const key = "dGhlIHNhbXBsZSBub25jZQ==";
+  for (const bad of [{ "sec-websocket-key": "not a key", "sec-websocket-version": "13" }, { "sec-websocket-key": key, "sec-websocket-version": "8" }, {}]) {
+    const status = await attach(bad);
+    assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one", `no turn opened for ${JSON.stringify(bad)}`);
+    assert.equal((await store.runs.get(RUN)).state, "parked");
+    assert.equal(status, "400 Bad Request", JSON.stringify(bad));
+  }
+  // The same pane, the handshake sound: the person's wake opens the turn (no session handed over here, so 404 after).
+  assert.equal(await attach({ "sec-websocket-key": key, "sec-websocket-version": "13" }), "404 Not Found");
+  assert.notEqual((await store.usageSnapshots.head(RUN)).turnId, "one", "the sound attach opened the turn");
 });
 
 test("an attach's signal reaches its wake: paneAttach hands the route's signal to the person's wake", async (t) => {

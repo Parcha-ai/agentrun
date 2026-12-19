@@ -241,7 +241,7 @@ test("pane waits watch socket close then end before lookup and also stop at shut
   });
   assert.deepEqual(refused.eventNames(), []);
   const answers = sockets.map((socket) => {
-    const req = Object.assign(new EventEmitter(), { headers: {} });
+    const req = Object.assign(new EventEmitter(), { headers: { "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-version": "13" } });
     const denied = Promise.withResolvers();
     paneUpgrade(req, socket, Buffer.alloc(0), path, [path, "desk", "pi"], denied.resolve);
     req.emit("close");
