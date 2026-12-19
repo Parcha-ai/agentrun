@@ -240,8 +240,10 @@ export class ComputeRefused extends Error {
 export interface ComputeMeter {
   /** Before the claim creates a computer of `provider` asking for `figures`: one stretch of its priced resources held on
    *  the run's ledger (none where nothing is priced, or with no ledger). Refused for room or for good: ComputeRefused, in
-   *  the cap's words, and nothing should be made. The hold answered is the caller's to hand to `start` (or `drop`). */
-  before(provider: string, figures: ComputeFigures): Promise<Hold | undefined>;
+   *  the cap's words, and nothing should be made. The hold answered is the caller's to hand to `start` (or `drop`).
+   *  `signal`: the caller giving up (its claim stopped, or its start out of time). A meter that waits on another's ledger
+   *  (teeMeter) then rejects with the signal's reason, lets go what it held, and gives back a hold that lands later. */
+  before(provider: string, figures: ComputeFigures, signal?: AbortSignal): Promise<Hold | undefined>;
   /** The claim holds computer `providerId` of `provider` from now, with `figures` (its provider's where it said them):
    *  its time is booked each stretch, the next one held; `ahead` (before's hold) is let go once the first is. */
   start(provider: string, providerId: string, figures: ComputeFigures, ahead?: Hold): void;
@@ -440,6 +442,34 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
   };
 }
 
+/** `holding`, or a rejection with `signal`'s reason once it aborts first; a hold that lands after that is dropped as it
+ *  lands, since no create will use it. */
+function unlessGivenUp(holding: Promise<Hold | undefined>, signal: AbortSignal | undefined): Promise<Hold | undefined> {
+  if (signal === undefined) return holding;
+  const letGo = (): void => void holding.then((hold) => hold?.drop(), () => undefined);
+  if (signal.aborted) {
+    letGo();
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<Hold | undefined>((resolve, reject) => {
+    const gaveUp = (): void => {
+      letGo();
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", gaveUp, { once: true });
+    holding.then(
+      (hold) => {
+        signal.removeEventListener("abort", gaveUp);
+        resolve(hold);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", gaveUp);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** Two meters of one claim's computers as one: `own`, the runner's own (on a ledger it keeps itself, which judges at
  *  once: runner/runner-ledger.ts), and `run`, the run's process's (on the ledger the process handed, its bookings waiting
  *  for its cap to judge). Each computer is asked of `own` first, so a computer whose first stretch the runner's ledger has
@@ -448,11 +478,13 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
 export function teeMeter(own: ComputeMeter, run: ComputeMeter): ComputeMeter {
   const parts = new WeakMap<Hold, { own?: Hold; run?: Hold }>();
   return {
-    async before(provider, figures) {
-      const mine = await own.before(provider, figures);
+    async before(provider, figures, signal) {
+      const mine = await own.before(provider, figures, signal);
       let theirs: Hold | undefined;
       try {
-        theirs = await run.before(provider, figures);
+        // The process's hold, given up with `signal`: a process that never answers (its channel stalled, the process gone)
+        // would otherwise keep the runner's own hold (`mine`) counted against the runner's cap with no computer made.
+        theirs = await unlessGivenUp(run.before(provider, figures, signal), signal);
       } catch (error) {
         await mine?.drop();
         throw error;

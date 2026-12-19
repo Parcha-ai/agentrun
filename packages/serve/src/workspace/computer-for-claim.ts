@@ -1143,7 +1143,12 @@ async function providerLaunch(
     // does; too little time left ends it in serve's words. Either way no other computer is started.
     at = stepNow();
     let ahead: Awaited<ReturnType<ComputeMeter["before"]>>;
-    if (times === 0) ahead = await interval.meter?.before(entry, figuresOf(creating));
+    // A stop while the hold is out ends the start with the last try's refusal (none for the first try's), as a stop during
+    // a pause does: the meter has let go what it held (compute-cost.ts teeMeter).
+    const stoppedHolding = (error: unknown): never => {
+      throw aborted() ? createRefusal(lastFailure ?? { code: "aborted", message: "the run was stopped before its computer started" }, claim.runId, entry, log) : error;
+    };
+    if (times === 0) ahead = await interval.meter?.before(entry, figuresOf(creating), signal)?.catch(stoppedHolding);
     else {
       const roomMs = (): number => budgetLeft() - Math.max(1, retry.leastMs);
       const endTry = (words: string): never => {
@@ -1152,12 +1157,17 @@ async function providerLaunch(
       const back = givingBack;
       givingBack = undefined;
       if (back !== undefined && !(await settlesInTime(back, roomMs()))) endTry("the run's spend held for its computer's try that failed was not given back in time for another try within the start's budget, so no other computer was started");
-      const holding = interval.meter?.before(entry, figuresOf(creating));
+      // Given up with the claim, or once the start has no room left for it: the meter then lets go what it held.
+      const outOfTime = new AbortController();
+      const holding = interval.meter?.before(entry, figuresOf(creating), signal ? AbortSignal.any([signal, outOfTime.signal]) : outOfTime.signal);
       if (holding !== undefined && !(await settlesInTime(holding, roomMs()))) {
+        // Given up, a meter that waits on another's ledger lets go of what it held (compute-cost.ts teeMeter); a hold that
+        // lands later is given back as it lands. Never waited for: a meter on one ledger may never answer at all.
+        outOfTime.abort(new Error("the start's budget left no room for this try's hold"));
         void holding.then((hold) => hold?.drop(), () => undefined);
         endTry("the run's spend for another try of its computer was not held in time within the start's budget, so no other computer was started");
       }
-      ahead = await holding;
+      ahead = await holding?.catch(stoppedHolding);
       if (aborted() || roomMs() < 0) {
         void ahead?.drop();
         endTry("too little of the start's budget was left for another try of its computer once its spend was held, so no other computer was started");
@@ -1972,7 +1982,10 @@ export async function computerForClaim(
       const labels = labelsOfLaunch();
       // Its create through its connect is the provider's start, kept as its last start (provider-last-start.ts).
       const { ref, connected, ended, tripwire } = await noteStart((async () => {
-        const ahead = await meter?.before(entry.id, figuresOf(spec));
+        // A stop while the hold is out ends this start as a stopped create does; the meter has let go what it held.
+        const ahead = await meter?.before(entry.id, figuresOf(spec), deps.signal)?.catch((error: unknown) => {
+          throw deps.signal?.aborted ? createRefusal({ code: "aborted", message: "the run was stopped before its computer started" }, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys)) : error;
+        });
         const created = await byProvider(() => provider.create({ ...spec, labels, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}) }));
         if (!created.ok) {
           void ahead?.drop();

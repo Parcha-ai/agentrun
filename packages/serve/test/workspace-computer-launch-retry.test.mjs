@@ -520,3 +520,69 @@ test("a retry's computer.meter step is the hold alone, not the failed create, it
   assert.ok(meters[1] < 200, `the retry's meter step took ${meters[1]} ms`);
   await answer.release();
 });
+
+/** The claim's two ledgers as a runner hands them (run-child-host.ts heldComputeLedgers): the runner's own, which answers
+ *  at once and records what it holds, and the run's process's, whose holds from the `stallFrom`th on never answer until
+ *  `answer` is called (a process whose channel stalled, or that is gone). */
+function stalledProcessLedgers({ stallFrom = 1 } = {}) {
+  const runner = { held: new Set(), admitted: [], givenBack: [] };
+  const process = { asked: 0, givenBack: [] };
+  let answer;
+  const answered = new Promise((resolve) => (answer = resolve));
+  const own = {
+    admit: async (request) => {
+      if (request.hold) runner.held.add(request.id);
+      runner.admitted.push(request.id);
+      return {};
+    },
+    settle: async (id, usd, options) => {
+      if (options?.givenBack) runner.givenBack.push(id);
+      runner.held.delete(id);
+      return usd;
+    },
+  };
+  const theirs = {
+    admit: async (request) => {
+      if (request.hold && !request.owed && (process.asked += 1) >= stallFrom) await answered;
+      return {};
+    },
+    settle: async (id, usd, options) => {
+      if (options?.givenBack) process.givenBack.push(id);
+      return usd;
+    },
+  };
+  const compute = { ledger: { paid: theirs, judges: () => true }, runner: { paid: own, judges: () => true }, env: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_E2B: "0.0001" }, every: () => () => {} };
+  return { runner, process, compute, answer: () => answer() };
+}
+
+test("a stop while the run's process never answers the first try's hold ends the start: no create, and the runner's own hold is let go, not left counted against its cap", async () => {
+  const { runner, process, compute, answer } = stalledProcessLedgers();
+  const stop = new AbortController();
+  const { made, record } = await claim({}, { ...PRICED, compute, signal: stop.signal });
+  let outcome = "pending";
+  void made.then(() => (outcome = "made"), (error) => (outcome = error));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(outcome, "pending", "the start waits on the process's hold until the stop");
+  stop.abort(new Error("the run was stopped"));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(outcome instanceof Error, `the stop ends the start, not left waiting on the process (${outcome})`);
+  assert.deepEqual(record.requests, [], "no create");
+  assert.equal(runner.admitted.length, 1, "the runner held the first try's stretch");
+  assert.deepEqual([...runner.held], [], "and let it go with the stop");
+  answer();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(process.givenBack.length, 1, "the process's hold, landing after the stop, is given back");
+});
+
+test("a retry's hold the run's process never answers within the start's budget starts no other computer, and the runner's own hold for it is let go", async () => {
+  const { runner, compute } = stalledProcessLedgers({ stallFrom: 2 });
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, retry: { pausesMs: [1, 1], leastMs: 150, totalMs: 400 } });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "no create past the room a try begins with");
+  assert.ok(thrown.message.includes("was not held in time within the start's budget, so no other computer was started"), thrown.message);
+  assert.equal(runner.admitted.length, 2, "the runner held the retry's stretch");
+  // The runner's hold is let go as the meter gives up, which the start's end does not wait for: given a few turns.
+  for (let i = 0; i < 20 && runner.held.size > 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual([...runner.held], [], "and let it go when the start ran out of room: nothing stays counted against its cap");
+});
