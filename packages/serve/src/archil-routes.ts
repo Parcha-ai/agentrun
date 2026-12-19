@@ -511,10 +511,13 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     if (agentWorkspace !== null && agentWorkspace !== workspace) refuse("the agent is another workspace's");
     if ((await store.runs.list({ agentId: fromAgentId, disk: fromDiskId, purged: true, limit: 1 })).length === 0) refuse("no run of the agent used that disk");
     // The runs listed are the agent's, in this workspace or none (the caller vouches for those), on the disk; and no run of
-    // the agent at all is another workspace's, so the agent's home/ and workspace/ hold no other workspace's work.
+    // the agent at all is another workspace's or another tenant's, so the agent's home/ and workspace/ hold no other
+    // workspace's work.
     const ofAgent = new Map((await store.runs.list({ agentId: fromAgentId, purged: true })).map((run) => [run.id, run]));
     const ranIn = new Map<string, string | null>();
-    for (const id of ofAgent.keys()) ranIn.set(id, (await store.runs.workspace(id)) ?? null);
+    // A run's tenant: its workspace, else the fetch group a backend named for it (fetch-group.ts). A backend's shared agent
+    // of no workspace runs every tenant's starts, and the fetch group is the only tenant name the server holds for those.
+    for (const id of ofAgent.keys()) ranIn.set(id, (await store.runs.fetchScope(id))?.name ?? null);
     for (const id of listed) {
       if (!ofAgent.has(id)) refuse(`listed run ${id} is not a run of the agent`);
       if (ranIn.get(id) !== null && ranIn.get(id) !== workspace) refuse(`listed run ${id} is another workspace's`);
