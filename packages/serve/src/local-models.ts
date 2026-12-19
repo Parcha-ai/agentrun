@@ -24,6 +24,18 @@ const GEMINI_4_ARGON_VERTEX_PRICE = { input: 4.4, output: 22, cacheRead: 0.22, c
 const GEMINI_4_CARBON_VERTEX_PRICE = { ...GEMINI_4_ARGON_VERTEX_PRICE };
 const GEMINI_4_HYDROGEN_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 };
 
+/** Google's prices of Gemini Helium (released 2026-12-18, Gemini 4 Hydrogen's successor), USD per million tokens,
+ *  Standard tier: Hydrogen's exactly. $1.50 input, $7.50 output (thinking included), $0.075 cache reads, implicit
+ *  caching only (https://ai.google.dev/gemini-api/docs/pricing, section gemini-helium, read 2026-12-18); on Vertex's
+ *  non-global endpoints 10% over it (https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing,
+ *  read 2026-12-18). Vertex lists a cache write; no write is priced, as for Gemini 4: a gateway calling Vertex reports
+ *  no cache-creation tokens to bill one against. A 1M-token context and 64K tokens of output, as Google and OpenRouter
+ *  list them. */
+const GEMINI_HELIUM_PRICE = { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 };
+const GEMINI_HELIUM_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 };
+const GEMINI_HELIUM_CONTEXT = 1_048_576;
+const GEMINI_HELIUM_OUTPUT = 65_536;
+
 /** OpenAI's price of GPT-5.6 Sol, USD per million tokens: $5 input, $0.50 cached input, $30 output, and a request whose
  *  input passes 272k tokens at 2x input (cached input too) and 1.5x output, with no promotion
  *  (https://developers.openai.com/api/docs/models/gpt-5.6-sol, read 2026-12-03). The model gateway bills it at this
@@ -155,6 +167,13 @@ const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  are GPT-6.2 Astra's, as OpenAI states the same ones for both (1.05M, priced higher above 272k input tokens; 128k out).
  *  Sol's are GPT-6.2 Sol's until OpenAI publishes its own.
  *
+ *  Gemini Helium on Google's providers (google, google-vertex) and OpenRouter's, which pi-ai 1.8.0 does not list: the
+ *  model gateway serves it, so without a price a capped run on it is refused at launch. Each is a copy of Gemini 4
+ *  Hydrogen on the same provider (its wire and thinking levels), at Google's limits and price (GEMINI_HELIUM_PRICE): the
+ *  list price on google and OpenRouter, Vertex's non-global price on google-vertex. A gateway id names no provider, so
+ *  it takes the higher of the two (model.ts listedPrice), what a gateway calling Vertex off `global` is billed. Its rows
+ *  are `unreleased` until a run on each harness has proved its route: priced, and offered in no Model picker.
+ *
  *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
  *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
 export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean; readonly unreleased?: true }[] = [
@@ -167,11 +186,17 @@ export const ADDED_MODELS: readonly { readonly provider: string; readonly id: st
   { provider: "openai", id: "gpt-6.3-astra", like: "gpt-6.2-astra", name: "GPT-6.3 Astra", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false },
   { provider: "openrouter", id: "openai/gpt-6.3-sol", like: "openai/gpt-6.2-sol", name: "OpenAI: GPT-6.3 Sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_SOL_PRICE, mustReason: false, unreleased: true },
   { provider: "openrouter", id: "openai/gpt-6.3-astra", like: "openai/gpt-6.2-astra", name: "OpenAI: GPT-6.3 Astra", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false },
+  // Gemini Helium: a copy of Gemini 4 Hydrogen on the same provider, `unreleased` (priced, never offered) until its
+  // route is proved. See GEMINI_HELIUM_PRICE.
+  { provider: "google", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false, unreleased: true },
+  { provider: "google-vertex", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_VERTEX_PRICE, mustReason: false, unreleased: true },
+  { provider: "openrouter", id: "google/gemini-helium", like: "google/gemini-4-hydrogen", name: "Google: Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false, unreleased: true },
 ];
 
 /** Whether `provider`'s model `id` is an ADDED_MODELS row marked `unreleased`: in the catalog, so a run that names it (bare
  *  on the model gateway, or on its provider's key) is held and booked at a price from its first request, but never
- *  offered in the Model picker (model-form.ts pickableOf). Its provider does not serve it yet: the mark comes off when it does. */
+ *  offered in the Model picker (model-form.ts pickableOf). Its provider does not serve it yet, or its route is not yet
+ *  proved: the mark comes off when it is offered. */
 export const isUnreleased = (provider: string, id: string): boolean => ADDED_MODELS.some((row) => row.unreleased && row.provider === provider && row.id === id);
 
 /** `list` with ADDED_MODELS appended, each built on its `like` entry in `list` (one whose `like` the list lacks is left
