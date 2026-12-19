@@ -11,7 +11,7 @@
 import { spawn } from "node:child_process";
 import { Agent, request as httpRequest, type IncomingMessage } from "node:http";
 import { createInterface } from "node:readline";
-import { parentWatched, watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, watchedEnv, watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host";
 
 /** The variables a child takes from this process, when they are set. */
 export const INHERITED_ENV = Object.freeze(["PATH", "LANG", "TZ"] as const);
@@ -91,7 +91,7 @@ type OpenCodeStart = { kind: "listening"; server: OpenCodeServer } | ListenFailu
 /** Start `opencode serve` and report its listening endpoint or the reason startup failed. */
 export async function startOpenCodeServer(options: OpenCodeServerOptions): Promise<OpenCodeStart> {
   const run = confined(parentWatched({ command: options.command, args: options.args }, options.parentWatch), options.confine);
-  const child = spawn(run.command, run.args, { cwd: options.cwd, env: childEnv(options.from ?? process.env, options.env), detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(run.command, run.args, { cwd: options.cwd, env: watchedEnv(childEnv(options.from ?? process.env, options.env), options.parentWatch), detached: true, stdio: ["ignore", "pipe", "pipe"] });
   // The process OpenCode runs in, under the parent watch (watchedProcessOf: the same pid under setpriv, the shim's child
   // under the shim).
   if (child.pid !== undefined) options.onSpawn?.(watchedProcessOf(child.pid, options.parentWatch));
