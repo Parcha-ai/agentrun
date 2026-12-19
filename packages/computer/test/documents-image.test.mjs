@@ -146,7 +146,7 @@ function buildDaytona(t, args) {
 const boxFile = (name) => readFileSync(fileURLToPath(new URL(`../box/${name}`, import.meta.url)));
 
 test("build-daytona.py --documents makes the box image with documents.sh run on top, named agentrun-documents-<hash of both recipes>, its entrypoint the box's", (t) => {
-  const digest = createHash("sha256").update(Buffer.concat([...["Dockerfile", "install.sh", "agentrun-archil"].map(boxFile), readFileSync(here("documents.sh"))])).digest("hex").slice(0, 12);
+  const digest = createHash("sha256").update(Buffer.concat([...["Dockerfile", "install.sh", "agentrun-archil", "op"].map(boxFile), readFileSync(here("documents.sh"))])).digest("hex").slice(0, 12);
   const { printed, made } = buildDaytona(t, ["--documents"]);
   assert.equal(printed, `snapshot=agentrun-documents-${digest}\n`);
   assert.equal(made.name, `agentrun-documents-${digest}`);
@@ -172,7 +172,7 @@ test("build-daytona.py refuses --documents with --gpu, in words, and makes nothi
 });
 
 test("build-daytona.py --from-dockerfile still makes agentrun-box-<the box recipe's hash> from box/Dockerfile alone (with no flag it is made from the published image: box-daytona-build.test.mjs)", (t) => {
-  const digest = createHash("sha256").update(Buffer.concat(["Dockerfile", "install.sh", "agentrun-archil"].map(boxFile))).digest("hex").slice(0, 12);
+  const digest = createHash("sha256").update(Buffer.concat(["Dockerfile", "install.sh", "agentrun-archil", "op"].map(boxFile))).digest("hex").slice(0, 12);
   const { printed, made } = buildDaytona(t, ["--from-dockerfile"]);
   assert.equal(printed, `snapshot=agentrun-box-${digest}\n`);
   assert.equal(made.image.length, 1, "nothing on top");

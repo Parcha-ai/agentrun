@@ -365,9 +365,9 @@ test('the code owners file is archived and scanned as text; another extensionles
   await assert.rejects(f.run(), /Unreviewed source-export file type: \.github\/OWNERS/);
 });
 
-test('the computer image recipe (the root helper, its Dockerfile and its two build scripts) is archived and scanned as text; another file there still stops the export', async t => {
+test('the computer image recipe (the root helper, the 1Password CLI shim, its Dockerfile and its two build scripts) is archived and scanned as text; another file there still stops the export', async t => {
   const f = await fixture(t);
-  const box = ['packages/computer/box/agentrun-archil', 'packages/computer/box/Dockerfile', 'packages/computer/box/build-daytona.py', 'packages/computer/box/build-modal.py'];
+  const box = ['packages/computer/box/agentrun-archil', 'packages/computer/box/Dockerfile', 'packages/computer/box/build-daytona.py', 'packages/computer/box/build-modal.py', 'packages/computer/box/op'];
   for (const path of box) await f.write(path, '# fixture\n');
   await f.run();
   const receipt = JSON.parse(await readFile(join(f.root, '.release/source-export-receipt.json'), 'utf8'));
