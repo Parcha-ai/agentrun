@@ -15,7 +15,7 @@ import { git, gitHttp, pullRepo } from "./fixtures/git-http.mjs";
 
 const { startPaneMcp, PANE_MCP_NAME, PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { cloneAgentRepo } = await import("../dist/runner/agent-repo.js");
-const { PANE_MODEL_KEY_ENV, sessionConfig } = await import("../dist/runner/codex-attach.js");
+const { IMAGE_ENV_MAX_BYTES, imageEnvNames, PANE_COMMAND_ENV, PANE_MODEL_KEY_ENV, sessionConfig, withImageNames } = await import("../dist/runner/codex-attach.js");
 const { excludedName, SHELL_ENVIRONMENT_POLICY } = await import("@parcha/agentrun-harness-codex/facts");
 const { localWorkspace } = await import("../dist/workspace/local.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
@@ -37,15 +37,15 @@ test("the session's config gives Codex the agentrun MCP server by URL, its beare
 
 // app-server holds both credentials in its own environment (its provider's env_key, its MCP client's
 // bearer_token_env_var): the policy keeps them out of the environment Codex builds for a command, never out of its own.
-test("the session's config sets the headless harness's shell_environment_policy, the model proxy's key and the pane MCP server's token among the names it excludes", () => {
+test("the session's config cuts a model command's environment to a list of 18 names, the headless harness's patterns and the model proxy's key excluded as a second guard", () => {
   assert.equal(PANE_MODEL_KEY_ENV, "AGENTRUN_SESSION_MODEL_KEY");
   // A name matches a pattern as Codex matches it: `*` any run of characters, case-insensitive.
   const excluded = (name, patterns) => patterns.some((p) => new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*")}$`, "i").test(name));
   for (const mcp of [undefined, { name: PANE_MCP_NAME, url: "http://loopback.test:4321/mcp", tokenEnv: PANE_MCP_TOKEN_ENV }]) {
     const config = JSON.parse(JSON.stringify(parse(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://proxy.test", keyEnv: PANE_MODEL_KEY_ENV, ...(mcp ? { mcp } : {}) }))));
     // The harness's own policy, its patterns first, then the one credential name they miss: the key (no TOKEN in it).
-    assert.deepEqual(config.shell_environment_policy, { inherit: SHELL_ENVIRONMENT_POLICY.inherit, exclude: [...SHELL_ENVIRONMENT_POLICY.exclude, PANE_MODEL_KEY_ENV] }, `the pane's policy${mcp ? " with its MCP server" : ""}`);
-    assert.equal(config.shell_environment_policy.inherit, "core", "a command starts from the core variables alone");
+    assert.deepEqual(config.shell_environment_policy, { inherit: "all", include_only: [...PANE_COMMAND_ENV], exclude: [...SHELL_ENVIRONMENT_POLICY.exclude, PANE_MODEL_KEY_ENV] }, `the pane's policy${mcp ? " with its MCP server" : ""}`);
+    assert.equal(SHELL_ENVIRONMENT_POLICY.inherit, "core", "the headless harness's own stays core");
     for (const name of [PANE_MODEL_KEY_ENV, PANE_MCP_TOKEN_ENV]) assert.ok(excluded(name, config.shell_environment_policy.exclude), `${name} is excluded`);
     assert.equal(config.model_providers.agentrun.env_key, PANE_MODEL_KEY_ENV, "app-server's provider still reads the key from its own environment");
     if (mcp) assert.equal(config.mcp_servers.agentrun.bearer_token_env_var, PANE_MCP_TOKEN_ENV, "and its MCP client the token");
@@ -55,6 +55,30 @@ test("the session's config sets the headless harness's shell_environment_policy,
   // A credential name the patterns cover is not named twice.
   const covered = parse(sessionConfig({ model: "m", proxyUrl: "http://x", keyEnv: "HARNESS_KEY", mcp: { name: "agentrun", url: "http://x/mcp", tokenEnv: "X_TOKEN" } }));
   assert.deepEqual(covered.shell_environment_policy.exclude, [...SHELL_ENVIRONMENT_POLICY.exclude]);
+});
+
+test("the list is 18 exact names: Codex's 11 core names and computerd's 7 egress proxy variables, no pattern among them", () => {
+  assert.deepEqual([...PANE_COMMAND_ENV], ["PATH", "SHELL", "TMPDIR", "TEMP", "TMP", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "USER", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY"]);
+  assert.ok(Object.isFrozen(PANE_COMMAND_ENV));
+});
+
+test("an image's declared names are taken only when plain, not a credential's, and held in the box with the value declared; each drop told by name", () => {
+  const drops = [];
+  const declared = ["APP_MODE=eval", "*=x", "*TOKEN*=y", "A?B=1", "X[1]=2", "1BAD=3", "FOO_TOKEN=t", "harness_x=4", `${PANE_MODEL_KEY_ENV}=k`, "agentrun_session_model_key=k", "ZZ_PLATFORM_SECRET=imgval", "HOME=/img", "NOEQUALS", "=v", "WITH_EQ=a=b", "APP_MODE=eval", ""].join("\n");
+  const box = { APP_MODE: "eval", "*": "x", "*TOKEN*": "y", FOO_TOKEN: "t", harness_x: "4", [PANE_MODEL_KEY_ENV]: "k", ZZ_PLATFORM_SECRET: "platval", HOME: "/home/box", WITH_EQ: "a=b" };
+  assert.deepEqual(imageEnvNames(declared, box, (name, why) => drops.push([name, why])), ["APP_MODE", "WITH_EQ"]);
+  assert.deepEqual(drops.map(([name]) => name), ["*", "*TOKEN*", "A?B", "X[1]", "1BAD", "FOO_TOKEN", "harness_x", PANE_MODEL_KEY_ENV, "agentrun_session_model_key", "ZZ_PLATFORM_SECRET", "HOME"]);
+  assert.ok(drops.every(([, why]) => !/imgval|platval|\/img/.test(why)), "no value in a reason");
+  assert.ok(IMAGE_ENV_MAX_BYTES <= 512 * 1024, "one read of the computer's (MAX_CHUNK_BYTES)");
+});
+
+test("the relay adds the image's names to a process/start's include_only, and touches no other frame or a policy with no list", () => {
+  const start = (includeOnly) => JSON.stringify({ id: 1, method: "process/start", params: { argv: ["true"], env: { TERM: "dumb" }, envPolicy: { inherit: "all", exclude: [], includeOnly } } });
+  assert.deepEqual(JSON.parse(withImageNames(start(["PATH"]), ["APP_MODE", "PATH"])).params, { argv: ["true"], env: { TERM: "dumb" }, envPolicy: { inherit: "all", exclude: [], includeOnly: ["PATH", "APP_MODE"] } });
+  assert.equal(withImageNames(start([]), ["APP_MODE"]), start([]), "no list: as it came");
+  assert.equal(withImageNames(start(["PATH"]), []), start(["PATH"]));
+  const other = JSON.stringify({ id: 2, method: "process/read", params: { processId: "process/start" } });
+  assert.equal(withImageNames(other, ["APP_MODE"]), other);
 });
 
 async function scratch(t) {
