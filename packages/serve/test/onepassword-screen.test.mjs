@@ -198,6 +198,16 @@ test("a value of many lines (a private key) is found as it is printed or read ba
   assert.equal(lineMask(() => [key])(`out:\n${key}\n`), `out:\n${masked(key)}\n`, "a pi line that is not JSON");
 });
 
+test("a value with a carriage return and a tab in it keeps them on every view, its other characters masked", () => {
+  const value = `${made()}\r\n${made()}\t${made()}`;
+  const shown = value.replace(/[^\r\n\t]/g, "*");
+  assert.equal(streamMask(() => [value])(`out ${value} end`), `out ${shown} end`, "screen");
+  assert.equal(byteMask(() => [value])(Buffer.from(`out ${value} end`)).toString(), `out ${shown} end`, "bytes");
+  const result = JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text: `out ${value} end` }] } });
+  assert.equal(JSON.parse(lineMask(() => [value])(result)).result.content[0].text, `out ${shown} end`, "pi result");
+  assert.equal(lineMask(() => [value])(`out ${value} end`), `out ${shown} end`, "a pi line that is not JSON");
+});
+
 test("a split the longest head would miss: a value whose start repeats, ended part way twice, is still caught in the next chunk", () => {
   // The chunk ends in two heads of the value: "abcabc" (6) and "abc" (3). The next chunk completes the shorter one.
   const value = "abcabcXYZzz";
