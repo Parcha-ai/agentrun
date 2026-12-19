@@ -31,8 +31,9 @@
 // A viewer attached keeps the pane in use (`touch`), as Codex's TUI does; the CLI's own output does not (a TUI may
 // animate at its prompt forever). A turn that runs while nobody watches keeps the pane up through its model requests.
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import type { IncomingMessage } from "node:http";
+import { createServer, STATUS_CODES, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { WebSocketServer, type RawData, type WebSocket } from "ws";
 
@@ -331,12 +332,19 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
     return opening;
   };
 
-  const wss = new WebSocketServer({ host: opts.bind ?? "127.0.0.1", port: 0, maxPayload: 4 * 1024 * 1024, verifyClient: ({ req }: { req: IncomingMessage }) => {
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024, verifyClient: ({ req }: { req: IncomingMessage }) => {
     const given = Buffer.from(String(req.headers.authorization ?? ""));
     return given.length === expected.length && timingSafeEqual(given, expected);
   } });
-  await new Promise<void>((resolve, reject) => (wss.once("listening", resolve), wss.once("error", reject)));
-  const port = (wss.address() as AddressInfo).port;
+  // The host's own HTTP server, so its stop can close a connection that never asked to upgrade: a server ws makes
+  // itself waits on such a connection for as long as the far end keeps it open, and the stop with it.
+  const front = createServer((_req, res) => {
+    const body = STATUS_CODES[426]!;
+    res.writeHead(426, { "content-length": body.length, "content-type": "text/plain" }).end(body);
+  });
+  front.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req)));
+  await new Promise<void>((resolve, reject) => front.once("error", reject).listen(0, opts.bind ?? "127.0.0.1", () => resolve()));
+  const port = (front.address() as AddressInfo).port;
 
   wss.on("connection", (ws) => {
     const viewer: Viewer = { ws, decoder: new StringDecoder("utf8"), size: DEFAULT_SIZE };
@@ -469,7 +477,8 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
       } finally {
         terms.clear();
         for (const client of wss.clients) client.terminate();
-        await new Promise<void>((resolve) => wss.close(() => resolve()));
+        front.closeAllConnections();
+        await Promise.all([new Promise<void>((resolve) => wss.close(() => resolve())), new Promise<void>((resolve) => front.close(() => resolve()))]);
       }
     },
   };

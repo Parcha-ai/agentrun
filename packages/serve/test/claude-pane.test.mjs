@@ -260,7 +260,18 @@ test("the pinned Claude Code on an OpenRouter-named model runs it as that model:
   const effortOf = (r) => r.body.output_config?.effort ?? r.body.effort;
   const answer = sent.filter((r) => r.tools.length > 0).at(-1);
   assert.equal(effortOf(answer), "medium", "Opus 5.5's default effort, not Opus 5's high");
-  assert.deepEqual(lines.filter((line) => /model proxy \(anthropic\): refused/.test(line)), [], "no request of the CLI's refused by the proxy");
+  // A request without the session's key from another process that found the proxy's port (a runner's own agent may
+  // probe a new loopback port) is refused and logged; it is no request of the CLI's, which sends the key with each one.
+  const proxyEnv = "ANTHROPIC_BASE_URL=";
+  const environ = readFileSync(`/proc/${session.host.terminals()[0].pid}/environ`, "utf8").split("\0");
+  const proxy = new URL(environ.find((entry) => entry.startsWith(proxyEnv)).slice(proxyEnv.length));
+  const stray = await fetch(new URL("/v1/messages", proxy), { method: "POST", headers: { "user-agent": "stray-probe", "content-type": "application/json" }, body: "{}" });
+  assert.equal(stray.status, 401);
+  await stray.text();
+  const refused = lines.filter((line) => /model proxy \(anthropic\): refused/.test(line));
+  const keyless = (line) => /"reason":"this session's key is required"/.test(line);
+  assert.ok(refused.some((line) => keyless(line) && /"userAgent":"stray-probe"/.test(line)), "the stray request was refused and logged");
+  assert.deepEqual(refused.filter((line) => !keyless(line)), [], "no request of the CLI's refused by the proxy");
   assert.ok(booked.length > 0 && booked.every((m) => m === ROUTED), `every request booked on the route's model: ${JSON.stringify(booked)}`);
 });
 
