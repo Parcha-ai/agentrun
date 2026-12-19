@@ -26,6 +26,17 @@ const DEPTH_MAX = 32;
 const REPLY_MAX = 16 * 1024;
 const PREFIX = /^file:\/\/cwd\//i;
 
+/** The statuses a gateway answers an upload with when it takes none on this key (no upload grant, no route): asking
+ *  again changes nothing. */
+const NO_UPLOAD = new Set([401, 403, 404, 405]);
+
+/** falStorageUpload's failure; `final` when the gateway takes no uploads on this key (NO_UPLOAD). Same words either way. */
+export class FalUploadFailed extends Error {
+  constructor(readonly final = false) {
+    super("Media upload failed or returned an invalid receipt.");
+  }
+}
+
 export type FalUploadDeps = { key: GatewayRunKeyReader | undefined; base: string | undefined; route?: "gateway" | "direct"; fetch?: typeof fetch; signal?: AbortSignal };
 
 /** `bytes` (of type `mime`) stored on fal's storage through the model gateway on the run's own key: the https URL on
@@ -36,12 +47,14 @@ export async function falStorageUpload(deps: FalUploadDeps, bytes: Uint8Array, m
   const body = new FormData();
   body.append("file", new Blob([Uint8Array.from(bytes)], { type: mime }), "file." + extensionOf(mime));
   const signal = AbortSignal.any([...(deps.signal ? [deps.signal] : []), AbortSignal.timeout(timeoutMs)]);
+  let final = false;
   try {
     const response = await (deps.fetch ?? fetch)(gatewayBase("model gateway", deps.base) + "/grep/fal/upload", {
       method: "POST", body, headers: { authorization: "Bearer " + key }, redirect: "error", signal,
     });
     if (!response.ok || response.redirected || !response.body || Number(response.headers.get("content-length")) > REPLY_MAX) {
       await response.body?.cancel();
+      final = NO_UPLOAD.has(response.status);
       throw new Error();
     }
     const reader = response.body.getReader();
@@ -63,7 +76,7 @@ export async function falStorageUpload(deps: FalUploadDeps, bytes: Uint8Array, m
   } catch {
     deps.signal?.throwIfAborted();
   }
-  throw new Error("Media upload failed or returned an invalid receipt.");
+  throw new FalUploadFailed(final);
 }
 
 function https(value: string): boolean {
@@ -143,8 +156,9 @@ export async function falWorkspaceInputs(input: Record<string, unknown>, deps: F
     if ("refused" in type || !/^(image|audio|video)\//.test(type.type)) return { refused: `refused: ${path} is not an image, audio or video file whose extension matches its bytes, which is what fal takes as an input file. ${unsent}.` };
     try {
       stored.set(path, await falStorageUpload(deps, bytes, type.type, timeoutMs));
-    } catch {
+    } catch (error) {
       deps.signal?.throwIfAborted();
+      if (error instanceof FalUploadFailed && error.final) return { refused: `refused: this server's model gateway takes no uploads on this run's key, so ${path} can't be given to fal; give it as a public URL. ${unsent}.` };
       return { refused: `refused: ${path} could not be uploaded to fal's storage just now. ${unsent}; call again to try once more.`, retryable: true };
     }
   }

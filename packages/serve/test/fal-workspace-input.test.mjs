@@ -139,6 +139,13 @@ test("an upload the gateway refuses, or answers with a URL off fal's storage, is
   assert.equal(elsewhere.answer.retryable, true);
 });
 
+test("a gateway that does not take uploads on this run's key is refused unsent, asking for a public URL, and is not tried again", async () => {
+  for (const status of [401, 403, 404, 405]) {
+    const { answer } = await refusedUnsent({ prompt: "x", image_url: "file://cwd/refs/style.png" }, { upload: () => Response.json({ detail: "no" }, { status }) }, /takes no uploads on this run's key[^]*public URL/);
+    assert.equal(answer.retryable, undefined, String(status));
+  }
+});
+
 test(`more than ${FAL_WORKSPACE_FILES_MAX} of the run's files in one job is refused unsent`, async () => {
   const files = Object.fromEntries(Array.from({ length: FAL_WORKSPACE_FILES_MAX + 1 }, (_, i) => [`refs/${i}.png`, PNG]));
   const { gw } = await refusedUnsent({ prompt: "x", image_urls: Object.keys(files).map((p) => `file://cwd/${p}`) }, { work: folder(files) }, new RegExp(`at most ${FAL_WORKSPACE_FILES_MAX}`));
