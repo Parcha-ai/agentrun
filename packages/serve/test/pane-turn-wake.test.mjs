@@ -584,6 +584,19 @@ test("an attach that gives up while its run's usage is observed wakes the pane o
   assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
 });
 
+test("an attach that gave up before its wake began wakes the pane at once, on its turn, however long the run's head read holds", async (t) => {
+  const { store, clock } = await paneRun(t);
+  await interaction(store, clock, 1_000_000);
+  const calls = [];
+  const attach = new AbortController();
+  attach.abort();
+  const waiting = new Promise((resolve) => setTimeout(() => resolve("still waiting"), 2_000));
+  const woken = paneWake(spied(store, calls, { head: () => new Promise(() => {}) }), process.env, () => clock.now, 60_000)(RUN, attach.signal);
+  assert.equal(await Promise.race([woken, waiting]), true, "woken at once, not at the head read or the bound");
+  assert.deepEqual(calls, ["wake"]);
+  assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
+});
+
 test("an attach's signal reaches its wake: paneAttach hands the route's signal to the person's wake", async (t) => {
   const { store, clock } = await paneRun(t);
   await interaction(store, clock, 1_000_000);

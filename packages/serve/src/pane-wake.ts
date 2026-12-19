@@ -19,11 +19,12 @@ export function paneWake(store: Store, env: NodeJS.ProcessEnv, now: () => number
     // the pane is woken on its turn. A turn's wake still waiting on the run's commands then finds `gone` aborted under
     // its locks and opens no turn.
     const gone = new AbortController();
+    // Listened to before anything can abort it: an attach that gave up already ends the wait at once.
+    const bound = new Promise<undefined>((resolve) => gone.signal.addEventListener("abort", () => resolve(undefined), { once: true }));
     const timer = setTimeout(() => gone.abort(), sampleMs);
     const quit = () => gone.abort();
     signal?.addEventListener("abort", quit, { once: true });
     if (signal?.aborted) gone.abort();
-    const bound = new Promise<undefined>((resolve) => gone.signal.addEventListener("abort", () => resolve(undefined), { once: true }));
     const late = () => gone.signal.aborted;
     try {
       // The bound covers every read from the attach on, the run's own head and launch among them.
