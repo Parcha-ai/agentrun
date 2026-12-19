@@ -33,7 +33,7 @@ import type { HeldStateSeed } from "./state-seed.js";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
-import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub } from "./attach.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN } from "./attach.js";
 
 /** A name app-server accepts for a dynamic tool. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -503,9 +503,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             if (woken) wakeFailures += 1;
             if (woken && !current.signal.aborted) options.log?.("codex: an attached session's drive failed", { error: String((error as Error)?.message ?? error).slice(0, 200) });
           })
-          // Clients still here (the hold reached the invocation's end): the next drive now, not at their next request. One
-          // that ended at once (an invocation with no time left to hold) waits for the clients' next request instead.
-          .finally(() => void (hub?.size && !driving && Date.now() - startedAt >= REWAKE_AFTER_MS && wake()));
+          // Clients still here (the hold reached the invocation's end): the next drive now, not at their next request. A
+          // woken one that ended at once (it failed, or had no time left to hold) starts none: its clients' requests that
+          // wait for it are refused now, and their next request asks again.
+          .finally(() => {
+            if (!hub?.size || driving) return;
+            if (Date.now() - startedAt >= REWAKE_AFTER_MS) wake();
+            else if (woken) hub.refuseWaiting(DRIVE_DOWN);
+          });
         return entry;
       };
       /** The drive of a turn begun after `before` turns: its end in the log, or the drive's end (its failure thrown). Without
@@ -540,7 +545,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         void (async () => {
           // Only between turns: a turn running drives its own, and a turn a crash cut off is the host's to recover or settle.
           const busy = () => driving !== undefined || (session.phase !== "idle" && session.phase !== "new") || io.signal.aborted || wakeFailures >= 3;
-          if (busy()) return;
+          if (busy()) {
+            // Waking has stopped: the request that asked is refused rather than left waiting. After it starts waiting
+            // (it asks before it waits).
+            if (wakeFailures >= 3 && driving === undefined) setTimeout(() => hub?.refuseWaiting(DRIVE_DOWN), 0);
+            return;
+          }
           await ready();
           if (!busy()) startDrive(drive, true);
         })().catch((error: unknown) => options.log?.("codex: an attached session could not start its drive", { error: String((error as Error)?.message ?? error).slice(0, 200) }));

@@ -11,7 +11,7 @@ import { foldSession } from '@parcha/agentrun-kernel/kernel';
 import { transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter, NEW_RUN } from '@parcha/agentrun-harness-codex';
-import { CodexAttachHub } from '../dist/attach.js';
+import { CodexAttachHub, DRIVE_DOWN, NOT_RUNNING } from '../dist/attach.js';
 
 process.env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -453,3 +453,101 @@ function alive(pid) {
     return false;
   }
 }
+
+test("a client's second resume before its first is answered keeps what the first was keeping: a turn between them reaches it once", async () => {
+  const gates = [];
+  const hub = new CodexAttachHub({ wake: () => {} });
+  hub.link({ init: {}, threadId: 'run-thread', request: (method) => (method === 'thread/resume' ? new Promise((r) => gates.push(() => r({ thread: { id: 'run-thread', turns: [] } }))) : Promise.resolve({})) });
+  const got = [];
+  const attached = hub.join({ send: (m) => got.push(m) }, { submit: async () => {}, interrupt: async () => {} });
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  attached.receive({ id: 1, method: 'thread/resume', params: { excludeTurns: true } });
+  await tick();
+  hub.notify({ method: 'turn/started', params: { turn: { id: 'between' } } });
+  hub.notify({ method: 'turn/completed', params: { turn: { id: 'between' } } });
+  attached.receive({ id: 2, method: 'thread/resume', params: { excludeTurns: true } });
+  await tick();
+  gates[0]();
+  await tick();
+  gates[1]();
+  await tick();
+  assert.ok(got.some((m) => m.id === 1 && m.result) && got.some((m) => m.id === 2 && m.result));
+  assert.equal(got.filter((m) => m.method === 'turn/completed' && m.params.turn.id === 'between').length, 1, JSON.stringify(got));
+  hub.notify({ method: 'turn/started', params: { turn: { id: 'after' } } });
+  assert.ok(got.some((m) => m.method === 'turn/started' && m.params.turn.id === 'after'), 'subscribed once both are answered');
+  attached.close();
+});
+
+test("a correction naming a turn that is not running is refused and starts nothing; one naming the running turn is the run's next message", async () => {
+  const submitted = [];
+  const hub = new CodexAttachHub({ wake: () => {} });
+  hub.link({ init: {}, threadId: 'run-thread', request: async () => ({}) });
+  const got = [];
+  const attached = hub.join({ send: (m) => got.push(m) }, { submit: async (text) => void submitted.push(text), interrupt: async () => {} });
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  attached.receive({ id: 1, method: 'turn/steer', params: { expectedTurnId: 'gone', input: [{ type: 'text', text: 'no turn runs' }] } });
+  await tick();
+  hub.notify({ method: 'turn/started', params: { turn: { id: 'live' } } });
+  attached.receive({ id: 2, method: 'turn/steer', params: { expectedTurnId: 'gone', input: [{ type: 'text', text: 'stale' }] } });
+  attached.receive({ id: 3, method: 'turn/steer', params: { expectedTurnId: 'live', input: [{ type: 'text', text: 'on time' }] } });
+  await tick();
+  assert.equal(got.find((m) => m.id === 1)?.error?.message, NOT_RUNNING);
+  assert.equal(got.find((m) => m.id === 2)?.error?.message, NOT_RUNNING);
+  assert.deepEqual(got.find((m) => m.id === 3)?.result, { turnId: 'live' });
+  assert.deepEqual(submitted, ['on time']);
+  attached.close();
+});
+
+test("a request waiting for a drive that will not come is refused at once, not left to the link's wait", async () => {
+  const hub = new CodexAttachHub({ wake: () => {}, linkWaitMs: 20_000 });
+  const got = [];
+  const attached = hub.join({ send: (m) => got.push(m) }, { submit: async () => {}, interrupt: async () => {} });
+  attached.receive({ id: 1, method: 'thread/read', params: {} });
+  await new Promise((r) => setTimeout(r, 20));
+  hub.refuseWaiting(DRIVE_DOWN);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(got.find((m) => m.id === 1)?.error?.message, DRIVE_DOWN);
+  attached.close();
+});
+
+test("a client attaching to an idle session whose woken drive fails at once is answered with the failure, and its next request starts a drive", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { graceMs: 100, env: (dir) => ({ FAKE_CODEX_DIE_ON: `thread/resume ${join(dir, 'died')}` }) });
+  await s.session.send('first');
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  // Past the grace: no drive is live.
+  await new Promise((r) => setTimeout(r, 600));
+  const tui = client(s.session, s.door);
+  const asked = Date.now();
+  const refused = await tui.ask('thread/read', {});
+  assert.equal(refused.error?.message, DRIVE_DOWN, JSON.stringify(refused));
+  assert.ok(Date.now() - asked < 10_000, `answered at once, not after the 20 s link wait: ${Date.now() - asked} ms`);
+  const read = await tui.ask('thread/read', {});
+  assert.ok(read.result?.thread?.id, JSON.stringify(read));
+  tui.close();
+});
+
+test("a client naming another client's waiting id gets an id of its own: it cannot take the other's start", async () => {
+  const submitted = [];
+  const hub = new CodexAttachHub({ wake: () => {} });
+  hub.link({ init: {}, threadId: 'run-thread', request: async () => ({}) });
+  const door = { submit: async (_text, id) => void submitted.push(id), interrupt: async () => {} };
+  const a = [], b = [];
+  const one = hub.join({ send: (m) => a.push(m) }, door);
+  const two = hub.join({ send: (m) => b.push(m) }, door);
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  one.receive({ id: 1, method: 'turn/start', params: { clientUserMessageId: 'mine', input: [{ type: 'text', text: 'a' }] } });
+  await tick();
+  two.receive({ id: 1, method: 'turn/start', params: { clientUserMessageId: 'mine', input: [{ type: 'text', text: 'b' }] } });
+  await tick();
+  assert.equal(submitted[0], 'mine');
+  assert.notEqual(submitted[1], 'mine', 'the second client is given a fresh id');
+  hub.started('mine', { turn: { id: 'turn-a' } });
+  await tick();
+  assert.equal(a.find((m) => m.id === 1)?.result?.turn?.id, 'turn-a');
+  assert.equal(b.find((m) => m.id === 1), undefined, "the other client's start is not answered with it");
+  hub.started(submitted[1], { turn: { id: 'turn-b' } });
+  await tick();
+  assert.equal(b.find((m) => m.id === 1)?.result?.turn?.id, 'turn-b');
+  one.close();
+  two.close();
+});

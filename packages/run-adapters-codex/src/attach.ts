@@ -71,6 +71,11 @@ export const LINK_WAIT_MS = 120_000;
 /** A client's message id kept as the submission's id when it is one of these; else the hub makes one. */
 export const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 /** The words a new conversation is refused with. */
+/** A stop or a correction naming a turn that is not the one running. */
+export const NOT_RUNNING = 'agentrun: that turn is not running';
+/** A request whose drive ended at once (it could not start, or had no time to hold): the client asks again. */
+export const DRIVE_DOWN = 'agentrun: the session could not start its drive: try again';
+
 export const NEW_RUN = 'agentrun: a new conversation is a new run: start one with `agentrun codex`. This run keeps one thread.';
 
 /** Methods passed to app-server as asked: they read and change nothing of the session's. */
@@ -106,14 +111,15 @@ export class CodexAttachHub implements AttachPoint {
    *  app-server sends a connection a thread's notifications only once it has subscribed. A client that joins later is
    *  not sent what the session's app-server said before (its startup notices, a thread it started for the harness). */
   private readonly subscribed = new Set<AttachClient>();
-  /** Clients whose resume is still unanswered: what app-server says meanwhile is kept for each, and sent after its answer
-   *  (a turn that starts and ends during the resume reaches it all the same). */
-  private readonly resuming = new Map<AttachClient, RpcMessage[]>();
+  /** Clients with a resume still unanswered: what app-server says meanwhile is kept for each, and sent after the last of
+   *  its resumes is answered (a turn that starts and ends during them reaches it all the same, whichever answer comes
+   *  first). `ok`: one of them was answered with the client still subscribing. */
+  private readonly resuming = new Map<AttachClient, { pending: number; kept: RpcMessage[]; ok: boolean }>();
   /** Each client's unsubscribes so far: a resume answered after one subscribes no one (the client said it was done). */
   private readonly unsubscribes = new Map<AttachClient, number>();
   private readonly listeners = new Set<() => void>();
   private live: AttachLink | undefined;
-  private linked: { promise: Promise<AttachLink>; resolve: (link: AttachLink) => void };
+  private linked: { promise: Promise<AttachLink>; resolve: (link: AttachLink) => void; reject: (error: Error) => void };
   private leftAt = -Infinity;
   private graceTimer: ReturnType<typeof setTimeout> | undefined;
   /** The Codex turn running, as app-server's notifications say (`turn/started` to its end). */
@@ -131,8 +137,11 @@ export class CodexAttachHub implements AttachPoint {
 
   private waiting() {
     let resolve!: (link: AttachLink) => void;
-    const promise = new Promise<AttachLink>((r) => (resolve = r));
-    return { promise, resolve };
+    let reject!: (error: Error) => void;
+    const promise = new Promise<AttachLink>((r, j) => ((resolve = r), (reject = j)));
+    // Refused with no request waiting: nothing to tell.
+    promise.catch(() => {});
+    return { promise, resolve, reject };
   }
 
   private changed(): void {
@@ -169,12 +178,21 @@ export class CodexAttachHub implements AttachPoint {
     if (this.clients.size) this.options.wake?.();
   }
 
+  /** No drive will link soon (the one a wake started ended at once, or waking has stopped): each request waiting for a
+   *  link is refused now, in `reason`, never left until LINK_WAIT_MS. A later request asks for a drive again. */
+  refuseWaiting(reason: string): void {
+    if (this.live) return;
+    const waited = this.linked;
+    this.linked = this.waiting();
+    waited.reject(new Refused(INVALID_REQUEST, reason));
+  }
+
   notify(notification: { method: string; params?: unknown }): void {
     const turn = (notification.params as { turn?: { id?: unknown } } | undefined)?.turn?.id;
     if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
     else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
     const message = { method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) };
-    for (const kept of this.resuming.values()) kept.push(message);
+    for (const resume of this.resuming.values()) resume.kept.push(message);
     // A client still resuming (one that started a turn before its resume was answered, too) gets these after the answer.
     for (const client of this.subscribed) if (!this.resuming.has(client)) this.deliver(client, message);
   }
@@ -229,21 +247,35 @@ export class CodexAttachHub implements AttachPoint {
           this.unsubscribes.set(client, (this.unsubscribes.get(client) ?? 0) + 1);
         }
         const asOf = this.unsubscribes.get(client) ?? 0;
-        if (method === 'thread/resume' && !this.subscribed.has(client)) this.resuming.set(client, []);
+        // A resume while another is unanswered shares its buffer: neither answer drops what the other's client waits for.
+        let resume: { pending: number; kept: RpcMessage[]; ok: boolean } | undefined;
+        if (method === 'thread/resume' && !this.subscribed.has(client)) {
+          resume = this.resuming.get(client) ?? { pending: 0, kept: [], ok: false };
+          resume.pending += 1;
+          this.resuming.set(client, resume);
+        }
+        /** This resume answered: once it is the client's last, what was kept goes out and the client is subscribed. */
+        const settled = (subscribes: boolean) => {
+          if (!resume) {
+            if (subscribes) this.subscribed.add(client);
+            return;
+          }
+          resume.ok ||= subscribes;
+          resume.pending -= 1;
+          if (resume.pending > 0 || this.resuming.get(client) !== resume) return;
+          this.resuming.delete(client);
+          if (!open || !resume.ok) return;
+          for (const one of resume.kept) this.deliver(client, one);
+          this.subscribed.add(client);
+        };
         void this.answer(method, message.params, door, own).then(
           (result) => {
-            const kept = method === 'thread/resume' ? this.resuming.get(client) : undefined;
-            if (kept) this.resuming.delete(client);
-            if (!open) return;
-            this.deliver(client, { id, result });
-            if (method === 'thread/resume' && (this.unsubscribes.get(client) ?? 0) === asOf) {
-              for (const one of kept ?? []) this.deliver(client, one);
-              this.subscribed.add(client);
-            }
+            if (open) this.deliver(client, { id, result });
+            settled(method === 'thread/resume' && (this.unsubscribes.get(client) ?? 0) === asOf);
           },
           (error: unknown) => {
-            if (method === 'thread/resume') this.resuming.delete(client);
             if (open) this.deliver(client, { id, error: errorOf(error) });
+            settled(false);
           }
         );
       },
@@ -293,6 +325,10 @@ export class CodexAttachHub implements AttachPoint {
         const given = params.clientUserMessageId;
         const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.starts.has(given) && !this.options.used?.(given) ? given : randomUUID();
         if (method === 'turn/steer') {
+          // A correction for a turn that already ended (sent late, or another turn runs now) is refused, as app-server
+          // refuses one whose expected turn is not the running one: it never starts work of its own.
+          const expected = params.expectedTurnId;
+          if (this.turnId === undefined || (typeof expected === 'string' && expected !== this.turnId)) throw new Refused(INVALID_REQUEST, NOT_RUNNING);
           // Steered or not, it is the run's next message: answered once queued, with the turn the client named.
           await door.submit(text, id);
           return { turnId: typeof params.expectedTurnId === 'string' ? params.expectedTurnId : null };
@@ -313,7 +349,7 @@ export class CodexAttachHub implements AttachPoint {
       case 'turn/interrupt': {
         // A stop for a turn that already ended (sent late, or another client's turn runs now) stops nothing.
         const named = params.turnId;
-        if (typeof named === 'string' && named !== this.turnId) throw new Refused(INVALID_REQUEST, 'agentrun: that turn is not running');
+        if (typeof named === 'string' && named !== this.turnId) throw new Refused(INVALID_REQUEST, NOT_RUNNING);
         await door.interrupt();
         return {};
       }

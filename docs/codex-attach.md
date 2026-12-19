@@ -33,7 +33,8 @@ app-server.
    `thread/resume` and `thread/read` name the run's thread, whatever id the client sent. `thread/list` answers that
    thread whatever the client filters on, so `codex resume --last` finds it, and a list of sub-agents is empty (a TUI
    that finds its own thread among its sub-agents stops sending prompts). `turn/interrupt` is the host's interrupt of
-   the run's turn (the console's stop-turn). `hooks/list` and `plugin/installed` are answered with none, since the
+   the run's turn (the console's stop-turn). A `turn/steer` or `turn/interrupt` naming a turn that is not running is
+   refused, so a late correction never starts work of its own. `hooks/list` and `plugin/installed` are answered with none, since the
    run's hooks and plugins are the session's. A short list of read-only methods (models, config, account, skills)
    passes. Every other method is refused.
 4. **Notifications fan out; requests stay with the harness.** Every app-server notification goes to every client
