@@ -1067,7 +1067,7 @@ export interface components {
     poll_after_ms: number;
     completed_turn?: string;
     existing?: true;
-    pane?: "codex";
+    pane?: string;
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;

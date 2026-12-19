@@ -117,15 +117,14 @@ const NOT_THE_ASK = {
 
 /** Each CLI a pane runs as a person says it, and the command that attaches to its pane (serve's attach-clis.ts
  *  PANE_CLI_WORDS). A pane takes its messages in its CLI: the server refuses them here (409 not_continuable). */
-const PANE_CLI: Record<NonNullable<Run["pane"]>, { name: string; command: string }> = {
-  codex: { name: "Codex", command: "agentrun codex" },
-};
+const CODEX_PANE = { name: "Codex", command: "agentrun codex" };
+const paneCli = (pane: Run["pane"]) => pane === "codex" ? CODEX_PANE : undefined;
 
 /** What a pane run's timeline says while the run has not ended, empty or below its last step: between its person's turns
  *  (working, idle) nothing is starting or working, so no spinner; mid-turn, its steps arrive as the runner mirrors the
  *  CLI's transcript every few seconds. */
 export function paneTimelineLive(run: Pick<Run, "pane" | "status" | "state">): { title: string; note: string; spin: boolean } | undefined {
-  const cli = run.pane ? PANE_CLI[run.pane] : undefined;
+  const cli = paneCli(run.pane);
   if (!cli || (run.status !== "working" && run.status !== "queued")) return undefined;
   const note = `Steps appear here a few seconds after ${cli.name} takes them.`;
   if (run.status === "working" && run.state === "idle") return { title: "Between turns", note: `The session waits for you in ${cli.name}. ${note}`, spin: false };
@@ -138,7 +137,8 @@ export function paneTimelineLive(run: Pick<Run, "pane" | "status" | "state">): {
  *  paused workflow run starts no step until it is resumed. */
 function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, view: RunView): { title: string; note: string; spin: boolean } {
   // A pane between its person's turns: nothing is being written until they send the next one, in the CLI.
-  if (run.pane && PANE_CLI[run.pane] && run.status === "working" && run.state === "idle") return { title: "Between turns", note: `The session waits for your next message in ${PANE_CLI[run.pane].name}.`, spin: false };
+  const cli = paneCli(run.pane);
+  if (cli && run.status === "working" && run.state === "idle") return { title: "Between turns", note: `The session waits for your next message in ${cli.name}.`, spin: false };
   // Paused at its spend cap: what it spent of its cap, from the served figures (without them, said without them).
   if (run.status === "input_required" && run.pending?.kind === "budget") {
     // Each figure only as served: a pause sent with its kind alone says so without an amount, as its banner does.
@@ -172,7 +172,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   const askMode = !sdk && !cli && !native && ask ? (harnessSteers && messages.steer ? "steer" as const : messages.follow_up ? "follow_up" as const : null) : null;
   const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer);
   // A pane takes its messages in its CLI, never here (the server answers 409 not_continuable): no composer for it.
-  const pane = run.pane ? PANE_CLI[run.pane] : undefined;
+  const pane = paneCli(run.pane);
   const view = sdk || cli || native || budget || run.pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
   const defaultTab: Tab = graphView ? "graph" : view.final && run.status === "completed" ? "report" : "timeline";
   const [picked, setTab] = useState<Tab>(initial ?? defaultTab);
@@ -262,10 +262,10 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
-    if (!pane || tab !== "files" || files.length > 0 || !readPaneFolder || paneFolder || paneFolderReading.current) return;
+    if (!run.pane || tab !== "files" || files.length > 0 || !readPaneFolder || paneFolder || paneFolderReading.current) return;
     paneFolderReading.current = true;
     readPaneFolder().then((folder) => { if (mounted.current && folder) setPaneFolder(folder); }, () => {}).finally(() => { paneFolderReading.current = false; });
-  }, [pane, tab, files.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [run.pane, tab, files.length]); // eslint-disable-line react-hooks/exhaustive-deps
   // The agent's ask at its computer: its card above the tabs' content, and the page moves to the Screen tab once per ask.
   const askKey = ask ? `${ask.kind}:${ask.asked_at}` : null;
   const askShown = useRef<string | null>(null);
@@ -387,7 +387,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {(tab === "report" || tab === "timeline") && <RunUsed used={learning?.used ?? null} agentId={run.agent_id} />}
           {(tab === "report" || tab === "timeline") && changes && <RunChanges got={changes.got} retry={changes.retry} />}
           {tab === "learning" && <RunLearningResult key={run.run_id} run={run} read={readLearningResult} onViewChanges={changes ? () => setTab("report") : undefined} />}
-          {tab === "files" && <RunFiles files={files} onOpen={show} showHidden={showHidden} onShowHidden={setShowHidden} pane={pane ? { name: pane.name, agent: agentName ?? run.agent_id, ...(paneFolder ? { folder: paneFolder } : {}) } : undefined} />}
+          {tab === "files" && <RunFiles files={files} onOpen={show} showHidden={showHidden} onShowHidden={setShowHidden} pane={run.pane ? { name: pane?.name ?? run.pane, agent: agentName ?? run.agent_id, ...(paneFolder ? { folder: paneFolder } : {}) } : undefined} />}
         </div>
           {tab === "screen" && hasScreen && <ScreenPanel runId={run.run_id} screen={screen} machine={machine} opens={screenOpens} followUp={view.canMessage && view.messageMode === "follow_up"} metered={metered} waitsFor={run.status === "input_required" && run.pending?.kind !== "stopped" ? run.pending?.kind : undefined} keptUntil={run.status === "input_required" ? keptUntil : undefined}
             onTake={onTakeOver ? take : undefined} onHand={onHandBack ? () => hand() : undefined} recordings={run.recordings} fileUrl={fileUrl} rows={rows} working={view.live} onOpenCall={openInTrace} seek={seek} />}

@@ -13,7 +13,6 @@ import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.j
 // that trigger's own with owner false, so a forged or lost origin never reads as the person's or the owner's.
 import type { HeldNetwork } from "./computer-network.js";
 import { HOLD_MINUTES, NO_AGENT } from "./computer-held.js";
-import { ATTACH_CLIS, type AttachCli } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
@@ -214,8 +213,8 @@ export interface RunLaunch {
   readonly browserSends?: BrowserSendLimits;
   /** EXPERIMENTAL (runner/pane-loop.ts): the run is a person's own session of this CLI, its agent loop on the runner and
    *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
-   *  attaching wakes it. */
-  readonly pane?: AttachCli;
+   *  attaching wakes it. Saved runs keep their CLI name even after the runner stops supporting it. */
+  readonly pane?: string;
   /** EXPERIMENTAL (pane-names.ts): the pane's name, as its start's `pane_name` gave it. Absent: its start named none (the
    *  store names it, Runs.create `pane`). Kept as `pane_name`. */
   readonly paneName?: string;
@@ -474,9 +473,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (toolSettings === null) return undefined;
   const browserSends = readBrowserSends(stored.browser_sends);
   if (browserSends === null) return undefined;
-  const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
-  // An unsupported pane must never resume as a regular run.
-  if (stored.pane !== undefined && pane === undefined) return undefined;
+  const pane = stored.pane;
+  if (pane !== undefined && (typeof pane !== "string" || !pane)) return undefined;
   const paneMcpPin = stored.pane_mcp_pin;
   if (paneMcpPin !== undefined && (!pane || !panePin(paneMcpPin))) return undefined;
   return {
