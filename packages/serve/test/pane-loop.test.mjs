@@ -1166,7 +1166,7 @@ async function retriesBusyPublication(t, requests) {
       storeOpen,
       journalOf,
       turnSettleMs: 200,
-      instructions: `Code. [fake: ${requests} requests together]`,
+      instructions: `Code. [fake: model requests only] [fake: ${requests} requests together]`,
       async answer(_res, n) {
         if (n === requests) {
           active.resolve(true);
@@ -1192,6 +1192,7 @@ async function retriesBusyPublication(t, requests) {
   if (requests === 2) await until(() => overlapped, "the first receipt reached the second admission");
   assert.equal(failed, 1, "the first busy write was refused once");
   assert.equal(pane.requests.length, requests);
+  assert.equal(started, requests, "only model requests contribute to the admission count");
   assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "the held request reads busy", 5_000).catch(statusOf), "working/working");
   held.resolve();
   assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "the settled turn reads idle").catch(statusOf), "working/idle");
