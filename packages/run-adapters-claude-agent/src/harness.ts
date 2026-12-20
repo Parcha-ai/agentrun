@@ -1080,9 +1080,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               } catch (error) {
                 // Cut before its result (a stop, a close, the CLI exiting): what the CLI said itself is said as it said it.
                 transcript.sayHeld();
-                // A stop, a close or an abort: clients are told the turn ended, as the CLI tells them at a result (a TUI
-                // waits for one). A CLI that exited is started again and the turn goes on: nothing is said.
-                if (ctx.signal.aborted) options.attach?.message({ type: 'result', subtype: 'error_during_execution', is_error: true, duration_ms: 0, duration_api_ms: 0, num_turns: 0, stop_reason: null, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [], errors: [], uuid: randomUUID(), session_id: sessionId, parent_tool_use_id: null });
+                // A stop, a close or an abort: clients are told the turn ended at once, while its calls wind down. A CLI that
+                // exited is started again and the turn goes on: nothing is said.
+                if (ctx.signal.aborted) options.attach?.turnEnded();
                 throw error;
               }
               const capCut = ended.stopReason === 'length' ? options.capCut?.() : undefined;

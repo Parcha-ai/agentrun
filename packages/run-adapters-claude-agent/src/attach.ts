@@ -43,6 +43,8 @@ export interface AttachTap {
   /** A message of the drive's CLI, or a user message the drive sent it (`submission`: the id of the first submission it
    *  carries). */
   message(message: Frame, submission?: string): void;
+  /** A turn was stopped or ended with no result from the CLI: clients get one (ClaudeAttachHub.turnEnded). */
+  turnEnded(): void;
 }
 
 /** A client's ack or request id. A turn's id is kept only as a UUID (as a TUI makes one), so the user message comes back
@@ -147,8 +149,11 @@ export class ClaudeAttachHub implements AttachTap {
   /** The latest user and assistant messages sent live (RECENT_MAX bytes), oldest first, with their sizes. */
   private readonly recent: { message: Frame; bytes: number }[] = [];
   private recentBytes = 0;
-  /** The last message sent live was a turn's result: for its clients the turn has ended, though the drive may not yet. */
-  private ended = false;
+  /** What was sent live last: nothing yet, a turn's message, or its result (after which, for its clients, no turn runs,
+   *  though the drive may still be winding one down). */
+  private last: 'none' | 'message' | 'result' = 'none';
+  /** The session id of the last message sent live. */
+  private sessionId: unknown;
 
   constructor(private readonly source: AttachSource) {}
 
@@ -161,7 +166,8 @@ export class ClaudeAttachHub implements AttachTap {
     const shown = liveMessage(message, submission);
     if (!shown) return;
     this.take(shown.uuid);
-    this.ended = shown.type === 'result';
+    this.last = shown.type === 'result' ? 'result' : 'message';
+    this.sessionId = shown.session_id;
     if (shown.type !== 'result') {
       const bytes = Buffer.byteLength(JSON.stringify(shown));
       this.recent.push({ message: shown, bytes });
@@ -170,6 +176,18 @@ export class ClaudeAttachHub implements AttachTap {
     }
     for (const kept of this.joining.values()) kept.push({ message: shown });
     for (const client of this.live) this.deliver(client, { message: shown });
+  }
+
+  /** The drive started a turn: a joining client reads it as running, before its first message is sent. */
+  turnStarted(): void {
+    if (this.last === 'result') this.last = 'none';
+  }
+
+  /** The drive's turn ended. Clients not sent its result (a stop, a CLI that could not be started again) get one of their
+   *  own, as the CLI ends a turn: a TUI waits for one. It carries no error text of the host's. */
+  turnEnded(): void {
+    if (this.last !== 'message') return;
+    this.message({ type: 'result', subtype: 'error_during_execution', is_error: true, duration_ms: 0, duration_api_ms: 0, num_turns: 0, stop_reason: null, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [], errors: [], uuid: randomUUID(), session_id: this.sessionId, parent_tool_use_id: null });
   }
 
   private take(id: unknown): void {
@@ -195,9 +213,12 @@ export class ClaudeAttachHub implements AttachTap {
   /** A client joins: it is sent the conversation, then each live message; its events go through `door`. */
   join(client: AttachClient, door: AttachDoor): Attached {
     let open = true;
-    // A client's events go to the door one after another, in the order it sent them: its turns keep their order, and its
-    // stop comes after the turns it sent before it, so it stops what it typed.
+    // A client's turns go to the door one after another, in the order it sent them. Its stop goes at once: a door may take
+    // a turn only once the running one ends, and the stop must reach that one. The turns it sent before the stop that the
+    // door has not taken yet are stopped too, once taken: it stops what it typed.
     let turns: Promise<void> = Promise.resolve();
+    let waiting = 0;
+    const logged = (done: Promise<void>) => done.catch((error) => this.source.log?.('claude attach: a client event failed', { error: String((error as Error)?.message ?? error).slice(0, 200) }));
     // The latest messages sent live go too unless the history holds them: the journal may not have them yet.
     this.joining.set(client, this.recent.map((one) => ({ message: one.message })));
     void this.history().then(({ frame, had }) => {
@@ -212,7 +233,15 @@ export class ClaudeAttachHub implements AttachTap {
     return {
       receive: (frame) => {
         if (!open || !frame || typeof frame !== 'object' || Array.isArray(frame)) return;
-        turns = turns.then(() => this.answer(client, door, frame)).catch((error) => this.source.log?.('claude attach: a client event failed', { error: String((error as Error)?.message ?? error).slice(0, 200) }));
+        const event = frame.event as Frame | undefined;
+        if (event?.type === 'user') {
+          waiting += 1;
+          turns = logged(turns.then(() => this.answer(client, door, frame)).finally(() => void (waiting -= 1)));
+          return;
+        }
+        void logged(this.answer(client, door, frame));
+        const request = event?.type === 'control_request' ? (event as { request_id?: unknown; request?: { subtype?: unknown } }) : undefined;
+        if (request?.request?.subtype === 'interrupt' && typeof request.request_id === 'string' && CLIENT_ID.test(request.request_id) && waiting > 0) turns = logged(turns.then(() => door.interrupt()));
       },
       close: () => {
         open = false;
@@ -225,7 +254,7 @@ export class ClaudeAttachHub implements AttachTap {
   /** The conversation so far, the latest HISTORY_MAX bytes of it, whole messages. A read that fails is said in the frame:
    *  the client is told, never shown an empty conversation as the run's. */
   private async history(): Promise<{ frame: Frame; had: Set<unknown> }> {
-    const open = this.source.open() && !this.ended;
+    const open = this.source.open() && this.last !== 'result';
     try {
       const { lines, submissionOf } = await this.source.history();
       const messages = lines.map((line) => lineMessage(line, submissionOf)).filter((one): one is Frame => one !== undefined);

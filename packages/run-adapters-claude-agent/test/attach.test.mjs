@@ -324,20 +324,60 @@ test('a sub-agent\'s message is not sent live, as the history leaves it out', as
   assert.deepEqual(one.frames.slice(1).map((f) => f.message.uuid), ['main']);
 });
 
-test('a stop waits for the turns the client sent before it: it stops what it typed', async () => {
+test('a stop goes at once, even while the door holds a turn back until the running one ends; the held turn is stopped once taken', async () => {
   const hub = hubOn();
-  let release;
-  const slow = new Promise((resolve) => (release = resolve));
+  let endTurn;
+  const running = new Promise((resolve) => (endTurn = resolve));
   const calls = [];
-  const attached = hub.join(client(), { submit: async (text) => { calls.push(`submit ${text}`); await slow; calls.push('accepted'); }, interrupt: async () => void calls.push('interrupt') });
+  // A door that takes a turn only once the running turn ends (as a session's send does), and whose stop ends it.
+  const attached = hub.join(client(), {
+    submit: async (text) => {
+      calls.push(`submit ${text}`);
+      await running;
+      calls.push('taken');
+    },
+    interrupt: async () => {
+      calls.push('interrupt');
+      endTurn();
+    },
+  });
   await tick();
   attached.receive({ event: { type: 'user', uuid: '99999999-9999-4999-8999-999999999999', message: { content: 'go' } } });
+  await tick();
   attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
-  for (let i = 0; i < 5; i++) await tick();
-  assert.deepEqual(calls, ['submit go']);
-  release();
-  for (let i = 0; i < 5; i++) await tick();
-  assert.deepEqual(calls, ['submit go', 'accepted', 'interrupt']);
+  for (let i = 0; i < 10; i++) await tick();
+  assert.deepEqual(calls, ['submit go', 'interrupt', 'taken', 'interrupt'], 'the stop reached the door while the turn was held back, then again once it was taken');
+});
+
+test('a turn that ended with no result sent gets one for its clients; a turn that sent one, or none at all, gets nothing more', async () => {
+  const hub = hubOn();
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  hub.turnEnded();
+  assert.equal(one.frames.length, 1, 'no turn yet');
+  hub.message({ type: 'assistant', uuid: 'a', session_id: 's', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'working' }] } });
+  hub.turnEnded();
+  const result = one.frames.at(-1).message;
+  assert.deepEqual([result.type, result.subtype, result.is_error, result.total_cost_usd, result.session_id, result.errors], ['result', 'error_during_execution', true, 0, 's', []]);
+  hub.turnEnded();
+  hub.message({ type: 'result', subtype: 'success', uuid: 'r', session_id: 's' });
+  hub.turnEnded();
+  assert.deepEqual(one.frames.slice(1).map((f) => f.message.type), ['assistant', 'result', 'result']);
+});
+
+test('a client joining as the next turn starts, before its first message, reads it as running', async () => {
+  const hub = hubOn({ open: () => true });
+  hub.message({ type: 'result', subtype: 'success', uuid: 'r', session_id: 's' });
+  const before = client();
+  hub.join(before, door());
+  await tick();
+  assert.equal(before.frames[0].open, false, 'the last turn sent its result');
+  hub.turnStarted();
+  const after = client();
+  hub.join(after, door());
+  await tick();
+  assert.equal(after.frames[0].open, true);
 });
 
 test('a refusal reaches the client whole, for the host to redact; a frame that is not an object is dropped', async () => {

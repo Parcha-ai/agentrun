@@ -651,6 +651,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const run = () => {
         const before = turnsIn(drive).length;
         return session.start((finish) => (async () => {
+          hub?.turnStarted();
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose final answer the model cut at its output limit, the CLI's recovery of it spent, says so on its
@@ -685,11 +686,14 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
               else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
             }
           }
+          // Clients not sent the turn's result (a CLI that could not be started again, a turn with no outcome) are sent one.
+          hub?.turnEnded();
           // A steer from turn_end must see the inbox free and start a turn.
           finish(next);
           io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
           return outcome;
         })().catch((error: unknown) => {
+          hub?.turnEnded();
           // A failed reopen also releases this turn's claim on the inbox.
           finish("idle");
           throw error;
