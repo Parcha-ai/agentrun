@@ -157,6 +157,9 @@ export const ERROR_STATUS = {
   // server allows (pane-names.ts AGENTRUN_PANES_PER_AGENT), none of the name it asked: nothing is made. details.panes names
   // each live pane, which a start with its pane_name joins.
   pane_limit: 409,
+  // A person's message the launch hook's host refused (message-check.ts, AGENTRUN_MESSAGE_CHECK=1): nothing was written,
+  // in the host's words (details.category, its name for why, when it gave one).
+  message_refused: 403,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;

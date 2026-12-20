@@ -1839,6 +1839,7 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  message_check?: boolean;
   run_onepassword?: boolean;
   github_operator?: boolean;
   operator_system?: boolean;

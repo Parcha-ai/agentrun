@@ -4,6 +4,7 @@ import type { AttachHandover, attachRoute } from "../agent-attach.js";
 import type { OpenViewers } from "../browser-live.js";
 import { type AttachRoutes, denyAttach } from "../computer-attach.js";
 import { abortOnClose } from "../http-reply.js";
+import { PANE_UNCHECKED } from "../message-check.js";
 import { openRunStatus } from "../runs-over-store.js";
 import { type Runs, StoreLaunchMissing } from "../store/store.js";
 import { ID, isObject } from "../validate.js";
@@ -31,6 +32,12 @@ interface AttachUpgradeDeps {
   /** Why `cli`'s harness is not one this server offers now, as a message to the run is refused (refuseHarness), else none. */
   harnessOff(cli: PanePath[2]): Promise<string | undefined>;
   runOver(runId: string): Promise<boolean>;
+  /** Whether the attach is a member's (message-check.ts memberAttach) on a server behind a launch hook's host. */
+  member(req: IncomingMessage): boolean;
+  /** The status an attach is refused in before its run is read, under the message check: a member's unless each of their
+   *  turns is checked and the check's host answers now, and any attach while the check is on and a runner that writes a
+   *  client's turns unchecked is live; undefined where none is, and the attach keeps this route's rule. */
+  messageGate(req: IncomingMessage): Promise<string | undefined>;
   proxy(req: IncomingMessage, socket: Duplex, head: Buffer, handover: AttachHandover, runId: string, piped: () => void): void;
 }
 
@@ -45,10 +52,19 @@ async function paneInWorkspace(runs: AttachUpgradeDeps["runs"], workspace: strin
   return isObject(launch?.body) && ((panes() && launch.body.pane === cli) || (launch.body.pane === undefined && (await harnessRun(runId, cli))));
 }
 
+/** Whether run `runId`'s launch names a pane (AGENTRUN_EXPERIMENTAL_CODEX_TUI): its session is a terminal's. */
+async function paneSession(runs: AttachUpgradeDeps["runs"], runId: string): Promise<boolean> {
+  const launch = await runs.launch(runId).catch((error: unknown) => {
+    if (error instanceof StoreLaunchMissing) return undefined;
+    throw error;
+  });
+  return isObject(launch?.body) && launch.body.pane !== undefined;
+}
+
 export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
   const { attach, viewers, stopping, bearer, authFailed, workspaceRequired, canNameWorkspace, pane, runOver, proxy } = deps;
   return {
-    paneUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, raw: string, agentAttach: PanePath, deny: (status: string) => void) {
+    paneUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, raw: string, agentAttach: PanePath, deny: (status: string, code?: string) => void) {
       const [, runId, cli] = agentAttach;
       if (!ID.test(runId)) return deny("404 Not Found");
       if (!bearer(req.headers.authorization, req)) return (authFailed(raw, "agent_attach"), deny("401 Unauthorized"));
@@ -63,10 +79,20 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
         const gone = abortOnClose(socket);
         socket.once("end", () => gone.abort());
         const signal = AbortSignal.any([gone.signal, stopping.signal]);
+        // A member attaches only while each of their turns goes to the message check's host first, and it answers; and,
+        // with the check on, no one attaches while a runner that would not check their turns is live: before the run is
+        // read or a parked pane is woken.
+        const gated = await deps.messageGate(req);
+        if (gated) return deny(gated);
+        if (signal.aborted) return void socket.destroy();
         if (workspace !== undefined) {
           if (!(await paneInWorkspace(deps.runs, workspace, runId, cli, deps))) return deny("403 Forbidden");
           if (signal.aborted) return void socket.destroy();
         } else if (!deps.panes() && !(await deps.harnessRun(runId, cli))) return deny("404 Not Found");
+        // A pane session's turns go to its terminal, which no check reads: a member, admitted above only while the check
+        // is on, never attaches to one (PANE_UNCHECKED). Read after the workspace's check, so another's run says nothing.
+        if (deps.member(req) && (await paneSession(deps.runs, runId))) return deny("403 Forbidden", PANE_UNCHECKED);
+        if (signal.aborted) return void socket.destroy();
         // Every attach CLI's session, before a parked pane is woken: the start's and the join's rule (openRunStatus).
         if (!deps.serverToken(req)) {
           const refused = await openRunStatus(deps.runs, runId);

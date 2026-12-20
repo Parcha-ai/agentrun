@@ -370,6 +370,23 @@ export async function runOnePasswordKnown(runners: Pick<Runners, "live">, build:
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRunOnePassword(row.version, build));
 }
 
+/** The first release that checks a person's Codex turn with the launch hook's host (messagecheck/1,
+ *  codex-run-front.ts attachMessage): a runner before it writes each turn a client sends with no check. By
+ *  RUN_TOOL_DENIES_FLOOR's rule: two past the newest release tag when the change lands (v0.1.0-beta.1093 when this was
+ *  written); once it has shipped, the floor moves down to the first release tag that carries it. */
+export const MESSAGE_CHECK_FLOOR = "0.1.0-beta.1095";
+
+/** Whether a runner whose row says `version` checks a person's Codex turn (MESSAGE_CHECK_FLOOR), by knowsLearn's rule. */
+export function knowsMessageCheck(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(MESSAGE_CHECK_FLOOR, version, server);
+}
+
+/** Whether every runner seen within RUNNER_STALE_MS checks a person's Codex turn (knowsMessageCheck): a run is claimed
+ *  by whichever live runner takes it (a parked one by whichever wakes it), so a turn is checked only while each would. */
+export async function messageCheckKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsMessageCheck(row.version, build));
+}
+
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
 
 export function knowsOperatorSystem(version: string | null, server: string = RUNNER_VERSION): boolean {

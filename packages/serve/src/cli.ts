@@ -25,6 +25,7 @@ import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
+import { MESSAGE_CHECK_ENV, messageCheckFrom } from "./message-check.js";
 import { EMAIL_HOOK_SECRET_ENV, EMAIL_HOOK_URL_ENV, emailHookFrom } from "./email-hook.js";
 import { type EnvWebhook, shownUrl, WEBHOOK_SECRET_ENV, WEBHOOK_URL_ENV, webhookFromEnv } from "./webhooks.js";
 import { surviveClosedPipes } from "./closed-pipes.js";
@@ -169,6 +170,11 @@ templates and files (README, API only).
 AGENTRUN_LAUNCH_HOOK_URL with AGENTRUN_LAUNCH_HOOK_SECRET (a whsec_ secret): each trigger firing that would start a run
 is POSTed to that URL, signed as Standard Webhooks, and the host starts the run through the API; this server starts
 none for it. A 2xx answer marks the firing sent; any other, or none in 10 s, skipped. Set both, or neither.
+
+AGENTRUN_MESSAGE_CHECK=1, with the launch hook: each turn a Codex client sends, and each message a console key or session
+sends, is first put to the launch hook's host (kind message_check), and one it refuses or does not answer is not
+written. A message a server token sends is never put to it. An operator's switch for deploy order: set it once the host
+answers message_check. Unset or 0: off.
 
 AGENTRUN_EMAIL_HOOK_URL with AGENTRUN_EMAIL_HOOK_SECRET (a whsec_ secret): each email_send call of a run is POSTed to
 that URL, signed as Standard Webhooks, and the host sends it from its own sender to the recipients it allows; a send it
@@ -758,6 +764,15 @@ if (process.argv[2] === "eval-template") {
     console.error(`agentrun-serve: ${(error as Error).message}`);
     process.exit(2);
   }
+  // The message check (message-check.ts): AGENTRUN_MESSAGE_CHECK=1 with the launch hook, else off; any other value, or 1
+  // with no hook, stops here.
+  let messageCheck = false;
+  try {
+    messageCheck = messageCheckFrom(process.env[MESSAGE_CHECK_ENV], launchHook);
+  } catch (error) {
+    console.error(`agentrun-serve: ${(error as Error).message}`);
+    process.exit(2);
+  }
   // The email hook, read as the launch hook is: half set or malformed stops here, in words that never hold the secret.
   let emailHook: LaunchHook | undefined;
   try {
@@ -847,7 +862,7 @@ if (process.argv[2] === "eval-template") {
       ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine,
       // The public address is the server's with accounts on or off: the Host names it serves, the webhook URLs it gives.
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
-      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(emailHook ? { emailHook } : {}), ...(envWebhook ? { envWebhook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
+      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(messageCheck ? { messageCheck } : {}), ...(emailHook ? { emailHook } : {}), ...(envWebhook ? { envWebhook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
       ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}),
       // The proxies whose X-Forwarded-For the sign-in limit reads (comma-separated); none unless set.
       ...(trustedProxies.length ? { trustedProxies } : {}),
@@ -908,6 +923,7 @@ if (process.argv[2] === "eval-template") {
   const source = given ? "env" : givenList ? "list" : serve.tokenMade ? "made" : "file";
   for (const line of banner({ url: serve.url, baseUrl: serve.baseUrl, data, token: serve.token, source, tokenIds: serve.tokenIds, accounts, ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(serve.launchCode ? { launchCode: serve.launchCode } : {}), ...(shareHost ? {} : { boxes: serve.boxesLine }), ...(values.listen ? { listen: values.listen } : {}), ...(publicUrl ? { publicUrl } : {}) })) console.log(line);
   if (launchHook) console.log(`Launch hook (${LAUNCH_HOOK_URL_ENV}): trigger firings go to ${hookOrigin(launchHook)}, whose host starts their runs; this server starts none for them.`);
+  if (messageCheck) console.log(`Message check (${MESSAGE_CHECK_ENV}=1): each Codex client's turn, and each message a console key or session sends, goes to the launch hook's host first; one it refuses, or that it does not answer, is not written.`);
   if (emailHook) console.log(`Email hook (${EMAIL_HOOK_URL_ENV}): each email_send goes to ${hookOrigin(emailHook)}, whose host sends it; this server reads no mailbox.`);
   if (envWebhook) console.log(`Webhook (${WEBHOOK_URL_ENV}): messages go to ${shownUrl(envWebhook.url)}, signed with ${WEBHOOK_SECRET_ENV}; /v2/settings/webhook reads it and changes nothing.`);
   // Open setup (no public address, a loopback listener): the link that sets the password. Any other start printed the

@@ -1651,7 +1651,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     codexAttachDrop: async () => void (await store.agentAttaches.drop(claim, CODEX_CLI)),
     // The claim's own run: the message's checks and row are the console's (attachMessage).
-    codexAttachMessage: (text, id) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness)),
+    // The person the process hands on is taken only with the server's proof for this claim's run (attachMessage,
+    // run-caller.ts provenCaller): the process never names one of its own.
+    codexAttachMessage: (text, id, caller) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
     handOn: async (from, id, keyed) => {

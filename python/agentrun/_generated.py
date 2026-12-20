@@ -11598,6 +11598,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quotas: bool
     run_tool_denies: bool
     tool_quota_check: bool
+    message_check: bool
     run_onepassword: bool
     github_operator: bool
     operator_system: bool
