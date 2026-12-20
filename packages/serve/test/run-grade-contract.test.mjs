@@ -151,9 +151,10 @@ test("eval and default feedback replace the record and preserve the response key
   assert.deepEqual(await grades(), [{ run: "answer", correct: false, source: "feedback", at: stamp, path: "agent", feedback: null, seq: 2 }]);
 });
 
-test("a protected run's grade opens no managed correction: its grade is kept, its turn untouched, and the host continues with a follow-up that brings model_key", async (t) => {
+test("a protected run's grade with words is refused 409, nothing stored: the host sends its correction as a follow-up with model_key; a grade without words is kept", async (t) => {
   // A run held to a turn budget spends its own model key alone. A correction round hands none, and its end erased the
-  // run's, so a round would spend the server's key, its learning compile outside the turn's usage (runner/feedback-round.ts).
+  // run's, so a round would spend the server's key, its learning compile outside the turn's usage. The grade's words would
+  // otherwise be dropped with no round to carry them, so they're refused where the caller can still send them.
   const { store, seed, grade, grades, gateway } = await fixture(t);
   await gateway(key);
   await seed("managed", { protectedTurn: true });
@@ -167,13 +168,21 @@ test("a protected run's grade opens no managed correction: its grade is kept, it
     error => error.constructor.name === "TurnConflict");
   await assert.rejects(store.runs.reopen("managed", steer, { endedAt, feedbackEpoch: epoch - 1 }),
     error => error.constructor.name === "RunFinal");
-  const saved = JSON.parse(await grade("managed", { correct: false, label: "Check the sum." }));
-  assert.equal(saved.feedback, null, "no round");
-  assert.equal((await grades()).length, 1, "the grade is kept");
+  const refused = JSON.parse(await grade("managed", { correct: false, label: "Check the sum." }, 409));
+  assert.equal(refused.error.code, "not_continuable");
+  assert.match(refused.error.message, /turn budget/);
+  assert.match(refused.error.message, /follow-up/);
+  assert.match(refused.error.message, /model_key/);
+  assert.deepEqual(await grades(), [], "nothing stored");
   assert.deepEqual(await store.commands("managed", 0), [], "nothing written");
   assert.equal((await store.runs.get("managed")).state, "ended", "the run stays ended");
   assert.deepEqual(await store.usageSnapshots.head("managed"), before);
   assert.deepEqual(await store.usageSnapshots.cut("managed", before.sequence), cut);
+  // The same grade without words is kept, and opens nothing.
+  const kept = JSON.parse(await grade("managed", { correct: false }));
+  assert.equal(kept.feedback, null);
+  assert.equal((await grades()).length, 1, "kept");
+  assert.deepEqual(await store.commands("managed", 0), []);
 });
 
 test("a grade whose label is empty or only whitespace opens no correction round; one with words does", async (t) => {
