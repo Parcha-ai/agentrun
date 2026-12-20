@@ -107,3 +107,44 @@ test("a run started with no input that holds for its first client runs no learne
   const kinds = (await journal.entries?.()) ?? [];
   assert.equal(JSON.stringify(kinds).includes("workflow_first"), false);
 });
+
+test("a turn cut at its output limit while a client is attached goes on at once, with no client message: the run holds only once the turn is done", { timeout: 30_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const events = [];
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      let sent = 0;
+      return {
+        state: "new",
+        async send(text, opts) {
+          events.push(`send ${opts?.id?.startsWith("agentrun:output-continue") ? "continue" : text}`);
+          io.onEvent({ type: "text", delta: "Part of it." });
+          // The first turn stops at its output limit; the next ends of its own accord.
+          io.onEvent({ type: "turn_end", status: "completed", ...(sent++ === 0 ? { stopReason: "length" } : {}) });
+        },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  let looks = 0;
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    // A client attached: held for two looks, then gone.
+    attached: { held: () => (events.push("look"), ++looks <= 2), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  await loop.start(claim);
+  assert.deepEqual(events.slice(0, 2), ["send Job", "send continue"], `the continuation before any hold: ${JSON.stringify(events)}`);
+  assert.ok(events.includes("look"), "held once the turn was done");
+});

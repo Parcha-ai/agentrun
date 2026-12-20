@@ -267,6 +267,20 @@ test("agentrun codex refuses when the agent can't be read and checked: no run st
   }
 });
 
+test("an ended task run's answer prints with no terminal control in it: no escape sequence, no control character but a line break or a tab", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-task-ended-escapes");
+  const answer = "ok\u001b]52;c;ZXZpbA==\u0007\u001b[2J\u001b]8;;http://evil.example\u0007click\u001b]8;;\u0007\tdone\r\u009b31m\nnext\u0000";
+  const finished = { run_id: "run-7", status: "completed", console_url: "http://console.example/runs/run-7", result: { final_answer: answer } };
+  const { base } = await standIn(t, { readyAfter: 1_000, finished });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--task", "Fix it"], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  assert.doesNotMatch(out.out, /[\u001b\u009b\u0000\r]/, JSON.stringify(out.out));
+  assert.equal(out.out, "okclick\tdone\nnext\n");
+});
+
 test("--run on a run that ended before its session came up fails, task or no task: never the started task run's exit 0", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-run-ended");
   const finished = { run_id: "run-7", status: "completed", console_url: "http://console.example/runs/run-7", result: { final_answer: "Done." } };

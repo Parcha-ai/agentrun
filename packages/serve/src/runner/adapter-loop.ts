@@ -3649,8 +3649,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (cutBy || deps.signal.aborted) return await interrupted(cutBy?.kind ?? "its claim's signal aborted");
             }
             // Clients attached to the session: the run holds for their next message before it ends. A stop meanwhile ends it
-            // stopped, as above.
-            if (!cut && afterTurn.length === 0 && steeredIn.length === 0 && specNow?.attached) {
+            // stopped, as above. Not a turn cut at its output limit that goes on (below): its client waits on that
+            // continuation, so the run holds once the turn is truly done.
+            const goesOn = limitCut !== undefined && nextContinuation(settledEntries) !== undefined;
+            if (!cut && !goesOn && afterTurn.length === 0 && steeredIn.length === 0 && specNow?.attached) {
               await holdForClients(harness.closed);
               const cutBy = loopStop.snapshot.reason as StopReason | undefined;
               const afterHeld = afterHold({ stop: cutBy, aborted: deps.signal.aborted, closed: heldClosed, fault: fault !== undefined });

@@ -27,6 +27,16 @@ import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.m
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, attachPath, call, checkCodexAgent, dial, ENDED, githubRepo, hostedCapabilities, ID, noAgentHint, originOf, ownAgent, paneUp, REFUSED, repoAgent, sayCapKept, startPane, targetFlags, WATCH_MS } from "./pane.mjs";
 
+/** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
+ *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard. */
+const terminalSafe = (text) =>
+  text
+    .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\|$)/g, "")
+    .replace(/\x1b[PX^_][\s\S]*?(?:\x1b\\|$)/g, "")
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[\s\S]?/g, "")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+
 /** Run `runId`, started with a task, ended (`status`) before its Codex session came up (a fast first turn): its answer on
  *  stdout, its status and console link, and how to go on with it: a message opens it again (an ended run has no session
  *  for `--run` to attach to). 0: the command did what it was asked, whatever the run's own end. */
@@ -34,7 +44,8 @@ async function endedFirst({ cli, target, io, runId, status, flags }) {
   const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`);
   const run = read.answer ?? {};
   const answer = run.result?.final_answer ?? (typeof run.result?.output === "string" ? run.result.output : undefined);
-  if (typeof answer === "string" && answer) io.stdout.write(answer.endsWith("\n") ? answer : `${answer}\n`);
+  const shown = typeof answer === "string" ? terminalSafe(answer) : "";
+  if (shown) io.stdout.write(shown.endsWith("\n") ? shown : `${shown}\n`);
   const why = typeof run.error?.message === "string" && run.error.message ? `: ${printable(run.error.message)}` : "";
   const link = typeof run.console_url === "string" ? ` ${printable(run.console_url)}` : "";
   io.stderr.write(`agentrun codex: run ${runId} ${printable(run.status ?? status)} before the TUI attached${why}.${link}\n  To continue it: agentrun runs message ${runId} --content TEXT${flags}, or the console\n`);
