@@ -3568,7 +3568,19 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await harness.commit((tx) => tx.appendEntry(rootId, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "the turn gave no answer (failed)", now())] as never }), context);
             turn = sendAfterTurn(gate, afterTurn.shift()!);
             continue;
-          } else if (outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached && (await holdForClients(harness.closed))) {
+          } else if (outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached && ((await holdForClients(harness.closed)) || heldClosed)) {
+            // The session closed under the hold: as after a completed turn's hold (afterHold), a pass again on a kernel
+            // fault, else the run ends as a closed session does; nothing taken is sent on it.
+            if (heldClosed) {
+              const cutBy = loopStop.snapshot.reason as StopReason | undefined;
+              const afterHeld = afterHold({ stop: cutBy, aborted: deps.signal.aborted, closed: true, fault: fault !== undefined });
+              if (afterHeld === "stopped" && cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
+              if (afterHeld === "restart") {
+                await closeSession();
+                continue passes;
+              }
+              return await interrupted(cutBy?.kind ?? (deps.signal.aborted ? "its claim's signal aborted" : "the Session closed"));
+            }
             // A client's stop (turn/interrupt) with clients still attached: the turn is over and the run holds for them; their
             // next message is its next turn.
             turn = sendAfterTurn(gate, afterTurn.shift()!);

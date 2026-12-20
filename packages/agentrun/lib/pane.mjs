@@ -28,6 +28,10 @@ const READ_MS = 2_000;
 /** How often the run is read while a TUI is attached: its end ends the TUI, which would only try to reconnect. */
 export const WATCH_MS = 5_000;
 export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
+/** How run `answer` (GET /runs/{id}) ended, or undefined while it goes on: an end's status, or "stopped" for a run that
+ *  stopped (input_required, waiting on a message, its pending a stop's: a person's, or a first client's wait that lapsed):
+ *  its session is gone with it. */
+export const endOf = (answer) => (ENDED.has(answer?.status) ? answer.status : answer?.status === "input_required" && answer?.pending?.kind === "stopped" ? "stopped" : undefined);
 /** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
 const CAP_READ_MS = 3_000;
 
@@ -576,11 +580,12 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
     // 503: a server still starting (its store opening), waited for like a session not yet up.
     if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${read.refused.code}: ${read.refused.message}`);
     const run = read.answer ?? {};
-    if (ENDED.has(run.status)) {
-      if (ended) return ended(run.status);
+    const over = endOf(run);
+    if (over) {
+      if (ended) return ended(over);
       // Why it ended, where its read says (a failed run's error), so the person sees the reason, not only the end.
       const why = typeof run.error?.message === "string" && run.error.message ? `: ${run.error.message}` : ".";
-      throw cli.fail(1, `Run ${runId} ended (${run.status}) before its ${label} came up${why}`);
+      throw cli.fail(1, `Run ${runId} ended (${over}) before its ${label} came up${why}`);
     }
     const phase = read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "";
     if (phase && phase !== said) say((said = phase));

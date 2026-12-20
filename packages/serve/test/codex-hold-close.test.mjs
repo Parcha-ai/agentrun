@@ -201,3 +201,61 @@ test("an answer that misses its output schema while a client is attached is aske
   assert.deepEqual(events.slice(0, 2), ["send", "send"], `the schema's retry before any hold: ${JSON.stringify(events)}`);
   assert.ok(events.includes("look"));
 });
+
+test("a kernel fault that closes the session while the run holds after a client's interrupt runs a pass again, as after a completed turn's hold", { timeout: 30_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const closed = Promise.withResolvers();
+  const open = Harness.open;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open(...args);
+    t.mock.method(harness.closed, "then", (yes, no) => closed.promise.then(yes, no));
+    return harness;
+  });
+  let opens = 0;
+  let tools;
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(spec, io) {
+      opens += 1;
+      tools = spec.tools;
+      return {
+        state: "new",
+        async send() {
+          io.onEvent({ type: "turn_end", status: "interrupted" });
+        },
+        async turnEnd() { return { status: "interrupted" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  const lookup = { name: "lookup", description: "Look it up.", inputSchema: { type: "object" }, replay: "safe", call: async () => ({ text: "found" }) };
+  let faulted = false;
+  let looks = 0;
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", input: "Job", agentId: "agent-1",
+    hooks: { beforeIntent: async () => {}, beforeResult: async () => { if (!faulted) { faulted = true; throw new Error("the kernel's fault"); } } },
+    session: { key: "root", label: "root", system: [], tools: [lookup], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    // A client attached after its interrupt: at the first look, a call of the session's faults and the session closes.
+    attached: {
+      held: () => {
+        looks += 1;
+        if (looks === 1) void tools.find((tool) => tool.name === "lookup").call({}, { callId: "call-1", signal: new AbortController().signal }).catch(() => {}).then(() => closed.resolve());
+        return looks <= 3;
+      },
+      used: () => {},
+    },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    // A journal each pass, as the runner hands one.
+    journal: () => store.journal(claim), signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  await loop.start(claim);
+  assert.equal(faulted, true, "the session's call faulted");
+  assert.equal(opens, 2, "a pass again: the session opened anew");
+});

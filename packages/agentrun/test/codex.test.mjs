@@ -298,6 +298,21 @@ test("--run on a run that ended before its session came up fails, task or no tas
   }
 });
 
+test("--run on a run that stopped with no session (its first client's wait lapsed) ends at once: no waiting for a session that won't come", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-run-stopped");
+  const finished = { run_id: "run-7", status: "input_required", pending: { kind: "stopped" } };
+  const { seen, base } = await standIn(t, { readyAfter: 1_000, finished });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const started = Date.now();
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir, timeout: 30_000 });
+  assert.ok(Date.now() - started < 10_000, `took ${Date.now() - started} ms`);
+  assert.equal(out.code, 1, out.err);
+  assert.match(out.err, /Run run-7 ended \(stopped\) before its Codex session came up/);
+  assert.ok(seen.probes <= 2, `${seen.probes} probes`);
+});
+
 test("--task is never sent with --run, and says so", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-task-run");
   const { seen, base } = await standIn(t, { readyAfter: 0 });
