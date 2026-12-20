@@ -1,5 +1,6 @@
+import { servedProviderOfHost } from "../model-charger.js";
 import { drainReportsFor, queuedReport } from "./end-reports.js";
-import { turnAdmission } from "./turn-limits.js";
+import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
 // EXPERIMENTAL (a run started with `pane: "codex"` or `pane: "pi"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a
 // person's own Codex or pi session whose agent loop runs here on the runner, for their TUI to attach to from wherever
 // they are (Codex's own; `agentrun pi`'s for pi).
@@ -32,8 +33,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
-import { checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import { absorbedProviders } from "../prices.js";
+import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
@@ -46,7 +46,7 @@ import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
-import { instructionLayers, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
+import { instructionLayersRead, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { deskWriter } from "../workspace/desk-write.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilWorkspace } from "../workspace/archil.js";
@@ -55,13 +55,13 @@ import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } fro
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
-import { claimMcpGateway, claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
-import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { KINDS, paneBudgetNowOf, PANE_LAYERS, PANE_LAYERS_UNREAD, PANE_TURN, toolCalls } from "./journal-kinds.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
@@ -70,6 +70,7 @@ import { stopSignalled } from "./run-death.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
+import { until } from "../until.js";
 import { bookedIn, type Ledger, type PaidBooking } from "../paid-calls.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import { unclosed } from "./book-cut.js";
@@ -85,11 +86,13 @@ import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
+import { withRunToken } from "../onepassword/run-token.js";
+import { bashPolicyOf } from "../bash-read-only.js";
+import { claimSubagents } from "../subagents-setting.js";
 import { repoMintOf } from "./repo-token.js";
+import { PANE_SESSION } from "./pane-session.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
-/** The pane's model session, as the run's cap keys it (its requests' records are in the run's conversation). */
-const PANE_SESSION = "pane";
 const MARK = "agentrun.pane";
 export { paneModel, PI_SESSION, ROLLOUT, type PaneTimes } from "./pane-drivers.js";
 
@@ -205,6 +208,20 @@ export function paneBoxLedger(paid: () => PaidBooking | undefined, pause: (refus
   };
 }
 
+
+/** How many claims of an open-egress pane may be handed back because its start could not read a workspace disk
+ *  instruction layer (PANE_LAYERS_UNREAD), each before its CLI starts: the miss after them ends the run failed, in words
+ *  that say the instruction layers could not be read. Its own count, apart from the runner's self-close budget
+ *  (run-death.ts RUN_SELF_CLOSE_RESUMES), which such a hand-back never spends (LoopEnd `unstarted`). */
+export const LAYER_READ_RETRIES = 4;
+
+/** The layers an open pane's journal kept (PANE_LAYERS), or undefined where it kept none or what it kept isn't theirs. */
+function layersKept(data: unknown): { workspace?: string; agent?: string } | undefined {
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const { workspace, agent } = data as { workspace?: unknown; agent?: unknown };
+  if ((workspace !== undefined && typeof workspace !== "string") || (agent !== undefined && typeof agent !== "string")) return undefined;
+  return { ...(typeof workspace === "string" ? { workspace } : {}), ...(typeof agent === "string" ? { agent } : {}) };
+}
 export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
     const redact = mustHold(deps.redact, "A pane");
@@ -229,6 +246,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
       },
       start(claim) {
         const work = async () => {
+          // The run's own 1Password token, asked as the claim starts, before anything below awaits: a message that replaces
+          // it while the pane is set up reaches the run's next claim, never this one's commands.
+          const onepasswordAtClaim = claimOnePasswordTokenAtStart({ store: host.store, sealKey: host.sealKey }, claim, (values) => deps.redact!.carry(claim.runId, values));
           const journal = deps.journal(claim);
           const ctx = withAbortSignal(deps.signal, BACKGROUND_CONTEXT);
           // What the journal's writes go under: the claim's signal, but for a runner's shutdown's last mirror (lastMirror).
@@ -411,6 +431,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           };
           const reports = drainReportsFor(launch.features) ? new EndReports(deps.signal) : undefined;
           const settlePaid = async () => {
+            // A command may already have started the last release before session.stop. As in makeBox, a person's
+            // stop can end the run first. Otherwise settle the sandbox's time only after the delete answers.
+            if (boxGoing) await until(boxGoing, stopping.signal).catch(() => undefined);
             boxPaid.never();
             await Promise.allSettled(boxClaims.map((one) => one.settle?.()));
             webEnding.abort();
@@ -527,8 +550,17 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const noExec = noExecRegionOf(archil);
             // The workspace's and the agent's AGENTS.md on the workspace disk, read from here on, beside the pane's setup (its
             // first read on a cold disk takes seconds), and awaited where its instructions are put together.
-            const layersRead = paneDisk !== undefined && archil !== undefined
-              ? instructionLayers(archil.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`))
+            // A pane whose computer has open egress (or keeps one this server does not read) is told the layers its first claim
+            // read, kept in its journal (PANE_LAYERS), at every later claim: a file written on the disk after its start, by a
+            // caller who may not drive it, never reaches its next turn on the open network. Other panes read them at each claim.
+            const openPane = launch.egress !== undefined || launch.unreadEgress !== undefined;
+            // One kept that isn't readable as layers is told as none, never read from the disk again.
+            const keptEntry = openPane ? previous.findLast((e) => e.kind === PANE_LAYERS && atRoot(e)) : undefined;
+            const keptLayers = keptEntry === undefined ? undefined : layersKept(keptEntry.data) ?? {};
+            const layersRead = keptLayers !== undefined || (paneDisk !== undefined && archil !== undefined)
+              ? keptLayers !== undefined
+                ? Promise.resolve({ layers: keptLayers, unread: [] as string[] })
+                : instructionLayersRead(archil!.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`), host.paneTimes?.layerMs)
               : undefined;
             // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
             // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
@@ -603,6 +635,12 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
               : undefined;
             holds.hold({ github: operatorGithub });
+            // The run's own 1Password token (onepassword/run-token.ts): carried into the run's redactor before the CLI starts,
+            // and handed to each command the pane runs beside GitHub's token, cut from what the CLI is shown. Under a bash
+            // policy, carried and handed to no command, as GitHub's token is not.
+            const onepassword = await onepasswordAtClaim;
+            const paneToken = bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined ? onepassword : undefined;
+            const paneCommandEnv = withRunToken(operatorGithub?.commandEnv, paneToken);
             const github = launch.repo === undefined ? undefined : await githubAppAccess(host.store, host.sealKey, launch.input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), repo: launch.repo });
             const repoMint = launch.repo === undefined ? undefined : repoMintOf(github, operatorGithub);
             if (repoMint?.from === "operator") host.log?.(`pane ${claim.runId}: the workspace's run reaches ${launch.repo} with its operator's GitHub token, not the server's App`);
@@ -814,12 +852,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            // A provider the server absorbs (AGENTRUN_ABSORBED_PROVIDERS) is kept out of the run's cap, as on every other run:
-            // its step is held at its fee but never asked of the rule, and its admission bounds nothing (Admission.uncapped).
-            // Read from the host's environment, the runner's word (host.env), never this process's own.
-            const absorbed = absorbedProviders(host.env);
-            const cap = runCap({ ...admission, ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal, absorbs: (provider) => absorbed.has(provider) });
+            const cap = runCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
             const rule = cap.before;
+            const reservations = new Map<number, { settle(usd: number | null, provider?: string): Promise<void> }>();
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
             // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
@@ -860,11 +895,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               toolsOpen = undefined;
               throw error;
             }));
-            const amend: NonNullable<PaidBooking["amend"]> = async (key, price) => (await openTools()).amend?.(key, price);
+            const amend: NonNullable<PaidBooking["amend"]> = async (key, price, delivery) => (await openTools()).amend?.(key, price, delivery);
             panePaid = {
               ...(reports && { queuedAmend: queuedReport(reports, amend) }),
               rememberCharge: async (id, receipt) => (await openTools()).rememberCharge?.(id, receipt),
-              amend: (key, price) => reports ? reports.collect(() => amend(key, price)) : amend(key, price),
+              amend: (key, price, delivery) => reports ? reports.collect(() => amend(key, price, delivery)) : amend(key, price, delivery),
               admit: async (request) => {
                 // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts
                 // paidUnder): judged beside its requests in flight and never waiting on them, as the one that asked for it
@@ -909,28 +944,34 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   // The run booking reads the run's spend and its requests in flight itself, in place of these.
                   const answer = await rule({ ...request, key: PANE_SESSION, label: "pane", turn: next, maxTurns: null, spentUsd: 0, inFlight: [] });
                   // Refused in the rule's words, with its code and figures: the proxy tells the cap's refusal by its code,
-                  // and a CLI's policy that answers it in its client's words (agy's) names the raise from its figures.
-                  if (answer && "refuse" in answer) throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}) });
+                  // and a CLI's policy that answers it in its client's words (agy's) names the raise from its figures. A pane
+                  // held to its turn's guard with no cap of its own has no raise: a refusal for room is the guard's, in the
+                  // words a run's park at the guard says (turn-limits.ts BUDGET_EXHAUSTED) after the code of a refusal for room, with
+                  // no figures to name one.
+                  if (answer && "refuse" in answer) {
+                    const atGuard = admission.turnBudget !== undefined && capUsd === undefined && answer.forGood === false;
+                    if (atGuard) throw Object.assign(new Error(`${CAP_REFUSAL_CODE}${BUDGET_EXHAUSTED}`), answer.code ? { code: answer.code } : {});
+                    throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}) });
+                  }
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
                   const noUsageUsd = answer?.noUsageUsd !== undefined && holdUsd !== undefined && answer.noUsageUsd < holdUsd ? answer.noUsageUsd : undefined;
-                  // Who charges for it (the rule's word: its model's provider), written on its request as every loop's is, so a
-                  // provider the server absorbs is told apart from the run's spend at every later admission.
-                  const chargedBy = answer && "chargedBy" in answer && typeof answer.chargedBy === "string" ? answer.chargedBy : undefined;
                   turn = next;
                   if (answer?.stoppedUsd) stoppedPrices.set(next, answer.stoppedUsd);
                   if (noUsageUsd !== undefined) noUsages.set(next, noUsageUsd);
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}), ...(chargedBy !== undefined ? { charged_by: chargedBy } : {}) });
+                    await book(RUNNER_RECORDS.request, { turn: next, ...(answer?.reservation && { ledgerId: answer.reservation.id, charged_by: answer.chargedBy }), model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);
                     noUsages.delete(next);
                     clock.work.end(Date.now());
+                    await answer?.reservation?.settle(0);
                     throw error;
                   }
+                  if (answer?.reservation) reservations.set(next, answer.reservation);
                   // The cap's cut, when it limited the output: what a CLI's policy ends a cut answer in (agy's).
                   return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(answer?.capCut ? { capCut: answer.capCut } : {}) };
                 });
@@ -978,13 +1019,19 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (booking && booking.usd !== null && usage.usd === null && reported === undefined && !model.plan && ended?.end !== "nothing") {
                     warnNoUsage(claim.runId, driver.cli, { type: "request_end", key: "pane", turn: at, noUsage: { model: modelName, bookedUsd: booking.usd, ...(held === undefined ? {} : { heldUsd: held }), rule: booking.rule } });
                   }
+                  const servedHost = admission.turnBudget ? usage.servedHost : undefined;
+                  const by = servedProviderOfHost(servedHost);
+                  const deployment = servedHost ? { servedHost } : {};
                   // OpenRouter's figure, the bound kept beside it as a reported figure keeps the table's (`tableUsd`).
                   if (reported !== undefined && booking) {
-                    await book(RUNNER_RECORDS.turn, { turn: at, usd: reported, usage: tokens, tableUsd: booking.usd, bookedUsd: reported, rule: booking.rule });
+                    await book(RUNNER_RECORDS.turn, { turn: at, usd: reported, usage: tokens, ...deployment, tableUsd: booking.usd, bookedUsd: reported, rule: booking.rule });
+                    await reservations.get(at)?.settle(reported, by);
                     return;
                   }
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...deployment, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
+                  await reservations.get(at)?.settle(ended?.end === "lost" && !by ? null : usage.usd ?? booking?.usd ?? null, by);
                 } finally {
+                  reservations.delete(at);
                   flying.delete(at);
                   stoppedPrices.delete(at);
                   noUsages.delete(at);
@@ -1020,24 +1067,72 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               : undefined;
             // Every value granted to the agent (on a workspace's disk, to any agent), cut from the start (pane-secrets.ts
             // prime): one an earlier claim's command saved in a workspace this pane reads is shown to no one. Bounded, so a
-            // slow 1Password never holds the pane back.
+            // slow 1Password never holds the pane back. `keysUnread`: what this read left uncut, which an open pane's start
+            // waits on before it keeps its layers (below).
+            let keysUnread: string[] = [];
             if (secrets) {
+              const primeMs = host.paneTimes?.primeMs ?? PRIME_MS;
               let timer: ReturnType<typeof setTimeout> | undefined;
-              const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
+              const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), primeMs); })]);
               clearTimeout(timer);
-              if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
-              else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
+              if (!primed) {
+                keysUnread = [`not read in ${primeMs / 1000} s`];
+                paneLog(`the keys granted to this agent were not read in ${primeMs / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
+              } else if (primed.unread.length) {
+                keysUnread = primed.unread;
+                paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
+              }
             }
+            // Every pane's CLI is told its layers cut of every value the runner holds (the run's model key, the claim's tool
+            // keys, each key granted to the agent once read), an open pane's snapshot as much as a listed pane's read.
+            const cutLayers = (from: { workspace?: string; agent?: string }) => ({
+              ...(from.workspace !== undefined ? { workspace: redact(from.workspace) } : {}),
+              ...(from.agent !== undefined ? { agent: redact(from.agent) } : {}),
+            });
+            const read = layersRead === undefined ? undefined : await layersRead;
+            let layers = read && cutLayers(read.layers);
+            if (openPane && keptLayers === undefined) {
+              // An open pane's start keeps its layers for good, so it keeps them whole or not at all: a layer that could not
+              // be read, or not in time, keeps none, and the claim ends before its CLI starts, handed back to be tried again
+              // (no turn has run), so the next claim reads the disk again as this pane's start. Handed back as unstarted (the
+              // interrupted backoff, never a self-close), LAYER_READ_RETRIES times; the miss after them ends the run.
+              // So too when a key granted to the agent was not read (keysUnread) and there are layers to keep: the journal
+              // cuts only what the run carries, so a value in a layer is kept cut only once its key is read.
+              const layersUnread = read?.unread ?? [];
+              const keysMissed = read !== undefined && (read.layers.workspace !== undefined || read.layers.agent !== undefined) && keysUnread.length > 0;
+              if (layersUnread.length || keysMissed) {
+                const missed = previous.filter((e) => e.kind === PANE_LAYERS_UNREAD && atRoot(e)).length + 1;
+                if (missed > LAYER_READ_RETRIES) {
+                  throw new PaneUnstarted(new Error(layersUnread.length
+                    ? `The pane's instruction layers could not be read on the workspace disk (${layersUnread.join(" and ")}) on ${missed} claims in a row. A pane with open egress keeps the instructions its start read for good, so it does not start without them.`
+                    : `The keys granted to this pane's agent could not be read in 1Password (${keysUnread.join(", ")}) on ${missed} claims in a row, so they could not be cut from the instruction layers it keeps. A pane with open egress keeps the instructions its start read for good, so it does not start before they are cut.`));
+                }
+                await append(PANE_LAYERS_UNREAD, { unread: layersUnread, ...(keysMissed ? { keys: keysUnread } : {}) });
+                paneLog(layersUnread.length
+                  ? `open egress: the instructions in ${layersUnread.join(" and ")} on the workspace disk were not read, and this pane keeps its start's instructions for good, so it does not start on this claim (${missed} of ${LAYER_READ_RETRIES} handed back); the next claim reads them again`
+                  : `open egress: the keys granted to this agent (${keysUnread.join(", ")}) were not read in 1Password, so they could not be cut from the instructions this pane keeps for good; it does not start on this claim (${missed} of ${LAYER_READ_RETRIES} handed back); the next claim reads them again`);
+                await paneSlot?.release();
+                return { state: "interrupted" as const, unstarted: true as const };
+              }
+              // Kept before the CLI starts (a claim that can't keep them ends here, before its first turn), and told as kept:
+              // the journal cuts what the run's redactor carries, so this claim is told what every later one will be. A pane
+              // with no workspace disk at its start keeps none, so a disk made later is never read for it either.
+              // Cut of every value the runner holds (the run's model key, the claim's tool keys), not only what the run carries.
+              await append(PANE_LAYERS, layers ?? {});
+              layers = layersKept((await journalEntries(journal, ctx)).findLast((e) => e.kind === PANE_LAYERS && atRoot(e))?.data) ?? {};
+            }
+            if (keptLayers !== undefined) paneLog("open egress: told the workspace disk's instructions as this pane's start read them, not the disk's files now");
             const common = {
               serverFacts: host.serverFacts,
               runId: claim.runId,
-              ...(operatorGithub ? { github: { commandEnv: operatorGithub.commandEnv, shown: () => operatorGithub.shown() } } : {}),
+              ...(paneCommandEnv ? { github: { commandEnv: paneCommandEnv, shown: () => [...(operatorGithub?.shown() ?? []), ...(paneToken !== undefined ? [paneToken] : [])] } } : {}),
               claim: {
                 signal: AbortSignal.any([deps.signal, stopping.signal]),
                 underClaim: <T>(operation: () => Promise<T>) => host.store.runs.withBridgeClaim(claim, operation),
               },
               ...(secrets ? { secrets } : {}),
               makeBox,
+              ...(openPane ? { openEgress: true } : {}),
               dir: join(home, "private"),
               ...(paneSlot ? { paneSlot } : {}),
               hooks,
@@ -1046,6 +1141,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 append(MODEL_REQUEST_UNSENT, { status, message: redact(message), at: Date.now() }).catch((error: unknown) => paneLog(`a refused request could not be journaled: ${(error as Error)?.message ?? error}`));
               },
               ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
+              // Its sub-agents: the run's setting, then its revision's, then the server's (subagents-setting.ts).
+              subagents: claimSubagents(launch, (revision.body as { subagents?: unknown }).subagents, host.env),
               ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
               hand,
               clock,
@@ -1060,7 +1157,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 agent: typeof body.instructions === "string" ? body.instructions : "",
                 repoNote: repoNote.note,
                 // The workspace's and the agent's AGENTS.md on the workspace disk, where the pane is on one.
-                ...(layersRead !== undefined ? { layers: await layersRead } : {}),
+                ...(layers !== undefined ? { layers } : {}),
                 generated: await generatedSections(
                   host.instructionSections ?? [],
                   { runId: claim.runId, agentId: run.agentId, cli, epoch: claim.epoch, ...(await paneWorkspace(host.store, claim.runId)) },

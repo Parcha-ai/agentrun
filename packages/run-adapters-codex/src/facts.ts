@@ -8,6 +8,9 @@ import { CODEX_BASE_INPUT_TOKENS, CODEX_INSTALL, CODEX_VERSION } from "./version
 
 /** The Codex version this adapter pins: what a host names its state seed's folder by, read without loading the adapter. */
 export { CODEX_VERSION };
+/** The environment Codex gives the commands it runs (config.ts `shell_environment_policy`), for a host that writes a
+ *  Codex config of its own (serve's Codex pane): the same policy, read without loading the adapter. */
+export { excludedName, SHELL_ENVIRONMENT_POLICY } from "./config.js";
 
 export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "codex",

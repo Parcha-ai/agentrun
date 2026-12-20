@@ -214,10 +214,10 @@ export interface RevisionRow {
 }
 
 /** How a run ended, beside its state. An ended run (state 'ended'): 'escalated' (it finished its work and waits for a
- *  person, which the v2 status reads as completed with a review) or 'completed'. A stopped run (state 'stopped'): 'stopped'
- *  when a person stopped it (its turn ended, never the run: an agentic run reads input_required and idle, as main's
- *  statusOf reads a stopped run, and a person's message reopens it), 'cancelled' when it was cancelled (over for good). A
- *  failed run says so in its state. */
+ *  person, which the v2 status reads as completed with a review) or 'completed'; null is a plain completion. A stopped
+ *  run (state 'stopped'): 'stopped' when a person stopped it (its turn ended, never the run: an agentic run reads
+ *  input_required and idle, as main's statusOf reads a stopped run, and a person's message reopens it), 'cancelled'
+ *  when it was cancelled (over for good). A failed run says so in its state. */
 export type RunOutcome = "completed" | "escalated" | "stopped" | "cancelled";
 
 /** A pane run as Runs.paneRuns reads it: its row's few fields and its pane's CLI (its launch's `pane`). */
@@ -498,6 +498,11 @@ export interface TurnReopen {
   readonly acknowledge: (cut: import("./usage-snapshots.js").PinnedUsageCut) => CommandReceipt["answer"];
 }
 export class TurnConflict extends Error {}
+
+/** The admission write did not run. Its claim held, but the checked journal prefix moved. */
+export class JournalPositionChanged extends Error {
+  constructor(readonly nextSeq: number) { super("The journal changed during admission."); }
+}
 
 /** A command's write (Store.command). `after`: written only while the run's newest command of `kind` is the one of id
  *  `id` (0: the run has none), the one its writer read and built on; else CommandRaced, and nothing is written. */
@@ -1041,6 +1046,14 @@ export interface ConversationClaim {
   readonly opener?: string;
   readonly at: number;
 }
+/** A device subscription and its authorized pairing, rechecked under the trigger lock. */
+export interface DeviceAdmission {
+  readonly trigger: Pick<TriggerRow, "agentId" | "source" | "target">;
+  readonly computer: string;
+  readonly pairingId: string;
+  readonly reading?: { observedAt: number; above: boolean };
+}
+
 /** A firing recorded: due (to be driven), or settled at once (skipped, missed, ignored). */
 export interface NewFiring {
   readonly key: string;
@@ -1278,7 +1291,9 @@ export interface Triggers {
    *  firing): when that firing is recorded now, the conversation's row must still be as the claim read it, else
    *  ConversationMoved and nothing is written; with the claim's `opener`, the row names that firing as its opener, in the
    *  same transaction (claimConversation). */
-  record(triggerId: string, firings: readonly NewFiring[], options?: { patch?: TriggerPatch; room?: number; conversation?: ConversationClaim }): Promise<{ created: boolean[] } | undefined>;
+  record(triggerId: string, firings: readonly NewFiring[], options?: { patch?: TriggerPatch; room?: number; conversation?: ConversationClaim; device?: DeviceAdmission }): Promise<{ created: boolean[] } | undefined>;
+  /** A device event must still belong to the same enabled subscription when its run starts. */
+  deviceActivation(triggerId: string): Promise<string | undefined>;
   /** The firing's row, shown or kept for its day. */
   firing(triggerId: string, key: string): Promise<FiringRow | undefined>;
   /** The trigger's history, newest first: its shown firings. */
@@ -1871,14 +1886,14 @@ export interface Settings {
    *  was refused. The nonempty prefix must contain the key, and limit must be a positive safe integer. With `claim`,
    *  holds the run's shared row lock and checks its epoch/lease in the same transaction as the insert, as replaceIf
    *  does: a stale claim throws Fenced and nothing is written. */
-  putIfAbsent(key: string, value: unknown, capacity?: { readonly prefix: string; readonly limit: number }, claim?: Claim): Promise<unknown>;
+  putIfAbsent(key: string, value: unknown, capacity?: { readonly prefix: string; readonly limit: number }, claim?: Claim & { journalNextSeq?: number }): Promise<unknown>;
   /** Saves `value` under `key` only while its row still holds `was` (as get read it), in one statement: a compare-and-set,
    *  so of two writers that read one row only one replaces it. True when it was replaced; false, with nothing written,
    *  when the row changed since or is gone. With `claim`, holds the run's shared row lock and checks its epoch/lease in
    *  the same transaction as the setting update; a stale claim throws Fenced without changing the setting.
    *  With source guards, lock their keys and this destination key in sorted order, compare the guards, then perform
    *  the same CAS. A changed/missing guard refuses the transaction; a stale destination still answers false. */
-  replaceIf(key: string, was: unknown, value: unknown, claim?: Claim, guards?: readonly SettingsGuard[]): Promise<boolean>;
+  replaceIf(key: string, was: unknown, value: unknown, claim?: Claim & { journalNextSeq?: number }, guards?: readonly SettingsGuard[]): Promise<boolean>;
   /** Compare and replace all rows in one transaction. An absent expected value means insert only.
    * Each key occurs once. A concurrent change returns false with every row left as it was. */
   replaceManyIf(changes: readonly { key: string; was: unknown; value: unknown }[]): Promise<boolean>;
@@ -2102,8 +2117,12 @@ export interface PairedComputers {
   /** Keeps a new code's SHA-256 until `expiresAt`, under the pairing `id` the computer it makes keeps. Codes past their
    *  expiry go in the same write. */
   addCode(id: string, codeSha256: string, expiresAt: number): Promise<void>;
-  /** Burns the code and records `computer`, in one transaction: false, with nothing written, when no unexpired code has
-   *  that SHA-256 (wrong, used or expired alike). */
+  /** Replaces the pending code for a reservation, unless its computer id has ever paired (even if revoked). */
+  reserveCode(id: string, codeSha256: string, expiresAt: number, computer: string): Promise<boolean>;
+  /** The single live reservation among scoped code hashes. Exchange still consumes its hash atomically. */
+  reservationFor(hashes: readonly string[]): Promise<string | undefined>;
+  /** Burns the code and records `computer` in one transaction. A wrong, used or expired code returns false.
+   *  A valid code for an already used computer id is consumed but also returns false. */
   pair(codeSha256: string, computer: NewPairedComputer): Promise<boolean>;
   /** The computer's row, removed or not; undefined when no computer has that id. */
   get(id: string): Promise<PairedComputerRow | undefined>;
@@ -2503,6 +2522,9 @@ export interface Store {
   readonly runs: Runs;
   readonly usageSnapshots: ReturnType<typeof import("./usage-snapshots.js").usageSnapshots>;
   readonly toolAdmissions: ReturnType<typeof import("./tool-admission.js").toolAdmissions>;
+  /** The answers kept under Idempotency-Keys, shared by every server on the store (replay-records.ts): the server keeps
+   *  them here on Postgres, in place of its data root's file. */
+  readonly replays: import("./replay-records.js").ReplayRecords;
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;
@@ -2555,6 +2577,10 @@ export interface Store {
    *  turn on the one connection's queue, as these reads always have, and there is no pool to fill; and on a runner's
    *  store. The server reads the store itself when it is absent. */
   readonly readiness?: Pick<Store, "agents" | "runners">;
+  /** A server's handover of the store to the server that replaces it (handoff.ts): `markDraining` says, on the owner
+   *  lock's session, that this server drains, and `standbyWaiting` whether a server waits to take the store over. On a
+   *  Postgres store opened as the server; absent on SQLite, whose one file a second server never opens beside the first. */
+  readonly handoff?: { markDraining(): Promise<void>; standbyWaiting(): Promise<boolean> };
   /** Calls `hint` when the store may have changed under another process's write, so a reader of schemaState reads again
    *  at once rather than at its next timer (runner/main.ts watchFloor). A hint only, which may come for any write, its own
    *  too: SQLite's, from its file. None on Postgres, whose runner reads at each renewal. Answers the unsubscribe. */

@@ -27,6 +27,9 @@ NODE_SHA256_AMD64=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fc
 NODE_SHA256_ARM64=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c
 # Where the provider runs the root helper from.
 HELPER=/usr/local/sbin/agentrun-archil
+# The 1Password CLI's shim (this folder's op): the binary itself is never in the image. unzip unpacks 1Password's zip,
+# and gpgv checks its signature.
+OP_SHIM=/usr/local/bin/op
 # The entrypoint of a machine that dials the server (dial below).
 DIAL=/usr/local/bin/agentrun-dial
 # Mozilla's APT repository, for firefox-esr where the base's apt has none (mozilla_apt below): the fingerprint of its
@@ -50,7 +53,7 @@ packages() {
 	case "$sum" in unpinned) echo "archil ${ARCHIL_VERSION} for $arch has no pinned sha256 yet: set ARCHIL_SHA256_$(echo "$arch" | tr a-z A-Z) to the package's sum" >&2; exit 1 ;; esac
 	apt-get update -qq
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-		git gh curl ca-certificates xz-utils ripgrep fuse3 nftables >/dev/null
+		git gh curl ca-certificates xz-utils ripgrep fuse3 nftables unzip gpgv >/dev/null
 	if [ "$(/usr/local/bin/node --version 2>/dev/null)" != "v$NODE_VERSION" ]; then
 		curl -fsSL -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"
 		echo "$node_sum  /tmp/node.tar.xz" | sha256sum -c -
@@ -111,9 +114,10 @@ desktop() {
 	for app in org.xfce.mousepad xfce4-terminal firefox-esr thunar; do [ -f "/usr/share/applications/$app.desktop" ] || { echo "the image has no desktop file $app.desktop" >&2; exit 1; }; done
 }
 
-# The root helper, from beside this file.
+# The root helper and the 1Password CLI's shim, from beside this file.
 helper() {
 	cp "$here/agentrun-archil" "$HELPER"
+	install -m 0755 -o root -g root "$here/op" "$OP_SHIM"
 }
 
 # agentrun-dial, the image's entrypoint when the provider's create set AGENTRUN_ATTACH_URL (the Dockerfile's CMD): for a
@@ -256,9 +260,10 @@ checked() {
 	rm -rf /etc/sudoers /etc/sudoers.d
 	chown root:root "$HELPER" "$DIAL"
 	chmod 0755 "$HELPER" "$DIAL"
-	for x in /usr/bin/git /usr/bin/gh /usr/bin/archil /usr/bin/awk /usr/bin/realpath /usr/bin/mount /usr/bin/chown /usr/bin/find /usr/bin/id /usr/bin/ls /usr/bin/curl /usr/bin/setsid /usr/bin/sha256sum /usr/bin/date; do
+	for x in /usr/bin/git /usr/bin/gh /usr/bin/archil /usr/bin/awk /usr/bin/realpath /usr/bin/mount /usr/bin/chown /usr/bin/find /usr/bin/id /usr/bin/ls /usr/bin/curl /usr/bin/setsid /usr/bin/sha256sum /usr/bin/date /usr/bin/unzip /usr/bin/gpgv "$OP_SHIM"; do
 		[ -x "$x" ] || { echo "the image has no $x" >&2; exit 1; }
 	done
+	head -1 "$OP_SHIM" | grep -qx '#!/bin/sh' || { echo "$OP_SHIM is not the shim: the image must not carry the 1Password CLI itself" >&2; exit 1; }
 	! command -v sudo >/dev/null 2>&1 || { echo "the image has sudo" >&2; exit 1; }
 	[ ! -e /etc/sudoers ] && [ ! -e /etc/sudoers.d ] || { echo "the image has a sudoers file" >&2; exit 1; }
 	ids="$(id -u agentrun-tool):$(id -g agentrun-tool)"

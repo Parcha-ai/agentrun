@@ -172,9 +172,27 @@ test("an upgrade checks Host before the share profile", async (t) => {
 test("pane and machine upgrades reach their own token checks on the API listener", async (t) => {
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" });
   const { port, lines } = await site(t, { apiOnly: true });
-  const pane = "/v2/runs/desk/attach/pi";
+  const pane = "/v2/runs/desk/attach/codex";
   assert.equal(await upgrade(t, port, pane), "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   assert.match(await upgrade(t, port, ATTACH_PATH), /^HTTP\/1\.1 401 Unauthorized\r\n/);
   assert.deepEqual(lines.filter((line) => line.includes(" event=auth_failed ")).map((line) => line.slice(line.indexOf("route="))),
     ["route=" + pane + " reason=agent_attach", "route=" + ATTACH_PATH + " reason=attach_token"]);
+});
+
+test("the embedded device socket is available only on an API listener with a reservation", async (t) => {
+  const path = "/v2/embedded-device/attach";
+  const vars = ["AGENTRUN_EMBEDDED_GRANT", "AGENTRUN_EMBEDDED_GRANTS"];
+  withEnv(t, {}, vars);
+  const missing = await site(t, { apiOnly: true });
+  assert.match(await upgrade(t, missing.port, path), /^HTTP\/1\.1 404 Not Found\r\n/);
+
+  const device = { workspace: "studio:one", computer: "cmp-abcdefghijkmnpqr", profile: "board.v1" };
+  withEnv(t, { AGENTRUN_EMBEDDED_GRANTS: JSON.stringify([device]) }, vars);
+  const local = await site(t);
+  assert.match(await upgrade(t, local.port, path), /^HTTP\/1\.1 404 Not Found\r\n/);
+
+  const api = await site(t, { apiOnly: true });
+  assert.match(await upgrade(t, api.port, path), /^HTTP\/1\.1 401 Unauthorized\r\n/);
+  assert.match(await upgrade(t, api.port, ATTACH_PATH), /^HTTP\/1\.1 401 Unauthorized\r\n/);
+  assert.match(await upgrade(t, api.port, path + "/other"), /^HTTP\/1\.1 404 Not Found\r\n/);
 });

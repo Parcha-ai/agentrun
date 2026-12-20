@@ -21,6 +21,7 @@ interface AgentWriteDeps {
   readonly triggers: Pick<Triggers, "agentArchived" | "agentUnarchived">;
   revisionOf(id: string, revision: string): ReturnType<typeof agentRevision>;
   restoreTriggers(): boolean;
+  embeddedBackend(req: IncomingMessage): boolean;
   readonly editing: WeakMap<IncomingMessage, AgentEntry>;
   needAgent(id: string): Promise<AgentEntry>;
   signIns: Pick<ReturnType<typeof signInsOverStore>, "forget">;
@@ -39,7 +40,7 @@ interface AgentWriteDeps {
 }
 
 export function agentWriteRoutes({
-  store, triggers, revisionOf, restoreTriggers,
+  store, triggers, revisionOf, restoreTriggers, embeddedBackend,
   editing, needAgent, agentWrite, deleteAgentInTurn, dropRemovedUploads, createAgentOf, reviseAgentOf,
   signIns,
   reconcileComputer, refuseHarness, bodyOf, linkOrigin, agentExtra, idempotent, send,
@@ -142,9 +143,8 @@ export function agentWriteRoutes({
     // the archive, each turned on again by PATCH /triggers/{id} {enabled: true}.
     // In the agent's delete turn (agentWrite): an unarchive sent while its purge runs waits for it and is 410, so no
     // run of it starts between the purge's live check and its tombstone.
-    // On an API-only server with the launch hook the unarchive turns its schedule and feed triggers on again (the ones
-    // its apply makes there), so a backend's redeploy needs no PATCH of each.
-    const turnOn = restoreTriggers() ? (trigger: { source: { kind: string }; target: { kind: string } }) => apiOnlyTurnsOn(trigger.source.kind, trigger.target.kind, true) : undefined;
+    // Restore only what this caller could turn on by PATCH. A device subscription also rechecks its pairing and target.
+    const turnOn = restoreTriggers() ? (trigger: { source: { kind: string }; target: { kind: string } }) => apiOnlyTurnsOn(trigger.source.kind, trigger.target.kind, true, embeddedBackend(req)) : undefined;
     const triggersOff = await agentWrite(id, () => (operation === "archiveAgent" ? triggers.agentArchived(id) : triggers.agentUnarchived(id, turnOn)));
     // An archived agent's own computer is deleted (an unarchived one gets a new one at its next persistent run).
     if (operation === "archiveAgent") reconcileComputer(id);

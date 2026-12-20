@@ -29,8 +29,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { startUpstream } from "./codex-upstream.js";
-import type { CallOptions, ComputerClient } from "@parcha/agentrun-computer";
-import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import { IMAGE_ENV_FILE, type CallOptions, type ComputerClient } from "@parcha/agentrun-computer";
+import type { codexPolicy as CodexPolicy } from "@parcha/agentrun-harness-codex";
+import { excludedName, SHELL_ENVIRONMENT_POLICY } from "@parcha/agentrun-harness-codex/facts";
+import { ProxyRefusal, type ModelProxyHooks, type ProviderPolicy, type ProxyRequestContext } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { npmEnv } from "../harness-install.js";
@@ -43,6 +45,7 @@ import type { PaneCommon } from "./pane-drivers.js";
 import type { PaneGithub } from "./pane-bridge.js";
 import { heldRedactor, keepText } from "./redact.js";
 import { proxyLogLine } from "./proxy-log.js";
+import type { SubagentPolicy } from "../subagents-setting.js";
 
 /** Where the session's process works: the sandbox's folder, the run's folder mounted. */
 export const BOX_CWD = "/workspace";
@@ -115,10 +118,16 @@ export type CodexAttachOptions = {
   readonly jail?: string;
   /** For tests: the policy maker (else Codex's own, from the codex harness's package). */
   readonly policy?: (tools: readonly string[]) => ProviderPolicy;
+  /** Whether the session's Codex may start sub-agents, and how many (pane-drivers.ts PaneCommon.subagents). Absent or
+   *  off: none, its config and policy as before the setting. */
+  readonly subagents?: SubagentPolicy;
   /** EXPERIMENTAL: words every thread of the session is given (Codex's developer_instructions): the agent's own
    *  instructions, then what the pane's claim found or made of the agent's repository (agent-repo.ts cloneAgentRepo), and
    *  how work leaves it. */
   readonly instructions?: string;
+  /** The run's computer has open egress (its launch's `egress`, or one this server does not read): the session reads no
+   *  instructions or settings from the box's folder (sessionConfig `openEgress`). */
+  readonly openEgress?: boolean;
   /** EXPERIMENTAL: the agentrun MCP server (pane-mcp.ts) Codex is given as `[mcp_servers.agentrun]`: its URL, and its
    *  bearer token, handed to app-server in `tokenEnv` (never written to its config). */
   readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly token: string; readonly toolTimeoutSec?: number; /** The agent's own MCP servers the pane serves (PaneMcp.servers), each its own `[mcp_servers.<name>]`, behind the same token. */ readonly servers?: readonly { readonly name: string; readonly url: string }[] };
@@ -184,8 +193,11 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
     `  Darwin-arm64) T=aarch64-apple-darwin; P=darwin-arm64; I=${pin("darwin-arm64")};;`,
     '  *) echo "this machine runs no pinned Codex: $(uname -s) $(uname -m)" >&2; exit 3;;',
     "esac",
-    `O=${baked}/${version}/package/vendor/$T/bin/codex`,
-    'if [ -x "$O" ]; then printf %s "$O"; exit 0; fi',
+    // The server's image bakes with this script (scripts/bake-pane-codex.mjs), so its copy is under `pinned/`; the E2B
+    // template (scripts/build-e2b-codex.mjs) unpacks npm's tarball in place, so its copy is under `package/`.
+    `for O in ${baked}/${version}/pinned/vendor/$T/bin/codex ${baked}/${version}/package/vendor/$T/bin/codex; do`,
+    '  if [ -x "$O" ]; then printf %s "$O"; exit 0; fi',
+    "done",
     `D=${root}/${version}`,
     // `pinned/` only ever appears whole, by the one rename below. Earlier versions unpacked into `package/` in place, which
     // an interrupted fetch could leave half done: it is never read or moved, so a machine fetches once more.
@@ -250,8 +262,8 @@ type Held = { readonly client: ComputerClient; readonly codex: string };
 export type SharedBox<H = Held> = {
   get(gone: () => void): Promise<H>;
   /** Lets the sandbox go. `only`: only while that one is the current one (a loss found on one already let go drops
-   *  nothing). */
-  drop(why: string, only?: H): Promise<void>;
+   *  nothing). With "idle", keep it while other work is using it. */
+  drop(why: string, only?: H, when?: "idle"): Promise<void>;
 };
 
 export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise<void> }>, idleMs: number, clock: ActivityClock, log?: (line: string) => void): SharedBox<H> {
@@ -290,21 +302,23 @@ export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise
       users.add(gone);
       return current;
     },
-    async drop(why, only) {
-      if (only !== undefined && settled !== only) return;
+    async drop(why, only, when) {
+      // Like get, check and change the slot synchronously. Even a user calling get from gone must see the release.
+      if ((only !== undefined && settled !== only) || (when === "idle" && clock.busy())) return;
       settled = undefined;
       clearTimeout(timer);
       timer = undefined;
       const was = current;
       current = undefined;
-      for (const gone of [...users]) gone();
+      const release = was?.then(async (made) => {
+        log?.(`the sandbox goes (${why})`);
+        await made.release().catch((error: unknown) => log?.(`the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+      }, () => undefined);
+      if (release) releasing = release;
+      const previous = [...users];
       users.clear();
-      if (!was) return;
-      const made = await was.catch(() => undefined);
-      if (!made) return;
-      log?.(`the sandbox goes (${why})`);
-      const release = made.release().catch((error: unknown) => log?.(`the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
-      releasing = release;
+      for (const gone of previous) gone();
+      if (!release) return;
       await release;
       if (releasing === release) releasing = undefined;
     },
@@ -342,6 +356,8 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
   // The frames not yet written: those before the process's start, and those that came while a write was on its way.
   const queued: string[] = [];
   let writing = false;
+  // The image's declared names a model command is also given (boxImageNames), read before exec-server starts.
+  let imageNames: readonly string[] = [];
   // Codex's requests still unanswered, by id.
   const waiting = new Set<string>();
   const asked = (frame: string) => {
@@ -383,7 +399,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
     writing = true;
     try {
       while (queued.length && !stopped.signal.aborted) {
-        const data = queued.splice(0).map((frame) => (frame.endsWith("\n") ? frame : `${frame}\n`)).join("");
+        const data = queued.splice(0).map((frame) => withImageNames(frame, imageNames)).map((frame) => (frame.endsWith("\n") ? frame : `${frame}\n`)).join("");
         const target = client;
         const encoded = b64(data);
         await guarded(async () => {
@@ -402,6 +418,9 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
       // Once sent, keep the start pending even after a close or store deadline. Aborting
       // DaemonClient would discard the reply and the only ID with which to stop the process.
       client = made.client;
+      await guarded(async () => {
+        imageNames = await boxImageNames(made.client, stopped.signal, log);
+      });
       await guarded(async () => {
         const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true });
         if (stopped.signal.aborted) {
@@ -474,9 +493,123 @@ const bareModel = (model: string) => model.slice(model.lastIndexOf("/") + 1);
  *  session's config. A TUI may turn a feature off for a thread, never on (codex-front-methods.ts). */
 export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation", "daemon_auto_start", "skill_mcp_dependency_install", "workspace_dependencies"];
 
+/** The variable app-server reads the model proxy's key from (the provider's `env_key`). */
+export const PANE_MODEL_KEY_ENV = "AGENTRUN_SESSION_MODEL_KEY";
+
+/** The names a pane model command's environment is cut to (its policy's include_only), as exact strings: Codex's 11 core
+ *  names (codex-rs protocol/src/shell_environment.rs, UNIX_CORE_ENV_VARS) and the 7 proxy variables computerd gives every
+ *  program on a box whose way out is its egress relay. The box's image's own declared names are added per box
+ *  (boxImageNames). The pane alone uses the list: the headless harness's Codex runs no command, and its policy is core
+ *  with no include_only. */
+export const PANE_COMMAND_ENV: readonly string[] = Object.freeze([
+  "PATH", "SHELL", "TMPDIR", "TEMP", "TMP", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "USER",
+  // computerd's egress relay variables: packages/computer daemon/internal/egress/relay.go:31-37 (Env). Keep in step.
+  // Codex matches an include_only entry case-insensitively, so dropping one name drops both its cases.
+  "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY",
+]);
+
+/** A plain environment variable name: Codex reads an include_only entry as a pattern, so a name with a glob character
+ *  (`*`, `?`, `[`) would let names through the list does not hold. */
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** The most bytes of the image's env file read: the image spec's bound (64 variables of up to 4096 characters), with
+ *  room for their names. */
+export const IMAGE_ENV_MAX_BYTES = 320 * 1024;
+
+/** Why imageEnvNames drops a name: not a plain variable name; a name an exclude pattern or the session's key name
+ *  matches; the box holds another value under it; the box holds another case of it the image does not declare with the
+ *  box's value. */
+export const DROP_REASONS = Object.freeze(["not-a-plain-name", "excluded", "box-value-differs", "other-case-in-box"] as const);
+type DropReason = (typeof DROP_REASONS)[number];
+
+/** The names of the image's declared env (`declared`: image.env, one NAME=value a line, as computerd reads it) a model
+ *  command is also given. A name is taken only when it is a plain variable name, no exclude pattern or session key name
+ *  matches it, and the box's own environment (`box`) holds the value the image declares: a name the platform sets over
+ *  the image's (computerd lays HOME, USER, LOGNAME and the proxy variables after it) keeps the platform's value, which is
+ *  not the image's to pass on. Codex matches an include_only entry case-insensitively, so a name is dropped too when the
+ *  box holds another case of it that the image does not declare with the box's value. Each name dropped is told to
+ *  `drop` with one of DROP_REASONS, never with its value.
+ *
+ *  image.env is written by the image's build as root (image-spec.ts imageEnvStep, under `USER root`), but that does not
+ *  keep a model command from rewriting it: the box's user may have passwordless sudo (boxd's exec user does: computer
+ *  boxd.ts). A rewrite counts from the next exec-server start, so the name check and the value checks are what hold the
+ *  line: a rewritten name still has to be a plain name, not a credential's, and hold in the box's env, in each of its
+ *  cases, the value the file says. */
+export function imageEnvNames(declared: string, box: Readonly<Record<string, string>>, drop: (name: string, why: DropReason) => void = () => {}): string[] {
+  const names: string[] = [];
+  const lines = new Set(declared.split("\n"));
+  for (const line of declared.split("\n")) {
+    const at = line.indexOf("=");
+    if (at <= 0) continue;
+    const name = line.slice(0, at);
+    if (!ENV_NAME.test(name)) drop(name, "not-a-plain-name");
+    else if (excludedName(name) || name.toUpperCase() === PANE_MODEL_KEY_ENV) drop(name, "excluded");
+    else if (box[name] !== line.slice(at + 1)) drop(name, "box-value-differs");
+    else if (Object.keys(box).some((other) => other !== name && other.toUpperCase() === name.toUpperCase() && !lines.has(`${other}=${box[other]}`))) drop(name, "other-case-in-box");
+    else if (!names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
+/** How long the image's names may take to read, both calls together: inside the store's 3 s bound on the bridge's
+ *  transaction (withBridgeClaim), which the read runs under, so a daemon that never answers is let go here and the claim
+ *  with it. */
+export const IMAGE_ENV_READ_MS = 2_000;
+
+/** The image's names for a box's model commands (imageEnvNames), read once when its exec-server starts: the image's env
+ *  file (one bounded read) and the box's own environment (`env -0`, which computerd starts with the same list it starts
+ *  exec-server with), both given up at the session's stop (`stop`) or IMAGE_ENV_READ_MS. Unreadable, too long, absent
+ *  or not answered in time: none, so a model command gets PANE_COMMAND_ENV alone, told in the log. The names dropped are
+ *  logged as a count for each reason, never by name: the box's user can write image.env, so a name is text a command
+ *  chose, and could be a value it was given. No value is logged either. */
+async function boxImageNames(client: ComputerClient, stop: AbortSignal, log?: (line: string) => void): Promise<string[]> {
+  const none = (why: string) => (log?.(`codex-attach: model commands get none of the image's env: ${why}`), []);
+  const options = { signal: AbortSignal.any([stop, AbortSignal.timeout(IMAGE_ENV_READ_MS)]) };
+  let declared: string;
+  try {
+    const read = await call<{ data: string; eof: boolean; size: number }>(client, "files.read", { path: IMAGE_ENV_FILE, length: IMAGE_ENV_MAX_BYTES }, options);
+    if (!read.eof || read.size > IMAGE_ENV_MAX_BYTES) return none(`${IMAGE_ENV_FILE} is longer than ${IMAGE_ENV_MAX_BYTES} bytes`);
+    declared = unb64(read.data);
+  } catch (e) {
+    return none(`${IMAGE_ENV_FILE} could not be read (${(e as Error).message.slice(0, 200)})`);
+  }
+  if (!declared.includes("=")) return [];
+  const ran = await call<{ exitCode: number | null; stdout: string; truncated: boolean }>(client, "exec.run", { argv: ["env", "-0"], timeoutMs: IMAGE_ENV_READ_MS }, options).catch(() => undefined);
+  if (!ran || ran.exitCode !== 0 || ran.truncated) return none("the box's environment could not be read");
+  const box: Record<string, string> = {};
+  for (const kv of unb64(ran.stdout).split("\0")) if (kv.indexOf("=") > 0) box[kv.slice(0, kv.indexOf("="))] = kv.slice(kv.indexOf("=") + 1);
+  const dropped = new Map<DropReason, number>();
+  const names = imageEnvNames(declared, box, (_name, why) => dropped.set(why, (dropped.get(why) ?? 0) + 1));
+  const count = [...dropped.values()].reduce((sum, n) => sum + n, 0);
+  if (count) log?.(`codex-attach: dropped ${count} image env name${count === 1 ? "" : "s"}: ${DROP_REASONS.filter((why) => dropped.has(why)).map((why) => `${dropped.get(why)} ${why}`).join(", ")}`);
+  return names;
+}
+
+/** A process/start frame whose policy cuts a command's environment to a list (include_only), with `names` added to the
+ *  list. Any other frame, or a policy with no list, as it came. */
+export function withImageNames(frame: string, names: readonly string[]): string {
+  if (names.length === 0 || !frame.includes('"process/start"')) return frame;
+  const message = rpc(frame);
+  const policy = (message.params as { envPolicy?: { includeOnly?: unknown } } | undefined)?.envPolicy;
+  if (message.method !== "process/start" || !Array.isArray(policy?.includeOnly) || policy.includeOnly.length === 0) return frame;
+  const list = policy.includeOnly as unknown[];
+  return JSON.stringify({ ...message, params: { ...(message.params as object), envPolicy: { ...policy, includeOnly: [...list, ...names.filter((name) => !list.includes(name))] } } });
+}
+
+/** The `exclude` of the session's shell_environment_policy: the headless harness's patterns (run-adapters-codex
+ *  config.ts), then each of the session's own credential names they miss (`names`: the model proxy's key, the pane MCP
+ *  server's token), by name. */
+export function paneShellExclude(names: readonly string[]): string[] {
+  return [...new Set([...SHELL_ENVIRONMENT_POLICY.exclude, ...names.filter((name) => !excludedName(name))])];
+}
+
 /** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
- *  `keyEnv`), and the box as its sandbox and trusted folder. */
-export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
+ *  `keyEnv`), and the box as its sandbox and trusted folder. `openEgress`: the run's computer has open egress, so nothing
+ *  in the box's folder, which callers who may not drive the pane can write (the workspace disk's file routes), is read
+ *  as instructions or settings: no project doc (AGENTS.md, AGENTS.override.md, a nested one, a fallback name) and the
+ *  folder untrusted, so no project config (.codex/config.toml) loads either, as Claude Code's, pi's and agy's panes read
+ *  none. */
+export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly openEgress?: boolean; readonly subagents?: SubagentPolicy; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
   return [
     // The model's own id, as Codex knows it (its family, its name on screen): a gateway's `provider/model` route id
     // stays the proxy's, which sets each request's model to it.
@@ -488,6 +621,7 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     'sandbox_mode = "danger-full-access"',
     'web_search = "disabled"',
     "check_for_update_on_startup = false",
+    ...(opts.openEgress ? ["project_doc_max_bytes = 0", "project_doc_fallback_filenames = []"] : []),
     // app-server runs on the runner: nothing of it may run a program there. No notify command (the front refuses a
     // TUI's), and no feature that runs or installs one where it runs: hooks, plugins, apps, a browser or the computer, a
     // daemon, dependency installs.
@@ -500,12 +634,30 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     "[analytics]",
     "enabled = false",
     "",
-    // No sub-agents: the policy offers none of the collaboration tools (attachPolicy), and Codex sends a model its catalog
-    // marks V2 (luna, sol) a developer message saying it can spawn them unless agents are off. As the headless harness's
-    // config (run-adapters-codex config.ts) sets it.
+    // The environment of each command the model runs: a list of names (include_only: PANE_COMMAND_ENV, and the image's
+    // declared names the relay adds per box), less every name the headless harness's patterns and the model proxy's key
+    // exclude, a second guard. app-server holds that key and the pane MCP server's token in its own environment, where
+    // its provider (env_key) and MCP client (bearer_token_env_var) read them; Codex builds a command's environment from
+    // that one by this policy, and exec-server applies it again to the box's (computerd's own list), so neither reaches a
+    // command. The variables Codex adds and the keys a command is granted (codex-secrets.ts) are set over it.
+    "[shell_environment_policy]",
+    // inherit = "all" here means: start from the exec-server's environment, then cut it to include_only.
+    'inherit = "all"',
+    `include_only = [${PANE_COMMAND_ENV.map(toml).join(", ")}]`,
+    `exclude = [${paneShellExclude([opts.keyEnv, ...(opts.mcp ? [opts.mcp.tokenEnv] : [])]).map(toml).join(", ")}]`,
+    "",
+    // Sub-agents, as the run's setting says (subagents-setting.ts). On: every thread is this app-server's, on the run's one
+    // model proxy (booked on its ledger, under its cap) and the box's one exec-server (environments.toml has no local
+    // environment), and its rollout is a file under sessions/ the pane mirrors whole; the policy keeps the collaboration
+    // tools (attachPolicy's `collaboration`). max_depth bounds a V1 model's tree; Codex 0.172 ignores it for a V2 model
+    // (its doctor says so, and a V2 model is told its sub-agents may spawn their own), whose bound is the thread cap:
+    // max_concurrent_threads_per_session is the most sub-agents at once, the root not counted (0.172 tells a V2 model
+    // N + 1 slots "including you"). Off, or no setting: none, and the policy offers none of the tools, as the headless
+    // harness's config (run-adapters-codex config.ts) sets it; Codex then tells no V2 model (luna, sol) it can spawn any.
     "[agents]",
-    "enabled = false",
-    "max_depth = 0",
+    ...(opts.subagents?.enabled
+      ? ["enabled = true", `max_depth = ${opts.subagents.maxDepth}`, `max_concurrent_threads_per_session = ${opts.subagents.maxThreads}`]
+      : ["enabled = false", "max_depth = 0"]),
     "",
     "[model_providers.agentrun]",
     'name = "AgentRun model proxy"',
@@ -515,7 +667,9 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     "supports_websockets = false",
     "",
     `[projects.${toml(BOX_CWD)}]`,
-    'trust_level = "trusted"',
+    // A trusted folder's .codex/config.toml loads over this file (its project_doc_max_bytes among its keys): an open
+    // pane's folder is untrusted, which loads none, and leaves the approval and sandbox set above as they are.
+    `trust_level = ${opts.openEgress ? '"untrusted"' : '"trusted"'}`,
     "",
     // Streamable HTTP, its bearer token read from the environment app-server is started with (bearer_token_env_var).
     // The agent's own servers the pane serves, each under its name, on the same token.
@@ -546,6 +700,96 @@ export function offeredToolNames(body: unknown): string[] {
  *  (an interactive client's choice of a provider's tier, which prices a request apart from the run's price: the request
  *  goes at the default tier its price is for). */
 const CLIENT_DROPPED = ["service_tier"];
+
+/** The pane's own policy for the tools a request offers: Codex's, keeping the collaboration tools of a code-mode request
+ *  only when the session's sub-agents are on (codexPolicy's `collaboration`). */
+export function codexPanePolicy(codexPolicy: typeof CodexPolicy, model: { readonly model: string; readonly plan?: boolean }, subagents?: SubagentPolicy): (tools: readonly string[]) => ProviderPolicy {
+  const collaboration = subagents?.enabled === true;
+  return (tools) => codexPolicy({ model: model.model, tools: [...tools], ...(model.plan ? { plan: true } : {}), ...(collaboration ? { collaboration } : {}) });
+}
+
+/** The words a request refused for its sub-agent's depth starts with: what the pane shows for that sub-agent's turn. */
+export const SUBAGENT_DEPTH_REFUSED = "sub-agent depth limit reached";
+
+/** A session's sub-agent tree as Codex's requests say it (0.172: `thread-id` names the thread that sends one, a spawned
+ *  thread's also names its parent, `x-codex-parent-thread-id`, and every sub-agent's carries `x-openai-subagent`), each
+ *  thread's depth and root kept from its first request, a root thread's depth 0 and its root itself. A request of a thread deeper than `maxDepth` is refused
+ *  before it is sent, so no turn of a sub-agent past the setting's depth runs, whatever Codex lets a model spawn (a V2
+ *  model's spawns ignore Codex's own max_depth). A sub-agent whose parent this session never saw, or that names no
+ *  thread, counts as too deep: the check fails closed. One exception: a review (`x-openai-subagent: review`, /review and
+ *  `codex review`) whose parent this session never saw. A review is often a fresh pane's first action, or the first
+ *  after a runner restart, before its root thread has sent anything. It is placed at `maxDepth`, so it runs but
+ *  anything it spawns is refused. Its root, when it speaks later, is a root as any other. */
+export function subagentDepthGuard(maxDepth: number): { admit(context: ProxyRequestContext | undefined): { readonly depth: number; readonly root?: string } } {
+  const depths = new Map<string, number>();
+  const roots = new Map<string, string>();
+  const one = (context: ProxyRequestContext | undefined, name: string) => {
+    const value = context?.headers?.[name];
+    return typeof value === "string" && value !== "" ? value : undefined;
+  };
+  return {
+    admit(context) {
+      const thread = one(context, "thread-id");
+      const parent = one(context, "x-codex-parent-thread-id");
+      const kind = one(context, "x-openai-subagent");
+      const known = thread === undefined ? undefined : depths.get(thread);
+      const above = parent === undefined ? undefined : depths.get(parent);
+      const depth = known ?? (parent !== undefined ? (above !== undefined ? above + 1 : kind === "review" ? maxDepth : Infinity) : kind !== undefined ? Infinity : 0);
+      if (thread !== undefined && known === undefined) {
+        depths.set(thread, depth);
+        const root = depth === 0 ? thread : parent === undefined ? undefined : roots.get(parent);
+        if (root !== undefined) roots.set(thread, root);
+      }
+      if (depth > maxDepth) {
+        throw new ProxyRefusal(403, Number.isFinite(depth)
+          ? `${SUBAGENT_DEPTH_REFUSED}: this sub-agent is at depth ${depth}, and this run's sub-agents go ${maxDepth} deep at most`
+          : `${SUBAGENT_DEPTH_REFUSED}: this sub-agent's parent thread is not one this session started, so its depth is not known`);
+      }
+      const root = thread === undefined ? undefined : roots.get(thread);
+      return { depth, ...(root !== undefined ? { root } : {}) };
+    },
+  };
+}
+
+/** `policy`, each request's thread first admitted by `depth` (subagentDepthGuard), and a sub-agent's request sent at the
+ *  run's effort (`effort`, else its own root thread's as that root last sent it): a spawn's reasoning_effort override never
+ *  reaches the provider, as its model override never does (codexPolicy sets the session's model). A review with neither
+ *  effort known (a fresh pane's first /review) keeps its own. The host's own side request (ProxyRequestContext.host) is
+ *  no thread's. */
+function depthChecked(policy: ProviderPolicy, depth: ReturnType<typeof subagentDepthGuard>, effort: string | undefined, rootEfforts: Map<string, string>): ProviderPolicy {
+  return {
+    ...policy,
+    apply: (body, route, context) => {
+      if (context?.host !== undefined || body === null || typeof body !== "object" || Array.isArray(body)) return policy.apply(body, route, context);
+      const sent = body as Record<string, unknown>;
+      const reasoning = sent.reasoning !== null && typeof sent.reasoning === "object" && !Array.isArray(sent.reasoning) ? (sent.reasoning as Record<string, unknown>) : undefined;
+      const { depth: at, root } = depth.admit(context);
+      if (at === 0) {
+        if (root !== undefined && typeof reasoning?.effort === "string") rootEfforts.set(root, reasoning.effort);
+        return policy.apply(body, route, context);
+      }
+      const runs = effort ?? (root === undefined ? undefined : rootEfforts.get(root));
+      if (runs === undefined && (reasoning === undefined || context?.headers?.["x-openai-subagent"] === "review")) return policy.apply(body, route, context);
+      const { effort: _asked, ...rest } = reasoning ?? {};
+      return policy.apply({ ...sent, reasoning: runs === undefined ? rest : { ...rest, effort: runs } }, route, context);
+    },
+  };
+}
+
+/** What a session's options make of its Codex: the policy maker its proxy admits each request's tools by (the caller's,
+ *  else codexPanePolicy), and its config.toml once the proxy is up (sessionConfig). The session's sub-agents setting
+ *  reaches both here. */
+export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort" | "instructions" | "openEgress" | "mcp" | "subagents" | "policy">, codexPolicy: typeof CodexPolicy): { readonly policy: (tools: readonly string[]) => ProviderPolicy; config(proxyUrl: string, keyEnv: string): string } {
+  // With sub-agents on, one tree for the session: every request's thread is checked against the setting's depth.
+  const depth = opts.subagents?.enabled ? subagentDepthGuard(opts.subagents.maxDepth) : undefined;
+  // Each root thread's effort as it last sent it, by the root's thread id: the TUI may run two roots at two efforts.
+  const rootEfforts = new Map<string, string>();
+  const own = codexPanePolicy(codexPolicy, opts.model, opts.subagents);
+  return {
+    policy: opts.policy ?? (depth ? (tools) => depthChecked(own(tools), depth, opts.effort, rootEfforts) : own),
+    config: (proxyUrl, keyEnv) => sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.openEgress ? { openEgress: true } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }),
+  };
+}
 
 /** Codex's policy (the codex harness's), admitting the tools each request offers: one policy for the session's fixed
  *  parts, one per request for its tools. The client's own fields (CLIENT_DROPPED) are dropped first. */
@@ -693,7 +937,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
 
     // The run's model proxy: the pane's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
-    const make = opts.policy ?? ((tools: readonly string[]) => codex.codexPolicy({ model: opts.model.model, tools: [...tools], ...(opts.model.plan ? { plan: true } : {}) }));
+    const setup = codexPaneSetup(opts, codex.codexPolicy);
+    const make = setup.policy;
     const proxy = await startModelProxy(
       {
         policy: attachPolicy(make, (fields, error) => log?.(`codex-attach model: refused (${(error as Error).message}); the body's fields: ${fields.join(", ")}`)),
@@ -716,8 +961,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     // claim's), its threads (sessions/) as the caller left them.
     const home = opts.home;
     await mkdir(home, { recursive: true, mode: 0o700 });
-    const keyEnv = "AGENTRUN_SESSION_MODEL_KEY";
-    await writeFile(join(home, "config.toml"), sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl: proxy.url, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}) }), { mode: 0o600 });
+    const keyEnv = PANE_MODEL_KEY_ENV;
+    await writeFile(join(home, "config.toml"), setup.config(proxy.url, keyEnv), { mode: 0o600 });
     const environmentFile = join(home, "environments.toml");
     if (!opts.paneSlot) stops.push(() => rm(environmentFile, { force: true }));
     await writeFile(

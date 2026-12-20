@@ -78,7 +78,7 @@ const OPTIONAL_PEERS = {
 test("the SDK scan finds the providers' SDKs", () => {
 	// The built-in ones, so a scan that finds nothing fails here rather than passing the tests below on an empty list.
 	const names = all(scan()).map(({ name }) => name);
-	for (const name of ["e2b", "modal", "@boxd-sh/sdk", "ssh2", "disk"]) assert.ok(names.includes(name), `${name} is found: ${JSON.stringify(names)}`);
+	for (const name of ["e2b", "modal", "@boxd-sh/sdk", "ssh2", "disk", "wabt"]) assert.ok(names.includes(name), `${name} is found: ${JSON.stringify(names)}`);
 });
 
 test("a provider loads its SDK only through vendorSdk, never by an import of its own", () => {
@@ -172,10 +172,15 @@ test("with no SDK installed, each provider's create refuses naming its SDK and t
 	const manifest = JSON.parse(readFileSync(join(copy, "package.json"), "utf8"));
 	const pins = { ...manifest.peerDependencies, ...manifest.optionalDependencies };
 	const resolve = createRequire(join(copy, "package.json")).resolve;
-	for (const name of ["e2b", "modal", "@boxd-sh/sdk", "ssh2", "disk"]) assert.throws(() => resolve(name), { code: "MODULE_NOT_FOUND" }, `${name} does not resolve from the copy`);
+	for (const name of ["e2b", "modal", "@boxd-sh/sdk", "ssh2", "disk", "wabt"]) assert.throws(() => resolve(name), { code: "MODULE_NOT_FOUND" }, `${name} does not resolve from the copy`);
 	const words = (vendor, name) => `${vendor} needs the ${name} package: npm install ${name}@${pins[name]}`;
 	const KEY = "fake-test-key";
 	const cases = [
+		["WAT compilation", "wabt", async () => {
+			const { createSurface } = await load("surface/index.js");
+			const surface = createSurface({}, { kind: "embedded", os: "esp-idf", protocol: "0.3", groups: ["wasm"] });
+			await surface.call("wasm.run", { wat: "(module)" });
+		}],
 		["E2B", "e2b", async () => (await load("e2b.js")).create({ apiKey: KEY })],
 		["Modal", "modal", async () => (await load("modal.js")).create({ tokenId: KEY, tokenSecret: KEY, app: "agentrun" })],
 		["boxd", "@boxd-sh/sdk", async () => (await load("boxd.js")).create({ apiKey: KEY })],

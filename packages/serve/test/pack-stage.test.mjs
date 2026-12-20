@@ -250,5 +250,5 @@ test("the runner's bundle, bundled from the stage as the image bundles it: its r
   assert.equal(last.status, "completed", JSON.stringify((await api("GET", `/runs/${run.body.run_id}`)).body));
   const runChildren = [...seen].filter((line) => line.includes("run-child.js"));
   assert.ok(runChildren.length > 0, `the run's process was seen among the runner's children: ${[...seen].join(" | ")}`);
-  for (const line of runChildren) assert.ok(line.includes(`--import ${join(bundle, "secrets.js")} ${join(bundle, "run-child.js")}`), `the run's process started from the stage's runner bundle: ${line}`);
+  for (const line of runChildren) assert.ok(line.includes(`--import ${pathToFileURL(join(bundle, "secrets.js")).href} ${join(bundle, "run-child.js")}`), `the run's process started from the stage's runner bundle: ${line}`);
 });

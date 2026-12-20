@@ -1,0 +1,984 @@
+{
+  "context": {
+    "as_of": "2026-01-01T00:00:00Z",
+    "version": "gpu_room_v1",
+    "status": "draft",
+    "formula": "deadline_s = floor(min(available_rated_micros, cap_remaining, guard_remaining) / (sum of rated_micros_per_second over this run's open and starting resources, one per GPU, + other_runs_rated_micros_per_second)) - W; refuse_step when <= 0 at start",
+    "W_seconds": 50,
+    "rates": "exact decimal strings; divide exactly with rationals and floor once",
+    "freshness": "only a newer room_revision on the current complete cut within valid_until changes a running deadline, in either direction; unavailable, stale, older or equal never does; expiry interrupts and releases without minting a balance stop",
+    "rates_card": {
+      "H100": "2384",
+      "H200": "2772",
+      "B200": "4162",
+      "B300": "4994"
+    }
+  },
+  "cases": {
+    "h100_at_25c": {
+      "given": {
+        "cap_remaining_micros": null,
+        "guard_remaining_micros": null,
+        "W_seconds": 50
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 10,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 250000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 54,
+        "decision": "allow",
+        "deadline_at_offset_seconds": 54,
+        "note": "floor(250000/2384)=104, minus 50"
+      }
+    },
+    "b300_at_25c_refused": {
+      "given": {
+        "cap_remaining_micros": null,
+        "guard_remaining_micros": null,
+        "W_seconds": 50
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "B300",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 10,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 250000,
+        "rates": [
+          {
+            "class": "B300",
+            "rated_micros_per_second": "4994"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 0,
+        "decision": "refuse_step",
+        "note": "floor(250000/4994)=50, minus 50 = 0 <= 0"
+      }
+    },
+    "eight_b300_refused": {
+      "given": {
+        "cap_remaining_micros": null,
+        "guard_remaining_micros": null,
+        "W_seconds": 50
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "B300",
+            "provider": "daytona",
+            "state": "open"
+          },
+          {
+            "resource_id": "gpu-1",
+            "generation": 1,
+            "class": "B300",
+            "provider": "daytona",
+            "state": "open"
+          },
+          {
+            "resource_id": "gpu-2",
+            "generation": 1,
+            "class": "B300",
+            "provider": "daytona",
+            "state": "open"
+          },
+          {
+            "resource_id": "gpu-3",
+            "generation": 1,
+            "class": "B300",
+            "provider": "daytona",
+            "state": "open"
+          },
+          {
+            "resource_id": "gpu-4",
+            "generation": 1,
+            "class": "B300",
+            "provider": "daytona",
+            "state": "open"
+          },
+          {
+            "resource_id": "gpu-5",
+            "generation": 1,
+            "class": "B300",
+            "provider": "daytona",
+            "state": "open"
+          },
+          {
+            "resource_id": "gpu-6",
+            "generation": 1,
+            "class": "B300",
+            "provider": "daytona",
+            "state": "open"
+          },
+          {
+            "resource_id": "gpu-7",
+            "generation": 1,
+            "class": "B300",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 10,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 250000,
+        "rates": [
+          {
+            "class": "B300",
+            "rated_micros_per_second": "4994"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": -44,
+        "decision": "refuse_step"
+      }
+    },
+    "two_h100_one_resource_each": {
+      "given": {
+        "cap_remaining_micros": null,
+        "guard_remaining_micros": null,
+        "W_seconds": 50
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "open"
+          },
+          {
+            "resource_id": "gpu-1",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 10,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 1000000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 159,
+        "decision": "allow",
+        "deadline_at_offset_seconds": 159
+      }
+    },
+    "own_h100_alone": {
+      "given": {
+        "cap_remaining_micros": null,
+        "guard_remaining_micros": null,
+        "W_seconds": 50
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 10,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 1000000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 369,
+        "decision": "allow",
+        "deadline_at_offset_seconds": 369
+      }
+    },
+    "other_runs_share_the_room": {
+      "given": {
+        "cap_remaining_micros": null,
+        "guard_remaining_micros": null,
+        "W_seconds": 50
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 10,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 1000000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "2384"
+      },
+      "expect": {
+        "deadline_seconds": 159,
+        "decision": "allow",
+        "deadline_at_offset_seconds": 159
+      }
+    },
+    "cap_room_below_cash": {
+      "given": {
+        "cap_remaining_micros": 500000,
+        "guard_remaining_micros": null,
+        "W_seconds": 50
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 10,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 1000000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 159,
+        "decision": "allow",
+        "deadline_at_offset_seconds": 159
+      }
+    },
+    "guard_room_below_cash_and_cap": {
+      "given": {
+        "cap_remaining_micros": 800000,
+        "guard_remaining_micros": 300000,
+        "W_seconds": 50
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 10,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 1000000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 75,
+        "decision": "allow",
+        "deadline_at_offset_seconds": 75
+      }
+    },
+    "starting_b300_beside_open_h100": {
+      "given": {
+        "cap_remaining_micros": null,
+        "guard_remaining_micros": null,
+        "W_seconds": 50
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "open"
+          },
+          {
+            "resource_id": "gpu-1",
+            "generation": 1,
+            "class": "B300",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 10,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 1000000,
+        "rates": [
+          {
+            "class": "B300",
+            "rated_micros_per_second": "4994"
+          },
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 85,
+        "decision": "allow",
+        "deadline_at_offset_seconds": 85,
+        "note": "the candidate counts as starting, both deadlines use the sum"
+      }
+    },
+    "exact_submicro_rate": {
+      "given": {
+        "cap_remaining_micros": null,
+        "guard_remaining_micros": null,
+        "W_seconds": 50
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "X1",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 10,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 250372,
+        "rates": [
+          {
+            "class": "X1",
+            "rated_micros_per_second": "2384.5"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 54,
+        "decision": "allow",
+        "deadline_at_offset_seconds": 54,
+        "note": "250372/2384.5 = 104.9998 -> 104 -> 54; a rate rounded to 2384 would wrongly give 55"
+      }
+    },
+    "older_revision_never_moves": {
+      "given": {
+        "persisted": {
+          "room_revision": 10,
+          "usage_sequence": 7,
+          "deadline_seconds": 369
+        },
+        "cut_complete": true
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 8,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "open"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 9,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 2000000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 369,
+        "changed": false
+      }
+    },
+    "equal_revision_never_moves": {
+      "given": {
+        "persisted": {
+          "room_revision": 10,
+          "usage_sequence": 7,
+          "deadline_seconds": 369
+        },
+        "cut_complete": true
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 8,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "open"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 10,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 2000000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 369,
+        "changed": false
+      }
+    },
+    "newer_revision_incomplete_cut_never_moves": {
+      "given": {
+        "persisted": {
+          "room_revision": 10,
+          "usage_sequence": 7,
+          "deadline_seconds": 369
+        },
+        "cut_complete": false
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 8,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "open"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 11,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 2000000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 369,
+        "changed": false
+      }
+    },
+    "funding_extends_on_newer_complete": {
+      "given": {
+        "persisted": {
+          "room_revision": 10,
+          "usage_sequence": 7,
+          "deadline_seconds": 369
+        },
+        "cut_complete": true
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 8,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "open"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 11,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 2000000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 788,
+        "changed": true
+      }
+    },
+    "spend_tightens_on_newer_complete": {
+      "given": {
+        "persisted": {
+          "room_revision": 10,
+          "usage_sequence": 7,
+          "deadline_seconds": 369
+        },
+        "cut_complete": true
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 8,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "open"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 11,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 500000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 159,
+        "changed": true
+      }
+    },
+    "tightened_to_zero_interrupts": {
+      "given": {
+        "persisted": {
+          "room_revision": 10,
+          "usage_sequence": 7,
+          "deadline_seconds": 369
+        },
+        "cut_complete": true
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 8,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "open"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 11,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 100000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": -9,
+        "changed": true,
+        "action": "interrupt_and_release_now, no balance stop"
+      }
+    },
+    "unavailable_keeps_running_deadline": {
+      "given": {
+        "persisted": {
+          "room_revision": 10,
+          "usage_sequence": 7,
+          "deadline_seconds": 369
+        },
+        "cut_complete": true
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 8,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "open"
+          }
+        ]
+      },
+      "reading": {
+        "status": "unavailable"
+      },
+      "expect": {
+        "deadline_seconds": 369,
+        "changed": false
+      }
+    },
+    "unavailable_without_deadline_refuses_start": {
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "unavailable"
+      },
+      "expect": {
+        "decision": "refuse_step"
+      }
+    },
+    "unpriced_class_refuses_start": {
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 7,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "MI300X",
+            "provider": "daytona",
+            "state": "starting"
+          }
+        ]
+      },
+      "reading": {
+        "status": "unpriced",
+        "classes": [
+          "MI300X"
+        ]
+      },
+      "expect": {
+        "decision": "refuse_step"
+      }
+    },
+    "stale_valid_until_never_extends": {
+      "given": {
+        "persisted": {
+          "room_revision": 10,
+          "usage_sequence": 7,
+          "deadline_seconds": 369
+        },
+        "now": "2026-01-01T00:00:20Z"
+      },
+      "request": {
+        "host_scope": {
+          "source": "example",
+          "kind": "session",
+          "id": "0194aaaa-0000-7000-8000-000000000001",
+          "version": "1"
+        },
+        "run_id": "019413e8-7f00-7000-8000-000000000042",
+        "turn_id": "turn-01",
+        "claim_epoch": 3,
+        "usage_sequence": 8,
+        "resources": [
+          {
+            "resource_id": "gpu-0",
+            "generation": 1,
+            "class": "H100",
+            "provider": "daytona",
+            "state": "open"
+          }
+        ]
+      },
+      "reading": {
+        "status": "ok",
+        "room_revision": 11,
+        "valid_until": "2026-01-01T00:00:15Z",
+        "available_rated_micros": 2000000,
+        "rates": [
+          {
+            "class": "H100",
+            "rated_micros_per_second": "2384"
+          }
+        ],
+        "other_runs_rated_micros_per_second": "0"
+      },
+      "expect": {
+        "deadline_seconds": 369,
+        "changed": false
+      }
+    }
+  }
+}

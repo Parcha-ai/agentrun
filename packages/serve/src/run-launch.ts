@@ -1,8 +1,10 @@
+import { turnRatesOf, type TurnRates } from "./turn-rates.js";
 import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
 import { nativeOf } from "./native/binding.js";
 import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./learning-setting.js";
+import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 // The server writes the launch record as one JSON body when it inserts the run. At claim time the runner reads it
 // to build the run spec with its input, placement, effort and spend cap.
 //
@@ -11,7 +13,6 @@ import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./le
 // that trigger's own with owner false, so a forged or lost origin never reads as the person's or the owner's.
 import type { HeldNetwork } from "./computer-network.js";
 import { HOLD_MINUTES, NO_AGENT } from "./computer-held.js";
-import { ATTACH_CLIS, type AttachCli } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
@@ -27,6 +28,7 @@ import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
+import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
 
 /** What a run is launched with: everything its runner needs to build the run's spec at its claim, nothing derived later.
  *  The server writes it once at start; the runner reads it at each claim (its claim rebuilds the run from the store, this
@@ -61,6 +63,7 @@ export interface RunLaunch {
   readonly features?: RunFeatures;
   readonly heldUsageDigest?: string;
   readonly hostScope?: HostScope;
+  readonly turnRates?: TurnRates;
   readonly initialTurnId?: string;
   readonly mediaProgram?: MediaLaunch;
   readonly sdk?: SdkBinding & {instructions: string; model?: string; workflow_tools?: SdkWorkflowTool[]; workflow_adapters?: SdkWorkflowAdapter[]};
@@ -96,6 +99,13 @@ export interface RunLaunch {
    *  hook gives (RunCreate `github`, runner/operator-github.ts). Kept for the run: every turn and claim of it reads it.
    *  Absent: no command is handed one. */
   readonly github?: "operator";
+  /** Whether the run's harness may start sub-agents, and how many (RunCreate `subagents`, subagents-setting.ts): each field
+   *  it gives over its revision's and the server's default, resolved at each claim. Absent: the revision's, else the
+   *  server's. */
+  readonly subagents?: SubagentsSetting;
+  /** The server's sub-agents default when the run started (subagents-setting.ts serverSubagents): what a claim resolves the
+   *  run's and its revision's setting over, so a runner configured apart from the server follows the server's word. */
+  readonly subagentsDefault?: SubagentsSetting;
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
@@ -117,6 +127,15 @@ export interface RunLaunch {
   /** The operator set AGENTRUN_BOX_ALLOW (box-settings.ts boxAllowSetIn): `boxAllow` is theirs, not the default. A
    *  browser is held to an operator's list and runs open under the default. Absent: the default. */
   readonly boxAllowSet?: true;
+  /** "open": its start's `egress` (RunCreate, a server token's alone: run-egress.ts), so its computer reaches the public
+   *  internet in place of `boxAllow` where its provider makes an open network (computer-deps.ts networkOf). Kept for the
+   *  run: every claim and turn of it reads it. Absent: `boxAllow`, as ever. */
+  readonly egress?: RunEgress;
+  /** An `egress` kept on the launch that this server does not read (a later server's value, or a damaged field:
+   *  run-egress.ts egressUnread), as it was kept. Never read as `egress`, nor as none: written back as it is (launchBody),
+   *  so a run made from this one (an audit's shadow, a replay) keeps it, and its claim refuses it as this one's does,
+   *  never widening a value narrower than the list to the list. */
+  readonly unreadEgress?: Json | null;
   /** The effective network of this held attempt at launch. Older launches have no snapshot. */
   readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
@@ -194,8 +213,8 @@ export interface RunLaunch {
   readonly browserSends?: BrowserSendLimits;
   /** EXPERIMENTAL (runner/pane-loop.ts): the run is a person's own session of this CLI, its agent loop on the runner and
    *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
-   *  attaching wakes it. */
-  readonly pane?: AttachCli;
+   *  attaching wakes it. Saved runs keep their CLI name even after the runner stops supporting it. */
+  readonly pane?: string;
   /** EXPERIMENTAL (pane-names.ts): the pane's name, as its start's `pane_name` gave it. Absent: its start named none (the
    *  store names it, Runs.create `pane`). Kept as `pane_name`. */
   readonly paneName?: string;
@@ -329,6 +348,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.features ? { features: launch.features } : {}),
     ...(launch.heldUsageDigest ? { held_usage_digest: launch.heldUsageDigest } : {}),
     ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
+    ...(launch.turnRates && { turn_rates: launch.turnRates }),
     ...(launch.hostScope ? { host_scope: launch.hostScope } : {}),
     ...(launch.mediaProgram ? { media_program: launch.mediaProgram } : {}),
     ...(launch.sdk ? {sdk:launch.sdk as unknown as Json}:{}),
@@ -347,6 +367,8 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.raises ? { raises: launch.raises } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
     ...(launch.github ? { github: launch.github } : {}),
+    ...(launch.subagents ? { subagents: launch.subagents } : {}),
+    ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
@@ -356,6 +378,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.boxAllow !== undefined ? { box_allow: launch.boxAllow } : {}),
     ...(launch.heldNetwork ? { held_network: launch.heldNetwork } : {}),
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
+    ...(launch.egress ? { egress: launch.egress } : launch.unreadEgress !== undefined ? { egress: launch.unreadEgress } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
     ...(launch.sourceProject ? { source_project: launch.sourceProject } : {}),
@@ -425,6 +448,7 @@ function panePin(value: unknown): value is McpPin {
 export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (!isObject(stored)) return undefined;
   const hostScope = hostScopeOf(stored.host_scope);
+  const turnRates = turnRatesOf(stored.turn_rates);
   if (stored.host_scope !== undefined && !hostScope) return undefined;
   const features = stored.features;
   if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
@@ -449,11 +473,13 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (toolSettings === null) return undefined;
   const browserSends = readBrowserSends(stored.browser_sends);
   if (browserSends === null) return undefined;
-  const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
+  const pane = stored.pane;
+  if (pane !== undefined && (typeof pane !== "string" || !pane)) return undefined;
   const paneMcpPin = stored.pane_mcp_pin;
   if (paneMcpPin !== undefined && (!pane || !panePin(paneMcpPin))) return undefined;
   return {
     input: stored.input,
+    ...(turnRates && { turnRates }),
     ...(hostScope ? { hostScope } : {}),
     ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
     ...(features ? { features } : {}),
@@ -473,6 +499,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.raises === "never" ? { raises: "never" as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
+    ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
+    ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(isObject(stored.plane) ? { plane: stored.plane as Plane } : {}),
     ...(Array.isArray(stored.default_tools) && stored.default_tools.length && stored.default_tools.every((tool) => typeof tool === "string") ? { defaultTools: stored.default_tools as string[] } : {}),
@@ -482,6 +510,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(boxAllow !== undefined ? { boxAllow } : {}),
     ...(network === "allow" || network === "open" || network === "none" || network === "vendor" ? { heldNetwork: network } : {}),
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
+    ...(runEgressOf(stored.egress) ? { egress: RUN_EGRESS_OPEN } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
     ...(sourceProject ? { sourceProject } : {}),

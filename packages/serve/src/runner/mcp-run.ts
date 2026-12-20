@@ -31,7 +31,8 @@ import { mcpGateway, type McpGatewayOptions } from "../mcp-gateway.js";
 import { runnerWait } from "../fetch-budget.js";
 import { falBills, meterNamed, publicMedia, publicMediaUpload } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
-import { fetchOptions, jevWebOf } from "../web-run.js";
+import { hostedJev } from "../jev-operator.js";
+import { fetchOptions, hostedGuard, jevWebOf } from "../web-run.js";
 import { fakeSaveOptions, type WebFake } from "../web-fake.js";
 import type { SaveSlots } from "../web-save.js";
 import { dialAt, mcpServerAt, type OAuthNetwork, publicMcpServerAt, systemNetwork } from "../mcp-oauth.js";
@@ -80,6 +81,7 @@ export interface McpForClaimOptions {
   readonly sealKey: Buffer;
   /** The run's granted tools, by catalog name (`mcp:<server>/<tool>` among them), as its revision grants them. */
   readonly grants: readonly string[];
+  readonly falEvidence?: Omit<NonNullable<McpGatewayOptions["falEvidence"]>, "generation">;
   readonly paneMcpPin?: McpClaimOptions["paneMcpPin"];
   /** The loop's Harness for this pass (AdapterRun.harness): a call's records (not metered) go on the run's root through it. */
   readonly harness: Pick<Harness, "commit">;
@@ -137,14 +139,17 @@ export interface McpForClaimOptions {
  *  whether a limit admits its launch's spend (a cap figure, or a turn guard: turn_budget_v1, which always has one), so an
  *  unpriced job is held at its real ceiling in that limit's room, and where a job's input media are read from: the run's eval web fake (`web`, as its
  *  builder read the run's fakes, once), else the builder's `env`, in web_save's slots. */
-export function claimMetering(deps: { readonly data?: string; readonly env: NodeJS.ProcessEnv; readonly saveSlots?: SaveSlots; readonly mcpTools?: McpToolsFor },
-  web: WebFake | undefined, launch: Pick<RunLaunch, "features" | "hostScope" | "maxCostUsd">):
+export function claimMetering(deps: { readonly store?: Pick<Store, "runs" | "settings" | "commands">; readonly data?: string; readonly env: NodeJS.ProcessEnv; readonly saveSlots?: SaveSlots; readonly mcpTools?: McpToolsFor },
+  web: WebFake | undefined, launch: Pick<RunLaunch, "features" | "hostScope" | "maxCostUsd" | "turnRates">):
   Pick<McpForClaimOptions, "capped" | "media" | "data" | "protectedMcp"> {
   const protectedMcp: McpToolsFor = async (claim, turnId) => {
     const tools = await deps.mcpTools?.(claim, turnId);
     if (!tools || !turnId || tools.key.turn_id !== turnId || tools.version !== 1 || !launch.hostScope || !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)
         || tools.key.run_id !== claim.runId || tools.key.claim_epoch !== claim.epoch) return null;
-    return tools;
+    if (!launch.features?.turn_budget_v1) return tools;
+    if (!deps.store) throw new Error("Missing turn ledger.");
+    const { protectedLedger } = await import("./runner-ledger.js");
+    return { ...tools, runner: protectedLedger(deps.store, claim, launch) };
   };
   return { data: deps.data, capped: launch.maxCostUsd !== undefined || launch.features?.turn_budget_v1 === true, ...(launch.features?.tool_admission_v1 ? { protectedMcp } : {}),
     media: { env: deps.env, ...(web ? { web } : {}), ...(deps.saveSlots ? { slots: deps.saveSlots } : {}) } };
@@ -226,6 +231,9 @@ async function resultGuardForClaim(options: McpForClaimOptions): Promise<McpGate
   const run = await options.store.runs.get(runId);
   if (run?.epoch !== options.claim.epoch) throw new Fenced(runId, options.claim.epoch);
   const { agentId, labels } = run;
+  if (hostedJev(env)) {
+    return { runId, agentId, labels, mode, check, decider: hostedGuard(env), log: line => errLine(line, "info", runId) };
+  }
   let judgeEnv = env;
   if (env[JEV_KEY_ENV] === undefined && !webJevOff(env)) {
     const saved = await getSealedKey(options.store, options.sealKey, JEV_KEY_ENV).catch(() => undefined);
@@ -310,6 +318,9 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
     const strictAtClaim = new Set<string>();
     for (const [server, pinned] of Object.entries(pin)) if (await strictNow(pinned.url, server)) strictAtClaim.add(server);
     gateway = mcpGateway({
+      ...(options.falEvidence && step.generation && !options.protectedMcp && {
+        falEvidence: { ...options.falEvidence, generation: step.generation },
+      }),
       ...(options.protectedMcp ? {
         mcpTools,
         approved: async (id: string) => {

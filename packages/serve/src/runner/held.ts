@@ -161,6 +161,10 @@ export interface Held {
    *  none; throws, in words, where the launch does not open under the runner's seal key. Asked again for each message's
    *  key (ClaimModelKey.fresh). */
   runModelKey(): Promise<RunModelKey | undefined>;
+  /** The run's own 1Password service account token, opened from the claim's run's launch (claim-secrets.ts
+   *  openRunOnePassword) and held in the runner's redactor for the run: none where it holds none; throws, in words, where
+   *  the launch does not open under the runner's seal key. */
+  runOnePassword(): Promise<string | undefined>;
   /** Whether the server has a gateway and holds no key for it (claim-secrets.ts serverKeyless): a boolean, never a key. */
   serverKeyless(): Promise<boolean>;
   /** The zone the claim's run's day is told in (environment.ts runZone): its trigger's, read by the runner from the
@@ -239,10 +243,24 @@ export interface Held {
 export type HeldEmailSend = { readonly call_id: string; readonly to: readonly string[]; readonly cc: readonly string[]; readonly subject: string; readonly text: string; readonly in_reply_to: string | null };
 
 /** What a run's process hands its runner for the end-of-run step: EndOfRunTurn's input, its keptOf asked over the
- *  channel (so answered later). */
-export type HeldEndOfRunInput = Omit<Parameters<EndOfRunTurn>[0], "keptOf"> & { readonly keptOf?: (round: number) => Promise<EndOfRunKept | undefined> };
+ *  channel (so answered later), and `openHolds`, what the paid steps of the process's own ledger hold open now
+ *  (setProcessHolds), asked over the channel too: a browser session's reserve is held there alone, never on the runner's
+ *  ledger, and its learning room under the turn's guard counts it (learning-end.ts guardRoomOf). */
+export type HeldEndOfRunInput = Omit<Parameters<EndOfRunTurn>[0], "keptOf"> & { readonly keptOf?: (round: number) => Promise<EndOfRunKept | undefined>; readonly openHolds?: () => Promise<ProcessHolds | null> };
+
+/** What a run's process's ledger holds open (setProcessHolds): `heldUsd`, all of it as its cap reads it, its computers'
+ *  stretches with the rest (learning-end.ts processRoomReads). Handed over the run's channel at its end step, never stored. */
+export type ProcessHolds = { readonly heldUsd: number };
 
 let current: Held | undefined;
+let processHolds: (() => ProcessHolds | null) | undefined;
+
+/** Sets what the paid steps of this process's run ledger hold open (adapter-loop.ts RunLedger, as its cap reads them):
+ *  the loop that builds that ledger, in a run's own process. Unset, the process's holds can't be read: its learning
+ *  under the turn's guard gets no room (learning-end.ts processRoomReads). */
+export function setProcessHolds(read: () => ProcessHolds | null): void {
+  processHolds = read;
+}
 
 /** Sets this process's runner seam: run-child.ts, once, before the run's loop starts. */
 export function setHeld(held: Held): void {
@@ -273,7 +291,7 @@ export function heldSignInReads(): { peek(agentId: string, resolution: string): 
 /** A learning run's end-of-run step in a run's own process (learning-end.ts learningEndOfRun): its runner's
  *  (Held.endOfRun), whatever deps the process would have built it with. */
 export function heldEndOfRun(): EndOfRunTurn {
-  return async ({ keptOf, ...input }) => heldOrThrow("a run's end-of-run step").endOfRun({ ...input, ...(keptOf ? { keptOf: async (round: number) => keptOf(round) } : {}) });
+  return async ({ keptOf, ...input }) => heldOrThrow("a run's end-of-run step").endOfRun({ ...input, ...(keptOf ? { keptOf: async (round: number) => keptOf(round) } : {}), openHolds: async () => (processHolds ? processHolds() : null) });
 }
 
 /** A runner's install of a harness, as a run's process asks it (AdapterSpecDeps.installForClaim): the harness's name

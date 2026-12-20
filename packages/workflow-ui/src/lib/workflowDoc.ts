@@ -116,6 +116,7 @@ export const PROVIDERS = ["jev", "parallel", "openrouter"] as const;
 export type Question = { id: string; type: "choice" | "noul" | "score"; text: string; options?: string[] };
 /** What the graph and the drawer show of a node beside its kind and label. */
 export type NodeMeta = {
+  condition?: string;
   decision: boolean;
   provider?: string;
   model?: string;
@@ -141,6 +142,30 @@ function questionsOf(schema: unknown): Question[] {
   });
 }
 
+function conditionText(rule: unknown, words: typeof workflowLabels): string {
+  if (!isObj(rule)) return "";
+  const field = typeof rule.path === "string" ? rule.path : "";
+  const n = typeof rule.n === "number" ? rule.n : "";
+  switch (rule.predicate) {
+    case "field_true": return format(words.stopTrue, { field });
+    case "field_equals": return `${field} = ${JSON.stringify(rule.value)}`;
+    case "in": return format(words.stopIn, { field, values: JSON.stringify(rule.values) });
+    case "count_gte": return format(words.stopCount, { field, n });
+    case "gte": return `${field} ≥ ${n}`;
+    case "lt": return `${field} < ${n}`;
+    case "empty": return format(words.stopEmpty, { field });
+    case "no_new_items": return format(words.stopNew, { field: String(rule.key) });
+    case "field_type": {
+      const key = `condition_${rule.type}`;
+      return Object.hasOwn(words, key) ? format(words.stopType, { field, type: words[key as keyof typeof words] }) : "";
+    }
+    case "quote_missing": return format(words.stopMissing, { field });
+    case "not": return format(words.stopNot, { condition: conditionText(rule.of, words) });
+    case "ask": return typeof rule.instructions === "string" ? rule.instructions : "";
+    default: return "";
+  }
+}
+
 /** A node's meta from the graph node when it carries it (the engine adds provider, model, questions, images), else from
  *  the workflow JSON at its path. */
 export function nodeMeta(workflow: unknown, path: string, graphNode?: Record<string, unknown>, words = workflowLabels): NodeMeta {
@@ -148,10 +173,12 @@ export function nodeMeta(workflow: unknown, path: string, graphNode?: Record<str
   if (!isObj(n)) return { decision: false };
   const kind = n.node;
   const g = graphNode ?? {};
+  const when = kind === "escalate" ? conditionText(n.when, words) : "";
+  const condition = when ? { condition: format(words.stopWhen, { condition: when }) } : {};
   const byValue = kind === "route" && typeof n.valuePath === "string";
   // A loop or an escalate whose predicate is `ask` decides too: the graph node says so by carrying its questions.
   const decision = (typeof kind === "string" && DECISION_KINDS.has(kind) && !byValue) || Array.isArray(g.questions);
-  if (!decision) return { decision: false, ...(kind === "call" && typeof n.tool === "string" ? { tool: n.tool } : {}) };
+  if (!decision) return { ...condition, decision: false, ...(kind === "call" && typeof n.tool === "string" ? { tool: n.tool } : {}) };
   const provider = typeof g.provider === "string" ? g.provider : typeof n.provider === "string" ? n.provider : "jev";
   const model = typeof g.model === "string" ? g.model : typeof n.model === "string" ? n.model : undefined;
   const schemas = isObj(workflow) && isObj(workflow.schemas) ? workflow.schemas : {};
@@ -163,7 +190,7 @@ export function nodeMeta(workflow: unknown, path: string, graphNode?: Record<str
   else if (kind === "route") questions = [{ id: "branch", type: "choice", text: typeof n.instructions === "string" ? n.instructions : "Which branch?", options: isObj(n.branches) ? Object.keys(n.branches) : [] }];
   const images = Array.isArray(g.images) ? (g.images as unknown[]).map(String) : isObj(n.images) ? Object.keys(n.images) : [];
   const unsure = isObj(n.unsure) && typeof n.unsure.branch === "string" && typeof n.unsure.gte === "number" ? { branch: n.unsure.branch, gte: n.unsure.gte } : undefined;
-  return { decision, provider, model, questions, ...(images.length ? { images } : {}), web: provider === "parallel", ...(unsure ? { unsure } : {}) };
+  return { ...condition, decision, provider, model, questions, ...(images.length ? { images } : {}), web: provider === "parallel", ...(unsure ? { unsure } : {}) };
 }
 
 export type Issue = { path: string; message: string; severity: "error" | "warning" };

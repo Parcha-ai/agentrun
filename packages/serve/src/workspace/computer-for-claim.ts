@@ -78,6 +78,7 @@ import { type Claim, Fenced, type Store } from "../store/store.js";
 import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, holdAgentComputer, liveHolderOf, prepareAgentComputerForget, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
 import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
 import type { AttachableComputer, AttachCaller, MountCheck, ReadBackOptions } from "./attach.js";
+import { type EmbeddedGrants, grantedDevice, grantsEmbedded } from "./embedded-grant.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { launchFields, launchResult } from "./claim-launch-result.js";
@@ -103,6 +104,7 @@ import type { Workspace } from "./workspace.js";
 import { BOX_ALLOW_ENV } from "../box-settings.js";
 import { ownerTag, ownedVolumes, type VolumeOwner } from "../volume-owner.js";
 import { initialRenewal, move, type RenewalEvent, superseded } from "./computer-renewal.js";
+import type { RunEgress } from "../run-egress.js";
 
 /** Whose claim a run's computer is made for: the run, the claim's epoch, the server whose run it is (its id, serverIdOf:
  *  a run id is a caller's, one run's within one server's store alone), and when the run's row was made (its started_at,
@@ -132,6 +134,9 @@ export interface ClaimLaunch extends ClaimIdentity {
   readonly boxAllow?: readonly string[] | "none";
   /** The operator set that (run-launch.ts boxAllowSet), not the default. */
   readonly boxAllowSet?: true;
+  /** "open": the run's start opened its computer's egress (run-launch.ts egress, a server token's alone). The spec takes
+   *  an open network in place of `boxAllow` where the provider makes one. */
+  readonly egress?: RunEgress;
   /** The runner this claim runs in: its name and its process's presence incarnation (runner/presence.ts). A park that
    *  keeps a computer only this runner can reach again (computer-kept.ts pinnedOf) names both on its row, so the claim
    *  rule gives the run back to this runner while it is there. Absent: nothing kept is pinned. */
@@ -144,6 +149,7 @@ export interface ClaimLaunch extends ClaimIdentity {
 export interface ComputerRun {
   readonly boxAllow?: readonly string[] | "none";
   readonly boxAllowSet?: true;
+  readonly egress?: RunEgress;
   readonly networks?: readonly ("none" | "open" | "allow")[];
   readonly maxLifetimeMs?: number;
 }
@@ -182,6 +188,7 @@ export type OpenComputerView = (args: {
 }) => Promise<{ readonly ok: true; readonly view: { close(why: ViewEnd): unknown } } | { readonly ok: false; readonly refused: "fenced" | "bad_tag" | "kind" | "failed"; readonly message: string }>;
 
 export interface ComputerForClaimDeps {
+  readonly embeddedGrant?: EmbeddedGrants;
   /** The server's folder mode: 1, a folder of this machine; 2, Archil. */
   readonly mode: 1 | 2;
   /** Whether this server serves its owner alone (serves-others.ts), read only when a claim's end could name the
@@ -531,13 +538,14 @@ export async function settingOf(launch: Pick<ClaimLaunch, "computer" | "revision
 /** The kind of the claim's computer `setting` when every tool it serves the run is set to deny (tool-gate.ts
  *  computerDenied): the revision's grants and tool settings (with the run's own denies over them) over the server's, as
  *  the run's gate reads them. `shell`: where
- *  the run's shell would be with it. A store with no settings, or settings that do not read, deny nothing. */
+ *  the run's shell would be with it. An embedded device requires a readable grant before acquisition. */
 async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: Pick<Store, "agents"> & { readonly settings?: Store["settings"] }, shell: ShellPlace): Promise<string | undefined> {
-  if (setting.kind === "none" || !store.settings || !launch.revisionId) return undefined;
+  const unavailable = setting.kind === "embedded" ? setting.kind : undefined;
+  if (setting.kind === "none" || !store.settings || !launch.revisionId) return unavailable;
   const revision = await store.agents.revision(launch.revisionId);
-  if (!revision || revision.kind !== "agentic") return undefined;
+  if (!revision || revision.kind !== "agentic") return unavailable;
   const server = await loadToolSettings({ settings: store.settings }).catch(() => undefined);
-  if (!server || server.unreadable) return undefined;
+  if (!server || server.unreadable) return unavailable;
   const toolSettings = withRunToolSettings((revision.body as { toolSettings?: unknown }).toolSettings, launch.toolSettings);
   return computerDenied({ kind: revision.kind, body: { ...(revision.body as object), ...(toolSettings !== undefined ? { toolSettings } : {}), computer: setting } }, shell, server);
 }
@@ -998,7 +1006,17 @@ export const pushRequestId = (claim: ClaimIdentity) => `${claimRequestId(claim)}
  *  reached (unreachable), or the vendor's own failure that reads as down (a 5xx, a connection refused or reset;
  *  provider-error-words.ts). Never a refused key, quota or capacity, a 4xx, a machine refused or gone, or an abort. */
 export function launchUnreached(error: ComputerError): boolean {
+  // A machine the try made and could not delete (left) was reached: another try would run beside it.
+  if (error.left === true) return false;
   return (error.code === "timeout" || error.code === "unreachable" || error.code === "vendor") && providerErrorClass(error) === "down";
+}
+
+/** Whether a create's failure `error` is its vendor's answer that the machine is gone or was refused: code gone, not_found
+ *  or stale, or refused with the status the vendor answered with. Never a refusal of the spec itself (ComputerError.spec)
+ *  or of this server's setup (serverLacks), which no new machine answers otherwise. */
+export function launchMachineGone(error: ComputerError): boolean {
+  if (error.spec === true || error.serverLacks !== undefined || error.left === true) return false;
+  return error.code === "gone" || error.code === "not_found" || error.code === "stale" || (error.code === "refused" && typeof error.status === "number");
 }
 
 /** Waits `ms`, or less once `signal` aborts. */
@@ -1042,6 +1060,13 @@ async function providerLaunch(
   // new one in place of a lost one is made from).
   let creating = spec;
   let healed = false;
+  // A create its vendor answered with a machine gone or refused (launchMachineGone) is tried once more on a new machine.
+  let machineRetried = false;
+  // The first stretch a failed try held on the run's ledger, being given back: the next try's hold waits for it, so a run
+  // with room for one stretch has that room again for the next try.
+  let givingBack: Promise<void> | undefined;
+  // The last try's failure: what a start stopped before its next try ends with, as a stop during a pause does.
+  let lastFailure: ComputerError | undefined;
   const { writes, entry, keptGone } = interval;
   // The launch's step marks (step-marks.ts) on the runner's log; the provider's own steps of its create as
   // computer.vendor.<step>, under the provider's registry id.
@@ -1054,6 +1079,22 @@ async function providerLaunch(
   let began = Date.now();
   const aborted = (): boolean => signal?.aborted === true;
   const budgetLeft = (): number => began + retry.totalMs - Date.now();
+  // Whether `work` settles (answered or refused) within `ms` and while the claim holds: false at once when either ends
+  // first; the work itself goes on.
+  const settlesInTime = (work: Promise<unknown>, ms: number): Promise<boolean> =>
+    aborted() || ms < 0
+      ? Promise.resolve(false)
+      : new Promise<boolean>((resolve) => {
+          const done = (answer: boolean): void => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", stopped);
+            resolve(answer);
+          };
+          const stopped = (): void => done(false);
+          const timer = setTimeout(() => done(false), ms);
+          signal?.addEventListener("abort", stopped, { once: true });
+          void work.then(() => done(true), () => done(true));
+        });
   // What a failed create left under the claim's labels, deleted: "nothing" only once the provider's listing answers and
   // every eligible computer it lists is deleted. A listing failure gives "kept", since a computer it could not list may
   // still be up. A delete that fails (a vendor busy with the sandbox's own state change answers 409 until it ends) is
@@ -1089,6 +1130,8 @@ async function providerLaunch(
       return "kept";
     }
   };
+  // The start's refusal in serve's words: a line it logs of the provider's words is cut of the provider's saved keys.
+  const refusal = (error: ComputerError): Error => createRefusal(error, claim.runId, entry, log, secrets);
   for (let times = 0; ; times++) {
     // A failed try's error, tried again where its provider was not reached, there are tries left, the claim still holds
     // and enough of the budget is left; else what the launch throws.
@@ -1106,8 +1149,43 @@ async function providerLaunch(
       return !aborted() && inBounds(0);
     };
     // Its first stretch held under the run's cap at what the create asks for, before anything is made: refused, nothing is.
+    // A later try's hold waits for the failed try's to be given back, so a run with room for one stretch has it again;
+    // that wait and the hold itself last only while a try could still begin with leastMs of the budget left (roomMs, read
+    // again once both are done) and while the claim holds. A give-back or a hold that answers later goes on unwaited (a
+    // hold then given back as it lands). A stop ends the start with the last try's refusal, as a stop during a pause
+    // does; too little time left ends it in serve's words. Either way no other computer is started.
     at = stepNow();
-    const ahead = await interval.meter?.before(entry, figuresOf(creating));
+    let ahead: Awaited<ReturnType<ComputeMeter["before"]>>;
+    // A stop while the hold is out ends the start with the last try's refusal (none for the first try's), as a stop during
+    // a pause does: the meter has let go what it held (compute-cost.ts teeMeter).
+    const stoppedHolding = (error: unknown): never => {
+      throw aborted() ? refusal(lastFailure ?? { code: "aborted", message: "the run was stopped before its computer started" }) : error;
+    };
+    if (times === 0) ahead = await interval.meter?.before(entry, figuresOf(creating), signal)?.catch(stoppedHolding);
+    else {
+      const roomMs = (): number => budgetLeft() - Math.max(1, retry.leastMs);
+      const endTry = (words: string): never => {
+        throw aborted() ? refusal(lastFailure ?? { code: "aborted", message: "the run was stopped before its computer started" }) : ownWords(words);
+      };
+      const back = givingBack;
+      givingBack = undefined;
+      if (back !== undefined && !(await settlesInTime(back, roomMs()))) endTry("the run's spend held for its computer's try that failed was not given back in time for another try within the start's budget, so no other computer was started");
+      // Given up with the claim, or once the start has no room left for it: the meter then lets go what it held.
+      const outOfTime = new AbortController();
+      const holding = interval.meter?.before(entry, figuresOf(creating), signal ? AbortSignal.any([signal, outOfTime.signal]) : outOfTime.signal);
+      if (holding !== undefined && !(await settlesInTime(holding, roomMs()))) {
+        // Given up, a meter that waits on another's ledger lets go of what it held (compute-cost.ts teeMeter); a hold that
+        // lands later is given back as it lands. Never waited for: a meter on one ledger may never answer at all.
+        outOfTime.abort(new Error("the start's budget left no room for this try's hold"));
+        void holding.then((hold) => hold?.drop(), () => undefined);
+        endTry("the run's spend for another try of its computer was not held in time within the start's budget, so no other computer was started");
+      }
+      ahead = await holding?.catch(stoppedHolding);
+      if (aborted() || roomMs() < 0) {
+        void ahead?.drop();
+        endTry("too little of the start's budget was left for another try of its computer once its spend was held, so no other computer was started");
+      }
+    }
     mark("computer.meter", at);
     // The claim is the request: a retry of this launch under the same epoch gets the computer it made, never a second. A
     // try after one whose provider was not reached is a request of its own (retryRequestId).
@@ -1118,24 +1196,42 @@ async function providerLaunch(
     const created = await byProvider(() => provider.create(creating, { ...(onProgress ? { onProgress } : {}), ...(times === 0 && interval.choice ? { choice: interval.choice } : {}), requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}) }));
     mark("computer.create", at, vendor);
     if (!created.ok) {
-      void ahead?.drop();
+      const back = ahead?.drop();
       // Cut by the budget, not the claim: a provider not reached in time.
       const error: ComputerError = created.error.code === "aborted" && budget?.aborted && !aborted() ? { code: "timeout", message: `${created.error.message}; the computer's start ran past its ${Math.round(retry.totalMs / 1000)} s budget` } : created.error;
+      givingBack = back;
+      lastFailure = error;
       if (await again(error, cleared)) continue;
       // A create from an image this server built and pinned whose image the vendor no longer holds: built again once from
       // its spec, then started from the new one (heal). Anything else is the create's own refusal.
-      if (heal && !healed && creating.image !== undefined) {
+      // Never past a machine the failed create could not delete (left): the rebuilt image's try would run beside it.
+      if (heal && !healed && creating.image !== undefined && error.left !== true) {
         const fresh = await heal(creating.image, signal);
-        // The rebuild's time is not the start's: the try from the new image has the launch's whole budget, and what the
-        // refused create left is cleared within it as a retry's is.
-        began = Date.now();
-        if (fresh !== undefined && !aborted() && (await cleared((wait) => budgetLeft() - wait - Math.max(1, retry.leastMs))) === "nothing") {
-          healed = true;
-          creating = { ...creating, image: fresh };
-          continue;
+        // Only a rebuilt image starts the budget over: the rebuild's time is not the start's, so the try from the new image
+        // has the launch's whole budget, and what the refused create left is cleared within it as a retry's is. With no
+        // new image, or a cleanup that kept something, the launch keeps the deadline its first create began under.
+        if (fresh !== undefined) {
+          const first = began;
+          began = Date.now();
+          if (!aborted() && (await cleared((wait) => budgetLeft() - wait - Math.max(1, retry.leastMs))) === "nothing") {
+            healed = true;
+            creating = { ...creating, image: fresh };
+            continue;
+          }
+          began = first;
         }
       }
-      throw createRefusal(error, claim.runId, entry, log);
+      // A machine its vendor said is gone or refused: one more try, a request of its own, once what the failed one left is
+      // cleared, under the same deadline as the first create (the budget read before the cleanup and again after it, so
+      // the try begins with at least leastMs left, and its create is cut where the budget ends). A refusal of the spec
+      // itself is never tried again (launchMachineGone).
+      const machineRoom = (wait: number): number => budgetLeft() - wait - Math.max(1, retry.leastMs);
+      if (!machineRetried && launchMachineGone(error) && !aborted() && machineRoom(0) >= 0 && (await cleared(machineRoom)) === "nothing" && !aborted() && machineRoom(0) >= 0) {
+        machineRetried = true;
+        log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1}, was answered that its machine is gone or refused (${error.code}); trying once more on a new one: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
+        continue;
+      }
+      throw refusal(error);
     }
     const ref = { id: created.value.id, name: created.value.name };
     // Its tripwire watched from here, before the connect: one that fails fast deletes it under the connect.
@@ -1155,6 +1251,7 @@ async function providerLaunch(
       if (released) await interval.meter?.stop(entry, ref.id);
       // A tripwire that failed is its refusal, never a provider not reached: no try again.
       if (refused) throw refused;
+      lastFailure = connected.error;
       if (await again(connected.error, async () => (released ? "nothing" : "kept"))) continue;
       throw failed(connected.error);
     }
@@ -1781,6 +1878,7 @@ export async function computerForClaim(
     return {
       ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }),
       ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
+      ...(launch.egress ? { egress: launch.egress } : {}),
       ...(networks ? { networks } : {}),
       ...(typeof maxLifetimeMs === "number" ? { maxLifetimeMs } : {}),
     };
@@ -1899,7 +1997,10 @@ export async function computerForClaim(
       const labels = labelsOfLaunch();
       // Its create through its connect is the provider's start, kept as its last start (provider-last-start.ts).
       const { ref, connected, ended, tripwire } = await noteStart((async () => {
-        const ahead = await meter?.before(entry.id, figuresOf(spec));
+        // A stop while the hold is out ends this start as a stopped create does; the meter has let go what it held.
+        const ahead = await meter?.before(entry.id, figuresOf(spec), deps.signal)?.catch((error: unknown) => {
+          throw deps.signal?.aborted ? createRefusal({ code: "aborted", message: "the run was stopped before its computer started" }, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys)) : error;
+        });
         const created = await byProvider(() => provider.create({ ...spec, labels, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}) }));
         if (!created.ok) {
           void ahead?.drop();
@@ -2381,9 +2482,16 @@ export async function computerForClaim(
   const owner = deps.noFolder && store.runs ? await store.runs.workspace(launch.runId) : null;
   if (owner === undefined) throw unavailable("The held computer's owner could not be read. No computer was started.");
   const labelsOfLaunch = () => ({ ...claimLabels(launch), ...(owner === null ? {} : { "agentrun.workspace": ownerTag(owner) }) });
-  // A run in a workspace never takes a paired computer, whatever its revision names (its save refuses one): an agent's
-  // run in its agent's workspace, and a held computer started in one (claimWorkspaceOf: the run's own workspace).
-  if (namesPaired(setting) && typeof (await claimWorkspaceOf(launch, store)) === "string") throw unavailable(scopedPairedWords(setting.provider));
+  if (setting && namesPaired(setting)) {
+    const workspace = await claimWorkspaceOf(launch, store);
+    // A held computer can have a workspace of its own. A grant requires the run and agent to share the owner.
+    const agentOwner = launch.agentId === undefined ? undefined : await store.agents.workspace(launch.agentId);
+    if ((typeof workspace === "string" || typeof agentOwner === "string" || (store.runs && workspace === undefined)) &&
+        (deps.noFolder || agentOwner !== workspace || !grantsEmbedded(deps.embeddedGrant, workspace, setting) ||
+         !grantedDevice(deps.embeddedGrant, paired.find(row => row.id === setting.provider)))) {
+      throw unavailable(scopedPairedWords(setting.provider));
+    }
+  }
   // Programs it needs (computer.needs) are checked in a sandbox's box alone: a setting that needs them and is any other
   // kind is refused before anything is rented, never run without them.
   const needs = (setting as { needs?: readonly string[] } | undefined)?.needs;

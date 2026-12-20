@@ -292,6 +292,7 @@ export const KIND_SHAPES: Readonly<Record<ComputerKind, { os: readonly ComputerO
 	ios: { os: ["ios"], daemon: ["none"] },
 	// A browser: the provider answers it, its CDP target the connection's cdp.
 	browser: { os: ["linux"], daemon: ["none"] },
+	embedded: { os: ["esp-idf"], daemon: ["none"] },
 };
 
 /** Why kind, os and daemon are not a valid pair, in words; none when they are. */

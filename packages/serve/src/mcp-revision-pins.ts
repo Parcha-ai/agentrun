@@ -4,7 +4,7 @@ import type { Revision } from "./agent-rows.js";
 import { ApiError, type InputIssue, invalid, sentence } from "./errors.js";
 import type { mcpCatalog } from "./mcp-catalog.js";
 import { carriedTools, type McpPin, mcpPinOf } from "./mcp-gateway.js";
-import { inListingTurns } from "./mcp-listing-pool.js";
+import { inListingTurns, listingCheck, ListingCheckLate } from "./mcp-listing-pool.js";
 import { pinFirst as pinFirstOf, type PinListing } from "./mcp-pin-first.js";
 import { boundTool } from "./mcp-probe.js";
 import type { NewRevision, Store } from "./store/index.js";
@@ -63,9 +63,12 @@ export function mcpRevisionPins(deps: PinDeps) {
    *  listing in the harnesses' shape for the save's checks (blockersOf's `mcp`), and `pin` making the pin from them. A server
    *  that cannot be listed keeps the agent's `previous` pin for it when every tool the save grants from it is already
    *  there (an edit that grants nothing new from it, its instructions say); else the save is refused (422) in words naming
-   *  it: nothing is saved, and saving again once it answers pins it. Each server is the one `workspace` (the revision's
-   *  agent's, whoever asks) means by its name (metaOf). */
-  async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof deps.mcpTools>; url: (server: string) => string | undefined; pin: () => McpPin | undefined }> {
+   *  it: nothing is saved, and saving again once it answers pins it. A server whose listing's check ran out of time
+   *  (ListingCheckLate: the host's load, not the request) is listed once more; out of time again, it is in `lateServers`
+   *  and `late` is the refusal of a save to send again (503 unavailable, Retry-After), which the save throws once nothing
+   *  else refuses it (a server refused as above, a server not saved, a tool a listing lacks: 422) and pin() throws.
+   *  Each server is the one `workspace` (the revision's agent's, whoever asks) means by its name (metaOf). */
+  async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof deps.mcpTools>; url: (server: string) => string | undefined; late: ApiError | undefined; lateServers: ReadonlySet<string>; pin: () => McpPin | undefined }> {
     const tools = revision.kind === "agentic" ? ((revision.body as { tools?: readonly string[] }).tools ?? []) : [];
     // Each MCP grant: one tool's (mcp:<server>/<tool>) or a server's wildcard (mcp:<server>/*), whose server is listed too.
     const granted = tools.filter((tool) => mcpServerOf(tool) !== undefined);
@@ -81,11 +84,19 @@ export function mcpRevisionPins(deps: PinDeps) {
       return all;
     };
     const refused: InputIssue[] = [];
+    // The servers whose listing's check ran out of time twice, each with its grant's index and its words.
+    const late: { at: number; server: string; message: string }[] = [];
     // A few servers at a time (inListingTurns), so a save that grants many never takes more of its workspace's listing
     // checks than that.
     await inListingTurns([...new Set(granted.map((tool) => mcpServerOf(tool)!))], async (server) => {
+      const list = async () => deps.pinListingOf(server, deps.stopping.signal, workspace, granted);
+      const at = tools.findIndex((tool) => mcpServerOf(tool) === server);
       try {
-        const listing = await deps.pinListingOf(server, deps.stopping.signal, workspace, granted);
+        // A check out of time is tried once more, where the previous pin can't stand in: the next may find the host less loaded.
+        const listing = await list().catch((error: unknown) => {
+          if (error instanceof ListingCheckLate && !carry(server)) return list();
+          throw error;
+        });
         if (listing) listings.set(server, listing);
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
@@ -93,10 +104,20 @@ export function mcpRevisionPins(deps: PinDeps) {
         // The workspace's other listings hold its checks: the save is one to send again (429, Retry-After), as it says.
         if (error.code === "rate_limited") throw error;
         const why = (error.extra.fields as InputIssue[] | undefined)?.[0]?.message ?? error.message;
-        refused.push({ field: `definition.tools[${tools.findIndex((tool) => mcpServerOf(tool) === server)}]`, reason: "unavailable", message: `${sentence(`The MCP server ${server} could not be listed to pin its tools: ${why}`)} Nothing was saved: save again once it answers.` });
+        if (error instanceof ListingCheckLate) {
+          late.push({ at, server, message: `${sentence(`The MCP server ${server} could not be listed to pin its tools, tried twice: ${why}`)} Nothing was saved: send it again.` });
+          return;
+        }
+        refused.push({ field: `definition.tools[${at}]`, reason: "unavailable", message: `${sentence(`The MCP server ${server} could not be listed to pin its tools: ${why}`)} Nothing was saved: save again once it answers.` });
       }
     }, workspace);
     if (refused.length) throw invalid(refused.sort((a, b) => a.field.localeCompare(b.field)));
+    // No fault of the request's: the same save may pass once the host's listing checks finish in time. Thrown by the save
+    // only once its other checks find nothing wrong with the request (a 422 names what is), and by pin() before it pins.
+    late.sort((a, b) => a.at - b.at);
+    const seconds = Math.ceil(listingCheck.ms / 1000);
+    const lateRefusal = late.length ? new ApiError("unavailable", late[0]!.message, { retry_after_ms: seconds * 1000, details: { servers: late.map(({ server }) => server) } }, { "retry-after": String(seconds) }) : undefined;
+    const lateServers: ReadonlySet<string> = new Set(late.map(({ server }) => server));
     const toolsCarried = (kept: McpPin[string], name: string) => carriedTools(kept, deps.metaOf(name, workspace)?.url);
     const bound = (server: string) => {
       const kept = carried.get(server);
@@ -109,7 +130,10 @@ export function mcpRevisionPins(deps: PinDeps) {
       tools: revision.kind === "agentic" ? bound : deps.mcpTools,
       // The address each server's tools are judged at (a meta tool of its host): the pin's carried, else the listing's.
       url: (server) => carried.get(server)?.url ?? listings.get(server)?.url,
+      late: lateRefusal,
+      lateServers,
       pin: () => {
+        if (lateRefusal) throw lateRefusal;
         if (!granted.length) return undefined;
         try {
           // A wildcard leaves out a tool the revision's harness would drop or retype, as the save's check does (runnable.ts).

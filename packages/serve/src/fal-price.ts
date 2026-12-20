@@ -24,7 +24,7 @@ import { createHash } from "node:crypto";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
-import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules, type FalWorst } from "./fal-length-rule.js";
+import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules, type FalSizeDefault, type FalWorst } from "./fal-length-rule.js";
 import { jsonKey, shownJson } from "./fal-shown.js";
 import { audioSamples } from "./audio-samples.js";
 import { voiceSeconds } from "./media-duration.js";
@@ -3195,6 +3195,7 @@ const flag = (value: unknown) => typeof value === "boolean";
 const empty = (value: unknown) => value === null || (Array.isArray(value) && !value.length);
 const queueStatus = (value: unknown) => value === "IN_QUEUE" || value === "IN_PROGRESS";
 const pendingStatus = (value: unknown) => queueStatus(value) || value === "submitted" || value === "queued" || value === "in_progress" || value === "pending";
+export { pendingStatus as falPendingStatus };
 const RECEIPT_FIELDS: Record<string, (value: unknown) => boolean> = {
   index: count, queue_position: count, position: count, poll_after_ms: count, retry_after_ms: count,
   retry_after: value => typeof value === "number" && Number.isFinite(value) && value >= 0,
@@ -3498,6 +3499,8 @@ type JobReads = {
   seen: (urls: readonly string[]) => ReturnType<typeof seenImages>;
   playedOnFal: (url: string) => ReturnType<typeof playedOnFal>;
   lengthRule: (endpoint: string) => Promise<FalDerived>;
+  /** A billing quote can receive the original input even when admission used a fixed operator price. */
+  defaultSize?: () => Promise<FalSizeDefault>;
   onlyFalMedia: boolean;
   /** The most a job of an endpoint can make, read from fal's OpenAPI (falWorstOf). */
   worst: (endpoint: string) => Promise<FalWorst>;
@@ -3703,6 +3706,14 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
   // An endpoint billed per second whose length no rule here reads has it read from fal's OpenAPI (derivesLength).
   const derived = derivesLength(endpoint, price.unit) && isObject(job.input) ? await reads.lengthRule(endpoint) : undefined;
   let units = unitsBefore(endpoint, price.unit, job.input, derived);
+  // Ask only for an omitted size. Keep the submit body intact and use the same count and rounding as an explicit size.
+  if ("unknown" in units && price.unit === "megapixels" && reads.defaultSize && isObject(job.input) && job.input.image_size === undefined) {
+    const declared = await reads.defaultSize();
+    if ("size" in declared) {
+      const sized = unitsBefore(endpoint, price.unit, { ...job.input, image_size: declared.size });
+      if ("units" in sized) units = { ...sized, from: `${sized.from}, size from the model's OpenAPI default` };
+    }
+  }
   let copies: ReadonlyMap<string, string> | undefined;
   if ("media" in units) {
     const elsewhere = reads.onlyFalMedia ? units.media.find((url) => onFalMedia(url) === undefined) : undefined;
@@ -3860,6 +3871,7 @@ export async function falQuote(endpoint: string, input: unknown, price: { unit: 
     seen: (urls) => seenImages(urls, { media, upload: undefined, copied: new Map(), ask: async () => undefined }, live),
     playedOnFal: (url) => playedOnFal(media, url, live),
     lengthRule: (endpoint) => lengths.ruleFor(endpoint, live),
+    defaultSize: lengths.sizeFor?.bind(lengths, endpoint, live),
     worst: (endpoint) => worstOf(lengths, endpoint, live),
     onlyFalMedia: true,
     estimate,

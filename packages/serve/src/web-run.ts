@@ -7,7 +7,8 @@ import { pathToFileURL } from "node:url";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
 import { createWeb, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, type KeyedProvider, type Receipt, type SearchProvider, type Web, type WebClient, type WebDecider } from "@parcha/agentrun-web";
-import { destinationsWords, FIRECRAWL_API_URL, providerOf } from "@parcha/agentrun-web/server";
+import { hostedJev, ranking } from "./jev-operator.js";
+import { deciderFrom, destinationsWords, FIRECRAWL_API_URL, providerOf } from "@parcha/agentrun-web/server";
 import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { pageGuardFrom, webJevOff, webResultGuardFrom } from "./env-switch.js";
@@ -175,14 +176,13 @@ export function ordersOf(env: NodeJS.ProcessEnv): { search: SearchProvider[]; fe
   return { search: searchChainOf(search).filter(faked), fetch: fetchChainOf(fetch).filter(faked) };
 }
 
-/** A guard uses the operator's direct route and the server's telemetry. Only ranking receives the run's payment
- *  callback. A gateway request would charge the run's model key upstream even without a ledger entry. */
-function operatorGuard(decider: WebDecider, direct: boolean): WebDecider {
-  return { ...decider, async guard(url, status, text, { signal, deadlineMs }) {
-    if (!direct) throw Object.assign(new Error("No operator page judge available"), { code: "unavailable" });
+/** Strip the run's payment callback and log usage on the server. A missing guard cannot borrow a ranking key. */
+function operatorGuard(guard?: WebDecider["guard"]): WebDecider["guard"] {
+  return async (url, status, text, { signal, deadlineMs }) => {
+    if (!guard) throw Object.assign(new Error("No operator page judge available"), { code: "unavailable" });
     const fields = { payer: "operator", provider: "jev", model: JEV_MODEL };
     try {
-      const answer = await decider.guard(url, status, text, { signal, deadlineMs });
+      const answer = await guard(url, status, text, { signal, deadlineMs });
       errLine(logLine("page_guard_usage", {
         ...fields, input_tokens: answer.tokens?.in ?? "unknown", output_tokens: answer.tokens?.out ?? "unknown",
         cost_usd: answer.cost.usd ?? "unknown", basis: answer.cost.basis,
@@ -193,7 +193,13 @@ function operatorGuard(decider: WebDecider, direct: boolean): WebDecider {
       errLine(logLine("page_guard_usage", { ...fields, cost_usd: cost?.costUsd ?? "unknown", basis: cost?.costBasis ?? "unknown" }));
       throw error;
     }
-  } };
+  };
+}
+
+export function hostedGuard(env: NodeJS.ProcessEnv): Pick<WebDecider, "guard"> | undefined {
+  const binding = hostedJev(env);
+  if (!binding || planeOf(env).jev === "off" || webJevOff(env)) return undefined;
+  return { guard: binding.relayed && binding.guard ? binding.guard : operatorGuard(binding.guard) };
 }
 
 /** Jev for the run's web tools (web's jevWebDecider: jev-1.16.0; the Web ranks what it scores): on the TypeSafe key the claim handed
@@ -208,12 +214,22 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
   if (planeOf(env).jev === "off" || webJevOff(env)) return undefined;
   // Each request carries the key, so a redirect is an error and is never followed. The faux Jev gets the same init.
   const send = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => ((await fauxFetch(env, FAUX_JEV_ENV)) ?? fetch)(input, { ...init, redirect: "error" });
-  const key = handedKeyOf(env, JEV_KEY_ENV);
+  const binding = hostedJev(env);
+  if (binding?.route === "unavailable") return undefined;
+  if (binding?.provider) {
+    const provider = binding.provider;
+    const rank = deciderFrom({ ...provider, decide(request, ctx) {
+      const current = ranking.getStore();
+      return current ? current.decide(request, ctx) : provider.decide(request, ctx);
+    } }, { price: JEV_PUBLISHED_PRICING });
+    return { decider: { ...rank, guard: binding.relayed && binding.guard ? binding.guard : operatorGuard(binding.guard) }, model: JEV_MODEL };
+  }
+  const key = binding ? undefined : handedKeyOf(env, JEV_KEY_ENV);
   if (key !== undefined) {
     const direct = jevWebDecider({ key, jevProvider, price: JEV_PUBLISHED_PRICING, fetch: send });
-    return { ...direct, decider: operatorGuard(direct.decider, true) };
+    return { ...direct, decider: { ...direct.decider, guard: operatorGuard(direct.decider.guard) } };
   }
-  const base = jevGatewayBase(env);
+  const base = binding?.base ?? jevGatewayBase(env);
   const read = jevRunKeyOf(env);
   if (base === undefined || read === undefined) return undefined;
   // Made at the first call the run holds a key for; its provider reads the key again at each request (gatewayJevProvider).
@@ -221,9 +237,9 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
   const decider = (): WebDecider | undefined => {
     const now = read();
     if (typeof now !== "string" || now.trim() === "") return undefined;
-    made ??= operatorGuard(jevWebDecider({
+    made ??= { ...jevWebDecider({
       key: now, jevProvider: (options) => gatewayJevProvider(jevProvider, base, read, options.fetch), price: JEV_PUBLISHED_PRICING, fetch: send,
-    }).decider, false);
+    }).decider, guard: operatorGuard() };
     return made;
   };
   return { decider, model: JEV_MODEL };
@@ -303,11 +319,22 @@ function replayBody(provider: string, path: string, body: unknown) {
 export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
   return async (fee, send, request) => {
     const tools = directWeb.get(env);
-    if (tools === undefined) return paidRequest(fee, send);
-    if (!tools || !request || (proxy && fee.by === "firecrawl") ||
-        (fee.by === "jev" && handedKeyOf(env, JEV_KEY_ENV) === undefined)) {
+    const binding = fee.by === "jev" ? hostedJev(env) : undefined;
+    const operator = binding?.route === "operator_gateway";
+    if (tools === false) throw new PaidRefused("Web admission unavailable for this route.");
+    const rank = operator ? await binding.ranking?.() : undefined;
+    if (operator && !rank) throw Object.assign(new Error("Operator Jev ranking is unavailable. Retry the request."), {
+      code: "operator_jev_unavailable", unsent: true, retryable: true,
+    });
+    if (tools === undefined) return rank
+      ? paidRequest({ ...fee, by: "typesafe", operatorRank: rank.tag }, held => ranking.run(rank, send, held))
+      : paidRequest(fee, send);
+    if (!request || (proxy && fee.by === "firecrawl") ||
+        (fee.by === "jev" && !rank && (binding || handedKeyOf(env, JEV_KEY_ENV) === undefined))) {
       throw new PaidRefused("Web admission unavailable for this route.");
     }
+    // Protected dispatch owns the rated booking. Carry the same payer and handle on that step.
+    if (rank) fee = { ...fee, by: "typesafe" };
     if (fee.unpriced && !request.reportsBilled) {
       throw new PaidRefused("Unpriced web requests require a provider that reports a billed figure.");
     }
@@ -327,7 +354,7 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
         await tools.beforeClaim?.(...args);
         await approval.claim(signal);
       } } : tools;
-      return await dispatchTool(direct, paid, signal, action,
+      return await dispatchTool(rank ? { ...direct, operatorRank: rank.tag } : direct, paid, signal, action,
         async () => ({ provider_micros, estimated: false, quote_basis: fee.unpriced ? "unknown" : fee.usd ? "catalog" : "free" }),
         async (c, booking) => {
           admitted = true;
@@ -339,7 +366,7 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
           }
           // Throws are uncertain. Only explicit evidence of no send frees the approval.
           if (approval) approval.sends++;
-          const sent = await send(fee.usd);
+          const sent = await (rank ? ranking.run({ ...rank, admittedBy: tools.runner }, send, fee.usd) : send(fee.usd));
           if ("unbilled" in sent) {
             if (approval) { approval.sends--; approval.blocked = true; }
             await booking.release();
@@ -427,6 +454,7 @@ export function webOf(env: NodeJS.ProcessEnv, runnerBudget?: ReturnType<typeof a
   const firecrawlProxy = proxyBase && keys.firecrawl ? firecrawlProxySend(proxyBase, keys.firecrawl, fetch) : undefined;
   const ownerPaid = firecrawlProxy !== undefined && firecrawlTokenPaidBy(keys.firecrawl!) === "owner";
   const jev = jevWebOf(env);
+  const operatorRank = hostedJev(env)?.route === "operator_gateway";
   const robots = robotsOf(env);
   const runId = fetchRunOf(env);
   const budget = runnerBudget ?? admitFetchOf(runId ?? randomUUID());
@@ -443,7 +471,7 @@ export function webOf(env: NodeJS.ProcessEnv, runnerBudget?: ReturnType<typeof a
   const web = createWeb({
     order,
     // Jev's scores rank each search's results, the most relevant first (judge's default).
-    judge: { decider: jev?.decider ?? (() => undefined), pageGuard, resultGuard, checkResult, uncheckedResult, checkResultLogsAbort: true },
+    judge: { requireRanking: operatorRank, decider: jev?.decider ?? (() => undefined), guardDecider: hostedGuard(env), pageGuard, resultGuard, checkResult, uncheckedResult, checkResultLogsAbort: true },
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),

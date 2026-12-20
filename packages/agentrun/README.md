@@ -210,8 +210,8 @@ reached, 4 for a missing or refused token and 5 when the server does not offer t
 `runs list` and every other that takes `--cursor`) prints one page; `--all` follows `next_cursor` and prints every page
 as one list.
 
-`agentrun codex`, `pi`, `claude` and `agy` (EXPERIMENTAL) put your own terminal on a pane, a run of the agent bound to
-the checkout's GitHub repo that is a live session of that CLI. Each joins the agent's newest live pane, or starts one.
+`agentrun codex` (EXPERIMENTAL) opens a Codex session in your terminal on a run of the agent bound to the checkout's
+GitHub repo. It joins the agent's newest live pane or starts one.
 `--pane NAME` starts or joins the agent's pane of that name instead (1 to 32 lowercase letters, digits and dashes), and
 the line printed when you leave attaches again by that name, the agent's id and the server you named, so it reaches the
 same pane from any folder. On a server that runs named panes, each name is a pane of its own beside the others. On a

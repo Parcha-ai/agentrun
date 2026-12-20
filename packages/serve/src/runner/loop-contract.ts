@@ -346,6 +346,11 @@ export interface LoopDeps {
    *  claim's run folder may be a later claim's. Never the signal's reason, which a shutdown sets before a loss can.
    *  Absent: unknown, and nothing is swept. */
   stillHolds?: () => boolean | Promise<boolean>;
+  /** Waits for the runner's own ledger of the claim's paid steps (runner-ledger.ts) to write what it holds, up to the
+   *  release's margin: asked by the run's end before it reads its cost and a person's stop that came meanwhile, so a stop
+   *  that arrives while those writes land is this end's. Set by a run in a process of its own (run-child.ts), whose
+   *  runner's ledger is across the channel; absent in the runner's own process, where nothing is waited for. */
+  ledgerSettled?: () => Promise<unknown>;
   /** Whether this runner lost the claim (its fence, as stillHolds reads it) while it goes on claiming, never once it is
    *  closing: its next poll may claim the run again, so the run's spec leaves its computer running for that claim
    *  (spec-holds.ts, computer-left.ts). Absent: no, and a lost claim's computer goes as before. */
@@ -403,6 +408,11 @@ export interface LoopDeps {
   /** While its runner closes: when the loop's release must have ended (ms since the epoch), so the cut and its record land
    *  inside the close's window (Runner.close). Undefined: not closing, and the release has its own bound alone. */
   releaseBy?: () => number | undefined;
+  /** While its runner closes: what is left of the close's window in ms (ProcessClose.stopLeftMs, on the monotonic clock
+   *  the runner's own wait for the window's end runs on), past which its claims are no longer renewed. The claim's ledger
+   *  flush keeps its margin but ends there, never a whole margin after a cut's booking: the booking and the flush share
+   *  the one deadline. Undefined: not closing, the margin alone. */
+  stopLeftMs?: () => number | undefined;
 }
 
 /** A run's in-flight tool state and partial answer. The ticker writes this state to run_live, where the timeline wake

@@ -22,7 +22,7 @@ export type ConnectorResultAnswer = {
 };
 export type ResultGuardDeps = {
   mode: ResultGuardMode; check?: (question: ConnectorResultQuestion, signal?: AbortSignal) => Promise<ConnectorResultAnswer>;
-  decider?: WebDecider; log?: (line: string) => void; signal?: AbortSignal;
+  decider?: Pick<WebDecider, "guard">; log?: (line: string) => void; signal?: AbortSignal;
 };
 export type ResultGuardOutcome = {
   action: "deliver" | "withhold"; text: string; retryable?: boolean; sentChars: number;
@@ -98,6 +98,11 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   let result: ResultGuardOutcome;
   if (answer?.verdict === "refuse") {
     result = { ...details, action: "withhold", text: answer.text || notice(ask, answer.retryable === true), retryable: answer.retryable === true };
+  } else if (page?.wall.error?.code === "operator_jev_ceiling") {
+    // The tool already ran. Only a fresh read can safely retry this check.
+    result = page.refusal?.retryable
+      ? { ...details, action: "withhold", retryable: true, text: notice(ask, true) }
+      : { ...details, action: "withhold", text: "Result withheld because the operator Jev ceiling was reached for this run." };
   } else if (page?.withheld && injection !== "unjudged") {
     result = { ...details, action: "withhold", text: notice(ask) };
   } else if ((answer && answer.verdict !== "allow") || injection === "unjudged") {
@@ -106,14 +111,14 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
     const note = text.length < ask.text.length ? "\nThe rest of this result was not read." : "";
     result = { ...details, action: "deliver", text: text + note };
   }
-  record(ask, deps, result, started, answer?.skipped);
+  record(ask, deps, result, started, answer?.skipped, page?.wall.error?.code === "operator_jev_ceiling");
   return result;
 }
 
-function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardOutcome, started: number, skipped?: "busy") {
+function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardOutcome, started: number, skipped?: "busy", ceiling = false) {
   try {
     const route = deps.check ? (deps.decider ? "host+direct" : "host") : deps.decider ? "direct" : "none";
-    const reason = skipped ?? result.harm?.reason_class ?? (route === "none" ? "none"
+    const reason = ceiling ? "operator_jev_ceiling" : skipped ?? result.harm?.reason_class ?? (route === "none" ? "none"
       : result.retryable ? "unjudged" : result.action === "withhold" ? "refuse" : "allow");
     deps.log?.(logLine("result_guard", {
       mode: deps.mode, surface: `agentrun_${ask.surface}`, run_id: ask.runId, ...(ask.server && { server: ask.server }), tool: ask.tool,

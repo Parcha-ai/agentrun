@@ -141,7 +141,7 @@ export const NO_SLACK = "http://127.0.0.1:9";
 export const WINDOW = "from=2026-01-01T00:00:00Z&to=2030-01-01T00:00:00Z";
 export const startServe = async (options) => launchFor(await startServeBuilt({ webhookLookup, slackTarget: NO_SLACK, ...options }));
 
-export const FAUX = new URL("./fixtures/faux-model.mjs", import.meta.url).pathname;
+export const FAUX = fileURLToPath(new URL("./fixtures/faux-model.mjs", import.meta.url));
 
 /** For a test that sets every launcher secret: the launch hook's secret as a server takes it (`whsec_` and a 32-byte key)
  *  that still holds `canary` as text (base64url, which the key's decoding reads), and the hook's URL a start needs beside
@@ -193,8 +193,8 @@ const scratchDirs = new Set();
 // Added as this module loads, so it is the file's own hook (one added inside a test would be that test's).
 after(() => Promise.all([...scratchDirs].map((dir) => writableTree(dir).then(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })))));
 
-export async function scratch(_t) {
-  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-serve-"));
+export async function scratch(_t, root = process.env.TMPDIR ?? tmpdir()) {
+  const dir = await mkdtemp(join(root, "agentrun-serve-"));
   // Writable first, when it goes: a first use leaves its harness read-only (harness-install.ts).
   scratchDirs.add(dir);
   return dir;
@@ -493,6 +493,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   let beats = 0;
   try {
     const deps = { env, data: ownData ?? data, journal: (claim) => store.journal(claim), store, sealKey, routeOf, computerForClaim: computerForClaim ?? computers.computerForClaim, computerDeps: computers.computerDeps, mcpLoopback: true, serverFacts, ...(mcpOwn ? { mcpOwn } : {}), ...(githubApi ? { githubApi } : {}), ...(githubWeb ? { githubWeb } : {}), ...(githubMcpOrigin ? { githubMcpOrigin } : {}), ...(composioMcpOrigin ? { composioMcpOrigin } : {}), ...(harnessLocks ? { harnessLocks } : {}), ...(evalFakes ? { evalFakes } : {}), ...(archil ? { makeArchilDisk: archil.makeDisk, mountControl: archil.control } : {}), modelRetry, ...(gradeTimeoutMs ? { gradeBound: () => AbortSignal.timeout(gradeTimeoutMs) } : {}),
+      ...(switches.paneCodex ? { paneCodex: switches.paneCodex } : {}),
       // As the runner beside a server (beside.ts): what a run's provider says of the server's own model key, kept for Settings.
       keyHeardFor: (runId) => keyRefusalsWriter(store, env, runId, () => {}),
       // `runTracing` (a test's): the runs' GenAI tracing in this process (a test's in-memory exporter), as a run's own

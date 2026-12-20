@@ -251,3 +251,26 @@ test("a busy relay releases a pending shadow page check and gate withholds retry
   assert.equal(attributes["agentrun.harm"], "unjudged");
   assert.equal(attributes["agentrun.skipped"], "busy");
 });
+
+test("an operator ceiling withholds a gated result without retry even if the host approves", async () => {
+  const decider = { guard: async () => { throw Object.assign(new Error("limit"), { code: "operator_jev_ceiling" }); } };
+  const logs = [];
+  const result = await guardResult(ask, { mode: "gate", check: allow, decider, log: line => logs.push(line) });
+  assert.equal(result.action, "withhold");
+  assert.equal(result.injection, "unjudged");
+  assert.ok(!result.retryable);
+  assert.match(result.text, /operator.*ceiling/i);
+  assert.match(logs.join(" "), /operator_jev_ceiling/);
+});
+
+test("a live operator hold makes only its own MCP refusal retryable", async () => {
+  const decider = { guard: async () => { throw Object.assign(new Error("held"), { code: "operator_jev_ceiling", retryable: true }); } };
+  const check = async () => ({ verdict: "refuse", text: "Withheld" });
+  const refusal = await guardResult(ask, { mode: "gate", check, decider });
+  assert.equal(refusal.text, "Withheld");
+  assert.equal(refusal.retryable, false);
+  const waiting = await guardResult(ask, { mode: "gate", check: allow, decider });
+  assert.equal(waiting.action, "withhold");
+  assert.equal(waiting.retryable, true);
+  assert.equal(waiting.text, unavailable);
+});

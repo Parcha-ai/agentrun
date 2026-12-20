@@ -12,7 +12,8 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
-import { runUsageOverStore } from "../dist/run-usage.js";
+import { runReadRoutes } from "../dist/routes/run-read.js";
+import { receiptProjection, runUsageOverStore } from "../dist/run-usage.js";
 import { runCostOf } from "../dist/runner/metrics.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { LIGHT_JOURNAL } from "../dist/store-reads/journal.js";
@@ -100,6 +101,16 @@ for (const hold of [1, 2, 3]) for (const order of ["redirect only", "C's own rep
     assert.equal(line("other").usd, order === "redirect only" ? null : 0.4);
   });
 }
+
+for (const report of [0.4, 1.5]) test(`a refused redirect leaves only the destination unpriced and the source known at ${report}`, async (t) => {
+  const run = await setup(t, { hold: 1 });
+  assert.equal(await run.redirect(report).amend(A, () => report), undefined);
+  const { line } = await run.usage();
+  assert.equal(line("fal").usd, report);
+  assert.equal(line("fal").billable, true);
+  assert.equal(line("other").absorbed, "cut_unpriced");
+  assert.deepEqual(await knownLinesOverStore(run.store, runId), { usd: report, billable_usd: report });
+});
 
 test("a repeated redirect of the same source records it once and logs each call once", async (t) => {
   const run = await setup(t);
@@ -226,6 +237,7 @@ for (const hold of [1, 2]) {
     assert.equal(await run.own(0.4), 0.4);
     const { line, total } = await run.usage();
     assert.deepEqual([line("fal").usd, line("other").usd, total.usd], [1.5, 0.4, 1.9], "/usage");
+    assert.equal((await paidPartsOverStore(run.store, runId)).absorbed_usd, null, "the raw journal still lacks the source price");
     assert.deepEqual(await readOf(run), { tools_usd: 1.9, lines: { usd: 1.9, billable_usd: 1.9 }, billable: 1.9 }, "the read, at /usage's figures");
   });
   test(`the run read, source held ${hold} redirected at 1.5 and refused, C never reports: the read bills 1.5, C absorbed, as /usage`, async (t) => {
@@ -388,6 +400,17 @@ for (const [what, price] of [["priced by the runner", () => 1.5], ["the runner h
   assert.deepEqual(await store.settings.get(runnerLedgerKey(runId)), before, "nothing written");
 });
 
+test("a charge in another conversation cannot withhold an independent paid price on a failed check", () => {
+  const entries = [
+    { conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation: 2 } },
+    { conversationId: 2, kind: "runner.turn", data: { turn: 1, usd: 2.6, awaitingCharge: { key: A, ceilingUsd: 2.6 } } },
+    { conversationId: 2, kind: "runner.turn", data: { turn: 2, usd: 0.9, awaitingCharge: { key: C } } },
+    { conversationId: 3, kind: "runner.charge", data: { turn: 2, key: C, usd: 0.9 } },
+  ];
+  const cost = runCostOf(receiptProjection(entries)(null));
+  assert.deepEqual([cost.usd, cost.known, cost.unpriced], [null, 0.9, 1]);
+});
+
 // An estimated job's source (its receipt names a unit bound) is the exception to the refusal: its report is its stated
 // cost, only lowering its estimate within its limits, so the runner commits it as its own report wherever the child
 // acknowledges it, as before redirects were refused. The child's report on the other receipt is undone in usage. A
@@ -426,6 +449,29 @@ for (const [estimated, child] of [[true, 0.9], [true, 0.4], [false, 0.9]]) test(
   }
   await commitWrites(journal, writes, BACKGROUND_CONTEXT);
   await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 1_000 });
+  if (estimated) {
+    // The child already folded the report on C. Until the redirect is readable,
+    // neither that figure nor the source ceiling is a checked subtotal.
+    const unavailable = source => new Proxy(source, {
+      get(target, key) {
+        if (key === "snapshot") return read => target.snapshot(inner => read(unavailable(inner)));
+        if (key === "settings") return { ...target.settings, async get(name) {
+          if (name === runnerLedgerKey(runId)) throw new Error("report unavailable");
+          return target.settings.get(name);
+        } };
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const from = unavailable(store);
+    const { runRead } = runReadRoutes({
+      ctx: BACKGROUND_CONTEXT, readSources: { store: from }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+      learning: "off", learningShown: async () => ({ name: x => x }),
+    });
+    const { cost } = await runRead(runId, "");
+    assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced, cost.billable_usd], [null, 0, 2, null]);
+    assert.deepEqual((await runUsageOverStore(from, runId)).total, { usd: null, so_far_usd: 0, unpriced: 2 });
+  }
   const { lines } = await runUsageOverStore(store, runId);
   near(lines.find((line) => line.charged_by === "fal").usd, 0.4, "the usage line: the job at the runner's report");
   assert.equal(lines.find((line) => line.charged_by === "other").usd, null, "the other receipt stays unknown");
@@ -451,20 +497,31 @@ async function turned(t) {
   const claim = await store.claim(runId, "runner", { leaseMs: 60_000 });
   const sessions = memorySessionStore();
   const open = async () => runCap({ sessions, capUsd: () => 20, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
-  const make = (c = claim) => runnerLedger(store, c, 40, () => {}, undefined, budget());
+  const make = (c = claim, limits) => runnerLedger(store, c, 40, () => {}, undefined, budget(), limits);
   return { store, claim, open, make, row: () => store.settings.get(runnerLedgerKey(runId)) };
 }
 const turnFacts = (row) => ({ turn: row.turn ? { id: row.turn.id, settled: row.turn.settled } : null, charges: Object.values(row.charges ?? {}).map((c) => c.micros).sort((a, b) => a - b), settled: row.settled });
+
+test("an outstanding fal source prevents buying a redirect destination", async t => {
+  const r = await turned(t);
+  const ledger = r.make();
+  const both = ledger.over(await r.open());
+  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
+  await both.settle(A, null, { awaitingCharge: { key: A } });
+  await assert.rejects(both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true }), /still unknown/);
+  await ledger.spentUsd();
+  assert.deepEqual(turnFacts(await r.row()), { turn: { id: "turn-1", settled: 2000000 }, charges: [2000000], settled: 2000000 });
+});
 
 test("with a turn budget, a refused redirect writes no turn charge, and the source's own report commits its amount once", async (t) => {
   const r = await turned(t);
   const paid = await r.open();
   const ledger = r.make();
   const both = ledger.over(paid);
-  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
-  await both.settle(A, null, { awaitingCharge: { key: A } });
   await both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
   await both.settle(C, null, { awaitingCharge: { key: C } });
+  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
+  await both.settle(A, null, { awaitingCharge: { key: A } });
   // A settle's write lands after it returns: wait for it before the first read of the row.
   await ledger.spentUsd();
   const before = turnFacts(await r.row());
@@ -487,23 +544,25 @@ test("with a turn budget, a refused redirect writes no turn charge, and the sour
 test("with a turn budget, a refused redirect above the source's hold raises the step's charge and the turn by the excess once; its own report adds nothing", async (t) => {
   const r = await turned(t);
   const paid = await r.open();
-  const ledger = r.make();
+  const ledger = r.make(r.claim, { timeUsd: 0, otherUsd: 0, allowances: [{ provider: "fal", usd: 2 }] });
   const both = ledger.over(paid);
-  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
-  await both.settle(A, null, { awaitingCharge: { key: A } });
   await both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
   await both.settle(C, null, { awaitingCharge: { key: C } });
+  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
+  await both.settle(A, null, { awaitingCharge: { key: A } });
   await ledger.spentUsd();
   const before = turnFacts(await r.row());
   const ledgerIdA = (await r.row()).awaiting[A]?.ledgerId;
   assert.ok(ledgerIdA, "a turn budget mints a ledgerId for the step");
   assert.equal(await onto(ledger, paid, C, 1.5).amend(A, () => 1.5), undefined, "refused");
   const raised = turnFacts(await r.row());
+  assert.deepEqual((await r.row()).by, { fal: 1_500_000, other: 2_000_000 });
   assert.equal(raised.turn.settled - before.turn.settled, 500_000, "the turn moves by the excess over the hold");
   assert.equal(raised.settled - before.settled, 500_000, "the run's settled the same");
   assert.equal((await r.row()).charges[ledgerIdA].micros, 1_500_000, "the step's charge holds the source at 1.5");
   assert.equal(await onto(ledger, paid, C, 1.5).amend(A, () => 1.5), undefined);
   assert.equal(await both.amend(A, () => 0.4), 1.5, "its own report commits the recorded amount");
+  assert.deepEqual((await r.row()).by, { fal: 1_500_000, other: 2_000_000 });
   assert.deepEqual(turnFacts(await r.row()), raised, "a repeat redirect and the own report add nothing");
   near(paid.spentUsd(), 3.5, "the cap");
   near(await ledger.spentUsd(), 3.5, "the runner");
@@ -622,10 +681,10 @@ test("with a turn budget, a source held at 1 whose own 1.5 report was committed 
   const paid = await r.open();
   const ledger = r.make();
   const both = ledger.over(paid);
-  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
-  await both.settle(A, null, { awaitingCharge: { key: A } });
   await both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
   await both.settle(C, null, { awaitingCharge: { key: C } });
+  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
+  await both.settle(A, null, { awaitingCharge: { key: A } });
   await ledger.spentUsd();
   const id = (await r.row()).awaiting[A].ledgerId;
   const lost = ledger.over({ ...paid, amend: async (key, price) => { await price(undefined, key); throw new Error("the acknowledgement was lost"); } });
