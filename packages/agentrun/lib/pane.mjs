@@ -506,34 +506,83 @@ export function dial(base, connectors = { tcp, tls }) {
   return { socket, ready: secure ? "secureConnect" : "connect" };
 }
 
+/** The most of a refused handshake's answer read for its words. */
+const REFUSAL_MAX = 16 * 1024;
+/** How long a refused handshake's answer is read for its words once its status is in. */
+const REFUSAL_READ_MS = 2_000;
+/** The most of a server's refusal message printed. */
+const REFUSAL_CHARS = 300;
+
+/** The server's words in a refused handshake's answer `raw` (its head and as much of its body as came): the `message` of
+ *  a JSON `{"error": {"code", "message"}}` body, alone, made safe for a terminal and bounded; else undefined. */
+export function refusalMessage(raw) {
+  const end = raw.indexOf("\r\n\r\n");
+  if (end < 0) return undefined;
+  let said;
+  try {
+    said = JSON.parse(raw.slice(end + 4))?.error?.message;
+  } catch {
+    return undefined;
+  }
+  const shown = typeof said === "string" ? printable(said).slice(0, REFUSAL_CHARS) : "";
+  return shown || undefined;
+}
+
+/** What a refusal of the attach (401, 403) prints: the server's words when it gave some (refusalMessage), else the plain
+ *  line. Never that the run ended: a refusal is no timing. */
+export function attachRefusal(status, message) {
+  if (message) return message;
+  return status === 401 ? "The server refused this CLI's token for the run's session." : `Attaching a terminal to this run was refused (${status}).`;
+}
+
 /** The status the server's attach route answers a handshake with now: 101 once the run's session is up, 404 before; 0
- *  for none (unreachable, or `signal` aborted). */
+ *  for none (unreachable, or `signal` aborted). A refusal (401, 403) is read on for its words (`message`, refusalMessage):
+ *  its body, until it ends, REFUSAL_MAX or REFUSAL_READ_MS. */
 function probe(base, path, token, signal) {
   return new Promise((resolve) => {
     const { socket, ready } = dial(base);
     let settled = false;
+    let refusedAt;
     // A session's handshake answered is closed as a WebSocket closes (a masked close, 1000), so the session reads a close
     // and not a reset; anything after it (the session's own close) ends the socket.
-    const done = (status) => {
+    const done = (status, message) => {
       if (settled) return void socket.destroy();
       settled = true;
+      clearTimeout(refusedAt);
       signal?.removeEventListener("abort", off);
       if (status === 101) socket.end(CLOSE_FRAME);
       else socket.destroy();
-      resolve(status);
+      resolve({ status, ...(message ? { message } : {}) });
     };
     const off = () => done(0);
     signal?.addEventListener("abort", off, { once: true });
-    socket.setTimeout(15_000, () => done(0));
-    socket.once("error", () => done(0));
+    // A refusal whose body the socket lost (a reset, a stall) is still the refusal: its status kept, no words of its own.
+    socket.setTimeout(15_000, () => done(refused));
+    socket.once("error", () => done(refused));
     socket.once(ready, () => {
       socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
     });
     let head = "";
+    /** A refusal's status once its head is in (401, 403); 0 before. */
+    let refused = 0;
+    // The words of a refusal: its body read whole (Content-Length), or to the socket's end, within its bounds.
+    const words = () => done(refused, refusalMessage(Buffer.from(head, "latin1").toString("utf8")));
     socket.on("data", (chunk) => {
       head += chunk.toString("latin1");
+      if (refused) {
+        const end = head.indexOf("\r\n\r\n");
+        const length = /^content-length:\s*(\d+)/im.exec(head.slice(0, end < 0 ? head.length : end));
+        if (head.length >= REFUSAL_MAX || (end >= 0 && length && head.length - end - 4 >= Number(length[1]))) words();
+        return;
+      }
       const line = /^HTTP\/1\.1 (\d{3})/.exec(head);
-      if (line) done(Number(line[1]));
+      if (!line) return;
+      const status = Number(line[1]);
+      if (status !== 401 && status !== 403) return void done(status);
+      refused = status;
+      socket.once("end", words).once("close", words);
+      refusedAt = setTimeout(words, REFUSAL_READ_MS);
+      socket.emit("data", Buffer.alloc(0));
     });
   });
 }
@@ -554,10 +603,11 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
   let readAt = 0;
   for (;;) {
     if (signal?.aborted) return;
-    const status = await probe(base, path, target.token, signal);
+    const { status, message } = await probe(base, path, target.token, signal);
     if (signal?.aborted) return;
     if (status === 101) return;
-    if (status === 401) throw cli.fail(1, "The server refused this CLI's token for the run's session.");
+    // Refused, the person is told so in the server's words, never left to wait out a run that then ends unattached.
+    if (status === 401 || status === 403) throw cli.fail(1, attachRefusal(status, message));
     if (Date.now() - readAt < READ_MS) {
       await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
       continue;
@@ -577,6 +627,8 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
       if (said !== "unreachable") say((said = "unreachable"));
       continue;
     }
+    // 404: no run of that id the caller may see; the route's 404 meanwhile is a session not up yet.
+    if (read.refused?.status === 404) throw cli.fail(1, `Run ${runId} was not found.`);
     // 503: a server still starting (its store opening), waited for like a session not yet up.
     if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${read.refused.code}: ${read.refused.message}`);
     const run = read.answer ?? {};

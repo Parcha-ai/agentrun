@@ -196,14 +196,21 @@ const END_READ_MS = 2_000;
  *  TUI has nothing to attach to again, though the run may read ended only once its runner has let its sandbox go. */
 const RUN_ENDED = { code: 1000, reason: "the run ended" };
 
+/** The close codes a server refuses an attach with after its 101 (policy, or an application's 401 and 403). */
+const REFUSED_CLOSES = new Set([1008, 4401, 4403]);
+
 /** A reader of the server's side of a connection (from its 101 on) that calls `onEnd()` at a close frame for the run's
- *  end (RUN_ENDED). Bytes that are not WebSocket end the reading, and nothing is said. */
-export function runEndTap(onEnd) {
+ *  end (RUN_ENDED), and `onRefused(reason)` at one refusing the attach (REFUSED_CLOSES), its reason as the server gave
+ *  it. Bytes that are not WebSocket end the reading, and nothing is said. */
+export function runEndTap(onEnd, onRefused = () => {}) {
   return textMessages(() => {}, {
     handshake: true,
     wanted: () => false,
     lost: () => {},
-    onClose: (code, reason) => code === RUN_ENDED.code && reason === RUN_ENDED.reason && onEnd(),
+    onClose: (code, reason) => {
+      if (code === RUN_ENDED.code && reason === RUN_ENDED.reason) onEnd();
+      else if (REFUSED_CLOSES.has(code)) onRefused(reason);
+    },
   });
 }
 
@@ -304,7 +311,7 @@ function textMessages(onText, { handshake = false, wanted = () => true, lost, on
 
 /** A unix socket the TUI dials, each connection re-sent to the server's `path` with the token. What the server sends is
  *  read for the run's end (runEndTap: `onEnd`), never changed. */
-function relay(sock, base, path, token, onEnd) {
+function relay(sock, base, path, token, onEnd, onRefused) {
   const server = createServer((local) => {
     let head = Buffer.alloc(0);
     const onData = (chunk) => {
@@ -320,7 +327,7 @@ function relay(sock, base, path, token, onEnd) {
       remote.once(ready, () => {
         remote.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, ...kept, "", ""].join("\r\n"));
         if (rest.length) remote.write(rest);
-        remote.on("data", runEndTap(onEnd));
+        remote.on("data", runEndTap(onEnd, onRefused));
         remote.pipe(local);
         local.pipe(remote);
         local.resume();
@@ -421,7 +428,14 @@ export const CODEX = {
     // (RUN_ENDED), at once, its status read after; or at a read of the run that finds it ended.
     let ended;
     let end = () => {};
-    const server = await relay(sock, base, path, target.token, () => end());
+    // A refusal the server closes the TUI's socket with (its reason): the TUI is closed, never left to attach again, and
+    // the refusal is said once it is gone, ahead of anything else (a run that ends meanwhile among them).
+    let refusedWith;
+    let refuse = () => {};
+    const server = await relay(sock, base, path, target.token, () => end(), (reason) => {
+      refusedWith ??= reason;
+      refuse();
+    });
     // The TUI is a client alone: a CODEX_HOME of its own (none of this machine's config or sign-in), and no token of ours.
     const home = join(dir, "home");
     mkdirSync(home, { mode: 0o700 });
@@ -445,6 +459,9 @@ export const CODEX = {
       ended = { status };
       codex.kill("SIGTERM");
     };
+    refuse = () => void codex.kill("SIGTERM");
+    // Refused before Codex was started: it is closed at once.
+    if (refusedWith !== undefined) refuse();
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     const watch = setInterval(async () => {
       const read = await readRun();
@@ -460,6 +477,11 @@ export const CODEX = {
     server.close();
     rmSync(dir, { recursive: true, force: true });
     if (signal) terminal?.restore();
+    if (refusedWith !== undefined) {
+      if (capLine) io.stderr.write(`${capLine}\n`);
+      io.stderr.write(`agentrun codex: ${printable(refusedWith).slice(0, 300) || "Attaching a terminal to this run was refused."}\n`);
+      return 1;
+    }
     if (ended) {
       // Ended at the server's close: its status once the run reads ended, else the end alone. That read is for the words
       // only, given END_READ_MS: a server slow to answer (one restarting) never holds the shell.
