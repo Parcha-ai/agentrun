@@ -52,7 +52,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished, refused } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -84,7 +84,14 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
   });
   server.on("upgrade", (req, socket) => {
     seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin });
-    if (req.url !== "/v2/runs/run-7/attach/codex" || req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    if (req.url !== "/v2/runs/run-7/attach/codex") return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    // `refused`: the attach refused ({ status, body }), as a server refuses a person it does not let attach.
+    if (refused) {
+      seen.probes += 1;
+      const body = Buffer.from(refused.body ?? "");
+      return socket.end(`HTTP/1.1 ${refused.status} Refused\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body.toString("latin1")}`, "latin1");
+    }
     // Not up for the first probes (or until readyAtMs after the first): the session comes up later.
     seen.firstProbe ??= Date.now();
     const up = readyAtMs === undefined ? ++seen.probes > readyAfter : (++seen.probes, Date.now() - seen.firstProbe >= readyAtMs);
@@ -245,6 +252,59 @@ test("a task run that answered and ended before the TUI attached: its answer, it
   assert.ok(out.err.includes(`agentrun codex: run run-7 completed before the TUI attached. http://console.example/runs/run-7\n  To continue it: agentrun runs message run-7 --content TEXT --base-url ${base}, or the console\n`), out.err);
   assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
   assert.deepEqual(seen.creates, [{ input: { content: "Fix the login page" } }]);
+});
+
+test("an attach the server refuses (403) says so in the server's words, or plainly, exits 1, and never says the run completed before the TUI attached", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-attach-refused");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  // The run then ends on its own, unattached, as a run with no input whose client never came does.
+  const finished = { run_id: "run-7", status: "completed", console_url: "http://console.example/runs/run-7", result: { final_answer: "Done." } };
+  const said = JSON.stringify({ error: { code: "forbidden", message: "Only the run's owner can attach to it." } });
+  for (const [refused, line] of [
+    [{ status: 403, body: said }, "Only the run's owner can attach to it."],
+    [{ status: 403 }, "Attaching a terminal to this run was refused (403)."],
+    [{ status: 403, body: "<html>no json</html>" }, "Attaching a terminal to this run was refused (403)."],
+  ]) {
+    for (const more of [["--task", "Fix it"], []]) {
+      const { seen, base } = await standIn(t, { finished, refused });
+      const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, ...more], { cwd: dir });
+      const what = `${refused.body ?? "no body"} ${more.join(" ")}`;
+      assert.equal(out.code, 1, `${what}: ${out.err}`);
+      assert.ok(out.err.includes(line), `${what}: ${out.err}`);
+      assert.doesNotMatch(out.err, /before the TUI attached|completed/, what);
+      assert.equal(out.out, "", `${what}: no answer printed`);
+      assert.equal(seen.probes, 1, `${what}: refused once is refused: no waiting out the run`);
+      assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
+    }
+  }
+});
+
+test("a refusal's message prints terminal-safe and bounded: only its message field, no control character or escape", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-attach-refused-escapes");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const message = `Not you.\u001b]52;c;ZXZpbA==\u0007\u001b[2J\r\u009b31m\u0000 ${"x".repeat(2_000)}`;
+  const { base } = await standIn(t, { refused: { status: 403, body: JSON.stringify({ error: { code: "forbidden", message, secret: "hidden-field" } }) } });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.doesNotMatch(out.err, /[\u001b\u009b\u0000\u0007\r]/, JSON.stringify(out.err));
+  assert.match(out.err, /Not you\./);
+  assert.doesNotMatch(out.err, /hidden-field|forbidden/, "the message field alone");
+  assert.ok(!out.err.includes("x".repeat(400)), "bounded");
+});
+
+test("--run on a run the server does not know says it was not found", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-run-missing");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const { base } = await standIn(t, { readyAfter: 1_000 });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--run", "run-gone", "--base-url", base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.match(out.err, /Run run-gone was not found\./);
 });
 
 test("agentrun codex refuses when the agent can't be read and checked: no run starts on a refused, failed or empty read", { timeout: 60_000 }, async (t) => {
@@ -1226,6 +1286,21 @@ test("the server's close for the run's end (1000, \"the run ended\") is read how
   assert.equal(ends(Buffer.concat([head, close(1000, "")])), 0, "a close for another reason");
   assert.equal(ends(Buffer.concat([head, text("the run ended")])), 0);
   assert.equal(ends(Buffer.from("not a handshake at all")), 0);
+});
+
+test("a close the server refuses the attach with after its 101 (1008, 4401, 4403) hands on its reason; the run's end and a park do not", async () => {
+  const { runEndTap } = await import("../lib/codex.mjs");
+  const close = (code, reason) => Buffer.concat([Buffer.from([0x88, 2 + Buffer.byteLength(reason), code >> 8, code & 0xff]), Buffer.from(reason)]);
+  const head = Buffer.from("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  const refusals = (frame) => {
+    const said = [];
+    let ends = 0;
+    runEndTap(() => (ends += 1), (reason) => said.push(reason))(Buffer.concat([head, frame]));
+    return { said, ends };
+  };
+  for (const code of [1008, 4401, 4403]) assert.deepEqual(refusals(close(code, "Only the run's owner can attach.")), { said: ["Only the run's owner can attach."], ends: 0 }, String(code));
+  assert.deepEqual(refusals(close(1000, "the run ended")), { said: [], ends: 1 });
+  assert.deepEqual(refusals(close(1001, "the session stopped")), { said: [], ends: 0 });
 });
 
 test("the terminal kept for a Codex a signal ends: its tty mode read before, put back after, and its screen's modes undone; nothing off a terminal", async () => {
