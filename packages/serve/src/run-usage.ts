@@ -1236,9 +1236,9 @@ export async function billedEntries(store: Pick<Store, "settings">, runId: strin
 
 /** `entries` as the run read prices them: its tools split, its known lines and its bound alike. A same-receipt amount
  *  disagreement keeps the receipt's acknowledged booking unless the job (`job`, its own entries) has a paid call with no
- *  price but the runner's; then every amount is the runner's. A learning turn's call with no price takes the runner's
- *  amount, the only price it has, and never moves one of the job's charges off its acknowledged booking. A redirect
- *  always applies. */
+ *  price but the runner's; then every amount is the runner's. When only a learning turn has such a call, every learning
+ *  receipt with a disagreement takes the runner's amount, not only that call's, and the job's receipts keep their
+ *  acknowledged bookings. A redirect always applies. */
 export function gapPricedEntries(entries: EntryLike[], reports: ReceiptReports, job: readonly EntryLike[] = entries): EntryLike[] {
   if (unpricedPaidCalls(job).size) return reportedEntries(entries, reports);
   if (entries === job || !unpricedPaidCalls(entries).size) return reportedEntries(entries, reports, false);

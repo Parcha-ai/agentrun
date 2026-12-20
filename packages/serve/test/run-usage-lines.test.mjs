@@ -1050,14 +1050,16 @@ for (const other of ["confirmed", "pending"]) test(`an unrelated ${other} redire
 });
 
 // A job's lookup booked at 0.25 that the runner reported at 0.125, beside a late paid call. Only a job call with no
-// price but the runner's lets the runner's amount price the lookup. A learning turn's call takes the runner's amount
-// for itself alone. Each stored bound reads one lookup price on every path: the bound, the tools split and GET.
+// price but the runner's lets the runner's amount price the lookup. A learning turn's call with no price moves the
+// learning receipts' disagreements to the runner's amounts, never the job's. A refused redirect still prices its source.
+// Each stored bound reads one lookup price on every path: the bound, the tools split and GET.
 const exactAt = { usd: 1.5, billable_usd: 0.5 };
 for (const [where, proven] of [
   ["only a learning turn has a call with no price", 2.125],
   ["the job has a call with no price", 2],
   ["no call lacks a price", 2.125],
   ["only a learning turn lacks a price, the lookup agreed", 2.125],
+  ["only a learning turn lacks a price, its report a refused redirect", 2.125],
 ]) for (const usd of [2, 2.125, 2.25, 2.5, 3, 3.75]) test(`a stored bound of ${usd} reads one lookup price on every path: ${where}`, async t => {
   const { paidPartsOverStore } = await import("../dist/store-view.js");
   const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
@@ -1071,6 +1073,8 @@ for (const [where, proven] of [
   const { store, runId, parts } = await retryBill(t, usd - 1.75, async (store, claim) => {
     const keys = where.endsWith("agreed") ? ["late"] : ["lookup", "late"];
     const mismatches = keys.map(key => ({ intended: receiptDigest(key), observed: receiptDigest(key), usd: 0.125 }));
+    // The late call's report landed on another receipt, which refused it: the runner's amount still prices the call.
+    if (where.endsWith("refused redirect")) mismatches[1] = { intended: receiptDigest("late"), observed: receiptDigest("elsewhere"), usd: 0.125, refused: true };
     await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches }, undefined, claim);
     return inJob ? [...lookup, ...late] : lookup;
   }, inJob ? [] : late, { served });
