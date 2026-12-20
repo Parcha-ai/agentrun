@@ -25,7 +25,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, call, checkCodexAgent, dial, endOf, githubRepo, hostedCapabilities, ID, noAgentHint, originOf, ownAgent, paneUp, REFUSED, repoAgent, sayCapKept, startPane, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, call, cancelUnattached, checkCodexAgent, dial, endOf, githubRepo, hostedCapabilities, ID, noAgentHint, originOf, ownAgent, paneUp, REFUSED, repoAgent, sayCapKept, startPane, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
  *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard. */
@@ -416,7 +416,10 @@ export const CODEX = {
     // A run this command started with a task that answered and ended before its session came up: its answer (else its
     // status) and its link, and how to go on with it. Any other end before the session is the command's failure.
     let over;
-    await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+    // A refused attach leaves no run of this command's going, billed with nobody there: one it started is cancelled. A run
+    // named with --run is the person's own, never cancelled here.
+    const ownRun = values.run === undefined ? () => cancelUnattached({ cli, target, io, say: "agentrun codex", runId }) : undefined;
+    await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", ...(ownRun ? { refused: ownRun } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values) });
 
     // Not under a temp folder: Codex refuses to set its helper commands up in a CODEX_HOME there, and says so on screen.
@@ -478,6 +481,7 @@ export const CODEX = {
     rmSync(dir, { recursive: true, force: true });
     if (signal) terminal?.restore();
     if (refusedWith !== undefined) {
+      await ownRun?.();
       if (capLine) io.stderr.write(`${capLine}\n`);
       io.stderr.write(`agentrun codex: ${printable(refusedWith).slice(0, 300) || "Attaching a terminal to this run was refused."}\n`);
       return 1;

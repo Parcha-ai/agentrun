@@ -492,6 +492,41 @@ test("a client's config/batchWrite (the folder-trust dialog's \"Trust\") is refu
   assert.deepEqual(asked.filter((method) => method.startsWith("config/") && method !== "config/read"), []);
 });
 
+test("the session's folder on the runner reaches no client: its thread, its items, its lists and its notifications name the run's folder (/workspace), the session keeps its own", async (t) => {
+  const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
+  const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
+  const asked = [];
+  const hub = new CodexAttachHub();
+  const link = {
+    init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" },
+    threadId: "th-1",
+    request: async (method, params) => (asked.push({ method, params }), method === "thread/resume" || method === "thread/read" ? { thread } : method === "thread/list" ? { data: [thread], nextCursor: null } : { data: [] }),
+  };
+  hub.link(link);
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const frames = [];
+  ws.on("message", (raw) => frames.push(String(raw)));
+  ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "any" } }));
+  await until(() => frames.some((f) => JSON.parse(f).id === 1), "the resume answered", 5_000);
+  // What the session says of its work once the client is on its thread: an item run in its folder, a file under it.
+  hub.notify({ method: "item/started", params: { threadId: "th-1", turnId: "tu-1", item: { type: "commandExecution", id: "i-1", command: `cat ${real}/notes.md`, cwd: real, source: "agent" } } });
+  hub.notify({ method: "thread/started", params: { thread } });
+  ws.send(JSON.stringify({ id: 2, method: "thread/read", params: { threadId: "any" } }));
+  ws.send(JSON.stringify({ id: 3, method: "thread/list", params: {} }));
+  await until(() => [2, 3].every((id) => frames.some((f) => JSON.parse(f).id === id)) && frames.length >= 5, "every frame", 5_000);
+  const all = frames.join("\n");
+  assert.ok(!all.includes("scratch") && !all.includes("/tmp/agentrun-runner"), `the runner's path reached the client:\n${all}`);
+  const resumed = JSON.parse(frames.find((f) => JSON.parse(f).id === 1)).result.thread;
+  assert.deepEqual([resumed.cwd, resumed.environments[0].cwd], ["/workspace", "/workspace"]);
+  const item = frames.map((f) => JSON.parse(f)).find((m) => m.method === "item/started").params.item;
+  assert.deepEqual([item.cwd, item.command], ["/workspace", "cat /workspace/notes.md"]);
+  // The session's own thread is left as it is: the client's view alone changes.
+  assert.equal(thread.cwd, real);
+  assert.ok(!JSON.stringify(asked).includes("/workspace"), "nothing of the client's view is sent to the session");
+});
+
 test("a request whose id is not a string or a number is refused, so no answer goes out unscreened under it", async (t) => {
   const { ws, replies } = await screenedFront(t);
   const methods = ["initialize", "config/read", "account/read", "mcpServerStatus/list", "skills/list"];
@@ -915,6 +950,9 @@ test("the pinned Codex TUI, through agentrun codex: it opens on its composer wit
   const shownOnFail = (error) => assert.fail(`${error.message}\n${tmux("capture-pane", "-p", "-J", "-t", "t")}`);
   // The thread open: Codex's session header and its composer (not the startup draft composer it draws while it asks).
   await until(() => /OpenAI Codex \(v/.test(screen()) && /To get started/.test(screen()) && /›/.test(screen()), "the TUI's thread open on its composer", 120_000).catch(shownOnFail);
+  // Its header names the run's folder as the run's tools see it, never the runner's own path for the session.
+  assert.match(screen(), /OpenAI Codex \(v[^\n]*\n\s*\/workspace\s*\n/, `the header names /workspace:\n${screen()}`);
+  assert.doesNotMatch(screen(), /scratch/, "no runner path on the screen");
   await new Promise((resolve) => setTimeout(resolve, 2_000));
   screen();
   tmux("send-keys", "-t", "t", "-l", "from the real tui");

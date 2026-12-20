@@ -111,6 +111,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   const expected = digest(`Bearer ${token}`);
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 << 20 });
   const clients = new Set<WebSocket>();
+  /** The session's own folder on the runner, as its thread names it (sessionFolderOf): shown to every client as the run's
+   *  folder (RUN_FOLDER), never as the runner's path. */
+  let sessionFolder: string | undefined;
   const openedAt = Date.now();
   let joined = false;
   let leftAt = -Infinity;
@@ -147,8 +150,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // under its id, so the client waits on nothing; a notification goes in its own shape with its words withheld
     // (withheldShape), so an item's or a turn's end still reaches the client with its status; a request of the
     // session's, or a notification whose shape would carry a held value, is dropped.
-    const toClient = (message: RpcMessage): boolean => {
+    const toClient = (said: RpcMessage): boolean => {
       if (ws.readyState !== WebSocket.OPEN) return false;
+      const message = asRunFolder(said, sessionFolder);
       let text: string;
       try {
         text = opts.redact(JSON.stringify(message));
@@ -168,6 +172,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // Streamed text held back across its deltas (streamScreen), each client's own: one may join in the middle of an item.
     const streams = opts.held ? clientStreams(opts.redact, opts.held) : undefined;
     const attached = opts.session.attach({ send: (message) => {
+      sessionFolder ??= sessionFolderOf(message);
       const screened = screenOut(message, asked, folders);
       if (!screened) return;
       // An item streams to this client only once its start was sent to it (clientStreams' sent).
@@ -314,6 +319,36 @@ const INIT_KEPT = ["userAgent", "platformFamily", "platformOs"] as const;
 /** What a client is told of the session's config (`config/read`): the run's model and how it runs, never its provider's
  *  address, its key's name, its environment, its servers or its profiles. */
 const CONFIG_KEPT = ["model", "model_reasoning_effort", "model_reasoning_summary", "model_verbosity", "approval_policy", "sandbox_mode", "personality"] as const;
+/** The run's folder as the run's tools see it, which a client is told in place of the session's folder on the runner. */
+export const RUN_FOLDER = "/workspace";
+
+/** The session's folder on the runner, from a message that names the run's thread (a resume's or a read's answer, a
+ *  thread's notification, a list's entries): the thread's `cwd`, or its first environment's. Undefined for none, for one
+ *  that is no absolute path past the root, and for RUN_FOLDER itself. */
+export function sessionFolderOf(message: RpcMessage): string | undefined {
+  const result = message.result as { thread?: unknown; data?: unknown } | undefined;
+  const params = message.params as { thread?: unknown } | undefined;
+  const threads = [result?.thread, params?.thread, ...(Array.isArray(result?.data) ? result.data : [])];
+  for (const one of threads) {
+    const thread = one as { cwd?: unknown; environments?: { cwd?: unknown }[] } | undefined;
+    const cwd = thread?.cwd ?? thread?.environments?.[0]?.cwd;
+    if (typeof cwd === "string" && /^\/[^/]/.test(cwd) && cwd.replace(/\/+$/, "") !== RUN_FOLDER) return cwd.replace(/\/+$/, "");
+  }
+  return undefined;
+}
+
+/** `message` as a client is shown it: the session's folder on the runner (`folder`), and every path under it, named as
+ *  the run's folder (RUN_FOLDER), wherever it is said. The session's own folder is unchanged: this is the client's view. */
+export function asRunFolder(message: RpcMessage, folder: string | undefined): RpcMessage {
+  if (!folder) return message;
+  const text = JSON.stringify(message);
+  const said = JSON.stringify(folder).slice(1, -1);
+  if (!text.includes(said)) return message;
+  // At a path's end only: the folder itself, or a path under it, never a longer name it begins.
+  const shown = text.replace(new RegExp(`${said.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=/|"|\\\\|$)`, "g"), RUN_FOLDER);
+  return JSON.parse(shown) as RpcMessage;
+}
+
 /** The longest folder a client's config/read may name for its answer to call trusted (trustedFolder). */
 const FOLDER_MAX = 4096;
 
