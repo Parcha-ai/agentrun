@@ -1,0 +1,142 @@
+// The pinned Claude Code TUI through the shim against a stand-in front, for claude-shim.test.mjs. Run inside `unshare -rn`
+// (a network namespace with loopback alone, brought up here), so nothing can leave the machine:
+//   unshare -rn node test/claude-shim-tui.mjs <claude binary> <scratch dir> <steps JSON>
+// The front is a WebSocket server of this file's own speaking the attach frames: the recorded history, then for each
+// turn the TUI sends its ack, the turn back under the TUI's uuid, and the recorded live messages under fresh ids. A
+// turn holding "refuse" is refused; an interrupt is answered. Prints one JSON line: each capture of the pane, the frames
+// the front got, and the shim's request log.
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { claudeLaunch, startClaudeShim } from "../lib/claude-shim.mjs";
+
+const [, , bin, dir, stepsJson] = process.argv;
+execFileSync("ip", ["link", "set", "lo", "up"]);
+process.env.XDG_CONFIG_HOME = join(dir, "config");
+const fixture = (name) => readFileSync(new URL(`./fixtures/claude-shim/${name}`, import.meta.url), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const history = fixture("history.jsonl");
+const live = fixture("live.jsonl");
+const got = [];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** One WebSocket frame from the server: unmasked, whole. */
+const wsFrame = (op, payload) => {
+  const n = payload.length;
+  const head = n < 126 ? Buffer.from([0x80 | op, n]) : Buffer.from([0x80 | op, 126, n >> 8, n & 0xff]);
+  if (n >= 65536) throw new Error("frame too large for the stand-in");
+  return Buffer.concat([head, payload]);
+};
+
+/** The recorded live messages, fresh: new uuids, and new message and tool ids (the TUI drops ids it holds). */
+function fresh() {
+  const ids = new Map();
+  const id = (old) => (ids.has(old) || ids.set(old, `${old.split("_")[0]}_${randomUUID().replace(/-/g, "").slice(0, 20)}`), ids.get(old));
+  return live.map((original) => {
+    const message = structuredClone(original);
+    message.uuid = randomUUID();
+    if (message.message?.id) message.message.id = id(message.message.id);
+    for (const block of Array.isArray(message.message?.content) ? message.message.content : []) {
+      if (block.id) block.id = id(block.id);
+      if (block.tool_use_id) block.tool_use_id = id(block.tool_use_id);
+    }
+    return message;
+  });
+}
+
+const front = createServer((req, res) => res.writeHead(404).end());
+front.on("upgrade", (req, sock) => {
+  const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+  sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  const send = (frame) => sock.write(wsFrame(1, Buffer.from(JSON.stringify(frame))));
+  send({ history, open: false });
+  const onText = async (text) => {
+    const frame = JSON.parse(text);
+    got.push(frame);
+    const event = frame.event;
+    if (event?.type === "control_request") {
+      const response = event.request?.subtype === "interrupt" ? { subtype: "success", request_id: event.request_id } : { subtype: "error", request_id: event.request_id, error: "agentrun: not served" };
+      return send({ message: { type: "control_response", response } });
+    }
+    if (event?.type !== "user") return;
+    if (JSON.stringify(event.message?.content).includes("refuse")) return send({ ack: frame.ack, error: { message: "agentrun: the run refused this turn (stand-in)" } });
+    send({ ack: frame.ack });
+    send({ message: { type: "user", message: event.message, uuid: event.uuid, session_id: "s", parent_tool_use_id: null } });
+    for (const message of fresh()) {
+      await sleep(150);
+      send({ message });
+    }
+  };
+  let buf = Buffer.alloc(0);
+  sock.on("error", () => {});
+  sock.on("data", (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    for (;;) {
+      if (buf.length < 2) return;
+      const op = buf[0] & 0x0f;
+      let length = buf[1] & 0x7f;
+      let at = 2;
+      if (length === 126) {
+        if (buf.length < 4) return;
+        length = buf.readUInt16BE(2);
+        at = 4;
+      }
+      const key = buf.subarray(at, at + 4);
+      at += 4;
+      if (buf.length < at + length) return;
+      const payload = Buffer.from(buf.subarray(at, at + length).map((byte, i) => byte ^ key[i & 3]));
+      buf = buf.subarray(at + length);
+      if (op === 1) onText(payload.toString("utf8"));
+      if (op === 8) sock.end(wsFrame(8, payload));
+    }
+  });
+});
+await new Promise((resolve) => front.listen(0, "127.0.0.1", resolve));
+const attach = () =>
+  new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${front.address().port}/attach`);
+    ws.addEventListener("open", () => resolve(ws), { once: true });
+    ws.addEventListener("error", () => reject(new Error("no front")), { once: true });
+  });
+
+const log = [];
+const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line) });
+const launch = claudeLaunch(shim);
+// The TUI under tmux, its env in a script: tmux would hand it the server's env, not this one.
+const script = join(dir, "tui.sh");
+const quote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;
+writeFileSync(script, `cd ${quote(launch.cwd)}\nenv -i ${Object.entries({ ...launch.env, TERM: "xterm-256color" }).map(([key, value]) => quote(`${key}=${value}`)).join(" ")} ${quote(bin)} ${launch.args.map(quote).join(" ")} 2>${quote(join(dir, "stderr.txt"))}\necho "TUI EXIT $?"\nsleep 60\n`);
+const tmux = (...args) => execFileSync("tmux", ["-L", `agentrun-claude-${process.pid}`, "-f", "/dev/null", ...args], { encoding: "utf8" });
+tmux("new-session", "-d", "-x", "130", "-y", "50", `sh ${quote(script)}`);
+const caps = {};
+const pane = () => tmux("capture-pane", "-p", "-J", "-S", "-");
+let failed;
+try {
+  for (const [kind, arg, ms = 20_000] of JSON.parse(stepsJson)) {
+    if (kind === "sleep") await sleep(arg);
+    if (kind === "type") tmux("send-keys", "-l", arg);
+    if (kind === "key") tmux("send-keys", arg);
+    if (kind === "cap") caps[arg] = pane();
+    if (kind === "wait") {
+      const end = Date.now() + ms;
+      while (!new RegExp(arg).test(pane())) {
+        if (Date.now() > end) throw new Error(`no ${arg} on the pane`);
+        await sleep(200);
+      }
+    }
+  }
+} catch (error) {
+  failed = error.message;
+  caps.failed = pane();
+}
+try {
+  tmux("kill-server");
+} catch {
+  // Gone already.
+}
+shim.close();
+launch.cleanup();
+front.close();
+process.stdout.write(`${JSON.stringify({ failed, caps, got, log })}\n`);
+process.exit(0);

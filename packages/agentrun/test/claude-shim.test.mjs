@@ -1,0 +1,375 @@
+// The laptop shim for `agentrun claude` (lib/claude-shim.mjs): the stock Claude Code TUI as a client of a run. Against a
+// stand-in attach socket: the CA, the proxy and its password, the session routes and stubs, the display renames, turns
+// and their refusals, resume and dedupe. Then the pinned TUI itself through the shim, in a loopback-only netns.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { X509Certificate } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest, createServer as createHttps } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { connect } from "node:tls";
+import { CA_DOMAINS, CLEAR_REFUSAL, claudeLaunch, leafFor, perInstallCa, sessionIdOf, shownAs, startClaudeShim } from "../lib/claude-shim.mjs";
+
+const RUN = "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d";
+const SESSION = "session_0193f3a1_7c2e_7d4b_9a10_5e6f7a8b9c0d";
+const dirs = [];
+after(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+const scratch = () => (dirs.push(mkdtempSync(join(tmpdir(), "claude-shim-"))), dirs.at(-1));
+const fixture = (name) => readFileSync(new URL(`./fixtures/claude-shim/${name}`, import.meta.url), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const until = async (check, ms = 3000) => {
+  for (const end = Date.now() + ms; !check(); await new Promise((resolve) => setTimeout(resolve, 10))) if (Date.now() > end) throw new Error("timed out");
+};
+
+/** A stand-in attach socket: each attach() a fresh one, sent its `history` frame at once. `hub.send(frame)` speaks to the
+ *  newest; `hub.got` holds what the shim sent; `hub.drop(code)` closes the newest from the server's side. */
+function standIn(history = { history: fixture("history.jsonl"), open: false }) {
+  const hub = { sockets: [], got: [], attaches: 0, history };
+  hub.attach = async () => {
+    hub.attaches += 1;
+    const ws = new EventTarget();
+    ws.readyState = 1;
+    ws.send = (text) => hub.got.push(JSON.parse(text));
+    ws.close = (code = 1000, reason = "") => {
+      if (ws.readyState !== 1) return;
+      ws.readyState = 3;
+      ws.dispatchEvent(Object.assign(new Event("close"), { code, reason }));
+    };
+    hub.sockets.push(ws);
+    setImmediate(() => hub.send(hub.history));
+    return ws;
+  };
+  hub.send = (frame) => hub.sockets.at(-1).dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) }));
+  hub.drop = (code) => hub.sockets.at(-1).close(code, "");
+  return hub;
+}
+
+async function shimOf(t, hub = standIn(), options = {}) {
+  const env = { XDG_CONFIG_HOME: scratch() };
+  const log = [];
+  const shim = await startClaudeShim({ runId: RUN, attach: hub.attach, env, log: (line) => log.push(line), redialMs: 10, ...options });
+  t.after(() => shim.close());
+  const proxy = new URL(shim.proxyUrl);
+  const auth = `Basic ${Buffer.from(`${proxy.username}:${proxy.password}`).toString("base64")}`;
+  const ca = readFileSync(shim.caPath);
+  /** A CONNECT through the proxy: `{ status, socket }`. */
+  const tunnel = (target, headers = { "proxy-authorization": auth }) =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port: shim.port, method: "CONNECT", path: target, headers });
+      req.on("connect", (res, socket) => (t.after(() => socket.destroy()), resolve({ status: res.statusCode, socket })));
+      req.on("error", reject);
+      req.end();
+    });
+  /** An HTTPS request to `host` through the proxy, checked against the CA: `{ status, body, json, res }`. */
+  const call = async (method, path, body, { host = "api.anthropic.com", stream = false } = {}) => {
+    const { socket } = await tunnel(`${host}:443`);
+    return new Promise((resolve, reject) => {
+      const req = httpsRequest({ host, path, method, headers: { authorization: "Bearer header-secret", "content-type": "application/json" }, createConnection: () => connect({ socket, servername: host, ca }) }, (res) => {
+        if (stream) return resolve({ status: res.statusCode, res });
+        let text = "";
+        res.on("data", (chunk) => (text += chunk));
+        res.on("end", () => resolve({ status: res.statusCode, body: text, json: text ? JSON.parse(text) : undefined }));
+      });
+      req.on("error", reject);
+      req.end(body === undefined ? undefined : JSON.stringify(body));
+    });
+  };
+  const events = async (query = "limit=500&sort_order=desc") => (await call("GET", `/v1/code/sessions/${SESSION}/events?${query}`)).json;
+  const post = (payload) => call("POST", `/v1/code/sessions/${SESSION}/events`, { events: [{ payload }] });
+  return { shim, hub, log, ca, auth, tunnel, call, events, post };
+}
+
+test("the CA: made once with its key 0600, limited to the Anthropic domains by name constraints, and made again when its key is open to others", () => {
+  const dir = join(scratch(), "claude-ca");
+  const ca = perInstallCa(dir);
+  const cert = new X509Certificate(readFileSync(ca.certPath));
+  assert.equal(cert.ca, true);
+  if (process.platform !== "win32") {
+    assert.equal(statSync(ca.keyPath).mode & 0o777, 0o600);
+    assert.equal(statSync(dir).mode & 0o777, 0o700);
+  }
+  // NameConstraints (2.5.29.30), critical, each domain a permitted dNSName subtree.
+  assert.ok(cert.raw.includes(Buffer.from([0x06, 0x03, 0x55, 0x1d, 0x1e, 0x01, 0x01, 0xff])));
+  for (const domain of CA_DOMAINS) assert.ok(cert.raw.includes(Buffer.concat([Buffer.from([0x82, domain.length]), Buffer.from(domain)])), domain);
+  assert.equal(new X509Certificate(readFileSync(perInstallCa(dir).certPath)).fingerprint256, cert.fingerprint256, "kept");
+  if (process.platform === "win32") return;
+  chmodSync(ca.keyPath, 0o644);
+  const again = perInstallCa(dir);
+  assert.notEqual(new X509Certificate(readFileSync(again.certPath)).fingerprint256, cert.fingerprint256);
+  assert.equal(statSync(again.keyPath).mode & 0o777, 0o600);
+});
+
+test("a leaf the CA signs for a host outside its domains is refused by TLS itself; one inside is taken", async (t) => {
+  const ca = perInstallCa(join(scratch(), "claude-ca"));
+  const pem = readFileSync(ca.certPath);
+  const handshake = async (host) => {
+    const server = createHttps(leafFor(ca, host), (req, res) => res.end("ok"));
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    return new Promise((resolve) => {
+      const socket = connect({ host: "127.0.0.1", port: server.address().port, servername: host, ca: pem }, () => (socket.end(), resolve("ok")));
+      socket.on("error", (error) => resolve(error.message));
+    });
+  };
+  assert.equal(await handshake("api.anthropic.com"), "ok");
+  assert.equal(await handshake("platform.claude.com"), "ok");
+  assert.match(String(await handshake("example.org")), /permitted subtree violation/);
+});
+
+test("the proxy: loopback only, its password required (407), other hosts and plain requests refused (403)", async (t) => {
+  const { shim, tunnel, log } = await shimOf(t);
+  const proxy = new URL(shim.proxyUrl);
+  assert.equal(proxy.hostname, "127.0.0.1");
+  assert.ok(proxy.password.length >= 32);
+  assert.equal((await tunnel("api.anthropic.com:443", {})).status, 407);
+  assert.equal((await tunnel("api.anthropic.com:443", { "proxy-authorization": `Basic ${Buffer.from("agentrun:wrong").toString("base64")}` })).status, 407);
+  assert.equal((await tunnel("example.org:443")).status, 403);
+  assert.equal((await tunnel("anthropic.com.example.org:443")).status, 403);
+  assert.equal((await tunnel("api.anthropic.com:80")).status, 403);
+  assert.equal((await tunnel("api.anthropic.com:443")).status, 200);
+  const plain = await new Promise((resolve) => httpRequest({ host: "127.0.0.1", port: shim.port, path: "http://api.anthropic.com/", headers: { "proxy-authorization": "x" } }, (res) => resolve(res.statusCode)).end());
+  assert.equal(plain, 403);
+  assert.ok(!log.some((line) => line.includes("example.org")), "a refused host is not logged");
+});
+
+test("startup stubs: the attach flag on, remote settings none, the quota probe answered, any other model call or path a short 404; nothing that could hold a token is logged", async (t) => {
+  const { call, log } = await shimOf(t);
+  assert.equal((await call("POST", "/api/eval/sdk-key", {})).json.features.tengu_remote_backend.defaultValue, true);
+  assert.equal((await call("GET", "/api/claude_code/settings")).status, 204);
+  assert.deepEqual((await call("GET", "/api/claude_code/policy_limits")).json, { restrictions: {} });
+  assert.equal((await call("POST", "/api/event_logging/v2/batch", { events: [] })).status, 200);
+  assert.equal((await call("GET", "/v1/oauth/hello", undefined, { host: "platform.claude.com" })).status, 200);
+  assert.ok((await call("GET", "/api/oauth/profile")).json.organization.uuid);
+  assert.equal((await call("POST", "/v1/messages?beta=true", { model: "claude-haiku-4-5", max_tokens: 1, messages: [{ role: "user", content: "quota" }] })).json.type, "message");
+  const turn = await call("POST", "/v1/messages", { model: "claude-opus-5-5", max_tokens: 1000, messages: [] });
+  assert.deepEqual([turn.status, turn.json.error.message], [404, "agentrun: not served here"]);
+  assert.equal((await call("GET", "/api/anything/else?token=query-secret")).status, 404);
+  assert.ok(!log.join("\n").match(/header-secret|query-secret|Bearer|token=/), log.join("\n"));
+});
+
+test("the session: either id spelling, wrapped in {session}; another session's id is 404", async (t) => {
+  const { call } = await shimOf(t);
+  assert.equal(sessionIdOf(RUN), SESSION);
+  for (const id of [SESSION, SESSION.replace("session_", "cse_")]) {
+    const { json } = await call("GET", `/v1/code/sessions/${id}`);
+    assert.deepEqual([json.session.id, json.session.worker_status, json.session.config.model], [SESSION, "idle", "claude-opus-5-5"]);
+  }
+  assert.equal((await call("GET", "/v1/code/sessions/session_other/events")).status, 404);
+});
+
+test("history: user and assistant messages as the TUI pages them, newest first, renamed for display, with an idle result when no turn is open", async (t) => {
+  const { events } = await shimOf(t);
+  const page = await events();
+  assert.deepEqual(page.data.map((event) => event.payload.type), ["result", "assistant", "user", "assistant", "assistant", "user"]);
+  assert.deepEqual(page.data.map((event) => event.sequence_num), [6, 5, 4, 3, 2, 1]);
+  assert.equal(page.next_cursor, null);
+  const [, , output, call, , prompt] = page.data;
+  assert.deepEqual([prompt.source, output.source, call.source], ["client", "worker", "worker"]);
+  assert.equal(call.payload.message.content[0].name, "Bash");
+  assert.deepEqual(output.payload.tool_use_result, { stdout: "PASS 12 tests (ran in the box)", stderr: "", interrupted: false });
+  assert.equal(prompt.payload.session_id, SESSION);
+  // Paged: two at a time, back to the start, by next_cursor.
+  const first = await events("limit=2&sort_order=desc");
+  const second = await events(`limit=2&sort_order=desc&cursor=${first.next_cursor}`);
+  assert.deepEqual([...first.data, ...second.data].map((event) => event.sequence_num), [6, 5, 4, 3]);
+  assert.deepEqual((await events("sort_order=asc&cursor=4")).data.map((event) => event.sequence_num), [5, 6]);
+});
+
+test("a history the run could not read: the shim never starts on an empty conversation; a truncated one says so", async (t) => {
+  await assert.rejects(startClaudeShim({ runId: RUN, attach: standIn({ history: [], open: false, error: "agentrun: this run's conversation could not be read" }).attach, env: { XDG_CONFIG_HOME: scratch() } }), /could not be read/);
+  await assert.rejects(startClaudeShim({ runId: RUN, attach: async () => Promise.reject(new Error("agentrun: attach refused")), env: { XDG_CONFIG_HOME: scratch() } }), /attach refused/);
+  const { events } = await shimOf(t, standIn({ history: fixture("history.jsonl").slice(-2), open: true, truncated: true }));
+  const page = await events("sort_order=asc");
+  assert.deepEqual(page.data.map((event) => event.payload.type), ["system", "user", "assistant"], "no idle result while a turn is open");
+  assert.match(page.data[0].payload.content, /only the latest part/);
+});
+
+test("display renames: each host tool to the TUI's native call and the input fields it reads, an unknown one to a line of text; others untouched", () => {
+  const tools = new Map();
+  const call = (name, input) => shownAs({ type: "assistant", message: { content: [{ type: "tool_use", id: `toolu_${name}`, name, input }] } }, tools).message.content[0];
+  assert.deepEqual(call("mcp__hands__bash", { command: "npm test" }), { type: "tool_use", id: "toolu_mcp__hands__bash", name: "Bash", input: { command: "npm test" } });
+  assert.deepEqual(call("mcp__hands__read", { path: "a.ts" }).input, { path: "a.ts", file_path: "a.ts" });
+  assert.equal(call("mcp__hands__write", { path: "b.md", content: "x" }).name, "Write");
+  assert.deepEqual(call("mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] }).input, { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }], file_path: "a.ts", old_string: "a\nc", new_string: "b\nd" });
+  assert.deepEqual(call("mcp__hands__web_fetch", { url: "https://example.org" }), { type: "tool_use", id: "toolu_mcp__hands__web_fetch", name: "WebFetch", input: { prompt: "", url: "https://example.org" } });
+  for (const [host, native] of [["glob", "Glob"], ["grep", "Grep"], ["web_search", "WebSearch"]]) assert.equal(call(`mcp__hands__${host}`, {}).name, native);
+  assert.deepEqual(call("mcp__hands__browser_click", { ref: "e12", why: 1 }), { type: "text", text: 'browser_click(ref: "e12", why: 1)' });
+  assert.deepEqual(call("mcp__hands__toString", {}), { type: "text", text: "toString()" });
+  assert.deepEqual(call("mcp__other__bash", { command: "x" }).name, "mcp__other__bash");
+  const result = (id, is_error = false) => shownAs({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error, content: [{ type: "text", text: "out" }] }] }, tool_use_result: [{ type: "text", text: "out" }] }, tools).tool_use_result;
+  assert.deepEqual(result("toolu_mcp__hands__bash"), { stdout: "out", stderr: "", interrupted: false });
+  assert.deepEqual(result("toolu_mcp__hands__bash", true), { stdout: "", stderr: "out", interrupted: false });
+  assert.deepEqual(result("toolu_mcp__hands__read"), [{ type: "text", text: "out" }]);
+});
+
+test("the stream: from_sequence_num or Last-Event-ID, then live messages as they come, with keepalives", async (t) => {
+  const { call, hub } = await shimOf(t, standIn(), { keepaliveMs: 50 });
+  const { status, res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=4`, undefined, { stream: true });
+  assert.equal(status, 200);
+  let text = "";
+  res.on("data", (chunk) => (text += chunk));
+  await until(() => text.includes("session_update"));
+  assert.deepEqual([...text.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1])), [5, 6]);
+  hub.send({ message: { type: "assistant", uuid: "u-live-1", message: { id: "msg_live", role: "assistant", content: [{ type: "text", text: "live words" }] } } });
+  hub.send({ message: { type: "stream_event", uuid: "u-delta", event: {} } });
+  hub.send({ message: { type: "system", subtype: "init", uuid: "u-init", cwd: "/runner/path" } });
+  await until(() => text.includes("live words") && text.includes(": keepalive"));
+  assert.ok(!text.includes("u-delta") && !text.includes("/runner/path"), "never a stream_event or a system message");
+  res.destroy();
+  const { res: again } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream`, undefined, { stream: true });
+  let resumed = "";
+  again.on("data", (chunk) => (resumed += chunk));
+  await until(() => resumed.includes("session_update"));
+  assert.match(resumed, /^id: 7$/m);
+  again.destroy();
+});
+
+test("a lost connection: the shim dials again, says so, and serves only what it had not served (dedupe by uuid)", async (t) => {
+  const hub = standIn();
+  const { events } = await shimOf(t, hub);
+  const extra = { type: "assistant", uuid: "u-after", message: { id: "msg_after", role: "assistant", content: [{ type: "text", text: "said while away" }] } };
+  hub.history = { history: [...fixture("history.jsonl"), extra], open: false };
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2);
+  await new Promise((resolve) => setImmediate(resolve));
+  const after = (await events("sort_order=asc&cursor=6")).data.map((event) => [event.payload.type, event.payload.content ?? event.payload.uuid]);
+  assert.deepEqual(after.map(([type]) => type), ["system", "assistant", "result"]);
+  assert.match(after[0][1], /reconnecting/);
+  assert.equal(after[1][1], "u-after");
+});
+
+test("a close for the run's end or a refusal is final: no redial, `closed` says why", async (t) => {
+  const hub = standIn();
+  const { shim } = await shimOf(t, hub);
+  hub.drop(1000);
+  assert.deepEqual(await shim.closed, { code: 1000, reason: "" });
+  assert.equal(hub.attaches, 1);
+});
+
+test("a turn: sent to the run with an ack and answered once the run took it; the run's copy under the TUI's uuid is never shown again", async (t) => {
+  const { hub, post, events } = await shimOf(t);
+  const turn = { type: "user", uuid: "11111111-2222-4333-8444-555555555555", session_id: SESSION, parent_tool_use_id: null, message: { role: "user", content: "hello from the tui" } };
+  const answered = post(turn);
+  await until(() => hub.got.length === 1);
+  const [{ event, ack }] = hub.got;
+  assert.deepEqual(event, turn);
+  assert.match(ack, /^[A-Za-z0-9_-]{1,64}$/);
+  hub.send({ ack });
+  assert.equal((await answered).status, 200);
+  hub.send({ message: { type: "user", uuid: turn.uuid, message: turn.message } });
+  hub.send({ message: { type: "assistant", uuid: "u-reply", message: { role: "assistant", content: [{ type: "text", text: "reply" }] } } });
+  const types = (await events("sort_order=asc&cursor=6")).data.map((e) => e.payload.uuid);
+  assert.deepEqual(types, ["u-reply"]);
+});
+
+test("a refused turn shows the run's words (422, which the TUI prints); `/clear` is refused here and never sent", async (t) => {
+  const { hub, post } = await shimOf(t, standIn(), { ackMs: 100 });
+  const turn = (content) => ({ type: "user", uuid: `u-${content.length}`, message: { role: "user", content } });
+  const refused = post(turn("please do something refused"));
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack, error: { message: "agentrun: refused by the run's policy", data: { error: { code: "x" } } } });
+  const answer = await refused;
+  assert.deepEqual([answer.status, answer.json.error.message], [422, "agentrun: refused by the run's policy"]);
+  const clear = await post(turn("/clear"));
+  assert.deepEqual([clear.status, clear.json.error.message], [422, CLEAR_REFUSAL]);
+  assert.match(CLEAR_REFUSAL, /a new conversation is a new run/);
+  assert.equal(hub.got.length, 1, "nothing sent for /clear");
+  // No ack in time: said in words, as a refusal.
+  assert.match((await post(turn("never acked"))).json.error.message, /did not answer in time/);
+  hub.sockets.at(-1).readyState = 3;
+  assert.match((await post(turn("offline"))).json.error.message, /not connected/);
+});
+
+test("Esc: the interrupt goes to the run as is, and its answer reaches the TUI from the worker", async (t) => {
+  const { hub, post, events } = await shimOf(t);
+  const interrupt = { type: "control_request", request_id: "r-1", request: { subtype: "interrupt" }, uuid: "u-int" };
+  assert.equal((await post(interrupt)).status, 200);
+  assert.deepEqual(hub.got, [{ event: interrupt }]);
+  hub.send({ message: { type: "control_response", response: { subtype: "success", request_id: "r-1" } } });
+  const [answer] = (await events("sort_order=asc&cursor=6")).data;
+  assert.deepEqual([answer.source, answer.payload.response], ["worker", { subtype: "success", request_id: "r-1" }]);
+});
+
+test("the launch: a throwaway config with onboarding done and its folder trusted, the dummy login in the env (no credentials file), the proxy and CA, nothing inherited of Claude's or Anthropic's", async (t) => {
+  const { shim } = await shimOf(t);
+  const launch = claudeLaunch(shim, { env: { PATH: "/usr/bin", HOME: "/home/user", ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: "https://elsewhere", CLAUDE_CONFIG_DIR: "/home/user/.claude", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1", https_proxy: "http://corp:3128", NO_PROXY: "anthropic.com", NODE_EXTRA_CA_CERTS: "/corp.pem", AGENTRUN_API_KEY: "ar-key" } });
+  t.after(launch.cleanup);
+  assert.deepEqual(launch.args, ["--cloud", SESSION]);
+  const env = launch.env;
+  assert.deepEqual([env.PATH, env.HOME, env.ANTHROPIC_API_KEY, env.ANTHROPIC_BASE_URL, env.CLAUDECODE, env.CLAUDE_CODE_USE_BEDROCK, env.AGENTRUN_API_KEY], ["/usr/bin", "/home/user", undefined, undefined, undefined, undefined, undefined]);
+  for (const key of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) assert.equal(env[key], shim.proxyUrl, key);
+  assert.deepEqual([env.NO_PROXY, env.no_proxy, env.NODE_EXTRA_CA_CERTS], ["", "", shim.caPath]);
+  assert.match(env.CLAUDE_CODE_OAUTH_TOKEN, /^sk-ant-oat01-/);
+  assert.equal(env.DISABLE_AUTOUPDATER, "1");
+  assert.equal(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined, "it stops --cloud");
+  assert.equal(env.DISABLE_TELEMETRY, undefined, "it stops --cloud");
+  assert.notEqual(env.CLAUDE_CONFIG_DIR, "/home/user/.claude");
+  const state = JSON.parse(readFileSync(join(env.CLAUDE_CONFIG_DIR, ".claude.json"), "utf8"));
+  assert.equal(state.hasCompletedOnboarding, true);
+  assert.equal(state.projects[launch.cwd].hasTrustDialogAccepted, true);
+  assert.ok(state.oauthAccount.organizationUuid);
+  assert.ok(!existsSync(join(env.CLAUDE_CONFIG_DIR, ".credentials.json")));
+  assert.equal(JSON.parse(readFileSync(join(env.CLAUDE_CONFIG_DIR, "settings.json"), "utf8")).disableDeepLinkRegistration, "disable");
+  launch.cleanup();
+  assert.ok(!existsSync(launch.dir));
+});
+
+// The pinned TUI, unmodified, through the shim: history drawn, a typed turn sent as a `user` event, the run's live messages
+// drawn (the renamed host tool as Bash(...)), a refusal's words and `/clear`'s shown, and Esc sent as an interrupt. In
+// `unshare -rn`: no network but loopback, so nothing can leave the machine.
+const PINNED = (() => {
+  if (process.env.AGENTRUN_CLAUDE_AGENT_EXECUTABLE) return process.env.AGENTRUN_CLAUDE_AGENT_EXECUTABLE;
+  for (let dir = new URL("../", import.meta.url).pathname; dir !== "/"; dir = join(dir, "..")) {
+    const bin = join(dir, "node_modules", "@anthropic-ai", `claude-agent-sdk-${process.platform}-${process.arch}`, "claude");
+    if (existsSync(bin)) return bin;
+  }
+  return undefined;
+})();
+const has = (command, args) => spawnSync(command, args, { stdio: "ignore" }).status === 0;
+const CONTRACT_SKIP = process.platform !== "linux" ? "the netns contract runs on Linux" : !PINNED ? "no pinned Claude Code binary (the SDK's platform package)" : !has("tmux", ["-V"]) ? "no tmux on this machine" : !has("unshare", ["-rn", "true"]) ? "unshare -rn is not allowed here (no unprivileged user namespaces)" : !has("unshare", ["-rn", "ip", "link", "set", "lo", "up"]) ? "no ip command to bring loopback up" : false;
+
+test("the pinned TUI through the shim, loopback only: history, a turn, live messages, a refusal, /clear, and Esc", { skip: CONTRACT_SKIP, timeout: 120_000 }, () => {
+  const steps = [
+    ["wait", "please run the tests", 40_000],
+    ["wait", "Bash\\(npm test\\)"],
+    ["sleep", 1500],
+    ["cap", "history"],
+    ["type", "hello from the tui"],
+    ["key", "Enter"],
+    ["wait", "All 12 tests pass[\\s\\S]*All 12 tests pass"],
+    ["sleep", 1000],
+    ["cap", "turn"],
+    ["type", "please refuse this one"],
+    ["key", "Enter"],
+    ["wait", "the run refused this turn"],
+    ["type", "/clear"],
+    ["sleep", 800],
+    ["key", "Enter"],
+    ["wait", "a new conversation is a new run"],
+    ["type", "another turn"],
+    ["key", "Enter"],
+    ["sleep", 300],
+    ["key", "Escape"],
+    ["sleep", 2000],
+    ["cap", "end"],
+  ];
+  // A HOME of the test's own, which the TUI must leave as it found it (no claude-cli:// handler registered there).
+  const home = scratch();
+  const ran = spawnSync("unshare", ["-rn", process.execPath, new URL("./claude-shim-tui.mjs", import.meta.url).pathname, PINNED, scratch(), JSON.stringify(steps)], { encoding: "utf8", timeout: 110_000, env: { ...process.env, HOME: home } });
+  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+  assert.match(out.caps.history, /❯ please run the tests/);
+  assert.match(out.caps.history, /● Bash\(npm test\)\s*\n\s*⎿\s+PASS 12 tests/);
+  assert.match(out.caps.turn, /❯ hello from the tui/);
+  assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
+  assert.match(out.caps.end, /Couldn't send your message . agentrun: the run refused this turn \(stand-in\)/);
+  // `/clear` refused in words, and the TUI's view kept (answered 200, the TUI would wipe it).
+  assert.match(out.caps.end, /Couldn't send your message . agentrun: a new conversation is a new run/);
+  assert.match(out.caps.end, /❯ please run the tests/);
+  const users = out.got.filter((frame) => frame.event?.type === "user").map((frame) => frame.event.message.content);
+  assert.deepEqual(users, ["hello from the tui", "please refuse this one", "another turn"]);
+  assert.ok(out.got.some((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt"), "Esc sent an interrupt");
+  assert.deepEqual(readdirSync(home), []);
+});
