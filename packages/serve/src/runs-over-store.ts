@@ -99,6 +99,15 @@ function importedRefusal(moment: RunMoment): ApiError {
   });
 }
 
+/** Archiving closes a run: it, or a run of its archived agent, takes no message (nor a person's `!command`: attachCheck),
+ *  said as archived (never as finished). Another system's agent is archived only by its delete: said so, as every run of
+ *  it is refused (AgentDeleting). */
+export async function refuseArchived(store: Pick<Store, "agents">, moment: RunMoment): Promise<void> {
+  const archivedAgent = moment.archived === "agent" ? await store.agents.get(moment.agentId) : null;
+  if (archivedAgent && ownedElsewhere(archivedAgent)) throw new AgentDeleting(moment.agentId);
+  if (moment.archived !== undefined) throw archivedRefusal(moment);
+}
+
 /** An archived run, or a run of an archived agent, takes no message: archiving closes it. Said as archived, never as
  *  finished, with the way back: unarchive it (or its agent), or start a new run. */
 function archivedRefusal(moment: RunMoment): ApiError {
@@ -120,6 +129,11 @@ function finished(moment: RunMoment): ApiError {
   return new ApiError("not_continuable", `${why} Start a new run of the agent.`, {
     next_action: { type: "request", method: "POST", path: `/agents/${moment.agentId}/runs`, caller_supplies: ["input", "Idempotency-Key"] },
   });
+}
+
+/** A cancelled run takes no message (nor a person's `!command`: attachCheck), whether or not its end is written yet. */
+export function refuseCancelled(moment: RunMoment): void {
+  if (moment.cancelled) throw finished(moment);
 }
 
 /** A new message id, as runs.ts minted one for a message with no caller id. */
@@ -308,13 +322,8 @@ export async function message(
   // a start, or opening it again once it ended), so it is refused as its start is (computer-held.ts).
   const heldModel = readLaunchBody(launchBody)?.hold?.refused;
   if (heldModel) throw heldRefused(heldModel);
-  // Archiving closes a run: it, or a run of its archived agent, takes no message, said as archived (never as finished). Another
-  // system's agent is archived only by its delete: said so, as every run of it is refused (AgentDeleting).
-  const archivedAgent = moment.archived === "agent" ? await store.agents.get(moment.agentId) : null;
-  if (archivedAgent && ownedElsewhere(archivedAgent)) throw new AgentDeleting(moment.agentId);
-  if (moment.archived !== undefined) throw archivedRefusal(moment);
-  // A cancelled run takes no message, whether or not its end is written yet.
-  if (moment.cancelled) throw finished(moment);
+  await refuseArchived(store, moment);
+  refuseCancelled(moment);
   // A message that may not answer a person (a trigger's) is refused while the run waits on one, before anything else, as the
   // old door refused it (WAITING): it never declines a parked approval, nor answers a question or a cap's pause.
   if (answers === false && moment.waitsOnPerson) throw waitingRefusal();

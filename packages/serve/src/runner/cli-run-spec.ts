@@ -16,20 +16,22 @@ import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
 import { runToolCheck, servedCheckOf, toolCheckOf } from "../learning-judge.js";
 import { constants } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, type FileHandle, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
-import { stopRunWith } from "../paid-calls.js";
+import { bookedIn, stopRunWith } from "../paid-calls.js";
+import { widestForm } from "../held-form.js";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec } from "@parcha/agentrun-kernel";
+import { exitCodeOf } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { putAgentAttach } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
-import { ATTACH_FIRST_MS, type AttachableSession, attachable, attachMessage, handedAttachFd, type RunFront, startRunFront } from "./codex-run-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachable, attachCheck, attachMessage, handedAttachFd, keptOutput, type RunFront, type RunShell, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
@@ -63,6 +65,7 @@ import { withFalVoice } from "../workspace/fal-voices.js";
 import { BROWSER_SKILL, withDeviceSkill, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
 import { runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
+import type { Hands } from "../workspace/hands.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
@@ -90,7 +93,8 @@ import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
-import { entriesOf } from "./loop.js";
+import { agentEntriesOf, entriesOf } from "./loop.js";
+import { toolCalls } from "./journal-kinds.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
 import { claudeSkillArgs, KNOWS_NOTHING } from "../claude-skill-args.js";
 import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, runCostOf } from "./metrics.js";
@@ -948,8 +952,22 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         // A client's words are cut of what the run holds, as a console message's are, before they are written.
         // The person the server named at the client's attach (caller) is whom the turn is checked for (message-check.ts).
         submit: (text, id, caller) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller)),
+        // A person's `!command`, held to the checks a turn of theirs is (the message check for the person named at its
+        // attach among them), cut as its words would be, before it runs.
+        check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller)),
         interrupt,
       },
+      // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as
+      // the model's bash call goes: asked as `bash` with its command, counted with the journal's calls of it.
+      ...(tools.shell === "computer" && granted.includes("bash")
+        ? {
+            shell: computerShell(tools.hands, tools.cwd, async (command) => {
+              const callId = `user-shell-${randomUUID()}`;
+              const refused = gateWords(await gate({ callId, tool: "bash" as never, args: { command } }, { ran: async (tool) => toolCalls(await agentEntriesOf(deps.journal(claim), context), tool) }));
+              return refused !== undefined ? { refused } : { release: () => gate.release(callId) };
+            }, redact, () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])]),
+          }
+        : {}),
       listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
       redact,
       // The values both redactors hold, read as each streamed delta comes (codex-run-front.ts streamScreen).
@@ -1387,5 +1405,79 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       holds,
     }, () => { remoteProjectCapture = true; }) } : {}),
     endCheckout: () => holds.endCheckout(),
+  };
+}
+
+/** Why the run's gate does not let a person's `!command` run, from its answer: undefined on a plain allow alone. An ask is
+ *  refused too: no one can approve a person's own command mid-run. */
+function gateWords(answer: unknown): string | undefined {
+  if (answer === "allow") return undefined;
+  if (answer && typeof answer === "object" && "deny" in answer && typeof (answer as { deny: unknown }).deny === "string") return `agentrun: the command was not run: ${(answer as { deny: string }).deny}`;
+  if (answer === "ask" || (answer && typeof answer === "object" && "ask" in answer)) return "agentrun: the command was not run: this run's bash asks for approval first, and a ! command can't be approved";
+  return "agentrun: the command was not run: this run's tool settings deny bash";
+}
+
+/** The most of a person's `!command`'s output kept: what is past it is said dropped, never held. */
+const SHELL_OUTPUT_MAX = 1 << 20;
+/** The least read past SHELL_OUTPUT_MAX, whatever the run holds when its read begins: room for a value first held while
+ *  the command runs (a token minted meanwhile), which the read-ahead then grows to as well. */
+const SHELL_READ_AHEAD_MIN = 64 << 10;
+
+/** The run's shell in its computer, for a person's `!command` (codex-run-front.ts RunShell): the run's own exec (`hands`,
+ *  in the run's folder there, with the environment the model's commands get), its time cut at what one exec may run. Each
+ *  command runs inside a call's booking, as the model's tool calls do (paid-calls.ts bookedIn), so a run's sandbox not
+ *  made yet is made by it as by the model's first call. Each of its streams is cut by the run's redactor (`redact`, the
+ *  values `held` holds) on its own before it is kept to SHELL_OUTPUT_MAX (keptOutput); its output is the standard output
+ *  then the error output, never the two interleaved, cut once more joined. */
+export function computerShell(hands: Hands, cwd: string, admit: RunShell["admit"], redact: (text: string) => string, held: () => readonly string[]): RunShell {
+  return {
+    cwd,
+    maxMs: hands.maxExecS * 1000,
+    admit,
+    run: async (command, { timeoutMs, signal }) => {
+      // The read-ahead: one held value's widest form, of the values held as each piece comes and once more at the cut,
+      // never less than SHELL_READ_AHEAD_MIN.
+      const carryNow = () => Math.max(SHELL_READ_AHEAD_MIN, widestForm(held()));
+      let carry = carryNow();
+      // Each stream read, capped and redacted on its own, never joined raw: the two come at once, and a value written to
+      // one in pieces with the other's text between would reach the redactor split.
+      const reads = { stdout: { raw: "", more: 0 }, stderr: { raw: "", more: 0 } };
+      const ran = await bookedIn({ call: `user-shell-${randomUUID()}` }, () => hands.exec(command, {
+        timeoutS: Math.max(1, Math.min(Math.ceil(timeoutMs / 1000), hands.maxExecS)),
+        onOutput: ({ stream, data }) => {
+          // Read to the cap and one held value's widest form past it: whatever begins before the cut is cut whole.
+          carry = Math.max(carry, carryNow());
+          const read = reads[stream === "stderr" ? "stderr" : "stdout"];
+          // Once anything was dropped, nothing more is read, however the read-ahead grows: what is read stays one run of
+          // the stream, with no gap a value could span. A wider read-ahead then moves the cut back instead (below).
+          if (read.more > 0) return void (read.more += data.length);
+          const room = SHELL_OUTPUT_MAX + carry - read.raw.length;
+          read.raw += data.slice(0, Math.max(room, 0));
+          read.more += Math.max(data.length - Math.max(room, 0), 0);
+        },
+      }, signal));
+      // A value held only once the read had stopped short of its widest form: what came past the read is gone, so the cut
+      // moves back to one such form before the read's end, where whatever begins before it was read whole.
+      carry = Math.max(carry, carryNow());
+      const keptOf = ({ raw, more }: { raw: string; more: number }, what: string): string => {
+        const cap = more > 0 ? Math.max(0, Math.min(SHELL_OUTPUT_MAX, raw.length - carry)) : SHELL_OUTPUT_MAX;
+        const kept = keptOutput(raw, cap, carry, redact);
+        const dropped = more + Math.max(raw.length - cap, 0);
+        return kept.cut ? `${kept.text}${kept.text.endsWith("\n") ? "" : "\n"}[${dropped} more characters of ${what} not kept]\n` : kept.text;
+      };
+      // Shown as the command's output: its standard output, then its error output, each as kept. Joined, the two are cut
+      // once more: a held value's form may run across lines, so one whose start ends the first and whose rest begins the
+      // second is whole again only here. A redactor that fails on it withholds the output.
+      const out = keptOf(reads.stdout, "output");
+      const errors = keptOf(reads.stderr, "error output");
+      const joined = out && errors && !out.endsWith("\n") ? `${out}\n${errors}` : `${out}${errors}`;
+      let output: string;
+      try {
+        output = redact(joined);
+      } catch {
+        output = "[redacted]\n";
+      }
+      return { exitCode: exitCodeOf(ran) ?? null, output, timedOut: ran.timedOut };
+    },
   };
 }

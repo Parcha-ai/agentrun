@@ -150,6 +150,8 @@ export interface CodexAdapterOptions {
 /** A session of an adapter made with `attach`: a client joins its live app-server, its turns going through `door`. */
 export interface CodexAttachSession extends AdapterSession {
   attach(client: AttachClient, door: AttachDoor): Attached;
+  /** A person's own command's record put into the session's thread (CodexAttachHub.record). */
+  record(text: string): Promise<void>;
 }
 
 /** The adapter's event for a harness live event, if it has one: a tool's by the host's name for it (`hostName`). */
@@ -652,7 +654,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // The session's one model route, for the host's own request beside Codex's: the session's host port, which never
         // restarts once closed.
         port: (label: string) => (session.phase === "closed" || hostClosed ? undefined : { url: hostPort.url, key: hostPort.sideKey(label), model: modelFor(spec), api: "openai-responses" as const }),
-        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door) } : {}),
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), record: (text: string) => hub.record(text) } : {}),
       };
     },
   };
