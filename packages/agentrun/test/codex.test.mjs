@@ -52,11 +52,11 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0 } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
-  let status = "queued";
+  let status = runStatus;
   let pending;
   const server = createServer(async (req, res) => {
     let body = "";
@@ -67,10 +67,37 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     if (req.method === "GET" && req.url === `/v2/agents/${agent}`) return (seen.agentReads += 1), res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ agent_id: agent, definition }));
     // --task, sent once the session is up: when it came, against the attach probes the CLI made first.
     if (req.method === "POST" && req.url === "/v2/runs/run-7/messages") return seen.messages.push({ body: JSON.parse(body), afterProbes: seen.probes, attachedBefore: seen.attachedAt !== undefined }), res.writeHead(202, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", message_id: "m-1" }));
+    // The run's timeline, one page: its start's message (the task, when there was one) as a person's `user_message`, then
+    // `otherMessages` more, as another client's.
+    if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) {
+      seen.timelineReads = (seen.timelineReads ?? 0) + 1;
+      // `timelineDelayMs`: each page answered that late. `timelineFn(url, seen, status)`: a page of the test's own
+      // ({ status, body }), or "hang" for one never answered.
+      if (timelineDelayMs) await new Promise((resolve) => setTimeout(resolve, timelineDelayMs));
+      if (timelineFn) {
+        const said = timelineFn(new URL(req.url, "http://x"), seen, status);
+        if (said === "hang") return void held.push(res);
+        return res.writeHead(said.status ?? 200, { "content-type": "application/json" }).end(JSON.stringify(said.body));
+      }
+      const task = seen.creates[0]?.input?.content;
+      const rows = [...(task ? [{ id: "r-1", kind: "user_message", summary: `You: ${task}`, text: task }] : []), ...Array.from({ length: otherMessages }, (_, i) => ({ id: `r-o${i}`, kind: "user_message", summary: "You: more", text: `more ${i}` }))];
+      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, state: "working", rows, next_after: rows.length, has_more: false }));
+    }
+    // A run's cancel: each one kept; answered 202, or `cancelAnswer` ({ status, body }).
+    if (req.method === "POST" && /^\/v2\/runs\/[^/]+\/cancel$/.test(req.url)) {
+      (seen.cancels ??= []).push(req.url);
+      // `cancelHangs`: the cancel never answered (a server that hangs), let go at the test's end.
+      if (cancelHangs) return void held.push(res);
+      // The cancel route answers once the cancel is queued: 202, the run not yet terminal.
+      const said = cancelAnswer ?? { status: 202, body: JSON.stringify({ run_id: "run-7", cancel_requested: true, already_terminal: false, status: "working" }) };
+      return res.writeHead(said.status, { "content-type": "application/json" }).end(said.body);
+    }
     if (req.method === "POST" && req.url === `/v2/agents/${agent}/runs`) {
       seen.creates.push(JSON.parse(body));
-      return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "queued" }));
+      return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "queued", ...(existing ? { existing: true } : {}) }));
     }
+    // `readDelayMs`: the run's read answered that late once the session was probed (the refused attach's cancel reads it).
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && readDelayMs && seen.probes > 0) await new Promise((resolve) => setTimeout(resolve, readDelayMs));
     if (req.method === "GET" && req.url === "/v2/runs/run-7") seen.reads += 1;
     // A server still opening its store answers 503 (a restart's first seconds).
     // A server that answers nothing more once the session closed for the run's end (one restarting, say).
@@ -86,6 +113,31 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     if (req.url !== "/v2/runs/run-7/attach/codex") return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    // `refusedFrames`: a refusal written as an edge re-frames one (each string written apart, 30 ms between), the
+    // connection kept open after it.
+    if (refusedFrames) {
+      seen.probes += 1;
+      socket.on("error", () => {});
+      refusedFrames.forEach((frame, i) => setTimeout(() => socket.writable && socket.write(frame, "latin1"), i * 30));
+      return;
+    }
+    // `reattachRefused`: the probe's connection up (101); the TUI's first connection up with the session's first message,
+    // then ended as a session that stopped (the TUI reconnects); every connection after it refused (1008, the reason)
+    // before any message of the session's.
+    if (reattachRefused !== undefined) {
+      seen.probes += 1;
+      const n = (seen.reattaches = (seen.reattaches ?? 0) + 1);
+      socket.on("data", () => {}).on("error", () => {});
+      socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+      if (n === 1) return;
+      if (n === 2) {
+        const first = Buffer.from('{"method":"thread/started"}');
+        socket.write(Buffer.concat([Buffer.from([0x81, first.length]), first]));
+        return void setTimeout(() => socket.end(), 150);
+      }
+      const reason = Buffer.from(reattachRefused);
+      return void setTimeout(() => socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x03, 0xf0]), reason])), 50);
+    }
     // `resetMidBody`: a 403 whose body the connection loses part way (a reset).
     if (resetMidBody) {
       seen.probes += 1;
@@ -99,9 +151,12 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
       seen.refusedSockets = (seen.refusedSockets ?? 0) + 1;
       const reason = Buffer.from(refuseClose);
       socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+      // `closeAfterFrame`: the session's first message sent before the close, as a recheck closes an attach in use.
+      const first = Buffer.from('{"method":"thread/started"}');
+      if (closeAfterFrame) socket.write(Buffer.concat([Buffer.from([0x81, first.length]), first]));
       setTimeout(() => {
         socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x03, 0xf0]), reason]));
-        if (seen.refusedSockets > 1) status = "completed";
+        if (seen.refusedSockets > 1 && refusalEndsRun) status = "completed";
       }, 100);
       return void socket.on("data", () => {}).on("error", () => {});
     }
@@ -271,6 +326,248 @@ test("a task run that answered and ended before the TUI attached: its answer, it
   assert.ok(out.err.includes(`agentrun codex: run run-7 completed before the TUI attached. http://console.example/runs/run-7\n  To continue it: agentrun runs message run-7 --content TEXT --base-url ${base}, or the console\n`), out.err);
   assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
   assert.deepEqual(seen.creates, [{ input: { content: "Fix the login page" } }]);
+});
+
+test("a refusal close after the session's first message (an attach in use, its access lost or a recheck refused) cancels nothing: the run goes on", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-close-in-use");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const { seen, base } = await standIn(t, { refuseClose: "Too many requests: try again shortly.", closeAfterFrame: true });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.equal(seen.cancels, undefined, "never cancelled");
+  assert.match(out.err, /Too many requests: try again shortly\./);
+  assert.doesNotMatch(out.err, /cancel/);
+});
+
+test("a refused attach to a run the server answered as existing (one this command joined) cancels nothing; a cancel of a run that ended says nothing of it", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-existing");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const joined = await standIn(t, { refused: { status: 403 }, existing: true });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", joined.base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.equal(joined.seen.cancels, undefined, "a joined run is not this command's to cancel");
+  for (const status of [409, 410]) {
+    const ended = await standIn(t, { refused: { status: 403 }, cancelAnswer: { status, body: JSON.stringify({ error: { code: "conflict", message: "the run ended" } }) } });
+    const late = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", ended.base, "--codex", codex], { cwd: dir });
+    assert.equal(late.code, 1, late.err);
+    assert.equal(ended.seen.cancels?.length, 1);
+    assert.doesNotMatch(late.err, /not cancelled|cancelled/, `${status}: nothing said of a run that ended`);
+    assert.ok(late.err.includes("Attaching a terminal to this run was refused (403)."), late.err);
+  }
+});
+
+test("a 403 an edge re-framed as chunked (keep-alive) prints the server's message, read across chunk boundaries; a malformed chunk prints the plain line", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-chunked");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const json = Buffer.from(JSON.stringify({ error: { code: "forbidden", message: "Only the run’s owner can attach to it." } }), "utf8").toString("latin1");
+  const head = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+  const chunk = (text) => `${Buffer.byteLength(text, "latin1").toString(16)}\r\n${text}\r\n`;
+  // Three chunks, cut inside the JSON (and inside the multi-byte apostrophe), each written apart; the last chunk, then
+  // nothing more: the connection stays open, as keep-alive leaves it.
+  const cuts = [0, 17, 40, json.length];
+  const frames = [head, ...cuts.slice(1).map((at, i) => chunk(json.slice(cuts[i], at))), "0\r\n\r\n"];
+  for (const [what, refusedFrames, line] of [
+    ["chunked", frames, "Only the run’s owner can attach to it."],
+    ["a size split across writes", [head, ...frames.slice(1).join("").match(/[\s\S]{1,7}/g)], "Only the run’s owner can attach to it."],
+    ["a malformed chunk size", [head, "zz\r\n{}\r\n0\r\n\r\n"], "Attaching a terminal to this run was refused (403)."],
+    ["a chunk longer than it says", [head, "2\r\n{}}\r\n0\r\n\r\n"], "Attaching a terminal to this run was refused (403)."],
+  ]) {
+    const { seen, base } = await standIn(t, { refusedFrames });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir });
+    assert.equal(out.code, 1, `${what}: ${out.err}`);
+    assert.ok(out.err.includes(line), `${what}: ${out.err}`);
+    assert.equal(seen.probes, 1, what);
+  }
+});
+
+test("a refused attach cancels the run this command started (its task or none), then says the refusal, exit 1; a run named with --run is never cancelled", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-cancel");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const refused = { status: 403, body: JSON.stringify({ error: { code: "forbidden", message: "Only the run's owner can attach to it." } }) };
+  for (const more of [["--task", "Fix it"], []]) {
+    const { seen, base } = await standIn(t, { refused });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, ...more], { cwd: dir });
+    assert.equal(out.code, 1, out.err);
+    assert.deepEqual(seen.cancels, ["/v2/runs/run-7/cancel"], `${more.join(" ")}: the run it started, cancelled once`);
+    assert.match(out.err, /agentrun codex: run run-7: cancellation requested, as its terminal was refused, so nothing more runs or bills\.\n[\s\S]*Only the run's owner can attach to it\./, out.err);
+  }
+  // --run: the person's own run, refused, is left as it is.
+  const { seen, base } = await standIn(t, { refused });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.equal(seen.cancels, undefined, "never cancelled");
+  assert.match(out.err, /Only the run's owner can attach to it\./);
+  assert.doesNotMatch(out.err, /cancel/);
+});
+
+test("a refused attach whose cancel fails says so in one line, with how to cancel it, then the refusal, exit 1", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-cancel-fails");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const { seen, base } = await standIn(t, { refused: { status: 403 }, cancelAnswer: { status: 500, body: JSON.stringify({ error: { code: "internal", message: "the store is down" } }) } });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--task", "Fix it"], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.equal(seen.cancels?.length, 1);
+  const lines = out.err.split("\n").filter((line) => line.includes("not cancelled"));
+  assert.deepEqual(lines, ["agentrun codex: run run-7 was not cancelled (the store is down): cancel it with agentrun runs cancel run-7"]);
+  assert.ok(out.err.includes("Attaching a terminal to this run was refused (403)."), out.err);
+});
+
+test("a cancel the server answers 202 with already_terminal (the run had ended) says nothing of it; a queued cancel is said as requested, never as done", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-cancel-202");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const ended = await standIn(t, { refused: { status: 403 }, cancelAnswer: { status: 202, body: JSON.stringify({ run_id: "run-7", cancel_requested: false, already_terminal: true, status: "completed" }) } });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", ended.base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.equal(ended.seen.cancels?.length, 1);
+  assert.doesNotMatch(out.err, /cancel/, out.err);
+  assert.ok(out.err.includes("Attaching a terminal to this run was refused (403)."), out.err);
+  const queued = await standIn(t, { refused: { status: 403 } });
+  const said = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", queued.base, "--codex", codex], { cwd: dir });
+  assert.match(said.err, /run run-7: cancellation requested/);
+  assert.doesNotMatch(said.err, /run run-7 cancelled/, "a queued cancel is never said as done");
+});
+
+test("a cancel that does not answer within its 5 s is said unconfirmed, with how to cancel it, and never holds the refusal past it", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-cancel-hangs");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const { seen, base } = await standIn(t, { refused: { status: 403 }, cancelHangs: true });
+  const started = Date.now();
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+  const took = Date.now() - started;
+  assert.equal(out.code, 1, out.err);
+  assert.equal(seen.cancels?.length, 1);
+  assert.deepEqual(out.err.split("\n").filter((line) => line.includes("not cancelled")), ["agentrun codex: run run-7 was not cancelled (no answer within 5 s): cancel it with agentrun runs cancel run-7"]);
+  assert.ok(out.err.includes("Attaching a terminal to this run was refused (403)."), out.err);
+  assert.ok(took < 15_000, `the refusal waited ${took} ms`);
+});
+
+test("a refusal on a reconnect, before the new connection's first message, cancels nothing once this command was attached: the session's first message was heard on an earlier connection", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-reconnect");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, RECONNECTING_CODEX);
+  chmodSync(codex, 0o755);
+  const { seen, base } = await standIn(t, { reattachRefused: "Only the run's owner can attach to it." });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, RECONNECTS: join(dir, "reconnects") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.ok(seen.reattaches >= 3, `the probe, the TUI's first connection and its reconnect: ${seen.reattaches}`);
+  assert.equal(seen.cancels, undefined, "the run this command was attached to is never cancelled");
+  assert.match(out.err, /Only the run's owner can attach to it\./);
+  assert.doesNotMatch(out.err, /cancel/);
+});
+
+test("a --task run refused at attach while its only turn is its own task is cancelled: the run holds no work but this command's", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-task-own-turn");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  // Its task's turn under way when the refusal comes: the run reads working, its one message the task.
+  const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working" });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--task", "Fix it"], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.ok(seen.timelineReads >= 1, "its messages counted before the cancel");
+  assert.deepEqual(seen.cancels, ["/v2/runs/run-7/cancel"]);
+  assert.match(out.err, /run run-7: cancellation requested[\s\S]*Attaching a terminal to this run was refused \(403\)\./, out.err);
+});
+
+for (const [what, more] of [["a --task run", ["--task", "Fix it"]], ["a run started with no task", []]]) {
+  test(`${what} refused at attach after another client sent it a message cancels nothing: the run is left, said in one line, and the refusal is said`, { timeout: 60_000 }, async (t) => {
+    const { dir, env } = scratch(`codex-refused-other-message-${more.length}`);
+    const codex = join(dir, "codex");
+    writeFileSync(codex, FAKE_CODEX);
+    chmodSync(codex, 0o755);
+    const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working", otherMessages: 1 });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, ...more], { cwd: dir });
+    assert.equal(out.code, 1, out.err);
+    assert.equal(seen.cancels, undefined, "another client's work is never cancelled");
+    assert.match(out.err, /agentrun codex: run run-7 was left running: another client has sent it work\. Cancel it with agentrun runs cancel run-7 if it is not wanted\.\n/);
+    assert.ok(out.err.includes("Attaching a terminal to this run was refused (403)."), out.err);
+  });
+}
+
+/** A timeline page as the stand-in answers it (timelineFn), and another client's message on it. */
+const page = (rows, next_after, has_more, status = "working") => ({ body: { run_id: "run-7", status, state: "working", rows, next_after, has_more } });
+const otherMessage = (text, id = "r-o0") => ({ id, kind: "user_message", summary: "You: x", text });
+
+test("a --task that says nothing (spaces, a byte-order mark) is no message of this command's: another client's message on the run is never cancelled", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-blank-task");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  for (const task of ["   ", "\uFEFF"]) {
+    // The server takes a blank input as none: the timeline holds another client's message alone.
+    const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working", timelineFn: () => page([otherMessage("please fix the login bug")], 1, false) });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--task", task], { cwd: dir });
+    assert.equal(out.code, 1, out.err);
+    assert.equal(seen.cancels, undefined, `${JSON.stringify(task)}: another client's message was cancelled: ${out.err}`);
+    assert.match(out.err, /was left running: another client has sent it work/);
+  }
+});
+
+test("a timeline page that says has_more with a cursor that cannot read on (one that does not move, or no number) is never the whole timeline: the run is left running", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-stuck-cursor");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  for (const [what, cursor] of [["a cursor that does not move", 0], ["no number", "c-2"]]) {
+    const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working", timelineFn: () => page([], cursor, true) });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+    assert.equal(out.code, 1, out.err);
+    assert.equal(seen.cancels, undefined, `${what}: cancelled on a timeline it never read whole: ${out.err}`);
+    assert.match(out.err, /was left running/, what);
+  }
+});
+
+test("a timeline past its 20 pages (each saying has_more) is never counted as no work: the run is left running", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-twenty-pages");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working", timelineFn: (url) => { const after = Number(url.searchParams.get("after")); return page([{ id: `p${after}`, kind: "text_block", text: "x" }], after + 1, true); } });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.equal(seen.timelineReads, 20, `pages read: ${seen.timelineReads}`);
+  assert.equal(seen.cancels, undefined, out.err);
+  assert.match(out.err, /was left running/);
+});
+
+test("the run's read and its timeline share the one 5 s: a slow read then a slow page is said unconfirmed and cancels nothing, within the deadline", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-shared-deadline");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working", readDelayMs: 3_000, timelineDelayMs: 3_000 });
+  const started = Date.now();
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+  const took = Date.now() - started;
+  assert.equal(seen.cancels, undefined, out.err);
+  assert.match(out.err, /was not cancelled \(no answer within 5 s\)/);
+  assert.ok(took < 12_000, `took ${took} ms`);
+});
+
+test("a refusal close after the 101 cancels the run this command started too", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-close-cancel");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const { seen, base } = await standIn(t, { refuseClose: "Only the run's owner can attach to it.", refusalEndsRun: false });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.deepEqual(seen.cancels, ["/v2/runs/run-7/cancel"]);
+  assert.match(out.err, /run run-7: cancellation requested[\s\S]*Only the run's owner can attach to it\./);
 });
 
 test("an attach the server refuses (403) says so in the server's words, or plainly, exits 1, and never says the run completed before the TUI attached", { timeout: 60_000 }, async (t) => {

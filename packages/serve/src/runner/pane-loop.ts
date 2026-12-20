@@ -33,7 +33,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
-import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunCapOptions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
@@ -81,6 +81,7 @@ import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import type { PaneSlot } from "./run-child-host.js";
 import { bindDirectWeb } from "../web-run.js";
 import { directFor } from "../direct-tools.js";
+import { ownMcpChargers, platformAbsorbed } from "../absorbed.js";
 import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -171,6 +172,26 @@ const PRIME_MS = 10_000;
 async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{ workspace?: string }> {
   const workspace = await store.runs.workspace(runId);
   return typeof workspace === "string" ? { workspace } : {};
+}
+
+/** A pane's runner.request for model request `turn`, as its cap answered it: the charger the cap names on it whenever it
+ *  names one, as a headless run's runner.request carries it (the kernel's runner.ts), so the spend of a provider this
+ *  server absorbs, which holds no reservation, is told apart before any sample; and the ledger id of the turn
+ *  reservation it holds. */
+export function paneRequestData(turn: number, answer: { readonly reservation?: { readonly id: string }; readonly chargedBy?: string } | undefined | void, model: string, holdUsd?: number, noUsageUsd?: number) {
+  return {
+    turn, ...(answer?.reservation && { ledgerId: answer.reservation.id }), ...(answer?.chargedBy !== undefined && { charged_by: answer.chargedBy }),
+    model, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}),
+  };
+}
+
+/** A pane run's cap, held as a headless run's is (the kernel's runCap): a provider this server pays itself
+ *  (AGENTRUN_ABSORBED_PROVIDERS, absorbed.ts absorbedProviders) counts against neither its cap nor its turn budget,
+ *  unless the run's own MCP servers book under its name (`own`, absorbed.ts ownMcpChargers): absorbing applies only to
+ *  chargers the platform assigns. */
+export function paneCap(options: RunCapOptions, own: ReadonlySet<string>) {
+  const absorbed = platformAbsorbed(process.env, own);
+  return runCap({ ...options, absorbs: (provider) => absorbed.has(provider) });
 }
 
 /**
@@ -852,7 +873,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            const cap = runCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            // The names the run's own MCP servers book under, never absorbed (absorbed.ts platformAbsorbed): the claim budget
+            // the server reads (store/turn-limits.ts) leaves out the same.
+            const ownChargers = ownMcpChargers((await host.store.mcp.servers()).map((one) => one.name), grants, revision.mcpPin, launch.paneMcpPin);
+            const cap = paneCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal }, ownChargers);
             const rule = cap.before;
             const reservations = new Map<number, { settle(usd: number | null, provider?: string): Promise<void> }>();
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
@@ -962,7 +986,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, { turn: next, ...(answer?.reservation && { ledgerId: answer.reservation.id, charged_by: answer.chargedBy }), model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
+                    await book(RUNNER_RECORDS.request, paneRequestData(next, answer, request.model ?? modelName, holdUsd, noUsageUsd));
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);

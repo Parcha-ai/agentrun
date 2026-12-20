@@ -492,6 +492,170 @@ test("a client's config/batchWrite (the folder-trust dialog's \"Trust\") is refu
   assert.deepEqual(asked.filter((method) => method.startsWith("config/") && method !== "config/read"), []);
 });
 
+test("the session's folder on the runner reaches no client: its thread, its items, its lists and its notifications name the run's folder (/workspace), the session keeps its own", async (t) => {
+  const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
+  const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
+  const asked = [];
+  const hub = new CodexAttachHub();
+  const link = {
+    init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" },
+    threadId: "th-1",
+    request: async (method, params) => (asked.push({ method, params }), method === "thread/resume" || method === "thread/read" ? { thread } : method === "thread/list" ? { data: [thread], nextCursor: null } : { data: [] }),
+  };
+  hub.link(link);
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const frames = [];
+  ws.on("message", (raw) => frames.push(String(raw)));
+  ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "any" } }));
+  await until(() => frames.some((f) => JSON.parse(f).id === 1), "the resume answered", 5_000);
+  // What the session says of its work once the client is on its thread: an item run in its folder, a file under it.
+  hub.notify({ method: "item/started", params: { threadId: "th-1", turnId: "tu-1", item: { type: "commandExecution", id: "i-1", command: `cat ${real}/notes.md`, cwd: real, source: "agent" } } });
+  hub.notify({ method: "thread/started", params: { thread } });
+  ws.send(JSON.stringify({ id: 2, method: "thread/read", params: { threadId: "any" } }));
+  ws.send(JSON.stringify({ id: 3, method: "thread/list", params: {} }));
+  await until(() => [2, 3].every((id) => frames.some((f) => JSON.parse(f).id === id)) && frames.length >= 5, "every frame", 5_000);
+  const all = frames.join("\n");
+  assert.ok(!all.includes("scratch") && !all.includes("/tmp/agentrun-runner"), `the runner's path reached the client:\n${all}`);
+  const resumed = JSON.parse(frames.find((f) => JSON.parse(f).id === 1)).result.thread;
+  assert.deepEqual([resumed.cwd, resumed.environments[0].cwd], ["/workspace", "/workspace"]);
+  const item = frames.map((f) => JSON.parse(f)).find((m) => m.method === "item/started").params.item;
+  assert.deepEqual([item.cwd, item.command], ["/workspace", "cat /workspace/notes.md"]);
+  // The session's own thread is left as it is: the client's view alone changes.
+  assert.equal(thread.cwd, real);
+  assert.ok(!JSON.stringify(asked).includes("/workspace"), "nothing of the client's view is sent to the session");
+});
+
+test("the folder's rewrite takes a whole path only: a sibling that begins with its path, or a path that holds it further in, is left alone", async () => {
+  const { asRunFolder } = await import("../dist/runner/codex-run-front.js");
+  const S = "/tmp/agentrun-runner/scratch/a-1/run-9";
+  const kept = { a: `${S}2/x`, b: `${S}-old`, c: `${S}.bak`, d: `${S}0`, e: `/var${S}/x`, f: `x${S}`, g: `.${S}/y` };
+  assert.deepEqual(asRunFolder(structuredClone(kept), S), kept);
+  assert.deepEqual(asRunFolder({ a: `${S}/x`, b: S, c: `cat ${S}/notes.md`, d: `(${S}/y)` }, S), { a: "/workspace/x", b: "/workspace", c: "cat /workspace/notes.md", d: "(/workspace/y)" });
+});
+
+test("the session's folder is learned from its thread answers alone: a hooks/list answer first (the client's own folders) never sets it, and a later thread answer corrects it", async (t) => {
+  const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
+  const moved = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9b";
+  const mine = "/srv/elsewhere/project";
+  const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
+  const hub = new CodexAttachHub();
+  hub.link({ init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" }, threadId: "th-1", request: async (method) => (method === "thread/resume" || method === "thread/read" ? { thread } : { data: [] }) });
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const frames = [];
+  ws.on("message", (raw) => frames.push(JSON.parse(String(raw))));
+  // The TUI's startup review first: the hub answers it with the client's own folders, each as a `cwd`.
+  ws.send(JSON.stringify({ id: 1, method: "hooks/list", params: { cwds: [mine] } }));
+  await until(() => frames.some((f) => f.id === 1), "hooks/list answered", 5_000);
+  assert.deepEqual(frames.find((f) => f.id === 1).result.data.map((one) => one.cwd), [mine], "the client's own folder, as it sent it");
+  ws.send(JSON.stringify({ id: 2, method: "thread/resume", params: { threadId: "any" } }));
+  await until(() => frames.some((f) => f.id === 2), "the resume answered", 5_000);
+  assert.equal(frames.find((f) => f.id === 2).result.thread.cwd, "/workspace", "the runner's folder, learned from the thread's answer");
+  hub.notify({ method: "item/started", params: { threadId: "th-1", turnId: "tu-1", item: { type: "commandExecution", id: "i-1", command: `ls ${mine}/src && cat ${real}/a.md`, cwd: real, source: "agent" } } });
+  await until(() => frames.some((f) => f.method === "item/started"), "the item", 5_000);
+  assert.equal(frames.find((f) => f.method === "item/started").params.item.command, `ls ${mine}/src && cat /workspace/a.md`, "the client's folder is never taken for the session's");
+  // A later thread answer (the thread moved to another folder) corrects it.
+  hub.notify({ method: "thread/started", params: { thread: { ...thread, cwd: moved, environments: [{ cwd: moved }] } } });
+  hub.notify({ method: "item/started", params: { threadId: "th-1", turnId: "tu-2", item: { type: "commandExecution", id: "i-2", command: `cat ${moved}/b.md`, cwd: moved, source: "agent" } } });
+  await until(() => frames.filter((f) => f.method === "item/started").length === 2, "the second item", 5_000);
+  assert.equal(frames.filter((f) => f.method === "item/started")[1].params.item.command, "cat /workspace/b.md");
+});
+
+test("a held value that is a path under the session's folder is withheld whole: redaction runs before the folder's rewrite", async (t) => {
+  const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
+  const held = `${real}/creds/token-4f9a2c`;
+  const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
+  const hub = new CodexAttachHub();
+  hub.link({ init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" }, threadId: "th-1", request: async (method) => (method === "thread/resume" || method === "thread/read" ? { thread } : { data: [] }) });
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text.split(held).join("[REDACTED]") });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const frames = [];
+  ws.on("message", (raw) => frames.push(String(raw)));
+  ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "any" } }));
+  await until(() => frames.some((f) => JSON.parse(f).id === 1), "the resume answered", 5_000);
+  hub.notify({ method: "item/started", params: { threadId: "th-1", turnId: "tu-1", item: { type: "commandExecution", id: "i-1", command: `cat ${held}`, cwd: real, source: "agent" } } });
+  await until(() => frames.some((f) => JSON.parse(f).method === "item/started"), "the item", 5_000);
+  const item = frames.find((f) => JSON.parse(f).method === "item/started");
+  assert.ok(!item.includes("token-4f9a2c") && !item.includes("creds/"), `the held path reached the client: ${item}`);
+  assert.equal(JSON.parse(item).params.item.command, "cat [REDACTED]");
+});
+
+test("a held value the folder's rewrite would make (one that names /workspace) never reaches a client: the redacted text goes unrewritten, on the main path and the notification fallback", async (t) => {
+  const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
+  const held = "/workspace/creds/token-4f9a2c";
+  const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
+  const hub = new CodexAttachHub();
+  hub.link({ init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" }, threadId: "th-1", request: async (method) => (method === "thread/resume" || method === "thread/read" ? { thread } : { data: [] }) });
+  // The held value cut; and a word ("BRK") the redactor cuts so the message is no longer JSON, which sends a
+  // notification down its fallback (withheldShape), whose kept fields (turnId) go as they are.
+  const redact = (text) => text.split(held).join("[REDACTED]").replace('"BRK"', '"[REDACTED');
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const frames = [];
+  ws.on("message", (raw) => frames.push(String(raw)));
+  ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "any" } }));
+  await until(() => frames.some((f) => JSON.parse(f).id === 1), "the resume answered", 5_000);
+  hub.notify({ method: "item/started", params: { threadId: "th-1", turnId: "tu-1", item: { type: "commandExecution", id: "i-1", command: `cat ${real}/creds/token-4f9a2c`, cwd: real, source: "agent" } } });
+  hub.notify({ method: "item/completed", params: { threadId: "th-1", turnId: `${real}/creds/token-4f9a2c`, item: { type: "agentMessage", id: "i-2", text: "BRK" } } });
+  await until(() => frames.some((f) => JSON.parse(f).method === "item/started") && frames.some((f) => JSON.parse(f).method === "item/completed"), "both notifications", 5_000);
+  const started = frames.find((f) => JSON.parse(f).method === "item/started");
+  const completed = frames.find((f) => JSON.parse(f).method === "item/completed");
+  for (const [what, frame] of [["main path", started], ["notification fallback", completed]]) assert.ok(!frame.includes(held), `${what}: the held value reached the client: ${frame}`);
+  assert.equal(JSON.parse(started).params.item.command, `cat ${real}/creds/token-4f9a2c`, "sent as redacted, unrewritten");
+  assert.equal(JSON.parse(completed).params.item.text, "[redacted]", "the fallback's shape, its words withheld");
+});
+
+for (const held of [false, true]) {
+  test(`a streamed piece is never rewritten: a held value naming /workspace cut across pieces never joins in the client (${held ? "streams held back" : "no stream screen"})`, async (t) => {
+    const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
+    const secret = "/workspace/creds/token-4f9a2c";
+    const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
+    const hub = new CodexAttachHub();
+    hub.link({ init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" }, threadId: "th-1", request: async (method) => (method === "thread/resume" || method === "thread/read" ? { thread } : { data: [] }) });
+    const redact = (text) => text.split(secret).join("[REDACTED]");
+    const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact, ...(held ? { held: () => [secret] } : {}) });
+    t.after(() => front.close());
+    const { ws } = await dialFront(t, front, front.token);
+    const frames = [];
+    ws.on("message", (raw) => frames.push(JSON.parse(String(raw))));
+    ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "any" } }));
+    await until(() => frames.some((f) => f.id === 1), "the resume answered", 5_000);
+    const item = { type: "agentMessage", id: "i-1", text: "" };
+    hub.notify({ method: "item/started", params: { threadId: "th-1", turnId: "tu-1", item } });
+    // The runner's folder and the rest of the value's path cut across two pieces.
+    for (const delta of [`see ${real}/cre`, "ds/token-4f9a2c now"]) hub.notify({ method: "item/agentMessage/delta", params: { threadId: "th-1", turnId: "tu-1", itemId: "i-1", delta } });
+    hub.notify({ method: "item/completed", params: { threadId: "th-1", turnId: "tu-1", item: { ...item, text: `see ${real}/creds/token-4f9a2c now` } } });
+    await until(() => frames.some((f) => f.method === "item/completed"), "the item's end", 5_000);
+    const streamed = frames.filter((f) => f.method === "item/agentMessage/delta").map((f) => f.params.delta).join("");
+    assert.ok(!streamed.includes(secret), `the pieces joined into the held value: ${streamed}`);
+    const completed = frames.find((f) => f.method === "item/completed");
+    assert.ok(!JSON.stringify(completed).includes(secret), `the item's end carried the held value: ${JSON.stringify(completed)}`);
+  });
+}
+
+test("a client's frame that names the runner's folder reaches the session as the client sent it: the rewrite is the client's view alone", async (t) => {
+  const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
+  const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
+  const hub = new CodexAttachHub();
+  hub.link({ init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" }, threadId: "th-1", request: async (method) => (method === "thread/resume" || method === "thread/read" ? { thread } : { data: [] }) });
+  const submitted = [];
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async (text) => void submitted.push(text), interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const frames = [];
+  ws.on("message", (raw) => frames.push(JSON.parse(String(raw))));
+  ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "any" } }));
+  await until(() => frames.some((f) => f.id === 1), "the resume answered", 5_000);
+  ws.send(JSON.stringify({ id: 2, method: "turn/start", params: { threadId: "th-1", input: [{ type: "text", text: `look in ${real}/notes.md` }] } }));
+  await until(() => submitted.length === 1, "the turn taken", 5_000);
+  assert.deepEqual(submitted, [`look in ${real}/notes.md`]);
+});
+
 test("a request whose id is not a string or a number is refused, so no answer goes out unscreened under it", async (t) => {
   const { ws, replies } = await screenedFront(t);
   const methods = ["initialize", "config/read", "account/read", "mcpServerStatus/list", "skills/list"];
@@ -915,6 +1079,9 @@ test("the pinned Codex TUI, through agentrun codex: it opens on its composer wit
   const shownOnFail = (error) => assert.fail(`${error.message}\n${tmux("capture-pane", "-p", "-J", "-t", "t")}`);
   // The thread open: Codex's session header and its composer (not the startup draft composer it draws while it asks).
   await until(() => /OpenAI Codex \(v/.test(screen()) && /To get started/.test(screen()) && /›/.test(screen()), "the TUI's thread open on its composer", 120_000).catch(shownOnFail);
+  // Its header names the run's folder as the run's tools see it, never the runner's own path for the session.
+  assert.match(screen(), /OpenAI Codex \(v[^\n]*\n\s*\/workspace\s*\n/, `the header names /workspace:\n${screen()}`);
+  assert.doesNotMatch(screen(), /scratch/, "no runner path on the screen");
   await new Promise((resolve) => setTimeout(resolve, 2_000));
   screen();
   tmux("send-keys", "-t", "t", "-l", "from the real tui");
