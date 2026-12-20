@@ -413,15 +413,20 @@ export function readAnywhereInComputer(read: ToolRegistration, workspace: Worksp
 
 /** The most of a file under the workspace's view (/ws) read hands the model's read in one go, in bytes. */
 export const READ_VIEW_MAX_BYTES = 8 * 1024 * 1024;
-/** The computer's side of a read under the view: `$1` resolved through every link first, and read only when it is still
- *  under `$3` (the view): a link out of it is refused (7), as is anything not a readable regular file (6); a folder lists
- *  its entries (8). At most `$2` bytes. Only reads: the view is mounted read-only, and nothing here writes. */
+/** The computer's side of a read under the view: `$1` opened first (on fd 3, through any links), then where that open
+ *  landed read back from the open itself (/proc/self/fd/3), and only an open that landed under `$3` (the view, its real
+ *  path) is read, from that same descriptor: a link out of it is refused (7), so is a folder or a link swapped in
+ *  between a check and the read, which can't happen here, since nothing is resolved twice. Anything not a readable
+ *  regular file is refused (6); a folder lists its entries, through the descriptor too (8). At most `$2` bytes. Only
+ *  reads: the view is mounted read-only, and nothing here writes. */
 const READ_VIEW_SCRIPT = [
-  'p=$(realpath -e -- "$1" 2>/dev/null) || exit 6',
-  'case "$p" in "$3"|"$3"/*) ;; *) exit 7;; esac',
-  '[ -d "$p" ] && { ls -1Ap -- "$p" | head -n 200; exit 8; }',
-  '[ -f "$p" ] && [ -r "$p" ] || exit 6',
-  'head -c "$2" -- "$p"',
+  'r=$(realpath -e -- "$3" 2>/dev/null) || exit 6',
+  '{ exec 3<"$1"; } 2>/dev/null || exit 6',
+  'p=$(readlink /proc/self/fd/3) || exit 6',
+  'case "$p" in "$r"|"$r"/*) ;; *) exit 7;; esac',
+  'if [ -d /proc/self/fd/3 ]; then ls -1Ap -- /proc/self/fd/3/ | head -n 200; exit 8; fi',
+  '[ -f /proc/self/fd/3 ] || exit 6',
+  'head -c "$2" <&3',
 ].join("\n");
 
 /** Whether `path` names the view (`root`) or something under it, as an absolute path, ".." resolved. */

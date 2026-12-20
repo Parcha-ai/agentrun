@@ -532,7 +532,11 @@ test("a headless run naming an AWS workspace disk on a GCP default uses AWS for 
   assert.equal(body.pane, undefined);
   assert.deepEqual(body.archil_disk, { disk_id: diskId, kind: "launch", region });
   assert.deepEqual(opened, [[diskId, region, key]]);
-  assert.deepEqual(shell, [undefined, 0, "hello"]);
+  // The run names its workspace's own disk, which a run's view of that disk reads (run-view.ts sharedDiskOf): its own
+  // tools run no command through Archil's serverless exec, so its claim says the disk has none (noExec, its region).
+  // The runner's Workspace still execs on that disk when asked (this test's own exec below), in the AWS account and on
+  // the server's exec image.
+  assert.deepEqual(shell, [region, 0, "hello"]);
   assert.deepEqual(disk.calls.find(call => call.op === "exec").image, { baseImage: image });
   // The run's own claim writes its kept row at the park (keepKept), through its runner's store: the run can read
   // input_required here before that write lands, so wait for the row, bounded.
@@ -3370,4 +3374,28 @@ test("after a final sync that failed, a moved project's sync still runs: a faile
   one.disk.putObject = put;
   await a.syncProject();
   assert.equal(text(one.disk.files.get(`${RUN_ROOT}/late.log`)), "x", "the capture's sync landed what the final one did not");
+});
+
+test("Mode 2, a kept computer is taken back only by a claim whose view of its workspace's disk is the one its mount has: a park with /ws, then a claim without (or the reverse), gets a new computer; the same view takes it back", async () => {
+  for (const [parked, resumed, taken] of [[true, false, false], [false, true, false], [true, true, true], [false, false, true]]) {
+    const one = await server({ mode: 2 });
+    await (await one.claim(3, parked ? { view: true } : {})).park();
+    const row = await readKept(one.store.settings, "run-1");
+    assert.equal(row?.folder, "archil");
+    assert.equal(row?.view, parked ? true : undefined, "the kept row records the mount's view");
+    const again = await one.claim(5, { hadComputer: async () => true, ...(resumed ? { view: true } : {}) });
+    assert.deepEqual(creates(one.account), taken ? ["c1"] : ["c1", "c2"], `parked with view ${parked}, resumed with view ${resumed}`);
+    await again.release();
+  }
+});
+
+test("Mode 2, a computer a lost claim left is taken back by the same runner only with the same view of its workspace's disk", async () => {
+  for (const [left, resumed, taken] of [[true, false, false], [false, true, false], [true, true, true]]) {
+    const one = await server({ mode: 2 });
+    const first = await one.claim(3, left ? { view: true } : {}, { holder: RUNNER_A });
+    assert.equal(await first.leave(), true);
+    const again = await one.claim(5, { hadComputer: async () => true, ...(resumed ? { view: true } : {}) }, { holder: RUNNER_A });
+    assert.deepEqual(creates(one.account), taken ? ["c1"] : ["c1", "c2"], `left with view ${left}, resumed with view ${resumed}`);
+    await again.release();
+  }
 });

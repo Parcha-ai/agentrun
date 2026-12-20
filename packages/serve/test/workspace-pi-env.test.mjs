@@ -285,3 +285,78 @@ test("in a computer with the view of its workspace's disk, read opens a file und
   assert.equal(readFileSync(notes, "utf8"), "one\ntwo\nthree\n");
   assert.deepEqual(await call(tools, "read", { path: join(outside, "secret.txt") }), { text: `${join(outside, "secret.txt")}: outside the workspace`, isError: true }, "outside the view: read's own refusal, as before");
 });
+
+test("bash's long-output spill goes to the run's folder through the run's Workspace, cut of every value its redactor holds: another run reading it under /ws never sees a held token, and the run's own read of it still works", async () => {
+  const { heldFilesWorkspace } = await import("../dist/workspace/held-files.js");
+  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+  const root = scratch();
+  const token = "fake-operator-token-value-0123456789abcdefXYZ";
+  const redact = heldRedactor(keepText);
+  redact.carry("run-1", [token]);
+  const cut = heldFilesWorkspace(localWorkspace(root), redact);
+  const env = piEnv(cut, { cwd: "/workspace", env: { PATH: "/usr/local/bin:/usr/bin:/bin", TOKEN: token }, defaultTimeoutS: 120 });
+  const [tool] = hostToolsOf({ env: async () => env }, ["bash"], ctx, new Map(), [bashTool()]);
+  const answer = await call([tool], "bash", { command: 'seq 1 3000; echo "token=$TOKEN"; seq 3001 6000' });
+  const full = answer.text.match(/Full output: (\S+)$/)?.[1];
+  assert.ok(full?.startsWith(`/workspace/${OUTPUT_DIR}/`), answer.text.slice(-200));
+  const onDisk = readFileSync(join(root, full.slice("/workspace/".length)), "utf8");
+  assert.ok(!onDisk.includes(token), "the spill on the disk holds no held value");
+  assert.match(onDisk, /\ntoken=\[redacted\]\n/);
+  assert.match(onDisk, /\n6000\n$/, "the whole output, cut in place");
+  const [read] = hostToolsOf({ env: async () => env }, ["read"], ctx, new Map(), fileTools());
+  assert.match((await call([read], "read", { path: full, offset: 3001, limit: 1 })).text, /^token=\[redacted\]\n/);
+});
+
+test("a read under the view opens first and checks where the open landed, then reads that same open: a folder swapped for a link out of the view while reads run never hands back what is outside", { timeout: 120_000 }, async () => {
+  const { readViewInComputer } = await import("../dist/workspace/pi-env.js");
+  const { spawn } = await import("node:child_process");
+  const root = scratch();
+  const view = scratch();
+  const outside = scratch();
+  writeFileSync(join(outside, "f"), "secret-outside");
+  const computer = realProcesses(fakeComputer(root), root);
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const pathEnv = { PATH: "/usr/bin:/bin" };
+  const read = readViewInComputer(fileTools().find((tool) => tool.name === "read"), attached, pathEnv, view);
+  const [tool] = hostToolsOf({ env: async () => env }, ["read"], ctx, new Map(), [read]);
+  // d, a real folder holding f ("inside"), is swapped for a link to the folder outside and back, as fast as python can:
+  // a read that resolves the path and then opens it by that path again can land outside.
+  mkdirSync(join(view, "d"));
+  writeFileSync(join(view, "d", "f"), "inside");
+  const flip = "import os,sys\nos.chdir(sys.argv[1])\nwhile True:\n  os.rename('d', 'd.real'); os.symlink(sys.argv[2], 'd')\n  os.unlink('d'); os.rename('d.real', 'd')\n";
+  const swap = spawn("python3", ["-c", flip, view, outside], { stdio: "ignore" });
+  const seen = { inside: 0, refused: 0, leaked: 0 };
+  try {
+    for (let i = 0; i < 800; i++) {
+      const answer = await call([tool], "read", { path: join(view, "d", "f") });
+      if (answer.text.includes("secret-outside")) seen.leaked++;
+      else if (!answer.isError && answer.text.startsWith("inside")) seen.inside++;
+      else seen.refused++;
+    }
+  } finally {
+    swap.kill("SIGKILL");
+  }
+  assert.equal(seen.leaked, 0, JSON.stringify(seen));
+  assert.ok(seen.inside > 0 && seen.refused > 0, `the swap raced the reads both ways: ${JSON.stringify(seen)}`);
+});
+
+test("a read under the view is capped at READ_VIEW_MAX_BYTES: a bigger file is refused, its bytes never handed back", { timeout: 60_000 }, async () => {
+  const { readViewInComputer, READ_VIEW_MAX_BYTES } = await import("../dist/workspace/pi-env.js");
+  assert.equal(READ_VIEW_MAX_BYTES, 8 * 1024 * 1024);
+  const root = scratch();
+  const view = scratch();
+  writeFileSync(join(view, "big.txt"), Buffer.alloc(READ_VIEW_MAX_BYTES + 1, 0x61));
+  writeFileSync(join(view, "edge.txt"), Buffer.alloc(16, 0x62));
+  const computer = realProcesses(fakeComputer(root), root);
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const pathEnv = { PATH: "/usr/bin:/bin" };
+  const read = readViewInComputer(fileTools().find((tool) => tool.name === "read"), attached, pathEnv, view);
+  const [tool] = hostToolsOf({ env: async () => env }, ["read"], ctx, new Map(), [read]);
+  const big = await call([tool], "read", { path: join(view, "big.txt") });
+  assert.equal(big.isError, true);
+  assert.match(big.text, /is over read's 8388608 bytes under/);
+  assert.ok(big.text.length < 1000, "none of the file in the answer");
+  assert.deepEqual(await call([tool], "read", { path: join(view, "edge.txt") }), { text: "b".repeat(16), isError: false });
+});

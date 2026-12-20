@@ -32,7 +32,7 @@ const scoped = (store, runWs, agentWs) => {
   return new Proxy(store, { get: (target, key) => (key === "runs" ? over(target.runs, runWs) : key === "agents" ? over(target.agents, agentWs) : target[key]) });
 };
 
-async function claimOn(t, { launchDisk, agentWs = WS, agentDisk = false, own: given, epoch = 1 } = {}) {
+async function claimOn(t, { launchDisk, agentWs = WS, agentDisk = false, own: given, epoch = 1, workspaceRow = true } = {}) {
   const own = given ?? (await storeOn(t)).store;
   const store = scoped(own, WS, agentWs);
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "archil-view-"));
@@ -41,15 +41,16 @@ async function claimOn(t, { launchDisk, agentWs = WS, agentDisk = false, own: gi
   disk.id = DISK.diskId;
   const control = archilControlFetch({ disks: [{ id: DISK.diskId }] });
   await saveArchilSettings(own, DISK);
-  await own.settings.put(workspaceDiskKey(WS), { diskId: DISK.diskId, region: DISK.region });
+  if (workspaceRow) await own.settings.put(workspaceDiskKey(WS), { diskId: DISK.diskId, region: DISK.region });
   if (agentDisk) await storeAgentDisk(own, AGENT, { diskId: DISK.diskId });
   await own.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0003"));
   const mounts = [];
+  const noExecs = [];
   const deps = {
     store, sealKey: KEY, env: {}, data,
     makeArchilDisk: () => disk,
     mountControl: { baseUrl: control.baseUrl, fetch: control.fetch },
-    computerForClaim: async (_claim, _store, computerDeps) => (mounts.push(await computerDeps.workspace.mountSpec()), { release: async () => {} }),
+    computerForClaim: async (_claim, _store, computerDeps) => (mounts.push(await computerDeps.workspace.mountSpec()), noExecs.push(computerDeps.noExec), { release: async () => {} }),
   };
   const launch = { input: { content: "Hello." }, ...(launchDisk ? { archilDisk: launchDisk } : {}) };
   const reads = { claim: { runId: RUN, epoch }, run: { agentId: AGENT, revisionId: "rev-view", signInHanded: null }, launch, revision: { kind: "agentic", body: {} }, claimed: {} };
@@ -58,7 +59,7 @@ async function claimOn(t, { launchDisk, agentWs = WS, agentDisk = false, own: gi
   await side.inputs();
   const archil = await side.held.archil();
   await side.held.computer({ hadComputer: async () => false });
-  return { archil, mounts, own };
+  return { archil, mounts, own, noExecs };
 }
 
 test("a run whose launch pinned its own workspace's disk: the runner opens its folder with the view, its computer mounts /ws with the view's own token, and the process is told", async (t) => {
@@ -102,4 +103,11 @@ test("a run whose start named its workspace's own disk gets no view, but its dis
   assert.equal(archil.view, undefined);
   assert.equal(archil.shared, true);
   assert.equal(mounts[0].view, undefined);
+});
+
+test("the runner's computer for a run on a shared disk is told the disk runs no command (noExec, the disk's region), as its process is; on the agent's own disk, as before", async (t) => {
+  const shared = await claimOn(t, { launchDisk: { diskId: DISK.diskId, kind: "launch", region: DISK.region } });
+  assert.deepEqual(shared.noExecs, [DISK.region]);
+  const own = await claimOn(t, { agentDisk: true, workspaceRow: false });
+  assert.deepEqual(own.noExecs, [undefined], "an agent's own disk no workspace's row names");
 });

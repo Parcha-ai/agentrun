@@ -123,3 +123,21 @@ test("viewSession: on a shared disk each claim sends its own system prompt and o
   assert.equal(withdrawnSince(none.digests, mounted.digests), true, "and the other way");
   assert.equal(withdrawnSince(mounted.digests, mounted.digests), false, "the same view: the thread goes on");
 });
+
+test("a run's own process is told by its runner whether its disk is shared (and so runs no serverless exec), and its view: never decided in the process", async () => {
+  const { setHeld } = await import("../dist/runner/held.js");
+  const { archilWhereHeld, heldRunView, heldSharedDisk } = await import("../dist/workspace/archil-claim.js");
+  const ws = { read: async () => new Uint8Array() };
+  const answer = (fields) => ({ archil: async () => ({ region: "aws-us-east-1", workspace: ws, revoke: async () => {}, inherit: async () => {}, release: async () => {}, ...fields }) });
+  try {
+    for (const [fields, shared, view] of [[{}, false, false], [{ shared: true }, true, false], [{ view: true, shared: true }, true, true], [{ view: true }, true, true]]) {
+      setHeld(answer(fields));
+      const claim = await archilWhereHeld({ signal: new AbortController().signal });
+      assert.equal(heldSharedDisk(claim), shared, JSON.stringify(fields));
+      assert.equal(heldRunView(claim), view, JSON.stringify(fields));
+    }
+  } finally {
+    setHeld(undefined);
+  }
+  assert.equal(heldSharedDisk({}), undefined, "a runner's own claim reads it itself");
+});
