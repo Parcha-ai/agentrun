@@ -62,7 +62,7 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
  *  turn first (a status each) or, with `stall`, never; the attach route answers 101 and the history, or `refused`
  *  ({ status, body }), or `answers` in turn (a status each, then 101); `closeWith` ({ code, reason, afterMs }) closes each
  *  socket, `endsWith` the status the run reads once it did. */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false } = {}) {
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, cancelAfterMs = 0 } = {}) {
   const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [] };
   let status = "queued";
   const sockets = new Set();
@@ -80,7 +80,8 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && runAnswers.length) return json(runAnswers.shift(), { error: { code: "internal", message: "stand-in" } });
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, { run_id: "run-7", status });
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
-    if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), json(202, { already_terminal: false });
+    // `cancelAfterMs`: a cancel answered that late (seen.cancelAnswered, when).
+    if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), void setTimeout(() => ((seen.cancelAnswered = Date.now()), json(202, { already_terminal: false })), cancelAfterMs);
     res.writeHead(404).end();
   });
   server.on("upgrade", (req, socket) => {
@@ -91,7 +92,8 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
     if (refusal) return socket.end(`HTTP/1.1 ${refusal.status} No\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(refusal.body ?? "")}\r\n\r\n${refusal.body ?? ""}`);
     const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    socket.write(frame(1, JSON.stringify(HISTORY)));
+    // `historyAfterMs`: the history sent that late (a run slow to read its conversation).
+    setTimeout(() => socket.writable && socket.write(frame(1, JSON.stringify(HISTORY))), historyAfterMs);
     if (closeWith) setTimeout(() => {
       if (endsWith) status = endsWith;
       if (socket.writable) socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)])));
@@ -234,6 +236,20 @@ test("the shim's attach: passing failures (a 5xx, no server) are tried again wit
   const started = Date.now();
   await assert.rejects(attachOf(target(`http://127.0.0.1:${port}/v2`), "/v2/runs/run-7/attach/claude", { tries: 3, backoffMs: 100 })(), /did not take the run's connection after 3 tries/);
   assert.ok(Date.now() - started >= 300, "waited 100 ms, then 200 ms");
+
+  // Its signal (the TUI exited) ends a try still out, and a wait between tries, at once.
+  const silent = createServer();
+  silent.on("upgrade", () => {});
+  silent.listen(0, "127.0.0.1");
+  await once(silent, "listening");
+  t.after(() => (silent.closeAllConnections(), silent.close()));
+  for (const [what, base, options] of [["a try the server never answers", `http://127.0.0.1:${silent.address().port}/v2`, {}], ["a wait between tries", `http://127.0.0.1:${port}/v2`, { backoffMs: 20_000 }]]) {
+    const exited = new AbortController();
+    setTimeout(() => exited.abort(), 300);
+    const began = Date.now();
+    await assert.rejects(attachOf(target(base), "/v2/runs/run-7/attach/claude", { ...options, signal: exited.signal })(), /the TUI has exited/, what);
+    assert.ok(Date.now() - began < 2_000, `${what}: ended ${Date.now() - began} ms in`);
+  }
 });
 
 test("the run's end closes the TUI and says so; a message too large for the run's socket (1009) is said in plain words, exit 1", { timeout: 60_000 }, async (t) => {
@@ -292,22 +308,27 @@ test("the pinned Claude Code: fetched once from the SDK's platform package, held
   assert.deepEqual(readdirSync(join(other.dir, ".cache", "agentrun", "claude")), [], "no folder, no tarball, nothing unpacked");
   await assert.rejects(pinnedClaude({ env: otherEnv, io: quiet, platform: "sunos-sparc" }), /no pinned Claude Code 2\.1\.286 for this machine \(sunos-sparc\)/);
 
-  // A package whose program is a link (to a program anywhere) is checked where it was put, refused, and taken away.
+  // A package whose program is a link (to a program anywhere) is checked where it was put and refused, never removed
+  // here: the next fetch names the folder to remove.
   const linked = scratch("claude-pin-link");
   mkdirSync(join(linked.dir, "pkg", "package"), { recursive: true, mode: 0o755 });
   symlinkSync(fakeClaude(linked.dir, "outside-claude"), join(linked.dir, "pkg", "package", "claude"));
   execFileSync("tar", ["-czf", join(linked.dir, "linked.tgz"), "-C", join(linked.dir, "pkg"), "package"]);
   const linkedBytes = readFileSync(join(linked.dir, "linked.tgz"));
   const linkedRegistry = await registry(t, linkedBytes);
-  await assert.rejects(pinnedClaude({ env: { ...linked.env, npm_config_registry: linkedRegistry.url }, io: quiet, platform: "linux-x64", integrity: { "linux-x64": `sha512-${createHash("sha512").update(linkedBytes).digest("base64")}` } }), (error) => error instanceof PinError && /could not be put in .*: its program is not a file of this user's alone/.test(error.message));
-  assert.deepEqual(readdirSync(join(linked.dir, ".cache", "agentrun", "claude")), [], "nothing of it kept");
+  await assert.rejects(pinnedClaude({ env: { ...linked.env, npm_config_registry: linkedRegistry.url }, io: quiet, platform: "linux-x64", integrity: { "linux-x64": `sha512-${createHash("sha512").update(linkedBytes).digest("base64")}` } }), (error) => error instanceof PinError && /could not be put in .*: its program is not a file of this user's alone\. Remove .*claude\/2\.1\.286/.test(error.message));
+  await assert.rejects(pinnedClaude({ env: { ...linked.env, npm_config_registry: linkedRegistry.url }, io: quiet, platform: "linux-x64", integrity: { "linux-x64": made.integrity } }), (error) => error instanceof PinError && /2\.1\.286-linux-x64 holds no Claude Code 2\.1\.286 this user alone could have changed/.test(error.message));
 
-  // The folder a fetch goes in is checked before anything is fetched: others may write it, or it is a link.
-  for (const how of ["others may write it", "a link"]) {
+  // The folder a fetch goes in, and the one holding it, are checked before anything is fetched: others may write one, or
+  // it is a link.
+  for (const how of ["others may write it", "a link", "others may write the one holding it"]) {
     const bad = scratch("claude-pin-root");
-    const root = join(bad.dir, ".cache", "agentrun", "claude");
+    let root = join(bad.dir, ".cache", "agentrun", "claude");
     mkdirSync(join(bad.dir, ".cache", "agentrun"), { recursive: true, mode: 0o700 });
-    if (how === "a link") {
+    if (how === "others may write the one holding it") {
+      chmodSync(join(bad.dir, ".cache", "agentrun"), 0o770);
+      root = join(bad.dir, ".cache", "agentrun");
+    } else if (how === "a link") {
       mkdirSync(join(bad.dir, "elsewhere"), { mode: 0o700 });
       symlinkSync(join(bad.dir, "elsewhere"), root);
     } else {
@@ -433,4 +454,33 @@ test("stopped while it starts (Ctrl-C, a SIGTERM), before its TUI: the run it st
     assert.match(err, /run run-7: cancellation requested, as its terminal never attached/);
     assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
   }
+});
+
+test("a stop while it starts that waits on a slow cancel: no TUI is started meanwhile, and no launch folder left; a stop during a refusal's cancel waits on that one cancel", { timeout: 60_000 }, async (t) => {
+  // The conversation comes while the cancel is still out.
+  const { dir, claude, env } = setUp("claude-starting-slow");
+  const { seen, base } = await standIn(t, { historyAfterMs: 600, cancelAfterMs: 1_500 });
+  const child = spawn(process.execPath, [BIN, "claude", "--agent", "coder", "--base-url", base, "--claude", claude], { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => child.kill("SIGKILL"));
+  const closed = once(child, "close");
+  await until(() => seen.upgrades.length >= 2);
+  child.kill("SIGTERM");
+  const [code] = await closed;
+  assert.equal(code, 143);
+  assert.equal(seen.cancels, 1);
+  assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
+  assert.deepEqual(readdirSync(join(dir, "tmp")), [], "no launch folder");
+
+  // A refusal's cancel still out when the signal comes: one cancel, and the command ends after it is answered.
+  const refusedRun = setUp("claude-starting-refused");
+  const refusing = await standIn(t, { refused: { status: 409, body: JSON.stringify({ error: { code: "conflict", message: "in use" } }) }, cancelAfterMs: 1_500 });
+  const second = spawn(process.execPath, [BIN, "claude", "--agent", "coder", "--base-url", refusing.base, "--claude", refusedRun.claude], { env: refusedRun.env, cwd: refusedRun.dir, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => second.kill("SIGKILL"));
+  const secondClosed = once(second, "close");
+  await until(() => refusing.seen.cancels >= 1);
+  second.kill("SIGTERM");
+  await secondClosed;
+  const endedAt = Date.now();
+  assert.equal(refusing.seen.cancels, 1, "one cancel");
+  assert.ok(refusing.seen.cancelAnswered !== undefined && refusing.seen.cancelAnswered <= endedAt, "ended once the cancel was answered");
 });

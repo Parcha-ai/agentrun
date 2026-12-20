@@ -92,15 +92,17 @@ const refusal = (status) => status >= 400 && status < 500 && status !== 408 && s
  *  with this CLI's token in its header (the TUI never sees it), the socket kept. A refusal (a 4xx but 408 and 429) throws
  *  at once, in the server's words (attachRefusal); a passing failure (no connection, a 5xx, no answer in time) is tried
  *  again, `tries` times in all, `backoffMs`, then twice that, apart, then throws. The shim takes a throw as final. */
-export function attachOf(target, path, { tries = ATTACH_TRIES, backoffMs = ATTACH_BACKOFF_MS } = {}) {
+export function attachOf(target, path, { tries = ATTACH_TRIES, backoffMs = ATTACH_BACKOFF_MS, signal } = {}) {
   const base = new URL(target.base);
   return async () => {
     for (let n = 1; ; n++) {
-      const { status, message, socket, rest } = await probe(base, path, target.token, undefined, { refusal, keep: true });
+      // `signal`, once the TUI has exited: no try left out, and no wait between, to hold the command.
+      if (signal?.aborted) throw new Error("the TUI has exited.");
+      const { status, message, socket, rest } = await probe(base, path, target.token, signal, { refusal, keep: true });
       if (socket) return socketOf(socket, rest);
       if (refusal(status)) throw new Error(attachRefusal(status, message));
       if (n >= tries) throw new Error(`the server did not take the run's connection after ${tries} tries${status ? ` (its last answer HTTP ${status})` : ""}.`);
-      await sleep(backoffMs * 2 ** (n - 1));
+      await sleep(backoffMs * 2 ** (n - 1), undefined, signal ? { signal } : {}).catch(() => {});
     }
   };
 }
@@ -155,9 +157,10 @@ export const CLAUDE = {
     // A run this command started whose TUI never comes to it is cancelled while it holds no work but this command's (as
     // codex.mjs), once, whichever way that happens: refused, no session in time, a read that failed, no conversation read,
     // or a TUI that never started. `why` ends the line said.
-    let cancelled = false;
+    // Once: a later call (a signal while a refusal's cancel is out) waits on the same cancel rather than ending first.
+    let cancelled;
     const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
-    const ownRun = made ? (why, said = io) => (cancelled ? undefined : ((cancelled = true), cancelUnattached({ cli, target, io: said, say, runId, ownMessages, ...(why ? { why } : {}) }))) : undefined;
+    const ownRun = made ? (why, said = io) => (cancelled ??= cancelUnattached({ cli, target, io: said, say, runId, ownMessages, ...(why ? { why } : {}) })) : undefined;
     // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before its TUI: that run goes too. A hung-up terminal
     // (SIGHUP) is told nothing.
     const starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? QUIET : io)) : undefined;
@@ -173,18 +176,21 @@ export const CLAUDE = {
     }
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values), say });
     let shim;
+    const attaching = new AbortController();
     try {
-      shim = await startClaudeShim({ runId, attach: attachOf(target, path) });
+      shim = await startClaudeShim({ runId, attach: attachOf(target, path, { signal: attaching.signal }) });
     } catch (error) {
       await ownRun?.("its terminal never attached");
       throw cli.fail(1, `${say}: ${printable(error.message).replace(/^agentrun: /, "").slice(0, 300) || "the run's conversation was not read."}`);
     }
 
+    // Stopped while it started (a cancel still out): no TUI, and no launch folder. From here to the TUI's start nothing
+    // waits, so no signal comes between.
+    if (starting && !starting.go()) return await starting.stopping;
     // Every file the TUI writes is in the launch folder (claudeLaunch), removed once the TUI has exited.
     const launch = claudeLaunch(shim, { env });
     // The terminal as the TUI found it, put back when a signal ends the TUI.
     const terminal = keptTerminal(io.stdout);
-    starting?.();
     const tui = spawn(program, launch.args, { stdio: "inherit", cwd: launch.cwd, env: launch.env });
     // Ctrl-C is the TUI's; a SIGTERM or SIGHUP is passed on to it, and its folder is removed once it has exited.
     const signals = childSignals(tui);
@@ -210,6 +216,7 @@ export const CLAUDE = {
     exited = true;
     clearInterval(watch);
     reads.abort();
+    attaching.abort();
     signals.off();
     shim.close();
     launch.cleanup();

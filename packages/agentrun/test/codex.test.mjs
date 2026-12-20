@@ -1903,3 +1903,29 @@ test("a SIGTERM while Codex runs ends the command at once, a read of the run the
   assert.ok(Date.now() - stopped < 3_000, `ended ${Date.now() - stopped} ms after the SIGTERM`);
   assert.equal(seen.cancels, undefined, "a run its Codex attached to is never cancelled by a signal");
 });
+
+test("a stop while it starts that waits on a cancel the server never answers: no Codex meanwhile, no folder left; a stop during a refusal's cancel waits on that one cancel", { timeout: 90_000 }, async (t) => {
+  const { dir, env } = scratch("codex-starting-slow");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const runEnv = { ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") };
+  // The session comes up while the cancel is still out.
+  const { seen, base } = await standIn(t, { readyAtMs: 800, cancelHangs: true });
+  const job = codexJob(t, runEnv, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+  await until(() => seen.probes >= 1);
+  job.child.kill("SIGTERM");
+  const [code] = await job.closed;
+  assert.equal(code, 143, job.err);
+  assert.equal(seen.cancels?.length, 1);
+  assert.ok(seen.probes > 1, "the session came up meanwhile");
+  assert.equal(existsSync(join(dir, "saw.json")), false, "no Codex started");
+  assert.deepEqual(readdirSync(join(dir, ".cache", "agentrun")).filter((name) => name.startsWith("codex-")), [], "its folder removed");
+
+  const refusing = await standIn(t, { refused: { status: 403 }, cancelHangs: true });
+  const second = codexJob(t, runEnv, ["--agent", "coder", "--base-url", refusing.base, "--codex", codex], dir);
+  await until(() => (refusing.seen.cancels?.length ?? 0) >= 1);
+  second.child.kill("SIGTERM");
+  await second.closed;
+  assert.equal(refusing.seen.cancels.length, 1, "one cancel");
+});

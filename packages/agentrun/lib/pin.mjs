@@ -93,9 +93,10 @@ export async function pinnedPackage({ env, io, say, label, platform, path, dir, 
   const program = join(dir, inside);
   if (ownedFrom(root, program)) return program;
   mkdirSync(root, { recursive: true, mode: 0o700 });
-  // The folder it goes in, checked before anything is fetched: one that someone else may write would let them put
-  // another program in place of the checked one.
-  if (!ownedAlone(root)) throw new PinError(`${root} is not this user's alone (another's, a link, or others may write it): remove it, or make it yours alone, and the pinned ${label} is fetched again`);
+  // The folder it goes in and the one that holds that, checked before anything is fetched: one that someone else may
+  // write would let them put another program, or another folder, in place of the checked one.
+  const unsafe = [dirname(root), root].find((path) => !ownedAlone(path));
+  if (unsafe) throw new PinError(`${unsafe} is not this user's alone (another's, a link, or others may write it): remove it, or make it yours alone, and the pinned ${label} is fetched again`);
   if (existsSync(dir)) throw new PinError(`${dir} holds no ${label} this user alone could have changed since it was checked: remove that folder, and the pinned one is fetched again`);
   const work = mkdtempSync(join(root, `.${basename(dir)}-`));
   try {
@@ -134,11 +135,8 @@ export async function pinnedPackage({ env, io, say, label, platform, path, dir, 
     } catch (error) {
       moved = error;
     }
-    if (!ownedFrom(root, program)) {
-      // Put there by this command (its program a link, say): taken away again, so the next fetch is not stopped by it.
-      if (!moved) rmSync(dir, { recursive: true, force: true });
-      throw new PinError(`the pinned ${label} could not be put in ${dir}${moved ? `: ${moved.code ?? moved.message}` : ": its program is not a file of this user's alone"}`);
-    }
+    // Refused as it stands, never removed here: a removal through a path checked earlier could reach another folder.
+    if (!ownedFrom(root, program)) throw new PinError(`the pinned ${label} could not be put in ${dir}${moved ? `: ${moved.code ?? moved.message}` : `: its program is not a file of this user's alone. Remove ${dir}, and the pinned one is fetched again`}`);
     return program;
   } finally {
     rmSync(work, { recursive: true, force: true });

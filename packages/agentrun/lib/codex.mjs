@@ -212,20 +212,32 @@ export function childSignals(child, killMs = KILL_MS) {
 /** What a hung-up terminal is told: nothing (its writes would fail). */
 export const QUIET = Object.freeze({ stdout: { write: () => true }, stderr: { write: () => true } });
 
-/** While a command starts, before its TUI: a Ctrl-C, SIGTERM or SIGHUP calls `undo(signal)` (a run it started, cancelled)
- *  and exits as signalled says; a second one meanwhile ends it at once. Returns `off()`, called as the TUI starts. */
+/** While a command starts, before its TUI: a Ctrl-C, SIGTERM or SIGHUP calls `undo(signal)` (a run it started, cancelled),
+ *  then each cleanup given to `also` (a folder made meanwhile), and exits as signalled says; a second signal meanwhile
+ *  ends it at once. `go()`, just before the TUI is started, hands signals on to it (true), or says a stop is under way
+ *  (false): then no TUI is started, and the stop ends the command (`stopping`, which never settles, is awaited). */
 export function startingSignals(undo) {
+  const cleanups = [];
+  let stopping = false;
   const stop = async (signal) => {
+    stopping = true;
     off();
     try {
       await undo(signal);
     } finally {
+      for (const cleanup of cleanups) {
+        try {
+          cleanup();
+        } catch {
+          // Each tried; the exit is what matters.
+        }
+      }
       process.exit(signalled(signal));
     }
   };
   const off = () => ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.off(signal, stop));
   ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.on(signal, stop));
-  return off;
+  return { also: (cleanup) => void cleanups.push(cleanup), go: () => !stopping && (off(), true), stopping: new Promise(() => {}) };
 }
 
 /** A command's exit status when a signal passed on to its TUI ended it: 128 and the signal's number, as a shell's. */
@@ -445,7 +457,9 @@ export const CODEX = {
     // holds no work but what this command gave it, its task's message if it had one (cancelUnattached counts its
     // messages first). A task that says nothing (spaces, a byte-order mark) is no message: the server takes it as no input.
     // A run named with --run is the person's own, never cancelled here.
-    const ownRun = made ? (said = io, why) => cancelUnattached({ cli, target, io: said, say: "agentrun codex", runId, ownMessages: values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0, ...(why ? { why } : {}) }) : undefined;
+    // Once: a later call (a signal while a refusal's cancel is out) waits on the same cancel rather than ending first.
+    let cancelled;
+    const ownRun = made ? (said = io, why) => (cancelled ??= cancelUnattached({ cli, target, io: said, say: "agentrun codex", runId, ownMessages: values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0, ...(why ? { why } : {}) })) : undefined;
     // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before Codex: a run it started goes too.
     const starting = ownRun ? startingSignals((signal) => ownRun(signal === "SIGHUP" ? QUIET : io, "its terminal never attached")) : undefined;
     await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", ...(ownRun ? { refused: ownRun } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
@@ -455,6 +469,7 @@ export const CODEX = {
     const cache = cacheOf(env);
     mkdirSync(cache, { recursive: true, mode: 0o700 });
     const dir = mkdtempSync(join(cache, "codex-"));
+    starting?.also(() => rmSync(dir, { recursive: true, force: true }));
     const sock = join(dir, "codex.sock");
     // The run's end (a stop, a cancel, its cap) ends the session: the TUI is closed, said why. At the server's close for it
     // (RUN_ENDED), at once, its status read after; or at a read of the run that finds it ended.
@@ -490,7 +505,8 @@ export const CODEX = {
     const room = leaveRoom(io.stdout, args, sock, env.AGENTRUN_CODEX_HOME !== undefined);
     // The terminal as Codex found it, put back when a signal ends Codex (it puts back nothing itself).
     const terminal = keptTerminal(io.stdout);
-    starting?.();
+    // Stopped while it started (a cancel still out): no Codex, and the stop removes the folder and ends the command.
+    if (starting && !starting.go()) return await starting.stopping;
     const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(comeBack(args))], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
     const signals = childSignals(codex);
     end = (status) => {
