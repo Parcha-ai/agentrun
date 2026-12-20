@@ -117,7 +117,10 @@ export function learningWriteRoutes({
       // A run held to a turn budget spends its own model key alone, and a correction round hands none
       // (runner/feedback-round.ts openFeedbackRound opens none for it): its words would be dropped. Refused here, before
       // anything is written, so the caller keeps them and sends them as a follow-up that brings the run's own key.
-      const launch = readLaunchBody((await store.runs.launch(row.id).catch(() => undefined))?.body);
+      // A launch that can't be read is refused too (retryable): taken, a protected run's words would be dropped unread.
+      const launched = await store.runs.launch(row.id).catch(() => null);
+      if (launched === null) throw new ApiError("unavailable", "The run's launch could not be read, so a grade's words aren't taken now. Nothing was written; send the grade again.");
+      const launch = readLaunchBody(launched?.body);
       if (launch?.features?.turn_budget_v1 === true && launch.hostScope !== undefined) {
         const message = "This run is held to a turn budget, so a grade's words open no correction round on it: send the correction as a follow-up message with model_key. A grade without words is kept.";
         throw new ApiError("not_continuable", message, { fields: [{ field: "label", reason: "not_allowed", message }], details: { reason: "turn_budget" } });

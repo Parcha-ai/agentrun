@@ -185,6 +185,19 @@ test("a protected run's grade with words is refused 409, nothing stored: the hos
   assert.deepEqual(await store.commands("managed", 0), []);
 });
 
+test("a grade with words is refused, retryably, when the run's launch can't be read: nothing is stored, and a grade without words is still kept", async (t) => {
+  const { store, seed, grade, grades } = await fixture(t);
+  await seed("unread", { protectedTurn: true });
+  const launch = store.runs.launch.bind(store.runs);
+  store.runs.launch = async (id) => (id === "unread" ? Promise.reject(new Error("the store can't answer")) : launch(id));
+  const refused = JSON.parse(await grade("unread", { correct: false, label: "Check the sum." }, 503));
+  assert.equal(refused.error.code, "unavailable");
+  assert.deepEqual(await grades(), [], "nothing stored");
+  assert.equal(JSON.parse(await grade("unread", { correct: false })).feedback, null);
+  assert.equal((await grades()).length, 1, "a grade without words is kept");
+  store.runs.launch = launch;
+});
+
 test("a grade whose label is empty or only whitespace opens no correction round; one with words does", async (t) => {
   const { store, seed, grade, gateway } = await fixture(t);
   await gateway(key);
