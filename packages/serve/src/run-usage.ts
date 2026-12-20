@@ -1574,9 +1574,9 @@ function prefixSessions(entries: readonly EntryLike[], pane: boolean): ReadonlyM
   return own;
 }
 
-/** Whether any reading of a place's charger names a provider in `absorbed`: the line's label (the server's room leaves
- *  it out, store/turn-limits.ts), the request's charged_by, or the provider of the host that served it (the kernel's
- *  servedBy ?? charged_by, run-cap.ts). */
+/** Whether either side's charger of a place names a provider in `absorbed`: the line's label (the server's room leaves
+ *  it out, store/turn-limits.ts), or the provider of the host that served it, else the request's charged_by (the run
+ *  cap's own charger, servedBy ?? charged_by, run-cap.ts: every turn-budget run's cap resolves the serving host). */
 function anyAbsorbed(absorbed: ReadonlySet<string>, ...chargers: unknown[]): boolean {
   return absorbed.size > 0 && chargers.some((charger) => typeof charger === "string" && charger !== "" && absorbed.has(charger));
 }
@@ -1608,7 +1608,7 @@ class JournalPrefixes {
       const cost = data.givenBack || data.unsent ? { usd: 0, atMost: false } : turnCostOf(data);
       if (cost.usd === null || cost.atMost || (billed === null && cost.usd !== 0)) continue;
       const served = typeof data.servedHost === "string" ? servedProviderOfHost(data.servedHost) : undefined;
-      const absorbedHere = anyAbsorbed(this.absorbed, provider, chargedBy, served);
+      const absorbedHere = anyAbsorbed(this.absorbed, provider, served ?? chargedBy);
       const rated = absorbedHere ? 0 : Math.min(remaining, Math.floor(cost.usd * 1e6 * rate));
       if (!Number.isSafeInteger(rated) || rated < 0) continue;
       const figures = this.figures.get(id) ?? new Map<number, number>();
@@ -1636,12 +1636,10 @@ class JournalPrefixes {
       const { turn, ledgerId } = e.data as { turn?: number; ledgerId?: string };
       const n = turn ?? NaN;
       numbers.push(n);
-      // Only a reservation proved here can bridge a gap. The ordinary prefix stops at the first unknown. A reservation the
-      // request's charger absorbs bridges at $0 (anyAbsorbed).
+      // Only a reservation proved here can bridge a gap. The ordinary prefix stops at the first unknown.
       if (overlap && turn && ledgerId && Object.hasOwn(overlap, ledgerId)) {
         const figures = this.figures.get(e.conversationId) ?? new Map<number, number>();
-        const chargedBy = (e.data as { charged_by?: unknown }).charged_by;
-        if (!figures.has(turn)) figures.set(turn, anyAbsorbed(this.absorbed, chargedBy) ? 0 : overlap[ledgerId]!);
+        if (!figures.has(turn)) figures.set(turn, overlap[ledgerId]!);
         this.figures.set(e.conversationId, figures);
       }
       requests.set(e.conversationId, numbers);
@@ -1748,6 +1746,8 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     const boundaries = await snapshot.usageSnapshots.turns(runId);
     const ledgerCharges: LedgerCharge[] = [];
     const journalThrough: JournalThrough = Object.create(null);
+    // The set the prefixes below are figured with (usageIn reads the same), kept with the sample.
+    const absorbed = await runAbsorbed(snapshot, runId);
     const pending: string[] = [];
     const unknowns = head.turnBudgetV1 && run.endedAt === null ? new AdmissionSteps() : undefined;
     const usage = await usageIn(snapshot, runId, boundaries, ledgerCharges, run.endedAt !== null ? pending : undefined, journalThrough, unknowns);
@@ -1781,7 +1781,8 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     return { runId, source: "journal", revision: head.sequence + 1, turnId: head.turnId, claimEpoch: run.epoch,
       ...(admissionJournal && { admissionJournal: { ...admissionJournal,
         ...(unknowns?.through && { journalThrough: unknowns.through(admissionJournal.overlap) }) } }),
-      observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [], ...(Object.keys(journalThrough).length && { journalThrough }), ...await journalBookings(snapshot, runId, ledgerCharges) };
+      observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [], ...(Object.keys(journalThrough).length && { journalThrough }),
+      ...(absorbed.size && { absorbed: [...absorbed].sort() }), ...await journalBookings(snapshot, runId, ledgerCharges) };
   });
 }
 

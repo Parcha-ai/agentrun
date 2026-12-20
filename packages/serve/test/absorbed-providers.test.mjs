@@ -22,4 +22,7 @@ test("a claim's cap absorbs no provider its own MCP servers book under", async (
   assert.deepEqual([...claimAbsorbed(env, { tools: [], unconnected: ["jev"], leftOut: ["typesafe"] })], [],
     "a pinned server left unconnected or out is still the run's own");
   assert.deepEqual([...claimAbsorbed({}, { tools: [{ name: "mcp:typesafe/search" }] })], []);
+  const wire = { tools: [{ name: "mcp__fal__run_model" }], catalogOf: (name) => (name === "mcp__fal__run_model" ? "mcp:fal/run_model" : undefined) };
+  assert.deepEqual([...claimAbsorbed({ AGENTRUN_ABSORBED_PROVIDERS: "fal,jev" }, wire)], ["jev"],
+    "the session's wire name is read through its catalog name, so the owner's fal stays under the cap");
 });

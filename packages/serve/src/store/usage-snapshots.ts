@@ -122,6 +122,9 @@ export interface PinnedUsageCut extends UsageHead {
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
   readonly journalThrough?: JournalThrough;
+  /** The providers the sample's journal prefixes were figured with (run-usage.ts runAbsorbed), frozen with them: the
+   *  claim budget leaves out only labels absorbed both then and now (store/turn-limits.ts). */
+  readonly absorbed?: readonly string[];
   readonly ledgerProof?: LedgerProof;
   readonly ledgerCharges?: readonly LedgerCharge[];
 }
@@ -142,6 +145,7 @@ export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
   readonly journalThrough?: JournalThrough;
+  readonly absorbed?: readonly string[];
   readonly ledgerProof?: LedgerProof;
   readonly ledgerCharges?: readonly LedgerCharge[];
 };
@@ -179,6 +183,7 @@ type Evidence = {
   lines: readonly UsageCutLine[];
   unmatched: readonly UsageExposure[];
   journalThrough?: JournalThrough;
+  absorbed?: readonly string[];
   ledgerProof?: LedgerProof;
   ledgerCharges?: readonly LedgerCharge[];
 };
@@ -280,7 +285,8 @@ function pinned(value: Saved, admissionLines?: UsageCutLine[]): PinnedUsageCut {
     const { reserved, overlap, ...current } = fallback;
     // Use the current observation, never the retained earlier subtotal.
     const replacement: Evidence = { revision: journal.revision, digest: journal.digest,
-      observedThrough: journal.observedThrough, validUntil: journal.validUntil, ...current, unmatched: [], complete: true };
+      observedThrough: journal.observedThrough, validUntil: journal.validUntil, ...current, unmatched: [], complete: true,
+      ...(journal.absorbed && { absorbed: journal.absorbed }) };
     const view = pinned({ ...value, evidence: { ...value.evidence, journal: replacement } }, admissionLines);
     if (view.complete) admission = { ...view, reservations: { reserved, overlap } };
   }
@@ -302,6 +308,7 @@ function pinned(value: Saved, admissionLines?: UsageCutLine[]): PinnedUsageCut {
     unmatched: parts.flatMap(p => p.unmatched),
     ...(value.evidence.browser_time?.openBrowsers && { openBrowsers: value.evidence.browser_time.openBrowsers }),
     ...(value.evidence.journal?.journalThrough && { journalThrough: value.evidence.journal.journalThrough }),
+    ...(value.evidence.journal?.absorbed && { absorbed: value.evidence.journal.absorbed }),
     ...(value.evidence.journal?.ledgerProof && { ledgerProof: value.evidence.journal.ledgerProof }),
     ...(value.evidence.journal?.ledgerCharges && { ledgerCharges: value.evidence.journal.ledgerCharges }),
   };
@@ -327,6 +334,7 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
       unmatched.some(u => !u.callId || !amount(u.reservedProviderMicros))) throw new Error("Invalid usage amount or identity.");
   const keep = !sample.complete && previous;
   const journalThrough = keep ? keep.journalThrough : sample.source === "journal" ? sample.journalThrough : undefined;
+  const absorbed = keep ? keep.absorbed : sample.source === "journal" ? sample.absorbed : undefined;
   const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
   const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
   return {
@@ -340,6 +348,7 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
     ...(sample.source === "browser_time" && sample.openBrowsers && { openBrowsers: sample.openBrowsers }),
     ...(journalThrough && { journalThrough }),
+    ...(absorbed?.length && { absorbed }),
     ...(ledgerProof && { ledgerProof }),
     ...(ledgerCharges?.length && { ledgerCharges }),
     // Preserve the reason separately. Never replace a measured subtotal with an incomplete observation.

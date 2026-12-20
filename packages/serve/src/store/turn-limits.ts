@@ -36,7 +36,11 @@ async function current(tx: Tx, runId: string, journal?: UsageCutLine[], absorbed
   }
   const limits = runLimitsOf(launch.limits);
   if (launch.limits !== undefined && !limits) throw new UsageCutUnavailable(runId);
-  return { head, cut, cap, stopped, limits, rated: ratedTurn(cut, limits, absorbed) };
+  // A provider absorbed now but not when the cut was sampled has its spend in the prefix's amount the runner credits
+  // (run-usage.ts JournalPrefixes), so the room leaves out only providers absorbed both then and now.
+  const sampled = new Set(cut.absorbed ?? []);
+  const kept: ReadonlySet<string> = new Set([...(absorbed ?? [])].filter((provider) => sampled.has(provider)));
+  return { head, cut, cap, stopped, limits, absorbed: kept, rated: ratedTurn(cut, limits, kept) };
 }
 
 export async function readTurnLimits(tx: Tx, runId: string) {
@@ -72,8 +76,7 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
   // the runner's room alone, as its booked spend does (the kernel's runCap `absorbs`). Never a name the run's own MCP
   // servers book under (absorbedFor). The cut, the live usage feed and the public turn limits (readTurnLimits) still
   // count it.
-  const absorbed = await absorbedFor(tx, claim.runId);
-  const { head, cut, stopped, rated, limits } = await current(tx, claim.runId, journal, absorbed);
+  const { head, cut, stopped, rated, limits, absorbed } = await current(tx, claim.runId, journal, await absorbedFor(tx, claim.runId));
   const clock = storeNow(tx.dialect, now);
   const fence = claimFence(claim, clock);
   const row = await tx.get<{ at: number | string }>(`SELECT ${clock.sql} AS at FROM runs WHERE ${fence.where}`, ...clock.params, ...fence.params);

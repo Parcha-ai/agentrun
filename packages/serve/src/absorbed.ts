@@ -32,12 +32,14 @@ export const platformAbsorbed = (env: NodeJS.ProcessEnv, own: ReadonlySet<string
   new Set([...absorbedProviders(env)].filter((provider) => !own.has(provider)));
 
 /** The providers a claim's cap absorbs (the kernel's runCap `absorbs`): platformAbsorbed less every server the claim's
- *  own MCP tools reach (`mcp:<server>/<tool>`, mcp-gateway.ts books a priced step under its server's saved name), and
+ *  own MCP tools reach (read from each tool's catalog name, `mcp:<server>/<tool>`; mcp-gateway.ts books a priced step
+ *  under its server's saved name), and
  *  every server it pinned but left unconnected or out. */
-export function claimAbsorbed(env: NodeJS.ProcessEnv, mcp: { tools?: readonly { name: string }[]; unconnected?: readonly string[]; leftOut?: readonly string[] } | undefined): ReadonlySet<string> {
+export function claimAbsorbed(env: NodeJS.ProcessEnv, mcp: { tools?: readonly { name: string }[]; catalogOf?(tool: string): string | undefined; unconnected?: readonly string[]; leftOut?: readonly string[] } | undefined): ReadonlySet<string> {
   const own = new Set<string>([...(mcp?.unconnected ?? []), ...(mcp?.leftOut ?? [])]);
   for (const tool of mcp?.tools ?? []) {
-    const server = mcpServerOf(tool.name);
+    // The session carries a tool's wire name (mcp__<server>__<tool>, hashed when long); its catalog name says its server.
+    const server = mcpServerOf(mcp?.catalogOf?.(tool.name) ?? tool.name);
     if (server) own.add(server);
   }
   return platformAbsorbed(env, own);
