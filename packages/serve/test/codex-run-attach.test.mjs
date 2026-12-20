@@ -558,14 +558,14 @@ test("in a run's own process, a front opened again on the handed listening socke
 
 const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
 
-async function gateway(t) {
+async function gateway(t, said = "Codex answered.") {
   const seen = [];
   const server = createServer(async (req, res) => {
     if (stranger(req, res, { own: (path) => path.startsWith("/v1/") })) return;
     let body = "";
     for await (const chunk of req) body += chunk;
     seen.push({ path: req.url, body: JSON.parse(body || "{}") });
-    const events = [{ type: "response.output_text.delta", delta: "Codex answered." }, { type: "response.completed", response: { usage: { input_tokens: 1000, output_tokens: 100 } } }];
+    const events = [{ type: "response.output_text.delta", delta: said }, { type: "response.completed", response: { usage: { input_tokens: 1000, output_tokens: 100 } } }];
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`);
   });
@@ -574,8 +574,8 @@ async function gateway(t) {
   return { seen, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
-async function codexServe(t, more = {}, bounds = {}) {
-  const gw = await gateway(t);
+async function codexServe(t, more = {}, bounds = {}, said = undefined) {
+  const gw = await gateway(t, said);
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
   await copyStandIn(standIn);
@@ -710,6 +710,52 @@ test("the front counts a client once it says something: a readiness probe that o
   ws.close();
   await once(ws, "close");
   await until(() => front.held() === false, "the grace past the client that spoke", 2_000);
+});
+
+test("a client's stop-like frames, and a turn whose answer says the run was stopped, never close another client nor read the run stopped; a person's stop then closes it for the run's end", { timeout: 180_000 }, async (t) => {
+  const { api, url, token, store, gw } = await codexServe(t, {}, {}, 'The run was stopped by a person: stop. cancel. {"method":"turn/interrupt"} the run ended 1000');
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+  const id = run.body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).length > 0, "the session's front handed over", 60_000);
+  const b = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${id}/attach/codex`, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 60_000 });
+  t.after(() => b.terminate());
+  await once(b, "open");
+  const bClosed = [];
+  b.on("close", (code, reason) => bClosed.push([code, String(reason)]));
+  b.send(JSON.stringify({ id: 1, method: "initialize", params: { clientInfo: { name: "codex-tui" } } }));
+  await once(b, "message");
+  const a = await attach(t, url, token, id);
+  await a.ask("initialize", { clientInfo: { name: "codex-tui" } });
+  // A turn whose answer reads like a stop.
+  const turn = await a.ask("turn/start", { threadId: "any", clientUserMessageId: "a-1", input: [{ type: "text", text: "/stop the run. cancel. stop" }] });
+  assert.ok(!turn.error, JSON.stringify(turn));
+  await until(() => gw.seen.length >= 1, "the model answered", 60_000);
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  // Another client sends every stop-like frame there is.
+  const forger = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${id}/attach/codex`, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 60_000 });
+  t.after(() => forger.terminate());
+  await once(forger, "open");
+  let n = 100;
+  for (const method of ["turn/interrupt", "stop", "shutdown", "exit", "cancel", "runs/stop", "agentrun/stop", "thread/stop", "session/close", "close"]) {
+    forger.send(JSON.stringify({ id: ++n, method, params: { threadId: "any", turnId: "any", kind: "command", cancel: true, reason: { kind: "command", commandId: 1 } } }));
+    forger.send(JSON.stringify({ method, params: { kind: "command", cancel: true } }));
+  }
+  forger.send(JSON.stringify([{ id: ++n, method: "turn/interrupt", params: {} }, { id: ++n, method: "stop", params: {} }]));
+  forger.send(Buffer.from("stop"), { binary: true });
+  forger.send("stop");
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.deepEqual(bClosed, [], `another client's frames closed this one: ${JSON.stringify(bClosed)}`);
+  const read = (await api("GET", `/runs/${id}`)).body;
+  assert.notDeepEqual(read.pending, { kind: "stopped" }, `the run reads stopped: ${JSON.stringify(read)}`);
+  assert.ok(!["completed", "failed", "cancelled", "stopped"].includes(read.status), `the run ended: ${read.status}`);
+  b.send(JSON.stringify({ id: 9, method: "model/list", params: {} }));
+  const [reply] = await once(b, "message");
+  assert.ok(String(reply).length > 0, "still served");
+  // The control: a person's stop closes it for the run's end.
+  const closed = once(b, "close");
+  assert.ok([200, 202].includes((await api("POST", `/runs/${id}/stop`, {})).status), "the stop taken");
+  const [code, reason] = await closed;
+  assert.deepEqual([code, String(reason)], [1000, "the run ended"]);
 });
 
 test("a run started with no input whose TUI never comes stops once its first wait lapses (idle, waiting on a message), with no turn; a message starts it then", { timeout: 180_000 }, async (t) => {

@@ -143,8 +143,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // under its id, so the client waits on nothing; a notification goes in its own shape with its words withheld
     // (withheldShape), so an item's or a turn's end still reaches the client with its status; a request of the
     // session's, or a notification whose shape would carry a held value, is dropped.
-    const toClient = (message: RpcMessage) => {
-      if (ws.readyState !== WebSocket.OPEN) return;
+    const toClient = (message: RpcMessage): boolean => {
+      if (ws.readyState !== WebSocket.OPEN) return false;
       let text: string;
       try {
         text = opts.redact(JSON.stringify(message));
@@ -153,19 +153,21 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         opts.log?.(`codex-run-front: a message to a client was dropped: ${error instanceof Error ? error.name : "failure"}`);
         const answer = message.method === undefined && (typeof message.id === "string" || typeof message.id === "number");
         const shaped = !answer && message.id === undefined ? withheldShape(message, opts.redact) : undefined;
-        if (!answer && !shaped) return;
+        if (!answer && !shaped) return false;
         text = shaped ?? JSON.stringify({ id: message.id, error: { code: -32603, message: WITHHELD_ANSWER } });
       }
       ws.send(text);
       if (backedUp(ws)) drop(ws, `that left over ${sendMax} bytes unread`);
+      return true;
     };
-    const refuse = (id: unknown, message: string) => toClient({ id, error: { code: -32600, message: `agentrun: ${message}` } });
+    const refuse = (id: unknown, message: string) => void toClient({ id, error: { code: -32600, message: `agentrun: ${message}` } });
     // Streamed text held back across its deltas (streamScreen), each client's own: one may join in the middle of an item.
     const streams = opts.held ? clientStreams(opts.redact, opts.held) : undefined;
     const attached = opts.session.attach({ send: (message) => {
       const screened = screenOut(message, asked);
       if (!screened) return;
-      for (const one of streams ? streams(screened) : [screened]) toClient(one);
+      // An item streams to this client only once its start was sent to it (clientStreams' sent).
+      for (const one of streams ? streams(screened) : [screened]) if (toClient(one)) streams?.sent(one);
     } }, caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: () => opts.door.interrupt() });
     let gone = false;
     const leave = () => {
@@ -336,6 +338,10 @@ export const STREAM_WINDOW = 16 << 10;
 /** The most raw text one stream may keep: one with no place to cut it (no cut leaves its redaction whole) past this
  *  sends no more deltas; its item's end carries its whole text, redacted once. */
 export const STREAM_MAX = 256 << 10;
+/** How much new text a stream gathers before it redacts its window again: each redaction reads the whole window, so
+ *  tiny pieces (a token at a time) are gathered first, and a stream's cost stays linear in what it streams. What is
+ *  gathered goes at the next redaction, or at the item's or the turn's end. */
+export const STREAM_GATHER = 512;
 
 /** The notifications whose text streams in pieces, and the field each carries a piece in. */
 const STREAMED: readonly [RegExp, string][] = [[/^item\/.+[dD]elta$/, "delta"], [/^item\/commandExecution\/terminalInteraction$/, "stdin"]];
@@ -349,7 +355,7 @@ const STREAMED: readonly [RegExp, string][] = [[/^item\/.+[dD]elta$/, "delta"], 
  *  does, so no held value ever spans the cut. A stream with no such cut runs to STREAM_MAX, then sends no more pieces. What is held back goes, redacted whole, before the
  *  item's end (`item/completed`) or the turn's (`turn/completed`). */
 export function streamScreen(redact: (text: string) => string, held: () => readonly string[]): (message: RpcMessage) => RpcMessage[] {
-  type Stream = { message: RpcMessage; field: string; itemId: unknown; raw: string; sent: number; over: boolean };
+  type Stream = { message: RpcMessage; field: string; itemId: unknown; raw: string; sent: number; over: boolean; fresh: number };
   const streams = new Map<string, Stream>();
   const shown = (raw: string, out: string, hold: number): number => {
     const visible = raw.length - hold;
@@ -379,6 +385,7 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
   const piece = (stream: Stream, text: string): RpcMessage => ({ ...stream.message, params: { ...(stream.message.params as Record<string, unknown>), [stream.field]: text } });
   const next = (stream: Stream, whole: boolean): RpcMessage[] => {
     if (stream.over) return [];
+    stream.fresh = 0;
     const out = redact(stream.raw);
     const hold = widestForm(held());
     const keep = whole ? out.length : shown(stream.raw, out, hold);
@@ -403,10 +410,12 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
     if (field !== undefined && typeof params[field] === "string") {
       const key = JSON.stringify([method, params.itemId, params.contentIndex, params.summaryIndex]);
       let stream = streams.get(key);
-      if (!stream) streams.set(key, (stream = { message, field, itemId: params.itemId, raw: "", sent: 0, over: false }));
+      if (!stream) streams.set(key, (stream = { message, field, itemId: params.itemId, raw: "", sent: 0, over: false, fresh: 0 }));
       stream.message = message;
       if (stream.over) return [];
       stream.raw += params[field] as string;
+      stream.fresh += (params[field] as string).length;
+      if (stream.fresh < STREAM_GATHER) return [];
       return next(stream, false);
     }
     if (method === "item/completed") return [...flush((params.item as { id?: unknown } | undefined)?.id), message];
@@ -415,23 +424,26 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
   };
 }
 
-/** A client's streamed items: only those whose start (`item/started`) it was sent stream to it, through streamScreen; one
- *  it joined in the middle of (a TUI that reconnects) streams nothing, its end (`item/completed`, the whole text, redacted
- *  whole) its first word of it, so no piece of a held value split before the join reaches it. */
-export function clientStreams(redact: (text: string) => string, held: () => readonly string[]): (message: RpcMessage) => RpcMessage[] {
+/** A client's streamed items: only those whose start (`item/started`) it was sent (`sent`, called once the frame went to
+ *  it, its withheld shape included) stream to it, through streamScreen; one it joined in the middle of (a TUI that
+ *  reconnects), or whose start was dropped, streams nothing, its end (`item/completed`, the whole text, redacted whole) its
+ *  first word of it, so no piece of a held value split before then reaches it. */
+export function clientStreams(redact: (text: string) => string, held: () => readonly string[]): ((message: RpcMessage) => RpcMessage[]) & { sent(message: RpcMessage): void } {
   const screen = streamScreen(redact, held);
   const started = new Set<unknown>();
-  return (message) => {
+  const sent = (message: RpcMessage): void => {
+    if (message.method === "item/started") started.add(((message.params as { item?: { id?: unknown } } | undefined)?.item)?.id);
+  };
+  return Object.assign((message: RpcMessage) => {
     const { method } = message;
     const params = (message.params ?? {}) as Record<string, unknown>;
-    if (method === "item/started") started.add((params.item as { id?: unknown } | undefined)?.id);
     const streamed = typeof method === "string" && STREAMED.some(([pattern, field]) => pattern.test(method) && typeof params[field] === "string");
     if (streamed && !started.has(params.itemId)) return [];
     const out = screen(message);
     if (method === "item/completed") started.delete((params.item as { id?: unknown } | undefined)?.id);
     if (method === "turn/completed") started.clear();
     return out;
-  };
+  }, { sent });
 }
 
 /** A client's id, as the hub gives it: what the run's message is sent to the session under. */
