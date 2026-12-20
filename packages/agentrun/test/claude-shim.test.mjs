@@ -403,7 +403,7 @@ test("the launch: a throwaway config with onboarding done and its folder trusted
   for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE", "CLAUDE_CODE_USE_BEDROCK", "ALL_PROXY", "NODE_OPTIONS", "BUN_OPTIONS", "DISABLE_TELEMETRY", "AGENTRUN_API_KEY", "AGENTRUN_TOKEN"]) assert.equal(env[key], undefined, key);
   for (const key of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) assert.equal(env[key], shim.proxyUrl, key);
   assert.deepEqual([env.NO_PROXY, env.no_proxy, env.NODE_EXTRA_CA_CERTS], ["", "", join(launch.dir, "ca.pem")]);
-  for (const [key, folder] of [["XDG_DATA_HOME", "data"], ["XDG_STATE_HOME", "state"], ["XDG_CACHE_HOME", "cache"], ["TMPDIR", "tmp"]]) assert.equal(env[key], join(launch.dir, folder), key);
+  for (const [key, folder] of [["XDG_DATA_HOME", "data"], ["XDG_STATE_HOME", "state"], ["XDG_CACHE_HOME", "cache"], ["TMPDIR", "tmp"], ["TMP", "tmp"], ["TEMP", "tmp"]]) assert.equal(env[key], join(launch.dir, folder), key);
   assert.equal(readFileSync(env.NODE_EXTRA_CA_CERTS, "utf8"), shim.caPem);
   assert.ok(!readFileSync(env.NODE_EXTRA_CA_CERTS, "utf8").includes("PRIVATE KEY"));
   if (process.platform !== "win32") for (const path of [launch.dir, env.CLAUDE_CONFIG_DIR, env.NODE_EXTRA_CA_CERTS, join(env.CLAUDE_CONFIG_DIR, ".claude.json"), join(env.CLAUDE_CONFIG_DIR, "settings.json")]) assert.equal(statSync(path).mode & 0o777, path.endsWith("json") || path.endsWith("pem") ? 0o600 : 0o700, path);
@@ -465,7 +465,7 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   // And a TMPDIR, where nothing of the TUI's may land outside its launch folder.
   const home = scratch();
   const tmp = scratch();
-  const ran = spawnSync("unshare", ["-rn", process.execPath, new URL("./claude-shim-tui.mjs", import.meta.url).pathname, PINNED, scratch(), JSON.stringify(steps)], { encoding: "utf8", timeout: 110_000, env: { ...process.env, HOME: home, TMPDIR: tmp } });
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps)], { encoding: "utf8", timeout: 110_000, env: { ...process.env, HOME: home, TMPDIR: tmp } });
   const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
   assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
   assert.match(out.caps.history, /❯ please run the tests/);

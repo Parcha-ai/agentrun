@@ -479,8 +479,10 @@ export function claudeLaunch(shim, { env = process.env } = {}) {
   const proxy = { HTTPS_PROXY: shim.proxyUrl, https_proxy: shim.proxyUrl, HTTP_PROXY: shim.proxyUrl, http_proxy: shim.proxyUrl, NO_PROXY: "", no_proxy: "" };
   // What the TUI keeps for itself besides its config (its data, state and cache, ~/.local and ~/.cache by default, and
   // its temporary files) stays in this folder too, never in the person's home or their own Claude Code's temp folder.
-  mkdirSync(join(dir, "tmp"), { mode: 0o700 });
-  const keeps = { XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"), XDG_CACHE_HOME: join(dir, "cache"), TMPDIR: join(dir, "tmp") };
+  const tmp = join(dir, "tmp");
+  mkdirSync(tmp, { mode: 0o700 });
+  // TMPDIR is the temporary folder on Linux and macOS, TMP and TEMP on Windows.
+  const keeps = { XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"), XDG_CACHE_HOME: join(dir, "cache"), TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   return {
     args: ["--cloud", shim.sessionId],
     env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath },
