@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { channel, turnRate } from "../turn-rates.js";
 // All reads use the caller's transaction and run lock. Recheck these limits
 // when consuming a decision. A stop can arrive without a new usage revision.
+import { absorbedProviders } from "../absorbed.js";
 import { ratedTurn, TURN_GUARD_MICROS } from "../turn-budget.js";
 import { runLimitsOf } from "../run-limits.js";
 import { hasActiveBalanceStop } from "./balance-stop.js";
@@ -10,7 +11,7 @@ import type { Tx } from "./sqlite/connection.js";
 import { type Claim, Fenced } from "./store.js";
 import { readUsageCut, readUsageHead, UsageCutUnavailable, type UsageCutLine } from "./usage-snapshots.js";
 
-async function current(tx: Tx, runId: string, journal?: UsageCutLine[]) {
+async function current(tx: Tx, runId: string, journal?: UsageCutLine[], absorbed?: ReadonlySet<string>) {
   const head = await readUsageHead(tx, runId);
   if (!head) throw new UsageCutUnavailable(runId);
   const observation = await readUsageCut(tx, runId, head.sequence, journal);
@@ -35,7 +36,7 @@ async function current(tx: Tx, runId: string, journal?: UsageCutLine[]) {
   }
   const limits = runLimitsOf(launch.limits);
   if (launch.limits !== undefined && !limits) throw new UsageCutUnavailable(runId);
-  return { head, cut, cap, stopped, limits, rated: ratedTurn(cut, limits) };
+  return { head, cut, cap, stopped, limits, rated: ratedTurn(cut, limits, absorbed) };
 }
 
 export async function readTurnLimits(tx: Tx, runId: string) {
@@ -52,7 +53,10 @@ export async function readTurnLimits(tx: Tx, runId: string) {
 export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoch">, now: () => number) {
   await tx.dialect.lockRow(tx, "runs", "id", claim.runId, "update");
   const journal: UsageCutLine[] = [];
-  const { head, cut, stopped, rated, limits } = await current(tx, claim.runId, journal);
+  // A provider this server pays itself (AGENTRUN_ABSORBED_PROVIDERS) is not the run's to cap: its sampled spend leaves
+  // the runner's room alone, as its booked spend does (the kernel's runCap `absorbs`). The cut, the live usage feed and
+  // the public turn limits (readTurnLimits) still count it.
+  const { head, cut, stopped, rated, limits } = await current(tx, claim.runId, journal, absorbedProviders(process.env));
   const clock = storeNow(tx.dialect, now);
   const fence = claimFence(claim, clock);
   const row = await tx.get<{ at: number | string }>(`SELECT ${clock.sql} AS at FROM runs WHERE ${fence.where}`, ...clock.params, ...fence.params);

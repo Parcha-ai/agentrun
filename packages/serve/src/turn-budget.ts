@@ -14,8 +14,9 @@ export function usageUnavailable(): ApiError {
 }
 
 /** Amounts in the snapshot are cumulative. A correction to an earlier turn still
- * counts against the run cap. Only the active turn draws on this turn's guard. */
-export function ratedTurn(cut: PinnedUsageCut, limits: RunLimits | undefined) {
+ * counts against the run cap. Only the active turn draws on this turn's guard.
+ * `absorbed`: providers the host pays itself, whose lines count toward neither (the runner's own read, readClaimBudget). */
+export function ratedTurn(cut: PinnedUsageCut, limits: RunLimits | undefined, absorbed?: ReadonlySet<string>) {
   const rate: Rate | undefined = cut.turnBudgetV1 ? turnRate(cut.turnRates, cut.runId) : rateOfLimits(limits);
   // Keep the decimal rate as written until the entire amount is rated. For
   // example, ceil(100 * 1.1) in binary floating point would charge 111.
@@ -52,6 +53,8 @@ export function ratedTurn(cut: PinnedUsageCut, limits: RunLimits | undefined) {
   }
   for (const line of cut.lines) {
     if (!line.billable || line.absorbed) continue;
+    const charger = line.charged_by ?? line.provider;
+    if (charger && absorbed?.has(charger)) continue;
     // An on-key tool still draws on the cap once. Its gateway attribution
     // affects settlement only.
     add(line.turnId, line.charged_by ?? line.provider, line.providerMicros, false, line.meter);

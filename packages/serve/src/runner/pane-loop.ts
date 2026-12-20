@@ -33,7 +33,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
-import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunCapOptions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
@@ -81,6 +81,7 @@ import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import type { PaneSlot } from "./run-child-host.js";
 import { bindDirectWeb } from "../web-run.js";
 import { directFor } from "../direct-tools.js";
+import { absorbedProviders } from "../absorbed.js";
 import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -181,6 +182,13 @@ async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{
  * sandboxes ran stays owed, for the run's next claim to book. `pause`: the cap has no room for a sandbox's next stretch.
  * `opened` after `never`, or `never` after `opened`, changes nothing.
  */
+/** A pane run's cap, held as a headless run's is (the kernel's runCap): a provider this server pays itself
+ *  (AGENTRUN_ABSORBED_PROVIDERS, prices.ts absorbedProviders) counts against neither its cap nor its turn budget. */
+export function paneCap(options: RunCapOptions) {
+  const absorbed = absorbedProviders(process.env);
+  return runCap({ ...options, absorbs: (provider) => absorbed.has(provider) });
+}
+
 export function paneBoxLedger(paid: () => PaidBooking | undefined, pause: (refusal: Refusal) => Promise<void>): { readonly ledger: ComputeLedger; opened(): void; never(): void } {
   let open!: () => void;
   let fail!: (error: Error) => void;
@@ -852,7 +860,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            const cap = runCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            const cap = paneCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
             const rule = cap.before;
             const reservations = new Map<number, { settle(usd: number | null, provider?: string): Promise<void> }>();
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).

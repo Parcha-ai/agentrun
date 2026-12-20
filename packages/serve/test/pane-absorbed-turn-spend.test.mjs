@@ -1,0 +1,169 @@
+// A provider this server pays itself (AGENTRUN_ABSORBED_PROVIDERS) is not a run's to cap. On a pane run held to a turn
+// budget, its spend counts against neither the run's booked spend (the pane's cap is given `absorbs`, as a headless
+// run's is) nor the room the runner reads from a live usage sample (readClaimBudget leaves its lines out). The sample
+// itself, the live usage feed and the public turn budget still count it: only the runner's room changes.
+//
+// Real store (SQLite, or Postgres with AGENTRUN_TEST_PG_URL), a real Harness on the claim's journal, the pane's own cap
+// (pane-loop.ts paneCap) over the pane's sessions as pane-loop reads them, the turn budget the server keeps, and the
+// server's own journal sample.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { journalSessions } from "../dist/runner/sessions.js";
+import { journalRecords } from "../dist/runner/journal-reader.js";
+import { paneCap } from "../dist/runner/pane-loop.js";
+import { launchBody } from "../dist/run-launch.js";
+import { usageJournalSample } from "../dist/run-usage.js";
+import { turnBudget } from "../dist/turn-budget.js";
+import { storeOn } from "./store-helpers.mjs";
+import { cpu, evidence } from "./turn-evidence.mjs";
+
+const CAP = 5;
+const LEASE = 180_000;
+const HOST = "anthropic";
+const MODEL = "anthropic/claude-sonnet-4-5";
+
+function absorbing(t, providers = HOST) {
+  const before = process.env.AGENTRUN_ABSORBED_PROVIDERS;
+  process.env.AGENTRUN_ABSORBED_PROVIDERS = providers;
+  t.after(() => {
+    if (before === undefined) delete process.env.AGENTRUN_ABSORBED_PROVIDERS;
+    else process.env.AGENTRUN_ABSORBED_PROVIDERS = before;
+  });
+}
+
+async function started(t) {
+  const clock = { now: Date.parse("2026-01-01T00:00:00Z") };
+  const { store } = await storeOn(t, { clock });
+  await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read." } });
+  await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
+    body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", maxCostUsd: CAP, turnRates: { "*": 1 },
+      features: { turn_budget_v1: true, live_usage_v1: true }, initialTurnId: "one", pane: "codex",
+      hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }),
+  });
+  const claim = await store.claim("run", "runner-a", { leaseMs: LEASE });
+  const cut = await evidence(store, "run", 5);
+  await store.usageSnapshots.recordTimeSample({ runId: "run", turnId: "one", source: "compute_time", claimEpoch: claim.epoch,
+    revision: 6, complete: true, observedThrough: cut.observedThrough, lines: [cpu("one", 0)] });
+  const harness = await Harness.open(store.journal(claim), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
+  t.after(() => harness.close(ctx).catch(() => {}));
+  return { store, claim, harness };
+}
+
+/** ROOT's own records, read as pane-loop reads them (PANE_SESSION, then the paid-tools session once opened). */
+async function paneSessions(harness, store) {
+  const journal = journalSessions(harness, ctx, store);
+  const root = await harness.root(ctx);
+  let paidOpen = false;
+  const rootRecords = async () => (await journalRecords(store.readJournal("run"), ctx)).entries
+    .filter((e) => String(e.conversationId) === String(ROOT_CONVERSATION_ID) && (e.kind === "runner.request" || e.kind === "runner.turn" || e.kind === "runner.charge"))
+    .map((e) => ({ kind: e.kind, data: e.data ?? null }));
+  const sessions = {
+    keys: async () => (paidOpen || (await journal.keys()).includes(TOOL_SESSION) ? ["pane", TOOL_SESSION] : ["pane"]),
+    read: async (key) => (key === TOOL_SESSION ? journal.read(TOOL_SESSION) : rootRecords()),
+    open: async (key) => { paidOpen = true; return journal.open(key); },
+  };
+  return { book: (records) => harness.commit(async (tx) => { for (const e of records) await tx.appendEntry(root.id, e); }, ctx), sessions };
+}
+
+/** The paid-tools session of a pane's cap (as pane-loop builds it), or of a bare runCap, on `claim`. */
+async function paidOn(store, claim, sessions, make = paneCap) {
+  const cap = make({ capUsd: () => CAP, modelOf: () => undefined, sessions, turnBudget: () => store.runs.turnBudget(claim) });
+  return cap.tools(await sessions.open(TOOL_SESSION));
+}
+
+/** The server's journal sample, stored. */
+async function sample(store) {
+  const head = await store.usageSnapshots.head("run");
+  const previous = await store.usageSnapshots.cut("run", head.sequence);
+  const s = await usageJournalSample(store, "run", Date.parse(previous.observedThrough));
+  assert.equal(await store.usageSnapshots.recordSource(s), "stored");
+  return s;
+}
+
+// A $3 model answer charged by `by`.
+const answered = (by) => [
+  { kind: "runner.request", data: { turn: 1, model: MODEL, heldUsd: 3, charged_by: by } },
+  { kind: "runner.turn", data: { turn: 1, usd: 3 } },
+];
+
+let asked = 0;
+async function admits(paid, usd) {
+  const id = `ask${++asked}`;
+  const r = await paid.admit({ id, name: "Test search", chargedBy: "parallel", holdUsd: usd, basis: "a test's price" }).catch((e) => e);
+  if (r instanceof Error) {
+    if (r.code === "spend_cap_reached" && r.forGood === false && r.figures) return false;
+    throw r;
+  }
+  await paid.settle(id, 0, { givenBack: true });
+  return true;
+}
+
+async function roomIs(paid, room, what) {
+  assert.equal(await admits(paid, room + 0.000001), false, `${what}: $${room + 0.000001} refused`);
+  assert.equal(await admits(paid, room), true, `${what}: $${room} fits`);
+}
+
+test("a $5 pane run whose $3 model answer the host absorbs admits a $3 paid tool, before and after live usage samples it", async (t) => {
+  absorbing(t);
+  const { store, claim, harness } = await started(t);
+  const { book, sessions } = await paneSessions(harness, store);
+  await book(answered(HOST));
+  const paid = await paidOn(store, claim, sessions);
+  assert.equal(await admits(paid, 3), true, "before a sample: the absorbed $3 is not the run's");
+  await roomIs(paid, 5, "before a sample");
+  const s = await sample(store);
+  assert.deepEqual(s.lines.filter((l) => l.meter === "tokens").map((l) => [l.charged_by, l.providerMicros, l.absorbed]), [[HOST, 3_000_000, undefined]],
+    "the sample still carries the $3 model line, unmarked");
+  assert.equal(await admits(paid, 3), true, "after the sample: the $3 tool is admitted");
+  await roomIs(paid, 5, "after the sample");
+});
+
+test("a provider the host does not absorb still counts: the same $3 answer leaves $2, before and after a sample", async (t) => {
+  absorbing(t, "someoneelse");
+  const { store, claim, harness } = await started(t);
+  const { book, sessions } = await paneSessions(harness, store);
+  await book(answered(HOST));
+  const paid = await paidOn(store, claim, sessions);
+  assert.equal(await admits(paid, 3), false, "before a sample: $3 + $3 is past $5");
+  await roomIs(paid, 2, "before a sample");
+  await sample(store);
+  assert.equal(await admits(paid, 3), false, "after the sample: still refused");
+  await roomIs(paid, 2, "after the sample");
+});
+
+test("absorbed or not, the sample and the public turn budget count the same $3: only the runner's room differs", async (t) => {
+  const seen = [];
+  for (const providers of [HOST, "someoneelse"]) {
+    await t.test(providers, async (t) => {
+      absorbing(t, providers);
+      const { store, claim, harness } = await started(t);
+      const { book } = await paneSessions(harness, store);
+      await book(answered(HOST));
+      const s = await sample(store);
+      const head = await store.usageSnapshots.head("run");
+      const cut = await store.usageSnapshots.cut("run", head.sequence);
+      const { turn_budget } = turnBudget(cut, CAP, undefined);
+      const budget = await store.runs.turnBudget(claim);
+      seen.push({ lines: s.lines.map(({ sourceLineId, ...line }) => line), journalThrough: s.journalThrough, turn_budget: { ...turn_budget, usage_sequence: 0 }, spentUsd: budget.spentUsd });
+    });
+  }
+  const [absorbed, counted] = seen;
+  assert.deepEqual(absorbed.lines, counted.lines, "the sampled lines, and so the live usage feed, are the same");
+  assert.deepEqual(absorbed.journalThrough, counted.journalThrough);
+  assert.deepEqual(absorbed.turn_budget, counted.turn_budget, "the public turn budget counts the absorbed $3 too");
+  assert.equal(counted.turn_budget.turn_spent_micros, 3_000_000);
+  assert.deepEqual([absorbed.spentUsd, counted.spentUsd], [0, 3], "the runner's claim budget alone leaves it out");
+});
+
+test("a bare runCap with no absorbs (the pane's cap before this) refuses the $3 tool before any sample", async (t) => {
+  absorbing(t);
+  const { store, claim, harness } = await started(t);
+  const { book, sessions } = await paneSessions(harness, store);
+  await book(answered(HOST));
+  const bare = await paidOn(store, claim, sessions, runCap);
+  assert.equal(await admits(bare, 3), false, "without absorbs the absorbed $3 still counts");
+});
