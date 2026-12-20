@@ -1634,7 +1634,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // a disk its launch names is never started from the default disk's.
   // A round of its agent's still open (a follow-up being answered or kept): the run names it (`rounds`), and its claim
   // reads the seed again once it ends, so a correction that merges a moment after this start is the run's too.
-  const learning = agentless || mediaProgram ? undefined : await learningStartFor(deps, entry, revision, rbody, { use: body.learning === RUN_LEARNING_USE, ...(isObject(body.learning) ? { settings: runLearningSettingsOf(body.learning) } : {}), disk: archilDisk ? learningDiskOf({ archilDisk }) : null, rounds: true, denies: runSettings !== undefined, ...(protectedTurn && deps.decisionPrice ? { laid: (flows) => refuseUnpricedLearnedDecisions(flows, deps.decisionPrice!) } : {}) });
+  // Held to a turn budget, its learned workflows' decisions are priced here (refuseUnpricedLearnedDecisions), but not for a
+  // held start whose model is refused: its agent never starts, so none of them can run, and nothing is asked of the catalog.
+  const learning = agentless || mediaProgram ? undefined : await learningStartFor(deps, entry, revision, rbody, { use: body.learning === RUN_LEARNING_USE, ...(isObject(body.learning) ? { settings: runLearningSettingsOf(body.learning) } : {}), disk: archilDisk ? learningDiskOf({ archilDisk }) : null, rounds: true, denies: runSettings !== undefined, ...(protectedTurn && deps.decisionPrice && !modelRefused ? { laid: (flows) => refuseUnpricedLearnedDecisions(flows, deps.decisionPrice!) } : {}) });
   // The run's effort: its own, else its revision's saved thinking, else the host's AGENT_THINKING (each a thinking level,
   // else none). Nothing set: none, so the run gets no effort note and its harness's own default. Kept in its launch, so
   // its harness's thinking, its guidance and its metrics all read the one value.
