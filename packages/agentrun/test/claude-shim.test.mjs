@@ -394,13 +394,13 @@ test("Esc: the interrupt goes to the run as is, and its answer reaches the TUI f
 
 test("the launch: a throwaway config with onboarding done and its folder trusted, the dummy login in the env (no credentials file), the proxy and CA, nothing inherited of Claude's or Anthropic's", async (t) => {
   const { shim } = await shimOf(t);
-  const given = { PATH: "/usr/bin", HOME: "/home/user", XDG_DATA_HOME: "/home/user/.local/share", XDG_STATE_HOME: "/home/user/.local/state", ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: "https://elsewhere", CLAUDE_CONFIG_DIR: "/home/user/.claude", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1", https_proxy: "http://corp:3128", ALL_PROXY: "socks5://corp", NO_PROXY: "anthropic.com", NODE_EXTRA_CA_CERTS: "/corp.pem", NODE_OPTIONS: "--require /x.js", BUN_OPTIONS: "--preload /x.ts", DISABLE_TELEMETRY: "1", AGENTRUN_API_KEY: "ar-key", AGENTRUN_TOKEN: "ar-token" };
+  const given = { PATH: "/usr/bin", HOME: "/home/user", XDG_DATA_HOME: "/home/user/.local/share", XDG_STATE_HOME: "/home/user/.local/state", ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: "https://elsewhere", CLAUDE_CONFIG_DIR: "/home/user/.claude", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1", https_proxy: "http://corp:3128", ALL_PROXY: "socks5://corp", NO_PROXY: "anthropic.com", NODE_EXTRA_CA_CERTS: "/corp.pem", NODE_OPTIONS: "--require /x.js", BUN_OPTIONS: "--preload /x.ts", DISABLE_TELEMETRY: "1", AGENTRUN_API_KEY: "ar-key", AGENTRUN_TOKEN: "ar-token", Anthropic_Api_Key: "fake", Bun_Options: "--preload /x.ts", agentrun_token: "ar-token" };
   const launch = claudeLaunch(shim, { env: given });
   t.after(launch.cleanup);
   assert.deepEqual(launch.args, ["--cloud", SESSION]);
   const env = launch.env;
   assert.deepEqual([env.PATH, env.HOME], ["/usr/bin", "/home/user"]);
-  for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE", "CLAUDE_CODE_USE_BEDROCK", "ALL_PROXY", "NODE_OPTIONS", "BUN_OPTIONS", "DISABLE_TELEMETRY", "AGENTRUN_API_KEY", "AGENTRUN_TOKEN"]) assert.equal(env[key], undefined, key);
+  for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE", "CLAUDE_CODE_USE_BEDROCK", "ALL_PROXY", "NODE_OPTIONS", "BUN_OPTIONS", "DISABLE_TELEMETRY", "AGENTRUN_API_KEY", "AGENTRUN_TOKEN", "Anthropic_Api_Key", "Bun_Options", "agentrun_token"]) assert.equal(env[key], undefined, key);
   for (const key of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) assert.equal(env[key], shim.proxyUrl, key);
   assert.deepEqual([env.NO_PROXY, env.no_proxy, env.NODE_EXTRA_CA_CERTS], ["", "", join(launch.dir, "ca.pem")]);
   for (const [key, folder] of [["XDG_DATA_HOME", "data"], ["XDG_STATE_HOME", "state"], ["XDG_CACHE_HOME", "cache"], ["TMPDIR", "tmp"], ["TMP", "tmp"], ["TEMP", "tmp"]]) assert.equal(env[key], join(launch.dir, folder), key);

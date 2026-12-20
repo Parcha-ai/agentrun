@@ -452,8 +452,8 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
 const DUMMY_TOKEN = "sk-ant-oat01-agentrun-local-shim";
 /** What the TUI never inherits: another Claude or Anthropic setting, a proxy or CA of the person's, this CLI's key, code
  *  loaded into its runtime (it is a Bun program: BUN_OPTIONS as NODE_OPTIONS), or DISABLE_TELEMETRY (it turns `--cloud`
- *  off, as QUIET_ENV says). */
-const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|BUN_OPTIONS|DISABLE_TELEMETRY|(HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy)$/;
+ *  off, as QUIET_ENV says). In any case: Windows reads Anthropic_Api_Key as ANTHROPIC_API_KEY. */
+const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|BUN_OPTIONS|DISABLE_TELEMETRY|(HTTPS?|ALL|NO)_PROXY)$/i;
 
 /** How to launch the TUI on `shim`: `{ args, env, cwd, dir, cleanup() }`. A throwaway folder (0700) with its config
  *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
