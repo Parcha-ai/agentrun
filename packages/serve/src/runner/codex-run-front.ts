@@ -500,13 +500,18 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
   // it would be written: refused, or unanswered, nothing is written and no turn starts. Outside the delete turn: the
   // host's answer holds no other message to the agent's runs.
   // Its refusal reaches the client with the error envelope a POST would answer (its JSON-RPC error's data).
-  let checked: string | undefined;
-  await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ({ agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: (checked = await guards.cutHeld(runId, text)) })).catch((error: unknown) => {
+  // What the run holds before the check waits on the host: the host's text is cut of it, and the written one of it and of
+  // what the run holds when it is written, both, so an end that erases the run's values meanwhile leaves none in it.
+  const atCheck = await guards.heldValues(runId);
+  let checked = false;
+  await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ((checked = true), { agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: await guards.cutHeld(runId, text, atCheck) })).catch((error: unknown) => {
     throw error instanceof ApiError ? Object.assign(new Error(error.message), { envelope: error.body(String(id)) }) : error;
   });
-  // What is written is the text the host checked, cut again of what the run holds in the write's turn, which can only
-  // withhold more: never the client's words cut afresh, which an end that erased the run's values meanwhile would leave
-  // whole.
-  const sent = await guards.runWrite(moment.agentId, runId, async () => message(store, moment, await guards.cutHeld(runId, checked ?? text), { requestId: id }));
+  // Written to the run as it is once the host answered (it may have ended, or begun to wait, meanwhile), in its delete turn.
+  const sent = await guards.runWrite(moment.agentId, runId, async () => {
+    const now = checked ? await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey }) : moment;
+    if (!now) throw new Error("agentrun: the run is gone");
+    return message(store, now, await guards.cutHeld(runId, text, atCheck), { requestId: id });
+  });
   if (sent.messageId !== id) throw new Error("agentrun: the message declined the call the run waits on; no turn of its own starts. Read the thread for what ran.");
 }

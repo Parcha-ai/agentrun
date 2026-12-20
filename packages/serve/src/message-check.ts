@@ -93,23 +93,26 @@ const readQuestion = async (question: () => Promise<MessageQuestion>): Promise<M
 /** The check a runner's turns on this store are put to, by the server's row read at each ask (LearningJudgeRow
  *  message_check): none where the server checks none; the server's host in this process when the runner is beside it on
  *  `data`, else through the store. A row that can't be read is unjudged: a message that may be the host's to check is
- *  never written unasked. The verdict is taken only when it is sealed by the server for this ask, under `sealKey` (the
- *  runner's, the server's own: learning-judge.ts sealVerdict); one that is not (written into the store by anything but
- *  the server's relay) is unjudged. */
-export function messageCheckOf(settings: AskStore, sealKey: Buffer | undefined, data?: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): MessageCheck {
+ *  never written unasked. So is every message while the runner's own deployment says the check is on (`expected`:
+ *  AGENTRUN_MESSAGE_CHECK=1 in its environment, which the server takes only with a launch hook) and the row is missing
+ *  or says it is off: a store writer that drops the row never turns the check off. The verdict is taken only when it is
+ *  sealed by the server for this ask, as the runner made it, under `sealKey` (the runner's, the server's own:
+ *  learning-judge.ts sealVerdict); one that is not (written into the store by anything but the server's relay) is
+ *  unjudged. */
+export function messageCheckOf(settings: AskStore, sealKey: Buffer | undefined, data?: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}, expected: boolean = process.env[MESSAGE_CHECK_ENV]?.trim() === "1"): MessageCheck {
   const now = clock.now ?? Date.now;
   return async (question) => {
     const row = await readLearningJudge(settings);
     if (row === "unreadable") return { unjudged: "whether this server checks messages could not be read" };
-    if (row === undefined || row.message_check !== true) return undefined;
+    if (row === undefined || row.message_check !== true) return expected ? { unjudged: "this deployment checks messages, and the server's word that it does is missing from the store" } : undefined;
     if (!row.relay) return { unjudged: "this server checks messages with its launch hook's host, and it has no launch hook" };
     const read = await readQuestion(question);
     if ("unjudged" in read) return read;
-    const eventId = `msg_${randomUUID().replaceAll("-", "")}`;
-    const verdict = await asked(settings, data, { kind: "message_check", ...(read as MessageQuestion), event_id: eventId }, now() + LAUNCH_HOOK_TIMEOUT_MS, clock);
+    const ask = { kind: "message_check", ...(read as MessageQuestion), event_id: `msg_${randomUUID().replaceAll("-", "")}` } as const;
+    const verdict = await asked(settings, data, ask, now() + LAUNCH_HOOK_TIMEOUT_MS, clock);
     // An ask no one answered (past its bound, a relay that took none) is unjudged as it is; any answer is the server's only
-    // when its seal opens.
-    return "unjudged" in verdict && verdict.seal === undefined ? verdict : openVerdict(verdict, eventId, sealKey);
+    // when its seal opens for the ask as made here.
+    return "unjudged" in verdict && verdict.seal === undefined ? verdict : openVerdict(verdict, ask, sealKey);
   };
 }
 
@@ -130,8 +133,9 @@ export type ProbeAnswer = "allowed" | "refused" | "unanswered";
  *  through the relay: a person refused once is probed again at their next attach, so a host that has struck them refuses
  *  it. Each forget moves the person's generation on: a probe asked before it and answered after it is stale, so it
  *  admits no one (unanswered: the attach is tried again) and is never kept. A person is held only while a probe of theirs
- *  is kept or asked. */
-export function serverMessageCheck(hook: LaunchHook | undefined, on: boolean, now: () => number = Date.now): { readonly on: boolean; check: MessageCheck; probe(caller: string, workspace: string | null): Promise<ProbeAnswer>; forget(caller: string | null): void } {
+ *  is kept or asked: kept probes past MESSAGE_CHECK_PROBE_CACHE_MS are swept at a probe, at most once in that time, and a
+ *  person with a probe in flight is never swept (their generation must outlive it). `kept`: how many people are held. */
+export function serverMessageCheck(hook: LaunchHook | undefined, on: boolean, now: () => number = Date.now): { readonly on: boolean; check: MessageCheck; probe(caller: string, workspace: string | null): Promise<ProbeAnswer>; forget(caller: string | null): void; kept(): number } {
   type Person = { generation: number; asking: number; readonly allowedAt: Map<string | null, number> };
   const people = new Map<string, Person>();
   const personOf = (caller: string): Person => {
@@ -140,6 +144,15 @@ export function serverMessageCheck(hook: LaunchHook | undefined, on: boolean, no
     return person;
   };
   const release = (caller: string, person: Person) => void (person.asking === 0 && person.allowedAt.size === 0 && people.get(caller) === person && people.delete(caller));
+  let sweptAt = now();
+  const sweep = () => {
+    if (now() - sweptAt < MESSAGE_CHECK_PROBE_CACHE_MS) return;
+    sweptAt = now();
+    for (const [caller, person] of people) {
+      for (const [workspace, at] of person.allowedAt) if (sweptAt - at >= MESSAGE_CHECK_PROBE_CACHE_MS) person.allowedAt.delete(workspace);
+      release(caller, person);
+    }
+  };
   const ask = (question: MessageQuestion, until: number) => askHost(hook!, { kind: "message_check", ...question, event_id: `msg_${randomUUID().replaceAll("-", "")}` }, until, undefined, now);
   const forget = (caller: string | null) => {
     const person = caller === null ? undefined : people.get(caller);
@@ -151,6 +164,7 @@ export function serverMessageCheck(hook: LaunchHook | undefined, on: boolean, no
   return {
     on,
     forget,
+    kept: () => people.size,
     check: async (question) => {
       if (!on || !hook) return undefined;
       const read = await readQuestion(question);
@@ -161,6 +175,7 @@ export function serverMessageCheck(hook: LaunchHook | undefined, on: boolean, no
     },
     async probe(caller, workspace) {
       if (!on || !hook) return "unanswered";
+      sweep();
       const person = personOf(caller);
       const at = person.allowedAt.get(workspace);
       if (at !== undefined && now() - at < MESSAGE_CHECK_PROBE_CACHE_MS) return "allowed";

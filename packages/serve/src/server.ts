@@ -126,7 +126,7 @@ import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
-import { CALLER_HEADER, callerProof, keyCaller, tokenCaller } from "./run-caller.js";
+import { CALLER, CALLER_HEADER, callerProof, keyCaller, SESSION_CALLER, tokenCaller } from "./run-caller.js";
 import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, signedIn } from "./page.js";
 import { loopbackNames } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
@@ -182,7 +182,7 @@ import { keptRunUsage, purgedRunUsage, servedLiveUsage, servedRunUsage } from ".
 import { KeptAnswers } from "./kept-answers.js";
 import { createIdempotency, type Kept, replayed } from "./idempotency.js";
 import { learningViews } from "./run-learning-served.js";
-import { cutHeldOver } from "./message-guards.js";
+import { cutHeldOver, heldValuesOver } from "./message-guards.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
 import { mediaLaunch, readLaunchBody, type StartCheck } from "./run-launch.js";
@@ -4133,12 +4133,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     apiOnly: () => options.apiOnly,
     bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
     triggers, targets, runWrite, cutHeld,
+    heldValues: (runId) => heldValuesOver(store, sealKey, runId),
     // A console key's or session's message, never a server token's (message-check.ts): put to the launch hook's host first.
     checkMessage: async (req, run, text) => {
-      if (!messageChecks.on || byServerToken(req)) return undefined;
-      let checked: string | undefined;
-      await refuseUnlessAllowed(messageChecks.check, async () => ({ agent_id: run.agentId, run_id: run.id, workspace: (await store.runs.workspace(run.id)) ?? null, caller: callerOf(req) ?? null, labels: { ...(await store.runs.get(run.id))?.labels }, source: "api", text: (checked = await text()) }));
-      return checked;
+      if (!messageChecks.on || byServerToken(req)) return false;
+      await refuseUnlessAllowed(messageChecks.check, async () => ({ agent_id: run.agentId, run_id: run.id, workspace: (await store.runs.workspace(run.id)) ?? null, caller: callerOf(req) ?? null, labels: { ...(await store.runs.get(run.id))?.labels }, source: "api", text: await text() }));
+      return true;
     },
     beforeSubmit: () => options.beforeSubmit,
     purgeInTurn: (agentId, id) => deleteInTurn(agentId, () => purgeRun(agentDeleteHost, id)),
@@ -5331,6 +5331,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A member's attach (message-check.ts memberAttach), on a server behind a launch hook's host: only while each of their
     // turns is checked and the host answers. A server with no launch hook attaches as it always did. With the check on,
     // no attach while a runner that writes a client's turns unchecked is live (messageCheckKnown).
+    callerRefused: (req) => {
+      const named = req.headers[CALLER_HEADER];
+      if (named === undefined) return false;
+      const caller = callerOf(req);
+      return !byServerToken(req) || typeof named !== "string" || !CALLER.test(named) || caller === undefined || !SESSION_CALLER.test(caller);
+    },
     member: (req) => options.launchHook !== undefined && memberAttach(req.headers, byServerToken(req)),
     messageGate: async (req) => {
       const member = options.launchHook !== undefined && memberAttach(req.headers, byServerToken(req));

@@ -15,15 +15,24 @@ export interface MessageGuards {
   runWrite<T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T>;
   /** `text` cut of `handed` and of what run `runId` holds now (cutHeldOver). */
   cutHeld(runId: string, text: string, handed?: readonly string[]): Promise<string>;
+  /** The values run `runId` holds now (heldValuesOver): a message checked before it is written is cut of these, read
+   *  before its check, and of what the run holds when it is written. */
+  heldValues(runId: string): Promise<readonly string[]>;
+}
+
+/** The values run `runId`'s launch holds sealed now. A seal that doesn't open here refuses the words they would cut (409
+ *  not_continuable, reason withheld): unread values can't be cut. */
+export async function heldValuesOver(store: Pick<Store, "runs">, sealKey: Buffer | undefined, runId: string): Promise<readonly string[]> {
+  const held = launchValuesOf(sealKey, runId, (await store.runs.launch(runId)).sealed);
+  if (held === "unreadable") throw new ApiError("not_continuable", WITHHELD_MESSAGE, { details: { reason: "withheld" } });
+  return held;
 }
 
 /** `text`, a person's words written into run `runId`, cut of `handed` and of the values its launch holds sealed now. A
  *  seal that doesn't open here refuses the words (409 not_continuable, reason withheld) and nothing is written: unread
  *  values can't be cut. */
 export async function cutHeldOver(store: Pick<Store, "runs">, sealKey: Buffer | undefined, runId: string, text: string, handed: readonly string[] = []): Promise<string> {
-  const held = launchValuesOf(sealKey, runId, (await store.runs.launch(runId)).sealed);
-  if (held === "unreadable") throw new ApiError("not_continuable", WITHHELD_MESSAGE, { details: { reason: "withheld" } });
-  return cutHanded(text, [...handed, ...held]);
+  return cutHanded(text, [...handed, ...(await heldValuesOver(store, sealKey, runId))]);
 }
 
 /** A runner's delete turns, one set for each store it holds, so its messages to one agent's runs go one at a time. */
@@ -40,5 +49,5 @@ export function runnerMessageGuards(store: Store, sealKey: Buffer, refuseHarness
     runWrite = agentWriteTurns({ store, needAgent }).runWrite;
     turnsOf.set(store, runWrite);
   }
-  return { refuseHarness, runWrite, cutHeld: (runId, text, handed) => cutHeldOver(store, sealKey, runId, text, handed) };
+  return { refuseHarness, runWrite, cutHeld: (runId, text, handed) => cutHeldOver(store, sealKey, runId, text, handed), heldValues: (runId) => heldValuesOver(store, sealKey, runId) };
 }

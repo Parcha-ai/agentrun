@@ -32,6 +32,9 @@ interface AttachUpgradeDeps {
   /** Why `cli`'s harness is not one this server offers now, as a message to the run is refused (refuseHarness), else none. */
   harnessOff(cli: PanePath[2]): Promise<string | undefined>;
   runOver(runId: string): Promise<boolean>;
+  /** Whether the attach names a person (AgentRun-Caller) it may not: on anything but a server token, or in no shape the
+   *  HTTP routes take (request-headers.ts) or the session can be told (run-caller.ts SESSION_CALLER). */
+  callerRefused(req: IncomingMessage): boolean;
   /** Whether the attach is a member's (message-check.ts memberAttach) on a server behind a launch hook's host. */
   member(req: IncomingMessage): boolean;
   /** The status an attach is refused in before its run is read, under the message check: a member's unless each of their
@@ -72,6 +75,9 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
       if (workspace === undefined) {
         if (workspaceRequired(req)) return deny("403 Forbidden");
       } else if (!canNameWorkspace(req) || typeof workspace !== "string" || !WORKSPACE.test(workspace)) return deny("403 Forbidden");
+      // The person is the one the probe asks about and the session is told, read once by the same rule: one that could not
+      // be told is refused before either.
+      if (deps.callerRefused(req)) return deny("400 Bad Request");
       let piping = false;
       void (async () => {
         // A parked pane is woken, and its session waited for, while the socket stays open: not past the client's end (its
