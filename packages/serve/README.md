@@ -1097,7 +1097,7 @@ together, and only while the server can hold a turn budget. That takes all of th
 - `AGENTRUN_TURN_BUDGET_V1` and `AGENTRUN_LIVE_USAGE_V1` are both on;
 - the operator's usage adapters are running;
 - at least one runner that claims runs is there;
-- every live runner is a release that holds a turn budget, 0.1.0-beta.1040 or later, or the runner in the server's own
+- every live runner is a release that holds a turn budget, 0.1.0-beta.1095 or later, or the runner in the server's own
   process. Runners on different builds are fine as long as each meets this.
 
 The server checks this at each capabilities read and each start; it isn't fixed at startup. With
