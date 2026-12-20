@@ -150,8 +150,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // under its id, so the client waits on nothing; a notification goes in its own shape with its words withheld
     // (withheldShape), so an item's or a turn's end still reaches the client with its status; a request of the
     // session's, or a notification whose shape would carry a held value, is dropped.
-    // The session's folder is named as the run's (asRunFolderText) only in what the redactor already cut: a held value
-    // that is a path under the folder is withheld whole, never changed by the rewrite first and so missed.
+    // The session's folder is named as the run's (asRunFolderText) only in what the redactor already cut, and only where
+    // the redactor leaves the rewritten text as it is: a held value is withheld whole in either order, never changed by
+    // the rewrite before the redactor sees it, nor made by the rewrite after.
     const toClient = (message: RpcMessage): boolean => {
       if (ws.readyState !== WebSocket.OPEN) return false;
       let text: string;
@@ -165,7 +166,12 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         if (!answer && !shaped) return false;
         text = shaped ?? JSON.stringify({ id: message.id, error: { code: -32603, message: WITHHELD_ANSWER } });
       }
-      text = asRunFolderText(text, sessionFolder);
+      // The rewrite can make a held value that was in no text the redactor saw (one that names /workspace): its text is
+      // sent only when the redactor leaves it as it is, else the redacted text goes unrewritten.
+      const shown = asRunFolderText(text, sessionFolder);
+      try {
+        if (shown !== text && opts.redact(shown) === shown) text = shown;
+      } catch {}
       ws.send(text);
       if (backedUp(ws)) drop(ws, `that left over ${sendMax} bytes unread`);
       return true;

@@ -541,10 +541,13 @@ export async function cancelUnattached({ cli, target, io, say, runId, ownMessage
       if (!listed.answer) return unconfirmed(listed.refused?.message ?? "its messages could not be read");
       const rows = Array.isArray(listed.answer.rows) ? listed.answer.rows : [];
       messages += rows.filter(personMessage).length;
-      if (listed.answer.has_more !== true || typeof listed.answer.next_after !== "number" || listed.answer.next_after <= after) {
+      if (listed.answer.has_more !== true) {
         whole = true;
         break;
       }
+      // More said, and a cursor that cannot read on to it (none, or one that does not move): the timeline is not read
+      // whole, so the run is left running.
+      if (typeof listed.answer.next_after !== "number" || listed.answer.next_after <= after) break;
       after = listed.answer.next_after;
     }
     if (messages > ownMessages || !whole) return void io.stderr.write(`${say}: run ${runId} was left running: another client has sent it work. Cancel it with agentrun runs cancel ${runId} if it is not wanted.\n`);

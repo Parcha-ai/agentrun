@@ -423,8 +423,9 @@ export const CODEX = {
     let over;
     // A refused attach leaves no run of this command's going, billed with nobody there: one it started is cancelled while it
     // holds no work but what this command gave it, its task's message if it had one (cancelUnattached counts its
-    // messages first). A run named with --run is the person's own, never cancelled here.
-    const ownRun = made ? () => cancelUnattached({ cli, target, io, say: "agentrun codex", runId, ownMessages: values.task ? 1 : 0 }) : undefined;
+    // messages first). A task that says nothing (spaces, a byte-order mark) is no message: the server takes it as no input.
+    // A run named with --run is the person's own, never cancelled here.
+    const ownRun = made ? () => cancelUnattached({ cli, target, io, say: "agentrun codex", runId, ownMessages: values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0 }) : undefined;
     await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", ...(ownRun ? { refused: ownRun } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values) });
 

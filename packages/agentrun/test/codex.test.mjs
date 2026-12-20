@@ -52,7 +52,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0 } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0 } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -71,6 +71,14 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     // `otherMessages` more, as another client's.
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) {
       seen.timelineReads = (seen.timelineReads ?? 0) + 1;
+      // `timelineDelayMs`: each page answered that late. `timelineFn(url, seen, status)`: a page of the test's own
+      // ({ status, body }), or "hang" for one never answered.
+      if (timelineDelayMs) await new Promise((resolve) => setTimeout(resolve, timelineDelayMs));
+      if (timelineFn) {
+        const said = timelineFn(new URL(req.url, "http://x"), seen, status);
+        if (said === "hang") return void held.push(res);
+        return res.writeHead(said.status ?? 200, { "content-type": "application/json" }).end(JSON.stringify(said.body));
+      }
       const task = seen.creates[0]?.input?.content;
       const rows = [...(task ? [{ id: "r-1", kind: "user_message", summary: `You: ${task}`, text: task }] : []), ...Array.from({ length: otherMessages }, (_, i) => ({ id: `r-o${i}`, kind: "user_message", summary: "You: more", text: `more ${i}` }))];
       return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, state: "working", rows, next_after: rows.length, has_more: false }));
@@ -88,6 +96,8 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
       seen.creates.push(JSON.parse(body));
       return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "queued", ...(existing ? { existing: true } : {}) }));
     }
+    // `readDelayMs`: the run's read answered that late once the session was probed (the refused attach's cancel reads it).
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && readDelayMs && seen.probes > 0) await new Promise((resolve) => setTimeout(resolve, readDelayMs));
     if (req.method === "GET" && req.url === "/v2/runs/run-7") seen.reads += 1;
     // A server still opening its store answers 503 (a restart's first seconds).
     // A server that answers nothing more once the session closed for the run's end (one restarting, say).
@@ -487,6 +497,66 @@ for (const [what, more] of [["a --task run", ["--task", "Fix it"]], ["a run star
     assert.ok(out.err.includes("Attaching a terminal to this run was refused (403)."), out.err);
   });
 }
+
+/** A timeline page as the stand-in answers it (timelineFn), and another client's message on it. */
+const page = (rows, next_after, has_more, status = "working") => ({ body: { run_id: "run-7", status, state: "working", rows, next_after, has_more } });
+const otherMessage = (text, id = "r-o0") => ({ id, kind: "user_message", summary: "You: x", text });
+
+test("a --task that says nothing (spaces, a byte-order mark) is no message of this command's: another client's message on the run is never cancelled", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-blank-task");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  for (const task of ["   ", "\uFEFF"]) {
+    // The server takes a blank input as none: the timeline holds another client's message alone.
+    const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working", timelineFn: () => page([otherMessage("please fix the login bug")], 1, false) });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--task", task], { cwd: dir });
+    assert.equal(out.code, 1, out.err);
+    assert.equal(seen.cancels, undefined, `${JSON.stringify(task)}: another client's message was cancelled: ${out.err}`);
+    assert.match(out.err, /was left running: another client has sent it work/);
+  }
+});
+
+test("a timeline page that says has_more with a cursor that cannot read on (one that does not move, or no number) is never the whole timeline: the run is left running", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-stuck-cursor");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  for (const [what, cursor] of [["a cursor that does not move", 0], ["no number", "c-2"]]) {
+    const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working", timelineFn: () => page([], cursor, true) });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+    assert.equal(out.code, 1, out.err);
+    assert.equal(seen.cancels, undefined, `${what}: cancelled on a timeline it never read whole: ${out.err}`);
+    assert.match(out.err, /was left running/, what);
+  }
+});
+
+test("a timeline past its 20 pages (each saying has_more) is never counted as no work: the run is left running", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-twenty-pages");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working", timelineFn: (url) => { const after = Number(url.searchParams.get("after")); return page([{ id: `p${after}`, kind: "text_block", text: "x" }], after + 1, true); } });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.equal(seen.timelineReads, 20, `pages read: ${seen.timelineReads}`);
+  assert.equal(seen.cancels, undefined, out.err);
+  assert.match(out.err, /was left running/);
+});
+
+test("the run's read and its timeline share the one 5 s: a slow read then a slow page is said unconfirmed and cancels nothing, within the deadline", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-shared-deadline");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working", readDelayMs: 3_000, timelineDelayMs: 3_000 });
+  const started = Date.now();
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+  const took = Date.now() - started;
+  assert.equal(seen.cancels, undefined, out.err);
+  assert.match(out.err, /was not cancelled \(no answer within 5 s\)/);
+  assert.ok(took < 12_000, `took ${took} ms`);
+});
 
 test("a refusal close after the 101 cancels the run this command started too", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-refused-close-cancel");

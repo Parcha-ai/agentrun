@@ -584,6 +584,32 @@ test("a held value that is a path under the session's folder is withheld whole: 
   assert.equal(JSON.parse(item).params.item.command, "cat [REDACTED]");
 });
 
+test("a held value the folder's rewrite would make (one that names /workspace) never reaches a client: the redacted text goes unrewritten, on the main path and the notification fallback", async (t) => {
+  const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
+  const held = "/workspace/creds/token-4f9a2c";
+  const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
+  const hub = new CodexAttachHub();
+  hub.link({ init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" }, threadId: "th-1", request: async (method) => (method === "thread/resume" || method === "thread/read" ? { thread } : { data: [] }) });
+  // The held value cut; and a word ("BRK") the redactor cuts so the message is no longer JSON, which sends a
+  // notification down its fallback (withheldShape), whose kept fields (turnId) go as they are.
+  const redact = (text) => text.split(held).join("[REDACTED]").replace('"BRK"', '"[REDACTED');
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const frames = [];
+  ws.on("message", (raw) => frames.push(String(raw)));
+  ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "any" } }));
+  await until(() => frames.some((f) => JSON.parse(f).id === 1), "the resume answered", 5_000);
+  hub.notify({ method: "item/started", params: { threadId: "th-1", turnId: "tu-1", item: { type: "commandExecution", id: "i-1", command: `cat ${real}/creds/token-4f9a2c`, cwd: real, source: "agent" } } });
+  hub.notify({ method: "item/completed", params: { threadId: "th-1", turnId: `${real}/creds/token-4f9a2c`, item: { type: "agentMessage", id: "i-2", text: "BRK" } } });
+  await until(() => frames.some((f) => JSON.parse(f).method === "item/started") && frames.some((f) => JSON.parse(f).method === "item/completed"), "both notifications", 5_000);
+  const started = frames.find((f) => JSON.parse(f).method === "item/started");
+  const completed = frames.find((f) => JSON.parse(f).method === "item/completed");
+  for (const [what, frame] of [["main path", started], ["notification fallback", completed]]) assert.ok(!frame.includes(held), `${what}: the held value reached the client: ${frame}`);
+  assert.equal(JSON.parse(started).params.item.command, `cat ${real}/creds/token-4f9a2c`, "sent as redacted, unrewritten");
+  assert.equal(JSON.parse(completed).params.item.text, "[redacted]", "the fallback's shape, its words withheld");
+});
+
 test("a client's frame that names the runner's folder reaches the session as the client sent it: the rewrite is the client's view alone", async (t) => {
   const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
   const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
