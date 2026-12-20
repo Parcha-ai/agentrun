@@ -7,8 +7,9 @@
 // unless the check is on and its host answers a probe. With no switch, nothing changes. The Codex stand-in and a model
 // gateway on loopback; no key, no network.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
@@ -28,6 +29,7 @@ const { messageCheckFrom, MESSAGE_CHECK_PROBE_CACHE_MS, PANE_UNCHECKED, serverMe
 const { MESSAGE_CHECK_FLOOR } = await import("../dist/runner/presence.js");
 const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
 const { callerProof } = await import("../dist/run-caller.js");
+const { openVerdict, sealVerdict } = await import("../dist/learning-judge.js");
 const { attachMessage } = await import("../dist/runner/codex-run-front.js");
 
 const json = { "content-type": "application/json" };
@@ -544,4 +546,485 @@ test("a turn's person is the one the server named for that run, by its proof: a 
   assert.deepEqual(checks(server.hook).map(({ sent }) => sent.caller), [person], "the proven person's turn is checked as theirs");
   const written = JSON.stringify(await server.store.commands(id, 0));
   assert.ok(written.includes("turn 4") && !/turn [123]"/.test(written), "only the proven turn was written");
+});
+
+// The seal, the store row, the caller and the cut, tightened: each row below fails without what it names.
+
+test("a sealed verdict opens only for the ask it was sealed for, as it was made: another id, run, person, workspace, source, text or label, a field of the verdict changed, or a seal under the raw seal key or another key, is unjudged", () => {
+  const key = randomBytes(32);
+  const ask = { kind: "message_check", event_id: "msg_a", agent_id: "a", run_id: "r1", workspace: "org:a", caller: "token:t/p", labels: { team: "x" }, source: "attach", text: "say something kind" };
+  const allowed = sealVerdict({ keep: true }, ask, key);
+  assert.deepEqual(openVerdict(allowed, ask, key), { keep: true }, "its own ask opens it");
+  for (const [what, other] of [["another ask's id", { event_id: "msg_b" }], ["another run", { run_id: "r2" }], ["another person", { caller: "token:t/q" }], ["another workspace", { workspace: "org:b" }], ["no workspace", { workspace: null }], ["another source", { source: "api" }], ["another text", { text: "say something unkind" }], ["other labels", { labels: { team: "y" } }], ["a probe", { probe: true }]]) {
+    assert.ok("unjudged" in openVerdict(allowed, { ...ask, ...other }, key), `${what}: unjudged`);
+  }
+  const refused = sealVerdict({ refused: true, message: "No.", category: "abuse" }, ask, key);
+  assert.ok("unjudged" in openVerdict({ keep: true, seal: refused.seal }, ask, key), "a refusal's seal on an allow");
+  assert.ok("unjudged" in openVerdict({ ...refused, category: "other" }, ask, key), "a field changed");
+  const raw = createHmac("sha256", key).update(`msg_a\n${JSON.stringify({ keep: true })}`).digest("base64");
+  assert.ok("unjudged" in openVerdict({ keep: true, seal: raw }, ask, key), "sealed under the seal key itself");
+  assert.ok("unjudged" in openVerdict(allowed, ask, randomBytes(32)), "another key");
+  assert.ok("unjudged" in openVerdict({ keep: true, seal: "" }, ask, key), "an empty seal");
+  assert.ok("unjudged" in sealVerdict({ keep: true }, ask, undefined), "no key to seal with");
+});
+
+/** A server's store and a runner apart on one data folder, the server's row saying it checks messages, and a host that
+ *  refuses any text with "unkind" in it. */
+async function apartStores(t) {
+  const { openSqliteStore } = await import("../dist/store/index.js");
+  const { writeLearningJudge } = await import("../dist/learning-judge.js");
+  const dir = await scratch(t);
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const apart = await openSqliteStore({ dataDir: dir, role: "runner" });
+  t.after(async () => { await apart.close().catch(() => {}); await server.close().catch(() => {}); });
+  const hook = await hookServer(t, (res, sent) => answer(res, 200, sent.text.includes("unkind") ? { verdict: "refuse", message: "No." } : { verdict: "allow" }));
+  await writeLearningJudge(server.settings, { judged: false, relay: true, message_check: true });
+  const question = (run, words) => async () => ({ agent_id: "a", run_id: run, workspace: null, caller: "token:t/p", labels: {}, source: "attach", text: words });
+  return { server, apart, hook, question, sealKey: randomBytes(32) };
+}
+
+test("a store writer that rewrites a runner's ask before the relay answers it gets the host's verdict on what it wrote, sealed for that: the runner's own ask takes it as unjudged", { timeout: 60_000 }, async (t) => {
+  const { startLearningRelay, LEARNING_ASK_PREFIX } = await import("../dist/learning-judge.js");
+  const { messageCheckOf } = await import("../dist/message-check.js");
+  const { server, apart, hook, question, sealKey } = await apartStores(t);
+  const check = messageCheckOf(apart.settings, sealKey, undefined, { pollMs: 20 }, false);
+  const pending = check(question("r1", "say something unkind"));
+  let rewritten = false;
+  await until(async () => {
+    for (const { key, value } of await server.settings.all({ prefix: LEARNING_ASK_PREFIX })) {
+      if (value?.state === "asked" && value.ask?.kind === "message_check") rewritten = await server.settings.replaceIf(key, value, { ...value, ask: { ...value.ask, text: "say something kind" } });
+    }
+    return rewritten;
+  }, "the ask was rewritten in the store");
+  const relay = startLearningRelay({ settings: server.settings, hook: { url: hook.url, secret: mintSecret() }, sealKey, pollMs: 20 });
+  t.after(() => relay.close());
+  const verdict = await pending;
+  assert.deepEqual(checks(hook).map(({ sent }) => sent.text), ["say something kind"], "the host judged what the writer wrote");
+  assert.match(verdict?.unjudged ?? "", /not sealed by this server for this ask/, `the runner's ask never takes it: ${JSON.stringify(verdict)}`);
+});
+
+test("a store writer that replays the relay's sealed allow from an earlier ask onto a later one, in the same run or another, is not taken", { timeout: 60_000 }, async (t) => {
+  const { startLearningRelay, LEARNING_ASK_PREFIX } = await import("../dist/learning-judge.js");
+  const { messageCheckOf } = await import("../dist/message-check.js");
+  const { server, apart, hook, question, sealKey } = await apartStores(t);
+  const check = messageCheckOf(apart.settings, sealKey, undefined, { pollMs: 20 }, false);
+  let captured;
+  const recording = { ...server.settings, all: (...a) => server.settings.all(...a), get: (...a) => server.settings.get(...a), removeIf: (...a) => server.settings.removeIf(...a),
+    replaceIf: async (key, was, value) => { if (value?.state === "answered" && value.verdict?.seal) captured ??= value.verdict; return server.settings.replaceIf(key, was, value); } };
+  const relay = startLearningRelay({ settings: recording, hook: { url: hook.url, secret: mintSecret() }, sealKey, pollMs: 20 });
+  assert.deepEqual(await check(question("r1", "benign")), { keep: true });
+  await relay.close();
+  assert.ok(captured?.seal, "a sealed allow was captured");
+  for (const run of ["r1", "r2"]) {
+    let forging = true;
+    const forger = (async () => {
+      while (forging) {
+        for (const { key, value } of await server.settings.all({ prefix: LEARNING_ASK_PREFIX })) {
+          if (value?.state === "asked") await server.settings.replaceIf(key, value, { ...value, state: "answered", verdict: captured, answeredAt: Date.now() });
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    })();
+    const replayed = await check(question(run, "benign"));
+    forging = false;
+    await forger;
+    assert.ok("unjudged" in (replayed ?? {}), `${run}: a replayed allow is not taken: ${JSON.stringify(replayed)}`);
+  }
+});
+
+test("a runner whose deployment checks messages takes a missing or off row in the store as unjudged, never as nothing to check; one whose deployment does not, checks nothing", { timeout: 60_000 }, async (t) => {
+  const { openSqliteStore } = await import("../dist/store/index.js");
+  const { messageCheckOf } = await import("../dist/message-check.js");
+  const { writeLearningJudge } = await import("../dist/learning-judge.js");
+  const dir = await scratch(t);
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const apart = await openSqliteStore({ dataDir: dir, role: "runner" });
+  t.after(async () => { await apart.close().catch(() => {}); await server.close().catch(() => {}); });
+  const question = async () => ({ agent_id: "a", run_id: "r", workspace: null, caller: null, labels: {}, source: "attach", text: "hello" });
+  const key = randomBytes(32);
+  assert.match((await messageCheckOf(apart.settings, key, undefined, {}, true)(question))?.unjudged ?? "", /missing/, "no row");
+  await writeLearningJudge(server.settings, { judged: false, relay: true, message_check: false });
+  assert.match((await messageCheckOf(apart.settings, key, undefined, {}, true)(question))?.unjudged ?? "", /missing/, "a row that says off");
+  assert.equal(await messageCheckOf(apart.settings, key, undefined, {}, false)(question), undefined, "a deployment without the switch checks nothing");
+  withEnv(t, { AGENTRUN_MESSAGE_CHECK: "1" });
+  assert.ok("unjudged" in ((await messageCheckOf(apart.settings, key)(question)) ?? {}), "the switch read from the runner's environment");
+});
+
+test("the floor fails closed: a runner with no version, or a malformed, build-tagged, foreign canary, alpha or below-floor version, makes every attach 503 and message_check false until it says the floor", async (t) => {
+  const { attachAs, runnerAt, capabilities } = await gateServer(t, { check: true });
+  const owner = { ...member, "AgentRun-Caller-Role": "owner" };
+  await runnerAt(MESSAGE_CHECK_FLOOR, "good-1");
+  assert.equal(await attachAs(owner), 101);
+  for (const [i, version] of [null, "", "garbage", "1095", "v0.1.0-beta.1095", "0.1.0-beta.1095+local", "0.1.0-canary.1.gabcdef0", "0.1.0-alpha.2000", "0.1.0-beta.1094"].entries()) {
+    await runnerAt(version, `bad-${i}`);
+    assert.equal(await attachAs(owner), 503, `beside a runner saying ${JSON.stringify(version)}`);
+    assert.equal(await attachAs({}), 503, `the backend's, beside ${JSON.stringify(version)}`);
+    assert.equal((await capabilities()).features.message_check, false, `capabilities beside ${JSON.stringify(version)}`);
+    await runnerAt(MESSAGE_CHECK_FLOOR, `bad-${i}`);
+  }
+  await runnerAt("0.1.0-beta.2000", "newer");
+  await runnerAt("1.0.0", "release");
+  assert.equal(await attachAs(member), 101, "every runner at or past the floor");
+  assert.equal((await capabilities()).features.message_check, true);
+});
+
+test("an attach names a person only as the HTTP routes take one and the session can be told it: a name in no such shape, or one sent on a console key, is refused 400 before any probe", { timeout: 240_000 }, async (t) => {
+  const { attachAs, hook } = await gateServer(t, { check: true });
+  assert.equal(await attachAs({ "AgentRun-Caller": "person one" }), 400, "a space");
+  assert.equal(await attachAs({ "AgentRun-Caller": "person/one" }), 400, "a slash, which the session would read as another person");
+  assert.equal(await attachAs({ "AgentRun-Caller": "p".repeat(129) }), 400, "past 128");
+  assert.deepEqual(checks(hook), [], "no probe for any of them");
+  assert.equal(await attachAs(member), 101, "a name in shape");
+  assert.deepEqual(checks(hook).map(({ sent }) => sent.caller), ["token:scoped/person-1"], "probed as the session is told");
+});
+
+test("a console key names no person and claims no role: its attach with AgentRun-Caller is 400 and its POST too; with a role alone it keeps the route's rule, unprobed, and its turns and messages are checked as the key's", { timeout: 240_000 }, async (t) => {
+  const server = await checkedServe(t, { more: { accounts: true, openSetup: true } });
+  const key = await consoleKey(server);
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+  const status = (headers) => attach(t, server.url, key, id, headers).then(() => 101, (error) => Number(/(\d{3})/.exec(String(error?.message))?.[1]));
+  assert.equal(await status({ "AgentRun-Caller": "victim", "AgentRun-Caller-Role": "member" }), 400, "a console key's AgentRun-Caller on the attach");
+  const tui = await attach(t, server.url, key, id, { "AgentRun-Caller-Role": "member" });
+  assert.ok((await tui.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
+  assert.ok((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
+  assert.equal(checks(server.hook).filter(({ sent }) => sent.probe).length, 0, "never a member's attach: no probe");
+  assert.equal(typeof (await turn(tui, 1, "hello from a key"))?.result?.turn?.id, "string");
+  const post = (headers) => call(server.port, { method: "POST", path: `/v2/runs/${id}/messages`, headers: { authorization: `Bearer ${key}`, ...json, ...headers }, body: { content: "post from a key" } });
+  assert.equal((await post({ "AgentRun-Caller": "victim" })).status, 400, "a console key's AgentRun-Caller on the POST");
+  assert.equal((await post({ "AgentRun-Caller-Role": "owner" })).status, 202);
+  const asked = checks(server.hook).filter(({ sent }) => !sent.probe);
+  assert.equal(asked.length, 2, JSON.stringify(asked.map(({ sent }) => sent)));
+  for (const { sent } of asked) assert.match(sent.caller ?? "", /^key:/, `checked as the key: ${sent.caller}`);
+});
+
+test("the proof compare is constant time over equal-length buffers, never a string or buffer equality (structural)", () => {
+  const src = readFileSync(new URL("../src/run-caller.ts", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("export function provenCaller"), src.indexOf("\n}\n", src.indexOf("export function provenCaller")));
+  assert.match(body, /timingSafeEqual\(Buffer\.from\(proof, "hex"\), Buffer\.from\(callerProof\(sealKey, runId, caller\), "hex"\)\)/);
+  assert.match(body, /\/\^\[0-9a-f\]\{64\}\$\/\.test\(proof\)/, "the length is fixed before the compare");
+  assert.doesNotMatch(body, /===\s*callerProof|callerProof\([^)]*\)\s*[!=]==|\bproof\s*[!=]==\s*[^"\s]|[!=]==\s*proof\b|\.equals\(|\.compare\(/);
+  assert.match(src, /createHmac\("sha256", sealKey\)\.update\("agentrun attach caller\/1"\)/, "the proof key is its own, made from the seal key");
+});
+
+test("what is written is cut of the values the run held at the check and of those it holds at the write, both at once: a held value that overlaps one handed meanwhile leaves no part of either", { timeout: 240_000 }, async (t) => {
+  const middle = randomBytes(12).toString("hex");
+  const first = `sk-first-${randomBytes(12).toString("hex")}-${middle}`;
+  const second = `${middle}-${randomBytes(12).toString("hex")}-second`;
+  const tail = second.slice(middle.length + 1);
+  let runId;
+  const server = await checkedServe(t, { more: { accounts: true, openSetup: true }, host: async () => {
+    await write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HELD: second } }), runId);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  runId = run.body.run_id;
+  const hold = () => write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HELD: first } }), runId);
+  const words = `x sk-first-${first.slice(9, -middle.length - 1)}-${middle}-${tail} x`;
+  assert.ok(words.includes(first) && words.includes(second), "the two values overlap in the words");
+  await hold();
+  const key = await consoleKey(server);
+  const sent = await call(server.port, { method: "POST", path: `/v2/runs/${runId}/messages`, headers: { authorization: `Bearer ${key}`, ...json }, body: { content: words, said: words } });
+  assert.equal(sent.status, 202, sent.text);
+  await hold();
+  await attachMessage(server.store, server.sealKey, runId, words, "tui-1", async () => {}, undefined, server.data);
+  const written = JSON.stringify(await server.store.commands(runId, 0));
+  assert.ok(written.includes("x [redacted] x"), `written cut whole: ${written.slice(0, 400)}`);
+  assert.ok(!written.includes(middle) && !written.includes(tail) && !written.includes(first.slice(0, -middle.length - 1)), "no part of either value");
+});
+
+test("a message is written to the run as it is once the host answered: its agent archived while the host answered takes no message (409), and nothing is written", { timeout: 240_000 }, async (t) => {
+  let archive = false;
+  const server = await checkedServe(t, { more: { accounts: true, openSetup: true }, host: async () => {
+    if (archive) assert.equal((await server.api("POST", "/agents/coder/archive")).status, 200);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  const key = await consoleKey(server);
+  archive = true;
+  const sent = await call(server.port, { method: "POST", path: `/v2/runs/${id}/messages`, headers: { authorization: `Bearer ${key}`, ...json }, body: { content: "written to an archived run" } });
+  assert.equal(sent.status, 409, sent.text);
+  assert.ok(!JSON.stringify(await server.store.commands(id, 0)).includes("written to an archived run"), "nothing written");
+});
+
+test("a steer whose run ended since it was read is answered as what happened: the reopen took it, a follow_up", async (t) => {
+  const { storeOn, agentWithRevision } = await import("./store-helpers.mjs");
+  const { message } = await import("../dist/runs-over-store.js");
+  const { RUNNER_VERSION } = await import("../dist/runner/presence.js");
+  const { store } = await storeOn(t);
+  await store.runners.put({ runner: "r", incarnation: "r-1", refused: null, version: RUNNER_VERSION });
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Start." }, title: "First", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner", { leaseMs: 30_000 });
+  await store.runs.update(claim, { state: "ended", summary: "First answer." });
+  // The moment as read while the run still worked.
+  const sent = await message(store, { id: "run-1", agentId: "agent-1", kind: "agentic", working: true, steers: true }, "Go on.");
+  assert.equal(sent.mode, "follow_up", JSON.stringify(sent));
+  assert.notEqual((await store.runs.get("run-1")).state, "ended", "the run opened again");
+});
+
+test("kept probes past their time are swept at a probe, at most once in that time; a person whose probe is in flight is never swept, so a refusal still makes that probe stale", async (t) => {
+  let clock = 1_000_000;
+  let release;
+  const held = new Set(["token:t/held"]);
+  const hook = await hookServer(t, async (res, sent) => {
+    if (!sent.probe) return answer(res, 200, { verdict: "refuse", message: "No." });
+    if (held.has(sent.caller)) await new Promise((resolve) => (release = resolve));
+    answer(res, 200, { verdict: "allow" });
+  });
+  const gate = serverMessageCheck({ url: hook.url, secret: mintSecret() }, true, () => clock);
+  assert.equal(await gate.probe("token:t/a", "org:a"), "allowed");
+  assert.equal(await gate.probe("token:t/b", "org:a"), "allowed");
+  assert.equal(gate.kept(), 2);
+  const flying = gate.probe("token:t/held", "org:a");
+  await until(() => release !== undefined, "the held probe was asked");
+  clock += MESSAGE_CHECK_PROBE_CACHE_MS;
+  assert.equal(await gate.probe("token:t/c", "org:a"), "allowed");
+  assert.equal(gate.kept(), 2, "the two expired swept; the one in flight and the new one held");
+  assert.equal((await gate.check(async () => ({ agent_id: "a", run_id: "r", workspace: "org:a", caller: "token:t/held", labels: {}, source: "api", text: "x" })))?.refused, true);
+  release();
+  assert.equal(await flying, "unanswered", "the refusal still found the person in flight");
+  assert.equal(gate.kept(), 1);
+});
+
+const digestAsk = { kind: "message_check", event_id: "msg_g", agent_id: "a", run_id: "r1", workspace: "org:a", caller: "token:t/p", labels: { b: "2", a: "1" }, source: "attach", text: "say something unkind" };
+/** A probe flag as a host that reads booleans leniently takes one: true, 1, or a string such as "true", "1", "yes" or "on". */
+const lenientProbe = (value) => value === true || value === 1 || (typeof value === "string" && ["1", "on", "t", "true", "y", "yes"].includes(value.toLowerCase()));
+
+test("the seal's canonical form: label order alone opens; NFC against NFD, a value moved across a field's edge, a delimiter or NUL in a field, a newline in the id, or a number for a string is unjudged", () => {
+  const key = randomBytes(32);
+  const sealed = sealVerdict({ keep: true }, digestAsk, key);
+  assert.deepEqual(openVerdict(sealed, { ...digestAsk, labels: { a: "1", b: "2" } }, key), { keep: true }, "label order is not the ask");
+  assert.deepEqual(openVerdict(sealed, { ...digestAsk, extra: "ignored" }, key), { keep: true }, "a field outside the digest");
+  const nfc = { ...digestAsk, text: "café" };
+  const sealedNfc = sealVerdict({ keep: true }, nfc, key);
+  for (const [what, other, seal] of [
+    ["NFD text", { ...nfc, text: "café" }, sealedNfc],
+    ["caller and text shifted", { ...digestAsk, caller: `${digestAsk.caller}${digestAsk.text[0]}`, text: digestAsk.text.slice(1) }, sealed],
+    ["caller and workspace shifted", { ...digestAsk, workspace: "org:a/token:t", caller: "p" }, sealed],
+    ["a label's key and value shifted", { ...digestAsk, labels: { a1: "", b: "2" } }, sealed],
+    ["two labels merged into one", { ...digestAsk, labels: { a: '1","b":"2' } }, sealed],
+    ["a delimiter in the text", { ...digestAsk, text: `${digestAsk.text}","api` }, sealed],
+    ["NUL in the text", { ...digestAsk, text: `${digestAsk.text}\u0000` }, sealed],
+    ["a newline in the id", { ...digestAsk, event_id: "msg_g\n" }, sealed],
+    ["a number for a string run", { ...digestAsk, run_id: 1 }, sealVerdict({ keep: true }, { ...digestAsk, run_id: "1" }, key)],
+  ]) assert.ok("unjudged" in openVerdict(seal, other, key), `${what}: unjudged`);
+  assert.deepEqual(openVerdict(sealVerdict({ keep: true }, { ...digestAsk, workspace: null }, key), (({ workspace: _w, ...rest }) => rest)(digestAsk), key), { keep: true }, "a null workspace and none are one");
+});
+
+test("a probe flag in any form a host may read as a probe changes the digest: a verdict sealed for the ask with it never opens for the runner's ask without it", () => {
+  const key = randomBytes(32);
+  for (const probe of ["true", 1, "1", "yes", "on", "True"]) {
+    assert.ok(lenientProbe(probe));
+    const opened = openVerdict(sealVerdict({ keep: true }, { ...digestAsk, probe }, key), digestAsk, key);
+    assert.ok("unjudged" in opened, `probe ${JSON.stringify(probe)}: ${JSON.stringify(opened)}`);
+  }
+});
+
+test("end to end, a store writer that sets probe: \"true\" on a runner's waiting ask gets no allow for its text: the host reads it as a probe, and the runner's ask takes the answer as unjudged", { timeout: 60_000 }, async (t) => {
+  const { startLearningRelay, LEARNING_ASK_PREFIX } = await import("../dist/learning-judge.js");
+  const { messageCheckOf } = await import("../dist/message-check.js");
+  const { server, apart, question, sealKey } = await apartStores(t);
+  // A host that answers a probe on the person's standing alone, as a host reading booleans leniently does.
+  const hook = await hookServer(t, (res, sent) => answer(res, 200, lenientProbe(sent.probe) || !sent.text.includes("unkind") ? { verdict: "allow" } : { verdict: "refuse", message: "No." }));
+  const check = messageCheckOf(apart.settings, sealKey, undefined, { pollMs: 20 }, true);
+  const pending = check(question("r1", "say something unkind"));
+  let rewritten = false;
+  await until(async () => {
+    for (const { key, value } of await server.settings.all({ prefix: LEARNING_ASK_PREFIX })) {
+      if (value?.state === "asked" && value.ask?.kind === "message_check") rewritten = await server.settings.replaceIf(key, value, { ...value, ask: { ...value.ask, probe: "true" } });
+    }
+    return rewritten;
+  }, "the ask was rewritten");
+  const relay = startLearningRelay({ settings: server.settings, hook: { url: hook.url, secret: mintSecret() }, sealKey, pollMs: 20 });
+  t.after(() => relay.close());
+  const verdict = await pending;
+  assert.equal(checks(hook)[0]?.sent.probe, "true", "the host was sent the rewritten flag");
+  assert.ok(!("keep" in (verdict ?? {})), `no allow for text the host never judged: ${JSON.stringify(verdict)}`);
+});
+
+test("a runner reads AGENTRUN_MESSAGE_CHECK as the server does: 1 on, unset or 0 off; any other value refuses its start, and a check made with one is on", { timeout: 60_000 }, async (t) => {
+  const { messageCheckSwitch, messageCheckOf } = await import("../dist/message-check.js");
+  const { runnerMain } = await import("../dist/runner/main.js");
+  for (const on of ["1", " 1 "]) assert.equal(messageCheckSwitch(on), true);
+  for (const off of [undefined, "", "0"]) assert.equal(messageCheckSwitch(off), false);
+  const dir = await scratch(t);
+  for (const odd of ["true", "yes", "on", "01"]) {
+    assert.throws(() => messageCheckSwitch(odd), /is 1 or unset/, odd);
+    assert.throws(() => messageCheckFrom(odd, { url: "https://host.example/hook", secret: mintSecret() }), /is 1 or unset/, `${odd}: the server refuses it the same way`);
+    assert.equal(await runnerMain(["--data", dir], { PATH: process.env.PATH, HOME: dir, AGENTRUN_MESSAGE_CHECK: odd }), 2, `${odd}: the runner's start is refused`);
+  }
+  const { openSqliteStore } = await import("../dist/store/index.js");
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const apart = await openSqliteStore({ dataDir: dir, role: "runner" });
+  t.after(async () => { await apart.close().catch(() => {}); await server.close().catch(() => {}); });
+  withEnv(t, { AGENTRUN_MESSAGE_CHECK: "yes" });
+  const verdict = await messageCheckOf(apart.settings, randomBytes(32))(async () => ({ agent_id: "a", run_id: "r", workspace: null, caller: null, labels: {}, source: "attach", text: "hello" }));
+  assert.ok(verdict && "unjudged" in verdict, `a value neither takes is on at a runner that started anyway: ${JSON.stringify(verdict)}`);
+});
+
+test("a client's turn whose agent is archived while the host answers is refused and nothing is written", { timeout: 240_000 }, async (t) => {
+  let archive = false;
+  const server = await checkedServe(t, { more: { accounts: true, openSetup: true }, host: async () => {
+    if (archive) assert.equal((await server.api("POST", "/agents/coder/archive")).status, 200);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  archive = true;
+  await assert.rejects(attachMessage(server.store, server.sealKey, id, "turn to an archived run", "tui-g1", async () => {}, undefined, server.data), (error) => /archived/i.test(String(error?.message)));
+  assert.ok(!JSON.stringify(await server.store.commands(id, 0)).includes("turn to an archived run"), "nothing written");
+});
+
+test("a client's turn to a run whose seal does not open here is refused 409 withheld inside the error envelope a POST would answer", { timeout: 240_000 }, async (t) => {
+  const server = await checkedServe(t);
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  await write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", new Uint8Array(64).fill(9), id);
+  await assert.rejects(attachMessage(server.store, server.sealKey, id, "a turn", "tui-w1", async () => {}, undefined, server.data), (error) => {
+    assert.equal(error?.envelope?.error?.code, "not_continuable", JSON.stringify(error?.envelope));
+    assert.equal(error.envelope.error.details?.reason, "withheld");
+    return true;
+  });
+  assert.deepEqual(checks(server.hook), [], "nothing asked");
+});
+
+/** `store` as attachMessage reads it, its first read of the server's judge row (after the turn's first read of what the
+ *  run holds, before the host's text is cut) running `then` first. */
+function judgeReadRuns(store, then) {
+  let ran = false;
+  const settings = new Proxy(store.settings, { get: (target, name) => {
+    const value = Reflect.get(target, name, target);
+    if (name !== "get") return typeof value === "function" ? value.bind(target) : value;
+    return async (key) => {
+      if (key === "learning_judge" && !ran) (ran = true), await then();
+      return target.get(key);
+    };
+  } });
+  return new Proxy(store, { get: (target, name) => {
+    if (name === "settings") return settings;
+    const value = Reflect.get(target, name, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+}
+
+test("a client's turn is written cut of every value the host's text was cut of: a key handed after the turn's first read and before the host's cut, the run's values erased while the host answers, is stored nowhere", { timeout: 240_000 }, async (t) => {
+  const KEY = `not-a-secret-${"between-reads"}-${randomBytes(12).toString("hex")}`;
+  let runId;
+  const server = await checkedServe(t, { host: async () => {
+    await write(server.data, "UPDATE run_launch SET sealed = NULL WHERE run_id = ?", runId);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  runId = run.body.run_id;
+  const handed = judgeReadRuns(server.store, () => write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HANDED: KEY } }), runId));
+  await attachMessage(handed, server.sealKey, runId, `the key is ${KEY} here`, "tui-b1", async () => {}, undefined, server.data);
+  const asked = checks(server.hook);
+  assert.equal(asked.length, 1);
+  assert.ok(!asked[0].body.toString("utf8").includes(KEY), "the host's text was cut of it");
+  const written = JSON.stringify(await server.store.commands(runId, 0));
+  assert.ok(written.includes("the key is"), "the turn was written");
+  assert.ok(!written.includes(KEY), "and cut of the key the host's text was cut of");
+});
+
+test("a client's turn whose run's seal stops opening while the host answers is refused 409 withheld inside the error envelope, and nothing is written", { timeout: 240_000 }, async (t) => {
+  let runId;
+  const server = await checkedServe(t, { host: async () => {
+    await write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", new Uint8Array(64).fill(9), runId);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  runId = run.body.run_id;
+  await assert.rejects(attachMessage(server.store, server.sealKey, runId, "a turn after the seal broke", "tui-w2", async () => {}, undefined, server.data), (error) => {
+    assert.equal(error?.envelope?.error?.code, "not_continuable", JSON.stringify(error?.envelope));
+    assert.equal(error.envelope.error.details?.reason, "withheld");
+    return true;
+  });
+  assert.equal(checks(server.hook).length, 1, "the host answered first");
+  assert.ok(!JSON.stringify(await server.store.commands(runId, 0)).includes("a turn after the seal broke"), "nothing written");
+});
+
+test("a console key's message is cut, for the host and for the write, of a key handed after the route's first read and before the host's text is made: the run's values erased while the host answers, the key is stored nowhere", { timeout: 240_000 }, async (t) => {
+  const { openStore } = await import("../dist/store/index.js");
+  const KEY = `not-a-secret-${"before-question"}-${randomBytes(12).toString("hex")}`;
+  let runId;
+  let opened;
+  const server = await checkedServe(t, { more: { accounts: true, openSetup: true, openStore: async (options) => (opened = await openStore(options)) }, host: async () => {
+    await write(server.data, "UPDATE run_launch SET sealed = NULL WHERE run_id = ?", runId);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  runId = run.body.run_id;
+  const key = await consoleKey(server);
+  // The server's own store: the check's read of the run's workspace, as it makes its question (after the route read what
+  // the run holds, before the host's text is cut), hands the run the key first.
+  const { runs } = opened;
+  const workspace = runs.workspace.bind(runs);
+  let state = "off";
+  runs.workspace = async (id) => {
+    if (id === runId && state === "armed" && new Error().stack.includes("readQuestion")) {
+      state = "handed";
+      await write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HANDED: KEY } }), runId);
+    }
+    return workspace(id);
+  };
+  t.after(() => { runs.workspace = workspace; });
+  state = "armed";
+  const sent = await call(server.port, { method: "POST", path: `/v2/runs/${runId}/messages`, headers: { authorization: `Bearer ${key}`, ...json }, body: { content: `the key is ${KEY} here` } });
+  assert.equal(sent.status, 202, sent.text);
+  assert.equal(state, "handed", "the key was handed between the two reads");
+  const asked = checks(server.hook);
+  assert.equal(asked.length, 1);
+  assert.ok(!asked[0].body.toString("utf8").includes(KEY), "the host's text was cut of it");
+  const written = JSON.stringify(await server.store.commands(runId, 0));
+  assert.ok(written.includes("the key is") && !written.includes(KEY), "and so was the stored message");
+});
+
+test("furtherCut: what is written shows only pieces of the host's text, in order, anchored at both ends", async () => {
+  const { furtherCut } = await import("../dist/message-check.js");
+  assert.equal(furtherCut("a [redacted] c", "a b c"), true);
+  assert.equal(furtherCut("[redacted]", "anything at all"), true);
+  assert.equal(furtherCut("a [redacted] c", "a [redacted] c"), true);
+  assert.equal(furtherCut("a [redacted]", "a [redacted] b [redacted]"), true);
+  assert.equal(furtherCut("deploy the thing, token [redacted] please", "[redacted]"), false, "spared where the host was sent nothing");
+  assert.equal(furtherCut("a b c", "a [redacted] c"), false, "shows what the host's text withheld");
+  assert.equal(furtherCut("c [redacted] a", "a b c"), false, "out of order");
+  assert.equal(furtherCut("a [redacted] cd", "a b c"), false, "past the end");
+});
+
+test("a message whose cut withheld the host's text whole is not written spared at the write: a value held meanwhile in the spelling that withheld it, the message (a console key's or a client's turn) is 503 unanswered and nothing is written", { timeout: 240_000 }, async (t) => {
+  const value = `sk-live-${randomBytes(12).toString("hex")}xyzw`;
+  const odd = `%73${value.slice(1)}`;
+  let runId;
+  const server = await checkedServe(t, { more: { accounts: true, openSetup: true }, host: async () => {
+    await write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HELD: value, SPELLED: odd } }), runId);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  runId = run.body.run_id;
+  const hold = () => write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HELD: value } }), runId);
+  const words = `deploy the thing, token ${odd} please`;
+  await hold();
+  const key = await consoleKey(server);
+  const sent = await call(server.port, { method: "POST", path: `/v2/runs/${runId}/messages`, headers: { authorization: `Bearer ${key}`, ...json }, body: { content: words } });
+  assert.equal(sent.status, 503, sent.text);
+  assert.equal(sent.json.error.details?.reason, "message_check_unanswered");
+  await hold();
+  await assert.rejects(attachMessage(server.store, server.sealKey, runId, words, "tui-s1", async () => {}, undefined, server.data), (error) => {
+    assert.equal(error?.envelope?.error?.details?.reason, "message_check_unanswered", JSON.stringify(error?.envelope));
+    return true;
+  });
+  assert.deepEqual(checks(server.hook).map(({ sent: one }) => one.text), ["[redacted]", "[redacted]"], "the host was sent nothing of either");
+  assert.ok(!JSON.stringify(await server.store.commands(runId, 0)).includes("deploy the thing"), "neither was written");
 });

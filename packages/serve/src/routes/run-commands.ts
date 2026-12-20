@@ -3,7 +3,8 @@ import { decodeRouteParam } from "../http-request.js";
 import type { RunOrigin } from "../agent-rows.js";
 import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
-import { handedSecretValues } from "../handed-values.js";
+import { cutHanded, handedSecretValues } from "../handed-values.js";
+import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
 import { DEFAULT_HARNESS } from "../harness.js";
 import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
@@ -41,8 +42,8 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   beforeSubmit(): ((runId: string, content: string) => Promise<void> | void) | undefined;
   /** A person's message put to the launch hook's host before it is written (message-check.ts): throws its refusal. Nothing
    *  is asked for a server token's message, or on a server that checks none. `text`: the message as it would be written,
-   *  read only when it is asked. Answers the text the host checked (the one to write), or undefined where none was asked. */
-  checkMessage(req: IncomingMessage, run: RunMoment, text: () => Promise<string>): Promise<string | undefined>;
+   *  read only when it is asked. Answers whether it was asked. */
+  checkMessage(req: IncomingMessage, run: RunMoment, text: () => Promise<string>): Promise<boolean>;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
   purgeInTurn(agentId: string, id: string): Promise<void>;
@@ -58,7 +59,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
-  triggers, targets, runWrite, cutHeld, beforeSubmit, purgeInTurn, checkMessage,
+  triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, purgeInTurn, checkMessage,
 }: RunCommandDeps<Handed>) {
   async function stop(res: ServerResponse, id: string) {
     const run = await needRun(id);
@@ -190,10 +191,19 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       }
       // A console key's or session's message is put to the launch hook's host first (message-check.ts), as it would be
       // written: refused, or unanswered, nothing is written.
-      // `said`, which the run's learning keeps, is cut of what the run holds before the check waits on the host, as the
-      // checked text is: an end that erases the run's values while the host answers never leaves them in it.
-      const saidCut = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
-      const checked = await checkMessage(req, run, () => cutHeld(run.id, given, handedSecretValues(secrets)));
+      // What the message hands and what the run holds before the check waits on the host: the text the host checks is cut
+      // of these, and what is written (its content and its said, which the run's learning keeps) of these and of what the
+      // run holds when it is written, both. An end that erases the run's values while the host answers, or a message that
+      // hands the run another meanwhile, leaves neither in it.
+      // The host's text is cut as it is made, of these and of what the run holds then (`cutFor`, read again: another
+      // message may hand the run one while the check reads the run); what is written is cut of `cutFor` too, and shows
+      // nothing the host's text did not (furtherCut).
+      let cutFor = [...handedSecretValues(secrets), ...(await heldValues(run.id))];
+      let hostText: string | undefined;
+      const checked = await checkMessage(req, run, async () => {
+        cutFor = [...cutFor, ...(await heldValues(run.id))];
+        return (hostText = cutHanded(given, cutFor));
+      });
       // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
       // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
       // Its text is cut of what it hands and of what the run holds, read in that turn (cutHeld).
@@ -210,17 +220,18 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         // enter its own runWrite while this one is preparing the command.
         const question = asked ?? (expected === "answer" ? run.questionAskedAt : undefined);
         const mark = question === undefined && expected !== "answer" ? undefined : await store.runs.listMark(run.id);
-        const now = question === undefined && expected === undefined ? run : await needRun(run.id);
+        // The run as it is now when the host was asked: it may have moved on (ended, its agent archived, waiting on an
+        // approval) while it answered, and the message goes to the run it finds, answered as what it became.
+        const now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
         if (target && (!now.terminal || now.terminalKind !== "completed")) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
         if (question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
           const why = now.ambiguousQuestion ? "the question timestamp is ambiguous" : now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
           throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });
         }
-        // The text the host checked, when it checked one, cut again of what the run holds now, which can only withhold
-        // more: never `given` cut afresh, which an end that erased the run's values since would leave whole.
-        const content = await cutHeld(run.id, checked ?? given, handedSecretValues(secrets));
-        const said = saidCut !== undefined ? await cutHeld(run.id, saidCut, handedSecretValues(secrets)) : undefined;
+        const content = await cutHeld(run.id, given, cutFor);
+        if (hostText !== undefined && !furtherCut(content, hostText)) throw messageRefusal(UNCHECKED_TEXT)!;
+        const said = typeof words === "string" ? await cutHeld(run.id, words, cutFor) : undefined;
         return message(store, now, content, {
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),

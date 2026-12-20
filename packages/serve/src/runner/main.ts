@@ -198,6 +198,7 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
 // module: re-exported here for the runner and its callers.
 import { jevOperatorLimit } from "./jev-allowance.js";
 import { runEnv } from "./run-env.js";
+import { MESSAGE_CHECK_ENV, messageCheckSwitch } from "../message-check.js";
 export { runEnv };
 
 /** The run's computer at its claim, composed once for a runner (workspace/computer-deps.ts computerDepsFrom), the live view
@@ -760,6 +761,14 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   } catch (error) {
     if (!(error instanceof RunnerRefused)) throw error;
     console.error(`agentrun-serve runner: ${error.message}`);
+    return 2;
+  }
+  // The message check's switch, read as the server reads it (message-check.ts messageCheckSwitch): a value the server
+  // would refuse to start on stops this start too, never leaving the runner's check off.
+  try {
+    messageCheckSwitch(given[MESSAGE_CHECK_ENV]);
+  } catch (error) {
+    console.error(`agentrun-serve runner: ${(error as Error).message}`);
     return 2;
   }
   // A test switch is this start's option alone, as on the server (server.ts withoutFaux, fauxEnvOf): one the process

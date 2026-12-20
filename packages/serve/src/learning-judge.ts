@@ -50,7 +50,7 @@
 // Which servers judge is one settings row (LEARNING_JUDGE_KEY) the server writes at its start, as the approvers row is
 // (server-approvers.ts): a runner may run on another machine, with no server environment to read. A missing row (a
 // server from before it) judges nothing, as a self-hosted server judges nothing: what it learns is kept as it always was.
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { seal, unseal } from "./sealing.js";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
@@ -283,26 +283,36 @@ function githubAnswerOf(body: unknown): HostVerdict {
 
 /** The key a message check's verdicts are sealed with, from the server's seal key: never the seal key itself. */
 const verdictKey = (sealKey: Buffer): Buffer => createHmac("sha256", sealKey).update("agentrun message_check verdict/1").digest();
-/** A verdict's fields in one order, its seal aside: what its seal is over. */
-const verdictText = (eventId: string, verdict: HostVerdict): string => {
+/** What a `message_check` ask says, in one order: its id, run, agent, workspace, person, labels, source, text and its
+ *  probe flag as stored (any value a host could read as a probe changes it), as a SHA-256 digest. A verdict's seal covers it, so an ask rewritten in the store between its ask and
+ *  its answer is judged as what it became, and its verdict opens for no other. */
+const askDigest = (ask: HostAsk): string => {
+  const one = ask as MessageCheckQuestion & { readonly event_id: string };
+  const labels = Object.entries(one.labels ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash("sha256").update(JSON.stringify([one.event_id, one.run_id, one.agent_id, one.workspace, one.caller, labels, one.source, one.text, one.probe ?? null])).digest("hex");
+};
+/** A verdict's fields in one order, its seal aside, after its ask's id and digest: what its seal is over. */
+const verdictText = (ask: HostAsk, verdict: HostVerdict): string => {
   const { seal: _seal, ...rest } = verdict as HostVerdict & Record<string, unknown>;
-  return `${eventId}\n${JSON.stringify(rest, Object.keys(rest).sort())}`;
+  return `${ask.event_id}\n${askDigest(ask)}\n${JSON.stringify(rest, Object.keys(rest).sort())}`;
 };
 
 /** `verdict` to ask `ask` as the server writes it for a runner: a `message_check` verdict sealed (HMAC-SHA256 over its
- *  ask's id and its fields, under a key made from `sealKey`), so a runner takes only a verdict the server gave for its
- *  own ask, never one written into the store by anything else; with no key, unjudged. Any other kind as it is. */
+ *  ask's id, its ask's digest and its fields, under a key made from `sealKey`), so a runner takes only a verdict the
+ *  server gave for the ask it made, as it made it, never one written into the store by anything else; with no key,
+ *  unjudged. Any other kind as it is. */
 export function sealVerdict(verdict: HostVerdict, ask: HostAsk, sealKey: Buffer | undefined): HostVerdict {
   if (ask.kind !== "message_check") return verdict;
   if (!sealKey) return { unjudged: "the server has no key to seal a message check's verdict with" };
   const { seal: _seal, ...plain } = verdict as HostVerdict & Record<string, unknown>;
-  return { ...(plain as HostVerdict), seal: createHmac("sha256", verdictKey(sealKey)).update(verdictText(ask.event_id, plain as HostVerdict)).digest("base64") };
+  return { ...(plain as HostVerdict), seal: createHmac("sha256", verdictKey(sealKey)).update(verdictText(ask, plain as HostVerdict)).digest("base64") };
 }
 
-/** `verdict` to ask `eventId` as a runner takes it: its seal opened under `sealKey` (sealVerdict), else unjudged. */
-export function openVerdict(verdict: HostVerdict, eventId: string, sealKey: Buffer | undefined): HostVerdict {
+/** `verdict` to `ask`, the ask the runner made, as the runner takes it: its seal opened under `sealKey` (sealVerdict),
+ *  else unjudged. */
+export function openVerdict(verdict: HostVerdict, ask: HostAsk, sealKey: Buffer | undefined): HostVerdict {
   if (!sealKey || typeof verdict.seal !== "string") return { unjudged: "the check's answer carries no seal of this server's" };
-  const want = createHmac("sha256", verdictKey(sealKey)).update(verdictText(eventId, verdict)).digest();
+  const want = createHmac("sha256", verdictKey(sealKey)).update(verdictText(ask, verdict)).digest();
   const given = Buffer.from(verdict.seal, "base64");
   if (given.length !== want.length || !timingSafeEqual(given, want)) return { unjudged: "the check's answer is not sealed by this server for this ask" };
   const { seal: _seal, ...plain } = verdict as HostVerdict & Record<string, unknown>;
