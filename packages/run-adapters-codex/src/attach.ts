@@ -303,6 +303,13 @@ export class CodexAttachHub implements AttachPoint {
     };
   }
 
+  /** A person's own command and its result (Codex's `<user_shell_command>` record, `text`) put into the run's thread, so
+   *  the model's next turn knows what was run and what it said. The host's, never a client's: no client method reaches it. */
+  async record(text: string): Promise<void> {
+    const link = await this.whenLinked();
+    await link.request('thread/inject_items', { threadId: link.threadId, items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }] });
+  }
+
   /** The live drive's link, waited for (a drive is starting) up to LINK_WAIT_MS. */
   private async whenLinked(): Promise<AttachLink> {
     if (this.live) return this.live;

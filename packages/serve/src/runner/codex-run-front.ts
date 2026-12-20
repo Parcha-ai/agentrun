@@ -11,7 +11,15 @@
 // once nothing is heard from it for ATTACH_IDLE_MS (spec/computer/attach.md, Liveness), so a laptop closed mid-session
 // lets go, and so is one that never reads what it is sent (past ATTACH_SEND_MAX unsent). With no client the run holds only ATTACH_HOLD_GRACE_MS past the last one (a TUI that reconnects finds the same
 // session) or, started with no input, ATTACH_FIRST_MS for its first: with nobody there, nobody pays for a box.
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+//
+// A person's `!command` (`thread/shellCommand`) is the front's own, as a pane's front answers it (codex-front.ts): Codex
+// would run it in its own local shell, which the session has none of. The front holds it to a turn's checks (the door's
+// `check`), runs it in the run's computer through the run's shell (`shell`), never on the runner, and tells the client in
+// Codex's own notifications for one (a turn holding one `commandExecution` item, source `userShell`). The model is then
+// given Codex's record of it (`<user_shell_command>`, `record`), cut by the run's redactor as everything a client is sent
+// is. A run with no computer, or a command its checks refuse, runs nothing and says so as the command's output: Codex's
+// TUI leaves on an error answer to one.
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
@@ -19,7 +27,7 @@ import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS } from "@parcha/agentrun-computer";
 import { widestForm } from "../held-form.js";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Store } from "../store/store.js";
-import { endClients, SESSION_GONE, type SessionEnd } from "./codex-front.js";
+import { endClients, quoted, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
 import { type AttachCaller, CALLER_PROOF_HEADER, provenCaller, SESSION_CALLER } from "../run-caller.js";
 
 type RpcMessage = Record<string, unknown>;
@@ -27,14 +35,27 @@ type RpcMessage = Record<string, unknown>;
 /** The session's side, as the Codex adapter gives it with `attach` on (CodexAttachHub.join). */
 export interface AttachableSession {
   attach(client: { send(message: RpcMessage): void }, door: AttachDoor): { receive(message: RpcMessage): void; close(): void };
+  /** A person's command's record (`<user_shell_command>`) put into the run's thread for the model (CodexAttachHub.record). */
+  record?(text: string): Promise<void>;
 }
 
 /** The run's ways in for a client: its message (the run's next turn, under the client's id, from the person the server
  *  named at its attach, `caller` with its proof, when it named one: taken as theirs only where the proof holds,
- *  attachMessage) and its stop of the turn. */
+ *  attachMessage) and its stop of the turn; and `check`, a person's `!command` held to the checks a turn of theirs is
+ *  (attachCheck) before it runs, as the same person: it resolves with the text to run and record (the text the checks
+ *  read, cut once), and a rejection is its refusal, in words: it never runs. */
 export interface AttachDoor {
   submit(text: string, id: string, caller?: AttachCaller): Promise<void>;
   interrupt(): Promise<void>;
+  check?(text: string, caller?: AttachCaller): Promise<string>;
+}
+
+/** The run's shell in its computer, for a person's `!command`: the run's folder there (`cwd`), and a command run in it
+ *  through the run's own exec (the model's commands' environment), its output both streams together, whether its time
+ *  ran out. An abort of `signal` stops it there. */
+export interface RunShell {
+  readonly cwd: string;
+  run(command: string, options: { readonly timeoutMs: number; readonly signal: AbortSignal }): Promise<{ readonly exitCode: number | null; readonly output: string; readonly timedOut: boolean }>;
 }
 
 /** Whether `session` takes clients (an adapter made with `attach`). */
@@ -76,6 +97,8 @@ export interface RunFrontOptions {
   /** A client's liveness (a test's): pinged every `heartbeatMs`, dropped after `silentMs` with nothing heard, or with
    *  more than `sendMax` bytes sent it still unsent. */
   readonly liveness?: { readonly heartbeatMs: number; readonly silentMs: number; readonly sendMax?: number };
+  /** The run's shell in its computer, for a person's `!command`; absent for a run with no computer, where none runs. */
+  readonly shell?: RunShell;
   readonly log?: (line: string) => void;
 }
 
@@ -92,6 +115,11 @@ export function handedAttachFd(env: NodeJS.ProcessEnv): number | undefined {
 /** The most a client may leave unread of what it is sent (bytes the front still holds for it) before it is dropped: a
  *  client that writes but never reads is no live terminal, and what it is sent would otherwise grow without a bound. */
 export const ATTACH_SEND_MAX = 8 << 20;
+/** A person's `!command` on a run with no computer: said as its output, and nothing runs. */
+export const NO_COMPUTER = "agentrun: this run has no computer, so a ! command has nowhere to run: give its agent a computer (a sandbox) to run commands in";
+/** The folder a person's command is shown in when the run has no computer to name one. */
+const RUN_CWD = "/workspace";
+const wordsOf = (error: unknown): string => String((error as Error)?.message ?? error).replace(/^agentrun: /, "").slice(0, 500);
 /** What a client is told in place of an answer the run's redactor withheld so much of that it was no longer JSON. */
 export const WITHHELD_ANSWER = "agentrun: the answer was withheld: it carried a value the run holds";
 /** The most requests one client may have unanswered at once: each holds its screen's entry (screenOut) until answered. */
@@ -111,6 +139,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   const expected = digest(`Bearer ${token}`);
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 << 20 });
   const clients = new Set<WebSocket>();
+  /** A person's `!command`s running, by the turn the front made for each: a client's stop of that turn stops the command
+   *  in the computer, and the front's close stops them all. */
+  const shells = new Map<string, AbortController>();
   const openedAt = Date.now();
   let joined = false;
   let leftAt = -Infinity;
@@ -201,6 +232,10 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         // An id still unanswered is never asked again: its answer is screened by what it asked (screenOut), and a second
         // request under it would have the first's answer screened as the second's.
         if (request && asked.has(id)) return void refuse(id, "a request under this id is still unanswered; ids may not repeat while one is");
+        // A person's `!command` is the front's own (userShell), and so is a stop of the turn the front made for one.
+        if (request && method === "thread/shellCommand") return void userShell(id, (message as RpcMessage).params);
+        const stopping = request && method === "turn/interrupt" ? shells.get(String(((message as RpcMessage).params as { turnId?: unknown } | undefined)?.turnId)) : undefined;
+        if (stopping) return void (stopping.abort(), toClient({ id, result: {} }));
         // The session's account, servers and skills are the run's, not the client's: answered here, from nothing of its own.
         const own = request ? FRONT_ANSWERS.get(method as string) : undefined;
         if (own) return void toClient({ id, ...own() });
@@ -215,6 +250,67 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         if (request) toClient({ id, error: { code: -32603, message: "agentrun: the request failed on the run's side and was dropped" } });
       }
     });
+
+    /** A person's `!command`, as a pane's front runs one (codex-front.ts): answered at once, then a turn of its own holding
+     *  one `commandExecution` item (source `userShell`) told this client as it starts and ends, its output in one delta.
+     *  Held to the checks a turn of theirs would be (the door's `check`), it runs in the run's computer (`shell`), and its
+     *  record goes into the run's thread, cut by the run's redactor. Refused, or with no computer, it runs nothing and its
+     *  item says why: Codex's TUI leaves on an error answer to one. */
+    async function userShell(id: unknown, raw: unknown): Promise<void> {
+      const params = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as { threadId?: unknown; command?: unknown; timeoutMs?: unknown };
+      const { threadId, command } = params;
+      if (typeof threadId !== "string" || typeof command !== "string" || !command.trim()) return void toClient({ id, error: { code: -32602, message: "thread/shellCommand takes a threadId and a command" } });
+      const timeoutMs = typeof params.timeoutMs === "number" && params.timeoutMs > 0 ? Math.min(params.timeoutMs, SHELL_MS) : SHELL_MS;
+      const { shell } = opts;
+      const turnId = randomUUID();
+      const itemId = randomUUID();
+      const startedAt = Date.now();
+      const item = { type: "commandExecution", id: itemId, pluginId: null, scriptPath: null, command: `/bin/bash -lc ${quoted(command)}`, cwd: shell?.cwd ?? RUN_CWD, processId: null, source: "userShell", commandActions: [{ type: "unknown", command }] };
+      const turn = (status: string, completedAt: number | null) => ({ id: turnId, rootTurnId: turnId, items: [], itemsView: "notLoaded", status, error: null, startedAt: Math.floor(startedAt / 1000), completedAt: completedAt === null ? null : Math.floor(completedAt / 1000), durationMs: completedAt === null ? null : completedAt - startedAt });
+      toClient({ id, result: {} });
+      toClient({ method: "thread/status/changed", params: { threadId, status: { type: "active", activeFlags: [] } }, emittedAtMs: Date.now() });
+      toClient({ method: "turn/started", params: { threadId, turn: turn("inProgress", null) }, emittedAtMs: Date.now() });
+      toClient({ method: "item/started", params: { item: { ...item, status: "inProgress", aggregatedOutput: null, exitCode: null, durationMs: null, startedAtMs: startedAt, completedAtMs: null }, threadId, turnId, startedAtMs: startedAt }, emittedAtMs: Date.now() });
+      usedAt = Date.now();
+      const stop = new AbortController();
+      shells.set(turnId, stop);
+      let exitCode: number | null | undefined;
+      let output = "";
+      let ran = false;
+      // What runs and what the thread is told ran: the text the checks read (cut once, attachCheck), never the client's
+      // words cut afresh.
+      let toRun = command;
+      try {
+        const checked: { text: string } | { refused: string } = !shell
+          ? { refused: NO_COMPUTER }
+          : opts.door.check
+            ? await opts.door.check(command, caller).then((text) => ({ text }), (error: unknown) => ({ refused: `agentrun: the command was not run: ${wordsOf(error)}` }))
+            : { text: command };
+        if ("refused" in checked) output = `${checked.refused}\n`;
+        else if (shell) {
+          toRun = checked.text;
+          ran = true;
+          const done = await shell.run(toRun, { timeoutMs, signal: stop.signal });
+          exitCode = done.exitCode;
+          output = done.timedOut ? `${done.output}${done.output.endsWith("\n") || !done.output ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : done.output;
+        }
+      } catch (error) {
+        output = stop.signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `agentrun: the command's result did not come back from the box (check what it did before running it again): ${wordsOf(error)}\n`;
+      } finally {
+        shells.delete(turnId);
+        usedAt = Date.now();
+      }
+      const completedAt = Date.now();
+      if (output) toClient({ method: "item/commandExecution/outputDelta", params: { threadId, turnId, itemId, delta: output }, emittedAtMs: Date.now() });
+      toClient({ method: "item/completed", params: { item: { ...item, status: exitCode === 0 ? "completed" : "failed", aggregatedOutput: output, exitCode: exitCode ?? null, durationMs: completedAt - startedAt, startedAtMs: startedAt, completedAtMs: completedAt }, threadId, turnId, contentTokenCount: null, completedAtMs: completedAt }, emittedAtMs: Date.now() });
+      toClient({ method: "thread/status/changed", params: { threadId, status: { type: "idle" } }, emittedAtMs: Date.now() });
+      toClient({ method: "turn/completed", params: { threadId, turn: turn(stop.signal.aborted ? "interrupted" : "completed", completedAt) }, emittedAtMs: Date.now() });
+      // What ran is the model's to know at its next turn; a command that never ran is not.
+      if (ran && opts.session.record) {
+        await opts.session.record(opts.redact(userShellRecord(toRun, exitCode, completedAt - startedAt, output))).catch((error: unknown) => opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`));
+      }
+      opts.log?.(ran ? `codex-run-front: a person's command ran in the computer (exit ${exitCode === undefined ? "unknown" : (exitCode ?? "signal")}, ${completedAt - startedAt} ms)` : "codex-run-front: a person's command was not run");
+    }
   }
 
   // A client gone without a close (a laptop shut, a network dropped) is dropped once nothing is heard from it: the hold is
@@ -242,6 +338,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     used: (now = Date.now()) => void (usedAt = now),
     close: async (end = SESSION_GONE) => {
       clearInterval(beat);
+      for (const stop of shells.values()) stop.abort();
       await endClients(clients, end);
       for (const ws of clients) ws.terminate();
       wss.close();
@@ -509,4 +606,24 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
   // whole.
   const sent = await guards.runWrite(moment.agentId, runId, async () => message(store, moment, await guards.cutHeld(runId, checked ?? text), { requestId: id }));
   if (sent.messageId !== id) throw new Error("agentrun: the message declined the call the run waits on; no turn of its own starts. Read the thread for what ran.");
+}
+
+/** A person's `!command` held to the checks a turn of theirs is (attachMessage) before it runs (the runner's, with the
+ *  store and its seal key): some text, no longer than a message, the person (`said`, with the server's proof for this
+ *  run: provenCaller) proven, the run still there, its harness offered, and the message check's host asked about its
+ *  text as an attach turn's is (message-check.ts). Resolves with the text to run and record: the text cut once of what
+ *  the run holds, the text the host read, never cut afresh after. Refused, unanswered, or naming a person the server did
+ *  not name, it rejects in words, and the command never runs. Nothing is written: the command is no message. */
+export async function attachCheck(store: Store, sealKey: Buffer, runId: string, text: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string): Promise<string> {
+  const [{ MAX_MESSAGE }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { messageCheckOf, refuseUnlessAllowed }] = await Promise.all([import("../routes/run-commands.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js")]);
+  if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a command needs some text");
+  if (text.length > MAX_MESSAGE) throw new Error(`agentrun: a command is at most ${MAX_MESSAGE} characters`);
+  const caller = provenCaller(sealKey, runId, said);
+  const moment = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
+  if (!moment) throw new Error("agentrun: the run is gone");
+  const guards = runnerMessageGuards(store, sealKey, refuseHarness);
+  await guards.refuseHarness(moment.harness ?? DEFAULT_HARNESS);
+  const checked = await guards.cutHeld(runId, text);
+  await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ({ agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: checked }));
+  return checked;
 }

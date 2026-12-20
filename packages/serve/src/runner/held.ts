@@ -191,6 +191,10 @@ export interface Held {
    *  from the person the server named at its attach (`caller`, with the server's proof: the runner checks it), whom its
    *  message check names. */
   codexAttachMessage(text: string, id: string, caller?: AttachCaller): Promise<void>;
+  /** A person's `!command` on the claim's Codex session held to a turn's checks before it runs (codex-run-front.ts
+   *  attachCheck), as the person the server named at its attach (`caller`, with its proof: the runner checks it): the
+   *  text to run and record, cut once. Nothing is written. */
+  codexAttachCheck(text: string, caller?: AttachCaller): Promise<string>;
   /** A change of the claim's computer's hold, committed to the run's journal here: signalled on the runner, whose live
    *  view of the computer tells its open viewer (computer-journal.ts heardComputerHold). */
   computerHold(change: ComputerHoldChange): Promise<void>;

@@ -24,12 +24,13 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec } from "@parcha/agentrun-kernel";
+import { exitCodeOf } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { putAgentAttach } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
-import { ATTACH_FIRST_MS, type AttachableSession, attachable, attachMessage, handedAttachFd, type RunFront, startRunFront } from "./codex-run-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachable, attachCheck, attachMessage, handedAttachFd, type RunFront, type RunShell, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
@@ -63,6 +64,7 @@ import { withFalVoice } from "../workspace/fal-voices.js";
 import { BROWSER_SKILL, withDeviceSkill, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
 import { runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
+import type { Hands } from "../workspace/hands.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
@@ -948,8 +950,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         // A client's words are cut of what the run holds, as a console message's are, before they are written.
         // The person the server named at the client's attach (caller) is whom the turn is checked for (message-check.ts).
         submit: (text, id, caller) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller)),
+        // A person's `!command`, held to the checks a turn of theirs is (the message check for the person named at its
+        // attach among them), cut as its words would be, before it runs.
+        check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller)),
         interrupt,
       },
+      ...(tools.shell === "computer" ? { shell: computerShell(tools.hands, tools.cwd) } : {}),
       listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
       redact,
       // The values both redactors hold, read as each streamed delta comes (codex-run-front.ts streamScreen).
@@ -1387,5 +1393,30 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       holds,
     }, () => { remoteProjectCapture = true; }) } : {}),
     endCheckout: () => holds.endCheckout(),
+  };
+}
+
+/** The most of a person's `!command`'s output kept: what is past it is said dropped, never held. */
+const SHELL_OUTPUT_MAX = 1 << 20;
+
+/** The run's shell in its computer, for a person's `!command` (codex-run-front.ts RunShell): the run's own exec (`hands`,
+ *  in the run's folder there, with the environment the model's commands get), its time cut at what one exec may run. */
+function computerShell(hands: Hands, cwd: string): RunShell {
+  return {
+    cwd,
+    run: async (command, { timeoutMs, signal }) => {
+      let output = "";
+      let dropped = 0;
+      const ran = await hands.exec(command, {
+        timeoutS: Math.max(1, Math.min(Math.ceil(timeoutMs / 1000), hands.maxExecS)),
+        onOutput: ({ data }) => {
+          const room = SHELL_OUTPUT_MAX - output.length;
+          output += data.slice(0, Math.max(room, 0));
+          dropped += Math.max(data.length - Math.max(room, 0), 0);
+        },
+      }, signal);
+      if (dropped) output += `${output.endsWith("\n") ? "" : "\n"}[${dropped} more characters of output not kept]\n`;
+      return { exitCode: exitCodeOf(ran) ?? null, output, timedOut: ran.timedOut };
+    },
   };
 }

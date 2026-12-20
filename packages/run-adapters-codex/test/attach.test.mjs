@@ -870,3 +870,21 @@ test("a client's turn that comes while an attach's app-server starts, after a st
   assert.deepEqual(after.dangling, [], 'no call left without its output for the next request');
   assert.deepEqual(Object.values(after.outputs), [['found']]);
 });
+
+test("a person's command's record goes into the run's thread as Codex keeps one, once a drive is linked; no client method reaches it", async () => {
+  const asked = [];
+  const hub = new CodexAttachHub({ wake: () => {} });
+  const recorded = hub.record('<user_shell_command>\n<command>\nls\n</command>\n</user_shell_command>');
+  // No drive yet: the record waits for one, then goes on its connection, into the run's thread whatever a client named.
+  hub.link({ init: {}, threadId: 'run-thread', request: async (method, params) => (asked.push({ method, params }), {}) });
+  await recorded;
+  assert.deepEqual(asked, [{ method: 'thread/inject_items', params: { threadId: 'run-thread', items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '<user_shell_command>\n<command>\nls\n</command>\n</user_shell_command>' }] }] } }]);
+  // A client's own inject is refused, as every method a client is not offered.
+  const replies = [];
+  const joined = hub.join({ send: (m) => replies.push(m) }, { submit: async () => {}, interrupt: async () => {} });
+  joined.receive({ id: 1, method: 'thread/inject_items', params: { threadId: 'run-thread', items: [] } });
+  joined.receive({ id: 2, method: 'thread/shellCommand', params: { threadId: 'run-thread', command: 'ls' } });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(replies.map((r) => r.error?.code), [-32601, -32601]);
+  assert.equal(asked.length, 1);
+});
