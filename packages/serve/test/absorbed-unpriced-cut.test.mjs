@@ -77,17 +77,19 @@ async function sample(store) {
   return s;
 }
 
-const request = (turn, model, heldUsd) => ({ kind: "runner.request", data: { turn, model, heldUsd } });
+/** A model request as the kernel books it; `chargedBy`: whom the run's cap admitted it against, its runner.request's
+ *  `charged_by` (a run whose cap absorbs a provider names it on that provider's requests). */
+const request = (turn, model, heldUsd, chargedBy) => ({ kind: "runner.request", data: { turn, model, heldUsd, ...(chargedBy ? { charged_by: chargedBy } : {}) } });
 const answer = (turn, usd, more = {}) => ({ kind: "runner.turn", data: { turn, usd, ...more } });
 
 let asked = 0;
 /** A $1 paid search now: "admitted" (then given back), "refused" (the cap's refusal for room) or "unavailable" (no
  *  usable usage cut: the cap fails closed). */
-async function searchOf(store, claim, sessions) {
+async function searchOf(store, claim, sessions, usd = 1) {
   const cap = runCap({ capUsd: () => CAP, modelOf: () => undefined, sessions, turnBudget: () => store.runs.turnBudget(claim) });
   const paid = await cap.tools(await sessions.open(TOOL_SESSION));
   const id = `ask${++asked}`;
-  const r = await paid.admit({ id, name: "Test search", chargedBy: "parallel", holdUsd: 1, basis: "a test's price" }).catch((e) => e);
+  const r = await paid.admit({ id, name: "Test search", chargedBy: "parallel", holdUsd: usd, basis: "a test's price" }).catch((e) => e);
   if (r instanceof Error) {
     if (r.code === "spend_cap_reached" && r.forGood === false && r.figures) return "refused";
     if (r.name === "UsageCutUnavailable") return "unavailable";
@@ -97,13 +99,13 @@ async function searchOf(store, claim, sessions) {
   return "admitted";
 }
 
-/** A run whose model answered $1 on turn 1, then made a request on turn 2 that timed out with no figure, under
- *  `absorbed` as the server's absorbed providers; its sample, stored. */
+/** A run whose model answered $1 on turn 1, then made a request on turn 2, admitted against openai, that timed out with
+ *  no figure, under `absorbed` as the server's absorbed providers; its sample, stored. */
 async function timedOut(t, { pane, absorbed, model = MODEL }) {
   withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: absorbed });
   const { store, claim, harness } = await started(t, { pane });
   const { book, sessions } = await shaped(harness, store, pane);
-  await book([request(1, model, 1), answer(1, 1), request(2, model, 0.5), answer(2, null)]);
+  await book([request(1, model, 1, "openai"), answer(1, 1), request(2, model, 0.5, "openai"), answer(2, null)]);
   return { store, claim, sessions, s: await sample(store) };
 }
 
@@ -157,20 +159,44 @@ test("the cut, the live usage feed and GET /runs/{id}/usage read the same whethe
 });
 
 
-// Which charger decides: a line's `charged_by` (chargedByOf: the deployment its gateway said served it), the charger
-// the kernel's absorbs reads; never its `provider`. The run's model is pinned on anthropic and sent there directly
-// (provider "anthropic"), while the deployment that served its timed-out request was OpenAI's (charged_by "openai").
-for (const [absorbed, bridged] of [["openai", true], ["anthropic", false]]) {
-  test(`a timed-out request charged to openai on an anthropic route ${bridged ? "is bridged with openai absorbed" : "is not bridged with only anthropic absorbed"}`, async (t) => {
-    withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: absorbed });
+// Which charger decides: whom the run's cap admitted the request against (its runner.request's `charged_by`), what the
+// kernel's absorbs read; never the line's own label (`charged_by`: the deployment that served it) or its provider. The
+// run's model is pinned on anthropic; its timed-out request's line is labelled by `servedHost`.
+for (const [admittedBy, servedHost, bridged, what] of [
+  ["openai", "api.anthropic.com", true, "admitted against openai, its line labelled anthropic: bridged"],
+  ["openrouter", "api.openai.com", false, "admitted against openrouter (an OpenRouter key), its line labelled openai: not bridged"],
+  [undefined, "api.openai.com", false, "admitted against no named charger, its line labelled openai: not bridged"],
+]) {
+  test(`with openai absorbed, a timed-out request ${what}`, async (t) => {
+    withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "openai" });
     const { store, claim, harness } = await started(t, { pane: false, model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } });
     const { book, sessions } = await shaped(harness, store, false);
-    await book([request(1, "claude-sonnet-5-5", 1), answer(1, 1), request(2, "claude-sonnet-5-5", 0.5), answer(2, null, { servedHost: "api.openai.com" })]);
+    await book([request(1, "claude-sonnet-5-5", 1, admittedBy), answer(1, 1), request(2, "claude-sonnet-5-5", 0.5, admittedBy), answer(2, null, { servedHost })]);
     const s = await sample(store);
     const unpriced = s.lines.filter((line) => line.meter === "tokens" && line.providerMicros === null);
-    assert.deepEqual(unpriced.map(({ provider, charged_by }) => ({ provider, charged_by })), [{ provider: "anthropic", charged_by: "openai" }], JSON.stringify(s.lines));
+    assert.deepEqual(unpriced.map((line) => line.charged_by), [servedHost === "api.openai.com" ? "openai" : "anthropic"], JSON.stringify(s.lines));
     assert.equal(!!s.admissionJournal, bridged, JSON.stringify(s.admissionJournal));
     assert.equal(await searchOf(store, claim, sessions), bridged ? "admitted" : "unavailable");
+  });
+}
+
+// The admission prefix goes on past a bridged absorbed request at $0, so a later request in the same session that the
+// sample proves is counted once: an absorbed timeout on turn 1, then a $2 request of a provider the server does not
+// absorb on turn 2. $2 spent on a $5 cap: a $2 paid tool fits; counted twice ($4), it would not.
+for (const pane of [false, true]) {
+  test(`${pane ? "a pane" : "a headless run"}: after an absorbed timeout, a later priced request is counted once, so a $2 tool fits a $5 cap`, async (t) => {
+    withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "openai" });
+    const { store, claim, harness } = await started(t, { pane });
+    const { book, sessions } = await shaped(harness, store, pane);
+    await book([request(1, MODEL, 0.5, "openai"), answer(1, null), request(2, "claude-sonnet-5-5", 2), answer(2, 2)]);
+    const s = await sample(store);
+    const key = pane ? "pane" : "root";
+    assert.ok(s.admissionJournal, "bridged");
+    assert.equal(Object.hasOwn(s.journalThrough ?? {}, key), false, `the public prefix stops before the timed-out request: ${JSON.stringify(s.journalThrough)}`);
+    assert.deepEqual(s.admissionJournal.journalThrough?.[key], { through: 2, rated: 2_000_000 }, JSON.stringify(s.admissionJournal.journalThrough));
+    assert.equal(await searchOf(store, claim, sessions, 2), "admitted");
+    // Past the room a projection is never a refusal to raise from: the cap fails closed (UsageCutUnavailable).
+    assert.notEqual(await searchOf(store, claim, sessions, 3.000001), "admitted");
   });
 }
 

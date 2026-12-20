@@ -773,13 +773,16 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const line = lines.at(-1)!;
       if (line.billable && (line.usd === null || line.upper_bound)) {
         const pending = new Map<string, string>();
+        const chargers = new Map<string, string>();
         for (const entry of requests) {
           const key = turnOf(entry);
-          const data = entry.data as { ledgerId?: string; heldUsd?: number; usd?: number };
+          const data = entry.data as { ledgerId?: string; heldUsd?: number; usd?: number; charged_by?: unknown };
           if (unused.has(key)) continue;
           if (entry.kind === RUNNER_RECORDS.request) {
             // Keep a gap for an unbacked request. No other reservation can fill it.
             pending.set(key, data.ledgerId && (data.heldUsd ?? 0) > 0 ? data.ledgerId : "");
+            // Whom the run's cap admitted it against (its runner.request's charged_by), what its absorbs read.
+            if (typeof data.charged_by === "string" && data.charged_by) chargers.set(key, data.charged_by);
           }
           if (entry.kind === RUNNER_RECORDS.turn) {
             const cost = turnCostOf(data);
@@ -787,6 +790,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
           }
         }
         options.unknowns.set(line, [...pending.values()]);
+        if (options.unknowns instanceof AdmissionSteps) options.unknowns.admitted.set(line, [...pending.keys()].map((slot) => ({ slot, charger: chargers.get(slot) })));
       }
     }
   }
@@ -1452,7 +1456,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
     const compile = (id: number) => inReflect(turns, id);
     prefixes.write(entries, journalThrough!, undefined, all, compile);
     if (unknowns instanceof AdmissionSteps && unknowns.size) {
-      unknowns.through = overlap => prefixes.write(entries, Object.create(null), overlap, all, compile);
+      unknowns.through = overlap => prefixes.write(entries, Object.create(null), overlap, all, compile, unknowns.zeroed);
     }
   }
   const hostCharges = includeOperatorDecisions(booked, operator, attempts, boundaries);
@@ -1561,6 +1565,12 @@ class AdmissionSteps extends Map<RunUsageLine, string[]> {
   /** The `tokens` lines that book decisions: their charger is a decision provider's id, not the one the kernel's
    *  absorbs read, so boundedJournal never bridges them as absorbed. */
   readonly decisions = new Set<RunUsageLine>();
+  /** Each unpriced line's unknown requests: the request's place (its conversation and turn) and whom the run's cap
+   *  admitted it against (its runner.request's charged_by), undefined where it named none. */
+  readonly admitted = new Map<RunUsageLine, { slot: string; charger: string | undefined }[]>();
+  /** The places of the absorbed requests boundedJournal bridged at nothing, which the admission prefix (`through`) counts
+   *  at $0, never the run's public prefix. */
+  zeroed?: ReadonlySet<string>;
 }
 
 /** The conversation each session's prefix is proven from: the session keys, and on a pane (only its stored launch
@@ -1615,7 +1625,7 @@ class JournalPrefixes {
    *  credits it against the prefix's amount, and ordinary requests on either side of the round stay proven. Any other
    *  number with no settled figure still ends the prefix. `overlap`: reservations by ledger id, each of which can bridge a
    *  gap at its request's number; the ordinary prefix stops at the first unknown. */
-  write(entries: readonly EntryLike[], result: JournalThrough, overlap?: Record<string, number>, all: readonly EntryLike[] = entries, compile: (id: number) => boolean = () => false) {
+  write(entries: readonly EntryLike[], result: JournalThrough, overlap?: Record<string, number>, all: readonly EntryLike[] = entries, compile: (id: number) => boolean = () => false, zeroed?: ReadonlySet<string>) {
     const requests = new Map<number, number[]>();
     const slots = new Map<number, Set<number>>();
     const seen = new Set<number>();
@@ -1629,6 +1639,13 @@ class JournalPrefixes {
       if (overlap && turn && ledgerId && Object.hasOwn(overlap, ledgerId)) {
         const figures = this.figures.get(e.conversationId) ?? new Map<number, number>();
         if (!figures.has(turn)) figures.set(turn, overlap[ledgerId]!);
+        this.figures.set(e.conversationId, figures);
+      }
+      // An absorbed request the admission projection bridged (boundedJournal) is $0 for admission: the prefix goes on
+      // past it, so a later request it proves is not counted again by the cap's own booking.
+      if (overlap && zeroed && turn && zeroed.has(`${String(e.conversationId)}:${String(turn)}`)) {
+        const figures = this.figures.get(e.conversationId) ?? new Map<number, number>();
+        if (!figures.has(turn)) figures.set(turn, 0);
         this.figures.set(e.conversationId, figures);
       }
       requests.set(e.conversationId, numbers);
@@ -1650,12 +1667,14 @@ class JournalPrefixes {
 
 /** A matched hold bounds admission only. Missing answers stay unknown for billing. A model request of a provider this
  *  server absorbs (absorbed.ts) holds no reservation, and none is needed: the run's cap never counts it, so one with no
- *  figure counts as nothing for room here (`absorbedModel`). A decision never counts so (AdmissionSteps.decisions). */
+ *  figure counts as nothing for room here (`absorbedRequests`). A decision never counts so (AdmissionSteps.decisions). */
 export async function boundedJournal(store: Store, runId: string, turnId: string, boundaries: readonly UsageTurnBoundary[],
   lines: UsageCutLine[], originals: RunUsageLine[], unknowns: Map<RunUsageLine, string[]>) {
   const charges = await keptCharges(store, runId, turnId);
   const overlap: Record<string, number> = Object.create(null);
   const absorbed = absorbedProviders(process.env);
+  const steps = unknowns instanceof AdmissionSteps ? unknowns : undefined;
+  const zeroed = new Set<string>();
   let reserved = 0;
   let bridged = false;
   const projected = [...lines];
@@ -1663,10 +1682,12 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
     const source = originals[index]!;
     if (boundaries.length > 1 && !(source as RunUsageLine & { turnId?: string }).turnId) return;
     if (!line.billable || line.providerMicros !== null) continue;
-    if (!(unknowns instanceof AdmissionSteps && unknowns.decisions.has(source)) && absorbedModel(line, absorbed)) {
+    const admitted = steps && !steps.decisions.has(source) ? absorbedRequests(line, steps.admitted.get(source), absorbed) : undefined;
+    if (admitted) {
       const known = actualMicros(source.so_far_usd ?? 0);
       if (known === null) return;
       projected[index] = { ...line, providerMicros: known };
+      for (const slot of admitted) zeroed.add(slot);
       bridged = true;
       continue;
     }
@@ -1693,16 +1714,21 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
     } else return;
     projected[index] = { ...line, providerMicros: known };
   }
-  return (reserved > 0 || bridged) && Number.isSafeInteger(reserved) ? { lines: projected, reserved, overlap } : undefined;
+  if (!((reserved > 0 || bridged) && Number.isSafeInteger(reserved))) return;
+  if (steps && zeroed.size) steps.zeroed = zeroed;
+  return { lines: projected, reserved, overlap };
 }
 
-/** Whether `line` is the run's own model requests of a provider this server absorbs: a `tokens` line whose
- *  `charged_by` (the charger the server assigns from the request's route, chargedByOf, as the kernel's absorbs reads
- *  it) is absorbed. Its `provider` never decides: a line with no charger, a decision's included, is not absorbed. Never
- *  a `tools` line: a paid step of the run's own MCP server is booked under the server's saved name (mcp-gateway.ts),
- *  whatever that name is. The caller leaves decisions' lines out besides. */
-const absorbedModel = (line: UsageCutLine, absorbed: ReadonlySet<string>): boolean =>
-  line.meter === "tokens" && !!line.charged_by && absorbed.has(line.charged_by);
+/** The places of `line`'s unknown requests (`unknown`, AdmissionSteps.admitted) when each is the run's own model request
+ *  the run's cap admitted against a provider this server absorbs: the charger its runner.request names, the one the
+ *  kernel's absorbs read (run-cap.ts), never the line's own label (the deployment that served it) or its provider. A
+ *  request that names no charger is never bridged. Never a `tools` line: a paid step of the run's own MCP server is
+ *  booked under the server's saved name (mcp-gateway.ts), whatever that name is. The caller leaves decisions out
+ *  besides. Undefined when any one of them is not so. */
+function absorbedRequests(line: UsageCutLine, unknown: readonly { slot: string; charger: string | undefined }[] | undefined, absorbed: ReadonlySet<string>): string[] | undefined {
+  if (line.meter !== "tokens" || !unknown?.length) return;
+  return unknown.every((one) => one.charger !== undefined && absorbed.has(one.charger)) ? unknown.map((one) => one.slot) : undefined;
+}
 
 // Match the entire decision epoch including retries. A missing reply still has no price.
 async function decisionRoom(store: Store, runId: string, turnId: string, boundaries: readonly UsageTurnBoundary[],
