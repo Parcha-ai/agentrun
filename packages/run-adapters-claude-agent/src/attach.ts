@@ -14,6 +14,7 @@
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
 import { randomUUID } from 'node:crypto';
 import type { TranscriptLine } from './store.js';
+import { uuidFrom } from './ids.js';
 
 export type Frame = Record<string, unknown>;
 
@@ -77,6 +78,10 @@ export interface AttachSource {
   used(id: string): boolean;
   log?: (message: string, fields?: Record<string, unknown>) => void;
 }
+
+/** Each submission's id by the uuid of the user line that carries it: its own message's, or the recovery message that
+ *  placed it after a lost runner (harness.ts send). A submission has at most one of the two (lostPrompts). */
+export const submissionsByUuid = (ids: readonly string[]): Map<string, string> => new Map(ids.flatMap((id) => [[uuidFrom(id), id], [uuidFrom(`note:${id}`), id]]));
 
 /** A user message's id on the wire: its submission's id when that is a client's (a UUID, as a TUI makes), so the TUI
  *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own. */
@@ -149,9 +154,9 @@ export class ClaudeAttachHub implements AttachTap {
   /** The latest user and assistant messages sent live (RECENT_MAX bytes), oldest first, with their sizes. */
   private readonly recent: { message: Frame; bytes: number }[] = [];
   private recentBytes = 0;
-  /** What was sent live last: nothing yet, a turn's message, or its result (after which, for its clients, no turn runs,
-   *  though the drive may still be winding one down). */
-  private last: 'none' | 'message' | 'result' = 'none';
+  /** Where the drive's turn stands for clients: none yet, one running whose result they have not been sent, or its result
+   *  sent (after which, for its clients, no turn runs, though the drive may still be winding one down). */
+  private last: 'none' | 'turn' | 'result' = 'none';
   /** The session id of the last message sent live. */
   private sessionId: unknown;
 
@@ -166,7 +171,7 @@ export class ClaudeAttachHub implements AttachTap {
     const shown = liveMessage(message, submission);
     if (!shown) return;
     this.take(shown.uuid);
-    this.last = shown.type === 'result' ? 'result' : 'message';
+    this.last = shown.type === 'result' ? 'result' : 'turn';
     this.sessionId = shown.session_id;
     if (shown.type !== 'result') {
       const bytes = Buffer.byteLength(JSON.stringify(shown));
@@ -180,13 +185,14 @@ export class ClaudeAttachHub implements AttachTap {
 
   /** The drive started a turn: a joining client reads it as running, before its first message is sent. */
   turnStarted(): void {
-    if (this.last === 'result') this.last = 'none';
+    this.last = 'turn';
   }
 
-  /** The drive's turn ended. Clients not sent its result (a stop, a CLI that could not be started again) get one of their
-   *  own, as the CLI ends a turn: a TUI waits for one. It carries no error text of the host's. */
+  /** The drive's turn ended. Clients not sent its result (a stop, a CLI that could not be started again, a turn that
+   *  failed before its first message) get one of their own, as the CLI ends a turn: a TUI waits for one. It carries no
+   *  error text of the host's. */
   turnEnded(): void {
-    if (this.last !== 'message') return;
+    if (this.last !== 'turn') return;
     this.message({ type: 'result', subtype: 'error_during_execution', is_error: true, duration_ms: 0, duration_api_ms: 0, num_turns: 0, stop_reason: null, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [], errors: [], uuid: randomUUID(), session_id: this.sessionId, parent_tool_use_id: null });
   }
 
@@ -215,7 +221,8 @@ export class ClaudeAttachHub implements AttachTap {
     let open = true;
     // A client's turns go to the door one after another, in the order it sent them. Its stop goes at once: a door may take
     // a turn only once the running one ends, and the stop must reach that one. The turns it sent before the stop that the
-    // door has not taken yet are stopped too, once taken: it stops what it typed.
+    // door has not taken yet are stopped too, once taken: it stops what it typed. The turns it sends after the stop wait
+    // for it: a door refuses a turn while a stop winds the running one down.
     let turns: Promise<void> = Promise.resolve();
     let waiting = 0;
     const logged = (done: Promise<void>) => done.catch((error) => this.source.log?.('claude attach: a client event failed', { error: String((error as Error)?.message ?? error).slice(0, 200) }));
@@ -239,9 +246,11 @@ export class ClaudeAttachHub implements AttachTap {
           turns = logged(turns.then(() => this.answer(client, door, frame)).finally(() => void (waiting -= 1)));
           return;
         }
-        void logged(this.answer(client, door, frame));
+        const answered = logged(this.answer(client, door, frame));
         const request = event?.type === 'control_request' ? (event as { request_id?: unknown; request?: { subtype?: unknown } }) : undefined;
-        if (request?.request?.subtype === 'interrupt' && typeof request.request_id === 'string' && CLIENT_ID.test(request.request_id) && waiting > 0) turns = logged(turns.then(() => door.interrupt()));
+        if (request?.request?.subtype !== 'interrupt' || typeof request.request_id !== 'string' || !CLIENT_ID.test(request.request_id)) return;
+        const held = waiting > 0 ? logged(turns.then(() => door.interrupt())) : turns;
+        turns = Promise.all([held, answered]).then(() => undefined);
       },
       close: () => {
         open = false;

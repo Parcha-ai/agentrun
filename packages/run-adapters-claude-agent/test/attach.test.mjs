@@ -10,6 +10,8 @@ import { after, test as nodeTest } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { CLAUDE_ATTACH_HISTORY_MAX, CLAUDE_ATTACH_NOT_OFFERED, CLAUDE_ATTACH_TEXT_ONLY, ClaudeAttachHub, claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing';
+import { submissionsByUuid } from '../dist/attach.js';
+import { uuidFrom } from '../dist/ids.js';
 
 process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = '1';
 const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
@@ -314,6 +316,22 @@ test('a message taken mid-turn is in the history as the user message it was, und
   assert.deepEqual(one.frames[0].history, [{ type: 'user', message: { role: 'user', content: 'also check the docs' }, uuid: submission, session_id: 's', parent_tool_use_id: null }]);
 });
 
+test('a prompt a recovery message carried is under its submission\'s id in the history and live alike: sent once', async () => {
+  const submission = '55555555-5555-4555-8555-555555555555';
+  const ids = submissionsByUuid([submission, 'host-id']);
+  assert.deepEqual([ids.get(uuidFrom(submission)), ids.get(uuidFrom(`note:${submission}`)), ids.get(uuidFrom('note:host-id'))], [submission, submission, 'host-id']);
+  const note = uuidFrom(`note:${submission}`);
+  const line = { type: 'user', uuid: note, sessionId: 's', message: { role: 'user', content: 'The run was moved; go on.\n\nfix the build' } };
+  const hub = hubOn({ history: async () => ({ lines: [line], submissionOf: (uuid) => ids.get(uuid) }) });
+  // Sent live as the harness sends it (under its first submission), before the client joins, the journal already holding it.
+  hub.message({ type: 'user', message: line.message, parent_tool_use_id: null, uuid: note, session_id: 's' }, submission);
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  assert.deepEqual(one.frames[0].history.map((m) => m.uuid), [submission]);
+  assert.equal(one.frames.length, 1, 'not sent again after the history');
+});
+
 test('a sub-agent\'s message is not sent live, as the history leaves it out', async () => {
   const hub = hubOn();
   const one = client();
@@ -349,6 +367,29 @@ test('a stop goes at once, even while the door holds a turn back until the runni
   assert.deepEqual(calls, ['submit go', 'interrupt', 'taken', 'interrupt'], 'the stop reached the door while the turn was held back, then again once it was taken');
 });
 
+test('a turn sent right after a stop waits for the stop to end before it reaches the door', async () => {
+  const hub = hubOn();
+  let stopped;
+  const stopping = new Promise((resolve) => (stopped = resolve));
+  const calls = [];
+  const attached = hub.join(client(), {
+    submit: async (text) => void calls.push(`submit ${text}`),
+    interrupt: async () => {
+      calls.push('interrupt');
+      await stopping;
+      calls.push('stopped');
+    },
+  });
+  await tick();
+  attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
+  attached.receive({ event: { type: 'user', uuid: '88888888-8888-4888-8888-888888888888', message: { content: 'next' } } });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(calls, ['interrupt'], 'held while the stop winds down');
+  stopped();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(calls, ['interrupt', 'stopped', 'submit next']);
+});
+
 test('a turn that ended with no result sent gets one for its clients; a turn that sent one, or none at all, gets nothing more', async () => {
   const hub = hubOn();
   const one = client();
@@ -364,6 +405,11 @@ test('a turn that ended with no result sent gets one for its clients; a turn tha
   hub.message({ type: 'result', subtype: 'success', uuid: 'r', session_id: 's' });
   hub.turnEnded();
   assert.deepEqual(one.frames.slice(1).map((f) => f.message.type), ['assistant', 'result', 'result']);
+  // A turn that started and failed before its first message (its login refused, say) ends for clients too.
+  hub.turnStarted();
+  hub.turnEnded();
+  hub.turnEnded();
+  assert.deepEqual(one.frames.slice(1).map((f) => f.message.subtype ?? f.message.type), ['assistant', 'error_during_execution', 'success', 'error_during_execution']);
 });
 
 test('a client joining as the next turn starts, before its first message, reads it as running', async () => {

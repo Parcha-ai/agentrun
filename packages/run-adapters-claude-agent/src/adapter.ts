@@ -23,8 +23,7 @@ import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
 import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, lostPrompts } from "./harness.js";
 import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
-import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub } from "./attach.js";
-import { uuidFrom } from "./ids.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
 import type { ClaudeAgentLogin, ClaudeLoginToken } from "./login.js";
 import type { ToolServerModules } from "./host/tool-server.js";
@@ -533,7 +532,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ? new ClaudeAttachHub({
             history: async () => {
               const lines = (await readJournal<TranscriptLine>(drive, CLAUDE_STREAM)).map((record) => record.data).filter((line): line is TranscriptLine => line !== undefined);
-              const ids = new Map(drive.state().submissions.map((one) => [uuidFrom(one.id), one.id]));
+              const ids = submissionsByUuid(drive.state().submissions.map((one) => one.id));
               return { lines, submissionOf: (uuid) => ids.get(uuid) };
             },
             // A turn runs now; a turn left open by a stop (waiting for the host to recover or settle it) does not.
