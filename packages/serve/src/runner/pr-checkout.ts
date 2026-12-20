@@ -44,7 +44,7 @@
 // the next claim of the same run where that claim may make one: on a region with no exec, a claim that takes back a
 // kept sandbox gets none, and a repo/ an earlier claim's removal left there is named as not its checkout.
 import { randomBytes, randomUUID } from "node:crypto";
-import { appendFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NO_SHELL_WORDS } from "../archil-settings.js";
@@ -611,8 +611,8 @@ async function kept(workspace: Workspace): Promise<boolean | undefined> {
 const ASIDE_SCRIPT = `set -u
 [ -L "$1" ] && exit 20
 mkdir -- "$2" || exit 21
-[ "$(stat -c %d -- "$1")" = "$(stat -c %d -- .)" ] && [ "$(stat -c %d -- "$2")" = "$(stat -c %d -- .)" ] || exit 22
-mv -T -- "$1" "$2" || exit 23
+[ "$(stat -c %d -- "$1")" = "$(stat -c %d -- .)" ] && [ "$(stat -c %d -- "$2")" = "$(stat -c %d -- .)" ] || { rmdir -- "$2" 2>/dev/null; exit 22; }
+mv -T -- "$1" "$2" || { rmdir -- "$2" 2>/dev/null; exit 23; }
 [ -e "$1" ] && exit 24
 exit 0`;
 
@@ -623,6 +623,11 @@ exit 0`;
  *  already, a rename that can't be one (another filesystem, a folder that can't be written). Never copies, never deletes,
  *  never runs anything inside either tree. */
 async function moveAside(workspace: Workspace, named?: () => string): Promise<{ moved?: string; refused?: string }> {
+  // A folder that can't be read or listed: left as it is, and the run told why it has no checkout.
+  return movedAside(workspace, named).catch((error: unknown) => ({ refused: `No checkout was made: the run's ${CHECKOUT_DIR}/ could not be read to move it aside (${(error as Error)?.message ?? error}), so it was left as it is and nothing was fetched.` }));
+}
+
+async function movedAside(workspace: Workspace, named?: () => string): Promise<{ moved?: string; refused?: string }> {
   const at = await workspace.stat(CHECKOUT_DIR);
   if (at === undefined || at.kind === "link") return {};
   if (at.kind === "dir" && (await workspace.list(CHECKOUT_DIR)).length === 0) return {};
@@ -637,7 +642,12 @@ async function moveAside(workspace: Workspace, named?: () => string): Promise<{ 
       // Made first, alone: mkdir fails on anything at the name (a link included, never followed). rename then replaces
       // only that empty folder; another filesystem (EXDEV), a name filled meanwhile, or no right to write: it throws.
       await mkdir(join(folder, target));
-      await rename(join(folder, CHECKOUT_DIR), join(folder, target));
+      // A rename that fails takes back the folder this attempt made, if it is still empty (rmdir: never recursive, never
+      // through a link); anything else at it is left.
+      await rename(join(folder, CHECKOUT_DIR), join(folder, target)).catch(async (error: unknown) => {
+        await rmdir(join(folder, target)).catch(() => {});
+        throw error;
+      });
     } else {
       const result = await workspace.exec(["sh", "-c", ASIDE_SCRIPT, "sh", CHECKOUT_DIR, target], { env: checkoutEnv(), timeoutMs: CHECKOUT_MS });
       if (result.code !== 0) throw new Error(`exit ${result.code ?? result.signal}`);

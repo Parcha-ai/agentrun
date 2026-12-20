@@ -259,3 +259,33 @@ test("a repo/ that is a link is never moved aside nor followed: refused as befor
   assert.deepEqual(await asidesOf(folder), [], "a link is never moved aside");
   assert.deepEqual((await readdir(outside)).sort(), [".git", "theirs.txt"], "nothing written or removed through it");
 });
+
+test("a repo/ that can't be read is left as it is: the run gets a note, not a failed setup", { timeout: 120_000 }, async (t) => {
+  const { repo, again } = await checkedOut(t);
+  writeFileSync(join(repo, "main.txt"), "edited\n");
+  await rm(join(repo, ".git", "agentrun-complete"));
+  chmodSync(repo, 0o000);
+  t.after(() => {
+    try {
+      chmodSync(repo, 0o755);
+    } catch {}
+  });
+  const next = await again().catch((error) => ({ failed: error }));
+  chmodSync(repo, 0o755);
+  assert.equal(next.failed, undefined, `the setup failed: ${next.failed?.message}`);
+  assert.match(next.note, /^No checkout was made: the run's repo\/ could not be read to move it aside/, next.note);
+  assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "edited\n");
+});
+
+for (const [where, through] of [["this machine's folder", (w) => w], ["a folder reached through exec", remote]]) {
+  test(`a rename that fails leaves no new repo.kept-* folder behind (${where})`, { timeout: 120_000 }, async (t) => {
+    const { folder, repo, workspace, again } = await checkedOut(t);
+    // repo/ a file: the folder made for it can't take it.
+    await rm(repo, { recursive: true });
+    writeFileSync(repo, "a file, not a checkout\n");
+    const next = await again({ workspace: through(workspace) });
+    assert.match(next.note, /could not be moved aside/, next.note);
+    assert.deepEqual(await asidesOf(folder), [], "the folder this attempt made is gone");
+    assert.equal(await readFile(repo, "utf8"), "a file, not a checkout\n");
+  });
+}
