@@ -224,6 +224,10 @@ export interface ComputerForClaimDeps {
   readonly launches?: (provider: string) => boolean;
   /** The run's folder (mounted only where the provider mounts it) and the mount check attach runs. */
   readonly workspace: Workspace;
+  /** EXPERIMENTAL. This claim's view of its workspace's disk (run-view.ts): the folder's Archil mount has the whole disk
+   *  read-only at /ws. A kept or left computer is taken back only where its mount's view is this one, so a resumed run
+   *  never keeps a view this claim does not give, nor misses one it does; it is recorded on the computer kept. */
+  readonly view?: boolean;
   readonly check: MountCheck;
   /** Removes the run's Archil mount credential (the Archil claim's revoke): called once the computer is released, and
    *  when a start fails after a mount was minted. Absent: nothing was minted (Mode 1). */
@@ -2211,7 +2215,7 @@ export async function computerForClaim(
     // this runner under the same incarnation, of this setting's provider and kind, holding the run's folder the same way.
     async reattach(entry, { kind, keys, configuration, image, folder, gpu, size, volumes, persistent, signal }) {
       const ours = !persistent && !paired.some((row) => row.id === entry.id) && !(deps.launch && (deps.launches?.(entry.id) ?? true));
-      const back = ours ? takeLeft(launch, launch.holder, { provider: entry.id, kind, region: regionOf(entry.id, folder), ...(folder ? { folder } : {}) }) : undefined;
+      const back = ours ? takeLeft(launch, launch.holder, { provider: entry.id, kind, region: regionOf(entry.id, folder), ...(folder ? { folder } : {}), ...(folder === "archil" && deps.view ? { view: true as const } : {}) }) : undefined;
       if (back) {
         const again = await leftBack(entry, back, { kind, keys, configuration, ...(image === undefined ? {} : { image }), folder, gpu, size, ...(volumes ? { volumes } : {}), signal });
         if (again) return again;
@@ -2219,7 +2223,7 @@ export async function computerForClaim(
       const record = kept;
       kept = undefined;
       if (!record || !store.settings) return undefined;
-      if (persistent || paired.some((row) => row.id === entry.id) || (deps.launch && (deps.launches?.(entry.id) ?? true)) || record.provider !== entry.id || record.kind !== kind || record.folder !== folder) return undefined;
+      if (persistent || paired.some((row) => row.id === entry.id) || (deps.launch && (deps.launches?.(entry.id) ?? true)) || record.provider !== entry.id || record.kind !== kind || record.folder !== folder || (record.view === true) !== (folder === "archil" && deps.view === true)) return undefined;
       // Kept pinned to another runner (or another process of this runner's name): the claim rule let this claim have the
       // run only once that runner was gone, or no longer claiming. Taken off its row, it is tried here all the same (a
       // runner on the same host, sharing its Docker engine, finds it); one this claim cannot reach is lost to this claim,
@@ -2655,7 +2659,7 @@ export async function computerForClaim(
         const ref = keeps.computer.ref;
         const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
         const region = regionOf(keeps.entry, resolved.folder);
-        const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + ms, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
+        const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + ms, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(resolved.folder === "archil" && deps.view ? { view: true as const } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
         return row ? { row, stamped, keepMs: ms } : undefined;
       } catch {
         return undefined;
@@ -2732,7 +2736,7 @@ export async function computerForClaim(
           await revoke();
         }
       };
-      leaveComputer({ runId: launch.runId, server: launch.server, startedAt: launch.startedAt, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), drop }, undefined, deps.log ?? stderrLog);
+      leaveComputer({ runId: launch.runId, server: launch.server, startedAt: launch.startedAt, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(resolved.folder === "archil" && deps.view ? { view: true as const } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), drop }, undefined, deps.log ?? stderrLog);
       return true;
     },
     async park(cause: ParkCause): Promise<boolean> {

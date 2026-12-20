@@ -58,13 +58,13 @@ import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchAsideFolder, scratchFolder } from "../workspace/paths.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
-import { runViewOf, viewMounted, withViewLine } from "../workspace/run-view.js";
+import { noExecOf, runViewOf, sharedDiskOf, viewMounted, viewSession, withViewLine } from "../workspace/run-view.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { withFalVoice } from "../workspace/fal-voices.js";
 import { BROWSER_SKILL, withDeviceSkill, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
 import { runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
-import { archilWhereHeld, archilMount, heldRunView, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { archilWhereHeld, archilMount, heldRunView, heldSharedDisk, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import { computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
@@ -687,7 +687,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // The disk is the run's (run-disk.ts): its launch record's, else its agent's, made on its first run that needs one,
     // and read at Archil at every claim.
     : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimLost ? { leftAtLoss: () => leaves && run.claimLost?.() === true } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
-  const noExec = noExecRegionOf(archil);
+  // EXPERIMENTAL. On a shared disk (run-view.ts sharedDiskOf: a workspace's own, which a view reads) no command runs
+  // through Archil's serverless exec, whose raw output spills beside the run's folder: as on a region with none (noExecOf).
+  const shared = archil !== undefined && (heldSharedDisk(archil) ?? (await sharedDiskOf(deps.store, archil)));
+  const noExec = noExecOf(noExecRegionOf(archil), shared, archil?.region);
   // Each resource is held the moment it exists (spec-holds.ts): a throw after it lets it go. The claim's Archil keys go
   // from memory last, once nothing more reads the disk.
   holds.hold({ archil, keys: archil });
@@ -769,7 +772,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // row names the disk that credential is on (mountDisk). Its screen's recording (computer.record) goes in the run's
     // recordings folder, as the pi spec's does. A sandbox starts at the run's first call of it, as the pi spec's does,
     // unless the run's hold or its checkout needs it at the claim (startNow); its making is the journal's (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, ...(view ? { view: true } : {}), sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
   ));
   holds.hold({ computer });
   leaves = computer.keeps !== undefined;
@@ -797,7 +800,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // gets it.
   const onepassword = await onepasswordAtClaim;
   const commandEnv = withRunToken(github?.commandEnv, onepassword);
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(view ? { view: true } : {}), skills: skillTexts, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   filedIn = tools.filed;
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
   // files, for the same reason.
@@ -1245,6 +1248,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // The browser's section, pi's own text, where the session's tools hold the browser's: no CLI harness renders an
   // extension's section, so the system prompt carries it, once.
   const browserSection = browserText(sessionTools.map((tool) => tool.name));
+  // What this claim tells the run of its view, for its session (run-view.ts viewSession).
+  const viewed = viewSession(shared, view, viewMounted(tools.shell, computer));
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
@@ -1252,11 +1257,13 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     tools: sessionTools,
     context: "fresh",
     // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.
-    // A resume sends this claim's prompt, never a copy saved at an earlier claim, which may hold text since refused.
-    ...(seeded(undefined)?.section ? { systemEachClaim: true } : {}),
+    // A resume sends this claim's prompt, never a copy saved at an earlier claim, which may hold text since refused. So
+    // does a run on a shared disk, whose view of it (and what the prompt says of /ws) is this claim's (run-view.ts).
+    ...(seeded(undefined)?.section || viewed.systemEachClaim ? { systemEachClaim: true } : {}),
     // A harness whose thread keeps the instructions and tools it started with (Codex, an ACP agent with no system prompt)
-    // starts a new thread when an item it started with is missing from this claim's (`withdrawable`).
-    ...(given ? { withdrawable: given } : {}),
+    // starts a new thread when an item it started with is missing from this claim's (`withdrawable`): what it learned, and
+    // on a shared disk what it is told of /ws.
+    ...(given || viewed.digests.length > 0 ? { withdrawable: [...(given ?? []), ...viewed.digests] } : {}),
     ...(thinking ? { thinking } : {}),
     // The run's model's window, from its catalog: the CLI adapter holds each tool result to its share (and Codex and
     // OpenCode are told it in place of their 272,000 guess).

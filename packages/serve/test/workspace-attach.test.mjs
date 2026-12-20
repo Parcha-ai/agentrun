@@ -82,6 +82,12 @@ test("attach checks the computer's read-back against readBackOf(mountSpec()) (th
   await refused(checkReadBack(back({ region: "r2" }), archil, claimed), "REFUSED", /it mounts dsk:\/agents\/a\/runs\/r\/work in r2, exclusive under epoch 1, not dsk:\/agents\/a\/runs\/r\/work in r1/);
   await refused(checkReadBack(back({ epoch: 2 }), archil, claimed), "REFUSED", /it mounts dsk:\/agents\/a\/runs\/r\/work in r1, exclusive under epoch 2, not dsk:\/agents\/a\/runs\/r\/work in r1, exclusive under epoch 1/);
   await checkReadBack(back({}), archil, claimed);
+  // The view of the workspace's disk at /ws (run-view.ts) is part of the mount: a computer that has it where the claim
+  // gives none (a resumed run that lost it), or lacks it where the claim gives one, holds another mount, never this run's.
+  await refused(checkReadBack(back({ view: true }), archil, claimed), "REFUSED", /it mounts dsk:\/agents\/a\/runs\/r\/work in r1, exclusive, the whole disk read-only at \/ws under epoch 1, not dsk:\/agents\/a\/runs\/r\/work in r1, exclusive under epoch 1/);
+  const viewed = { ...archil, view: true, viewToken: "view-token" };
+  await refused(checkReadBack(back({}), viewed, claimed), "REFUSED", /it mounts dsk:\/agents\/a\/runs\/r\/work in r1, exclusive under epoch 1, not dsk:\/agents\/a\/runs\/r\/work in r1, exclusive, the whole disk read-only at \/ws under epoch 1/);
+  await checkReadBack(back({ view: true }), viewed, claimed);
   // The epoch fence (#1994: readBackOf takes the claim's epoch): a check with no epoch reads no Archil mount back, so the
   // disk's mount is refused in these words, however it reads back.
   await refused(checkReadBack(back({}), archil, { readBackOf }), "REFUSED", /not an Archil mount of dsk:\/agents\/a\/runs\/r\/work with no epoch to read it back under \(an epoch must be a whole number from 0 to 9007199254740991, not undefined\)/);

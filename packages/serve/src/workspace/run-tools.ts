@@ -69,7 +69,8 @@ import { policyEnv, policyPrelude } from "../bash-read-only.js";
 import { narrowing } from "./local.js";
 import { ownDiskWords } from "./own-disk.js";
 import { AGENTS_DIR, COMPUTER_ROOT, realOf, underAgents, workspaceRelative } from "./paths.js";
-import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "./pi-env.js";
+import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer, readViewInComputer } from "./pi-env.js";
+import { RUN_VIEW } from "./run-view.js";
 import { type ClaimBrowser, grepOn, noPrograms, type ShellPlace, shellPlaceOf } from "./resolve-computer.js";
 import { readingSkills } from "./revision-skills.js";
 import type { SkillTexts } from "../skills.js";
@@ -456,7 +457,7 @@ export type RunHands = {
  *  (agentsShut). `mark`: the run's step marks (step-marks.ts), told the attach and the scratch folder's make.
  *  `agentless`: the run is a computer held with no agent (run-launch.ts hold.agent false), whatever its kind: no shell, and
  *  nothing of the run's (its scratch folder) made or swept in its folder. */
-export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean; readonly signal?: AbortSignal; readonly skills?: SkillTexts; readonly mark?: StepMarks; readonly agentless?: boolean; readonly commandEnv?: CommandEnv }): Promise<RunHands> {
+export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly view?: boolean; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean; readonly signal?: AbortSignal; readonly skills?: SkillTexts; readonly mark?: StepMarks; readonly agentless?: boolean; readonly commandEnv?: CommandEnv }): Promise<RunHands> {
   // The folder's own path on this machine, Mode 1's bind. A Mode 2 folder (Archil) has none, and asking its mount would
   // mint the run's mount credential: only a computer that mounts the folder asks it (attach, below).
   const spec = options.mode === 1 ? await workspace.mountSpec() : undefined;
@@ -504,7 +505,10 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const tooled = agentsShut(attached, options.skills);
   const fileEnv = piEnv(tooled, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network, ...perCommand });
   const tools = Object.fromEntries([...fileTools(), bashTool()].map((tool) => [tool.name, tool]));
-  const read = mounted === undefined ? tools.read! : readAnywhereInComputer(tools.read!, attached, names, env);
+  // In a computer that mounts the folder with the view of its workspace's disk (run-view.ts), read opens a file under /ws
+  // too, read-only, through the computer; write and edit still refuse anything outside the run's folder.
+  const anywhere = mounted === undefined ? tools.read! : readAnywhereInComputer(tools.read!, attached, names, env);
+  const read = mounted !== undefined && options.view === true ? readViewInComputer(anywhere, attached, env, RUN_VIEW) : anywhere;
   const executor = (tool: typeof read) => piExecutor(tool, fileEnv, options.context);
   // Mode 1's filing goes to the run's folder here, never through the computer's mount of it. Filing makes no sandbox:
   // the run's folder itself until one is made (lazyAttached's `following`).
@@ -682,7 +686,7 @@ async function stillSaid(sweep: (() => boolean | Promise<boolean>) | undefined):
  * their executors to the run. A browser computer brings none of the registry's: the run's browser tool (tools.ts,
  * pi-browser's durable extension) drives it.
  */
-export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** Each shell command's environment, asked as it starts (runHands; runner/operator-github.ts). */ readonly commandEnv?: CommandEnv; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts; /** The run's step marks (runHands). */ readonly mark?: StepMarks; /** A computer held with no agent (runHands). */ readonly agentless?: boolean }): Promise<RunTools> {
+export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; /** The folder carries the view of its workspace's disk (run-view.ts): read opens /ws too. */ readonly view?: boolean; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** Each shell command's environment, asked as it starts (runHands; runner/operator-github.ts). */ readonly commandEnv?: CommandEnv; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts; /** The run's step marks (runHands). */ readonly mark?: StepMarks; /** A computer held with no agent (runHands). */ readonly agentless?: boolean }): Promise<RunTools> {
   const run = await runHands(workspace, computer, options);
   const grep = grepOn(options.mode, options.noExec, options.agentless);
   const registry = createRegistry({

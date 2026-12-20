@@ -32,8 +32,8 @@ const scoped = (store, runWs, agentWs) => {
   return new Proxy(store, { get: (target, key) => (key === "runs" ? over(target.runs, runWs) : key === "agents" ? over(target.agents, agentWs) : target[key]) });
 };
 
-async function claimOn(t, { launchDisk, agentWs = WS, agentDisk = false } = {}) {
-  const { store: own } = await storeOn(t);
+async function claimOn(t, { launchDisk, agentWs = WS, agentDisk = false, own: given, epoch = 1 } = {}) {
+  const own = given ?? (await storeOn(t)).store;
   const store = scoped(own, WS, agentWs);
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "archil-view-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
@@ -52,13 +52,13 @@ async function claimOn(t, { launchDisk, agentWs = WS, agentDisk = false } = {}) 
     computerForClaim: async (_claim, _store, computerDeps) => (mounts.push(await computerDeps.workspace.mountSpec()), { release: async () => {} }),
   };
   const launch = { input: { content: "Hello." }, ...(launchDisk ? { archilDisk: launchDisk } : {}) };
-  const reads = { claim: { runId: RUN, epoch: 1 }, run: { agentId: AGENT, revisionId: "rev-view", signInHanded: null }, launch, revision: { kind: "agentic", body: {} }, claimed: {} };
+  const reads = { claim: { runId: RUN, epoch }, run: { agentId: AGENT, revisionId: "rev-view", signInHanded: null }, launch, revision: { kind: "agentic", body: {} }, claimed: {} };
   const side = host.heldFor(deps, reads, heldRedactor((text) => text), () => {});
   t.after(() => side.release());
   await side.inputs();
   const archil = await side.held.archil();
   await side.held.computer({ hadComputer: async () => false });
-  return { archil, mounts };
+  return { archil, mounts, own };
 }
 
 test("a run whose launch pinned its own workspace's disk: the runner opens its folder with the view, its computer mounts /ws with the view's own token, and the process is told", async (t) => {
@@ -83,4 +83,23 @@ test("a run on its agent's own disk gets no view, and neither does one whose age
     assert.equal(mounts[0].view, undefined, what);
     assert.equal(mounts[0].viewToken, undefined, what);
   }
+});
+
+test("the view follows each claim: a claim that gives it, then one that does not (the agent left the workspace), mounts no /ws and tells the process so", async (t) => {
+  const launchDisk = { diskId: DISK.diskId, kind: "workspace", region: DISK.region };
+  const first = await claimOn(t, { launchDisk });
+  assert.equal(first.archil.view, true);
+  assert.equal(first.mounts[0].view, true);
+  const second = await claimOn(t, { launchDisk, agentWs: "team:other", own: first.own, epoch: 2 });
+  assert.equal(second.archil.view, undefined, "no view at this claim");
+  assert.equal(second.archil.shared, true, "still a shared disk: no serverless exec");
+  assert.equal(second.mounts[0].view, undefined, "its computer mounts no /ws");
+  assert.equal(second.mounts[0].viewToken, undefined);
+});
+
+test("a run whose start named its workspace's own disk gets no view, but its disk is shared: the process is told to run no command through Archil's serverless exec", async (t) => {
+  const { archil, mounts } = await claimOn(t, { launchDisk: { diskId: DISK.diskId, kind: "launch", region: DISK.region } });
+  assert.equal(archil.view, undefined);
+  assert.equal(archil.shared, true);
+  assert.equal(mounts[0].view, undefined);
 });

@@ -35,6 +35,9 @@ export type Left = {
   readonly id: string;
   readonly name: string;
   readonly folder?: MountKind;
+  /** EXPERIMENTAL. Its Archil mount has the view of the workspace's disk at /ws (run-view.ts): taken only by a claim
+   *  whose view is the same. */
+  readonly view?: true;
   /** The Archil disk of the mount credential it carries, where it was one a park kept that the lost claim took back. */
   readonly disk?: string;
   readonly region?: string;
@@ -66,10 +69,11 @@ export function leaveComputer(entry: Left, ms: number = LEFT_MS, log: (line: str
   left.set(key, { entry, timer });
 }
 
-export type LeftMatch = { readonly provider: string; readonly kind: string; readonly folder?: MountKind; readonly region?: string | undefined };
+export type LeftMatch = { readonly provider: string; readonly kind: string; readonly folder?: MountKind; readonly view?: true; readonly region?: string | undefined };
 
 /** The computer left for the claim's run (its id, server and start), taken: only by a claim of the same runner and
- *  incarnation at a later epoch, of the same provider and kind, holding the run's folder the same way. Any other finds
+ *  incarnation at a later epoch, of the same provider and kind, holding the run's folder the same way (its view of the
+ *  workspace's disk included). Any other finds
  *  none, and the left one waits for its time (or the claim's release of the run's older computers deletes it first). */
 export function takeLeft(claim: ClaimIdentity, holder: KeptHolder | undefined, match: LeftMatch): Left | undefined {
   const key = keyOf(claim);

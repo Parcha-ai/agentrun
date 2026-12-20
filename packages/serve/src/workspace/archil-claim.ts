@@ -133,9 +133,15 @@ export const HELD_ARCHIL = new WeakMap<object, Workspace>();
 /** EXPERIMENTAL. Whether the Workspace its runner opened for a run's own process has the view of its workspace's disk
  *  (run-view.ts): decided by the runner, which holds the claim's reads, and only told to the process. */
 const HELD_VIEW = new WeakMap<object, boolean>();
+/** EXPERIMENTAL. Whether its runner found the claim's disk shared (run-view.ts sharedDiskOf): the run's process then runs
+ *  no command through Archil's serverless exec, as its runner decided. */
+const HELD_SHARED = new WeakMap<object, boolean>();
 /** The view its runner decided for the claim of a run's own process (HELD_VIEW); undefined for a runner's own claim,
  *  which decides it itself (run-view.ts runViewOf). */
 export const heldRunView = (claim: object): boolean | undefined => HELD_VIEW.get(claim);
+/** Whether its runner found the claim's disk shared, for the claim of a run's own process (HELD_SHARED); undefined for a
+ *  runner's own claim, which reads it itself (run-view.ts sharedDiskOf). */
+export const heldSharedDisk = (claim: object): boolean | undefined => HELD_SHARED.get(claim);
 
 /** archilClaim where the run is: with the runner's seal key, its own; in a run's own process, its runner's (held.ts), as
  *  a claim that holds no key, whose revoke, inherit and release its runner makes. */
@@ -165,6 +171,7 @@ export async function archilWhereHeld(options: ArchilClaimOptions): Promise<Arch
   // call would not fit the channel's frame.
   HELD_ARCHIL.set(claim, piecedWorkspace(given.workspace, given.pieces, options.signal));
   HELD_VIEW.set(claim, given.view === true);
+  HELD_SHARED.set(claim, given.shared === true || given.view === true);
   return claim;
 }
 

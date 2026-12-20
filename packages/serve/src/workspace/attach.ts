@@ -502,7 +502,10 @@ const shown = (back: MountReadBack): string => {
   if (back.kind === "sync") return `a synced folder under epoch ${back.epoch}`;
   const { exclusive, epoch } = held(back);
   const hold = exclusive === undefined ? "" : exclusive === true ? ", exclusive" : ", not exclusive";
-  return `${back.disk}:/${back.folder} in ${back.region}${hold}${epoch === undefined ? "" : ` under epoch ${String(epoch)}`}`;
+  // The view of the workspace's disk at /ws (run-view.ts) is part of what is mounted: a computer whose view differs from
+  // the claim's (one a resumed run lost, or one it gained) holds another mount, never this run's.
+  const view = (back as { view?: unknown }).view === true ? ", the whole disk read-only at /ws" : "";
+  return `${back.disk}:/${back.folder} in ${back.region}${hold}${view}${epoch === undefined ? "" : ` under epoch ${String(epoch)}`}`;
 };
 const keyOf = (back: MountReadBack): string => ("other" in back ? `other ${back.other}` : `${back.kind} ${shown(back)}`);
 

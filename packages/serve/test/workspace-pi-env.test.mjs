@@ -250,3 +250,38 @@ test("read of a folder lists at most FOLDER_ENTRIES names, and says how many mor
   assert.equal(lines.length, 1 + 200 + 1);
   assert.equal(lines.at(-1), "…and 5 more");
 });
+
+test("in a computer with the view of its workspace's disk, read opens a file under it, read-only, through the computer: text by lines, a folder by its entries, a link out of it refused; write and edit still refuse it", async () => {
+  const { readViewInComputer } = await import("../dist/workspace/pi-env.js");
+  const root = scratch();
+  const view = scratch();
+  const outside = scratch();
+  mkdirSync(join(view, "agents", "a1", "runs", "r1", "work"), { recursive: true });
+  writeFileSync(join(view, "agents", "a1", "runs", "r1", "work", "notes.txt"), "one\ntwo\nthree\n");
+  writeFileSync(join(outside, "secret.txt"), "secret");
+  symlinkSync(join(outside, "secret.txt"), join(view, "out.txt"));
+  symlinkSync(join(view, "agents", "a1", "runs", "r1", "work", "notes.txt"), join(view, "in.txt"));
+  const computer = realProcesses(fakeComputer(root), root);
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const pathEnv = { PATH: "/usr/bin:/bin" };
+  const read = readViewInComputer(readAnywhereInComputer(fileTools().find((tool) => tool.name === "read"), attached, ["/workspace"], pathEnv), attached, pathEnv, view);
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), [read, ...fileTools().filter((tool) => tool.name !== "read")]);
+  const notes = join(view, "agents", "a1", "runs", "r1", "work", "notes.txt");
+  assert.deepEqual(await call(tools, "read", { path: notes }), { text: "one\ntwo\nthree\n", isError: false });
+  assert.deepEqual(await call(tools, "read", { path: notes, offset: 2, limit: 1 }), (await call(onWorkspace(join(view, "agents", "a1", "runs", "r1", "work")), "read", { path: "notes.txt", offset: 2, limit: 1 })), "lines as pi's read gives them");
+  assert.deepEqual(await call(tools, "read", { path: join(view, "in.txt") }), { text: "one\ntwo\nthree\n", isError: false }, "a link that stays under the view");
+  const out = await call(tools, "read", { path: join(view, "out.txt") });
+  assert.equal(out.isError, true);
+  assert.match(out.text, /a link on the way to it leads out of/);
+  assert.doesNotMatch(out.text, /secret/);
+  const folder = await call(tools, "read", { path: join(view, "agents") });
+  assert.equal(folder.isError, true);
+  assert.match(folder.text, /EISDIR.*Its entries:\na1\//s);
+  assert.match((await call(tools, "read", { path: join(view, "missing.txt") })).text, /ENOENT/);
+  for (const [name, args] of [["write", { path: notes, content: "x" }], ["edit", { path: notes, edits: [{ oldText: "one", newText: "x" }] }]]) {
+    assert.deepEqual(await call(tools, name, args), { text: `${notes}: outside the workspace`, isError: true }, name);
+  }
+  assert.equal(readFileSync(notes, "utf8"), "one\ntwo\nthree\n");
+  assert.deepEqual(await call(tools, "read", { path: join(outside, "secret.txt") }), { text: `${join(outside, "secret.txt")}: outside the workspace`, isError: true }, "outside the view: read's own refusal, as before");
+});

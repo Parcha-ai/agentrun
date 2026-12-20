@@ -23,7 +23,7 @@ import {
 } from "@earendil-works/pi-durable/env";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { forModelBlocks } from "../result.js";
-import { portPath, relativePath } from "./paths.js";
+import { piToolPath, portPath, relativePath } from "./paths.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 import { type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
@@ -407,6 +407,80 @@ export function readAnywhereInComputer(read: ToolRegistration, workspace: Worksp
       if (bytes.byteLength > READ_IMAGE_MAX_BYTES) throw new Error(`${path} is an image over read's ${READ_IMAGE_MAX_BYTES} bytes: scale it down first (for example with ffmpeg in bash).`);
       // A line naming it, then the image: an answer is never an empty text, on pi or on another harness.
       return forModelBlocks([{ type: "text", text: `${path}: ${mimeType}, ${bytes.byteLength} bytes` }, { type: "image", data: Buffer.from(bytes).toString("base64"), mimeType }]);
+    },
+  };
+}
+
+/** The most of a file under the workspace's view (/ws) read hands the model's read in one go, in bytes. */
+export const READ_VIEW_MAX_BYTES = 8 * 1024 * 1024;
+/** The computer's side of a read under the view: `$1` resolved through every link first, and read only when it is still
+ *  under `$3` (the view): a link out of it is refused (7), as is anything not a readable regular file (6); a folder lists
+ *  its entries (8). At most `$2` bytes. Only reads: the view is mounted read-only, and nothing here writes. */
+const READ_VIEW_SCRIPT = [
+  'p=$(realpath -e -- "$1" 2>/dev/null) || exit 6',
+  'case "$p" in "$3"|"$3"/*) ;; *) exit 7;; esac',
+  '[ -d "$p" ] && { ls -1Ap -- "$p" | head -n 200; exit 8; }',
+  '[ -f "$p" ] && [ -r "$p" ] || exit 6',
+  'head -c "$2" -- "$p"',
+].join("\n");
+
+/** Whether `path` names the view (`root`) or something under it, as an absolute path, ".." resolved. */
+const underView = (path: string, root: string): boolean => {
+  if (typeof path !== "string" || !path.startsWith("/") || path.includes("\0")) return false;
+  const abs = posix.resolve(path);
+  return abs === root || abs.startsWith(`${root}/`);
+};
+
+/**
+ * pi's read, which in a computer that mounts the workspace's disk read-only at `root` (/ws, run-view.ts) also opens a
+ * file under it: read through the computer itself (Workspace.exec, the attached workspace's), never on this machine,
+ * through a link only when the link stays under the view, at most READ_VIEW_MAX_BYTES; pi's read then says it as it says
+ * any file (text by lines, an image as one). Writes are untouched: write and edit refuse anything outside the run's
+ * folder, /ws included, and the view's mount refuses every write whatever asks. Anything not under the view is `read`'s.
+ */
+export function readViewInComputer(read: ToolRegistration, workspace: Workspace, env: Readonly<Record<string, string>>, root: string): ToolRegistration {
+  return {
+    ...read,
+    async execute(args, api, context) {
+      const path = piToolPath(String((args as { path?: unknown } | null)?.path ?? ""));
+      if (!underView(path, root)) return read.execute(args, api, context);
+      const abs = posix.resolve(path);
+      const ran = await workspace.exec(["sh", "-c", READ_VIEW_SCRIPT, "agentrun-read-view", abs, String(READ_VIEW_MAX_BYTES + 1), root], {
+        env, timeoutMs: 60_000, maxOutput: READ_VIEW_MAX_BYTES + 1, ...(context.abortSignal ? { signal: context.abortSignal } : {}),
+      }).catch((error: unknown) => { throw new Error(`${abs} could not be read in the box: ${(error as Error)?.message ?? String(error)}`); });
+      if (ran.code === 7) throw new Error(`${abs}: refused: a link on the way to it leads out of ${root}, and read follows a link under ${root} only there`);
+      if (ran.code === 8) throw new Error(`EISDIR: illegal operation on a directory, read '${abs}'. It is a folder; read opens a file in it by its path. Its entries:\n${Buffer.from(ran.stdout).toString("utf8").trimEnd()}`);
+      if (ran.code !== 0) throw new Error(`ENOENT: no such file or directory, open '${abs}' (under ${root}, the workspace's disk, read-only)`);
+      const bytes = ran.stdout;
+      if (bytes.byteLength > READ_VIEW_MAX_BYTES) throw new Error(`${abs} is over read's ${READ_VIEW_MAX_BYTES} bytes under ${root}: read part of it with bash (head, tail or sed -n).`);
+      const info: FileInfo = { name: posix.basename(abs), path: abs, kind: "file", size: bytes.byteLength, mtimeMs: 0 };
+      const at = (offset: number, length: number) => bytes.subarray(Math.min(offset, bytes.length), Math.min(offset + length, bytes.length));
+      const reader: BinaryReader = {
+        info: async () => ok(info),
+        read: async (offset, length) => ok(at(offset, length)),
+        scanLines: async ({ startLine, endLine }) => {
+          const scanner = new LineScanner(startLine, endLine);
+          scanner.push(bytes);
+          return ok(scanner.finish());
+        },
+        close: async () => undefined,
+      };
+      const refused = (name: string) => async (): Promise<Result<never, FileError>> => err(new FileError("permission_denied", `${name}: ${root} is read-only`, abs));
+      // The one file, as pi's read asks for it: its path as given (already absolute), there, and its bytes.
+      const viewEnv = new Proxy({} as ExecutionEnv, {
+        get: (_target, key) => {
+          if (key === "absolutePath") return async () => ok(abs);
+          if (key === "exists") return async () => ok(true);
+          if (key === "fileInfo") return async () => ok(info);
+          if (key === "openBinaryReader") return async () => ok(reader);
+          if (key === "readBinaryFile") return async () => ok(bytes);
+          if (key === "readTextFile") return async () => ok(Buffer.from(bytes).toString("utf8"));
+          if (key === "cwd") return root;
+          if (key === "id") return "workspace-view";
+          return refused(String(key));
+        },
+      });
+      return read.execute(args, Object.create(api as object, { env: { value: viewEnv } }) as typeof api, context);
     },
   };
 }

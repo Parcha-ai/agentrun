@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agentDiskKey, workspaceDiskKey } from "../dist/archil-settings.js";
 import { openRunWorkspace, runKey } from "../dist/workspace/index.js";
-import { RUN_VIEW, runViewLine, runViewOf, viewMounted, withViewLine } from "../dist/workspace/run-view.js";
+import { noExecOf, RUN_VIEW, runViewLine, runViewOf, sharedDiskOf, viewMounted, viewSession, withViewLine } from "../dist/workspace/run-view.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 
 const DISK = "dsk-00000000000fa4e0";
@@ -88,4 +88,38 @@ test("what the run is told: where /ws is when its computer mounts the folder; th
   assert.match(runViewLine(true), /readable at \/ws, read-only: every run's folder is \/ws\/agents\/<agent>\/runs\/<run>\/work/);
   assert.match(runViewLine(true), /Nothing under \/ws can be written/);
   assert.match(withViewLine(line, true, false), /not mounted at \/ws in this run/);
+});
+
+test("runViewOf: two workspaces' rows naming the same disk give no view to either (whose disk it is can't be told)", async () => {
+  const both = { ...ownDisk, [workspaceDiskKey("team:other")]: { diskId: DISK, region: "aws-us-east-1" } };
+  assert.equal(await viewOf(storeOf(both)), false);
+  assert.equal(await viewOf(storeOf(both, { runWs: "team:other", agentWs: "team:other" })), false);
+  assert.equal(await viewOf(storeOf({ ...ownDisk, [workspaceDiskKey(null)]: { diskId: DISK } })), false, "a workspace's and the no-workspace row");
+});
+
+test("sharedDiskOf and noExecOf: a run on a workspace's own disk (pinned, or named by its start) runs no command through Archil's serverless exec, whose raw output a view could read; elsewhere as before", async () => {
+  assert.equal(await sharedDiskOf(storeOf({}), claim("workspace")), true, "pinned as a workspace's");
+  assert.equal(await sharedDiskOf(storeOf(ownDisk), claim("launch")), true, "a disk the start named that is a workspace's own");
+  assert.equal(await sharedDiskOf(storeOf(ownDisk), claim("agent", OTHER)), false, "an agent's own disk");
+  assert.equal(await sharedDiskOf(storeOf(ownDisk), undefined), false, "Mode 1");
+  assert.equal(await sharedDiskOf(storeOf(ownDisk, { broken: true }), claim("launch")), true, "a read that fails counts as shared");
+  assert.equal(noExecOf(undefined, true, "aws-us-east-1"), "aws-us-east-1", "shared: no serverless exec");
+  assert.equal(noExecOf(undefined, false, "aws-us-east-1"), undefined, "not shared: exec as before");
+  assert.equal(noExecOf("gcp-us-central1", false, "gcp-us-central1"), "gcp-us-central1", "a region with none stays so");
+});
+
+test("viewSession: on a shared disk each claim sends its own system prompt and one digest of what it says of /ws, so a change of view starts a thread that keeps its first instructions again; off it, nothing", async () => {
+  assert.deepEqual(viewSession(false, false, false), { digests: [] });
+  const mounted = viewSession(true, true, true);
+  const absent = viewSession(true, true, false);
+  const none = viewSession(true, false, false);
+  for (const one of [mounted, absent, none]) {
+    assert.equal(one.systemEachClaim, true);
+    assert.equal(one.digests.length, 1);
+  }
+  assert.equal(new Set([mounted.digests[0], absent.digests[0], none.digests[0]]).size, 3, "each state its own digest");
+  const { withdrawnSince } = await import("@parcha/agentrun-kernel");
+  assert.equal(withdrawnSince(mounted.digests, none.digests), true, "a thread told of /ws, resumed by a claim without it: started again");
+  assert.equal(withdrawnSince(none.digests, mounted.digests), true, "and the other way");
+  assert.equal(withdrawnSince(mounted.digests, mounted.digests), false, "the same view: the thread goes on");
 });
