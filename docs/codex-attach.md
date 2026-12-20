@@ -67,7 +67,9 @@ app-server.
   makes the front's listening socket itself and hands it down, so the address in the hand-over is the runner's. The
   front answers the session's account, MCP status and skills itself, cuts `initialize` and `config/read` to what a
   client may know, sends only thread, turn, item, model and error notifications, and passes everything through the
-  run's redactor.
+  run's redactor. Its `config/read` answer says the folder the client asks about is trusted, so the TUI opens on its
+  composer, not on a folder-trust dialog whose "Trust" would write the session's config (`config/batchWrite`, which no
+  client may send). The run's own config still keeps its folder untrusted.
 - **The attach route.** `GET /v2/runs/{run_id}/attach/codex` takes a regular Codex-harness run (no `pane`, the harness
   `codex`), with the checks of a message to the run: the caller's workspace, on an open-egress run a token that may
   send it messages, and a harness the server offers. A run on another harness, or one that ended, gets the same refusal
