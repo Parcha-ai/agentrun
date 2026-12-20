@@ -313,6 +313,10 @@ test("the TUI's header: a system/init of the shim's own on its first stream, wit
   const freshText = await streamOf(fresh.call);
   await until(() => inits(freshText()).length === 1);
   assert.equal(inits(freshText())[0].model, undefined, "no reply yet: no model of this machine's in its place");
+  // A model name that is no name (an escape sequence for the terminal's title) never reaches the header.
+  hub.send({ message: { type: "assistant", uuid: "u-odd", message: { id: "msg_odd", role: "assistant", model: "\u001b]0;title\u0007", content: [{ type: "text", text: "odd" }] } } });
+  await until(() => freshText().includes("u-odd"));
+  assert.equal(inits(freshText()).length, 1, "no header made from it");
   hub.send({ message: { type: "assistant", uuid: "u-first", message: { id: "msg_first", role: "assistant", model: "claude-sonnet-5-5", content: [{ type: "text", text: "hi" }] } } });
   await until(() => inits(freshText()).length === 2);
   assert.equal(inits(freshText())[1].model, "claude-sonnet-5-5");
@@ -510,5 +514,5 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.deepEqual(users, ["hello from the tui", "please refuse this one", "another turn"]);
   assert.ok(out.got.some((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt"), "Esc sent an interrupt");
   assert.deepEqual(readdirSync(home, { recursive: true }), [], "the TUI wrote to its HOME");
-  assert.deepEqual(readdirSync(tmp).filter((name) => !name.startsWith("agentrun-claude-")), [], "the TUI kept temporary files outside its launch folder");
+  assert.deepEqual(readdirSync(tmp), [], "nothing left in its temp folder: the TUI's files were in its launch folder, removed once it had exited");
 });

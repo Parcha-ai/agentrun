@@ -42,6 +42,8 @@ export const NATIVE_TOOLS = {
   web_search: ["WebSearch"],
 };
 const HOST_TOOL = /^mcp__hands__(.+)$/;
+/** A model name the TUI's header may show: a run's message names it, so nothing else (no escape or control byte). */
+const MODEL_NAME = /^[\w.:@/-]{1,100}$/;
 
 /** Variables that quiet the TUI (no update, report, survey or install prompt), each checked with `--cloud`. Two are left
  *  out: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and DISABLE_TELEMETRY each stop the feature-flag read, and without it
@@ -241,7 +243,7 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
       uuids.add(message.uuid);
     }
     const shown = shownAs(message, tools);
-    if (shown.type === "assistant" && typeof shown.message?.model === "string") {
+    if (shown.type === "assistant" && typeof shown.message?.model === "string" && MODEL_NAME.test(shown.message.model)) {
       model = shown.message.model;
       if (header && !header.model) init();
     }

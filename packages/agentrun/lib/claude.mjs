@@ -14,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
-import { endedFirst, keptTerminal, textMessages } from "./codex.mjs";
+import { childSignals, endedFirst, keptTerminal, signalled, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, attachPath, attachRefusal, call, cancelUnattached, endOf, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
@@ -170,8 +170,8 @@ export const CLAUDE = {
     // The terminal as the TUI found it, put back when a signal ends the TUI.
     const terminal = keptTerminal(io.stdout);
     const tui = spawn(program, launch.args, { stdio: "inherit", cwd: launch.cwd, env: launch.env });
-    const ignore = () => {};
-    process.on("SIGINT", ignore);
+    // Ctrl-C is the TUI's; a SIGTERM or SIGHUP is passed on to it, and its folder is removed once it has exited.
+    const signals = childSignals(tui);
     // Why the TUI was closed here: the run's end (`{ status }`, from a read), or the socket's final close (closedWords).
     let ended;
     let closed;
@@ -190,9 +190,14 @@ export const CLAUDE = {
     });
     exited = true;
     clearInterval(watch);
-    process.off("SIGINT", ignore);
+    signals.off();
     shim.close();
     launch.cleanup();
+    // Stopped by a signal passed on: nothing more said. A hung-up terminal (SIGHUP) takes nothing at all.
+    if (signals.by) {
+      if (signal && signals.by !== "SIGHUP") terminal?.restore();
+      return signalled(signals.by);
+    }
     if (signal) terminal?.restore();
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand(say, values, runId, agent);

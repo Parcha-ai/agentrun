@@ -6,7 +6,7 @@
 // read for its version.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, constants, createWriteStream, mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -29,6 +29,28 @@ const runnable = (file) => {
   }
 };
 
+/** Whether `file`, and each folder from `top` down to it, is this user's alone: owned by this user, no link, and no one
+ *  else may write it. A cached program was checked when it was fetched, so it is run only while nothing else could have
+ *  changed it since. */
+function ownedFrom(top, file) {
+  const chain = [file];
+  for (let path = file; path !== top; ) {
+    const up = dirname(path);
+    if (up === path) return false;
+    chain.push((path = up));
+  }
+  const uid = process.getuid?.();
+  try {
+    for (const path of chain) {
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink() || (uid !== undefined && stat.uid !== uid) || (stat.mode & 0o022) !== 0) return false;
+    }
+  } catch {
+    return false;
+  }
+  return runnable(file);
+}
+
 /** The first `name` this user may run in PATH's folders, in order, or undefined. A relative or empty entry means the
  *  working folder, which a checkout fills (a pane command runs in one), so it is never searched. */
 export function onPath(name, env) {
@@ -40,16 +62,22 @@ export function onPath(name, env) {
   return undefined;
 }
 
+/** What a program's `--version` run gets of the env: where programs are found, and the person's locale and folders.
+ *  Never a token, a key or a runtime option, this CLI's or the person's: the program may not be the one run after. */
+const VERSION_ENV = /^(PATH|HOME|USER|LOGNAME|SHELL|TERM|TMPDIR|LANG|LC_[A-Z]+|XDG_[A-Z_]+)$/;
+const versionEnv = (env) => Object.fromEntries(Object.entries(env).filter(([key]) => VERSION_ENV.test(key)));
+
 /** The version `--version` of the program at `file` says, its first (`codex-cli 0.172.0`, `2.1.286 (Claude Code)`), or
  *  undefined when it says none. */
 export function versionOf(file, env) {
-  const said = spawnSync(file, ["--version"], { env, encoding: "utf8", timeout: VERSION_MS, stdio: ["ignore", "pipe", "ignore"] });
+  const said = spawnSync(file, ["--version"], { env: versionEnv(env), encoding: "utf8", timeout: VERSION_MS, stdio: ["ignore", "pipe", "ignore"] });
   if (said.error || said.status !== 0) return undefined;
   return /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(String(said.stdout).trim())?.[1];
 }
 
-/** This user's cache for AgentRun, as the pane commands keep their TUI's folders there. */
-export const cacheOf = (env) => join(env.XDG_CACHE_HOME || join(homedir(), ".cache"), "agentrun");
+/** This user's cache for AgentRun, as the pane commands keep their TUI's folders there. A relative XDG_CACHE_HOME is
+ *  passed over, as the XDG spec says: it would name a folder under wherever the command was run. */
+export const cacheOf = (env) => join(env.XDG_CACHE_HOME && isAbsolute(env.XDG_CACHE_HOME) ? env.XDG_CACHE_HOME : join(homedir(), ".cache"), "agentrun");
 
 /** The npm registry a package is read from: npm's own setting when npm set it (npx does), else npm's default. */
 const registryOf = (env) => (env.npm_config_registry || "https://registry.npmjs.org").replace(/\/+$/, "");
@@ -60,8 +88,9 @@ const registryOf = (env) => (env.npm_config_registry || "https://registry.npmjs.
  *  so a folder in place is a checked one. `label` names it in what is said ("Codex 0.172.0"), `say` leads the line said
  *  as it is fetched, `size` how big it is. Throws PinError when the download fails or the package is not the pinned one. */
 export async function pinnedPackage({ env, io, say, label, platform, path, dir, inside, pin, size, get = fetch }) {
-  if (runnable(join(dir, inside))) return join(dir, inside);
   const root = dirname(dir);
+  if (ownedFrom(root, join(dir, inside))) return join(dir, inside);
+  if (existsSync(dir)) throw new PinError(`${dir} holds no ${label} this user alone could have changed since it was checked: remove that folder, and the pinned one is fetched again`);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const work = mkdtempSync(join(root, `.${basename(dir)}-`));
   try {
@@ -87,11 +116,17 @@ export async function pinnedPackage({ env, io, say, label, platform, path, dir, 
     rmSync(tarball, { force: true });
     if (unpacked.error || unpacked.status !== 0) throw new PinError(`the pinned ${label} package was not unpacked: ${unpacked.error?.code ?? String(unpacked.stderr).trim().slice(-200)}`);
     if (!runnable(join(work, inside))) throw new PinError(`the pinned ${label} package holds no ${inside}`);
+    // Nothing of it anyone else may write, whatever modes the archive and the umask gave: ownedFrom holds the cache to it.
+    for (const entry of readdirSync(work, { recursive: true, withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const path = join(entry.parentPath ?? entry.path, entry.name);
+      chmodSync(path, statSync(path).mode & 0o7755);
+    }
     try {
       renameSync(work, dir);
     } catch (error) {
       // Another command put it in place first: that one is checked too.
-      if (!runnable(join(dir, inside))) throw new PinError(`the pinned ${label} could not be put in ${dir}: ${error.code ?? error.message}`);
+      if (!ownedFrom(root, join(dir, inside))) throw new PinError(`the pinned ${label} could not be put in ${dir}: ${error.code ?? error.message}`);
     }
     return join(dir, inside);
   } finally {
@@ -106,17 +141,24 @@ export async function pinnedPackage({ env, io, say, label, platform, path, dir, 
  *  `version` ("the session"). */
 export async function programToRun({ given, env, io, name, variable, version, peer, platform, cached, pinned }) {
   const say = `agentrun ${name}`;
-  // A path given relative is read from where the command was run: the TUI runs in a folder of its own. A bare name is
-  // left for PATH.
+  // A path given relative is read from where the command was run: the TUI runs in a folder of its own.
   const named = (path) => (!isAbsolute(path) && /[\\/]/.test(path) ? resolve(path) : path);
-  if (given !== undefined) return named(given);
-  if (env[variable]) return named(env[variable]);
+  // One that cannot run is said now, before any run is started for it. A bare name is found on PATH as a shell would
+  // (Windows, which finds a program by its extension, finds it as it was).
+  const checked = (path, from) => {
+    if (platform.startsWith("win32-")) return named(path);
+    const file = /[\\/]/.test(path) ? named(path) : onPath(path, env);
+    if (file === undefined || !runnable(file)) throw new PinError(`${from} ${path}: no program there this user may run`);
+    return file;
+  };
+  if (given !== undefined) return checked(given, `--${name}`);
+  if (env[variable]) return checked(env[variable], variable);
   // Windows has no pinned package and no execute bit to find one by: its program is found as it was.
   if (platform.startsWith("win32-")) return name;
   // The pinned one already in the cache (checked when it was fetched) runs first: found by a stat, where the one on PATH
   // costs a `--version` run before anything starts (an npm shim's Node, a launcher's), and the TUI's own start pays its
   // shim again. Measured through a launcher and npm's shim: about 1 s each.
-  if (cached && runnable(cached)) return cached;
+  if (cached && ownedFrom(join(cacheOf(env), name), cached)) return cached;
   const own = onPath(name, env);
   const said = own ? versionOf(own, env) : undefined;
   if (own && said === version) return own;

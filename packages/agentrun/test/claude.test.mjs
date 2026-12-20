@@ -3,35 +3,44 @@
 // server (the agent's read, the run's create, read and cancel, and the attach route's WebSocket). Then the pin: the
 // platform package fetched from a stand-in registry and checked, the cache, the PATH rule, and the harness's own pin.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { constants as osConstants, homedir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { attachOf, CLAUDE_INTEGRITY, CLAUDE_SDK_VERSION, CLAUDE_VERSION, claudeToRun, pinnedClaude } from "../lib/claude.mjs";
-import { PinError } from "../lib/pin.mjs";
+import { PinError, cacheOf } from "../lib/pin.mjs";
 import { cli, refusedPort, scratch } from "./support.mjs";
 
 const TOKEN = "cli-test-token-0123456789";
+const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
+const until = async (check, ms = 30_000) => {
+  for (const end = Date.now() + ms; !check(); await sleep(50)) if (Date.now() > end) throw new Error("timed out");
+};
 const quiet = { stderr: { write: () => true } };
 
-/** A claude that says its version, or writes what it was launched with (SAW), writes in its temp folder as the TUI does
- *  ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS, and on SIGTERM writes there again a moment before it exits. */
+/** A claude that says its version (2.1.286, or what a `<itself>.version` file says) and writes, beside itself, the names
+ *  of the env it was given for that (`<itself>.ran`); or writes what
+ *  it was launched with (SAW), writes in its temp folder as the TUI does ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS, and
+ *  on SIGTERM or SIGHUP writes there again a moment before it exits. */
 const FAKE_CLAUDE = `#!/usr/bin/env node
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  if (process.env.RAN) writeFileSync(process.env.RAN, "ran");
-  console.log((process.env.FAKE_CLAUDE_VERSION || "2.1.286") + " (Claude Code)");
+  writeFileSync(process.argv[1] + ".ran", JSON.stringify(Object.keys(process.env)));
+  const other = process.argv[1] + ".version";
+  console.log((existsSync(other) ? readFileSync(other, "utf8") : "2.1.286") + " (Claude Code)");
   process.exit(0);
 }
 mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true });
 writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/telemetry", "x");
-writeFileSync(process.env.SAW, JSON.stringify({ args, self: process.argv[1], cwd: process.cwd(), env: process.env }));
-process.on("SIGTERM", () => setTimeout(() => (mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true }), writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/at-exit", "x"), process.exit(0)), 300));
+writeFileSync(process.env.SAW, JSON.stringify({ args, self: process.argv[1], cwd: process.cwd(), env: process.env, pid: process.pid }));
+for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => setTimeout(() => (mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true }), writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/at-exit", "x"), process.exit(0)), 300));
 setTimeout(() => process.exit(0), Number(process.env.FAKE_STAY_MS || 0));
 `;
 
@@ -135,7 +144,15 @@ test("agentrun claude refuses flags before any request, and an agent on another 
     const refused = await run(args);
     assert.equal(refused.code, 2, `${args.join(" ")}: ${refused.err}`);
   }
-  assert.deepEqual(seen.requests, [], "a refused flag asks nothing");
+  // A Claude Code that cannot run is said before any request: no run is started for it.
+  const nowhere = await cli(env, ["claude", "--agent", "plain", "--base-url", base, "--claude", join(dir, "no-claude")], { cwd: dir });
+  assert.equal(nowhere.code, 1, nowhere.err);
+  assert.match(nowhere.err, /agentrun claude: --claude \S+no-claude: no program there this user may run/);
+  writeFileSync(join(dir, "not-runnable"), "#!/bin/sh\n");
+  const stuck = await cli({ ...env, CLAUDE_BIN: join(dir, "not-runnable") }, ["claude", "--agent", "plain", "--base-url", base], { cwd: dir });
+  assert.equal(stuck.code, 1, stuck.err);
+  assert.match(stuck.err, /agentrun claude: CLAUDE_BIN \S+not-runnable: no program there this user may run/);
+  assert.deepEqual(seen.requests, [], "a refused flag, or a Claude Code that cannot run, asks nothing");
   const other = await run(["--agent", "coder"]);
   assert.equal(other.code, 2, other.err);
   assert.match(other.err, /agentrun claude: agent coder runs the codex harness, and a Claude Code TUI attaches only to a run on the claude-agent harness, so no run was started\. Name an agent on the claude-agent harness with --agent AGENT_ID\./);
@@ -207,8 +224,9 @@ async function registry(t, bytes) {
   t.after(() => server.close());
   return { asked, url: `http://127.0.0.1:${server.address().port}` };
 }
-function packageOf(dir) {
+function packageOf(dir, mode = 0o755) {
   mkdirSync(join(dir, "pkg", "package"), { recursive: true });
+  chmodSync(join(dir, "pkg", "package"), mode);
   fakeClaude(join(dir, "pkg", "package"));
   execFileSync("tar", ["-czf", join(dir, "claude.tgz"), "-C", join(dir, "pkg"), "package"]);
   const bytes = readFileSync(join(dir, "claude.tgz"));
@@ -217,9 +235,13 @@ function packageOf(dir) {
 
 test("the pinned Claude Code: fetched once from the SDK's platform package, held to its integrity before it is unpacked, and run from the cache after; another package is refused and nothing of it kept", async (t) => {
   const { dir, env } = scratch("claude-pin");
-  const made = packageOf(dir);
+  // A package whose folder others may write, unpacked under a umask that keeps that (002, a common one): it is made this
+  // user's alone, so the cache is run from after.
+  const made = packageOf(dir, 0o775);
   const { asked, url } = await registry(t, made.bytes);
   const pinEnv = { ...env, npm_config_registry: url };
+  const umask = process.umask(0o002);
+  t.after(() => process.umask(umask));
   const first = await pinnedClaude({ env: pinEnv, io: quiet, platform: "linux-x64", integrity: { "linux-x64": made.integrity } });
   assert.equal(first, join(dir, ".cache", "agentrun", "claude", `${CLAUDE_VERSION}-linux-x64`, "package", "claude"));
   assert.match(execFileSync(first, ["--version"], { encoding: "utf8" }), /^2\.1\.286 \(Claude Code\)/);
@@ -240,23 +262,37 @@ test("the Claude Code to run: --claude, then CLAUDE_BIN, then the cached pinned 
   mkdirSync(bin);
   const own = fakeClaude(bin);
   const { asked, url } = await registry(t, "not the pinned package");
-  const ran = join(dir, "ran");
-  const env = { ...base0, PATH: `${bin}:${base0.PATH}`, npm_config_registry: url, RAN: ran };
+  const ran = `${own}.ran`;
+  const env = { ...base0, PATH: `${bin}:${base0.PATH}`, npm_config_registry: url, AGENTRUN_API_KEY: TOKEN, ANTHROPIC_API_KEY: "fake", NODE_OPTIONS: "--require /x.js" };
   const said = [];
   const io = { stderr: { write: (text) => said.push(text) } };
-  assert.equal(await claudeToRun({ given: "/opt/claude", env, io, platform: "linux-x64" }), "/opt/claude");
-  assert.equal(await claudeToRun({ env: { ...env, CLAUDE_BIN: "/opt/own" }, io, platform: "linux-x64" }), "/opt/own");
+  const given = fakeClaude(dir, "given-claude");
+  assert.equal(await claudeToRun({ given, env, io, platform: "linux-x64" }), given);
+  assert.equal(await claudeToRun({ env: { ...env, CLAUDE_BIN: given }, io, platform: "linux-x64" }), given);
+  assert.equal(await claudeToRun({ given: "claude", env, io, platform: "linux-x64" }), own, "a bare name found on PATH");
+  await assert.rejects(claudeToRun({ given: "/opt/claude", env, io, platform: "linux-x64" }), (error) => error instanceof PinError && /--claude \/opt\/claude: no program there this user may run/.test(error.message));
+  await assert.rejects(claudeToRun({ env: { ...env, CLAUDE_BIN: "/opt/own" }, io, platform: "linux-x64" }), /CLAUDE_BIN \/opt\/own: no program there this user may run/);
   assert.equal(await claudeToRun({ env, io, platform: "linux-x64" }), own, "the pinned version on PATH, run by its path");
+  const versionRun = JSON.parse(readFileSync(ran, "utf8"));
+  for (const key of ["AGENTRUN_API_KEY", "ANTHROPIC_API_KEY", "NODE_OPTIONS", "npm_config_registry"]) assert.ok(!versionRun.includes(key), `${key} reached the --version run`);
+  assert.ok(versionRun.includes("PATH") && versionRun.includes("HOME"));
   assert.deepEqual(asked, []);
-  await assert.rejects(claudeToRun({ env: { ...env, FAKE_CLAUDE_VERSION: "2.1.337" }, io, platform: "linux-x64" }), /is not the pinned one/);
+  writeFileSync(`${own}.version`, "2.1.337");
+  await assert.rejects(claudeToRun({ env, io, platform: "linux-x64" }), /is not the pinned one/);
+  rmSync(`${own}.version`);
   assert.match(said.join(""), /agentrun claude: your claude is 2\.1\.337 and the run's harness runs 2\.1\.286: running the pinned one \(yours is left as it is\)/);
   assert.equal(asked.length, 1);
   const cached = join(dir, ".cache", "agentrun", "claude", `${CLAUDE_VERSION}-linux-x64`, "package");
-  mkdirSync(cached, { recursive: true });
+  mkdirSync(cached, { recursive: true, mode: 0o700 });
   fakeClaude(cached);
-  writeFileSync(ran, "");
+  rmSync(ran);
   assert.equal(await claudeToRun({ env, io, platform: "linux-x64" }), join(cached, "claude"));
-  assert.equal(readFileSync(ran, "utf8"), "", "the claude on PATH never run, not even for its version");
+  assert.equal(existsSync(ran), false, "the claude on PATH never run, not even for its version");
+  // A cached one someone else could have changed since it was checked is never run, nor taken as the pinned one.
+  chmodSync(join(cached, ".."), 0o770);
+  assert.equal(await claudeToRun({ env, io, platform: "linux-x64" }), own, "the one on PATH at the pinned version instead");
+  await assert.rejects(pinnedClaude({ env, io: quiet, platform: "linux-x64" }), (error) => error instanceof PinError && /holds no Claude Code 2\.1\.286 this user alone could have changed since it was checked: remove that folder/.test(error.message));
+  assert.equal(cacheOf({ XDG_CACHE_HOME: "relative/cache" }), join(homedir(), ".cache", "agentrun"), "a relative XDG_CACHE_HOME passed over");
 });
 
 test("the laptop's pinned Claude Code is the harness's: its SDK and CLI versions, and each platform package's integrity as the lockfile holds it", async () => {
@@ -267,4 +303,48 @@ test("the laptop's pinned Claude Code is the harness's: its SDK and CLI versions
     const locked = new RegExp(`'@anthropic-ai/claude-agent-sdk-${platform}@${CLAUDE_SDK_VERSION.replace(/\./g, "\\.")}':\\n\\s+resolution: \\{integrity: (sha512-[^}]+)\\}`).exec(lock)?.[1];
     assert.equal(pin, locked, platform);
   }
+});
+
+test("a SIGTERM or SIGHUP, to the CLI alone or to its group, is passed on to the TUI, and the launch folder goes once the TUI has exited; Ctrl-C (SIGINT to the group) is the TUI's own", { timeout: 120_000 }, async (t) => {
+  const { base } = await standIn(t);
+  for (const [signal, group] of [["SIGTERM", false], ["SIGHUP", false], ["SIGTERM", true], ["SIGHUP", true], ["SIGINT", true]]) {
+    const what = `${signal} to the ${group ? "group" : "CLI"}`;
+    const { dir, claude, env } = setUp(`claude-signal-${signal}-${group ? "group" : "cli"}`);
+    // A group of its own, as a terminal gives a foreground job, so a signal to the group reaches the CLI and its TUI only.
+    const child = spawn(process.execPath, [BIN, "claude", "--agent", "coder", "--base-url", base, "--claude", claude], { env: { ...env, FAKE_STAY_MS: "60000" }, cwd: dir, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    t.after(() => child.kill("SIGKILL"));
+    let err = "";
+    child.stderr.on("data", (chunk) => (err += chunk));
+    const closed = once(child, "close");
+    await until(() => existsSync(join(dir, "saw.json")));
+    const { pid } = JSON.parse(readFileSync(join(dir, "saw.json"), "utf8"));
+    if (group) process.kill(-child.pid, signal);
+    else child.kill(signal);
+    const [code, by] = await closed;
+    assert.equal(by, null, `${what}: the CLI outlived it`);
+    assert.equal(code, signal === "SIGINT" ? 1 : 128 + osConstants.signals[signal], `${what}: ${err}`);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, `${what}: the TUI is gone`);
+    assert.deepEqual(readdirSync(join(dir, "tmp")), [], `${what}: the launch folder removed, after the TUI's last write in it`);
+  }
+});
+
+test("a pinned package's archive with a member outside its folder (`..`, or an absolute path) writes nothing outside it", async (t) => {
+  const { dir, env } = scratch("claude-pin-outside");
+  const src = join(dir, "src", "a");
+  mkdirSync(join(src, "package"), { recursive: true, mode: 0o755 });
+  fakeClaude(join(src, "package"));
+  mkdirSync(join(dir, "outside"));
+  const absolute = join(dir, "outside", "absolute");
+  writeFileSync(absolute, "x");
+  writeFileSync(join(dir, "outside", "dotdot"), "x");
+  // -P keeps both names as they are: `../../outside/dotdot` (under src/a, it names dir/outside/dotdot) and the absolute one.
+  execFileSync("tar", ["-czPf", join(dir, "odd.tgz"), "-C", src, "package", "../../outside/dotdot", absolute]);
+  rmSync(join(dir, "outside"), { recursive: true });
+  const bytes = readFileSync(join(dir, "odd.tgz"));
+  const { url } = await registry(t, bytes);
+  const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+  await pinnedClaude({ env: { ...env, npm_config_registry: url }, io: quiet, platform: "linux-x64", integrity: { "linux-x64": integrity } }).catch((error) => assert.ok(error instanceof PinError, String(error)));
+  assert.equal(existsSync(join(dir, "outside")), false, "nothing at the absolute path");
+  // Unpacked in <cache>/agentrun/claude/<a folder of its own>: `../../outside` from there.
+  assert.equal(existsSync(join(dir, ".cache", "agentrun", "outside")), false, "nothing above the folder it was unpacked in");
 });

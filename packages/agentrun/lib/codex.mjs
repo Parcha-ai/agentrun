@@ -21,7 +21,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { homedir } from "node:os";
+import { constants as osConstants, homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
@@ -186,6 +186,31 @@ export function keptTerminal(out, stdin = process.stdin, run = spawnSync) {
     },
   };
 }
+
+/** How long a TUI has to end after a SIGTERM or SIGHUP passed on to it, before a SIGKILL. */
+const KILL_MS = 5_000;
+
+/** While `child`, a TUI on this terminal, runs. Ctrl-C is its own: the terminal sends SIGINT to the whole group, and this
+ *  process waits. A SIGTERM or SIGHUP to this process, or to its group (a closed terminal, a dropped connection), is
+ *  passed on to the TUI, with a SIGKILL after `killMs`, so this process outlives it and removes its folder once it has
+ *  exited. `off()` once it has; `by`, the first signal passed on, if any. */
+export function childSignals(child, killMs = KILL_MS) {
+  const ignore = () => {};
+  const signals = { by: undefined };
+  const pass = (signal) => {
+    signals.by ??= signal;
+    child.kill(signal);
+    setTimeout(() => child.kill("SIGKILL"), killMs).unref();
+  };
+  process.on("SIGINT", ignore);
+  process.on("SIGTERM", pass);
+  process.on("SIGHUP", pass);
+  signals.off = () => (process.off("SIGINT", ignore), process.off("SIGTERM", pass), process.off("SIGHUP", pass));
+  return signals;
+}
+
+/** A command's exit status when a signal passed on to its TUI ended it: 128 and the signal's number, as a shell's. */
+export const signalled = (signal) => 128 + (osConstants.signals[signal] ?? 0);
 
 /** How long the CLI reads a run the server closed the session of for its end, for its status's words alone. */
 const END_READ_MS = 2_000;
@@ -445,8 +470,7 @@ export const CODEX = {
     // The terminal as Codex found it, put back when a signal ends Codex (it puts back nothing itself).
     const terminal = keptTerminal(io.stdout);
     const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(comeBack(args))], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
-    const ignore = () => {};
-    process.on("SIGINT", ignore);
+    const signals = childSignals(codex);
     end = (status) => {
       if (ended) return;
       ended = { status };
@@ -466,9 +490,14 @@ export const CODEX = {
       codex.once("exit", (exit, by) => resolve({ code: exit ?? 1, signal: by }));
     });
     clearInterval(watch);
-    process.off("SIGINT", ignore);
+    signals.off();
     server.close();
     rmSync(dir, { recursive: true, force: true });
+    // Stopped by a signal passed on: nothing more said. A hung-up terminal (SIGHUP) takes nothing at all.
+    if (signals.by) {
+      if (signal && signals.by !== "SIGHUP") terminal?.restore();
+      return signalled(signals.by);
+    }
     if (signal) terminal?.restore();
     if (refusedWith !== undefined) {
       if (refusedUnattached) await ownRun?.();

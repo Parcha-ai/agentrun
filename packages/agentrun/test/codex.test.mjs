@@ -1445,7 +1445,7 @@ test("the pinned Codex already in the cache runs before the codex on PATH, whose
   const ran = join(dir, "own-ran");
   writeFileSync(join(bin, "codex"), readFileSync(join(bin, "codex"), "utf8").replace("const args = process.argv.slice(2);", `const args = process.argv.slice(2);\nwriteFileSync(${JSON.stringify(ran)}, "ran");`));
   const pinned = join(dir, ".cache", "agentrun", "codex", CODEX_VERSION, "package", "vendor", CODEX_TRIPLES[platform], "bin");
-  mkdirSync(pinned, { recursive: true });
+  mkdirSync(pinned, { recursive: true, mode: 0o755 });
   writeFileSync(join(pinned, "codex"), FAKE_CODEX);
   chmodSync(join(pinned, "codex"), 0o755);
   const { asked, url } = await fakeRegistry(t, "nothing");
@@ -1481,7 +1481,7 @@ test("a codex of another version: the pinned one runs from the cache; a package 
 
   // In the cache already (as a checked fetch leaves it): run from there, the registry asked nothing.
   const pinned = join(dir, ".cache", "agentrun", "codex", CODEX_VERSION, "package", "vendor", CODEX_TRIPLES[platform], "bin");
-  mkdirSync(pinned, { recursive: true });
+  mkdirSync(pinned, { recursive: true, mode: 0o755 });
   writeFileSync(join(pinned, "codex"), FAKE_CODEX);
   chmodSync(join(pinned, "codex"), 0o755);
   const ran = await cli(env, ["codex", "--agent", "coder", "--base-url", base], { cwd: dir });
