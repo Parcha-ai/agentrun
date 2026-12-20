@@ -9,6 +9,7 @@ import { RUN_PATHS } from "../learning-cost.js";
 import { changeWorkflow, correctionsView, correctionsWrite, sendText, textBody } from "../learning-routes.js";
 import { holdsReservedKey, RESERVED_SEGMENT } from "../learning-setting.js";
 import { purgedRun } from "../purged-workflow.js";
+import { readLaunchBody } from "../run-launch.js";
 import type { Lister } from "../run-listing.js";
 import type { KeptEnd } from "../runner/feedback-round.js";
 import { REDACTED } from "../secret-cut.js";
@@ -19,7 +20,7 @@ type DraftTools = NonNullable<Parameters<typeof changeWorkflow>[3]["draftTools"]
 type FileChange = "retireLearningFile" | "approveLearningFile" | "restoreLearningFile";
 
 interface LearningWriteDeps {
-  readonly store: Pick<Store, "learning"> & { readonly runs: Pick<Store["runs"], "get"> };
+  readonly store: Pick<Store, "learning"> & { readonly runs: Pick<Store["runs"], "get" | "launch"> };
   readonly lister: Pick<Lister, "learningChanged">;
   readonly MAX_BODY: number;
   needAgent(id: string): Promise<AgentEntry>;
@@ -111,7 +112,17 @@ export function learningWriteRoutes({
     };
     // Words with it reopen an ended run for a turn on them (runner/feedback-round.ts): on a run whose computer has open
     // egress, a server token's alone, refused before anything is written. A grade with none writes only the grade.
-    if (typeof body.label === "string" && body.label.trim()) await refuseOpenLabel(req, row.id);
+    if (typeof body.label === "string" && body.label.trim()) {
+      await refuseOpenLabel(req, row.id);
+      // A run held to a turn budget spends its own model key alone, and a correction round hands none
+      // (runner/feedback-round.ts openFeedbackRound opens none for it): its words would be dropped. Refused here, before
+      // anything is written, so the caller keeps them and sends them as a follow-up that brings the run's own key.
+      const launch = readLaunchBody((await store.runs.launch(row.id).catch(() => undefined))?.body);
+      if (launch?.features?.turn_budget_v1 === true && launch.hostScope !== undefined) {
+        const message = "This run is held to a turn budget, so a grade's words open no correction round on it: send the correction as a follow-up message with model_key. A grade without words is kept.";
+        throw new ApiError("not_continuable", message, { fields: [{ field: "label", reason: "not_allowed", message }], details: { reason: "turn_budget" } });
+      }
+    }
     // The grade and its audit row are written to the agent's learning in its delete turn (agentWrite): a grade whose body
     // came in while a DELETE ran waits for it and finds the agent gone, so nothing is written after its learning went.
     const kept = await runWrite(row.agentId, row.id, async () => {

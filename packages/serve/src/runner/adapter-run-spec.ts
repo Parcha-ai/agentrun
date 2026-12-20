@@ -1276,7 +1276,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     const tierKeys = keyed ? {} : await tierModelKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env, handBack: run.handBack, signal: run.signal }, learnedTiers(workflows));
     holdClaimed(cut, tierKeys);
     const tierEnv = claimModelEnv(deps.env, [tierKeys, toolEnv], runKey, claim);
-    for (const [tier, routed] of await learnedTierRoutes(workflows, tierEnv, (tier) => deps.routeOf(undefined, tierEnv, tier, PI_WIRES, undefined, cut))) {
+    for (const [tier, routed] of await learnedTierRoutes(workflows, tierEnv, (tier) => deps.routeOf(undefined, tierEnv, tier, PI_WIRES, undefined, cut), launch.features?.turn_budget_v1 === true)) {
       if ("why" in routed) tierUnreachable.set(tier, routed.why);
       else tierRoutes.set(tier, routed);
     }
@@ -1606,12 +1606,15 @@ export function learnedTiers(workflows: readonly LearnedWorkflow[]): Tier[] {
  *  AGENT_MODEL_FAST, AGENT_MODEL_STRONG), through `routeOf` (the run's one route, as its own model's): the model a node
  *  of that tier runs on, priced at its own price. A tier with no model of its own is left out (its nodes run on the
  *  run's model); one whose route is refused is `why`, so its nodes fail in those words and never run on another model. */
-export async function learnedTierRoutes(workflows: readonly LearnedWorkflow[], env: NodeJS.ProcessEnv, routeOf: (tier: Tier) => Promise<ModelRoute>): Promise<Map<Tier, ModelRoute | { why: string }>> {
+export async function learnedTierRoutes(workflows: readonly LearnedWorkflow[], env: NodeJS.ProcessEnv, routeOf: (tier: Tier) => Promise<ModelRoute>, turnBound = false): Promise<Map<Tier, ModelRoute | { why: string }>> {
   const routes = new Map<Tier, ModelRoute | { why: string }>();
   for (const tier of learnedTiers(workflows)) {
     if (tierModelOf(env, tier) === undefined) continue;
     try {
-      routes.set(tier, await routeOf(tier));
+      const route = await routeOf(tier);
+      // Held to a turn budget (`turnBound`), a tier whose model has no price here is `why`: the turn's rule would admit
+      // its requests with nothing held. A ChatGPT plan's tier costs the run no dollars, so it is not unpriced; $0 is a price.
+      routes.set(tier, turnBound && route.unpriced && !route.provider.plan ? { why: `${route.named ?? route.model} has no known price here, so this turn's budget cannot hold its requests.` } : route);
     } catch (error) {
       routes.set(tier, { why: String((error as Error)?.message ?? error).slice(0, 300) });
     }
