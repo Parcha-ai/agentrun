@@ -41,8 +41,9 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   result ends for clients in a result of their own (`error_during_execution`, no error text), as the TUI waits for one.
 - **One door.** A client's `user` event is the run's next message through the host's door, the console's own way in,
   under the client's id when that is a UUID no message has (else a new one); its text only (an image or a file names
-  the client's machine). A client's turns go one after another, in its order. `interrupt` is the host's stop of the
-  turn. Every other control request is refused in words, to that client alone; nothing a client sends reaches the CLI.
+  the client's machine). A client's events go one after another, in its order, so its `interrupt` (the host's stop of
+  the turn) stops what it typed before it. Every other control request is refused in words, to that client alone;
+  nothing a client sends reaches the CLI.
 - **No hold of its own.** The host already holds a run between turns while a client is attached. Between turns the CLI
   exits and the run waits; the next turn resumes the CLI from the journal, as any turn does.
 
@@ -51,7 +52,8 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 One JSON object per WebSocket text frame. The host redacts every frame it sends.
 
 Hub to client:
-- `{"history": [...], "open": bool, "truncated"?: true, "error"?: "..."}`: once, first. `open`: a turn runs now.
+- `{"history": [...], "open": bool, "truncated"?: true, "error"?: "..."}`: once, first. `open`: a turn runs now and
+  its result has not been sent.
 - `{"message": <SDK message>}`: live, to every client; or a `control_response` to the one client that asked.
 - `{"ack": A}` or `{"ack": A, "error": {"message", "data"?}}`: the answer to a client's event that carried `ack`.
 

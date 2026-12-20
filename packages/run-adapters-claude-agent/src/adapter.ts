@@ -536,7 +536,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
               const ids = new Map(drive.state().submissions.map((one) => [uuidFrom(one.id), one.id]));
               return { lines, submissionOf: (uuid) => ids.get(uuid) };
             },
-            open: () => turning() || session.state === "open_turn",
+            // A turn runs now; a turn left open by a stop (waiting for the host to recover or settle it) does not.
+            open: () => turning(),
             used: (id) => drive.state().submissions.some((one) => one.id === id) || journalRecords(drive.state(), CLAUDE_STREAM).some((record) => record.id === id),
             ...(options.log ? { log: options.log } : {}),
           })

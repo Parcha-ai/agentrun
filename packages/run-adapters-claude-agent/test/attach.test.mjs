@@ -324,6 +324,33 @@ test('a sub-agent\'s message is not sent live, as the history leaves it out', as
   assert.deepEqual(one.frames.slice(1).map((f) => f.message.uuid), ['main']);
 });
 
+test('a stop waits for the turns the client sent before it: it stops what it typed', async () => {
+  const hub = hubOn();
+  let release;
+  const slow = new Promise((resolve) => (release = resolve));
+  const calls = [];
+  const attached = hub.join(client(), { submit: async (text) => { calls.push(`submit ${text}`); await slow; calls.push('accepted'); }, interrupt: async () => void calls.push('interrupt') });
+  await tick();
+  attached.receive({ event: { type: 'user', uuid: '99999999-9999-4999-8999-999999999999', message: { content: 'go' } } });
+  attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(calls, ['submit go']);
+  release();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(calls, ['submit go', 'accepted', 'interrupt']);
+});
+
+test('a refusal reaches the client whole, for the host to redact; a frame that is not an object is dropped', async () => {
+  const words = `agentrun: ${'a long refusal '.repeat(40)}`;
+  const one = client();
+  const attached = hubOn().join(one, door({ refuse: new Error(words) }));
+  await tick();
+  for (const bad of [null, [], 'text', 7]) attached.receive(bad);
+  attached.receive({ event: { type: 'user', uuid: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', message: { content: 'hi' } }, ack: 'w1' });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(one.frames.slice(1), [{ ack: 'w1', error: { message: words } }]);
+});
+
 test('a closed client is sent nothing more, and its late answers go nowhere', async () => {
   const hub = hubOn();
   const one = client();
@@ -389,8 +416,9 @@ test('a turn a client stops mid-call ends for it in a result, as the CLI ends on
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
   let started;
+  let finish;
   const calling = new Promise((resolve) => (started = resolve));
-  const tool = { name: 'wait', description: 'Waits.', inputSchema: { type: 'object' }, async call() { started(); return new Promise(() => {}); } };
+  const tool = { name: 'wait', description: 'Waits.', inputSchema: { type: 'object' }, async call() { started(); return new Promise((resolve) => (finish = resolve)); } };
   const adapter = claudeAgentAdapter({
     model: 'claude-test',
     provider: { origin: provider.url, credential: () => 'provider-secret' },
@@ -403,7 +431,10 @@ test('a turn a client stops mid-call ends for it in a result, as the CLI ends on
   const spec = { key: 'step:stop', label: 'chat', system: [], tools: [tool], context: 'fresh' };
   const store = memorySessionStore();
   const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
-  t.after(() => session.close());
+  t.after(async () => {
+    finish?.({ text: 'done' });
+    await session.close();
+  });
   const host = { submit: (text, id) => session.send(text, { id }), interrupt: () => session.interrupt() };
   const one = client();
   const attached = session.attach(one, host);
@@ -417,6 +448,11 @@ test('a turn a client stops mid-call ends for it in a result, as the CLI ends on
   assert.equal(result.is_error, true);
   assert.equal(result.total_cost_usd, 0);
   assert.deepEqual(result.errors, [], 'no host error text reaches the client');
+
+  const later = client();
+  session.attach(later, host);
+  for (let i = 0; i < 50 && !later.frames.length; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(later.frames[0].open, false, 'a turn the stop left open is not running');
 });
 
 test('a session made without attach offers none, and keeps its own ids', async (t) => {

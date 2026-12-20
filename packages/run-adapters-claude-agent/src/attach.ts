@@ -129,8 +129,10 @@ function textOf(content: unknown): string {
     .join('\n');
 }
 
+/** A refusal in words for the client, whole: the host redacts the frame, and a cut made before that could leave part of a
+ *  held value it would no longer find. */
 const said = (error: unknown): string => {
-  const text = String((error as Error)?.message ?? error).slice(0, 300);
+  const text = String((error as Error)?.message ?? error);
   return text.startsWith('agentrun:') ? text : `agentrun: ${text}`;
 };
 
@@ -145,6 +147,8 @@ export class ClaudeAttachHub implements AttachTap {
   /** The latest user and assistant messages sent live (RECENT_MAX bytes), oldest first, with their sizes. */
   private readonly recent: { message: Frame; bytes: number }[] = [];
   private recentBytes = 0;
+  /** The last message sent live was a turn's result: for its clients the turn has ended, though the drive may not yet. */
+  private ended = false;
 
   constructor(private readonly source: AttachSource) {}
 
@@ -157,6 +161,7 @@ export class ClaudeAttachHub implements AttachTap {
     const shown = liveMessage(message, submission);
     if (!shown) return;
     this.take(shown.uuid);
+    this.ended = shown.type === 'result';
     if (shown.type !== 'result') {
       const bytes = Buffer.byteLength(JSON.stringify(shown));
       this.recent.push({ message: shown, bytes });
@@ -190,8 +195,8 @@ export class ClaudeAttachHub implements AttachTap {
   /** A client joins: it is sent the conversation, then each live message; its events go through `door`. */
   join(client: AttachClient, door: AttachDoor): Attached {
     let open = true;
-    // A client's turns go to the door one after another, in the order it sent them: the run's messages keep its order.
-    // Its stop never waits behind them.
+    // A client's events go to the door one after another, in the order it sent them: its turns keep their order, and its
+    // stop comes after the turns it sent before it, so it stops what it typed.
     let turns: Promise<void> = Promise.resolve();
     // The latest messages sent live go too unless the history holds them: the journal may not have them yet.
     this.joining.set(client, this.recent.map((one) => ({ message: one.message })));
@@ -206,9 +211,8 @@ export class ClaudeAttachHub implements AttachTap {
     });
     return {
       receive: (frame) => {
-        if (!open) return;
-        if ((frame?.event as Frame | undefined)?.type === 'user') turns = turns.then(() => this.answer(client, door, frame));
-        else void this.answer(client, door, frame);
+        if (!open || !frame || typeof frame !== 'object' || Array.isArray(frame)) return;
+        turns = turns.then(() => this.answer(client, door, frame)).catch((error) => this.source.log?.('claude attach: a client event failed', { error: String((error as Error)?.message ?? error).slice(0, 200) }));
       },
       close: () => {
         open = false;
@@ -221,7 +225,7 @@ export class ClaudeAttachHub implements AttachTap {
   /** The conversation so far, the latest HISTORY_MAX bytes of it, whole messages. A read that fails is said in the frame:
    *  the client is told, never shown an empty conversation as the run's. */
   private async history(): Promise<{ frame: Frame; had: Set<unknown> }> {
-    const open = this.source.open();
+    const open = this.source.open() && !this.ended;
     try {
       const { lines, submissionOf } = await this.source.history();
       const messages = lines.map((line) => lineMessage(line, submissionOf)).filter((one): one is Frame => one !== undefined);
