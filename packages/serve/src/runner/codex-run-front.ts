@@ -142,7 +142,14 @@ export function keptOutput(raw: string, cap: number, carry: number, redact: (tex
   const tail = raw.slice(cap, cap + carry);
   let kept = tail.length;
   while (kept > 0 && !head.endsWith(tail.slice(tail.length - kept))) kept--;
-  return { text: head.slice(0, head.length - kept), cut: true };
+  // A read-ahead that ends in a held value ends the head in its cut, not in the text that came, so the run above finds
+  // nothing to drop. The head is kept only as far as it agrees with the text before the cut redacted alone, which holds
+  // nothing from past the cut: where the two part, a value across the cut or text past it begins.
+  const before = redact(raw.slice(0, cap));
+  const most = Math.min(head.length - kept, before.length);
+  let same = 0;
+  while (same < most && head.charCodeAt(same) === before.charCodeAt(same)) same++;
+  return { text: head.slice(0, same), cut: true };
 }
 
 /** A person's `!command` the run's cut changed (it named a value the run holds, or text that looks like one): not run. */

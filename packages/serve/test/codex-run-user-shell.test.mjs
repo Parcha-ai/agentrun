@@ -784,6 +784,25 @@ test("keptOutput drops what came from past the cut: text just past the cap never
   assert.ok(text.length <= 2_000);
 });
 
+test("keptOutput: a read-ahead that ends in a held value keeps nothing from past the cut, and keeps the text before it", async () => {
+  const { keptOutput } = await import("../dist/runner/codex-run-front.js");
+  const { widestForm } = await import("../dist/held-form.js");
+  const value = "zq8Xv4Lr7Np2Wd9Ks5Hb3Tc6Jf";
+  const held = [value];
+  const carry = widestForm(held);
+  const redactNow = await realRedact(held);
+  // The value whole in the read-ahead, ending where the read ends, and at points before that.
+  for (const back of [0, 1, 7, 20]) {
+    const past = "MARKERPASTCUT " + filler(carry - 14 - value.length - back) + value + filler(back);
+    assert.equal(past.length, carry);
+    const before = filler(2_000);
+    const { text, cut } = keptOutput(before + past, 2_000, carry, redactNow);
+    assert.equal(cut, true);
+    assert.ok(!text.includes("MARKERPASTCUT"), `${back}: text from past the cut was kept: ${text.slice(-60)}`);
+    assert.equal(text, before, `${back}: the text before the cut is kept whole`);
+  }
+});
+
 test("the real computerShell at 1 MiB: a held value straddling the cap, in chunks, raw, base64 and hex: no piece of it is kept", async () => {
   const { computerShell } = await import("../dist/runner/cli-run-spec.js");
   const { widestForm } = await import("../dist/held-form.js");
