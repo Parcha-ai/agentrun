@@ -1426,8 +1426,9 @@ const SHELL_READ_AHEAD_MIN = 64 << 10;
 /** The run's shell in its computer, for a person's `!command` (codex-run-front.ts RunShell): the run's own exec (`hands`,
  *  in the run's folder there, with the environment the model's commands get), its time cut at what one exec may run. Each
  *  command runs inside a call's booking, as the model's tool calls do (paid-calls.ts bookedIn), so a run's sandbox not
- *  made yet is made by it as by the model's first call. Its output is cut by the run's redactor (`redact`, the values
- *  `held` holds) before it is kept to SHELL_OUTPUT_MAX (keptOutput). */
+ *  made yet is made by it as by the model's first call. Each of its streams is cut by the run's redactor (`redact`, the
+ *  values `held` holds) on its own before it is kept to SHELL_OUTPUT_MAX (keptOutput); its output is the standard output
+ *  then the error output, never the two interleaved. */
 export function computerShell(hands: Hands, cwd: string, admit: RunShell["admit"], redact: (text: string) => string, held: () => readonly string[]): RunShell {
   return {
     cwd,
@@ -1438,28 +1439,36 @@ export function computerShell(hands: Hands, cwd: string, admit: RunShell["admit"
       // never less than SHELL_READ_AHEAD_MIN.
       const carryNow = () => Math.max(SHELL_READ_AHEAD_MIN, widestForm(held()));
       let carry = carryNow();
-      let raw = "";
-      let more = 0;
+      // Each stream read, capped and redacted on its own, never joined raw: the two come at once, and a value written to
+      // one in pieces with the other's text between would reach the redactor split.
+      const reads = { stdout: { raw: "", more: 0 }, stderr: { raw: "", more: 0 } };
       const ran = await bookedIn({ call: `user-shell-${randomUUID()}` }, () => hands.exec(command, {
         timeoutS: Math.max(1, Math.min(Math.ceil(timeoutMs / 1000), hands.maxExecS)),
-        onOutput: ({ data }) => {
+        onOutput: ({ stream, data }) => {
           // Read to the cap and one held value's widest form past it: whatever begins before the cut is cut whole.
           carry = Math.max(carry, carryNow());
+          const read = reads[stream === "stderr" ? "stderr" : "stdout"];
           // Once anything was dropped, nothing more is read, however the read-ahead grows: what is read stays one run of
-          // the output, with no gap a value could span. A wider read-ahead then moves the cut back instead (below).
-          if (more > 0) return void (more += data.length);
-          const room = SHELL_OUTPUT_MAX + carry - raw.length;
-          raw += data.slice(0, Math.max(room, 0));
-          more += Math.max(data.length - Math.max(room, 0), 0);
+          // the stream, with no gap a value could span. A wider read-ahead then moves the cut back instead (below).
+          if (read.more > 0) return void (read.more += data.length);
+          const room = SHELL_OUTPUT_MAX + carry - read.raw.length;
+          read.raw += data.slice(0, Math.max(room, 0));
+          read.more += Math.max(data.length - Math.max(room, 0), 0);
         },
       }, signal));
       // A value held only once the read had stopped short of its widest form: what came past the read is gone, so the cut
       // moves back to one such form before the read's end, where whatever begins before it was read whole.
       carry = Math.max(carry, carryNow());
-      const cap = more > 0 ? Math.max(0, Math.min(SHELL_OUTPUT_MAX, raw.length - carry)) : SHELL_OUTPUT_MAX;
-      const kept = keptOutput(raw, cap, carry, redact);
-      const dropped = more + Math.max(raw.length - cap, 0);
-      const output = kept.cut ? `${kept.text}${kept.text.endsWith("\n") ? "" : "\n"}[${dropped} more characters of output not kept]\n` : kept.text;
+      const keptOf = ({ raw, more }: { raw: string; more: number }, what: string): string => {
+        const cap = more > 0 ? Math.max(0, Math.min(SHELL_OUTPUT_MAX, raw.length - carry)) : SHELL_OUTPUT_MAX;
+        const kept = keptOutput(raw, cap, carry, redact);
+        const dropped = more + Math.max(raw.length - cap, 0);
+        return kept.cut ? `${kept.text}${kept.text.endsWith("\n") ? "" : "\n"}[${dropped} more characters of ${what} not kept]\n` : kept.text;
+      };
+      // Shown as the command's output: its standard output, then its error output, each as kept.
+      const out = keptOf(reads.stdout, "output");
+      const errors = keptOf(reads.stderr, "error output");
+      const output = out && errors && !out.endsWith("\n") ? `${out}\n${errors}` : `${out}${errors}`;
       return { exitCode: exitCodeOf(ran) ?? null, output, timedOut: ran.timedOut };
     },
   };

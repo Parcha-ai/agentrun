@@ -972,6 +972,34 @@ test("the real computerShell: once output was dropped nothing more is read, even
   assert.ok(done.output.endsWith(`[${out.length - cut} more characters of output not kept]\n`), done.output.slice(-80));
 });
 
+test("a held value written to standard output in three pieces, with error output between them, reaches neither the client nor the record in any piece", async (t) => {
+  const { computerShell } = await import("../dist/runner/cli-run-spec.js");
+  const token = "zq8Xv4Lr7Np2Wd9Ks5Hb3Tc6JfYm1Qa8Ue";
+  const pieces = [token.slice(0, 11), token.slice(11, 22), token.slice(22)];
+  const hands = {
+    maxExecS: 600,
+    exec: async (_c, o) => {
+      o.onOutput({ stream: "stdout", data: `token: ${pieces[0]}` });
+      o.onOutput({ stream: "stderr", data: "warning: slow\n" });
+      o.onOutput({ stream: "stdout", data: pieces[1] });
+      o.onOutput({ stream: "stderr", data: "warning: slower\n" });
+      o.onOutput({ stream: "stdout", data: `${pieces[2]}\ndone\n` });
+      return { exitCode: 0, signal: null, timedOut: false };
+    },
+  };
+  // The front's own redactor knows nothing of the token: only the shell's cut of each stream stands between it and both.
+  const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), await realRedact([token]), () => [token]);
+  const { send, got, records } = await front(t, { shell, check: async (text) => text });
+  send("thread/shellCommand", { threadId: "th-1", command: "print-token" });
+  await until(() => records.length === 1, "the record");
+  const shown = JSON.stringify(got);
+  for (const piece of pieces) {
+    assert.ok(!shown.includes(piece), `the client was sent ${piece}`);
+    assert.ok(!records[0].includes(piece), `the record holds ${piece}`);
+  }
+  assert.equal(commandTurn(got).completed.aggregatedOutput, "token: [redacted]\ndone\nwarning: slow\nwarning: slower\n", "standard output, then error output, each whole");
+});
+
 test("each command's exec runs in a call's own booking, user-shell-<uuid>, one per command, with no paid booking", async () => {
   const { computerShell } = await import("../dist/runner/cli-run-spec.js");
   const { carriedLedger, inToolCall } = await import("../dist/paid-calls.js");
