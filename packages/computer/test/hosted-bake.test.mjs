@@ -566,6 +566,7 @@ function othersOf(prefix, group, now) {
 		["a-old", { name: `${prefix}-0000000a-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 9 * DAY), lastUseOf: "use", inUse: false }],
 		["a-new", { name: `${prefix}-0000000a-bbbbbbbbbbbb`, lastUsedAt: new Date(now - 8 * DAY), lastUseOf: "use", inUse: false }],
 		["b-new", { name: `${prefix}-0000000b-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 31 * DAY), lastUseOf: "making", inUse: false }],
+		["g-old", { name: `${prefix}-0000000f-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 35 * DAY), lastUseOf: "use", inUse: false }],
 		["c-sandbox", { name: `${prefix}-0000000c-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 40 * DAY), inUse: true, sandboxes: 1 }],
 		["c-pool", { name: `${prefix}-0000000c-bbbbbbbbbbbb`, lastUsedAt: new Date(now - 41 * DAY), inUse: true, pools: 1 }],
 		["d-unread", { name: `${prefix}-0000000d-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 40 * DAY) }],
@@ -593,8 +594,9 @@ test("bake.sweepOtherGroups dry-run: the whole prefix is listed with its use rea
 	assert.deepEqual(fake.listingReads, [{ use: true }]);
 	assert.deepEqual(fake.forgotten, ["own-old"], "nothing of another group's deleted");
 	const said = notes.map(({ note }) => note).filter((note) => note.startsWith("would delete "));
-	assert.equal(said.length, 1, JSON.stringify(notes));
-	assert.match(said[0], new RegExp(`^would delete ${prefix}-0000000b-aaaaaaaaaaaa \\(dry-run, nothing deleted\\): group 0000000b, last making \\S+ \\(31\\.0 days\\), sandboxes 0, pools 0$`));
+	assert.equal(said.length, 2, "one line for each candidate, not only the first");
+	assert.match(said[0], new RegExp(`^would delete ${prefix}-0000000f-aaaaaaaaaaaa \\(dry-run, nothing deleted\\): group 0000000f, last use \\S+ \\(35\\.0 days\\), sandboxes 0, pools 0$`));
+	assert.match(said[1], new RegExp(`^would delete ${prefix}-0000000b-aaaaaaaaaaaa \\(dry-run, nothing deleted\\): group 0000000b, last making \\S+ \\(31\\.0 days\\), sandboxes 0, pools 0$`));
 });
 
 test("bake.sweepOtherGroups on: another group's image unused past 30 days is deleted, the longest unused first, after its own group's; kept: any of its builds unused 8 or 9 days, one a sandbox or a pool runs from, one whose use was not read, one with no last use, a name not shaped as a seed", async () => {
@@ -602,11 +604,11 @@ test("bake.sweepOtherGroups on: another group's image unused past 30 days is del
 	const group = await groupOf("sweep-so3", prefix);
 	const { fake, provider, notes } = setup({ bakeScope: "sweep-so3", find: true, listImages: true, images: othersOf(prefix, group, Date.now()) }, { bake: { prefix, sweepOtherGroups: "on" }, daemonPath: DAEMON_2 });
 	made(await provider.bakeImage("img"));
-	assert.deepEqual(fake.forgotten, ["own-old", "b-new"]);
+	assert.deepEqual(fake.forgotten, ["own-old", "g-old", "b-new"]);
 	const said = notes.map(({ note }) => note).filter((note) => note.startsWith("deleted another group's"));
 	assert.deepEqual(
 		said.map((note) => note.replace(/ \d{4}-\S+Z/, " <at>")),
-		[`deleted another group's baked image ${prefix}-0000000b-aaaaaaaaaaaa: last making <at>, sandboxes 0, pools 0`],
+		[`deleted another group's baked image ${prefix}-0000000f-aaaaaaaaaaaa: last use <at>, sandboxes 0, pools 0`, `deleted another group's baked image ${prefix}-0000000b-aaaaaaaaaaaa: last making <at>, sandboxes 0, pools 0`],
 		"each other group's delete said, and no own-group one",
 	);
 	for (const sweepOtherGroups of ["yes", true, 1, null, "ON"]) {
