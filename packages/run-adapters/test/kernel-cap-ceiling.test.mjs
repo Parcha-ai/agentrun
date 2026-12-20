@@ -166,6 +166,16 @@ test("a cut by the model key alone parks once: the least cap grows the key by wh
   assert.doesNotMatch(park.words, /of its \$3 cap/, "the cap has room: its words never blame it");
 });
 
+test("a cut by the model key on a run with rates parks once: what the key lacks counts at the cap's dollars per key dollar", async () => {
+  // $3 cap; a provider dollar counts $2 against the cap and $1 against the key. The key ($0.30, grown with each raise by
+  // what the raise adds, in key dollars: half of it) has $0.10 left after $0.20 spent, less than the whole ask ($0.594):
+  // it lacks $0.494, which is $0.988 of the cap's dollars, so $3.99, never the $3.50 that adds key dollars to the cap.
+  const options = (cap) => ({ capUsd: () => cap, modelOf: () => NEON, rateOf: () => 2, keyRateOf: () => 1, modelKeyUsd: () => 0.3 + (cap - 3) / 2, keyGrows: () => true });
+  const park = await parksOnce(options, 3, { ...asked, spentUsd: 0.2 });
+  assert.equal(park.pending.least_cap_usd, 3.99);
+  assert.match(park.words, /budget for model requests \(\$0\.30\) has \$0\.10 left/);
+});
+
 test("a request only its model key cuts, with room left on the cap, parks for the raise; without a host that grows it, sent at the key's output", async () => {
   // $3 cap, $1 spent, the key $1.30: the cap would send the whole ask, the key alone cuts it.
   const judge = (grows) => beforeRequestOf({ capUsd: () => 3, modelOf: () => NEON, modelKeyUsd: () => 1.3, keyGrows: () => grows })({ ...asked, spentUsd: 1 });
