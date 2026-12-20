@@ -868,6 +868,37 @@ test("a redirect cannot establish a zero bill from known lines whose only priced
   assert.deepEqual(await read(ended({ epoch: 1, costUsd: null }), [elsewhere]), { usd: 0.02, billable_usd: 0 }, "a journal gap with no stored figure keeps its known lines");
 });
 
+test("a redirect cannot establish a zero bill from known lines whose priced charge is a retried first attempt", async t => {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { knownLinesOverStore } = await import("../dist/store-view.js");
+  const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { store } = await storeOn(t);
+  const runId = "retried";
+  await queued(store, runId);
+  const append = async (claim, records, writes = []) => {
+    const journal = store.journal(claim);
+    for (const record of records) writes.push({ type: "entry", value: { ...record, id: await journal.mintId() } });
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  };
+  const first = await store.claim(runId, "first", { leaseMs: 60_000 });
+  await append(first, [...keys(), e(7, "runner.request", { turn: 1, model: "m", heldUsd: 1 }),
+    e(7, "runner.turn", { turn: 1, usd: 0.3, bookedUsd: 0.3, usage: usage(3, 1), rule: "cut", cut: true })],
+  [1, 7, 8, 9].map(n => ({ type: "conversation", value: { id: n } })));
+  await store.release(first, { cut: "drain" });
+  const next = await store.claim(runId, "second", { leaseMs: 60_000 });
+  const tool = paid(1, "lookup", "tools", null);
+  tool[1].data.awaitingCharge = { key: "lookup" };
+  await store.settings.putIfAbsent(runnerLedgerKey(runId),
+    { mismatches: [{ intended: receiptDigest("elsewhere-source"), observed: receiptDigest("elsewhere-destination"), usd: 0.1 }] }, undefined, next);
+  await append(next, [e(7, "runner.request", { turn: 2, model: "m" }), e(7, "runner.turn", { turn: 2, usd: 0, bookedUsd: 0, usage: usage(1, 1), rule: "answered" }),
+    ...tool, e(1, "agentrun.end", { status: "completed" })]);
+  await store.runs.update(next, { state: "ended", outcome: "completed", costUsd: 0.3 });
+  assert.equal(await store.snapshot(s => knownLinesOverStore(s, runId)), undefined,
+    "the known lines cost 0.3 and bill nothing; an unrelated redirect leaves that zero unproven");
+});
+
 test("a retry bound including learning keeps an acknowledged tool charge beside a redirect", async t => {
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
   const { commitWrites } = await import("@earendil-works/pi-durable/testing");
