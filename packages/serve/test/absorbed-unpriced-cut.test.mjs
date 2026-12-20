@@ -219,3 +219,62 @@ test("a decision's line whose charger and provider are both absorbed, with no fi
   assert.equal(s.admissionJournal, undefined, "a decision is never bridged as absorbed");
   assert.equal(await searchOf(store, claim, sessions), "unavailable");
 });
+
+// Every unknown request in a line must name an absorbed charger: one line holding a request admitted against openai and
+// one admitted against anthropic (or naming none) is not bridged. Two different absorbed chargers in one line are.
+for (const [chargers, absorbed, bridged] of [
+  [["openai", "anthropic"], "openai", false],
+  [["openai", undefined], "openai", false],
+  [["openai", "typesafe"], "openai,typesafe", true],
+]) {
+  test(`one line of timed-out requests admitted against ${chargers.map((one) => one ?? "no charger").join(" and ")}, with ${absorbed} absorbed: ${bridged ? "bridged" : "not bridged"}`, async (t) => {
+    withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: absorbed });
+    const { store, claim, harness } = await started(t, { pane: false });
+    const { book, sessions } = await shaped(harness, store, false);
+    await book([request(1, MODEL, 0.5, chargers[0]), answer(1, null), request(2, MODEL, 0.5, chargers[1]), answer(2, null)]);
+    const s = await sample(store);
+    assert.equal(s.lines.filter((line) => line.meter === "tokens" && line.providerMicros === null).length, 1, "one line");
+    assert.equal(!!s.admissionJournal, bridged, JSON.stringify(s.admissionJournal));
+    assert.equal(await searchOf(store, claim, sessions), bridged ? "admitted" : "unavailable");
+  });
+}
+
+// Every runner.request at a place must name the same absorbed charger: a request re-sent at the same place naming none
+// (or another) leaves that place unbridged.
+for (const [second, bridged] of [[undefined, false], ["anthropic", false], ["openai", true]]) {
+  test(`a place booked twice, admitted against openai then ${second ?? "no charger"}, with openai absorbed: ${bridged ? "bridged" : "not bridged"}`, async (t) => {
+    withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "openai" });
+    const { store, claim, harness } = await started(t, { pane: false });
+    const { book, sessions } = await shaped(harness, store, false);
+    await book([request(1, MODEL, 0.5, "openai"), request(1, MODEL, 0.5, second), answer(1, null)]);
+    const s = await sample(store);
+    assert.equal(!!s.admissionJournal, bridged, JSON.stringify(s.admissionJournal));
+    assert.equal(await searchOf(store, claim, sessions), bridged ? "admitted" : "unavailable");
+  });
+}
+
+// The projection bridges the same set the runner's room leaves out: an absorbed provider's name that one of the run's
+// own MCP servers is saved under is not bridged, so a timed-out request admitted against it holds the cut, as before.
+test("a timed-out request admitted against an absorbed provider an MCP server is saved as is not bridged", async (t) => {
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "openai" });
+  const { store, claim, harness } = await started(t, { pane: false });
+  await store.mcp.put({ name: "openai", url: "https://mcp.example.com/openai", auth: "none", tools: [], sealed: null });
+  const { book, sessions } = await shaped(harness, store, false);
+  await book([request(1, MODEL, 1, "openai"), answer(1, 1), request(2, MODEL, 0.5, "openai"), answer(2, null)]);
+  const s = await sample(store);
+  assert.equal(s.admissionJournal, undefined, "not bridged");
+  assert.equal(await searchOf(store, claim, sessions), "unavailable");
+});
+
+// The bridged line also carries the absorbed provider's priced sibling ($1 answered on turn 1, same line): that spend is
+// left out of the runner's room too (store/turn-limits.ts readClaimBudget). The claim budget counts none of it, and a
+// $4 tool fits a $5 cap, where counting the $1 sibling and the $0.50 timed-out hold would leave $3.50.
+for (const pane of [false, true]) {
+  test(`${pane ? "a pane" : "a headless run"}: an absorbed line's priced sibling takes none of the room`, async (t) => {
+    const { store, claim, sessions, s } = await timedOut(t, { pane, absorbed: "openai" });
+    assert.ok(s.admissionJournal, "bridged");
+    const budget = await store.runs.turnBudget(claim);
+    assert.deepEqual([budget.spentUsd, budget.heldUsd], [0, 0], "the claim budget counts none of the absorbed line");
+    assert.equal(await searchOf(store, claim, sessions, 4), "admitted");
+  });
+}

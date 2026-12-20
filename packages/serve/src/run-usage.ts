@@ -46,7 +46,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AwaitingCharge, bookingNumbersValid, rebooked, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf } from "@parcha/agentrun-kernel";
 import { operatorDecisions } from "./runner/jev-allowance.js";
 import { type ReceiptReports, receiptReports, journalBookings, keptCharges, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
-import { absorbedProviders } from "./absorbed.js";
+import { absorbedProviders, ownMcpChargers, platformAbsorbed } from "./absorbed.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
 import { sendCountsOf } from "./browser-sends.js";
@@ -773,7 +773,9 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const line = lines.at(-1)!;
       if (line.billable && (line.usd === null || line.upper_bound)) {
         const pending = new Map<string, string>();
-        const chargers = new Map<string, string>();
+        // Each place's charger, only while every runner.request at that place names the same one (a re-sent request that
+        // names none, or another, leaves the place with none, so it is never bridged).
+        const chargers = new Map<string, string | null>();
         for (const entry of requests) {
           const key = turnOf(entry);
           const data = entry.data as { ledgerId?: string; heldUsd?: number; usd?: number; charged_by?: unknown };
@@ -782,7 +784,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
             // Keep a gap for an unbacked request. No other reservation can fill it.
             pending.set(key, data.ledgerId && (data.heldUsd ?? 0) > 0 ? data.ledgerId : "");
             // Whom the run's cap admitted it against (its runner.request's charged_by), what its absorbs read.
-            if (typeof data.charged_by === "string" && data.charged_by) chargers.set(key, data.charged_by);
+            const charger = typeof data.charged_by === "string" && data.charged_by ? data.charged_by : null;
+            chargers.set(key, chargers.has(key) && chargers.get(key) !== charger ? null : charger);
           }
           if (entry.kind === RUNNER_RECORDS.turn) {
             const cost = turnCostOf(data);
@@ -790,7 +793,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
           }
         }
         options.unknowns.set(line, [...pending.values()]);
-        if (options.unknowns instanceof AdmissionSteps) options.unknowns.admitted.set(line, [...pending.keys()].map((slot) => ({ slot, charger: chargers.get(slot) })));
+        if (options.unknowns instanceof AdmissionSteps) options.unknowns.admitted.set(line, [...pending.keys()].map((slot) => ({ slot, charger: chargers.get(slot) ?? undefined })));
       }
     }
   }
@@ -1672,7 +1675,7 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
   lines: UsageCutLine[], originals: RunUsageLine[], unknowns: Map<RunUsageLine, string[]>) {
   const charges = await keptCharges(store, runId, turnId);
   const overlap: Record<string, number> = Object.create(null);
-  const absorbed = absorbedProviders(process.env);
+  const absorbed = await bridgedProviders(store, runId);
   const steps = unknowns instanceof AdmissionSteps ? unknowns : undefined;
   const zeroed = new Set<string>();
   let reserved = 0;
@@ -1717,6 +1720,19 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
   if (!((reserved > 0 || bridged) && Number.isSafeInteger(reserved))) return;
   if (steps && zeroed.size) steps.zeroed = zeroed;
   return { lines: projected, reserved, overlap };
+}
+
+/** The providers boundedJournal bridges as absorbed: this server's (absorbed.ts platformAbsorbed), less every name the
+ *  run's own MCP servers book under (each saved server, each its revision grants or pins, each its pane pinned at its
+ *  start), the same set the runner's claim budget leaves out (store/turn-limits.ts), so both server reads use one. */
+async function bridgedProviders(store: Store, runId: string): Promise<ReadonlySet<string>> {
+  if (absorbedProviders(process.env).size === 0) return new Set();
+  const run = await store.runs.get(runId);
+  const revision = run ? await store.agents.revision(run.revisionId) : undefined;
+  const launch = await launchOf(store, runId);
+  const saved = (await store.mcp.servers()).map((one) => one.name);
+  const own = ownMcpChargers(saved, (revision?.body as { tools?: unknown } | undefined)?.tools, revision?.mcpPin, launch?.paneMcpPin);
+  return platformAbsorbed(process.env, own);
 }
 
 /** The places of `line`'s unknown requests (`unknown`, AdmissionSteps.admitted) when each is the run's own model request
