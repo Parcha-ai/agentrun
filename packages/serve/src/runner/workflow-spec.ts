@@ -27,7 +27,7 @@ import { chargedCost, type DecisionProvider, DecisionProviderError, EffectFailur
 import type { DecisionModelPrice } from "@parcha/agentrun-decisions";
 import { type BeforeRequest, modelPortFor, type Refusal, type RunSessions, type SessionWriter, type Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
-import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
+import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { completer, llmSystemPrompt, MAX_TOKENS as LLM_MAX_TOKENS } from "../llm.js";
 import { absorbedProviders } from "../prices.js";
 import { codeRunner } from "./code-wasm.js";
@@ -567,7 +567,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           // Once the engine has admitted it, each call's most cost is held on the run's one ledger (holdAtEffects): a hold
           // the cap refuses for room ends the effect held, nothing sent, and parks the run once that end is durable; on a
           // run its host never raises, a paid tool's call fails in words that name no raise instead (claimed.raises).
-          cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { park: parkAt }, pause) : identityWorkflowCap()), {
+          cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { park: parkAt }, pause, read.launch?.features?.turn_budget_v1 ? { workflow: read.agentId } : undefined) : identityWorkflowCap()), {
             paid: () => paidTools,
             holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel, operatorSystem),
             park: parkAt,
@@ -1240,12 +1240,24 @@ async function endPatchOf(booking: Awaited<ReturnType<typeof modelPortFor>> | un
   return endCostOf(runCostOf((await journalEntries(journalOf(), BACKGROUND_CONTEXT)) as never));
 }
 
+/** A run held to a turn budget, as its decisions are judged: `workflow`, the workflow its decisions belong to, which its
+ *  refusal names. */
+export type TurnBoundDecisions = { readonly workflow: string };
+
+/** The refusal of a decision on a run held to a turn budget whose model (`model`, at its node `label` of `workflow`) has
+ *  no price here (priced null, decisionRequestOf), for good, as a capped run's cap refuses a model with no price; none for
+ *  a priced request ($0 included) or one whose price could not be read (that fails unsent on its own). */
+function unpricedDecisionRefusal(request: DecisionCapRequest, label: string, model: string, workflow: string): CapRefused | undefined {
+  if (request.model === "unreadable" || request.model.price !== null) return undefined;
+  return new CapRefused(`${SPEND_CAP_REACHED}: Not sent: the workflow ${workflow} asks the decision model ${model} at its node ${label}, which has no price here, so this run's turn budget cannot be kept on it: the run is out of budget.`, { forGood: true, spentUsd: null });
+}
+
 /** The run's one cap as a WorkflowCap: model nodes and call nodes pass through (their money is on the proxy), and a
  *  decision node is priced before the DSL driver admits its request (`judge`) and held, sent and settled through the run's
  *  decisions once it is admitted (`admitted`), priced as main holds it. The reference is deferred because the cap is not
  *  built until the Harness opens. */
-function decisionWorkflowCap(getCap: () => RunDecisions | undefined, providers: DecisionProviders, hooks: Pick<WorkflowHostHooks, "park">, pause?: RunPause): WorkflowCap {
-  const judging = decisionJudging({ getCap, providers, park: hooks.park, ...(pause ? { pause } : {}) });
+function decisionWorkflowCap(getCap: () => RunDecisions | undefined, providers: DecisionProviders, hooks: Pick<WorkflowHostHooks, "park">, pause?: RunPause, turnBound?: TurnBoundDecisions): WorkflowCap {
+  const judging = decisionJudging({ getCap, providers, park: hooks.park, ...(pause ? { pause } : {}), ...(turnBound ? { turnBound } : {}) });
   return { node: (fn) => fn, effect: (fn) => fn, judge: judging.before, admitted: judging.admitted };
 }
 
@@ -1262,7 +1274,7 @@ function decisionWorkflowCap(getCap: () => RunDecisions | undefined, providers: 
  *     price ends the admitted request failed, unsent, in the driver's commit (asked again by the next claim), and then parks
  *     the run, or fails it, through the loop's hook, as a model node's refusal does. A price the catalog still could not
  *     read fails the decision node as an unsent connection error, never the cap's stop. */
-function decisionJudging(deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void; pause?: Pick<RunPause, "due" | "atStep"> }) {
+function decisionJudging(deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void | Promise<void>; pause?: Pick<RunPause, "due" | "atStep">; turnBound?: TurnBoundDecisions }) {
   /** Each request `before` priced, by the params object the driver hands on to `admitted`; and the cap's refusal of one. */
   const priced = new WeakMap<object, DecisionCapRequest>();
   const refused = new WeakMap<object, CapRefused>();
@@ -1290,7 +1302,8 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
           // parks, so the next claim asks it again rather than finding it asked and never answered. A commit the store
           // refused is thrown, never a park: parked with the request still asked, the next claim would refuse to ask it.
           await driver?.flush();
-          deps.park({ message: refusal.message, forGood: refusal.forGood, ...(refusal.figures ? { figures: refusal.figures } : {}) });
+          // Awaited: a stop for good that can't be kept fails the call here, never left answering as if the run stopped.
+          await deps.park({ message: refusal.message, forGood: refusal.forGood, ...(refusal.figures ? { figures: refusal.figures } : {}) });
           throw refusal;
         } finally {
           priced.delete(params);
@@ -1305,7 +1318,19 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
         const cap = deps.getCap();
         if (!request || !cap) return judge(params);
         const admission = { decisionId: request.id };
+        // Held to a turn budget, a decision whose model has no price is refused here, before anything is held or sent, as
+        // a capped run's cap refuses it: under the turn's own rule it would be admitted with nothing held while room is
+        // left, and its spend kept to no budget. Whatever laid the workflow (its start, a newer save read at its first
+        // claim, a revision served from an older one), this is where its decision would spend.
+        const unpriced = deps.turnBound && params.model !== undefined ? unpricedDecisionRefusal(request, params.label, params.model, deps.turnBound.workflow) : undefined;
+        if (unpriced) {
+          refused.set(params, unpriced);
+          throw new DecisionProviderError("connection", `${params.label}'s decision was not sent: ${unpriced.message}`, { unsent: true, cause: unpriced });
+        }
         try {
+          // Held to a turn budget, a price the catalog could not read fails the decision unsent, as a capped run's does:
+          // the turn's rule would admit it with nothing priced.
+          if (deps.turnBound && request.model === "unreadable") throw new DecisionPriceUnreadable();
           await admittingDecision.run(admission, () => cap.admit(request));
         } catch (error) {
           // A refusal the cap read: told to `before` (which parks or fails the run once the driver has ended the request),
@@ -1341,7 +1366,7 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
  *  the hook, one for no price fails it, and a price the catalog could not read fails the decision node unsent.
  *  learned-workflow.ts wraps a learned workflow's decisions in it (LS-07), over the agent run's ledger.decisions: a
  *  learned_workflow call is never run again. */
-export function decisionJudge<F>(inner: F, deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void; pause?: Pick<RunPause, "due" | "atStep"> }): F {
+export function decisionJudge<F>(inner: F, deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void | Promise<void>; pause?: Pick<RunPause, "due" | "atStep">; turnBound?: TurnBoundDecisions }): F {
   const judging = decisionJudging(deps);
   return judging.before(judging.admitted(inner));
 }

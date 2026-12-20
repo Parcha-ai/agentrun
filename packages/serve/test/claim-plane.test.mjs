@@ -101,3 +101,15 @@ test("a run whose agent names native search, claimed again after the server is s
   const claimed = await underServerCeilings(deps, launchOf({ plane: { web_search: "native", model: "anthropic/claude-sonnet-5-5" } }), named);
   assert.equal(claimed.plane.web_search, SEARCH_OFF);
 });
+
+test("a claim held to its turn's guard with no cap resolves its plane as a capped one does: a claude-agent run claimed after the server is set to native is never given a search a cap can't reserve", async (t) => {
+  const deps = await on(t, { web_search: { provider: "native" } }, { ANTHROPIC_API_KEY: "not-a-secret" });
+  const agent = { kind: "agentic", body: { harness: "claude-agent", tools: ["web_search"] } };
+  const planeOf = async (fields) => (await underServerCeilings(deps, launchOf({ harness: "claude-agent", ...fields }), agent)).plane;
+  const capped = await planeOf({ maxCostUsd: 1 });
+  const free = await planeOf({});
+  assert.notDeepEqual(capped, free, "a cap changes what this run is given");
+  // A host-scoped start held to its turn's guard (a RunLaunch as its start pins it).
+  const guarded = await planeOf({ hostScope: { source: "sample", kind: "session", id: "one", version: "1" }, initialTurnId: "turn-1", features: { live_usage_v1: true, turn_budget_v1: true } });
+  assert.deepEqual(guarded, capped, "under its turn's guard, as under a cap");
+});

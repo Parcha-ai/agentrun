@@ -38,6 +38,11 @@ interface LaunchSecretDeps {
   refuseRunOnePassword?(): Promise<void>;
 }
 
+/** 422 model_key_required for a message to a run held to a turn budget that brings no model key while the run holds none
+ *  (its last turn's end erased it): it spends its own key alone, never the server's. */
+const turnKeyRequired = (): ApiError =>
+  new ApiError("model_key_required", "This run is held to a turn budget, so it spends its own model key alone, and its last turn's end erased the one it had: send model_key with a message that starts a turn.", { fields: [{ field: "model_key", reason: "missing", message: "model_key is required here: this run is held to a turn budget and holds no model key now." }] });
+
 export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stopping, sealKey, getEnv, refuseRunOnePassword }: LaunchSecretDeps) {
   /** A run body's launch secrets taken out of it, before anything else reads the body: `mcp_auth`, the credentials a run's
    *  caller hands its per_run MCP servers for this run alone (mcp-probe.ts mcpAuthOf), and `model_key`, the run's own model
@@ -160,7 +165,11 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
     // brings none, to a run whose key its last turn's end erased, would reopen it on the server's. Refused from inside the
     // write, whatever key the server holds: 400 learning_needs_cap, nothing written, no claim.
     const ownKeyOnly = handed.model === undefined && launch?.learning?.settings !== undefined;
-    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined && !needsKey && !ownKeyOnly && !owed.length) return undefined;
+    // A run held to a turn budget spends its own key alone, as its start did (runs-over-store.ts prepareLaunch): a message
+    // that brings none, to a run whose turn's end erased it, would reopen it on the server's. Refused from inside the write,
+    // whatever key the server holds: 422 model_key_required, nothing written.
+    const turnKeyOnly = handed.model === undefined && launch?.features?.turn_budget_v1 === true && launch.hostScope !== undefined;
+    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined && !needsKey && !ownKeyOnly && !turnKeyOnly && !owed.length) return undefined;
     const origin = runModelOrigin(getEnv());
     return (current) => {
       const opened = openRunLaunch(sealKey, run.id, current);
@@ -171,6 +180,7 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
       // A message that hands no token keeps the run's; one that hands one replaces it from the run's next claim on.
       const onepassword = handed.onepassword ?? held.onepassword;
       if (!model && ownKeyOnly) throw new ApiError("learning_needs_cap", RUN_LEARNING_FOLLOW_UP_NEEDS_KEY);
+      if (!model && turnKeyOnly) throw turnKeyRequired();
       if (!model && needsKey) throw modelKeyRequired(true, getEnv());
       const unpaid = owed.length && revision ? keysOwed(revision, getEnv(), Object.keys(keys ?? {})) : [];
       if (unpaid.length) throw keysOwedRefusal(unpaid);

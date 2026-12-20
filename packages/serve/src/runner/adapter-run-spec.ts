@@ -32,7 +32,7 @@ import { liveForRun, type RunnerLive, runnerLiveOf } from "../live-reach.js";
 import { gatewayBaseCeiling, llmTiers, type ModelRef, nodeTiers, type PinnedModel, type Tier, thinkingLevel, TIERS, tierModelOf, workflowNodes } from "../model.js";
 import { heldRefusedProvider } from "../provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
-import { learningStartOf, seedFailed, type RunLaunch } from "../run-launch.js";
+import { learningStartOf, seedFailed, type RunLaunch, spendBound } from "../run-launch.js";
 import { launchAllowancesOf } from "../run-limits.js";
 import { offKeyProviders } from "../prices.js";
 import type { RevisionRow, RunRow, Store } from "../store/store.js";
@@ -1276,7 +1276,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     const tierKeys = keyed ? {} : await tierModelKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env, handBack: run.handBack, signal: run.signal }, learnedTiers(workflows));
     holdClaimed(cut, tierKeys);
     const tierEnv = claimModelEnv(deps.env, [tierKeys, toolEnv], runKey, claim);
-    for (const [tier, routed] of await learnedTierRoutes(workflows, tierEnv, (tier) => deps.routeOf(undefined, tierEnv, tier, PI_WIRES, undefined, cut))) {
+    for (const [tier, routed] of await learnedTierRoutes(workflows, tierEnv, (tier) => deps.routeOf(undefined, tierEnv, tier, PI_WIRES, undefined, cut), launch.features?.turn_budget_v1 === true)) {
       if ("why" in routed) tierUnreachable.set(tier, routed.why);
       else tierRoutes.set(tier, routed);
     }
@@ -1334,7 +1334,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   if (launch.features?.tool_admission_v1 && visibleMonid && Object.keys(visibleMonid).length) {
     throw new Error("Protected direct tool route is unavailable.");
   }
-  const monid = monidWhereHeld(visibleMonid, toolEnv, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
+  const monid = monidWhereHeld(visibleMonid, toolEnv, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => spendBound(launch), ...(fakes?.monid ? { fake: fakes.monid } : {}) });
   const catalog = withMonid(mcp, monid && { ...monid, tools: monid.tools.map((tool) => answersCut(tool, cut)) });
   const nonHandTools = (await bindNonHandTools(host, revision.kind, granted, run, context, results, root, launch, workflows, native, gate.permissions, tiers, catalog, () => route.model, replay)).map((tool) => answersCut(tool, cut));
   const sessionTools = [...handTools, ...nonHandTools];
@@ -1385,7 +1385,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
         if (!at) return { ref: { provider: PORT_PROVIDER, modelId: route.model } };
         // A capped run never sends a request it cannot price: an unpriced tier refuses the call, and the run goes on. A
         // ChatGPT plan's tier is not unpriced: it costs the run no dollars (capModelOf).
-        if (at.unpriced && !at.provider.plan && launch.maxCostUsd !== undefined) return { why: `${at.model} has no known price here, so this run's cost cap cannot hold its requests.` };
+        const unpriced = at.unpriced && !at.provider.plan ? unpricedTierWhy(at.model, launch) : undefined;
+        if (unpriced !== undefined) return { why: unpriced };
         return { ref: { provider: tierProvider(subagentRoute(tier)), modelId: at.model } };
       },
       preamble: [launch.operatorSystem, environmentLine(now, zone, folder)].filter(Boolean).join("\n\n"),
@@ -1605,12 +1606,15 @@ export function learnedTiers(workflows: readonly LearnedWorkflow[]): Tier[] {
  *  AGENT_MODEL_FAST, AGENT_MODEL_STRONG), through `routeOf` (the run's one route, as its own model's): the model a node
  *  of that tier runs on, priced at its own price. A tier with no model of its own is left out (its nodes run on the
  *  run's model); one whose route is refused is `why`, so its nodes fail in those words and never run on another model. */
-export async function learnedTierRoutes(workflows: readonly LearnedWorkflow[], env: NodeJS.ProcessEnv, routeOf: (tier: Tier) => Promise<ModelRoute>): Promise<Map<Tier, ModelRoute | { why: string }>> {
+export async function learnedTierRoutes(workflows: readonly LearnedWorkflow[], env: NodeJS.ProcessEnv, routeOf: (tier: Tier) => Promise<ModelRoute>, turnBound = false): Promise<Map<Tier, ModelRoute | { why: string }>> {
   const routes = new Map<Tier, ModelRoute | { why: string }>();
   for (const tier of learnedTiers(workflows)) {
     if (tierModelOf(env, tier) === undefined) continue;
     try {
-      routes.set(tier, await routeOf(tier));
+      const route = await routeOf(tier);
+      // Held to a turn budget (`turnBound`), a tier whose model has no price here is `why`: the turn's rule would admit
+      // its requests with nothing held. A ChatGPT plan's tier costs the run no dollars, so it is not unpriced; $0 is a price.
+      routes.set(tier, turnBound && route.unpriced && !route.provider.plan ? { why: `${route.named ?? route.model} has no known price here, so this turn's budget cannot hold its requests.` } : route);
     } catch (error) {
       routes.set(tier, { why: String((error as Error)?.message ?? error).slice(0, 300) });
     }
@@ -1651,6 +1655,9 @@ export async function learnedWorkflowHostTool(opts: {
   readonly modelName?: (tier: string | undefined) => string | undefined;
   /** A replay run's call nodes (runner/promotion.ts replayCallsFor): never a write run, reads cached. Absent: live. */
   readonly replay?: ReplayCalls;
+  /** The run's launch features: held to a turn budget (turn_budget_v1), a decision whose model has no price fails its node,
+   *  never sent (learned-workflow.ts decisions.turnBound). */
+  readonly features?: RunLaunch["features"];
 }): Promise<HostTool | undefined> {
   if (!learnsWorkflows(opts.kind, opts.workflows)) return undefined;
   const flows = opts.workflows;
@@ -1673,7 +1680,7 @@ export async function learnedWorkflowHostTool(opts: {
   // the claim's own), each booked on the run's one cap (ledger.decisions) and a refusal of it pausing the run
   // (ledger.pause). A run whose keys give none runs no decision node: the check refuses it before any node runs.
   const providers = await decisionProvidersIn(opts.env);
-  const decisions = providers ? { decisions: { providers, book: opts.run.ledger.decisions, pause: (refusal: Refusal) => opts.run.ledger.pause(refusal) } } : {};
+  const decisions = providers ? { decisions: { providers, book: opts.run.ledger.decisions, pause: (refusal: Refusal) => opts.run.ledger.pause(refusal), ...(opts.features?.turn_budget_v1 ? { turnBound: true } : {}) } } : {};
   // A call node's native web_search goes through the session's port too, labelled web_search, as the run's own does.
   const tool = learnedWorkflowTool({ workflows: flows, operatorSystem: opts.operatorSystem, redact: opts.run.redact, granted: opts.granted, ...(opts.plane ? { plane: opts.plane } : {}), env: opts.env, work: opts.work, models: tieredModels(byProvider) as never, modelOf, search: () => opts.run.ledger.models(WEB_SEARCH_TOOL), policy: opts.permissions.policy, denyFrom: opts.permissions.denyFrom, refresh: opts.permissions.refresh, filed: opts.permissions.filed, quota: opts.permissions.quota, mcpTools, ...(opts.mcp?.annotationsOf ? { mcpAnnotations: (name: string) => opts.mcp!.annotationsOf!(name) } : {}), nestedOf: (callId) => nestedBy.get(callId), ...decisions, ...(opts.workspace ? { workspace: opts.workspace } : {}), ...(opts.modelName ? { modelName: opts.modelName } : {}), ...(opts.replay ? { replay: opts.replay } : {}) });
   const host = hostToolOf(LEARNED_WORKFLOW_TOOL, tool as never, opts.ctx);
@@ -1915,7 +1922,7 @@ export async function browserHostTools(host: ToolHost, granted: readonly string[
   return { tools: binding.tools.flatMap((registration) => hostToolOf(BROWSER_TOOL, registration, ctx, RUNS_ONCE) ?? []), section: binding.section ?? (() => undefined) };
 }
 
-async function bindNonHandTools(host: ToolHost, kind: string, granted: readonly string[], run: AdapterRun, context: Context, results: ToolResults, root: string, { plane, operatorSystem }: Pick<RunLaunch, "plane" | "operatorSystem">, workflows: readonly LearnedWorkflow[], native: Extension[], permissions: RunPermissions, tiers: ReadonlyMap<string, LearnedTier>, mcp?: ClaimMcp, modelName?: (tier: string | undefined) => string | undefined, replay?: ReplayCalls): Promise<AdapterRunSpec["session"]["tools"]> {
+async function bindNonHandTools(host: ToolHost, kind: string, granted: readonly string[], run: AdapterRun, context: Context, results: ToolResults, root: string, { plane, operatorSystem, features }: Pick<RunLaunch, "plane" | "operatorSystem" | "features">, workflows: readonly LearnedWorkflow[], native: Extension[], permissions: RunPermissions, tiers: ReadonlyMap<string, LearnedTier>, mcp?: ClaimMcp, modelName?: (tier: string | undefined) => string | undefined, replay?: ReplayCalls): Promise<AdapterRunSpec["session"]["tools"]> {
   // Fail closed (browserListed): the browser binds only on the native route (BROWSER_ON_RUNNER) and with the claim's
   // one-ledger booking on its ToolHost (host.ledger.paid); otherwise its extension is not installed. learned_workflow
   // binds below with no web tool, so a learned run with no web tool still lists it.
@@ -1929,7 +1936,7 @@ async function bindNonHandTools(host: ToolHost, kind: string, granted: readonly 
   // the session's tools the harness is told of: its model nodes run on the session's proxied models (run.ledger.models),
   // each a request on the run's one route labelled learned_workflow. The agent's scoped keys (host.env) are its call
   // nodes'.
-  const learned = await learnedWorkflowHostTool({ run, kind, granted, plane, operatorSystem, env: host.env, work: root, workflows, permissions, ctx, tiers, ...(mcp ? { mcp } : {}), ...(host.workspace ? { workspace: host.workspace } : {}), ...(modelName ? { modelName } : {}), ...(replay ? { replay } : {}) });
+  const learned = await learnedWorkflowHostTool({ run, kind, granted, plane, operatorSystem, env: host.env, work: root, workflows, permissions, ctx, tiers, ...(features ? { features } : {}), ...(mcp ? { mcp } : {}), ...(host.workspace ? { workspace: host.workspace } : {}), ...(modelName ? { modelName } : {}), ...(replay ? { replay } : {}) });
   if (learned) tools.push(learned);
 
   // The browser (tl-browser), on pi's native route: tools.ts's own binding on this run's ToolHost (its store, claim and seal
@@ -1960,4 +1967,14 @@ export async function mcpReachOf(deps: Pick<AdapterSpecDeps, "mcpLoopback" | "mc
   if (!deps.mcpLoopback) return {};
   const own = [...(deps.mcpOwn ?? []), ...((await deps.mcpOwnOf?.()) ?? [])];
   return { loopback: true, ...(own.length ? { own } : {}) };
+}
+
+/** Why a subagent tier on `model`, which has no price here, refuses its call on run `launch`: one bound by its cap or,
+ *  with none, its turn's budget (run-launch.ts spendBound) never sends a request it cannot price. Undefined for a run
+ *  bound by neither. */
+export function unpricedTierWhy(model: string, launch: Pick<RunLaunch, "maxCostUsd" | "features">): string | undefined {
+  if (!spendBound(launch)) return undefined;
+  return launch.maxCostUsd !== undefined
+    ? `${model} has no known price here, so this run's cost cap cannot hold its requests.`
+    : `${model} has no known price here, so this turn's budget cannot hold its requests.`;
 }

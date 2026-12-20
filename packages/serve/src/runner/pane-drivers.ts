@@ -15,7 +15,7 @@ import type { AttachHandover } from "../agent-attach.js";
 import { AGY_CLI, CLAUDE_CLI, CLAUDE_HARNESS, CODEX_CLI, CODEX_WIRE, PI_CLI, type AttachCli } from "../attach-clis.js";
 import type { ModelRef } from "../model.js";
 import { modelOn, providerFor } from "../provider.js";
-import type { RunLaunch } from "../run-launch.js";
+import { type RunLaunch, spendBound } from "../run-launch.js";
 import { modelAskOf, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import type { ActivityClock } from "./activity-clock.js";
 import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
@@ -430,8 +430,11 @@ export const agyDriver: PaneDriver<AgyRoute, string> = {
     const chosen = launch.model ? { model: launch.model } : agyModel(env, revisionModel, { route: true });
     if ("why" in chosen) throw new Error(chosen.why);
     const { provider, named, priced, unpricedWhy } = await agyPricedRoute(env, chosen.model, (ask) => host.routeOf(ask, env, "default", PI_WIRES, undefined, redact));
-    if (launch.maxCostUsd !== undefined && (!priced?.price || priced.unpriced)) {
-      throw new Error(`agy can't run ${named} under this run's spend cap: the model has no price on this server, so the cap can't be kept${unpricedWhy ? ` (${unpricedWhy})` : ""}.`);
+    // Bound by its cap or, with none, its turn's guard (run-launch.ts spendBound): a request with no price can't be held
+    // against either, so it would go out at a $0 hold.
+    if (spendBound(launch) && (!priced?.price || priced.unpriced)) {
+      const bound = launch.maxCostUsd !== undefined ? ["this run's spend cap", "the cap"] : ["this turn's budget", "the budget"];
+      throw new Error(`agy can't run ${named} under ${bound[0]}: the model has no price on this server, so ${bound[1]} can't be kept${unpricedWhy ? ` (${unpricedWhy})` : ""}.`);
     }
     const route: AgyRoute = {
       model: provider.modelId,

@@ -164,7 +164,10 @@ export async function openFeedbackRound(store: Pick<Store, "runs" | "agents" | "
   // run's route (`canTurn` false), the grade is kept and the run is not opened again, never left to fail with no key. A
   // run that asked to learn with its own settings spends its own key alone (its end erased it), never the server's: its
   // grade is kept and opens no round, whatever key the server holds.
-  if (learning.settings || (launch && !canTurn(launch))) return null;
+  // A run held to a turn budget (its launch's turn_budget_v1 with a host scope) spends its own key alone too: its follow-up
+  // must bring one (routes/run-launch-secrets.ts messageSeal), and a grade hands none, so its grade opens no round either.
+  const turnKeyOnly = launch?.features?.turn_budget_v1 === true && launch.hostScope !== undefined;
+  if (learning.settings || turnKeyOnly || (launch && !canTurn(launch))) return null;
   // The run's end as the grade found it: the round keeps it (the run reads it while it looks back, and its end writes it
   // again), and opens the run again only at that end (`endedAt`), never at a later one a message's turn wrote meanwhile.
   const row = keptEndOfRow(run);

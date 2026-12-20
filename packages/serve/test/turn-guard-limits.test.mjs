@@ -1,11 +1,14 @@
 // A run held to a turn budget with no cap of its own stops at its turn's guard ($1,000): a pause no raise lifts, apart
 // from a capped run's raise. A logical turn is the usage head's turn: only a certified follow-up over a complete end cut
-// starts the next one, with a fresh guard, while an explicit cap counts every turn. No key, no network.
+// starts the next one, with a fresh guard, while an explicit cap counts every turn. No real key, no network: a follow-up
+// brings a dummy key of the run's own, as a run held to a turn budget must.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { serve } from "./support.mjs";
+import { serve, withEnv } from "./support.mjs";
 import { agentWithRevision } from "./store-helpers.mjs";
 import { cpu, evidence } from "./turn-evidence.mjs";
+
+const { MODEL_PROVIDER } = await import("../dist/model.js");
 
 const scope = { source: "example", kind: "session", id: "scope-42", version: "1" };
 const id = "run-1";
@@ -56,10 +59,12 @@ test("a balance stop and its resume keep the turn and its spend", async (t) => {
 });
 
 test("a late correction to an earlier turn's line counts once against the cap and never against the next turn's guard", async (t) => {
+  // A server with a model gateway; the run's gateway model is one its follow-up's own key spends.
+  withEnv(t, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: `not-a-secret-${"server-key"}` });
   const { api, store } = await serve(t, { runner: false });
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
-    input: { content: "Start." }, title: "First", place: { mode: "runner" }, max_cost_usd: 8,
+    input: { content: "Start." }, title: "First", place: { mode: "runner" }, max_cost_usd: 8, model: { provider: MODEL_PROVIDER, modelId: "claude-sonnet-5-5" },
     host_scope: scope, turn_id: "one", turn_rates: { "*": 1 }, features: { turn_budget_v1: true },
   } });
   const claim = await store.claim(id, "runner", { leaseMs: 30_000 });
@@ -67,7 +72,7 @@ test("a late correction to an earlier turn's line counts once against the cap an
   const { epoch, endedAt } = await store.runs.get(id);
   // Turn one spent $5 of compute; its end cut is complete.
   const first = await evidence(store, id, 23);
-  const follow = { content: "Continue.", expect_mode: "follow_up", follow_up_after: `${epoch}.${endedAt}`, expected_turn_id: "one" };
+  const follow = { content: "Continue.", expect_mode: "follow_up", follow_up_after: `${epoch}.${endedAt}`, expected_turn_id: "one", model_key: `not-a-secret-${"next-turn-key"}` };
   const next = await api("POST", `/runs/${id}/messages`, follow, { "idempotency-key": "next" });
   assert.equal(next.status, 202, JSON.stringify(next.body));
   const turnId = next.body.turn_budget.turn_id;

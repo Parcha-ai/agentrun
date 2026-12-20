@@ -291,6 +291,8 @@ export type LearnedWorkflowRun = {
     readonly providers: { readonly providers: Readonly<Record<string, DecisionProvider>>; readonly default: string };
     readonly book: RunDecisions;
     readonly pause?: (refusal: Refusal) => Promise<void>;
+    /** The run is held to a turn budget: a decision whose model has no price fails its node, never sent (decisionJudge). */
+    readonly turnBound?: boolean;
   };
   /** The run's MCP tools: each catalog name (`mcp:<server>/<tool>`) the claim's pin holds, which its revision grants, to
    *  the name the session's tools hold it by. A call node may name one of these; it runs as a call nested in the
@@ -543,7 +545,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     answered(key);
     return box.value as T;
   };
-  const judged = run.decisions ? await learnedJudge(run, run.decisions) : undefined;
+  const judged = run.decisions ? await learnedJudge(run, run.decisions, flow.name) : undefined;
   const runJudge = judged && nested
     ? (async (params: Parameters<typeof judged>[0]) => {
         const at = params as { label?: string; executionPath?: string; item?: { index: number }; decisionId?: string };
@@ -744,7 +746,7 @@ function decisionsOf(run: LearnedWorkflowRun, dsl: Parameters<typeof decisionsAs
  *  a call node's tool is at its effect; deny alone refuses, the rule the runner hands a claim its keys by), then admitted on the run's one cap and settled at what it charged
  *  (decisionJudge, as a workflow agent's decision is). A refusal of the cap pauses the run (`decisions.pause`): the
  *  decision node fails with the cap's words, and nothing is sent. */
-async function learnedJudge(run: LearnedWorkflowRun, decisions: NonNullable<LearnedWorkflowRun["decisions"]>) {
+async function learnedJudge(run: LearnedWorkflowRun, decisions: NonNullable<LearnedWorkflowRun["decisions"]>, workflow: string) {
   const [{ judgeFromProviders }, { decisionJudge }, { imageLoader }] = await Promise.all([import("@parcha/agentrun-dsl"), import("./runner/workflow-spec.js"), import("./pdf-pages.js")]);
   type Judge = ReturnType<typeof judgeFromProviders>;
   // A decision node's images (a page drawn by pdf_pages, a screenshot, an upload) are read through the run's own Workspace
@@ -754,9 +756,11 @@ async function learnedJudge(run: LearnedWorkflowRun, decisions: NonNullable<Lear
   const capped = decisionJudge<Judge>(inner, {
     getCap: () => decisions.book,
     providers: decisions.providers as never,
-    park: (refusal) => {
-      void decisions.pause?.({ refuse: refusal.message, forGood: refusal.forGood, code: "spend_cap_reached", ...(refusal.figures ? { figures: refusal.figures as never } : {}) });
+    // Awaited, so a stop the run can't keep (its journal refused the write) fails the call rather than answer as if kept.
+    park: async (refusal) => {
+      await decisions.pause?.({ refuse: refusal.message, forGood: refusal.forGood, code: "spend_cap_reached", ...(refusal.figures ? { figures: refusal.figures as never } : {}) });
     },
+    ...(decisions.turnBound ? { turnBound: { workflow } } : {}),
   });
   return (async (params: Parameters<Judge>[0]) => {
     const provider = params.provider ?? decisions.providers.default;

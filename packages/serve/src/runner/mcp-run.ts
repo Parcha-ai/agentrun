@@ -47,7 +47,7 @@ import { pinAnnotations } from "../learn/replay-calls.js";
 import { isDeepStrictEqual } from "node:util";
 import type { McpTools } from "../mcp-admission.js";
 import { recoverMcpCuts } from "../paid-calls.js";
-import type { RunLaunch } from "../run-launch.js";
+import { type RunLaunch, spendBound } from "../run-launch.js";
 import { approvalOf } from "./loop.js";
 import type { Claim } from "./loop-contract.js";
 import { mcpClaim, type McpClaimOptions, type McpClaimStep } from "./mcp-claim.js";
@@ -136,7 +136,7 @@ export interface McpForClaimOptions {
 }
 
 /** What a spec builder gives a claim's MCP for its metered jobs (`capped` and `media`), the same for every builder:
- *  whether its launch has a cap, and where a job's input media are read from: the run's eval web fake (`web`, as its
+ *  whether its launch is bound by a cap or its turn's guard (run-launch.ts spendBound), and where a job's input media are read from: the run's eval web fake (`web`, as its
  *  builder read the run's fakes, once), else the builder's `env`, in web_save's slots. */
 export function claimMetering(deps: { readonly store?: Pick<Store, "runs" | "settings" | "commands">; readonly data?: string; readonly env: NodeJS.ProcessEnv; readonly saveSlots?: SaveSlots; readonly mcpTools?: McpToolsFor },
   web: WebFake | undefined, launch: Pick<RunLaunch, "features" | "hostScope" | "maxCostUsd" | "turnRates">):
@@ -150,7 +150,7 @@ export function claimMetering(deps: { readonly store?: Pick<Store, "runs" | "set
     const { protectedLedger } = await import("./runner-ledger.js");
     return { ...tools, runner: protectedLedger(deps.store, claim, launch) };
   };
-  return { data: deps.data, capped: launch.maxCostUsd !== undefined, ...(launch.features?.tool_admission_v1 ? { protectedMcp } : {}),
+  return { data: deps.data, capped: spendBound(launch), ...(launch.features?.tool_admission_v1 ? { protectedMcp } : {}),
     media: { env: deps.env, ...(web ? { web } : {}), ...(deps.saveSlots ? { slots: deps.saveSlots } : {}) } };
 }
 

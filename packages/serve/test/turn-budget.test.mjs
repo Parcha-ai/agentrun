@@ -4,8 +4,9 @@ import { test } from "node:test";
 import { createIdempotency } from "../dist/idempotency.js";
 import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 import { message } from "../dist/runs-over-store.js";
-import { serve } from "./support.mjs";
+import { serve, withEnv } from "./support.mjs";
 import { turnBudget } from "../dist/turn-budget.js";
+import { MODEL_PROVIDER } from "../dist/model.js";
 
 const keys = () => createIdempotency({
   idempotency: new Map(),
@@ -38,24 +39,29 @@ test("protected commands replay before checking the current turn, beyond the ord
 
 const scope = { source: "example", kind: "session", id: "scope-42", version: "1" };
 const command = { kind: "steer", body: { message_id: "m", text: "Go on." } };
+/** A server whose model gateway it holds a key for. A run held to a turn budget spends its own key alone, so its
+ *  follow-up brings one (routes/run-launch-secrets.ts messageSeal), for the gateway model its launch pins. */
+const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: `not-a-secret-${"server-key"}` };
+const ON_GATEWAY = { model: { provider: MODEL_PROVIDER, modelId: "claude-sonnet-5-5" } };
+const MODEL_KEY = `not-a-secret-${"next-turn-key"}`;
 const receipt = {
   scope: "turn.run-1", key: "k", lifetimeMs: null, fingerprint: "test",
   answer: { status: 202, body: { message_id: "m", mode: "follow_up" } },
 };
 
-async function launch(store, features = {}) {
+async function launch(store, features = {}, extra = {}) {
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, {
     body: {
       input: { content: "Start." }, title: "First", place: { mode: "runner" },
-      host_scope: scope, turn_id: "one", max_cost_usd: 8, turn_rates: { "*": 1 }, features: { turn_budget_v1: true, ...features },
+      host_scope: scope, turn_id: "one", max_cost_usd: 8, turn_rates: { "*": 1 }, features: { turn_budget_v1: true, ...features }, ...extra,
     },
   });
   return store.claim(id, "runner", { leaseMs: 30_000 });
 }
 
-async function finish(store) {
-  const claim = await launch(store);
+async function finish(store, extra = {}) {
+  const claim = await launch(store, {}, extra);
   await store.runs.update(claim, { state: "ended", summary: "First answer." });
   const { epoch, endedAt } = await store.runs.get(id);
   return { epoch, endedAt };
@@ -168,13 +174,14 @@ test("a legacy launch rejects turn fields before resolve_only can fence a key", 
 import { cpu, evidence } from "./turn-evidence.mjs";
 
 test("a certified follow-up advances one baseline and replays after new usage", async (t) => {
+  withEnv(t, GATEWAY);
   const { api, store } = await serve(t, { runner: false });
-  const end = await finish(store);
+  const end = await finish(store, ON_GATEWAY);
   const usage = store.usageSnapshots;
   const first = await evidence(store, id, 23);
   const path = "/runs/" + id;
   const read = async () => (await api("GET", path)).body;
-  const body = { ...input, follow_up_after: end.epoch + "." + end.endedAt };
+  const body = { ...input, follow_up_after: end.epoch + "." + end.endedAt, model_key: MODEL_KEY };
   const send = (data = body, headers = request.headers) => api("POST", path + "/messages", data, headers);
   assert.equal((await read()).turn_budget?.turn_id, "one");
   const [a, b] = await Promise.all([send(), send()]);
@@ -297,12 +304,13 @@ for (const prior of [false, true]) test(`an ended run with an unknown fal cost o
 });
 
 test("an unknown fal cost prevents a follow-up until the journal measures it, then counts exactly once", async t => {
+  withEnv(t, GATEWAY);
   const { api, store } = await serve(t, { runner: false });
-  const end = await finish(store);
+  const end = await finish(store, ON_GATEWAY);
   await evidence(store, id, 5);
   await journal(store, fal, 6);
   const before = await store.runs.get(id);
-  const body = { ...input, follow_up_after: end.epoch + "." + end.endedAt };
+  const body = { ...input, follow_up_after: end.epoch + "." + end.endedAt, model_key: MODEL_KEY };
   const send = () => api("POST", "/runs/" + id + "/messages", body, request.headers);
   const refusal = await send();
   assert.equal(refusal.status, 409, JSON.stringify(refusal.body));

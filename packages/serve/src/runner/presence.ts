@@ -293,6 +293,27 @@ export function knowsRunToolDenies(version: string | null, server: string = RUNN
   return knowsSince(RUN_TOOL_DENIES_FLOOR, version, server);
 }
 
+/** The first release whose runners hold a run to its turn budget (turnbudget/1): its runner reads the launch's
+ *  `turn_budget_v1` pin and holds each step to the turn's guard and the run's cap (turn-limits.ts, adapter-run-spec.ts,
+ *  cli-run-spec.ts, media-loop.ts, run-child-host.ts). A runner before it reads the launch without the pin and holds a
+ *  step to the run's cap alone, or to none. A turn is read only from a complete usage cut, which needs the runner's own
+ *  live samples of a claim's computer and browser time (usage-sampler.ts, runner.ts startTimeSampler): a runner without
+ *  the sampler leaves every protected turn unread, so it can't run one. A protected run with no cap of its own is spend
+ *  bound too (run-launch.ts spendBound): its runner holds its metered calls (a Monid call, a media job) against the
+ *  guard. A runner before that meters them as a run with no cap, and holds nothing for an unpriced one. By
+ *  EXPECT_MODE_FLOOR's rule, the floor is set past the newest release tag when that change was written
+ *  (v0.1.0-beta.1033), with room for the releases tagged before it lands. If a release at or past this floor is tagged
+ *  without it, the floor moves past that release. A later change to what a runner holds a turn to moves the floor to
+ *  the release that carries it: a decision on a model with no price, refused where it would spend
+ *  (runner/workflow-spec.ts decisionJudging), moved it two past the newest release tag when that change was written
+ *  (v0.1.0-beta.1093). */
+export const TURN_BUDGET_FLOOR = "0.1.0-beta.1095";
+
+/** Whether a runner whose row says `version` holds a run to its turn budget (TURN_BUDGET_FLOOR), by knowsLearn's rule. */
+export function knowsTurnBudget(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(TURN_BUDGET_FLOOR, version, server);
+}
+
 /** Refuses a start that carries `tool_settings` (a run's own denies) while a runner that does not know them
  *  (knowsRunToolDenies) is there, by refuseLearnWhileEarlierRunner's rule: such a runner could claim the run and run the
  *  tools its start denied. 503 `unavailable`, retryable: nothing is written. Read at the start alone, as for
