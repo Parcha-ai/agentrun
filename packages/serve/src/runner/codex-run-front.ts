@@ -143,7 +143,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     };
     const refuse = (id: unknown, message: string) => toClient({ id, error: { code: -32600, message: `agentrun: ${message}` } });
     // Streamed text held back across its deltas (streamScreen), each client's own: one may join in the middle of an item.
-    const streams = opts.held ? streamScreen(opts.redact, opts.held) : undefined;
+    const streams = opts.held ? clientStreams(opts.redact, opts.held) : undefined;
     const attached = opts.session.attach({ send: (message) => {
       const screened = screenOut(message, asked);
       if (!screened) return;
@@ -289,27 +289,61 @@ export function screenOut(message: RpcMessage, asked: Map<unknown, string>): Rpc
   return message;
 }
 
-/** A streamed item's text (an `item/.../delta` notification's `delta`) as a client is sent it: each delta joined to what
- *  its item streamed before, redacted whole, less a tail as long as the widest spelling of a held value (held-form.ts
- *  widestForm), so a value split across deltas, two or more, is found whole and never sent in pieces; only output that
- *  comes from raw text before the tail goes (as key-refusal.ts redactedLive keeps it). What is held back goes, redacted
- *  whole, before the item's end (`item/completed`) or the turn's (`turn/completed`). */
+/** How much unsent raw text a stream keeps beyond its two held-back tails before it drops what it has sent: each delta
+ *  redacts no more than this window, so a long stream costs linear time and bounded memory. */
+export const STREAM_WINDOW = 16 << 10;
+/** The most raw text one stream may keep: one with no place to cut it (no cut leaves its redaction whole) past this
+ *  sends no more deltas; its item's end carries its whole text, redacted once. */
+export const STREAM_MAX = 256 << 10;
+
+/** The notifications whose text streams in pieces, and the field each carries a piece in. */
+const STREAMED: readonly [RegExp, string][] = [[/^item\/.+[dD]elta$/, "delta"], [/^item\/commandExecution\/terminalInteraction$/, "stdin"]];
+
+/** A streamed item's text (an `item/.../delta` notification's `delta`, a terminal interaction's `stdin`) as a client is
+ *  sent it: each piece joined to what its item streamed before and redacted on the joined text, less a tail as long as the
+ *  widest spelling of a held value (held-form.ts widestForm), so a value split across pieces, two or more, is found whole
+ *  and never sent in pieces; only output that comes from raw text before the tail goes (as key-refusal.ts redactedLive
+ *  keeps it). A window, not the whole stream: once the unsent text passes STREAM_WINDOW, what was sent is dropped up to a
+ *  cut a tail before what was sent, at a blank where one is, and only where redacting the two sides apart gives what
+ *  redacting them together does, so no held value ever spans the cut. What is held back goes, redacted whole, before the
+ *  item's end (`item/completed`) or the turn's (`turn/completed`). */
 export function streamScreen(redact: (text: string) => string, held: () => readonly string[]): (message: RpcMessage) => RpcMessage[] {
-  const streams = new Map<string, { message: RpcMessage; itemId: unknown; raw: string; sent: number }>();
-  const shown = (raw: string, whole: boolean): string => {
-    const out = redact(raw);
-    if (whole) return out;
-    const visible = raw.length - widestForm(held());
-    if (visible <= 0) return "";
+  type Stream = { message: RpcMessage; field: string; itemId: unknown; raw: string; sent: number; over: boolean };
+  const streams = new Map<string, Stream>();
+  const shown = (raw: string, out: string, hold: number): number => {
+    const visible = raw.length - hold;
+    if (visible <= 0) return 0;
     const shift = raw.length - out.length + 2 * (out.split("[redacted]").length - 1);
-    return out.slice(0, Math.max(0, visible - shift));
+    return Math.max(0, visible - shift);
   };
-  const next = (stream: { message: RpcMessage; raw: string; sent: number }, whole: boolean): RpcMessage[] => {
-    const text = shown(stream.raw, whole);
-    if (text.length <= stream.sent) return [];
-    const delta = text.slice(stream.sent);
-    stream.sent = text.length;
-    return [{ ...stream.message, params: { ...(stream.message.params as Record<string, unknown>), delta } }];
+  /** Drops what `stream` sent before a cut two tails back, where its redaction splits whole. */
+  const slide = (stream: Stream, hold: number): void => {
+    if (stream.raw.length <= STREAM_WINDOW + 2 * hold) return;
+    const limit = stream.raw.length - 2 * hold;
+    let blank = limit - 1;
+    while (blank > 0 && !/\s/.test(stream.raw[blank]!)) blank--;
+    const whole = redact(stream.raw);
+    for (const cut of blank > 0 ? [blank + 1, limit] : [limit]) {
+      const before = redact(stream.raw.slice(0, cut));
+      if (before.length > stream.sent) continue;
+      if (before + redact(stream.raw.slice(cut)) !== whole) continue;
+      stream.raw = stream.raw.slice(cut);
+      stream.sent -= before.length;
+      return;
+    }
+    // No cut keeps its redaction whole: past STREAM_MAX the stream sends no more pieces (its item's end has the text).
+    if (stream.raw.length > STREAM_MAX) (stream.over = true), (stream.raw = ""), (stream.sent = 0);
+  };
+  const piece = (stream: Stream, text: string): RpcMessage => ({ ...stream.message, params: { ...(stream.message.params as Record<string, unknown>), [stream.field]: text } });
+  const next = (stream: Stream, whole: boolean): RpcMessage[] => {
+    if (stream.over) return [];
+    const out = redact(stream.raw);
+    const hold = widestForm(held());
+    const keep = whole ? out.length : shown(stream.raw, out, hold);
+    const sending = keep > stream.sent ? out.slice(stream.sent, keep) : "";
+    stream.sent = Math.max(stream.sent, keep);
+    if (!whole) slide(stream, hold);
+    return sending ? [piece(stream, sending)] : [];
   };
   const flush = (itemId?: unknown): RpcMessage[] => {
     const out: RpcMessage[] = [];
@@ -323,17 +357,38 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
   return (message) => {
     const { method } = message;
     const params = (message.params ?? {}) as Record<string, unknown>;
-    if (typeof method === "string" && /^item\/.+[dD]elta$/.test(method) && typeof params.delta === "string") {
+    const field = typeof method === "string" ? STREAMED.find(([pattern]) => pattern.test(method))?.[1] : undefined;
+    if (field !== undefined && typeof params[field] === "string") {
       const key = JSON.stringify([method, params.itemId, params.contentIndex, params.summaryIndex]);
       let stream = streams.get(key);
-      if (!stream) streams.set(key, (stream = { message, itemId: params.itemId, raw: "", sent: 0 }));
+      if (!stream) streams.set(key, (stream = { message, field, itemId: params.itemId, raw: "", sent: 0, over: false }));
       stream.message = message;
-      stream.raw += params.delta;
+      if (stream.over) return [];
+      stream.raw += params[field] as string;
       return next(stream, false);
     }
     if (method === "item/completed") return [...flush((params.item as { id?: unknown } | undefined)?.id), message];
     if (method === "turn/completed") return [...flush(), message];
     return [message];
+  };
+}
+
+/** A client's streamed items: only those whose start (`item/started`) it was sent stream to it, through streamScreen; one
+ *  it joined in the middle of (a TUI that reconnects) streams nothing, its end (`item/completed`, the whole text, redacted
+ *  whole) its first word of it, so no piece of a held value split before the join reaches it. */
+export function clientStreams(redact: (text: string) => string, held: () => readonly string[]): (message: RpcMessage) => RpcMessage[] {
+  const screen = streamScreen(redact, held);
+  const started = new Set<unknown>();
+  return (message) => {
+    const { method } = message;
+    const params = (message.params ?? {}) as Record<string, unknown>;
+    if (method === "item/started") started.add((params.item as { id?: unknown } | undefined)?.id);
+    const streamed = typeof method === "string" && STREAMED.some(([pattern, field]) => pattern.test(method) && typeof params[field] === "string");
+    if (streamed && !started.has(params.itemId)) return [];
+    const out = screen(message);
+    if (method === "item/completed") started.delete((params.item as { id?: unknown } | undefined)?.id);
+    if (method === "turn/completed") started.clear();
+    return out;
   };
 }
 

@@ -376,6 +376,7 @@ test("a held value split across streamed deltas (two, three) never reaches a cli
   for (const pieces of [["Here: not-a-secret-0123", "456789abcdef done."], ["Here: not-a-se", "cret-01234567", "89abcdef done."]]) {
     const front = await startRunFront({
       session: { attach: (client) => ({ receive: (m) => {
+        client.send({ method: "item/started", params: { threadId: "th", turnId: "tu", item: { id: "i1", type: "agentMessage", text: "" } } });
         for (const delta of pieces) client.send({ method: "item/agentMessage/delta", params: { threadId: "th", turnId: "tu", itemId: "i1", delta } });
         client.send({ method: "item/completed", params: { threadId: "th", turnId: "tu", item: { id: "i1", type: "agentMessage", text: pieces.join("") } } });
         client.send({ id: m.id, result: { data: [] } });

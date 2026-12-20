@@ -267,6 +267,22 @@ test("agentrun codex refuses when the agent can't be read and checked: no run st
   }
 });
 
+test("--run on a run that ended before its session came up fails, task or no task: never the started task run's exit 0", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-run-ended");
+  const finished = { run_id: "run-7", status: "completed", console_url: "http://console.example/runs/run-7", result: { final_answer: "Done." } };
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  for (const more of [[], ["--task", "Fix it"]]) {
+    const { seen, base } = await standIn(t, { readyAfter: 1_000, finished });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex, ...more], { cwd: dir });
+    assert.equal(out.code, 1, out.err);
+    assert.equal(out.out, "", "no answer printed");
+    assert.match(out.err, /Run run-7 ended \(completed\) before its Codex session came up/);
+    assert.deepEqual([seen.creates, seen.messages], [[], []]);
+  }
+});
+
 test("--task is never sent with --run, and says so", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-task-run");
   const { seen, base } = await standIn(t, { readyAfter: 0 });

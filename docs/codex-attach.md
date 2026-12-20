@@ -74,9 +74,12 @@ app-server.
   as before, and so does a pane run while panes (`AGENTRUN_EXPERIMENTAL_CODEX_TUI`) are off. The route serves
   Codex-harness runs with no experiment flag. An open attach is checked again every 2 s: once the caller's key is
   revoked, or the run is over, the socket closes.
-- **Streamed text.** Each delta of a streamed item is joined to what came before it and redacted whole, less a tail
-  as long as the widest spelling of a held value, so a value split across deltas never reaches a client in pieces;
-  the tail goes before the item's end.
+- **Streamed text.** A client is sent the pieces of an item (its deltas, a terminal's stdin) only when it was sent the
+  item's start; one that joins in the middle of an item, a TUI that reconnects, gets that item whole at its end,
+  redacted whole. Each piece is joined to what came before it and redacted on the joined text, less a tail as long as
+  the widest spelling of a held value, so a value split across pieces never reaches a client that streams the item.
+  The window slides: what was sent is dropped, so a long stream costs linear time and bounded memory. What is held
+  back goes before the item's end. An MCP tool's progress message is redacted whole, as every frame is.
 - **The door.** A client's turn is the run's next message, written the way the console writes one (the same checks and
   the same row), under the client's id, so the hub answers its `turn/start`. It passes a message's guards
   (`message-guards.ts`): its harness offered, written in its agent's delete turn, and cut of what the run holds.
