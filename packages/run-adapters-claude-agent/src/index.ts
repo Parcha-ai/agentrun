@@ -15,3 +15,6 @@ export { listedTools, MCP_OUTPUT_TOKENS, RESULT_SIZE_KEY, toolServer, type ToolS
 export type { ServedTool } from "./host/tool-server.js";
 export { SIGN_IN_MS as CLAUDE_SIGN_IN_MS, signInEnv as claudeSignInEnv } from "./login.js";
 export type { ClaudeSignIn, ClaudeSignInEnd } from "./login.js";
+export { ClaudeAttachHub, CLIENT_ID as CLAUDE_ATTACH_CLIENT_ID, HISTORY_MAX as CLAUDE_ATTACH_HISTORY_MAX, NOT_OFFERED as CLAUDE_ATTACH_NOT_OFFERED, TEXT_ONLY as CLAUDE_ATTACH_TEXT_ONLY } from "./attach.js";
+export type { Attached as ClaudeAttached, AttachClient as ClaudeAttachClient, AttachDoor as ClaudeAttachDoor, Frame as ClaudeAttachFrame } from "./attach.js";
+export type { ClaudeAttachSession } from "./adapter.js";

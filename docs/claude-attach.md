@@ -1,0 +1,72 @@
+# Design note: the stock `claude` terminal UI attached to a Claude Agent run
+
+Status: step 1 (the harness's attach point), 2026-12-20. The Codex design (`docs/codex-attach.md`) is the model: one run
+is one session, whatever the client, and every turn goes through the run's one door.
+
+**The rule.** A person's stock `claude` terminal UI is a client of a regular `claude-agent` run. It runs no loop and no
+tools of its own. The run's journal holds the conversation; the console, the API and every attached TUI read the same history.
+
+## What the stock TUI needs
+
+The `claude` CLI has a thin-client mode, `claude --cloud <session>`: the UI reads a session's history and live events and
+posts the person's turns, while the loop runs elsewhere. A small shim on the person's machine (step 3) answers that
+mode's session calls from one WebSocket to the run. What the pinned CLI (2.1.286) does in that mode, checked against a
+stand-in session with the CLI's own recorded output:
+
+- It draws each block once the block ends, with a token counter while it streams, exactly as it does with a local loop.
+  So a client is sent whole messages and no stream events: each frame is redacted whole, and no delta has to be held
+  back across pieces.
+- It draws a tool call only under a name it knows (`Bash(npm test)`); a call to `mcp__hands__bash` draws nothing. The
+  shim renames the run's tools for display only. The journal and the console keep their real names.
+- It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
+  back under the client's own id, live and in the history.
+- `!command` is refused by the TUI itself in this mode. `@file` asks the session for suggestions and sends the text
+  plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): refused,
+  the run's model is set at its start. `/clear` and `/compact` arrive as plain text, and the harness sends its turns as
+  typed text (`client_composed`), so the CLI in the run reads them as words, never as commands. Esc is an `interrupt`.
+
+## Step 1: the attach point (this package)
+
+An adapter made with `attach: true` gives each session `attach(client, door)` (`src/attach.ts`).
+
+- **History from the journal.** On joining, a client is sent the conversation as the Agent SDK's messages, read from the
+  transcript the journal keeps (already cut of the run's held values): the main thread's user and assistant lines only
+  (a message taken mid-turn as the user message it was, and a prompt a recovery message carried under its submission's
+  id, as it went live), the latest 4 MiB of them whole. The latest messages sent live
+  follow it unless it holds them, since the journal takes a message a moment after it is sent. No drive needs to run: a
+  client that attaches between turns starts nothing. Nothing else reaches a client before its history.
+- **Live messages.** Each message a drive's CLI emits goes to every client: each turn's user message, whoever sent it
+  (the CLI does not echo it, so the harness tells the hub as it sends it), the model's blocks, tool results, and each
+  turn's result with no cost of the CLI's own (the run is billed by its own meter). Never a stream event, never a
+  system message (it names the runner's folders and config), never a sub-agent's message. A turn that ends with no
+  result from the CLI (a stop, a CLI that could not be started again, a turn that failed before its first message)
+  ends for clients in a result of their own (`error_during_execution`, no error text), as the TUI waits for one.
+- **One door.** A client's `user` event is the run's next message through the host's door, the console's own way in,
+  under the client's id when that is a UUID no message has (else a new one); its text only (an image or a file names
+  the client's machine). A client's turns go one after another, in its order. Its `interrupt` (the host's stop of the
+  turn) goes at once, and again once the door has taken the turns it sent before it, so it stops what it typed. Any
+  attached client may stop the run's turn, as with Codex. The turns it sends after a stop wait for it. Every
+  other control request is refused in words, to that client alone; nothing a client sends reaches the CLI.
+- **No hold of its own.** The host already holds a run between turns while a client is attached. Between turns the CLI
+  exits and the run waits; the next turn resumes the CLI from the journal, as any turn does.
+
+## Frames
+
+One JSON object per WebSocket text frame. The host redacts every frame it sends.
+
+Hub to client:
+- `{"history": [...], "open": bool, "truncated"?: true, "error"?: "..."}`: once, first. `open`: a turn runs now and
+  its result has not been sent.
+- `{"message": <SDK message>}`: live, to every client; or a `control_response` to the one client that asked.
+- `{"ack": A}` or `{"ack": A, "error": {"message", "data"?}}`: the answer to a client's event that carried `ack`.
+
+Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A}`, where the payload is a `user` message, a
+`control_request`, or (later, for the run's asks) a `control_response`.
+
+## Next steps
+
+2. The host: the run's front takes a screen per harness (the Codex screen as it is, and one for these frames), the
+   runner opens it for `claude-agent` runs, and the attach route takes `claude`.
+3. `agentrun claude [--run ID]`: a regular run, the shim (a loopback proxy with a per-install CA for the TUI's
+   session calls alone), and the pinned stock CLI started against it.
+4. The run's asks as the TUI's permission dialog. 5. The Claude pane path removed.
