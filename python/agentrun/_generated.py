@@ -81,6 +81,7 @@ __all__ = [
     "CapabilitiesLearningModelKindsConnected",
     "CapabilitiesLearningModelKindsManaged",
     "CapabilitiesLinks",
+    "CapabilitiesMessageGuard",
     "CapabilitiesModels",
     "CapabilitiesPageGuard",
     "CapabilitiesPlaces",
@@ -11523,6 +11524,7 @@ class _CapabilitiesRequired(TypedDict):
     regions: list[Region]
     limits: Limits
     result_guard: CapabilitiesResultGuard
+    message_guard: CapabilitiesMessageGuard
     page_guard: CapabilitiesPageGuard
     budgets: CapabilitiesBudgets
     learning_model: CapabilitiesLearningModel
@@ -11860,6 +11862,10 @@ Usd: TypeAlias = "float"
 class CapabilitiesResultGuard(TypedDict):
     mode: Literal["off", "shadow", "gate"]
     injection: Literal["off", "direct", "operator_gateway", "unavailable"]
+
+
+class CapabilitiesMessageGuard(TypedDict):
+    mode: Literal["off", "gate"]
 
 
 class CapabilitiesPageGuard(TypedDict):

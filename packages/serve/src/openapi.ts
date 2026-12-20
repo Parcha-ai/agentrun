@@ -5329,7 +5329,7 @@ const CONSOLE_URL = (what: string): Json => ({ type: "string", format: "uri", de
 /** The RUN_FIELDS every run's view and summary hold (runs.ts): required, beside the contract's. */
 export const RUN_FIELDS_SENT = ["revision", "kind", "archived_at"];
 /** The capabilities every answer carries beside the contract's required ones (server.ts capabilitiesWith). */
-export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses", "budgets", "page_guard", "result_guard"];
+export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses", "budgets", "page_guard", "result_guard", "message_guard"];
 /** This server's own agent fields every agent answer carries (agents-store.ts agentView): required, beside the contract's. */
 export const AGENT_FIELDS_SENT = ["kind", "revision", "revisions", "archived_at"];
 /** The field every saved sign-in is sent with beside the contract's, required: `secret`, its one secret's metadata
@@ -6237,6 +6237,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       ...closed({ mode: { enum: ["off", "shadow", "gate"] }, injection: { enum: ["off", "direct", "operator_gateway", "unavailable"] } }),
       description: "Effective result moderation mode and operator page judge. With no launch hook the mode is off.",
       "x-agentrun-serve": "resultguard/1",
+    },
+    message_guard: {
+      ...closed({ mode: { enum: ["off", "gate"] } }),
+      description: "Whether a person's message is put to the launch hook's host before it is written (`gate`: the launch hook with AGENTRUN_MESSAGE_CHECK=1; else `off`, where messages are written as they always were): each turn a Codex client sends on a run's session (GET /v2/runs/{run_id}/attach/codex), and each POST /runs/{run_id}/messages a console key or session sends; never one a server token sends. The host's refusal is 403 `message_refused` in its words; no answer in 10 s, or one that is no verdict, is 503 `unavailable` (`details.reason` `message_check_unanswered`): nothing is written either way. On a server with a launch hook, a person a server token names (AgentRun-Caller) whose AgentRun-Caller-Role is not `owner` or `staff` (none counts as a member) attaches only while the mode is `gate` and the host allows a probe for that person: 403 while it is `off` or the host refuses them, 503 while it does not answer.",
+      "x-agentrun-serve": "messageguard/1",
     },
     page_guard: {
       ...closed({ mode: { enum: ["off", "warn", "shadow", "gate"] }, route: { enum: ["direct", "operator_gateway", "unavailable"] } }),

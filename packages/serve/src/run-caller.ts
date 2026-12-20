@@ -20,6 +20,10 @@ export const CALLER_HEADER = "agentrun-caller";
 /** A caller's name in the header: 1 to 128 letters, digits, `:`, `.`, `_`, `@` or `-`. */
 export const CALLER = /^[A-Za-z0-9:._@-]{1,128}$/;
 
+/** A caller as the server names one (server.ts callerOf: `token:<id>[/<name>]`, `key:<id>`): what an attach tells the
+ *  run's session (agent-attach.ts proxyAgentAttach), and what the session takes (message-check.ts). */
+export const SESSION_CALLER = /^[A-Za-z0-9:._@/-]{1,200}$/;
+
 /** The caller of a run a server token started (`id`, the token's id), for the person `name` a backend named, if any. */
 export const tokenCaller = (id: string, name?: string): string => (name === undefined ? `token:${id}` : `token:${id}/${name}`);
 /** The caller of a run a key made in the console started (`id`, the key's id). */

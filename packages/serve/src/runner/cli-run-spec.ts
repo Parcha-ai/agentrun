@@ -946,7 +946,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       session,
       door: {
         // A client's words are cut of what the run holds, as a console message's are, before they are written.
-        submit: (text, id) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness)) : heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id)),
+        // The person the server named at the client's attach (caller) is whom the turn is checked for (message-check.ts).
+        submit: (text, id, caller) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller)),
         interrupt,
       },
       listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },

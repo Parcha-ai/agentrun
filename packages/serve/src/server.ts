@@ -45,7 +45,7 @@ import { triggerRoutes } from "./routes/triggers.js";
 import { FETCH_GROUP_NAME, fetchGroupOf } from "./fetch-group.js";
 import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf } from "./browser-sends.js";
 import { httpListener } from "./http-listener.js";
-import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
+import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -305,6 +305,7 @@ import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
 import { listedEffect, noApproverWarnings, shellDecides, wildcardListed } from "./no-approver-warnings.js";
 import { besideLearningJudge, learningKeptOf, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
+import { memberAttach, refuseUnlessAllowed, serverMessageCheck } from "./message-check.js";
 import { GITHUB_OPERATOR } from "./runner/operator-github.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadStore } from "./uploads.js";
 import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
@@ -491,6 +492,9 @@ export type ServeOptions = {
   /** The launch hook (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, trigger-launch-hook.ts): each trigger firing that would start
    *  a run is handed to the host instead, which starts it through the API. None, firings start their runs here. */
   launchHook?: LaunchHook;
+  /** AGENTRUN_MESSAGE_CHECK=1 with the launch hook (message-check.ts): each person's message is put to the hook's host
+   *  before it is written. Taken only with launchHook. */
+  messageCheck?: boolean;
   /** The email hook (AGENTRUN_EMAIL_HOOK_URL and _SECRET, email-hook.ts): each email_send call of a run is handed to the
    *  host, which sends it, and the tools that read a mailbox are not offered. None, the tools run on the server's account. */
   emailHook?: LaunchHook;
@@ -993,6 +997,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     contract: CONTRACT,
     page_guard: pageGuardStatus(env),
     result_guard: { mode: "off", injection: "off" } as { mode: "off" | "shadow" | "gate"; injection: "off" | "direct" | "operator_gateway" | "unavailable" },
+    message_guard: { mode: "off" } as { mode: "off" | "gate" },
     server: { name: "@parcha/agentrun-serve", version: VERSION, platform: process.platform },
     /** What runs a run here (the contract's `runtimes`, informational): this server's runners, over its one store. */
     runtimes: ["runner"],
@@ -1676,7 +1681,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Whether the host judges what this server's agents learn (learning-judge.ts): an API-only server's, asked over its
   // launch hook; with no hook, it keeps nothing it can't judge. Runners read the row at each learning end, and ask the
   // server: one beside it in this process, one apart through the store, which the relay answers.
-  await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined, email: options.emailHook !== undefined });
+  // The message check (message-check.ts): asked here for a console key's or session's message, through the relay for a
+  // runner's Codex client turns, by the row below.
+  const messageChecks = serverMessageCheck(options.launchHook, options.messageCheck === true && options.launchHook !== undefined);
+  await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined, email: options.emailHook !== undefined, message_check: messageChecks.on });
   // An API-only server with no hook keeps nothing its agents learn: its start's launch_hook_off line names it
   // (launch-hook-off.ts), and capabilities.learning says it too (kept: false), for the console.
   // The same host answers a run's tool checks (tool-quotas.ts `check`) on any server with a launch hook, API-only or not:
@@ -1688,8 +1696,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const operatorTokens = new Map<string, number>();
   const seenOperatorToken = (token: string, expiresAt: number) => void operatorTokens.set(token, expiresAt);
   if (options.launchHook || options.emailHook) {
-    const unbeside = besideLearningJudge(data, options.launchHook, options.emailHook, seenOperatorToken);
-    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, emailHook: options.emailHook, sealKey: seal.key, seen: seenOperatorToken, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
+    // A verdict on a person's message that is not an allow forgets their attach probe (message-check.ts).
+    const answeredCheck = (ask: { kind: string; caller?: string | null }, verdict: object) => void (ask.kind === "message_check" && !("keep" in verdict) && messageChecks.forget(ask.caller ?? null));
+    const unbeside = besideLearningJudge(data, options.launchHook, options.emailHook, seenOperatorToken, answeredCheck, seal.key);
+    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, emailHook: options.emailHook, sealKey: seal.key, seen: seenOperatorToken, answered: answeredCheck, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
     learningJudgeStop = async () => {
       unbeside();
       await relay.close();
@@ -1790,6 +1800,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const resultMode = options.launchHook ? resultGuardFrom(env) : "off";
   const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made,
     result_guard: { mode: resultMode, injection: resultMode === "off" ? "off" : made.page_guard.route },
+    // The message check (message-check.ts): `gate` with the launch hook and AGENTRUN_MESSAGE_CHECK=1, else `off`.
+    message_guard: { mode: messageChecks.on ? "gate" : "off" },
     tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, email: { mode: options.emailHook ? "host" : "account" } } });
   const compose = (runner: RunnerShell = false) => hookSaid(askNeeds(offeredOnly(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched))));
   const recompose = () => void (caps = compose());
@@ -4124,6 +4136,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     apiOnly: () => options.apiOnly,
     bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
     triggers, targets, runWrite, cutHeld,
+    // A console key's or session's message, never a server token's (message-check.ts): put to the launch hook's host first.
+    checkMessage: async (req, run, text) => {
+      if (!messageChecks.on || byServerToken(req)) return;
+      await refuseUnlessAllowed(messageChecks.check, async () => ({ agent_id: run.agentId, run_id: run.id, workspace: (await store.runs.workspace(run.id)) ?? null, caller: callerOf(req) ?? null, labels: { ...(await store.runs.get(run.id))?.labels }, source: "api", text: await text() }));
+    },
     beforeSubmit: () => options.beforeSubmit,
     purgeInTurn: (agentId, id) => deleteInTurn(agentId, () => purgeRun(agentDeleteHost, id)),
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
@@ -5312,7 +5329,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     panes: () => process.env[CODEX_TUI_FLAG] === "1",
     harnessOff: async (cli) => harnessRefusal(await harnessesAllowed(), paneHarnessOf(cli)),
     runOver: (runId) => runOver(store, runId),
-    proxy: (req, socket, head, handover, runId, piped) => proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), piped),
+    // A member's attach (message-check.ts memberAttach), on a server behind a launch hook's host: only while each of their
+    // turns is checked and the host answers. A server with no launch hook attaches as it always did.
+    memberGate: async (req) => {
+      if (!options.launchHook || !memberAttach(req.headers, byServerToken(req))) return undefined;
+      if (!messageChecks.on) return "403 Forbidden";
+      const workspace = req.headers[WORKSPACE_HEADER];
+      const answered = await messageChecks.probe(callerOf(req) ?? "", typeof workspace === "string" ? workspace : null);
+      return answered === "allowed" ? undefined : answered === "refused" ? "403 Forbidden" : "503 Service Unavailable";
+    },
+    // The person the session's turns are checked for (message-check.ts), as this server names them.
+    proxy: (req, socket, head, handover, runId, piped) => proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), piped, undefined, callerOf(req)),
   });
 
   const { onRequest, onUpgrade } = httpListener({

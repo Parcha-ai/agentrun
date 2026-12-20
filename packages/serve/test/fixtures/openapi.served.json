@@ -502,6 +502,7 @@
         "Agent.run_blockers",
         "Agent.warnings",
         "Capabilities.result_guard",
+        "Capabilities.message_guard",
         "Capabilities.page_guard",
         "Capabilities.hosted",
         "Capabilities.deployments",
@@ -690,6 +691,7 @@
         "ErrorCode.too_many_scripts",
         "ErrorCode.script_call_unasked",
         "ErrorCode.pane_limit",
+        "ErrorCode.message_refused",
         "RunErrorCode.computer_unavailable",
         "RunErrorCode.runner_refused",
         "RunErrorCode.harness_not_allowed",
@@ -63275,7 +63277,8 @@
           "script_jail_off",
           "too_many_scripts",
           "script_call_unasked",
-          "pane_limit"
+          "pane_limit",
+          "message_refused"
         ],
         "x-agentrun-serve": "harnesses/1"
       },
@@ -63441,7 +63444,8 @@
           "harnesses",
           "budgets",
           "page_guard",
-          "result_guard"
+          "result_guard",
+          "message_guard"
         ],
         "properties": {
           "backend": {
@@ -63599,6 +63603,23 @@
             },
             "description": "Effective result moderation mode and operator page judge. With no launch hook the mode is off.",
             "x-agentrun-serve": "resultguard/1"
+          },
+          "message_guard": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "enum": [
+                  "off",
+                  "gate"
+                ]
+              }
+            },
+            "description": "Whether a person's message is put to the launch hook's host before it is written (`gate`: the launch hook with AGENTRUN_MESSAGE_CHECK=1; else `off`, where messages are written as they always were): each turn a Codex client sends on a run's session (GET /v2/runs/{run_id}/attach/codex), and each POST /runs/{run_id}/messages a console key or session sends; never one a server token sends. The host's refusal is 403 `message_refused` in its words; no answer in 10 s, or one that is no verdict, is 503 `unavailable` (`details.reason` `message_check_unanswered`): nothing is written either way. On a server with a launch hook, a person a server token names (AgentRun-Caller) whose AgentRun-Caller-Role is not `owner` or `staff` (none counts as a member) attaches only while the mode is `gate` and the host allows a probe for that person: 403 while it is `off` or the host refuses them, 503 while it does not answer.",
+            "x-agentrun-serve": "messageguard/1"
           },
           "page_guard": {
             "type": "object",

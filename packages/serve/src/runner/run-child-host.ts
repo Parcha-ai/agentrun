@@ -92,6 +92,7 @@ import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-rea
 import { putAgentAttach } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { ATTACH_FD_ENV, attachMessage } from "./codex-run-front.js";
+import { SESSION_CALLER } from "../run-caller.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
 import { messageText } from "../run-manifest.js";
@@ -1651,7 +1652,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     codexAttachDrop: async () => void (await store.agentAttaches.drop(claim, CODEX_CLI)),
     // The claim's own run: the message's checks and row are the console's (attachMessage).
-    codexAttachMessage: (text, id) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness)),
+    // The caller as the process tells it: the person the server named at the attach, kept to its shape.
+    codexAttachMessage: (text, id, caller) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), typeof caller === "string" && SESSION_CALLER.test(caller) ? caller : undefined, deps.data),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
     handOn: async (from, id, keyed) => {

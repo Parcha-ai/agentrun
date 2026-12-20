@@ -31,6 +31,9 @@ interface AttachUpgradeDeps {
   /** Why `cli`'s harness is not one this server offers now, as a message to the run is refused (refuseHarness), else none. */
   harnessOff(cli: PanePath[2]): Promise<string | undefined>;
   runOver(runId: string): Promise<boolean>;
+  /** A member's attach (message-check.ts memberAttach), refused in this status unless each of their turns is checked and
+   *  the check's host answers now; undefined for any other attach, which keeps this route's rule. */
+  memberGate(req: IncomingMessage): Promise<string | undefined>;
   proxy(req: IncomingMessage, socket: Duplex, head: Buffer, handover: AttachHandover, runId: string, piped: () => void): void;
 }
 
@@ -63,6 +66,11 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
         const gone = abortOnClose(socket);
         socket.once("end", () => gone.abort());
         const signal = AbortSignal.any([gone.signal, stopping.signal]);
+        // A member attaches only while each of their turns goes to the message check's host first, and it answers: before
+        // the run is read or a parked pane is woken.
+        const member = await deps.memberGate(req);
+        if (member) return deny(member);
+        if (signal.aborted) return void socket.destroy();
         if (workspace !== undefined) {
           if (!(await paneInWorkspace(deps.runs, workspace, runId, cli, deps))) return deny("403 Forbidden");
           if (signal.aborted) return void socket.destroy();

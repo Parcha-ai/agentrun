@@ -1576,6 +1576,9 @@ export type Capabilities = {
     mode: "off" | "shadow" | "gate";
     injection: "off" | "direct" | "operator_gateway" | "unavailable";
   };
+  message_guard: {
+    mode: "off" | "gate";
+  };
   page_guard: {
     mode: "off" | "warn" | "shadow" | "gate";
     route: "direct" | "operator_gateway" | "unavailable";

@@ -20,6 +20,7 @@ import { widestForm } from "../held-form.js";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Store } from "../store/store.js";
 import { endClients, SESSION_GONE, type SessionEnd } from "./codex-front.js";
+import { SESSION_CALLER } from "../run-caller.js";
 
 type RpcMessage = Record<string, unknown>;
 
@@ -28,9 +29,10 @@ export interface AttachableSession {
   attach(client: { send(message: RpcMessage): void }, door: AttachDoor): { receive(message: RpcMessage): void; close(): void };
 }
 
-/** The run's ways in for a client: its message (the run's next turn, under the client's id) and its stop of the turn. */
+/** The run's ways in for a client: its message (the run's next turn, under the client's id, from the person the server
+ *  named at its attach, `caller`, when it named one) and its stop of the turn. */
 export interface AttachDoor {
-  submit(text: string, id: string): Promise<void>;
+  submit(text: string, id: string, caller?: string): Promise<void>;
   interrupt(): Promise<void>;
 }
 
@@ -120,10 +122,14 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => join(ws));
+    // The person the server's attach route named (agent-attach.ts), taken only behind the session's own token: each of
+    // this client's turns is theirs (message-check.ts).
+    const named = req.headers["agentrun-caller"];
+    const caller = typeof named === "string" && SESSION_CALLER.test(named) ? named : undefined;
+    wss.handleUpgrade(req, socket, head, (ws) => join(ws, caller));
   };
 
-  function join(ws: WebSocket): void {
+  function join(ws: WebSocket, caller: string | undefined): void {
     clients.add(ws);
     heard.set(ws, Date.now());
     const alive = () => void heard.set(ws, Date.now());
@@ -160,7 +166,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       const screened = screenOut(message, asked);
       if (!screened) return;
       for (const one of streams ? streams(screened) : [screened]) toClient(one);
-    } }, opts.door);
+    } }, caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: () => opts.door.interrupt() });
     let gone = false;
     const leave = () => {
       if (gone) return;
@@ -435,9 +441,9 @@ const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
  *  (runs-over-store.ts message), with its checks (a run paused at its cap, one cancelled or archived) and its one row,
  *  under the client's id. A message the run takes as something else (the decline of an approval it waits on) is no turn
  *  of the client's: refused to it, in words. */
-export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>): Promise<void> {
+export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, caller?: string, data?: string): Promise<void> {
   // The server's own modules, loaded where this runs (the runner), never in a run's own process.
-  const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js")]);
+  const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { messageCheckOf, refuseUnlessAllowed }, { ApiError }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js")]);
   if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a turn needs some text");
   if (text.length > MAX_MESSAGE) throw new Error(`agentrun: a message is at most ${MAX_MESSAGE} characters`);
   if (typeof id !== "string" || !CLIENT_ID.test(id)) throw new Error("agentrun: a turn's id is not a client's");
@@ -447,6 +453,13 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
   // holds read there. A client's turn hands no secret of its own (a message's mcp_auth, model_key or keys), so none is cut.
   const guards = runnerMessageGuards(store, sealKey, refuseHarness);
   await guards.refuseHarness(moment.harness ?? DEFAULT_HARNESS);
+  // Every client's turn goes to the message check's host first, where the server checks messages (message-check.ts), as
+  // it would be written: refused, or unanswered, nothing is written and no turn starts. Outside the delete turn: the
+  // host's answer holds no other message to the agent's runs.
+  // Its refusal reaches the client with the error envelope a POST would answer (its JSON-RPC error's data).
+  await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ({ agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: await guards.cutHeld(runId, text) })).catch((error: unknown) => {
+    throw error instanceof ApiError ? Object.assign(new Error(error.message), { envelope: error.body(String(id)) }) : error;
+  });
   const sent = await guards.runWrite(moment.agentId, runId, async () => message(store, moment, await guards.cutHeld(runId, text), { requestId: id }));
   if (sent.messageId !== id) throw new Error("agentrun: the message declined the call the run waits on; no turn of its own starts. Read the thread for what ran.");
 }

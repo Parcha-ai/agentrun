@@ -415,9 +415,11 @@ function withoutPaths(params: Record<string, unknown>): Record<string, unknown> 
   return rest;
 }
 
-/** A JSON-RPC error for a client: the hub's refusal, app-server's own answer, or the failure in words. */
+/** A JSON-RPC error for a client: the hub's refusal, app-server's own answer, or the failure in words, with the host's
+ *  error envelope as its `data` where the door's refusal carries one (`envelope`: a message the server refused). */
 function errorOf(error: unknown): { code: number; message: string; data?: unknown } {
   if (error instanceof Refused) return { code: error.code, message: error.message };
   if (error instanceof RpcError) return { code: error.code, message: error.said, ...(error.data === undefined ? {} : { data: error.data }) };
-  return { code: -32000, message: `agentrun: ${String((error as Error)?.message ?? error).slice(0, 300)}` };
+  const envelope = (error as { envelope?: unknown } | null)?.envelope;
+  return { code: -32000, message: `agentrun: ${String((error as Error)?.message ?? error).slice(0, 300)}`, ...(typeof envelope === "object" && envelope !== null ? { data: envelope } : {}) };
 }

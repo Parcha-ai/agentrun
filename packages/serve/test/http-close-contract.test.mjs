@@ -228,7 +228,7 @@ test("pane waits watch socket close then end before lookup and also stop at shut
   const atLookup = [];
   const { paneUpgrade } = attachUpgradeRoutes({
     stopping, bearer: () => true, serverToken: () => true, workspaceRequired: () => false,
-    panes: () => true, harnessOff: async () => undefined,
+    panes: () => true, harnessOff: async () => undefined, memberGate: async () => undefined,
     pane(_id, _cli, signal) {
       atLookup.push(sockets[waits.length].eventNames());
       waits.push(signal);
