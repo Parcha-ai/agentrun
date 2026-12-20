@@ -45,16 +45,19 @@ export interface AttachTap {
   message(message: Frame, submission?: string): void;
 }
 
-/** A client id, kept as a turn's id and as its user message's id on the wire; else the hub makes one. */
+/** A client's ack or request id. A turn's id is kept only as a UUID (as a TUI makes one), so the user message comes back
+ *  under it, live and in the history; else the hub makes one. */
 export const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** The most of the conversation a client is sent on joining, in bytes of its JSON as UTF-8: the latest messages whole,
  *  the rest left out (`truncated`). Half of what a host lets a client leave unread, so the frame fits with room for the
  *  host's redaction. */
 export const HISTORY_MAX = 4 << 20;
-/** How many of the ids sent live the hub keeps, to refuse a client's turn under one of them (the journal has them a
- *  moment later). */
+/** How many of the ids sent live or taken by a client's turn the hub keeps, to refuse a client's turn under one of them
+ *  (the journal has them a moment later). */
 const WIRE_KEPT = 4096;
+/** The latest messages sent live the hub keeps, in bytes, for a client that joins before the journal holds them. */
+const RECENT_MAX = 1 << 20;
 /** The SDK message types a client is sent. */
 const SHOWN = new Set(['user', 'assistant', 'result']);
 
@@ -78,10 +81,16 @@ export interface AttachSource {
 const wireId = (uuid: unknown, submission: string | undefined): unknown => (submission && UUID.test(submission) ? submission : uuid);
 
 /** A transcript line as the SDK's message, or undefined for a line no client is shown: only the main thread's user and
- *  assistant lines (no sidechain, no meta line, no attachment, queue, cost or summary line). */
+ *  assistant lines (no sidechain, no meta line, no other attachment, queue, cost or summary line). A message taken
+ *  mid-turn is a `queued_command` attachment naming the user message it was: it is shown as that message. */
 export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) => string | undefined): Frame | undefined {
-  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; toolUseResult?: unknown };
-  if ((l.type !== 'user' && l.type !== 'assistant') || l.isSidechain === true || l.isMeta === true || !l.message || typeof l.uuid !== 'string') return undefined;
+  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; toolUseResult?: unknown; attachment?: { type?: unknown; prompt?: unknown; source_uuid?: unknown; isMeta?: unknown } };
+  if (l.isSidechain === true || l.isMeta === true) return undefined;
+  const queued = l.type === 'attachment' ? l.attachment : undefined;
+  if (queued?.type === 'queued_command' && queued.isMeta !== true && typeof queued.source_uuid === 'string' && (typeof queued.prompt === 'string' || Array.isArray(queued.prompt))) {
+    return { type: 'user', message: { role: 'user', content: queued.prompt }, uuid: wireId(queued.source_uuid, submissionOf(queued.source_uuid)), session_id: l.sessionId, parent_tool_use_id: null };
+  }
+  if ((l.type !== 'user' && l.type !== 'assistant') || !l.message || typeof l.uuid !== 'string') return undefined;
   return {
     type: l.type,
     message: l.message,
@@ -128,10 +137,14 @@ const said = (error: unknown): string => {
 export class ClaudeAttachHub implements AttachTap {
   /** Clients sent their history, to whom each live message goes. */
   private readonly live = new Set<AttachClient>();
-  /** Clients whose history is being read: what comes meanwhile is kept, and sent after it unless it already holds it. */
+  /** Clients whose history is being read: the frames for them meanwhile are kept, and sent after it, a message only if the
+   *  history does not hold it. */
   private readonly joining = new Map<AttachClient, Frame[]>();
-  /** The ids of the latest messages sent live, oldest first. */
+  /** The ids of the latest messages sent live and of the turns clients sent, oldest first. */
   private readonly wire = new Set<unknown>();
+  /** The latest user and assistant messages sent live (RECENT_MAX bytes), oldest first, with their sizes. */
+  private readonly recent: { message: Frame; bytes: number }[] = [];
+  private recentBytes = 0;
 
   constructor(private readonly source: AttachSource) {}
 
@@ -143,10 +156,27 @@ export class ClaudeAttachHub implements AttachTap {
   message(message: Frame, submission?: string): void {
     const shown = liveMessage(message, submission);
     if (!shown) return;
-    this.wire.add(shown.uuid);
-    if (this.wire.size > WIRE_KEPT) this.wire.delete(this.wire.values().next().value);
-    for (const kept of this.joining.values()) kept.push(shown);
+    this.take(shown.uuid);
+    if (shown.type !== 'result') {
+      const bytes = Buffer.byteLength(JSON.stringify(shown));
+      this.recent.push({ message: shown, bytes });
+      this.recentBytes += bytes;
+      while (this.recent.length > 1 && this.recentBytes > RECENT_MAX) this.recentBytes -= this.recent.shift()!.bytes;
+    }
+    for (const kept of this.joining.values()) kept.push({ message: shown });
     for (const client of this.live) this.deliver(client, { message: shown });
+  }
+
+  private take(id: unknown): void {
+    this.wire.add(id);
+    if (this.wire.size > WIRE_KEPT) this.wire.delete(this.wire.values().next().value);
+  }
+
+  /** A frame for one client: kept until its history is sent, dropped once it has gone. */
+  private reply(client: AttachClient, frame: Frame): void {
+    const kept = this.joining.get(client);
+    if (kept) kept.push(frame);
+    else if (this.live.has(client)) this.deliver(client, frame);
   }
 
   private deliver(client: AttachClient, frame: Frame): void {
@@ -163,15 +193,15 @@ export class ClaudeAttachHub implements AttachTap {
     // A client's turns go to the door one after another, in the order it sent them: the run's messages keep its order.
     // Its stop never waits behind them.
     let turns: Promise<void> = Promise.resolve();
-    this.joining.set(client, []);
-    void this.history().then((frame) => {
+    // The latest messages sent live go too unless the history holds them: the journal may not have them yet.
+    this.joining.set(client, this.recent.map((one) => ({ message: one.message })));
+    void this.history().then(({ frame, had }) => {
       const kept = this.joining.get(client);
       this.joining.delete(client);
       if (!open || !kept) return;
       this.deliver(client, frame);
       // A message the history already holds (written while it was read) goes once.
-      const had = new Set((frame.history as Frame[]).map((one) => one.uuid));
-      for (const one of kept) if (!had.has(one.uuid)) this.deliver(client, { message: one });
+      for (const one of kept) if (!(one.message && had.has((one.message as Frame).uuid))) this.deliver(client, one);
       this.live.add(client);
     });
     return {
@@ -190,7 +220,7 @@ export class ClaudeAttachHub implements AttachTap {
 
   /** The conversation so far, the latest HISTORY_MAX bytes of it, whole messages. A read that fails is said in the frame:
    *  the client is told, never shown an empty conversation as the run's. */
-  private async history(): Promise<Frame> {
+  private async history(): Promise<{ frame: Frame; had: Set<unknown> }> {
     const open = this.source.open();
     try {
       const { lines, submissionOf } = await this.source.history();
@@ -198,10 +228,10 @@ export class ClaudeAttachHub implements AttachTap {
       let bytes = 0;
       let from = messages.length;
       while (from > 0 && (bytes += Buffer.byteLength(JSON.stringify(messages[from - 1])) + 1) <= HISTORY_MAX) from -= 1;
-      return { history: messages.slice(from), open, ...(from > 0 ? { truncated: true } : {}) };
+      return { frame: { history: messages.slice(from), open, ...(from > 0 ? { truncated: true } : {}) }, had: new Set(messages.map((one) => one.uuid)) };
     } catch (error) {
       this.source.log?.('claude attach: the history could not be read', { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      return { history: [], open, error: "agentrun: the run's conversation could not be read: attach again" };
+      return { frame: { history: [], open, error: "agentrun: the run's conversation could not be read: attach again" }, had: new Set() };
     }
   }
 
@@ -213,13 +243,15 @@ export class ClaudeAttachHub implements AttachTap {
     const done = (error?: unknown) => {
       if (ack === undefined) return;
       const envelope = (error as { envelope?: unknown } | undefined)?.envelope;
-      this.deliver(client, error === undefined ? { ack } : { ack, error: { message: said(error), ...(envelope && typeof envelope === 'object' ? { data: envelope } : {}) } });
+      this.reply(client, error === undefined ? { ack } : { ack, error: { message: said(error), ...(envelope && typeof envelope === 'object' ? { data: envelope } : {}) } });
     };
     if (event.type === 'user') {
       try {
         const text = textOf((event.message as { content?: unknown } | undefined)?.content);
         const given = event.uuid;
-        const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.wire.has(given) && !this.source.used(given) ? given : randomUUID();
+        const id = typeof given === 'string' && UUID.test(given) && !this.wire.has(given) && !this.source.used(given) ? given : randomUUID();
+        // Taken before the door answers: another client's turn under the same id gets one of its own.
+        this.take(id);
         await door.submit(text, id);
         done();
       } catch (error) {
@@ -231,7 +263,7 @@ export class ClaudeAttachHub implements AttachTap {
       const requestId = event.request_id;
       if (typeof requestId !== 'string' || !CLIENT_ID.test(requestId)) return;
       const subtype = (event.request as { subtype?: unknown } | undefined)?.subtype;
-      const reply = (error?: string) => this.deliver(client, { message: { type: 'control_response', response: error === undefined ? { subtype: 'success', request_id: requestId } : { subtype: 'error', request_id: requestId, error } } });
+      const reply = (error?: string) => this.reply(client, { message: { type: 'control_response', response: error === undefined ? { subtype: 'success', request_id: requestId } : { subtype: 'error', request_id: requestId, error } } });
       if (subtype !== 'interrupt') return void (reply(NOT_OFFERED), done());
       try {
         await door.interrupt();

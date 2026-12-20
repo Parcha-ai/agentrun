@@ -30,16 +30,19 @@ stand-in session with the CLI's own recorded output:
 An adapter made with `attach: true` gives each session `attach(client, door)` (`src/attach.ts`).
 
 - **History from the journal.** On joining, a client is sent the conversation as the Agent SDK's messages, read from the
-  transcript the journal keeps (already cut of the run's held values): the main thread's user and assistant lines only,
-  the latest 4 MiB of them whole. No drive needs to run: a client that attaches between turns starts nothing.
+  transcript the journal keeps (already cut of the run's held values): the main thread's user and assistant lines only
+  (a message taken mid-turn as the user message it was), the latest 4 MiB of them whole. The latest messages sent live
+  follow it unless it holds them, since the journal takes a message a moment after it is sent. No drive needs to run: a
+  client that attaches between turns starts nothing. Nothing else reaches a client before its history.
 - **Live messages.** Each message a drive's CLI emits goes to every client: each turn's user message, whoever sent it
   (the CLI does not echo it, so the harness tells the hub as it sends it), the model's blocks, tool results, and each
   turn's result with no cost of the CLI's own (the run is billed by its own meter). Never a stream event, never a
-  system message (it names the runner's folders and config).
+  system message (it names the runner's folders and config), never a sub-agent's message. A turn stopped before its
+  result ends for clients in a result of their own (`error_during_execution`, no error text), as the TUI waits for one.
 - **One door.** A client's `user` event is the run's next message through the host's door, the console's own way in,
-  under the client's id; its text only (an image or a file names the client's machine). A client's turns go one after
-  another, in its order. `interrupt` is the host's stop of the turn. Every other control request is refused in words,
-  to that client alone; nothing a client sends reaches the CLI.
+  under the client's id when that is a UUID no message has (else a new one); its text only (an image or a file names
+  the client's machine). A client's turns go one after another, in its order. `interrupt` is the host's stop of the
+  turn. Every other control request is refused in words, to that client alone; nothing a client sends reaches the CLI.
 - **No hold of its own.** The host already holds a run between turns while a client is attached. Between turns the CLI
   exits and the run waits; the next turn resumes the CLI from the journal, as any turn does.
 
