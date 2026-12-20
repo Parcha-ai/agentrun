@@ -46,6 +46,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AwaitingCharge, bookingNumbersValid, rebooked, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf } from "@parcha/agentrun-kernel";
 import { operatorDecisions } from "./runner/jev-allowance.js";
 import { type ReceiptReports, receiptReports, journalBookings, keptCharges, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
+import { absorbedProviders } from "./absorbed.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
 import { sendCountsOf } from "./browser-sends.js";
@@ -1641,17 +1642,28 @@ class JournalPrefixes {
   }
 }
 
-/** A matched hold bounds admission only. Missing answers stay unknown for billing. */
+/** A matched hold bounds admission only. Missing answers stay unknown for billing. A model request of a provider this
+ *  server absorbs (absorbed.ts) holds no reservation, and none is needed: the run's cap never counts it, so one with no
+ *  figure counts as nothing for room here (`absorbedModel`). */
 export async function boundedJournal(store: Store, runId: string, turnId: string, boundaries: readonly UsageTurnBoundary[],
   lines: UsageCutLine[], originals: RunUsageLine[], unknowns: Map<RunUsageLine, string[]>) {
   const charges = await keptCharges(store, runId, turnId);
   const overlap: Record<string, number> = Object.create(null);
+  const absorbed = absorbedProviders(process.env);
   let reserved = 0;
+  let bridged = false;
   const projected = [...lines];
   for (const [index, line] of lines.entries()) {
     const source = originals[index]!;
     if (boundaries.length > 1 && !(source as RunUsageLine & { turnId?: string }).turnId) return;
     if (!line.billable || line.providerMicros !== null) continue;
+    if (absorbedModel(line, absorbed)) {
+      const known = actualMicros(source.so_far_usd ?? 0);
+      if (known === null) return;
+      projected[index] = { ...line, providerMicros: known };
+      bridged = true;
+      continue;
+    }
     const count = source.unpriced;
     if (line.turnId !== turnId || !count || count < 1 || line.on_model_key) return;
     const known = actualMicros(source.so_far_usd ?? 0);
@@ -1675,8 +1687,16 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
     } else return;
     projected[index] = { ...line, providerMicros: known };
   }
-  return reserved > 0 && Number.isSafeInteger(reserved) ? { lines: projected, reserved, overlap } : undefined;
+  return (reserved > 0 || bridged) && Number.isSafeInteger(reserved) ? { lines: projected, reserved, overlap } : undefined;
 }
+
+/** Whether `line` is model requests of a provider this server absorbs: a `tokens` line, whose charger the server
+ *  assigns from the request's route (chargedByOf, or a decision's provider). Never a `tools` line: a paid step of the
+ *  run's own MCP server is booked under the server's saved name (mcp-gateway.ts), whatever that name is. */
+const absorbedModel = (line: UsageCutLine, absorbed: ReadonlySet<string>): boolean => {
+  const charger = line.charged_by ?? line.provider;
+  return line.meter === "tokens" && !!charger && absorbed.has(charger);
+};
 
 // Match the entire decision epoch including retries. A missing reply still has no price.
 async function decisionRoom(store: Store, runId: string, turnId: string, boundaries: readonly UsageTurnBoundary[],
