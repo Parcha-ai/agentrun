@@ -125,11 +125,13 @@ export const SWEEP_OTHER_GROUPS: readonly SweepOtherGroups[] = ["off", "dry-run"
 export const OTHER_GROUPS_PER_SWEEP = 20;
 
 /**
- * How long another group's newest image (the build its deployment starts from now) is kept past its last use (or its
- * making, where the vendor reports no use), whatever sweepAfterMs says: a deployment that made no computer for that
- * long pays one bake again, and none loses its current image in a quiet week.
+ * How long another group's image is kept past its last use (or its making, where the vendor reports no use), whatever
+ * sweepAfterMs says. Any of a group's builds may be a deployment's current one (two deployments may share a group and
+ * run different builds, and a vendor's last use need not follow the build order), so each is held as long: a
+ * deployment that made no computer from its build for that long pays one bake again, and none loses its current image
+ * in a quiet week.
  */
-export const OTHER_GROUP_NEWEST_KEEP_MS = 30 * 86_400_000;
+export const OTHER_GROUP_KEEP_MS = 30 * 86_400_000;
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const groupOf = (name: string) => name.slice(0, name.lastIndexOf("-"));
@@ -148,27 +150,19 @@ export function staleBakes(listed: readonly ListedBake[], current: { name: strin
 
 /**
  * The images of other groups of the bake's prefix (`<prefix>-<8 hex>-<12 hex>`, the 8 hex not its own) a sweep with
- * sweepOtherGroups takes: only one the listing read no machine or pool runs from (inUse false) and with a last use,
- * one of a group's older builds last used more than keepMs before now, a group's newest more than
- * OTHER_GROUP_NEWEST_KEEP_MS (or keepMs, if longer); never the current name or image; at most OTHER_GROUPS_PER_SWEEP,
- * the longest unused first. A listing that read no use (inUse absent) gives none.
+ * sweepOtherGroups takes: only one the listing read no machine or pool runs from (inUse false), with a last use more
+ * than OTHER_GROUP_KEEP_MS (or keepMs, if longer) before now; never the current name or image; at most
+ * OTHER_GROUPS_PER_SWEEP, the longest unused first. A listing that read no use (inUse absent) gives none.
  */
 export function otherGroupsStale(listed: readonly ListedBake[], current: { name: string; image: string }, now = Date.now(), keepMs = BAKE_KEEP_MS): ListedBake[] {
 	const group = groupOf(current.name);
 	const seed = new RegExp(`^${escape(groupOf(group))}-([0-9a-f]{8})-[0-9a-f]{12}$`);
 	const own = group.slice(group.lastIndexOf("-") + 1);
-	// Each other group's newest last use, from every image of it listed (in use or not).
-	const newest = new Map<string, number>();
-	for (const { name, lastUsedAt } of listed) {
-		const of = seed.exec(name)?.[1];
-		if (of !== undefined && lastUsedAt !== undefined) newest.set(of, Math.max(newest.get(of) ?? 0, lastUsedAt.getTime()));
-	}
+	const floor = Math.max(OTHER_GROUP_KEEP_MS, keepMs);
 	return listed
 		.filter(({ image, name, lastUsedAt, inUse }) => {
 			const of = seed.exec(name)?.[1];
-			if (of === undefined || of === own || name === current.name || image === current.image || inUse !== false || lastUsedAt === undefined) return false;
-			const isNewest = lastUsedAt.getTime() >= (newest.get(of) ?? 0);
-			return now - lastUsedAt.getTime() > (isNewest ? Math.max(OTHER_GROUP_NEWEST_KEEP_MS, keepMs) : keepMs);
+			return of !== undefined && of !== own && name !== current.name && image !== current.image && inUse === false && lastUsedAt !== undefined && now - lastUsedAt.getTime() > floor;
 		})
 		.sort((a, b) => (a.lastUsedAt as Date).getTime() - (b.lastUsedAt as Date).getTime())
 		.slice(0, OTHER_GROUPS_PER_SWEEP);
