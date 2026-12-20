@@ -14,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
-import { childSignals, endedFirst, keptTerminal, signalled, textMessages } from "./codex.mjs";
+import { childSignals, endedFirst, keptTerminal, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, attachPath, attachRefusal, call, cancelUnattached, endOf, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
@@ -157,7 +157,11 @@ export const CLAUDE = {
     // or a TUI that never started. `why` ends the line said.
     let cancelled = false;
     const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
-    const ownRun = made ? (why) => (cancelled ? undefined : ((cancelled = true), cancelUnattached({ cli, target, io, say, runId, ownMessages, ...(why ? { why } : {}) }))) : undefined;
+    const ownRun = made ? (why, said = io) => (cancelled ? undefined : ((cancelled = true), cancelUnattached({ cli, target, io: said, say, runId, ownMessages, ...(why ? { why } : {}) }))) : undefined;
+    // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before its TUI: that run goes too. A hung-up terminal
+    // (SIGHUP) is told nothing.
+    const quiet = { stdout: { write: () => true }, stderr: { write: () => true } };
+    const starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? quiet : io)) : undefined;
     let over;
     // The wait for the run's session stops at a refusal of the attach route as the shim's own does (a 4xx but 408 and
     // 429), but for its 404: a session not up yet.
@@ -181,6 +185,7 @@ export const CLAUDE = {
     const launch = claudeLaunch(shim, { env });
     // The terminal as the TUI found it, put back when a signal ends the TUI.
     const terminal = keptTerminal(io.stdout);
+    starting?.();
     const tui = spawn(program, launch.args, { stdio: "inherit", cwd: launch.cwd, env: launch.env });
     // Ctrl-C is the TUI's; a SIGTERM or SIGHUP is passed on to it, and its folder is removed once it has exited.
     const signals = childSignals(tui);

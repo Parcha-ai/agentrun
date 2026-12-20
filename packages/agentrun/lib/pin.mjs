@@ -29,9 +29,19 @@ const runnable = (file) => {
   }
 };
 
-/** Whether `file`, and each folder from `top` down to it, is this user's alone: owned by this user, no link, and no one
- *  else may write it. A cached program was checked when it was fetched, so it is run only while nothing else could have
- *  changed it since. */
+/** Whether `path` is this user's alone: owned by this user, no link, and no one else may write it. */
+function ownedAlone(path) {
+  const uid = process.getuid?.();
+  try {
+    const stat = lstatSync(path);
+    return !stat.isSymbolicLink() && (uid === undefined || stat.uid === uid) && (stat.mode & 0o022) === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `file`, and each folder from `top` down to it, is this user's alone (ownedAlone), and runnable. A cached
+ *  program was checked when it was fetched, so it is run only while nothing else could have changed it since. */
 function ownedFrom(top, file) {
   const chain = [file];
   for (let path = file; path !== top; ) {
@@ -39,16 +49,7 @@ function ownedFrom(top, file) {
     if (up === path) return false;
     chain.push((path = up));
   }
-  const uid = process.getuid?.();
-  try {
-    for (const path of chain) {
-      const stat = lstatSync(path);
-      if (stat.isSymbolicLink() || (uid !== undefined && stat.uid !== uid) || (stat.mode & 0o022) !== 0) return false;
-    }
-  } catch {
-    return false;
-  }
-  return runnable(file);
+  return chain.every(ownedAlone) && runnable(file);
 }
 
 /** The first `name` this user may run in PATH's folders, in order, or undefined. A relative or empty entry means the
@@ -89,9 +90,13 @@ const registryOf = (env) => (env.npm_config_registry || "https://registry.npmjs.
  *  as it is fetched, `size` how big it is. Throws PinError when the download fails or the package is not the pinned one. */
 export async function pinnedPackage({ env, io, say, label, platform, path, dir, inside, pin, size, get = fetch }) {
   const root = dirname(dir);
-  if (ownedFrom(root, join(dir, inside))) return join(dir, inside);
-  if (existsSync(dir)) throw new PinError(`${dir} holds no ${label} this user alone could have changed since it was checked: remove that folder, and the pinned one is fetched again`);
+  const program = join(dir, inside);
+  if (ownedFrom(root, program)) return program;
   mkdirSync(root, { recursive: true, mode: 0o700 });
+  // The folder it goes in, checked before anything is fetched: one that someone else may write would let them put
+  // another program in place of the checked one.
+  if (!ownedAlone(root)) throw new PinError(`${root} is not this user's alone (another's, a link, or others may write it): remove it, or make it yours alone, and the pinned ${label} is fetched again`);
+  if (existsSync(dir)) throw new PinError(`${dir} holds no ${label} this user alone could have changed since it was checked: remove that folder, and the pinned one is fetched again`);
   const work = mkdtempSync(join(root, `.${basename(dir)}-`));
   try {
     io.stderr.write(`${say}: fetching ${label} for ${platform} (${size}, once) into ${dir}\n`);
@@ -122,13 +127,19 @@ export async function pinnedPackage({ env, io, say, label, platform, path, dir, 
       const path = join(entry.parentPath ?? entry.path, entry.name);
       chmodSync(path, statSync(path).mode & 0o0755);
     }
+    // Put in place, or put there first by another command: either way, checked where it is before it is run.
+    let moved;
     try {
       renameSync(work, dir);
     } catch (error) {
-      // Another command put it in place first: that one is checked too.
-      if (!ownedFrom(root, join(dir, inside))) throw new PinError(`the pinned ${label} could not be put in ${dir}: ${error.code ?? error.message}`);
+      moved = error;
     }
-    return join(dir, inside);
+    if (!ownedFrom(root, program)) {
+      // Put there by this command (its program a link, say): taken away again, so the next fetch is not stopped by it.
+      if (!moved) rmSync(dir, { recursive: true, force: true });
+      throw new PinError(`the pinned ${label} could not be put in ${dir}${moved ? `: ${moved.code ?? moved.message}` : ": its program is not a file of this user's alone"}`);
+    }
+    return program;
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

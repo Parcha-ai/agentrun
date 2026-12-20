@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { constants as osConstants, homedir } from "node:os";
 import { join } from "node:path";
@@ -291,6 +291,33 @@ test("the pinned Claude Code: fetched once from the SDK's platform package, held
   await assert.rejects(pinnedClaude({ env: otherEnv, io: quiet, platform: "linux-x64" }), (error) => error instanceof PinError && /the Claude Code 2\.1\.286 package fetched for linux-x64 is not the pinned one/.test(error.message));
   assert.deepEqual(readdirSync(join(other.dir, ".cache", "agentrun", "claude")), [], "no folder, no tarball, nothing unpacked");
   await assert.rejects(pinnedClaude({ env: otherEnv, io: quiet, platform: "sunos-sparc" }), /no pinned Claude Code 2\.1\.286 for this machine \(sunos-sparc\)/);
+
+  // A package whose program is a link (to a program anywhere) is checked where it was put, refused, and taken away.
+  const linked = scratch("claude-pin-link");
+  mkdirSync(join(linked.dir, "pkg", "package"), { recursive: true, mode: 0o755 });
+  symlinkSync(fakeClaude(linked.dir, "outside-claude"), join(linked.dir, "pkg", "package", "claude"));
+  execFileSync("tar", ["-czf", join(linked.dir, "linked.tgz"), "-C", join(linked.dir, "pkg"), "package"]);
+  const linkedBytes = readFileSync(join(linked.dir, "linked.tgz"));
+  const linkedRegistry = await registry(t, linkedBytes);
+  await assert.rejects(pinnedClaude({ env: { ...linked.env, npm_config_registry: linkedRegistry.url }, io: quiet, platform: "linux-x64", integrity: { "linux-x64": `sha512-${createHash("sha512").update(linkedBytes).digest("base64")}` } }), (error) => error instanceof PinError && /could not be put in .*: its program is not a file of this user's alone/.test(error.message));
+  assert.deepEqual(readdirSync(join(linked.dir, ".cache", "agentrun", "claude")), [], "nothing of it kept");
+
+  // The folder a fetch goes in is checked before anything is fetched: others may write it, or it is a link.
+  for (const how of ["others may write it", "a link"]) {
+    const bad = scratch("claude-pin-root");
+    const root = join(bad.dir, ".cache", "agentrun", "claude");
+    mkdirSync(join(bad.dir, ".cache", "agentrun"), { recursive: true, mode: 0o700 });
+    if (how === "a link") {
+      mkdirSync(join(bad.dir, "elsewhere"), { mode: 0o700 });
+      symlinkSync(join(bad.dir, "elsewhere"), root);
+    } else {
+      mkdirSync(root);
+      chmodSync(root, 0o770);
+    }
+    const before = asked.length;
+    await assert.rejects(pinnedClaude({ env: { ...bad.env, npm_config_registry: url }, io: quiet, platform: "linux-x64", integrity: { "linux-x64": made.integrity } }), (error) => error instanceof PinError && error.message.startsWith(`${root} is not this user's alone`), how);
+    assert.equal(asked.length, before, `${how}: nothing fetched`);
+  }
 });
 
 test("the Claude Code to run: --claude, then CLAUDE_BIN, then the cached pinned one, then claude on PATH only when it says the pinned version, else the pinned package", async (t) => {
@@ -384,4 +411,25 @@ test("a pinned package's archive with a member outside its folder (`..`, or an a
   assert.equal(existsSync(join(dir, "outside")), false, "nothing at the absolute path");
   // Unpacked in <cache>/agentrun/claude/<a folder of its own>: `../../outside` from there.
   assert.equal(existsSync(join(dir, ".cache", "agentrun", "outside")), false, "nothing above the folder it was unpacked in");
+});
+
+test("stopped while it starts (Ctrl-C, a SIGTERM), before its TUI: the run it started is cancelled, and it exits as signalled", { timeout: 90_000 }, async (t) => {
+  for (const [signal, group] of [["SIGTERM", false], ["SIGINT", true]]) {
+    const { dir, claude, env } = setUp(`claude-starting-${signal}`);
+    // A session that never comes up: the command waits on it.
+    const { seen, base } = await standIn(t, { answers: Array(400).fill(404) });
+    const child = spawn(process.execPath, [BIN, "claude", "--agent", "coder", "--base-url", base, "--claude", claude], { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    t.after(() => child.kill("SIGKILL"));
+    let err = "";
+    child.stderr.on("data", (chunk) => (err += chunk));
+    const closed = once(child, "close");
+    await until(() => seen.upgrades.length >= 2);
+    if (group) process.kill(-child.pid, signal);
+    else child.kill(signal);
+    const [code] = await closed;
+    assert.equal(code, 128 + osConstants.signals[signal], `${signal}: ${err}`);
+    assert.equal(seen.cancels, 1, `${signal}: the run it started cancelled`);
+    assert.match(err, /run run-7: cancellation requested, as its terminal never attached/);
+    assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
+  }
 });

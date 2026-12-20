@@ -209,6 +209,22 @@ export function childSignals(child, killMs = KILL_MS) {
   return signals;
 }
 
+/** While a command starts, before its TUI: a Ctrl-C, SIGTERM or SIGHUP calls `undo(signal)` (a run it started, cancelled)
+ *  and exits as signalled says; a second one meanwhile ends it at once. Returns `off()`, called as the TUI starts. */
+export function startingSignals(undo) {
+  const stop = async (signal) => {
+    off();
+    try {
+      await undo(signal);
+    } finally {
+      process.exit(signalled(signal));
+    }
+  };
+  const off = () => ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.off(signal, stop));
+  ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.on(signal, stop));
+  return off;
+}
+
 /** A command's exit status when a signal passed on to its TUI ended it: 128 and the signal's number, as a shell's. */
 export const signalled = (signal) => 128 + (osConstants.signals[signal] ?? 0);
 
