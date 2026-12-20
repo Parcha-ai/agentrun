@@ -911,7 +911,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // there is none. Held from the fetch's start, so the release (after the tools' end) removes it however the claim ends; a
   // person's stop ends the fetch at once (run.stopped). On an Archil region with no serverless exec (noExec) the disk runs
   // no command: the checkout waits for the run's computer (below, checkoutWhereNoExec).
-  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, launch, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
+  // A run told it can push its branch: one its operator hands a GitHub token (github: operator), with no bash policy.
+  const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && bashPolicyOf(body.toolSettings) === undefined };
+  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, pushing, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
   holds.hold({ checkout });
   mark("child.checkout", at);
   at = stepNow();
@@ -1046,7 +1048,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // its own exec, writing through its mount, where this claim started it (ClaimComputer.fresh); with none, or one an
   // earlier claim or another run had, the run is told why there is none (pr-checkout.ts).
   if (body.checkout && noExec !== undefined) {
-    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, launch, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
+    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, pushing, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
     holds.hold({ checkout });
   }
 

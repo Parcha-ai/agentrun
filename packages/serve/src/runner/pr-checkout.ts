@@ -438,7 +438,7 @@ export async function prCheckoutForClaim(
   deps: Pick<AdapterSpecDeps, "store" | "sealKey" | "githubApi" | "githubWeb"> & { readonly data?: string },
   run: string,
   workspace: Workspace,
-  launch: { readonly input: unknown; readonly repo?: string | undefined; readonly inputOrigin?: { readonly kind: string; readonly source?: string } | undefined },
+  launch: { readonly input: unknown; readonly repo?: string | undefined; readonly inputOrigin?: { readonly kind: string; readonly source?: string } | undefined; /** The run can push its branch (RepoCheckoutOptions.push). */ readonly push?: boolean },
   redact: { hold(values: readonly string[]): void },
   signal?: AbortSignal,
   held?: (part: { end(): Promise<void> }) => void,
@@ -451,7 +451,7 @@ export async function prCheckoutForClaim(
   // A repository's checkout borrows from the repository's warm copy on the run's disk where the fetch runs on it (Archil's
   // exec, or this machine), never in a computer, whose exec mounts nothing else; and is made on the run's own branch.
   const data = deps.data;
-  if (kind === "repository") return repoCheckout({ ...common, ...(launch.repo !== undefined ? { repo: launch.repo } : {}), branch: `agentrun/${run}`, ...(warm && data !== undefined ? { warm: (repo: string) => warmCopyOf(workspace, data, repo) } : {}) });
+  if (kind === "repository") return repoCheckout({ ...common, ...(launch.repo !== undefined ? { repo: launch.repo } : {}), branch: `agentrun/${run}`, ...(launch.push ? { push: true } : {}), ...(warm && data !== undefined ? { warm: (repo: string) => warmCopyOf(workspace, data, repo) } : {}) });
   return prCheckout(common);
 }
 
@@ -501,106 +501,118 @@ export const FILE_LIST = "agentrun-files";
 /** The file in a warm copy (WarmCopy) naming the commit its objects were last refreshed to: a hint for the next fetch's
  *  negotiation alone, never trusted for what a run checks out. */
 const WARM_TIP = "agentrun-tip";
-/** Past this many packs (each refresh adds one) a warm copy is made again from a full fetch, which also drops anything
- *  that was planted in it: a bound on its files, never a repack run in it. */
+/** The file in a warm copy naming the time bound a build of it ran out of, and when: a later build with no more time
+ *  than that is skipped for WARM_SLOW_S, so a repository too big to copy never slows each run's start. A hint alone. */
+const WARM_SLOW = "agentrun-slow";
+const WARM_SLOW_S = 7 * 24 * 3600;
+/** Past this many packs (each refresh adds one) a warm copy is made again from a full fetch: a bound on its files,
+ *  never a repack run in it. */
 export const WARM_PACKS = 24;
+/** The most seconds a checkout spends building or refreshing a warm copy, after the run's checkout has landed: half of
+ *  what is left of the checkout's time, and never more than this. */
+export const WARM_MAX_S = 120;
 /** Where an Archil exec mounts a warm copy (ExecOptions.mounts). */
 const WARM_MOUNT = "warm";
 
+/** The warm copy's build or refresh, run by REPO_SCRIPT under `timeout` once the run's checkout has landed, so it never
+ *  costs the run its checkout: $1 the remote's URL, $2 the URL prefix the header is for, $3 a private folder of its own,
+ *  $4 the copy, $5 the folder of links it borrows (empty: a build from nothing), $6 the copy's tip there (empty with $5),
+ *  $7 build or refresh. Its stdin's first line is the Authorization header, or empty. It fetches the whole default
+ *  branch into its own private repository (borrowing, on a refresh, so only what is new comes), then copies that
+ *  repository's packs into the copy, each under a temporary name and renamed; a build goes in beside the old copy and is
+ *  swapped in. Prints the commit the copy now holds. */
+const WARM_SCRIPT = `set -u
+url=$1 scope=$2 W=$3 warm=$4 B=\${5:-} have=\${6:-} how=$7
+IFS= read -r auth || true
+${GIT_CALLS}
+g init -q --template= "$W" >/dev/null 2>&1 && cd "$W" && g remote add origin "$url" || exit 10
+if [ -n "$B" ]; then printf '%s\\n' "$B" > .git/objects/info/alternates && g -c core.alternateRefsCommand=true update-ref refs/warm/have "$have" || exit 10; fi
+net -c core.alternateRefsCommand=true -c core.commitGraph=false -c core.multiPackIndex=false -c maintenance.auto=false -c gc.auto=0 -c fetch.unpackLimit=1 -c transfer.unpackLimit=1 fetch -q --no-tags --no-recurse-submodules origin HEAD || exit 11
+auth=
+tip=$(g rev-parse --verify -q 'FETCH_HEAD^{commit}') || exit 11
+o=$warm/objects
+if [ "$how" = build ]; then rm -rf "$warm/.new" "$warm/.old" && o=$warm/.new; fi
+mkdir -p "$o/pack" || exit 12
+for f in .git/objects/pack/*.pack .git/objects/pack/*.idx; do
+  [ -f "$f" ] || continue
+  n=\${f##*/}
+  [ -e "$o/pack/$n" ] || { cp "$f" "$o/pack/.$n.part" && mv "$o/pack/.$n.part" "$o/pack/$n"; } || exit 12
+done
+if [ "$how" = build ]; then { [ ! -e "$warm/objects" ] || mv "$warm/objects" "$warm/.old"; } && mv "$warm/.new" "$warm/objects" || exit 12; rm -rf "$warm/.old" "$warm/${WARM_SLOW}"; fi
+printf '%s\\n' "$tip" > "$warm/.${WARM_TIP}.part" && mv "$warm/.${WARM_TIP}.part" "$warm/${WARM_TIP}" || exit 12
+printf '%s\\n' "$tip"
+`;
+
 /** The exec's script for a repository's checkout: $1 the remote's URL (no credential), $2 the folder, $3 the URL prefix
  *  the header is for, $4 this claim's checkout id, $5 the warm copy's folder (or empty: none), $6 the run's own branch
- *  (or empty: detached). Its stdin's first line is an Authorization header, or empty. Its exit codes name the step that
- *  failed (10 the folder, 11 the fetch, 12 the checkout); on success it lists the files in .git/${FILE_LIST} and prints
- *  the commit, how many files there are, the default branch's name (empty when the remote did not say), how the warm copy
- *  was used (borrowed, built or none) and how many objects came from the remote.
+ *  (or empty: detached), $7 the checkout's time in seconds. Its stdin's first line is an Authorization header, or empty.
+ *  Its exit codes name the step that failed (10 the folder, 11 the fetch, 12 the checkout); on success its first line is
+ *  the commit, how many files there are, the default branch's name (- when the remote did not say), whether the checkout
+ *  borrowed the warm copy (borrowed or none) and how many objects came from GitHub; its second, what became of the warm
+ *  copy (copy-of).
  *
- *  With no warm copy: the remote's HEAD (its default branch) is fetched one commit deep into $P, and checked out.
- *
- *  With one, the warm copy is a folder of git objects alone (objects/pack/*.pack and .idx, and WARM_TIP): no config, no
- *  HEAD, no hook, nothing git reads as a repository's settings, and no git ever runs in it (its config would be read
- *  there, and a box's root can write the disk it is on). Its objects are borrowed, never trusted:
- *   1. $P borrows them read-only (objects/info/alternates; core.alternateRefsCommand=true, so git reads no ref of it and
- *      runs nothing there), and WARM_TIP's commit, where $P can read it, is a ref of $P's: the fetch from GitHub then
- *      asks only for what is newer (borrowed). With no usable copy (none yet, past WARM_PACKS, its tip unreadable) the
- *      whole default branch is fetched (built). The token is only ever in that fetch, in $P, this exec's own folder.
- *   2. The commit checked out is the one GitHub just sent (FETCH_HEAD), never one the copy names.
- *   3. The run's repository is a second private one ($Q) that fetches that commit, one deep, from $P through git's own
- *      transport (file://, upload-pack in $P), with transfer.fsckObjects: index-pack hashes every object it takes and the
- *      fetch checks the commit's whole tree is there. An object of the copy whose bytes are not its name (planted under a
- *      known hash, a pack changed or cut) gives another hash, so the tree is missing a name and the fetch fails: then the
- *      copy is dropped and everything is fetched again from GitHub (built). The run never reads the copy; nothing it
- *      writes reaches another run's checkout.
- *   4. Only once that holds are $P's own new packs (index-pack's, so whole) copied into the copy, and WARM_TIP written,
- *      by one checkout at a time (a lock folder, taken over once older than the checkout's time; a checkout that finds it
- *      held leaves the copy as it is). A copy made again is built beside the old one and swapped in. Its refresh failing
- *      never fails the run's checkout.
- *  A full fetch that fails (too big for the checkout's time, say) falls back to the one-deep fetch, with no copy kept. */
+ *  The run's checkout comes first, one commit deep, as with no copy at all, so a copy never costs a run its checkout:
+ *   1. Where the copy can be borrowed, $P borrows it through a private folder of links to its packs and their indexes
+ *      alone ($B; objects/info, loose objects, a commit-graph or a multi-pack index there are never read, and a copy
+ *      holding objects/info or a loose object's folder is not borrowed), with core.alternateRefsCommand=true (no ref of
+ *      it read, nothing run there), and its tip a ref of $P's: the one-deep fetch from GitHub then brings only what is
+ *      new. The copy and every folder above it up to repos/ must be real folders, never links.
+ *   2. What is checked out is the commit GitHub just sent (FETCH_HEAD), never one the copy names, and the run's
+ *      repository is a second private one ($Q) that fetches that commit, one deep, from $P through git's own transport
+ *      (file://): index-pack hashes every object it takes, and $Q parses the commit and its tree from those bytes, so an
+ *      object of the copy whose bytes are not its name gives another name, and the fetch fails. Then nothing is borrowed,
+ *      and the one-deep fetch from GitHub runs again (borrowed falls to none).
+ *   3. With no copy to borrow, $P fetches one deep from GitHub and is the run's repository, as before.
+ *  Then, the run's checkout landed, the copy is built or refreshed (WARM_SCRIPT), by one checkout at a time (a lock
+ *  folder; a held one leaves the copy as it is, and one older than the longest a copy step takes is let go: a run cut
+ *  short in its copy step leaves it), bounded by half the time left (at most WARM_MAX_S): a refresh where
+ *  this checkout borrowed the copy and it held, else a build from nothing, which a build that ran out of no less time
+ *  recently (WARM_SLOW) skips. Whatever it does, the run's checkout stands. The token is in $P's fetches and the copy's
+ *  own, each in a private folder of the exec's, never in the copy or the run's .git; no git ever runs in the copy. */
 const REPO_SCRIPT = `set -u
-url=$1 dir=$2 scope=$3 claim=$4 warm=\${5:-} mine=\${6:-}
+url=$1 dir=$2 scope=$3 claim=$4 warm=\${5:-} mine=\${6:-} budget=\${7:-0} WARM=\${8:-}
 IFS= read -r auth || true
 ${GIT_PRELUDE}
+began=$(date +%s)
 branch=$(net ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" { sub("^refs/heads/", "", $2); print $2; exit }')
-up() { net -c core.alternateRefsCommand=true -c maintenance.auto=false -c gc.auto=0 -c fetch.unpackLimit=1 -c transfer.unpackLimit=1 fetch -q --no-tags --no-recurse-submodules "$@" origin HEAD; }
+up() { net -c core.alternateRefsCommand=true -c core.commitGraph=false -c core.multiPackIndex=false -c maintenance.auto=false -c gc.auto=0 -c fetch.unpackLimit=1 -c transfer.unpackLimit=1 fetch -q --no-tags --no-recurse-submodules --depth=1 origin HEAD; }
+real() { for p in "$warm" "\${warm%/*}" "\${warm%/*/*}" "$warm/objects" "$warm/objects/pack"; do [ ! -L "$p" ] || return 1; done; }
+B=$P/.borrow have=
+borrowable() {
+  [ -n "$warm" ] && real && [ -d "$warm/objects/pack" ] && [ ! -e "$warm/objects/info" ] || return 1
+  for d in "$warm"/objects/??; do [ -e "$d" ] && return 1; done
+  have=$(head -c 100 "$warm/${WARM_TIP}" 2>/dev/null | tr -d '\\n')
+  printf '%s' "$have" | grep -Eqx '[0-9a-f]{40}([0-9a-f]{24})?' || return 1
+  rm -rf "$B" && mkdir -p "$B/pack" || return 1
+  n=0
+  for f in "$warm"/objects/pack/*.pack; do
+    i=\${f%.pack}.idx
+    [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$i" ] && [ ! -L "$i" ] || continue
+    ln -s "$f" "$B/pack/\${f##*/}" && ln -s "$i" "$B/pack/\${i##*/}" || return 1
+    n=$((n + 1))
+  done
+  [ "$n" -gt 0 ] && [ "$n" -le ${WARM_PACKS} ]
+}
 unborrow() { rm -f .git/objects/info/alternates; g update-ref -d refs/warm/have >/dev/null 2>&1; }
 afresh() { unborrow; g update-ref -d refs/repo/head >/dev/null 2>&1; rm -f .git/shallow .git/FETCH_HEAD; for f in .git/objects/pack/*; do rm -f "$f"; done; }
-mode=none
-if [ -n "$warm" ]; then
-  mode=built
-  have=$(head -c 100 "$warm/${WARM_TIP}" 2>/dev/null | tr -d '\n')
-  packs=0
-  for f in "$warm"/objects/pack/*.pack; do [ -f "$f" ] && packs=$((packs + 1)); done
-  if [ -d "$warm/objects" ] && [ "$packs" -le ${WARM_PACKS} ] && printf '%s' "$have" | grep -Eqx '[0-9a-f]{40}([0-9a-f]{24})?'; then
-    printf '%s/objects\n' "$warm" > .git/objects/info/alternates || exit 10
-    if g -c core.alternateRefsCommand=true update-ref refs/warm/have "$have" >/dev/null 2>&1; then mode=borrowed; else unborrow; fi
-  fi
-fi
 Q=$P/.agentrun-run
 verified() {
   tip=$(g rev-parse --verify -q 'FETCH_HEAD^{commit}') && g update-ref refs/repo/head "$tip" || return 1
   rm -rf "$Q" && g init -q --template= "$Q" >/dev/null 2>&1 && g --git-dir="$Q/.git" remote add origin "$url" || return 1
-  g --git-dir="$Q/.git" -c protocol.file.allow=always -c transfer.fsckObjects=true -c fetch.fsckObjects=true -c core.alternateRefsCommand=true fetch -q --no-tags --depth=1 "file://$P" refs/repo/head:refs/repo/head >/dev/null 2>&1
+  g --git-dir="$Q/.git" -c protocol.file.allow=always -c transfer.fsckObjects=true -c core.alternateRefsCommand=true fetch -q --no-tags --depth=1 "file://$P" refs/repo/head:refs/repo/head >/dev/null 2>&1
 }
+mode=none
+if borrowable && printf '%s\\n' "$B" > .git/objects/info/alternates && g -c core.alternateRefsCommand=true update-ref refs/warm/have "$have" >/dev/null 2>&1; then mode=borrowed; else unborrow; fi
+R=$P
+if [ "$mode" = borrowed ]; then
+  if up && verified; then R=$Q; else afresh; mode=none; fi
+fi
 if [ "$mode" = none ]; then
-  up --depth=1 || exit 11
+  up || exit 11
   tip=$(g rev-parse --verify -q 'FETCH_HEAD^{commit}') || exit 12
   g update-ref refs/repo/head "$tip" || exit 12
-  R=$P
-else
-  ok=
-  if [ "$mode" = borrowed ] && up && verified; then ok=1; fi
-  if [ -z "$ok" ]; then
-    afresh; mode=built
-    if up && verified; then ok=1; fi
-  fi
-  if [ -n "$ok" ]; then R=$Q; else
-    afresh; mode=none
-    up --depth=1 || exit 11
-    tip=$(g rev-parse --verify -q 'FETCH_HEAD^{commit}') || exit 12
-    g update-ref refs/repo/head "$tip" || exit 12
-    R=$P
-  fi
 fi
-auth=
 fetched=$(g count-objects -v | awk '$1 == "in-pack:" { print $2 }')
-if [ "$mode" != none ] && mkdir -p "$warm" 2>/dev/null; then
-  L=$warm/.lock
-  [ -n "$(find "$L" -maxdepth 0 -mmin +${Math.ceil(CHECKOUT_MS / 60_000) + 1} 2>/dev/null)" ] && rmdir "$L" 2>/dev/null
-  if mkdir "$L" 2>/dev/null; then
-    (
-      o=$warm/objects
-      if [ "$mode" = built ]; then rm -rf "$warm/.new" "$warm/.old" "$warm/${WARM_TIP}" && o=$warm/.new; fi
-      mkdir -p "$o/pack" || exit 1
-      for f in .git/objects/pack/*.pack .git/objects/pack/*.idx; do
-        [ -f "$f" ] || continue
-        n=\${f##*/}
-        [ -e "$o/pack/$n" ] || { cp "$f" "$o/pack/.$n.part" && mv "$o/pack/.$n.part" "$o/pack/$n"; } || exit 1
-      done
-      if [ "$mode" = built ]; then { [ ! -e "$warm/objects" ] || mv "$warm/objects" "$warm/.old"; } && mv "$warm/.new" "$warm/objects" || exit 1; rm -rf "$warm/.old"; fi
-      printf '%s\n' "$tip" > "$warm/.${WARM_TIP}.part" && mv "$warm/.${WARM_TIP}.part" "$warm/${WARM_TIP}"
-    ) >/dev/null 2>&1
-    rmdir "$L" 2>/dev/null
-  fi
-fi
 rg() { g --git-dir="$R/.git" "$@"; }
 place || exit 10
 if [ -n "$mine" ] && g check-ref-format "refs/heads/$mine"; then
@@ -612,8 +624,31 @@ rg ls-tree -r --name-only HEAD > "$R/.git/${FILE_LIST}" || exit 12
 commit=$(rg rev-parse HEAD) || exit 12
 files=$(wc -l < "$R/.git/${FILE_LIST}" | tr -d ' ')
 mv "$R/.git"/* .git/ || exit 10
-printf '%s\n' "$claim" > .git/${COMPLETE_FILE} || exit 10
-printf '%s %s %s %s %s\n' "$commit" "$files" "\${branch:--}" "$mode" "\${fetched:-0}"
+printf '%s\\n' "$claim" > .git/${COMPLETE_FILE} || exit 10
+printf '%s %s %s %s %s\\n' "$commit" "$files" "\${branch:--}" "$mode" "\${fetched:-0}"
+copy=off
+if [ -n "$warm" ]; then
+  left=$((budget - $(date +%s) + began))
+  bound=$(( (left - 2) / 2 ))
+  [ "$bound" -le ${WARM_MAX_S} ] || bound=${WARM_MAX_S}
+  how=build; [ "$mode" = borrowed ] && how=refresh
+  if [ -z "$WARM" ] || [ "$bound" -lt 1 ]; then copy=no-time
+  elif ! real || ! mkdir -p "$warm" 2>/dev/null || ! real; then copy=refused
+  elif [ "$how" = build ] && read -r was at 2>/dev/null < "$warm/${WARM_SLOW}" && [ "$bound" -le "\${was:-0}" ] && [ $(( $(date +%s) - \${at:-0} )) -lt ${WARM_SLOW_S} ]; then copy=skipped
+  elif { [ -z "$(find "$warm/.lock" -maxdepth 0 -mmin +${Math.ceil(WARM_MAX_S / 60) + 2} 2>/dev/null)" ] || rmdir "$warm/.lock" 2>/dev/null; } && mkdir "$warm/.lock" 2>/dev/null; then
+    rc=0
+    printf '%s\\n' "$auth" | timeout -k 1 "$bound" sh -c "$WARM" sh "$url" "$scope" "$P/.warm-build" "$warm" "\$( [ "$how" = refresh ] && printf '%s' "$B" )" "\$( [ "$how" = refresh ] && printf '%s' "$have" )" "$how" >/dev/null 2>&1 || rc=$?
+    case $rc in
+      0) [ "$how" = build ] && copy=built || copy=refreshed ;;
+      124|137) copy=slow; [ "$how" = build ] && printf '%s %s\\n' "$bound" "$(date +%s)" > "$warm/${WARM_SLOW}" 2>/dev/null ;;
+      *) copy=failed ;;
+    esac
+    rmdir "$warm/.lock" 2>/dev/null
+  else copy=busy
+  fi
+fi
+auth=
+printf 'copy %s\\n' "$copy"
 `;
 
 /** A warm copy of a repository (REPO_SCRIPT): a folder of git objects on the run's own disk that a checkout borrows from
@@ -642,11 +677,22 @@ export type RepoCheckoutOptions = PrCheckoutOptions & {
   readonly warm?: (repo: string) => WarmCopy | undefined;
   /** The run's own branch the checkout is made on (agentrun/<run>); none: detached, as before. */
   readonly branch?: string;
+  /** The run holds a credential to push its branch with and is not held to read-only commands: only then is it told it
+   *  can push its branch to share its work. */
+  readonly push?: boolean;
 };
 
 /** What a repository's checkout says of its fetch, beside its note: how it used the warm copy, and how many objects came
  *  from the remote (the count a second run on the same repository keeps small). */
-export type RepoCheckout = PrCheckout & { readonly warm?: "borrowed" | "built" | "none"; readonly fetched?: number };
+export type RepoCheckout = PrCheckout & {
+  /** Whether the run's checkout borrowed the warm copy (and it held), or fetched one deep with none. */
+  readonly warm?: "borrowed" | "none";
+  /** What became of the warm copy once the run's checkout landed: built, refreshed, busy (another checkout held its
+   *  lock), slow (out of its time), skipped (a build that ran out of time recently), failed, refused (a link on its
+   *  path) or no-time. */
+  readonly copy?: string;
+  readonly fetched?: number;
+};
 
 /** The repository the run names, checked out in the run's folder at the head of its default branch, one commit deep: the
  *  server's own fetch, with the App's token for that one repository and `contents: read` alone (or none: anonymous, which
@@ -703,7 +749,7 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
   let result;
   try {
     result = await where.run(
-      ["sh", "-c", REPO_SCRIPT, "sh", `${web}/${repo}.git`, CHECKOUT_DIR, `${web}/`, claim, warmAt, options.branch ?? ""],
+      ["sh", "-c", REPO_SCRIPT, "sh", `${web}/${repo}.git`, CHECKOUT_DIR, `${web}/`, claim, warmAt, options.branch ?? "", String(Math.floor((options.timeoutMs ?? CHECKOUT_MS) / 1000)), warm === undefined ? "" : WARM_SCRIPT],
       { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), secretStdin: true, timeoutMs: options.timeoutMs ?? CHECKOUT_MS, ...(warm !== undefined && "key" in warm ? { mounts: { [WARM_MOUNT]: warm.key } } : {}), ...(options.signal ? { signal: options.signal } : {}) },
     );
   } catch (error) {
@@ -721,17 +767,21 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
   }
   const placed = await placedOr(where, options.signal, deadline, secrets);
   if (placed !== undefined) return failed(placed);
-  const [sha = "", count = "", branch = "", used = "", fetched = ""] = Buffer.from(result.stdout).toString("utf8").trim().split(/\s+/);
+  const [first = "", second = ""] = Buffer.from(result.stdout).toString("utf8").trim().split("\n");
+  const [sha = "", count = "", branch = "", used = "", fetched = ""] = first.trim().split(/\s+/);
+  const copy = /^copy ([a-z-]{1,16})$/.exec(second.trim())?.[1];
   const at = /^[0-9a-f]{40}$/.test(sha) ? sha : "its head";
   const named_ = branch !== "-" && /^[A-Za-z0-9._\/-]{1,255}$/.test(branch) ? ` ${branch}` : "";
   const files = /^\d{1,9}$/.test(count) ? `Its ${count} ${count === "1" ? "file is" : "files are"} listed in ${CHECKOUT_DIR}/.git/${FILE_LIST}, one path a line. ` : "";
   const own = options.branch !== undefined ? `, on the run's own branch ${options.branch},` : ",";
-  const share = options.branch !== undefined ? ` Its origin is ${web}/${repo}: push your branch there to share your work, and fetch another run's branch (agentrun/<run>) from there.` : "";
+  // Only a run that holds a push credential and is not held to read-only commands is told it can push its branch.
+  const share = options.branch !== undefined && options.push === true ? ` Its origin is ${web}/${repo}: push your branch there to share your work, and fetch another run's branch (agentrun/<run>) from there.` : "";
   // Kept at the claim's end (no removal): the run's next claim finds it as this one leaves it (kept above).
   return {
     note: `The repository ${repo} is checked out in ${CHECKOUT_DIR}/ at the head of its default branch${named_}, commit ${at} (ref repo/head)${own} by the server before this run began. ${files}It is a shallow clone (that one commit, no history), and the server put no credential in it. It stays in the run's folder from one claim of the run to the next, with your edits.${share}${moved}`,
     end: async () => {},
-    ...(used === "borrowed" || used === "built" || used === "none" ? { warm: used } : {}),
+    ...(used === "borrowed" || used === "none" ? { warm: used } : {}),
+    ...(copy !== undefined && warm !== undefined ? { copy } : {}),
     ...(/^\d{1,12}$/.test(fetched) ? { fetched: Number(fetched) } : {}),
   };
 }

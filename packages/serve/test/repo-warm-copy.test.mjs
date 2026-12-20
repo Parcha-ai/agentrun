@@ -1,16 +1,16 @@
-// A repository's warm copy (runner/pr-checkout.ts REPO_SCRIPT, WarmCopy): each run's checkout of the repository it names
-// is its own (its own tree, its own branch agentrun/<run>, a shallow clone in its own folder), and a second run on the
-// same repository fetches only what is new, borrowing the objects a first run left in a folder of git objects on the
-// run's disk, beside the agents' folders and in no run's. The copy is never trusted: what a run checks out is the commit
-// GitHub just sent, fetched from the borrowing repository again through git's own transport with every object hashed,
-// so a copy whose bytes were changed (a pack cut or changed, an object planted under a known name, a tip naming another
-// commit) is dropped and made again from a full fetch. The token is in the fetch from GitHub alone, in the exec's own
-// private folder: never in the copy, never in any run's .git. With a folder of bare repositories, or git's own HTTP
-// server on loopback, standing in for GitHub, in Mode 1 (this machine) and Mode 2 (the Archil fake, the copy a mounted
-// folder of the disk).
+// A repository's warm copy (runner/pr-checkout.ts REPO_SCRIPT, WARM_SCRIPT, WarmCopy): each run's checkout of the
+// repository it names is its own (its own tree, its own branch agentrun/<run>, a one-deep clone in its own folder), and
+// lands first, one commit deep, whatever becomes of the copy; then the copy, a folder of git objects on the run's disk
+// beside the agents' folders and in no run's, is built or refreshed, bounded, so a later run on the same repository
+// borrows it and fetches only what is new. The copy is never trusted: a run borrows it through a private folder of
+// links to its packs alone, checks out the commit GitHub just sent, and takes it through git's own transport into a
+// repository of its own; a copy whose bytes were changed is not used, and is made again. The token is in the fetches from
+// GitHub alone, in the exec's own private folder: never in the copy, never in any run's .git. With a folder of bare
+// repositories, or git's own HTTP server on loopback, standing in for GitHub, in Mode 1 (this machine) and Mode 2 (the
+// Archil fake, the copy a mounted folder of the disk).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync, unlinkSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -63,47 +63,50 @@ function pushUpstream(gh, text) {
   return git(work, "rev-parse", "HEAD");
 }
 
-test("a second run on the same repository borrows the warm copy: it fetches only what is new (nothing when nothing is), and checks out the same head as a first run that fetched it all", { timeout: 120_000 }, async (t) => {
+const tipOf = (warm) => readFileSync(join(warm, "agentrun-tip"), "utf8").trim();
+
+test("the first run checks out one commit deep and then builds the copy; a second run borrows it and fetches nothing; after an upstream commit a third fetches only that, and refreshes the copy", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   const { base } = pullRepo(gh, "acme/widgets", { shared: 30, ahead: 1, behind: 10 });
   const server = await gitHttp(t, gh);
   const warm = join(dir, "data", "disk", "repos", "acme", "widgets.warm");
   const first = await checkout(dir, "r1", { web: server.url, warm });
-  assert.equal(first.made.warm, "built", first.made.note);
-  assert.ok(first.made.fetched >= 120, `the first run fetched the whole default branch: ${first.made.fetched} objects`);
+  assert.deepEqual([first.made.warm, first.made.copy], ["none", "built"], first.made.note);
+  assert.ok(first.made.fetched <= 3, `the run's own checkout is one commit deep, as with no copy: ${first.made.fetched} objects`);
   assert.equal(git(first.repo, "rev-parse", "HEAD"), base);
-  const fetchesAfterFirst = server.seen.filter((one) => one.method === "POST").length;
+  assert.equal(tipOf(warm), base, "the copy holds the head");
 
   const second = await checkout(dir, "r2", { web: server.url, warm });
-  assert.equal(second.made.warm, "borrowed", second.made.note);
+  assert.deepEqual([second.made.warm, second.made.copy], ["borrowed", "refreshed"], second.made.note);
   assert.equal(second.made.fetched, 0, "nothing new upstream: nothing fetched");
   assert.equal(git(second.repo, "rev-parse", "HEAD"), base);
-  assert.ok(server.seen.filter((one) => one.method === "POST").length - fetchesAfterFirst <= 2, "the default branch's name and one negotiation, no full fetch");
 
   const next = pushUpstream(gh, "upstream moved");
   const third = await checkout(dir, "r3", { web: server.url, warm });
   assert.equal(third.made.warm, "borrowed");
   assert.ok(third.made.fetched > 0 && third.made.fetched <= 3, `only the new commit, its tree and its blob: ${third.made.fetched}`);
   assert.equal(git(third.repo, "rev-parse", "HEAD"), next);
-  assert.equal(git(third.repo, "rev-list", "--count", "HEAD"), "1", "each run's checkout is a shallow clone of its own");
+  assert.equal(git(third.repo, "rev-list", "--count", "HEAD"), "1", "each run's checkout is one commit deep, its own");
   assert.equal(readFileSync(join(third.repo, "main.txt"), "utf8"), "upstream moved\n");
+  assert.equal(tipOf(warm), next, "refreshed to the new head");
 });
 
-test("two runs on the same repository have their own trees and their own branches; one run's pushed branch is fetched by the other", { timeout: 120_000 }, async (t) => {
+test("two runs on the same repository have their own trees and their own branches; one run's pushed branch is fetched by the other; only a run that can push is told to", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   const { base } = pullRepo(gh, "acme/widgets");
   const web = `file://${gh}`;
   const warm = join(dir, "data", "disk", "repos", "acme", "widgets.warm");
-  const one = await checkout(dir, "r1", { web, warm });
+  const one = await checkout(dir, "r1", { web, warm, push: true });
   const two = await checkout(dir, "r2", { web, warm });
   assert.equal(two.made.warm, "borrowed");
-  for (const run of [one, two]) assert.equal(existsSync(join(run.repo, ".git", "objects", "info", "alternates")), false, "a run's repository borrows nothing: its objects are its own, hashed as they came");
+  for (const run of [one, two]) assert.equal(existsSync(join(run.repo, ".git", "objects", "info", "alternates")), false, "a run's repository borrows nothing: its objects are its own");
   assert.equal(git(one.repo, "symbolic-ref", "HEAD"), "refs/heads/agentrun/r1");
   assert.equal(git(two.repo, "symbolic-ref", "HEAD"), "refs/heads/agentrun/r2");
   assert.match(one.made.note, /is checked out in repo\/ at the head of its default branch main, commit [0-9a-f]{40} \(ref repo\/head\), on the run's own branch agentrun\/r1, by the server/);
   assert.match(one.made.note, /push your branch there to share your work, and fetch another run's branch \(agentrun\/<run>\) from there/);
+  assert.doesNotMatch(two.made.note, /push your branch/, "a run with no push credential, or held to read-only commands, is not told to push");
   writeFileSync(join(one.repo, "main.txt"), "run one's edit\n");
   assert.equal(readFileSync(join(two.repo, "main.txt"), "utf8"), "base 1\n", "run two's tree is its own");
   git(one.repo, "commit", "-q", "-am", "run one's change");
@@ -125,7 +128,7 @@ function explode(warm) {
   for (const bytes of packs) execFileSync("git", ["unpack-objects", "-q"], { input: bytes, env: { PATH: process.env.PATH, GIT_DIR: bare, GIT_OBJECT_DIRECTORY: join(warm, "objects"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
 }
 
-test("a warm copy whose bytes were changed is dropped and made again from a full fetch: the run checks out GitHub's head, never what was planted", { timeout: 180_000 }, async (t) => {
+test("a warm copy whose bytes were changed is not used: the run checks out GitHub's head, never what was planted, and the copy is made again for the next run", { timeout: 180_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   const { base, mergeBase } = pullRepo(gh, "acme/widgets", { shared: 6, ahead: 1, behind: 3 });
@@ -146,13 +149,12 @@ test("a warm copy whose bytes were changed is dropped and made again from a full
       chmodSync(join(warm, "objects", blob.slice(0, 2), blob.slice(2)), 0o644);
       writeFileSync(join(warm, "objects", blob.slice(0, 2), blob.slice(2)), deflateSync(Buffer.concat([Buffer.from(`blob ${planted.length}\0`), planted])));
     },
-    "a tip naming an older commit, and the copy's newest pack gone": (warm) => {
+    "a tip naming an older commit, and the packs replaced": (warm) => {
       writeFileSync(join(warm, "agentrun-tip"), `${mergeBase}\n`);
       const pack = join(warm, "objects", "pack");
       for (const name of readdirSync(pack)) unlinkSync(join(pack, name));
-      mkdirSync(join(warm, "objects", "pack"), { recursive: true });
-      writeFileSync(join(warm, "objects", "pack", "pack-0000000000000000000000000000000000000000.pack"), "not a pack");
-      writeFileSync(join(warm, "objects", "pack", "pack-0000000000000000000000000000000000000000.idx"), "not an index");
+      writeFileSync(join(pack, "pack-0000000000000000000000000000000000000000.pack"), "not a pack");
+      writeFileSync(join(pack, "pack-0000000000000000000000000000000000000000.idx"), "not an index");
     },
     "a tip naming a commit that is not there": (warm) => writeFileSync(join(warm, "agentrun-tip"), `${"ab".repeat(20)}\n`),
   };
@@ -160,21 +162,105 @@ test("a warm copy whose bytes were changed is dropped and made again from a full
     const at = join(dir, what.replace(/[^a-z]+/g, "-"));
     const warm = join(at, "warm");
     const first = await checkout(at, "r1", { web, warm });
-    assert.equal(first.made.warm, "built", `${what}: ${first.made.note}`);
+    assert.equal(first.made.copy, "built", `${what}: ${first.made.note}`);
     tamper(warm);
     const second = await checkout(at, "r2", { web, warm });
-    assert.equal(second.made.warm, "built", `${what}: dropped and made again (${second.made.note})`);
+    assert.deepEqual([second.made.warm, second.made.copy], ["none", "built"], `${what}: not borrowed, made again (${second.made.note})`);
     assert.equal(git(second.repo, "rev-parse", "HEAD"), base, what);
     assert.equal(readFileSync(join(second.repo, "main.txt"), "utf8"), "base 2\n", `${what}: GitHub's file, never the planted one`);
     git(second.repo, "fsck", "--no-progress");
-    // And the copy made again is whole: a third run borrows it.
     const third = await checkout(at, "r3", { web, warm });
-    assert.equal(third.made.warm, "borrowed", what);
-    assert.equal(third.made.fetched, 0, what);
+    assert.deepEqual([third.made.warm, third.made.fetched], ["borrowed", 0], what);
   }
 });
 
-test("runs that start at once on the same repository each get their checkout: one refreshes the copy at a time, and a later run borrows it", { timeout: 120_000 }, async (t) => {
+test("a copy is borrowed through its packs and their indexes alone: one holding objects/info (alternates, a commit-graph) or a loose object's folder is not borrowed; a multi-pack index, bitmap or reverse index beside its packs is never read", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const { base } = pullRepo(gh, "acme/widgets");
+  const web = `file://${gh}`;
+  const cases = {
+    "objects/info/alternates naming another folder": (warm) => { mkdirSync(join(warm, "objects", "info"), { recursive: true }); writeFileSync(join(warm, "objects", "info", "alternates"), "/elsewhere/objects\n"); },
+    "a commit-graph in objects/info": (warm) => { mkdirSync(join(warm, "objects", "info"), { recursive: true }); writeFileSync(join(warm, "objects", "info", "commit-graph"), "junk"); },
+    "a loose object's folder": (warm) => { mkdirSync(join(warm, "objects", "ab"), { recursive: true }); writeFileSync(join(warm, "objects", "ab", "c".repeat(38)), "junk"); },
+  };
+  let n = 0;
+  for (const [what, plant] of Object.entries(cases)) {
+    const warm = join(dir, `case${++n}`);
+    await checkout(dir, `c${n}a`, { web, warm });
+    plant(warm);
+    const run = await checkout(dir, `c${n}b`, { web, warm });
+    assert.deepEqual([run.made.warm, run.made.copy], ["none", "built"], `${what}: not borrowed (${run.made.note})`);
+    assert.equal(git(run.repo, "rev-parse", "HEAD"), base, what);
+    assert.equal(existsSync(join(warm, "objects", "info")) || existsSync(join(warm, "objects", "ab")), false, `${what}: gone with the copy made again`);
+  }
+  // Junk a reader would choke on, beside the packs: never linked, never read.
+  const warm = join(dir, "beside");
+  await checkout(dir, "j1", { web, warm });
+  const pack = join(warm, "objects", "pack");
+  for (const name of ["multi-pack-index", "pack-x.bitmap", "pack-x.rev"]) writeFileSync(join(pack, name), "junk");
+  const run = await checkout(dir, "j2", { web, warm });
+  assert.deepEqual([run.made.warm, run.made.fetched], ["borrowed", 0], run.made.note);
+  assert.equal(git(run.repo, "rev-parse", "HEAD"), base);
+});
+
+test("a warm copy path that is a link, or under a linked repos/<owner>, is never used or written: the link's target is untouched, and the run still gets its checkout", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const { base } = pullRepo(gh, "acme/widgets");
+  const web = `file://${gh}`;
+  const victim = join(dir, "victim");
+  mkdirSync(victim, { recursive: true });
+  git(victim, "init", "-q", "-b", "main");
+  writeFileSync(join(victim, "v.txt"), "victim\n");
+  git(victim, "add", "v.txt");
+  git(victim, "commit", "-q", "-m", "victim");
+  git(victim, "gc", "-q");
+  const victimHead = git(victim, "rev-parse", "HEAD");
+  const before = readdirSync(join(victim, ".git", "objects", "pack")).sort();
+  const repos = join(dir, "data", "disk", "repos");
+  mkdirSync(join(repos, "acme"), { recursive: true });
+  // The copy itself a link to another repository's .git.
+  const warm = join(repos, "acme", "widgets.warm");
+  symlinkSync(join(victim, ".git"), warm);
+  const one = await checkout(dir, "r1", { web, warm });
+  assert.deepEqual([one.made.warm, one.made.copy], ["none", "refused"], one.made.note);
+  assert.equal(git(one.repo, "rev-parse", "HEAD"), base);
+  assert.equal(git(victim, "cat-file", "-t", victimHead), "commit", "the link's target keeps its objects");
+  assert.deepEqual(readdirSync(join(victim, ".git", "objects", "pack")).sort(), before, "nothing written there");
+  // repos/<owner> a link.
+  const elsewhere = join(dir, "elsewhere");
+  mkdirSync(elsewhere);
+  symlinkSync(elsewhere, join(repos, "evil"));
+  const two = await checkout(dir, "r2", { web, warm: join(repos, "evil", "widgets.warm") });
+  assert.deepEqual([two.made.warm, two.made.copy], ["none", "refused"], two.made.note);
+  assert.deepEqual(readdirSync(elsewhere), [], "nothing made behind the link");
+});
+
+test("a held lock leaves the copy as it is: the run lands GitHub's new head and the copy keeps its tip; a stale one is let go, and the next run refreshes the copy", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const { base } = pullRepo(gh, "acme/widgets");
+  const web = `file://${gh}`;
+  const warm = join(dir, "warm");
+  await checkout(dir, "r1", { web, warm });
+  assert.equal(tipOf(warm), base);
+  const moved = pushUpstream(gh, "moved");
+  mkdirSync(join(warm, ".lock"));
+  const held = await checkout(dir, "r2", { web, warm });
+  assert.equal(git(held.repo, "rev-parse", "HEAD"), moved);
+  assert.equal(held.made.copy, "busy");
+  assert.equal(tipOf(warm), base, "another checkout holds the copy: this one leaves it as it is");
+  // A lock a run cut short in its copy step left, older than the longest a copy step takes: let go.
+  const old = new Date(Date.now() - 3600_000);
+  utimesSync(join(warm, ".lock"), old, old);
+  const free = await checkout(dir, "r3", { web, warm });
+  assert.equal(free.made.copy, "refreshed");
+  assert.equal(tipOf(warm), moved);
+  assert.equal(existsSync(join(warm, ".lock")), false);
+});
+
+test("runs that start at once on the same repository each get their checkout: one builds or refreshes the copy at a time, and a later run borrows it", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   const { base } = pullRepo(gh, "acme/widgets");
@@ -189,7 +275,48 @@ test("runs that start at once on the same repository each get their checkout: on
   assert.deepEqual(readdirSync(warm).sort(), ["agentrun-tip", "objects"], "no lock or half-made copy left behind");
 });
 
-test("past WARM_PACKS packs the copy is made again from a full fetch, never repacked in place", { timeout: 120_000 }, async (t) => {
+test("a repository whose history does not fit the checkout's time (a heavy history, a light tip): a tight budget still gets its checkout at once, the copy is left for a run with time to build it, and later runs borrow it", { timeout: 300_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const work = join(gh, "acme-widgets-work");
+  mkdirSync(work, { recursive: true });
+  git(work, "init", "-q", "-b", "main");
+  const env = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" };
+  // About 75 MiB of history: 300 commits of 256 KiB of random bytes, then a tip that holds main.txt alone.
+  execFileSync("sh", ["-c", 'i=0; while [ $i -lt 300 ]; do head -c 262144 /dev/urandom > blob.bin; git add blob.bin; git commit -q -m "c$i"; i=$((i+1)); done; git rm -q blob.bin; echo tip > main.txt; git add main.txt; git commit -q -m tip'], { cwd: work, env });
+  mkdirSync(join(gh, "acme"), { recursive: true });
+  git(gh, "clone", "-q", "--bare", work, join(gh, "acme/widgets.git"));
+  const head = git(join(gh, "acme/widgets.git"), "rev-parse", "main");
+  const web = `file://${gh}`;
+  const warm = join(dir, "warm");
+  // Tight for a full fetch of this history, roomy for a one-deep checkout even on a loaded machine.
+  const tight = 8_000;
+  let at = Date.now();
+  const one = await checkout(dir, "r1", { web, warm, timeoutMs: tight });
+  const oneMs = Date.now() - at;
+  assert.equal(git(one.repo, "rev-parse", "HEAD"), head, one.made.note);
+  assert.equal(one.made.warm, "none");
+  assert.ok(["slow", "no-time"].includes(one.made.copy), `the copy's build ran out of its time: ${one.made.copy}`);
+  assert.ok(oneMs < tight, `the run's checkout stayed within its time: ${oneMs} ms`);
+  const two = await checkout(dir, "r2", { web, warm, timeoutMs: tight });
+  assert.equal(git(two.repo, "rev-parse", "HEAD"), head);
+  // A build that ran out of time is not tried again by a run with no more time (skipped); one that never started
+  // (no-time) left no mark, so the next tries and runs out too (slow).
+  assert.ok(["skipped", "no-time", "slow"].includes(two.made.copy), `a run with no more time never builds it: ${two.made.copy}`);
+  if (one.made.copy === "slow") assert.equal(two.made.copy, "skipped", "a build that ran out of time is not tried again at once");
+  // A run with time to spare builds it, after its own checkout.
+  const roomy = await checkout(dir, "r3", { web, warm, timeoutMs: 280_000 });
+  assert.equal(git(roomy.repo, "rev-parse", "HEAD"), head);
+  assert.equal(roomy.made.copy, "built", roomy.made.note);
+  // And a tight run after it borrows.
+  at = Date.now();
+  const four = await checkout(dir, "r4", { web, warm, timeoutMs: tight });
+  assert.equal(git(four.repo, "rev-parse", "HEAD"), head);
+  assert.deepEqual([four.made.warm, four.made.fetched], ["borrowed", 0], four.made.note);
+  assert.ok(Date.now() - at < tight);
+});
+
+test("past WARM_PACKS packs the copy is not borrowed and is made again from a full fetch, never repacked in place", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   pullRepo(gh, "acme/widgets");
@@ -203,11 +330,11 @@ test("past WARM_PACKS packs the copy is made again from a full fetch, never repa
     writeFileSync(join(pack, `pack-${String(i).padStart(40, "0")}.idx`), readFileSync(join(pack, real.replace(/\.pack$/, ".idx"))));
   }
   const again = await checkout(dir, "r2", { web, warm });
-  assert.equal(again.made.warm, "built");
+  assert.deepEqual([again.made.warm, again.made.copy], ["none", "built"]);
   assert.equal(readdirSync(pack).filter((one) => one.endsWith(".pack")).length, 1, "the copy holds one pack again");
 });
 
-test("the token is in the fetch from GitHub alone: never in the warm copy, never in a run's .git, the copy holding no config, HEAD or hook", { timeout: 120_000 }, async (t) => {
+test("the token is in the fetches from GitHub alone: never in the warm copy, never in a run's .git, the copy holding no config, HEAD or hook", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   pullRepo(gh, "acme/widgets");
@@ -217,20 +344,20 @@ test("the token is in the fetch from GitHub alone: never in the warm copy, never
   const mint = async () => ({ ok: true, token, expires_at: Date.now() + 3600_000 });
   const warm = join(dir, "warm");
   const runs = [await checkout(dir, "r1", { web: server.url, warm, mint }), await checkout(dir, "r2", { web: server.url, warm, mint })];
-  assert.deepEqual(runs.map((one) => one.made.warm), ["built", "borrowed"]);
+  assert.deepEqual(runs.map((one) => [one.made.warm, one.made.copy]), [["none", "built"], ["borrowed", "refreshed"]]);
   assert.ok(server.seen.length > 0 && server.seen.every((request) => request.authorization === authorization), "every request to GitHub carried the header");
   const secret = [token, authorization, authorization.slice("Basic ".length), "extraheader", "x-access-token"];
   for (const [path, bytes] of [...filesUnder(warm), ...runs.flatMap((one) => filesUnder(join(one.repo, ".git")))]) {
     const text = bytes.toString("latin1");
     for (const value of secret) assert.ok(!text.includes(value), `${path} holds ${value === token ? "the token" : value}`);
   }
-  assert.deepEqual(readdirSync(warm).sort(), ["agentrun-tip", "objects"], "objects and the tip alone: no config, no HEAD, no hooks, nothing git reads as settings");
+  assert.deepEqual(readdirSync(warm).sort(), ["agentrun-tip", "objects"], "objects and the tip alone: no config, no HEAD, no hooks");
 });
 
 test("Mode 2: the warm copy is a folder of the run's disk beside the agents' (repos/<owner>/<name>.warm), mounted for the checkout's exec alone and made at its first use; a second run on the disk borrows it", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
-  const { base } = pullRepo(gh, "acme/widgets");
+  pullRepo(gh, "acme/widgets");
   const disk = new FakeArchilDisk();
   const made = [];
   for (const run of ["r1", "r2"]) {
@@ -238,16 +365,14 @@ test("Mode 2: the warm copy is a folder of the run's disk beside the agents' (re
     const warm = warmCopyOf(workspace, "/nonexistent-data", "acme/widgets");
     assert.deepEqual(warm, { key: "repos/acme/widgets.warm" });
     const one = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: `file://${gh}`, branch: `agentrun/${run}`, warm: () => warm });
-    made.push(one.warm);
+    made.push([one.warm, one.copy]);
     assert.equal(Buffer.from(await workspace.read(`${CHECKOUT_DIR}/.git/HEAD`)).toString(), `ref: refs/heads/agentrun/${run}\n`);
     assert.equal(Buffer.from(await workspace.read(`${CHECKOUT_DIR}/main.txt`)).toString(), "base 1\n");
   }
-  assert.deepEqual(made, ["built", "borrowed"]);
+  assert.deepEqual(made, [["none", "built"], ["borrowed", "refreshed"]]);
   const execs = disk.calls.filter((call) => call.op === "exec");
   assert.ok(execs.every((call) => call.mounts.warm === "repos/acme/widgets.warm"), JSON.stringify(execs.map((call) => call.mounts)));
   assert.ok([...disk.files.keys()].some((key) => key.startsWith("repos/acme/widgets.warm/objects/pack/")), "the copy is on the disk");
-  assert.equal(git(join(gh, "acme/widgets.git"), "rev-parse", "main"), base);
-  // An exec may mount a folder under repos/ alone: never another run's or agent's folder.
   const workspace = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/r3/work");
   for (const folder of ["agents/acme-0123456789abcdef/runs/r1/work", "agents/other", "repos"]) {
     await assert.rejects(workspace.exec(["true"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 10_000, mounts: { other: folder } }), /only a folder under repos\/ is|no folder of the disk/, folder);

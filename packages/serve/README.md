@@ -5298,9 +5298,13 @@ arguments ("Asks because ..."). With accounts off, where no one can approve, suc
 An agent whose definition says `checkout: repository` starts each run in a checkout of the repository the run names: its
 start's `repo`, else the first `https://github.com/<owner>/<repo>` in its first message (a github trigger's run, its
 payload's). The same command, token and rules as a pull request's checkout fetch the remote's `HEAD` (its default branch)
-one commit deep and check it out detached in `repo/` (ref `repo/head`), and list its files one a line in
+one commit deep and check it out on the run's own branch `agentrun/<run>` in `repo/` (ref `repo/head`), and list its files one a line in
 `repo/.git/agentrun-files`, so an agent with `read` and no shell can still find what to open. The run's system prompt
-names the repository, the branch, the commit and the list, or why there is no checkout.
+names the repository, the branch, the commit and the list, or why there is no checkout. Once the run's checkout has
+landed, the server builds or refreshes a warm copy of the repository's objects on the run's disk (`repos/<owner>/<name>.warm`,
+in no run's folder), bounded by half the checkout's time left, so a later run on the same repository fetches only what is
+new. The copy is never trusted: a run borrows its packs alone and checks out the commit GitHub just sent, taken into a
+repository of its own.
 
 ### Suggested agents
 
