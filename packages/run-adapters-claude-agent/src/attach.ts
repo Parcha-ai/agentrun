@@ -80,8 +80,9 @@ export interface AttachSource {
 }
 
 /** Each submission's id by the uuid of the user line that carries it: its own message's, or the recovery message that
- *  placed it after a lost runner (harness.ts send). A submission has at most one of the two (lostPrompts). */
-export const submissionsByUuid = (ids: readonly string[]): Map<string, string> => new Map(ids.flatMap((id) => [[uuidFrom(id), id], [uuidFrom(`note:${id}`), id]]));
+ *  placed it after a lost runner (harness.ts send). A submission has at most one of the two (lostPrompts). A submission's
+ *  own line wins over another's recovery line under the same uuid (an id that is another's `note:` form). */
+export const submissionsByUuid = (ids: readonly string[]): Map<string, string> => new Map([...ids.map((id): [string, string] => [uuidFrom(`note:${id}`), id]), ...ids.map((id): [string, string] => [uuidFrom(id), id])]);
 
 /** A user message's id on the wire: its submission's id when that is a client's (a UUID, as a TUI makes), so the TUI
  *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own. */
@@ -240,14 +241,18 @@ export class ClaudeAttachHub implements AttachTap {
     return {
       receive: (frame) => {
         if (!open || !frame || typeof frame !== 'object' || Array.isArray(frame)) return;
+        // A frame with a bad ack, or with no event, is dropped whole: it is no turn and stops nothing.
+        const ack = frame.ack;
+        if (ack !== undefined && (typeof ack !== 'string' || !CLIENT_ID.test(ack))) return;
         const event = frame.event as Frame | undefined;
-        if (event?.type === 'user') {
+        if (!event || typeof event !== 'object' || Array.isArray(event)) return;
+        if (event.type === 'user') {
           waiting += 1;
           turns = logged(turns.then(() => this.answer(client, door, frame)).finally(() => void (waiting -= 1)));
           return;
         }
         const answered = logged(this.answer(client, door, frame));
-        const request = event?.type === 'control_request' ? (event as { request_id?: unknown; request?: { subtype?: unknown } }) : undefined;
+        const request = event.type === 'control_request' ? (event as { request_id?: unknown; request?: { subtype?: unknown } }) : undefined;
         if (request?.request?.subtype !== 'interrupt' || typeof request.request_id !== 'string' || !CLIENT_ID.test(request.request_id)) return;
         const held = waiting > 0 ? logged(turns.then(() => door.interrupt())) : turns;
         turns = Promise.all([held, answered]).then(() => undefined);
@@ -277,11 +282,10 @@ export class ClaudeAttachHub implements AttachTap {
     }
   }
 
+  /** A frame receive() let in: its ack, when it has one, a client id, and its event an object. */
   private async answer(client: AttachClient, door: AttachDoor, frame: Frame): Promise<void> {
-    const ack = frame.ack;
-    if (ack !== undefined && (typeof ack !== 'string' || !CLIENT_ID.test(ack))) return;
-    const event = frame.event as Frame | undefined;
-    if (!event || typeof event !== 'object' || Array.isArray(event)) return;
+    const ack = frame.ack as string | undefined;
+    const event = frame.event as Frame;
     const done = (error?: unknown) => {
       if (ack === undefined) return;
       const envelope = (error as { envelope?: unknown } | undefined)?.envelope;

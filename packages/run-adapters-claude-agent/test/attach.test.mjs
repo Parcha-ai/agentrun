@@ -320,6 +320,8 @@ test('a prompt a recovery message carried is under its submission\'s id in the h
   const submission = '55555555-5555-4555-8555-555555555555';
   const ids = submissionsByUuid([submission, 'host-id']);
   assert.deepEqual([ids.get(uuidFrom(submission)), ids.get(uuidFrom(`note:${submission}`)), ids.get(uuidFrom('note:host-id'))], [submission, submission, 'host-id']);
+  // An id that is another's `note:` form keeps its own line, in either order.
+  for (const order of [[`note:${submission}`, submission], [submission, `note:${submission}`]]) assert.equal(submissionsByUuid(order).get(uuidFrom(`note:${submission}`)), `note:${submission}`);
   const note = uuidFrom(`note:${submission}`);
   const line = { type: 'user', uuid: note, sessionId: 's', message: { role: 'user', content: 'The run was moved; go on.\n\nfix the build' } };
   const hub = hubOn({ history: async () => ({ lines: [line], submissionOf: (uuid) => ids.get(uuid) }) });
@@ -365,6 +367,23 @@ test('a stop goes at once, even while the door holds a turn back until the runni
   attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
   for (let i = 0; i < 10; i++) await tick();
   assert.deepEqual(calls, ['submit go', 'interrupt', 'taken', 'interrupt'], 'the stop reached the door while the turn was held back, then again once it was taken');
+});
+
+test('a stop with a bad ack is dropped whole: it stops nothing, not even the turn held back before it', async () => {
+  const hub = hubOn();
+  let take;
+  const held = new Promise((resolve) => (take = resolve));
+  const calls = [];
+  const attached = hub.join(client(), {
+    submit: async (text) => (calls.push(`submit ${text}`), await held),
+    interrupt: async () => void calls.push('interrupt'),
+  });
+  await tick();
+  attached.receive({ event: { type: 'user', uuid: '77777777-7777-4777-8777-777777777778', message: { content: 'go' } } });
+  attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } }, ack: 'not an id!' });
+  take();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(calls, ['submit go']);
 });
 
 test('a turn sent right after a stop waits for the stop to end before it reaches the door', async () => {
