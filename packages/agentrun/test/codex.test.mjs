@@ -52,7 +52,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished, refused } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -86,6 +86,25 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     if (req.url !== "/v2/runs/run-7/attach/codex") return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    // `resetMidBody`: a 403 whose body the connection loses part way (a reset).
+    if (resetMidBody) {
+      seen.probes += 1;
+      socket.write("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n{\"error\":{\"code\":\"forbidden\",\"mess");
+      return void setTimeout(() => socket.resetAndDestroy(), 50);
+    }
+    // `refuseClose`: the session up (101), then its socket closed as a refusal (1008, the reason), and from then on the run
+    // reads ended, as a run with nobody attached ends.
+    if (refuseClose !== undefined) {
+      seen.probes += 1;
+      seen.refusedSockets = (seen.refusedSockets ?? 0) + 1;
+      const reason = Buffer.from(refuseClose);
+      socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+      setTimeout(() => {
+        socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x03, 0xf0]), reason]));
+        if (seen.refusedSockets > 1) status = "completed";
+      }, 100);
+      return void socket.on("data", () => {}).on("error", () => {});
+    }
     // `refused`: the attach refused ({ status, body }), as a server refuses a person it does not let attach.
     if (refused) {
       seen.probes += 1;
@@ -279,6 +298,62 @@ test("an attach the server refuses (403) says so in the server's words, or plain
       assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
     }
   }
+});
+
+/** A Codex that attaches again and again, as Codex does when its server closes it: every connection is counted in
+ *  RECONNECTS, and it never leaves on its own. */
+const RECONNECTING_CODEX = `#!/usr/bin/env node
+import { connect } from "node:net";
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("codex-cli " + (process.env.FAKE_CODEX_VERSION || "0.172.0"));
+  process.exit(0);
+}
+const sock = args[args.indexOf("--remote") + 1].slice("unix://".length);
+let n = 0;
+const dial = () => {
+  const c = connect(sock, () => {
+    writeFileSync(process.env.RECONNECTS, String(++n));
+    c.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n");
+  });
+  c.on("data", () => {});
+  c.on("error", () => {});
+  c.on("close", () => setTimeout(dial, 50));
+};
+dial();
+setInterval(() => {}, 1_000);
+`;
+
+test("a refusal close after the 101 closes the TUI, never left reconnecting; it is said ahead of the run's end, exit 1, and a cap not applied is said again", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-close");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, RECONNECTING_CODEX);
+  chmodSync(codex, 0o755);
+  const { base } = await standIn(t, { refuseClose: "Only the run's owner can attach to it." });
+  const reconnects = join(dir, "reconnects");
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, RECONNECTS: reconnects }, ["codex", "--run", "run-7", "--max-cost-usd", "5", "--base-url", base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.match(out.err, /agentrun codex: Only the run's owner can attach to it\.\n/);
+  assert.doesNotMatch(out.err, /ended|holds a short while/, "the refusal, not the run's end or the hold");
+  const cap = out.err.split("\n").filter((line) => line.includes("--max-cost-usd 5 is not applied"));
+  assert.equal(cap.length, 2, `said before the TUI and again after it:\n${out.err}`);
+  // Closed at the refusal: at most the connection it was refused on and one it was making as it was stopped.
+  assert.ok(Number(readFileSync(reconnects, "utf8")) <= 2, `reconnected ${readFileSync(reconnects, "utf8")} times`);
+});
+
+test("a 403 whose body the connection resets part way is still the refusal: the plain line, exit 1, never waiting out the run", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-reset");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const finished = { run_id: "run-7", status: "completed", console_url: "http://console.example/runs/run-7", result: { final_answer: "Done." } };
+  const { seen, base } = await standIn(t, { finished, resetMidBody: true });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--task", "Fix it"], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.ok(out.err.includes("Attaching a terminal to this run was refused (403)."), out.err);
+  assert.doesNotMatch(out.err, /before the TUI attached|completed/);
+  assert.equal(seen.probes, 1);
 });
 
 test("a refusal's message prints terminal-safe and bounded: only its message field, no control character or escape", { timeout: 60_000 }, async (t) => {

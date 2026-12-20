@@ -556,12 +556,14 @@ function probe(base, path, token, signal) {
     };
     const off = () => done(0);
     signal?.addEventListener("abort", off, { once: true });
-    socket.setTimeout(15_000, () => done(0));
-    socket.once("error", () => done(0));
+    // A refusal whose body the socket lost (a reset, a stall) is still the refusal: its status kept, no words of its own.
+    socket.setTimeout(15_000, () => done(refused));
+    socket.once("error", () => done(refused));
     socket.once(ready, () => {
       socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
     });
     let head = "";
+    /** A refusal's status once its head is in (401, 403); 0 before. */
     let refused = 0;
     // The words of a refusal: its body read whole (Content-Length), or to the socket's end, within its bounds.
     const words = () => done(refused, refusalMessage(Buffer.from(head, "latin1").toString("utf8")));

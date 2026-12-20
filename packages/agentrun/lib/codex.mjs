@@ -428,9 +428,14 @@ export const CODEX = {
     // (RUN_ENDED), at once, its status read after; or at a read of the run that finds it ended.
     let ended;
     let end = () => {};
-    // A refusal the server closes the TUI's socket with (its reason), said once the TUI is gone, in place of the hold.
+    // A refusal the server closes the TUI's socket with (its reason): the TUI is closed, never left to attach again, and
+    // the refusal is said once it is gone, ahead of anything else (a run that ends meanwhile among them).
     let refusedWith;
-    const server = await relay(sock, base, path, target.token, () => end(), (reason) => void (refusedWith ??= reason));
+    let refuse = () => {};
+    const server = await relay(sock, base, path, target.token, () => end(), (reason) => {
+      refusedWith ??= reason;
+      refuse();
+    });
     // The TUI is a client alone: a CODEX_HOME of its own (none of this machine's config or sign-in), and no token of ours.
     const home = join(dir, "home");
     mkdirSync(home, { mode: 0o700 });
@@ -454,6 +459,9 @@ export const CODEX = {
       ended = { status };
       codex.kill("SIGTERM");
     };
+    refuse = () => void codex.kill("SIGTERM");
+    // Refused before Codex was started: it is closed at once.
+    if (refusedWith !== undefined) refuse();
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     const watch = setInterval(async () => {
       const read = await readRun();
@@ -469,6 +477,11 @@ export const CODEX = {
     server.close();
     rmSync(dir, { recursive: true, force: true });
     if (signal) terminal?.restore();
+    if (refusedWith !== undefined) {
+      if (capLine) io.stderr.write(`${capLine}\n`);
+      io.stderr.write(`agentrun codex: ${printable(refusedWith).slice(0, 300) || "Attaching a terminal to this run was refused."}\n`);
+      return 1;
+    }
     if (ended) {
       // Ended at the server's close: its status once the run reads ended, else the end alone. That read is for the words
       // only, given END_READ_MS: a server slow to answer (one restarting) never holds the shell.
@@ -476,10 +489,6 @@ export const CODEX = {
       if (capLine) io.stderr.write(`${capLine}\n`);
       io.stderr.write(`agentrun codex: run ${runId} ended${status ? ` (${status})` : ""}: its Codex session with it\n`);
       return 0;
-    }
-    if (refusedWith !== undefined) {
-      io.stderr.write(`agentrun codex: ${printable(refusedWith).slice(0, 300) || "Attaching a terminal to this run was refused."}\n`);
-      return 1;
     }
     // A plain exit: the summary Codex printed under the cursor names this machine's socket and a command that dies with
     // this CLI; this line replaces it. Anything else (an error, a run that ended) leaves what Codex said.
