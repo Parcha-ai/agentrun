@@ -421,10 +421,10 @@ export const CODEX = {
     // A run this command started with a task that answered and ended before its session came up: its answer (else its
     // status) and its link, and how to go on with it. Any other end before the session is the command's failure.
     let over;
-    // A refused attach leaves no run of this command's going, billed with nobody there: one it started is cancelled while
-    // no turn of it has begun (cancelUnattached reads it first). A run named with --run is the person's own, never
-    // cancelled here.
-    const ownRun = made ? () => cancelUnattached({ cli, target, io, say: "agentrun codex", runId }) : undefined;
+    // A refused attach leaves no run of this command's going, billed with nobody there: one it started is cancelled while it
+    // holds no work but what this command gave it, its task's message if it had one (cancelUnattached counts its
+    // messages first). A run named with --run is the person's own, never cancelled here.
+    const ownRun = made ? () => cancelUnattached({ cli, target, io, say: "agentrun codex", runId, ownMessages: values.task ? 1 : 0 }) : undefined;
     await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", ...(ownRun ? { refused: ownRun } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values) });
 

@@ -52,7 +52,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0 } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -67,6 +67,14 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     if (req.method === "GET" && req.url === `/v2/agents/${agent}`) return (seen.agentReads += 1), res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ agent_id: agent, definition }));
     // --task, sent once the session is up: when it came, against the attach probes the CLI made first.
     if (req.method === "POST" && req.url === "/v2/runs/run-7/messages") return seen.messages.push({ body: JSON.parse(body), afterProbes: seen.probes, attachedBefore: seen.attachedAt !== undefined }), res.writeHead(202, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", message_id: "m-1" }));
+    // The run's timeline, one page: its start's message (the task, when there was one) as a person's `user_message`, then
+    // `otherMessages` more, as another client's.
+    if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) {
+      seen.timelineReads = (seen.timelineReads ?? 0) + 1;
+      const task = seen.creates[0]?.input?.content;
+      const rows = [...(task ? [{ id: "r-1", kind: "user_message", summary: `You: ${task}`, text: task }] : []), ...Array.from({ length: otherMessages }, (_, i) => ({ id: `r-o${i}`, kind: "user_message", summary: "You: more", text: `more ${i}` }))];
+      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, state: "working", rows, next_after: rows.length, has_more: false }));
+    }
     // A run's cancel: each one kept; answered 202, or `cancelAnswer` ({ status, body }).
     if (req.method === "POST" && /^\/v2\/runs\/[^/]+\/cancel$/.test(req.url)) {
       (seen.cancels ??= []).push(req.url);
@@ -451,19 +459,34 @@ test("a refusal on a reconnect, before the new connection's first message, cance
   assert.doesNotMatch(out.err, /cancel/);
 });
 
-test("a refused attach to a run another client already works on (a turn of it begun) cancels nothing: the run is left, said in one line, and the refusal is said", { timeout: 60_000 }, async (t) => {
-  const { dir, env } = scratch("codex-refused-other-turn");
+test("a --task run refused at attach while its only turn is its own task is cancelled: the run holds no work but this command's", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-refused-task-own-turn");
   const codex = join(dir, "codex");
   writeFileSync(codex, FAKE_CODEX);
   chmodSync(codex, 0o755);
+  // Its task's turn under way when the refusal comes: the run reads working, its one message the task.
   const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working" });
-  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--task", "Fix it"], { cwd: dir });
   assert.equal(out.code, 1, out.err);
-  assert.equal(seen.cancels, undefined, "never cancelled");
-  assert.ok(seen.reads >= 1, "the run read before any cancel");
-  assert.match(out.err, /agentrun codex: run run-7 was left running: a turn of it has begun\. Cancel it with agentrun runs cancel run-7 if it is not wanted\.\n/);
-  assert.ok(out.err.includes("Attaching a terminal to this run was refused (403)."), out.err);
+  assert.ok(seen.timelineReads >= 1, "its messages counted before the cancel");
+  assert.deepEqual(seen.cancels, ["/v2/runs/run-7/cancel"]);
+  assert.match(out.err, /run run-7: cancellation requested[\s\S]*Attaching a terminal to this run was refused \(403\)\./, out.err);
 });
+
+for (const [what, more] of [["a --task run", ["--task", "Fix it"]], ["a run started with no task", []]]) {
+  test(`${what} refused at attach after another client sent it a message cancels nothing: the run is left, said in one line, and the refusal is said`, { timeout: 60_000 }, async (t) => {
+    const { dir, env } = scratch(`codex-refused-other-message-${more.length}`);
+    const codex = join(dir, "codex");
+    writeFileSync(codex, FAKE_CODEX);
+    chmodSync(codex, 0o755);
+    const { seen, base } = await standIn(t, { refused: { status: 403 }, runStatus: "working", otherMessages: 1 });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, ...more], { cwd: dir });
+    assert.equal(out.code, 1, out.err);
+    assert.equal(seen.cancels, undefined, "another client's work is never cancelled");
+    assert.match(out.err, /agentrun codex: run run-7 was left running: another client has sent it work\. Cancel it with agentrun runs cancel run-7 if it is not wanted\.\n/);
+    assert.ok(out.err.includes("Attaching a terminal to this run was refused (403)."), out.err);
+  });
+}
 
 test("a refusal close after the 101 cancels the run this command started too", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-refused-close-cancel");
