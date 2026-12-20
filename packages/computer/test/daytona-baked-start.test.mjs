@@ -316,14 +316,15 @@ test("images { use: true }: each snapshot's sandboxes (GET /sandbox, any label, 
 		],
 	);
 	assert.deepEqual(requests.filter(({ path }) => path === "/api/sandbox").map(({ query }) => [query.get("labels"), query.get("cursor")]), [[null, null], [null, "c2"]], "no label filter, every page");
-	for (const [what, sandbox, words] of [
+	for (const [what, sandbox, words, poolsAnswer] of [
 		["a failed listing", { status: 403, body: { message: "Forbidden" } }, /Forbidden|403/],
 		["not a page", { body: { nope: true } }, /not a page of sandboxes/],
 		["a sandbox naming no snapshot", { body: { items: [{ id: "x", state: "started" }] } }, /the sandbox x names no snapshot/],
 		["past 50 pages", { body: { items: [], nextCursor: "more" } }, /past 50 pages/],
+		["a pool naming no snapshot", { body: { items: [] } }, /the pool p9 names no snapshot/, [{ id: "p9", pool: 1, target: "us" }]],
 	]) {
 		const notes = [];
-		const failing = recorder(routes(sandbox));
+		const failing = recorder({ ...routes(sandbox), ...(poolsAnswer === undefined ? {} : { "GET /api/warm-pools": { body: poolsAnswer } }) });
 		const unread = await provider(failing.fetch, { onNote: (note) => notes.push(note) }).host.bake.images("agentrun-seed-", CALL, { use: true });
 		assert.equal(unread.length, 5, what);
 		assert.equal(unread.some((one) => "inUse" in one), false, `${what}: no use read, so no other group's is swept`);

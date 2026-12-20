@@ -213,8 +213,9 @@ export function daytonaBake({ rest, fetch, scope, target, pause, warmPool = 0, o
 	};
 	/**
 	 * A listing with its use read (images { use: true }): each image's sandboxes (sandboxesOn) and warm pools (GET
-	 * /warm-pools, every pool, by snapshot name or id), inUse where either is above 0. Where either read fails, the
-	 * listing is answered with no use read, so no other group's image is swept, and why is said on onNote.
+	 * /warm-pools, every pool, by snapshot name or id), inUse where either is above 0. Where either read fails, or a pool
+	 * names no snapshot, the listing is answered with no use read, so no other group's image is swept, and why is said on
+	 * onNote.
 	 */
 	const withUse = async (listed: ListedBake[], signal?: AbortSignal): Promise<ListedBake[]> => {
 		let sandboxes: Map<string, number>;
@@ -224,6 +225,9 @@ export function daytonaBake({ rest, fetch, scope, target, pause, warmPool = 0, o
 			const answered = orThrow(await rest.json("GET", poolUrl(), { retry: true }, signal));
 			if (!Array.isArray(answered)) throw new HostError("vendor", "GET /warm-pools answered no list of pools");
 			pools = answered as WarmPool[];
+			// A pool whose snapshot cannot be read may be on any image: its use is unread.
+			const unread = pools.find((pool) => typeof pool?.snapshot !== "string" || pool.snapshot === "");
+			if (unread !== undefined) throw new HostError("vendor", `GET /warm-pools: the pool ${typeof unread?.id === "string" ? unread.id : "(no id)"} names no snapshot`);
 		} catch (error) {
 			try {
 				onNote?.({ computer: "", note: `the use of the baked images was not read, so no other group's is swept: ${error instanceof Error ? error.message : String(error)}` });

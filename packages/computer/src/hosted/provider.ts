@@ -1677,10 +1677,16 @@ export class HostedProvider implements ComputerProvider {
 				this.#onNote?.({ computer: image, note: `would delete ${one.name} (dry-run, nothing deleted): group ${of.slice(of.lastIndexOf("-") + 1)}, last ${one.lastUseOf ?? "use"} ${at.toISOString()} (${days} days), sandboxes ${one.sandboxes ?? 0}, pools ${one.pools ?? 0}` });
 			}
 		}
-		const doomed = [...staleBakes(listed.value, { name, image: current }, now, this.#sweepAfterMs), ...(this.#sweepOtherGroups === "on" ? theirs.map(({ image: id }) => id) : [])];
-		for (const old of doomed) {
+		for (const old of staleBakes(listed.value, { name, image: current }, now, this.#sweepAfterMs)) {
 			const gone = await this.#call(`the delete of the old baked image ${old}`, (ctx) => bake.forget(old, ctx), this.#timeouts.requestMs);
 			if (!gone.ok) note(gone.error.message);
+		}
+		if (this.#sweepOtherGroups !== "on") return;
+		// Another group's image may be another deployment's: each one deleted is said, as each one failed is.
+		for (const one of theirs) {
+			const gone = await this.#call(`the delete of the old baked image ${one.image}`, (ctx) => bake.forget(one.image, ctx), this.#timeouts.requestMs);
+			if (!gone.ok) note(gone.error.message);
+			else this.#onNote?.({ computer: image, note: `deleted another group's baked image ${one.name}: last ${one.lastUseOf ?? "use"} ${(one.lastUsedAt as Date).toISOString()}, sandboxes ${one.sandboxes ?? 0}, pools ${one.pools ?? 0}` });
 		}
 	}
 
