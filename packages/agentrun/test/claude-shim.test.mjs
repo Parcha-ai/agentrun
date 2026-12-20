@@ -9,9 +9,10 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest, createServer as createHttps } from "node:https";
 import { connect as tcpConnect } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { connect } from "node:tls";
+import { fileURLToPath } from "node:url";
 import { CA_DOMAINS, CLEAR_REFUSAL, claudeLaunch, leafFor, localCa, sessionIdOf, shownAs, startClaudeShim } from "../lib/claude-shim.mjs";
 
 const RUN = "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d";
@@ -425,11 +426,12 @@ test("the launch: a throwaway config with onboarding done and its folder trusted
 // `unshare -rn`: no network but loopback, so nothing can leave the machine.
 const PINNED = (() => {
   if (process.env.AGENTRUN_CLAUDE_AGENT_EXECUTABLE) return process.env.AGENTRUN_CLAUDE_AGENT_EXECUTABLE;
-  for (let dir = new URL("../", import.meta.url).pathname; dir !== "/"; dir = join(dir, "..")) {
+  // Up from this package to the filesystem's root, on any platform: a root is its own dirname.
+  for (let dir = fileURLToPath(new URL("../", import.meta.url)); ; dir = dirname(dir)) {
     const bin = join(dir, "node_modules", "@anthropic-ai", `claude-agent-sdk-${process.platform}-${process.arch}`, "claude");
     if (existsSync(bin)) return bin;
+    if (dirname(dir) === dir) return undefined;
   }
-  return undefined;
 })();
 const has = (command, args) => spawnSync(command, args, { stdio: "ignore" }).status === 0;
 const CONTRACT_SKIP = process.platform !== "linux" ? "the netns contract runs on Linux" : !PINNED ? "no pinned Claude Code binary (the SDK's platform package)" : !has("tmux", ["-V"]) ? "no tmux on this machine" : !has("unshare", ["-rn", "true"]) ? "unshare -rn is not allowed here (no unprivileged user namespaces)" : !has("unshare", ["-rn", "ip", "link", "set", "lo", "up"]) ? "no ip command to bring loopback up" : false;
