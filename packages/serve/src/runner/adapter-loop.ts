@@ -531,8 +531,9 @@ export interface RunLedger {
    *  once. Absent: it always can. */
   judged?(): Promise<void>;
   /** Keeps the row of a decision a learned workflow asked (workflow/decisions.ts appendLearnedDecision) in the run's
-   *  journal, so a served usage read names the model and provider of its `tokens` line. Nothing that counts money reads
-   *  it. Absent where no loop gave one: the line names none. */
+   *  journal, cut of what the run carries as its other journal writes are (carriedRecordCut), so a served usage read
+   *  names the model of its `tokens` line. Nothing that counts money reads it. Absent where no loop gave one: the line
+   *  names none. */
   learnedDecision?(row: DecisionRow): Promise<void>;
 }
 
@@ -1662,7 +1663,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           return amount;
         };
         // This claim's harness: a learned decision's row is kept in its journal, beside the decision's booking.
-        const journalHarness = harness, journalContext = context;
+        const journalHarness = harness, journalContext = context, journalCut = carriedRecordCut(deps.redact, claim.runId);
         const ledger: RunLedger = {
           decisions: {
             admit: async (request) => {
@@ -1716,7 +1717,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           flush: () => deps.flush(),
           judges: () => capJudges,
           judged: () => specSet,
-          learnedDecision: (row) => appendLearnedDecision(journalHarness, row, journalContext),
+          learnedDecision: async (row) => appendLearnedDecision(journalHarness, journalCut(row) as DecisionRow, journalContext),
         };
         // In a run's own process, its runner's learning room reads what this ledger's paid steps hold open (held.ts).
         if (heldSeam()) setProcessHolds(() => ({ heldUsd: ledger.paid.capHeldUsd() }));

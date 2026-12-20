@@ -294,8 +294,8 @@ export type LearnedWorkflowRun = {
     readonly book: RunDecisions;
     readonly pause?: (refusal: Refusal) => Promise<void>;
     /** Keeps each decision's row (workflow/decisions.ts appendLearnedDecision), once its answers are in, so the run's
-     *  served usage names the model and provider of its `tokens` line. A row it fails to keep fails nothing: the line
-     *  then names none. None: no row is kept. */
+     *  served usage names the model of its `tokens` line. Kept best effort: a row it fails to keep fails nothing and
+     *  holds up nothing, and the line then names none. None: no row is kept. */
     readonly record?: (row: DecisionRow) => Promise<void>;
   };
   /** The run's MCP tools: each catalog name (`mcp:<server>/<tool>`) the claim's pin holds, which its revision grants, to
@@ -693,9 +693,11 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     nodes.push({ label: String(event.label), kind: String(detail.kind ?? ""), status: String(detail.status ?? ""), duration_ms: typeof detail.duration_ms === "number" ? detail.duration_ms : 0, ...ran });
   };
   try {
+    // Best effort, off the decision's path: the row is built and kept in a promise of its own, never awaited here, so
+    // neither a throw nor a slow commit can fail or hold up the decision.
     const record = run.decisions?.record;
     const recordDecision = record && (async (receipt: DecisionReceipt, exchange: DecisionExchange) => {
-      await record(rowOf(receipt, exchange, `learned:${flow.name}`)).catch(() => undefined);
+      void Promise.resolve().then(() => record(rowOf(receipt, exchange, `learned:${flow.name}`))).catch(() => undefined);
     });
     const judging = runJudge && run.decisions ? { runJudge, decisionProviders: run.decisions.providers, ...(recordDecision ? { recordDecision } : {}) } : {};
     // A call node that only reads is abandoned when cut, never an effect of unknown outcome (toolClassOf): a built-in by

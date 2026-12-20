@@ -1672,7 +1672,7 @@ export async function learnedWorkflowHostTool(opts: {
   // Its decision nodes (LS-07) on the decision providers the run's keys give (decisions.ts decisionProvidersIn over `env`,
   // the claim's own), each booked on the run's one cap (ledger.decisions) and a refusal of it pausing the run
   // (ledger.pause). A run whose keys give none runs no decision node: the check refuses it before any node runs. Each
-  // decision's row is kept in the run's journal (ledger.learnedDecision), so its usage line names who answered it.
+  // decision's row is kept in the run's journal (ledger.learnedDecision), so its usage line names the model that answered.
   const providers = await decisionProvidersIn(opts.env);
   const learnedDecision = opts.run.ledger.learnedDecision;
   const decisions = providers ? { decisions: { providers, book: opts.run.ledger.decisions, pause: (refusal: Refusal) => opts.run.ledger.pause(refusal), ...(learnedDecision ? { record: learnedDecision } : {}) } } : {};
