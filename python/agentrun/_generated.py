@@ -81,7 +81,6 @@ __all__ = [
     "CapabilitiesLearningModelKindsConnected",
     "CapabilitiesLearningModelKindsManaged",
     "CapabilitiesLinks",
-    "CapabilitiesMessageGuard",
     "CapabilitiesModels",
     "CapabilitiesPageGuard",
     "CapabilitiesPlaces",
@@ -11524,7 +11523,6 @@ class _CapabilitiesRequired(TypedDict):
     regions: list[Region]
     limits: Limits
     result_guard: CapabilitiesResultGuard
-    message_guard: CapabilitiesMessageGuard
     page_guard: CapabilitiesPageGuard
     budgets: CapabilitiesBudgets
     learning_model: CapabilitiesLearningModel
@@ -11600,6 +11598,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quotas: bool
     run_tool_denies: bool
     tool_quota_check: bool
+    message_check: bool
     run_onepassword: bool
     github_operator: bool
     operator_system: bool
@@ -11862,10 +11861,6 @@ Usd: TypeAlias = "float"
 class CapabilitiesResultGuard(TypedDict):
     mode: Literal["off", "shadow", "gate"]
     injection: Literal["off", "direct", "operator_gateway", "unavailable"]
-
-
-class CapabilitiesMessageGuard(TypedDict):
-    mode: Literal["off", "gate"]
 
 
 class CapabilitiesPageGuard(TypedDict):

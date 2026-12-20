@@ -141,7 +141,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
   test(`${where}: a TUI turn the host refuses is never written and its client gets the error envelope; one it allows runs; each ask is signed, with the run, the person and the text`, { timeout: 240_000 }, async (t) => {
     const refuse = new Set(["say something unkind"]);
     const server = await checkedServe(t, { more, host: (sent) => (refuse.has(sent.text) ? { status: 200, body: { verdict: "refuse", message: "Not here.", category: "abuse" } } : { status: 200, body: { verdict: "allow" } }) });
-    assert.deepEqual((await server.api("GET", "/capabilities")).body.message_guard, { mode: "gate" }, "capabilities say the check is on");
+    assert.equal((await server.api("GET", "/capabilities")).body.features.message_check, true, "capabilities say the check is on");
     const { id, tui } = await attachedRun(t, server);
     const refused = await turn(tui, 1, "say something unkind");
     assert.equal(refused.error?.data?.error?.code, "message_refused", JSON.stringify(refused));
@@ -180,7 +180,7 @@ test("a TUI turn whose check fails is not written: the host answering 404 or 500
 
 test("with no switch the launch hook's host is never asked: a TUI turn and a console key's message are written as before, and capabilities say false", { timeout: 240_000 }, async (t) => {
   const server = await checkedServe(t, { check: false, more: { accounts: true, openSetup: true }, host: () => ({ status: 200, body: { verdict: "refuse" } }) });
-  assert.deepEqual((await server.api("GET", "/capabilities")).body.message_guard, { mode: "off" });
+  assert.equal((await server.api("GET", "/capabilities")).body.features.message_check, false);
   const { id, tui } = await attachedRun(t, server);
   assert.equal(typeof (await turn(tui, 1, "hello"))?.result?.turn?.id, "string");
   await until(() => completed(tui) >= 1, "the turn ends", 60_000);

@@ -1576,9 +1576,6 @@ export type Capabilities = {
     mode: "off" | "shadow" | "gate";
     injection: "off" | "direct" | "operator_gateway" | "unavailable";
   };
-  message_guard: {
-    mode: "off" | "gate";
-  };
   page_guard: {
     mode: "off" | "warn" | "shadow" | "gate";
     route: "direct" | "operator_gateway" | "unavailable";
@@ -1842,6 +1839,7 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  message_check?: boolean;
   run_onepassword?: boolean;
   github_operator?: boolean;
   operator_system?: boolean;

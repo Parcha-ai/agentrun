@@ -24,8 +24,8 @@
 // that names no person) keeps its rule.
 //
 // A runner apart takes a verdict only when the server's relay sealed it for its ask (learning-judge.ts sealVerdict): a
-// verdict written into the store by anything else is unjudged. The capability `message_guard` says `gate` while the
-// check is on, else `off`.
+// verdict written into the store by anything else is unjudged. capabilities.features.message_check says whether the
+// check is on.
 import { randomUUID } from "node:crypto";
 import { ApiError } from "./errors.js";
 import { askHost, asked, type AskStore, type HostVerdict, hostWordsOf, type MessageCheckQuestion, openVerdict, readLearningJudge } from "./learning-judge.js";
