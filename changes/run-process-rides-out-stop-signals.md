@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A run's own process now runs on through a stop signal (SIGTERM, SIGINT or SIGHUP) sent to it directly, and leaves its end to its runner. A platform that stops a machine may signal every process in the container, not only the runner. Until now the run's process ended at once on that signal, so its turn was cut mid model request and handed back to be paid for again, even though the runner was still draining. Now it writes one line saying it was sent the signal, and the runner's drain decides: a turn that finishes within the drain ends normally, and one still running at the drain's deadline is handed back once, as before. The runner still ends the process itself (its channel closed, then SIGKILL), and a runner killed outright still takes the process with it. This covers the run's own loop only: a tool the run started, or a harness's CLI (Claude Code, Codex), still ends on the signal. A container image that stops its runner through a wrapper of its own needs that wrapper to leave the run's process the same way for this to apply there.
