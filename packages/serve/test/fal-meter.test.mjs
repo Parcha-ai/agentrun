@@ -3053,12 +3053,17 @@ async function spend(paid, usd) {
 }
 
 for (const route of ["direct", "gateway", "open MCP", "closed MCP", "estimate"]) {
-  for (const fresh of [false, true]) for (const cost of route === "estimate" ? [undefined] : [undefined, 4, 0]) {
+  // cost: what fal's answer states. A number: that usage.cost. "units": only its billable units, $4 at the job's rate,
+  // above the $3 it held. "units, then N": only units, then a later answer stating usage.cost N.
+  for (const fresh of [false, true]) for (const cost of route === "estimate" ? [undefined] : [undefined, 4, 0, "units, then 4", "units, then 0"]) {
     test(`protected ${route} keeps room safe through collection (fresh=${fresh}, cost=${cost ?? "units"})`, async t => {
       const estimate = route === "estimate";
       const model = estimate ? "minimax/h3-max/lip-sync/image-to-video" : whisper;
-      const { paid, sessions, dir, snapshot } = await protectedRun(t, estimate ? 180 : 5);
-      const result = cost === undefined ? {} : { usage: { cost } };
+      const { paid, sessions, dir, snapshot, writer } = await protectedRun(t, estimate ? 180 : 5);
+      const later = typeof cost === "string" ? Number(cost.slice("units, then ".length)) : undefined;
+      const units = !estimate && (cost === undefined || later !== undefined);
+      // What fal's answers state now: units only, or a cost. A later answer can state a cost in their place.
+      let said = units ? { units: true, result: {} } : { units: cost === undefined, result: cost === undefined ? {} : { usage: { cost } } };
       let checked = false, sent = false, replay;
       const second = async () => {
         const pending = await snapshot(fresh);
@@ -3070,7 +3075,7 @@ for (const route of ["direct", "gateway", "open MCP", "closed MCP", "estimate"])
         const mcp = await setup(t, { booking: paid, runId, capUsd: 5,
           pricing: () => asText({ prices: [{ endpoint_id: model, unit_price: 0.01, unit: "compute seconds", currency: "USD" }] }),
           run: () => submittedReply(jobId, model), ends: () => waitedReply({ ...completedEntry(jobId, 0), endpoint_id: model,
-            ...(cost === undefined && { billable_units: 400 }), result: { text: "ok", ...result } }) });
+            ...(said.units && { billable_units: 400 }), result: { text: "ok", ...said.result } }) });
         const reply = await mcp.call("submit_job", { endpoint_id: model, input: audio });
         assert.ok(!reply.isError, textOf(reply));
         if (route === "closed MCP") await mcp.settleOpen();
@@ -3092,7 +3097,7 @@ for (const route of ["direct", "gateway", "open MCP", "closed MCP", "estimate"])
             return json({ status: "COMPLETED" });
           }
           assert.ok(path.includes(jobId));
-          return json({ text: "words", ...result }, cost === undefined ? { "x-fal-billable-units": "400" } : {});
+          return json({ text: "words", ...said.result }, said.units ? { "x-fal-billable-units": "400" } : {});
         };
         const none = async () => ({ why: "none" });
         const deps = { base: "https://queue.example", key: () => "fixture", wait: async () => {}, fetch, work: localWorkspace(dir),
@@ -3108,7 +3113,28 @@ for (const route of ["direct", "gateway", "open MCP", "closed MCP", "estimate"])
       }
       assert.equal(checked, true);
       assert.equal(sent, estimate, "only the known, lowering-only estimate can admit another step");
-      const expected = estimate ? 174.492 : cost ?? 4;
+      if (units) {
+        // Nothing is billed above the hold: the whole charge stays unknown. Its turn has no amount and keeps its receipt
+        // awaiting with the hold it had, no charge is written, and the $3 it held stays counted, so the cap refuses the
+        // next step until a cost is known. Collecting it again changes nothing.
+        for (const pass of ["first", "again"]) {
+          if (pass === "again") await replay();
+          const { row, child } = await snapshot(true);
+          assert.equal(child, 3, `${pass}: counted at its hold`);
+          assert.equal(row.settled, 3e6, `${pass}: reserved at its hold`);
+          const records = await writer.read();
+          const turn = records.find(r => r.kind === "runner.turn").data;
+          assert.equal(turn.usd, null, `${pass}: the hold is no charge`);
+          assert.deepEqual([turn.awaitingCharge?.unitUsd, turn.awaitingCharge?.limitUsd], [0.01, 3], `${pass}: still awaiting`);
+          assert.equal(records.filter(r => r.kind === "runner.charge").length, 0, `${pass}: no charge`);
+          await assert.rejects(spend(paid, 0.5), /The cost of a fal job is still unknown\. Nothing was sent\./);
+        }
+        if (later === undefined) return;
+        // A later answer stating fal's cost settles exactly that, above the hold or zero.
+        said = { units: false, result: { usage: { cost: later } } };
+        await replay();
+      }
+      const expected = estimate ? 174.492 : later ?? cost;
       const { row, child } = await snapshot(true);
       assert.equal(child, expected);
       assert.equal(row.settled, expected * 1e6);

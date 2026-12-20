@@ -60,7 +60,7 @@ async function sent({ route = "direct", capUsd = 8, rateOf, absorbs, store = mem
   };
   const ledger = async (on = store) => runCap({ sessions: on, capUsd: () => capUsd ?? undefined, modelOf: () => undefined, ...(rateOf ? { rateOf } : {}), ...(absorbs ? { absorbs } : {}) }).tools(await on.open(TOOL_SESSION));
   const paid = wrap(await ledger());
-  const deps = { base, key: () => (route === "gateway" ? "sk-run-key-unpriced-held" : "fal-server-key-unpriced-held"), wait: async () => {}, fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-unpriced-held-"))), models: [MODEL], lengths: NO_RULES, guard, ...(route === "direct" ? { route } : {}), ...(first.pending ? { deadlineMs: 0 } : {}) };
+  const deps = { base, key: () => (route === "gateway" ? "sk-run-key-held" : "fal-server-key-unpriced-held"), wait: async () => {}, fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-unpriced-held-"))), models: [MODEL], lengths: NO_RULES, guard, ...(route === "direct" ? { route } : {}), ...(first.pending ? { deadlineMs: 0 } : {}) };
   const answer = await bookedIn({ call: "call-1", paid }, () => falJob({ model: MODEL, input: INPUT }, deps));
   if (first.pending) assert.equal(answer.pending, true, JSON.stringify(answer));
   else if (!submitted) assert.equal(answer.ok, true, JSON.stringify(answer));
@@ -250,7 +250,7 @@ test("built-in fal on the model gateway: a cost its header states is the charge,
   };
   const store = memorySessionStore();
   const paid = await runCap({ sessions: store, capUsd: () => 8, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
-  const deps = { base, key: () => "sk-run-key-unpriced-held", wait: async () => {}, fetch: async (url, init = {}) => (routes[`${init.method ?? "GET"} ${url}`] ?? json({ detail: "no such route" }, 404))(), work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-unpriced-held-"))), models: [MODEL], lengths: NO_RULES, guard };
+  const deps = { base, key: () => "sk-run-key-held", wait: async () => {}, fetch: async (url, init = {}) => (routes[`${init.method ?? "GET"} ${url}`] ?? json({ detail: "no such route" }, 404))(), work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-unpriced-held-"))), models: [MODEL], lengths: NO_RULES, guard };
   await bookedIn({ call: "call-1", paid }, () => falJob({ model: MODEL, input: INPUT }, deps));
   const turn = (await store.read(TOOL_SESSION)).find((r) => r.kind === "runner.turn").data;
   assert.equal(turn.usd, 0.5);
