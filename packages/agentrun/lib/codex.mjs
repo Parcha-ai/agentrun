@@ -201,13 +201,13 @@ const REFUSED_CLOSES = new Set([1008, 4401, 4403]);
 
 /** A reader of the server's side of a connection (from its 101 on) that calls `onEnd()` at a close frame for the run's
  *  end (RUN_ENDED), and `onRefused(reason, unattached)` at one refusing the attach (REFUSED_CLOSES), its reason as the
- *  server gave it, `unattached` when the close came before any message of the session's on that connection. Bytes that
- *  are not WebSocket end the reading, and nothing is said. */
-export function runEndTap(onEnd, onRefused = () => {}) {
+ *  server gave it, `unattached` when the close came before any message of the session's on that connection; and
+ *  `onHeard()` at each message of the session's. Bytes that are not WebSocket end the reading, and nothing is said. */
+export function runEndTap(onEnd, onRefused = () => {}, onHeard = () => {}) {
   let heard = false;
   return textMessages(() => {}, {
     handshake: true,
-    wanted: () => ((heard = true), false),
+    wanted: () => ((heard = true), onHeard(), false),
     lost: () => {},
     onClose: (code, reason) => {
       if (code === RUN_ENDED.code && reason === RUN_ENDED.reason) onEnd();
@@ -313,7 +313,7 @@ function textMessages(onText, { handshake = false, wanted = () => true, lost, on
 
 /** A unix socket the TUI dials, each connection re-sent to the server's `path` with the token. What the server sends is
  *  read for the run's end (runEndTap: `onEnd`), never changed. */
-function relay(sock, base, path, token, onEnd, onRefused) {
+function relay(sock, base, path, token, onEnd, onRefused, onHeard) {
   const server = createServer((local) => {
     let head = Buffer.alloc(0);
     const onData = (chunk) => {
@@ -329,7 +329,7 @@ function relay(sock, base, path, token, onEnd, onRefused) {
       remote.once(ready, () => {
         remote.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, ...kept, "", ""].join("\r\n"));
         if (rest.length) remote.write(rest);
-        remote.on("data", runEndTap(onEnd, onRefused));
+        remote.on("data", runEndTap(onEnd, onRefused, onHeard));
         remote.pipe(local);
         local.pipe(remote);
         local.resume();
@@ -421,8 +421,9 @@ export const CODEX = {
     // A run this command started with a task that answered and ended before its session came up: its answer (else its
     // status) and its link, and how to go on with it. Any other end before the session is the command's failure.
     let over;
-    // A refused attach leaves no run of this command's going, billed with nobody there: one it started is cancelled. A run
-    // named with --run is the person's own, never cancelled here.
+    // A refused attach leaves no run of this command's going, billed with nobody there: one it started is cancelled while
+    // no turn of it has begun (cancelUnattached reads it first). A run named with --run is the person's own, never
+    // cancelled here.
     const ownRun = made ? () => cancelUnattached({ cli, target, io, say: "agentrun codex", runId }) : undefined;
     await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", ...(ownRun ? { refused: ownRun } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values) });
@@ -439,15 +440,18 @@ export const CODEX = {
     // A refusal the server closes the TUI's socket with (its reason): the TUI is closed, never left to attach again, and
     // the refusal is said once it is gone, ahead of anything else (a run that ends meanwhile among them).
     let refusedWith;
-    // Refused before the session sent the TUI anything (never attached): only then is the run this command made cancelled.
-    // A close later in a session (its access lost, a recheck the server could not answer) leaves the run as it is.
+    // Refused before the session sent the TUI anything on any connection of this command's (never attached): only then is
+    // the run this command made cancelled. A close later in a session (its access lost, a recheck the server could not
+    // answer), on that connection or on a reconnect after it, leaves the run as it is.
     let refusedUnattached = false;
+    // Whether this command has heard a message of the session's, on any connection: once it has, the TUI was attached.
+    let heardOnce = false;
     let refuse = () => {};
     const server = await relay(sock, base, path, target.token, () => end(), (reason, unattached) => {
-      if (refusedWith === undefined) refusedUnattached = unattached;
+      if (refusedWith === undefined) refusedUnattached = unattached && !heardOnce;
       refusedWith ??= reason;
       refuse();
-    });
+    }, () => void (heardOnce = true));
     // The TUI is a client alone: a CODEX_HOME of its own (none of this machine's config or sign-in), and no token of ours.
     const home = join(dir, "home");
     mkdirSync(home, { mode: 0o700 });

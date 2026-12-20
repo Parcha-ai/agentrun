@@ -496,14 +496,45 @@ export async function sayCapKept({ cli, target, io, say, runId, cap }) {
   return line;
 }
 
-/** Cancels run `runId`, one this command started and never attached a terminal to (a refused attach): said in one line,
- *  as cancelled, or as not cancelled with how to cancel it. Never throws: the refusal is still what is said after it. */
-export async function cancelUnattached({ cli, target, io, say, runId }) {
-  const done = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/cancel`).catch((error) => ({ refused: { message: error instanceof Error ? error.message : String(error) } }));
-  if (!done?.refused) return void io.stderr.write(`${say}: run ${runId} cancelled: its terminal was refused, so nothing more runs or bills.\n`);
-  // A run that ended already (409, 410) has nothing to cancel, and nothing more to say.
-  if (done.refused.status === 409 || done.refused.status === 410) return;
-  io.stderr.write(`${say}: run ${runId} was not cancelled (${printable(done.refused.message ?? "no answer").slice(0, 200)}): cancel it with agentrun runs cancel ${runId}\n`);
+/** How long a refused attach's cancel (cancelUnattached) has, its read of the run and its cancel together: past it, the
+ *  cancel is unconfirmed and the refusal is said. */
+export const CANCEL_MS = 5_000;
+
+/** Cancels run `runId`, one this command started and never attached a terminal to (a refused attach), when it is still
+ *  untouched: read first (GET /runs/{run_id}), it is cancelled only while it is `queued`, no turn of it begun, so another
+ *  client's work on it (a turn it started) is never cancelled here. The cancel route answers once the cancel is queued
+ *  (202): said as requested, or nothing for a run that had ended (`already_terminal`, or 409 and 410). A read or a cancel
+ *  that fails, or that `deadlineMs` (CANCEL_MS) passes, is said in one line with how to cancel it. Never throws, and never
+ *  takes past `deadlineMs`: the refusal is still what is said after it. */
+export async function cancelUnattached({ cli, target, io, say, runId, deadlineMs = CANCEL_MS }) {
+  const signal = AbortSignal.timeout(deadlineMs);
+  let timer;
+  const expired = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ late: true }), deadlineMs);
+    timer.unref?.();
+  });
+  const within = (method, path) => Promise.race([call(cli, target, io, method, path, undefined, { signal }).then((done) => (Object.keys(done).length ? done : { late: true }), (error) => ({ refused: { message: error instanceof Error ? error.message : String(error) } })), expired]);
+  const unconfirmed = (why) => io.stderr.write(`${say}: run ${runId} was not cancelled (${printable(why).slice(0, 200)}): cancel it with agentrun runs cancel ${runId}\n`);
+  const late = `no answer within ${Math.round(deadlineMs / 1000)} s`;
+  try {
+    const read = await within("GET", `/runs/${encodeURIComponent(runId)}`);
+    if (read.late) return unconfirmed(late);
+    if (!read.answer) return unconfirmed(read.refused?.message ?? "its state could not be read");
+    // Ended already: nothing to cancel, and nothing more to say.
+    if (endOf(read.answer)) return;
+    if (read.answer.status !== "queued") return void io.stderr.write(`${say}: run ${runId} was left running: a turn of it has begun. Cancel it with agentrun runs cancel ${runId} if it is not wanted.\n`);
+    const done = await within("POST", `/runs/${encodeURIComponent(runId)}/cancel`);
+    if (done.late) return unconfirmed(late);
+    if (done.answer) {
+      if (done.answer.already_terminal === true) return;
+      return void io.stderr.write(`${say}: run ${runId}: cancellation requested, as its terminal was refused, so nothing more runs or bills.\n`);
+    }
+    // A run that ended already (409, 410) has nothing to cancel, and nothing more to say.
+    if (done.refused?.status === 409 || done.refused?.status === 410) return;
+    unconfirmed(done.refused?.message ?? "no answer");
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** The server's socket for `base` (http or https). */
