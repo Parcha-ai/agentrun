@@ -43,8 +43,8 @@
 // lets go (spec-holds.ts), and made again by
 // the next claim of the same run where that claim may make one: on a region with no exec, a claim that takes back a
 // kept sandbox gets none, and a repo/ an earlier claim's removal left there is named as not its checkout.
-import { randomUUID } from "node:crypto";
-import { appendFile, lstat, mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promises";
+import { randomBytes, randomUUID } from "node:crypto";
+import { appendFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NO_SHELL_WORDS } from "../archil-settings.js";
@@ -78,6 +78,12 @@ const DEEPENS = 6;
 
 /** The file in the checkout's .git naming the claim that made it: a removal takes only its own claim's checkout. */
 const OWNER_FILE = "agentrun-claim";
+/** The file in a checkout's .git written last, once its tree and git state are whole: a repository's checkout is kept for
+ *  the run's next claim only with it (kept). One without it is unfinished (a runner gone mid-copy) or not ours. */
+const COMPLETE_FILE = "agentrun-complete";
+/** The most folders a run's earlier repo/ is moved aside to (moveAside) that its folder keeps: past it, no checkout is
+ *  made until the run clears them, so tampering can't fill its disk. None is ever deleted by the server. */
+export const KEPT_ASIDE_MAX = 3;
 
 /** The private repository a checkout fetches into (GIT_PRELUDE), in its machine's own /tmp, named by the claim's checkout
  *  id: a stop kills the exec's processes at once and no trap of the script's runs, so the checkout's removal takes it
@@ -276,7 +282,7 @@ function checkoutPlace(workspace: Workspace, claim: string, secrets: readonly st
     for (const name of names) {
       cut();
       const child = rel === "" ? name : `${rel}/${name}`;
-      if (child === `.git/${OWNER_FILE}`) continue;
+      if (child === `.git/${OWNER_FILE}` || child === `.git/${COMPLETE_FILE}`) continue;
       const at = await lstat(join(from, child));
       if (at.isDirectory()) {
         await workspace.mkdir(`${CHECKOUT_DIR}/${child}`);
@@ -318,6 +324,9 @@ function checkoutPlace(workspace: Workspace, claim: string, secrets: readonly st
         // The owner file before anything else: a copy cut short leaves a folder the removal still knows as this claim's.
         await workspace.write(`${CHECKOUT_DIR}/.git/${OWNER_FILE}`, `${claim}\n`);
         await copy(from, "", cut);
+        cut();
+        // Last, once the tree and its git state are whole: a copy cut before this leaves a checkout no claim keeps.
+        await workspace.write(`${CHECKOUT_DIR}/.git/${COMPLETE_FILE}`, `${claim}\n`);
       } catch (error) {
         // A copy stopped or past its time leaves no half repo/: what it copied goes now, as this claim's.
         if (signal?.aborted || error instanceof CopyTimedOut) await removal().catch(() => {});
@@ -502,13 +511,14 @@ pg ls-tree -r --name-only HEAD > "$P/.git/${FILE_LIST}" || exit 12
 commit=$(pg rev-parse HEAD) || exit 12
 files=$(wc -l < "$P/.git/${FILE_LIST}" | tr -d ' ')
 land || exit 10
+printf '%s\\n' "$claim" > .git/${COMPLETE_FILE} || exit 10
 printf '%s %s %s\\n' "$commit" "$files" "$branch"
 `;
 
 /** What a repository's checkout reads of the run, beside a pull request's options: `repo`, the launch's (the start body's,
  *  checked against the agent's binding), else the first https://github.com/<owner>/<repo> the run's first message names
  *  (github.ts githubTargetOf: its owner's words, or a github trigger's payload tag). */
-export type RepoCheckoutOptions = PrCheckoutOptions & { readonly repo?: string };
+export type RepoCheckoutOptions = PrCheckoutOptions & { readonly repo?: string; /** For tests: the move-aside folder's name (moveAside). */ readonly asideName?: () => string };
 
 /** The repository the run names, checked out in the run's folder at the head of its default branch, one commit deep: the
  *  server's own fetch, with the App's token for that one repository and `contents: read` alone (or none: anonymous, which
@@ -526,6 +536,10 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   // is fetched over it, and no token is minted.
   const earlier = await kept(workspace);
   if (earlier === undefined) return noCheckout(`No checkout was made: the run's folder could not be read to find the one an earlier claim of this run left in ${CHECKOUT_DIR}/, so nothing was fetched over it. Try again later.`);
+  // A repo/ that is not a whole checkout of ours (unfinished, its .git changed or gone, the agent's own) is never fetched
+  // into nor deleted: it is moved aside first, whole, and the run is told where.
+  const aside = earlier ? {} : await moveAside(workspace, options.asideName);
+  if (aside.refused !== undefined) return noCheckout(aside.refused);
   if (earlier) return { note: `The repository ${repo} is in ${CHECKOUT_DIR}/ as an earlier claim of this run checked it out and left it, with its edits and local commits: the server fetched nothing over it. No credential is kept in it.`, end: async () => {} };
 
   let token: string | undefined;
@@ -580,13 +594,59 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   const named_ = /^[A-Za-z0-9._\/-]{1,255}$/.test(branch) ? ` ${branch}` : "";
   const files = /^\d{1,9}$/.test(count) ? `Its ${count} ${count === "1" ? "file is" : "files are"} listed in ${CHECKOUT_DIR}/.git/${FILE_LIST}, one path a line. ` : "";
   // Kept at the claim's end (no removal): the run's next claim finds it as this one leaves it (kept above).
-  return { note: `The repository ${repo} is checked out in ${CHECKOUT_DIR}/ at the head of its default branch${named_}, commit ${at} (ref repo/head), by the server before this run began. ${files}It is a shallow clone (that one commit, no history), and no credential is kept in it. It stays in the run's folder from one claim of the run to the next, with your edits.`, end: async () => {} };
+  const moved = aside.moved === undefined ? "" : ` What was in ${CHECKOUT_DIR}/ before (an unfinished checkout, or one whose .git changed) is in ${aside.moved}/, as it was left.`;
+  return { note: `The repository ${repo} is checked out in ${CHECKOUT_DIR}/ at the head of its default branch${named_}, commit ${at} (ref repo/head), by the server before this run began. ${files}It is a shallow clone (that one commit, no history), and no credential is kept in it. It stays in the run's folder from one claim of the run to the next, with your edits.${moved}`, end: async () => {} };
 }
 
-/** Whether the run's folder holds a checkout a claim of the server's made (its owner file in .git), read through the
- *  folder's Workspace; undefined when the folder could not be read (unavailable, timed out): nothing is fetched over it. */
+/** Whether the run's folder holds a whole checkout a claim of the server's made (its .git's COMPLETE_FILE, written last),
+ *  read through the folder's Workspace; undefined when the folder could not be read (unavailable, timed out): nothing is
+ *  fetched over it. */
 async function kept(workspace: Workspace): Promise<boolean | undefined> {
-  return workspace.read(`${CHECKOUT_DIR}/.git/${OWNER_FILE}`).then(() => true, (error: unknown) => (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT" ? false : undefined));
+  return workspace.read(`${CHECKOUT_DIR}/.git/${COMPLETE_FILE}`).then(() => true, (error: unknown) => (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT" ? false : undefined));
+}
+
+/** The exec's move-aside, where the run's folder is not this machine's: $1 repo/, $2 the new folder. The folder is made
+ *  first (mkdir fails on anything there, a link included, never following it), then repo/ renamed onto it, on the same
+ *  filesystem alone: mv's copy across filesystems is never reached. No program runs inside either tree. */
+const ASIDE_SCRIPT = `set -u
+[ -L "$1" ] && exit 20
+mkdir -- "$2" || exit 21
+[ "$(stat -c %d -- "$1")" = "$(stat -c %d -- .)" ] && [ "$(stat -c %d -- "$2")" = "$(stat -c %d -- .)" ] || exit 22
+mv -T -- "$1" "$2" || exit 23
+[ -e "$1" ] && exit 24
+exit 0`;
+
+/** A repo/ that is no whole checkout of ours moved aside, whole, to a folder of its own beside it in the run's folder
+ *  (repo.kept-<UTC time>-<random>), so nothing of it is fetched into or lost; `moved` names it. Nothing there, an empty
+ *  folder or a link: left to the checkout as before (a link is refused there, never followed). Fails closed, in
+ *  `refused`, with nothing fetched: the new folder's name already taken in any form, KEPT_ASIDE_MAX such folders there
+ *  already, a rename that can't be one (another filesystem, a folder that can't be written). Never copies, never deletes,
+ *  never runs anything inside either tree. */
+async function moveAside(workspace: Workspace, named?: () => string): Promise<{ moved?: string; refused?: string }> {
+  const at = await workspace.stat(CHECKOUT_DIR);
+  if (at === undefined || at.kind === "link") return {};
+  if (at.kind === "dir" && (await workspace.list(CHECKOUT_DIR)).length === 0) return {};
+  const refused = (why: string) => ({ refused: `No checkout was made: the run's ${CHECKOUT_DIR}/ is not a whole checkout of the server's (unfinished, or its .git changed), and ${why}, so it was left as it is and nothing was fetched.` });
+  const asides = (await workspace.list("")).filter((entry) => entry.name.startsWith(`${CHECKOUT_DIR}.kept-`));
+  if (asides.length >= KEPT_ASIDE_MAX) return refused(`the run's folder already holds ${asides.length} earlier ${CHECKOUT_DIR}/ folders moved aside (${CHECKOUT_DIR}.kept-*): remove those you don't need`);
+  const target = named?.() ?? `${CHECKOUT_DIR}.kept-${new Date().toISOString().replace(/[-:.]/g, "")}-${randomBytes(6).toString("hex")}`;
+  if ((await workspace.stat(target)) !== undefined) return refused(`${target} is already there`);
+  const folder = localFolderOf(workspace);
+  try {
+    if (folder !== undefined) {
+      // Made first, alone: mkdir fails on anything at the name (a link included, never followed). rename then replaces
+      // only that empty folder; another filesystem (EXDEV), a name filled meanwhile, or no right to write: it throws.
+      await mkdir(join(folder, target));
+      await rename(join(folder, CHECKOUT_DIR), join(folder, target));
+    } else {
+      const result = await workspace.exec(["sh", "-c", ASIDE_SCRIPT, "sh", CHECKOUT_DIR, target], { env: checkoutEnv(), timeoutMs: CHECKOUT_MS });
+      if (result.code !== 0) throw new Error(`exit ${result.code ?? result.signal}`);
+    }
+  } catch (error) {
+    return refused(`it could not be moved aside to ${target} (${(error as Error)?.message ?? error})`);
+  }
+  if ((await workspace.stat(CHECKOUT_DIR)) !== undefined) return refused(`it was still there after its move to ${target}`);
+  return { moved: target };
 }
 
 const REPO_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;

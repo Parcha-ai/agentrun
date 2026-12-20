@@ -4,14 +4,14 @@
 // (`repo`) or the first https://github.com URL its owner's words name, mints for that one repository with contents read
 // alone, keeps no credential, is removed at the end, and tells a run it could not be made for why.
 import assert from "node:assert/strict";
-import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { git, gitHttp, pullRepo } from "./fixtures/git-http.mjs";
 
-const { repoCheckout, CHECKOUT_DIR } = await import("../dist/runner/pr-checkout.js");
+const { repoCheckout, CHECKOUT_DIR, KEPT_ASIDE_MAX } = await import("../dist/runner/pr-checkout.js");
 const { localWorkspace } = await import("../dist/workspace/local.js");
 
 async function scratch(t) {
@@ -151,4 +151,111 @@ test("a repository's checkout outlives its claim: edits and a local commit survi
   assert.equal(git(repo, "rev-parse", "HEAD"), local);
   await next.end();
   assert.equal(git(repo, "rev-parse", "HEAD"), local, "and kept past that claim too");
+});
+
+// What the next claim does with a repo/ that is not a whole checkout of the server's: moved aside whole, never fetched into
+// or deleted; and where it can't be moved aside safely, nothing is fetched.
+
+/** A run folder holding a whole checkout of acme/widgets (the first claim's), and the next claim's checkout of it. */
+async function checkedOut(t, more = {}) {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const { base } = pullRepo(gh, "acme/widgets");
+  const { folder, workspace } = await runFolder(dir);
+  const first = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: `file://${gh}` });
+  await first.end();
+  const repo = join(folder, CHECKOUT_DIR);
+  const again = (options = {}) => repoCheckout({ workspace: options.workspace ?? workspace, repo: "acme/widgets", input: { content: "x" }, web: `file://${gh}`, ...more, ...options });
+  return { dir, gh, base, folder, workspace, repo, again };
+}
+const asidesOf = async (folder) => (await readdir(folder)).filter((name) => name.startsWith(`${CHECKOUT_DIR}.kept-`));
+
+/** The run's Workspace as one whose folder is not this machine's: its every call through the Workspace, exec included. */
+const remote = (workspace) => Object.fromEntries(["read", "write", "append", "stat", "list", "mkdir", "grep", "remove", "exec", "mountSpec", "attach"].map((name) => [name, workspace[name].bind(workspace)]).concat([["process", workspace.process]]));
+
+test("a checkout cut between its copy and its last marker (an owner file, a tree, no completion) is never kept: the next claim moves it aside and fetches fresh", { timeout: 120_000 }, async (t) => {
+  const { base, folder, repo, again } = await checkedOut(t);
+  // As a runner gone mid-copy leaves it: the owner file there, part of the tree, no completion marker.
+  await rm(join(repo, ".git", "agentrun-complete"));
+  await rm(join(repo, "main.txt"));
+  const next = await again();
+  assert.doesNotMatch(next.note, /as an earlier claim of this run checked it out/, next.note);
+  assert.equal(git(repo, "rev-parse", "HEAD"), base, "fetched fresh");
+  assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "base 1\n");
+  const [aside] = await asidesOf(folder);
+  assert.ok(aside, "the unfinished one moved aside");
+  assert.match(next.note, new RegExp(`is in ${aside.replace(/[.]/g, "\\.")}/, as it was left`));
+});
+
+for (const [where, through] of [["this machine's folder", (w) => w], ["a folder reached through exec", remote]]) {
+  test(`edits under repo/ whose completion marker is gone survive in the folder it is moved aside to, and the fresh clone is clean (${where})`, { timeout: 120_000 }, async (t) => {
+    const { base, folder, repo, workspace, again } = await checkedOut(t);
+    writeFileSync(join(repo, "main.txt"), "edited\n");
+    writeFileSync(join(repo, "notes.txt"), "mine\n");
+    await rm(join(repo, ".git", "agentrun-complete"));
+    const next = await again({ workspace: through(workspace) });
+    const [aside] = await asidesOf(folder);
+    assert.ok(aside, next.note);
+    assert.equal(await readFile(join(folder, aside, "main.txt"), "utf8"), "edited\n", "the edit, moved aside");
+    assert.equal(await readFile(join(folder, aside, "notes.txt"), "utf8"), "mine\n");
+    assert.equal(git(repo, "rev-parse", "HEAD"), base);
+    assert.equal(git(repo, "status", "--porcelain"), "", "the fresh clone is clean");
+    assert.match(next.note, new RegExp(aside.replace(/[.]/g, "\\.")));
+  });
+}
+
+test("the move-aside fails closed, with nothing fetched and repo/ left as it is: its name already taken (a link, a file, a folder), too many moved aside already, or a run folder it can't write", { timeout: 120_000 }, async (t) => {
+  const { dir, folder, repo, again } = await checkedOut(t);
+  writeFileSync(join(repo, "main.txt"), "edited\n");
+  await rm(join(repo, ".git", "agentrun-complete"));
+  const outside = join(dir, "outside");
+  mkdirSync(outside);
+  writeFileSync(join(outside, "theirs.txt"), "untouched\n");
+  const name = `${CHECKOUT_DIR}.kept-taken`;
+  const plants = [
+    ["a link", () => symlinkSync(outside, join(folder, name))],
+    ["a file", () => writeFileSync(join(folder, name), "x")],
+    ["a folder with something in it", () => (mkdirSync(join(folder, name)), writeFileSync(join(folder, name, "f"), "x"))],
+  ];
+  for (const [what, plant] of plants) {
+    plant();
+    const next = await again({ asideName: () => name });
+    assert.match(next.note, /^No checkout was made: the run's repo\/ is not a whole checkout of the server's/, `${what}: ${next.note}`);
+    assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "edited\n", `${what}: repo/ left as it is`);
+    assert.deepEqual(await readdir(outside), ["theirs.txt"], `${what}: nothing written through it`);
+    await rm(join(folder, name), { recursive: true, force: true });
+  }
+  // Too many moved aside already: the disk's cap, nothing deleted.
+  for (let i = 0; i < KEPT_ASIDE_MAX; i++) mkdirSync(join(folder, `${CHECKOUT_DIR}.kept-old${i}`));
+  const capped = await again();
+  assert.match(capped.note, /already holds 3 earlier repo\/ folders moved aside/);
+  assert.equal((await asidesOf(folder)).length, KEPT_ASIDE_MAX, "none deleted");
+  for (let i = 0; i < KEPT_ASIDE_MAX; i++) await rm(join(folder, `${CHECKOUT_DIR}.kept-old${i}`), { recursive: true });
+  // A run folder it can't write: the rename can't be made, and nothing is copied or deleted instead.
+  chmodSync(folder, 0o555);
+  t.after(() => {
+    try {
+      chmodSync(folder, 0o755);
+    } catch {}
+  });
+  const unwritable = await again();
+  chmodSync(folder, 0o755);
+  assert.match(unwritable.note, /could not be moved aside/, unwritable.note);
+  assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "edited\n");
+  assert.deepEqual(await asidesOf(folder), []);
+});
+
+test("a repo/ that is a link is never moved aside nor followed: refused as before, its target untouched", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const { folder, workspace } = await runFolder(dir);
+  const outside = join(dir, "outside");
+  mkdirSync(join(outside, ".git"), { recursive: true });
+  writeFileSync(join(outside, "theirs.txt"), "untouched\n");
+  symlinkSync(outside, join(folder, CHECKOUT_DIR));
+  const next = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: `file://${gh}` });
+  assert.match(next.note, /could not be checked out/, next.note);
+  assert.deepEqual(await asidesOf(folder), [], "a link is never moved aside");
+  assert.deepEqual((await readdir(outside)).sort(), [".git", "theirs.txt"], "nothing written or removed through it");
 });
