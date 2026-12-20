@@ -453,8 +453,8 @@ const DUMMY_TOKEN = "sk-ant-oat01-agentrun-local-shim";
 const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|BUN_OPTIONS|DISABLE_TELEMETRY|(HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy)$/;
 
 /** How to launch the TUI on `shim`: `{ args, env, cwd, dir, cleanup() }`. A throwaway folder (0700) with its config
- *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read) and
- *  the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
+ *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
+ *  data, state, cache and temporary files, and the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
  *  ANTHROPIC_* and CLAUDE_* go. Its files are written new ("wx"), never over one already there. */
 export function claudeLaunch(shim, { env = process.env } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-claude-"));
@@ -474,9 +474,13 @@ export function claudeLaunch(shim, { env = process.env } = {}) {
   writeFileSync(caPath, shim.caPem, own);
   const kept = Object.fromEntries(Object.entries(env).filter(([key]) => !STRIPPED.test(key)));
   const proxy = { HTTPS_PROXY: shim.proxyUrl, https_proxy: shim.proxyUrl, HTTP_PROXY: shim.proxyUrl, http_proxy: shim.proxyUrl, NO_PROXY: "", no_proxy: "" };
+  // What the TUI keeps for itself besides its config (its data, state and cache, ~/.local and ~/.cache by default, and
+  // its temporary files) stays in this folder too, never in the person's home or their own Claude Code's temp folder.
+  mkdirSync(join(dir, "tmp"), { mode: 0o700 });
+  const keeps = { XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"), XDG_CACHE_HOME: join(dir, "cache"), TMPDIR: join(dir, "tmp") };
   return {
     args: ["--cloud", shim.sessionId],
-    env: { ...kept, ...QUIET_ENV, ...proxy, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath },
+    env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath },
     cwd: work,
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),

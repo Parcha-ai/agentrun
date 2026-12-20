@@ -360,7 +360,7 @@ test("Esc: the interrupt goes to the run as is, and its answer reaches the TUI f
 
 test("the launch: a throwaway config with onboarding done and its folder trusted, the dummy login in the env (no credentials file), the proxy and CA, nothing inherited of Claude's or Anthropic's", async (t) => {
   const { shim } = await shimOf(t);
-  const given = { PATH: "/usr/bin", HOME: "/home/user", ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: "https://elsewhere", CLAUDE_CONFIG_DIR: "/home/user/.claude", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1", https_proxy: "http://corp:3128", ALL_PROXY: "socks5://corp", NO_PROXY: "anthropic.com", NODE_EXTRA_CA_CERTS: "/corp.pem", NODE_OPTIONS: "--require /x.js", BUN_OPTIONS: "--preload /x.ts", DISABLE_TELEMETRY: "1", AGENTRUN_API_KEY: "ar-key", AGENTRUN_TOKEN: "ar-token" };
+  const given = { PATH: "/usr/bin", HOME: "/home/user", XDG_DATA_HOME: "/home/user/.local/share", XDG_STATE_HOME: "/home/user/.local/state", ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: "https://elsewhere", CLAUDE_CONFIG_DIR: "/home/user/.claude", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1", https_proxy: "http://corp:3128", ALL_PROXY: "socks5://corp", NO_PROXY: "anthropic.com", NODE_EXTRA_CA_CERTS: "/corp.pem", NODE_OPTIONS: "--require /x.js", BUN_OPTIONS: "--preload /x.ts", DISABLE_TELEMETRY: "1", AGENTRUN_API_KEY: "ar-key", AGENTRUN_TOKEN: "ar-token" };
   const launch = claudeLaunch(shim, { env: given });
   t.after(launch.cleanup);
   assert.deepEqual(launch.args, ["--cloud", SESSION]);
@@ -369,6 +369,7 @@ test("the launch: a throwaway config with onboarding done and its folder trusted
   for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE", "CLAUDE_CODE_USE_BEDROCK", "ALL_PROXY", "NODE_OPTIONS", "BUN_OPTIONS", "DISABLE_TELEMETRY", "AGENTRUN_API_KEY", "AGENTRUN_TOKEN"]) assert.equal(env[key], undefined, key);
   for (const key of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) assert.equal(env[key], shim.proxyUrl, key);
   assert.deepEqual([env.NO_PROXY, env.no_proxy, env.NODE_EXTRA_CA_CERTS], ["", "", join(launch.dir, "ca.pem")]);
+  for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"]) assert.ok(env[key].startsWith(`${launch.dir}/`), key);
   assert.equal(readFileSync(env.NODE_EXTRA_CA_CERTS, "utf8"), shim.caPem);
   assert.ok(!readFileSync(env.NODE_EXTRA_CA_CERTS, "utf8").includes("PRIVATE KEY"));
   if (process.platform !== "win32") for (const path of [launch.dir, env.CLAUDE_CONFIG_DIR, env.NODE_EXTRA_CA_CERTS, join(env.CLAUDE_CONFIG_DIR, ".claude.json"), join(env.CLAUDE_CONFIG_DIR, "settings.json")]) assert.equal(statSync(path).mode & 0o777, path.endsWith("json") || path.endsWith("pem") ? 0o600 : 0o700, path);
@@ -426,8 +427,10 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
     ["cap", "end"],
   ];
   // A HOME of the test's own, which the TUI must leave as it found it (no claude-cli:// handler registered there).
+  // And a TMPDIR, where nothing of the TUI's may land outside its launch folder.
   const home = scratch();
-  const ran = spawnSync("unshare", ["-rn", process.execPath, new URL("./claude-shim-tui.mjs", import.meta.url).pathname, PINNED, scratch(), JSON.stringify(steps)], { encoding: "utf8", timeout: 110_000, env: { ...process.env, HOME: home } });
+  const tmp = scratch();
+  const ran = spawnSync("unshare", ["-rn", process.execPath, new URL("./claude-shim-tui.mjs", import.meta.url).pathname, PINNED, scratch(), JSON.stringify(steps)], { encoding: "utf8", timeout: 110_000, env: { ...process.env, HOME: home, TMPDIR: tmp } });
   const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
   assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
   assert.match(out.caps.history, /❯ please run the tests/);
@@ -441,5 +444,6 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   const users = out.got.filter((frame) => frame.event?.type === "user").map((frame) => frame.event.message.content);
   assert.deepEqual(users, ["hello from the tui", "please refuse this one", "another turn"]);
   assert.ok(out.got.some((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt"), "Esc sent an interrupt");
-  assert.deepEqual(readdirSync(home), []);
+  assert.deepEqual(readdirSync(home, { recursive: true }), [], "the TUI wrote to its HOME");
+  assert.deepEqual(readdirSync(tmp).filter((name) => !name.startsWith("agentrun-claude-")), [], "the TUI kept temporary files outside its launch folder");
 });
