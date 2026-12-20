@@ -117,11 +117,15 @@ export const nameOf = (name: string) => {
   refuseAbsorbedName(name);
 };
 
+/** The absorbed provider (AGENTRUN_ABSORBED_PROVIDERS) a server's name takes, compared without case, or undefined. */
+export const absorbedNameTaker = (name: string, env: NodeJS.ProcessEnv = process.env): string | undefined =>
+  [...absorbedProviders(env)].find((provider) => provider.toLowerCase() === name.toLowerCase());
+
 /** Refuses a server named as a provider this server absorbs (AGENTRUN_ABSORBED_PROVIDERS, compared without case): a
  *  priced step of the server is booked under its name (mcp-gateway.ts), and a run's cap leaves an absorbed provider's
  *  steps out, so the owner's own priced tools would pass the cap. Checked at every save (mcp-store.ts serverWrite). */
 export function refuseAbsorbedName(name: string, env: NodeJS.ProcessEnv = process.env): void {
-  const taken = [...absorbedProviders(env)].find((provider) => provider.toLowerCase() === name.toLowerCase());
+  const taken = absorbedNameTaker(name, env);
   if (taken !== undefined) throw invalid([{ field: "name", reason: "reserved", message: `'${name}' is reserved: this server pays the provider ${taken} itself, and a server under its name would take its priced steps out of a run's cost cap. Name the server another way.` }]);
 }
 

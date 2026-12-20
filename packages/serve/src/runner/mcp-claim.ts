@@ -82,7 +82,7 @@ import { privateOAuthHosts } from "../mcp-private-hosts.js";
 import { GITHUB_MCP_ONLY, GITHUB_MCP_ORIGIN, githubMcpUrl } from "../github.js";
 import { type GithubAppAccess, type GithubTimer, githubTokens } from "./mcp-github.js";
 import { ClaimRefused } from "./loop-contract.js";
-import { REFRESH_MARGIN_MS, UNKNOWN_EXPIRY_MS, UNUSABLE } from "../mcp-probe.js";
+import { absorbedNameTaker, REFRESH_MARGIN_MS, UNKNOWN_EXPIRY_MS, UNUSABLE } from "../mcp-probe.js";
 import { type McpCredential, openRunMcpAuth, type RunMcpAuth, type RunMcpEntry } from "../store/seal.js";
 import { getMcpServer, keepRefreshedCredential, openMcpRow } from "../mcp-store.js";
 import { type Claim, Fenced, MCP_REFRESH_CALL_MS, type McpServerRow, type Store } from "../store/index.js";
@@ -462,6 +462,13 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
           await store.mcp.releaseRefresh(name, holder).catch(() => undefined);
           if (!stop.aborted && !released) await takeLeft(current);
           return;
+        }
+        // A server under a name an absorbed provider takes keeps no refreshed set (mcp-store.ts keepRefreshedCredential):
+        // refused before the refresh is sent, so its refresh token stays unspent for when it is renamed.
+        const taken = absorbedNameTaker(name);
+        if (taken !== undefined) {
+          await store.mcp.releaseRefresh(name, holder).catch(() => undefined);
+          return settledEntry({ unopened: `${name}: its name is the provider ${taken}'s, which this server pays itself, so its priced steps would leave a run's cost cap; rename the server` });
         }
         const got = await refresh(lease.row, set, stop);
         // Stopped before anything was sent: the lease is let go, the refresh token unspent.

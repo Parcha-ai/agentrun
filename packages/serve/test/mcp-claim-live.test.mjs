@@ -118,6 +118,28 @@ test("an OAuth access token that runs out mid-run: the next call refreshes it fi
   for (const authorization of new Set(seen.filter(Boolean))) assert.ok(held.includes(authorization) && held.includes(authorization.replace(/^Bearer /, "")), "held, whole and bare");
 });
 
+test("a server whose name a provider the server absorbs takes: its refresh is never sent, the refresh token kept unspent, and the call is refused in words", async (t) => {
+  const on = await registryOn(t);
+  const oauth = await startFakeOAuth();
+  const mcp = await startFakeMcp({ token: oauth.accepts, oauth: oauth.issuer });
+  t.after(() => Promise.all([mcp.close(), oauth.close()]));
+  await signedIn(on.registry, "docs", mcp);
+  const call = await claimed(t, on, "docs");
+  assert.deepEqual(await call("call-1"), { text: "5" });
+  const refreshes = () => oauth.log.filter((entry) => entry.path === "/token" && entry.form.grant_type === "refresh_token").length;
+  on.clock.now += HOUR + 1_000;
+  oauth.expire();
+  const was = process.env.AGENTRUN_ABSORBED_PROVIDERS;
+  process.env.AGENTRUN_ABSORBED_PROVIDERS = "Docs";
+  t.after(() => { if (was === undefined) delete process.env.AGENTRUN_ABSORBED_PROVIDERS; else process.env.AGENTRUN_ABSORBED_PROVIDERS = was; });
+  const heard = mcp.log.length;
+  const refused = await call("call-2");
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /its name is the provider Docs's/);
+  assert.equal(refreshes(), 0, "no refresh was sent: the refresh token is unspent");
+  assert.equal(mcp.log.length, heard, "the server heard nothing");
+});
+
 test("an OAuth refresh that failed mid-run is not sent again by the next call, and the owner's new sign-in is read by the call after it", async (t) => {
   const on = await registryOn(t);
   const oauth = await startFakeOAuth();
