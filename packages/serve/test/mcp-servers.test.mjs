@@ -422,6 +422,16 @@ test("every save refuses a name an absorbed provider takes, before anything is w
   assert.equal(wrote, 0);
 });
 
+test("a rewrite and a refreshed credential of a server under such a name are refused too, nothing written", async (t) => {
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "jev" });
+  const { rewriteMcpServer, keepRefreshedCredential } = await import("../dist/mcp-store.js");
+  let wrote = 0;
+  const store = { mcp: { rewrite: async () => { wrote++; }, keepRefreshed: async () => { wrote++; return { kept: true }; } } };
+  await assert.rejects(rewriteMcpServer(store, { name: "jev", url: "https://mcp.example.test/mcp", auth: "none", tools: [] }, { sealed: null, url: "https://mcp.example.test/mcp", auth: "none", updatedAt: 0 }), (error) => error.code === "input_invalid", "a tools refresh or repricing over the row");
+  await assert.rejects(keepRefreshedCredential(store, randomBytes(32), { name: "jev", url: "https://mcp.example.test/mcp", sealed: null }, { type: "oauth", accessToken: "a".repeat(40) }, "holder"), (error) => error.code === "input_invalid", "a refreshed OAuth set");
+  assert.equal(wrote, 0);
+});
+
 test("the document's mcp_client.at_rest is exactly const sealed: an MCP credential is always kept sealed", () => {
   const doc = openapiDocument(() => undefined);
   const found = [];
