@@ -643,6 +643,13 @@ test("capabilities(), the exported helper, gives a document that passes the publ
   assert.notDeepEqual(schemaProblems(doc, shape, { ...caps, harnesses: caps.harnesses.map(({ models, ...offer }) => offer) }), [], "a harness without its models is refused too");
 });
 
+test("only Codex panes can start, but a saved run can name a retired pane", async (t) => {
+  const { doc } = await served(t);
+  const { RunCreate, RunCreateInline, Run } = doc.components.schemas;
+  for (const start of [RunCreate, RunCreateInline]) assert.deepEqual(start.properties.pane.enum, ["codex"]);
+  for (const pane of ["codex", "pi", "claude", "agy"]) assert.deepEqual(schemaProblems(doc, Run.properties.pane, pane), [], pane);
+});
+
 test("the decision providers' widening is its own addition, decisions/5 (parallel, then its route, then its models, then closed), and info lists it", async (t) => {
   const { doc } = await served(t);
   const decisions = doc.components.schemas.Capabilities.properties.workflows.properties.decisions;
@@ -1065,7 +1072,7 @@ test("every operation says who it is for, from one table that names no other; on
   const ids = ops.map(({ op }) => op.operationId);
   assert.deepEqual(ops.filter(({ op }) => !AUDIENCES.includes(op["x-agentrun-audience"])).map(({ op }) => op.operationId), [], "each has an audience of the four");
   assert.deepEqual(Object.keys(AUDIENCE).filter((id) => !ids.includes(id)), [], "the table names only operations the document has");
-  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), ["createMediaRun", "quoteFalJob", "startScript", "answerScript", "stopScript"], "the operator's alone: a workspace media start, a fal price and the script protocol");
+  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), ["createMediaRun", "getLiveRunUsage", "getEmbeddedDevice", "listEmbeddedReservations", "createEmbeddedPairing", "deleteEmbeddedDevice", "importWorkspaceDiskFolder", "quoteFalJob", "startScript", "answerScript", "stopScript"], "only the operator can start a media run, read live usage, manage devices, import onto a workspace's disk, quote fal prices or answer the script protocol");
   for (const [id, reason] of Object.entries(BROWSER_ONLY)) {
     const { op } = ops.find(({ op }) => op.operationId === id) ?? {};
     assert.equal(op?.["x-agentrun-audience"], "owner", `${id} is the owner's`);
@@ -1081,7 +1088,7 @@ test("every operation says who it is for, from one table that names no other; on
     [...Object.keys(BROWSER_ONLY), "connectGitHub", "gitHubCallback", "gitHubInstalled", "startMcpOAuth"].sort());
   // The protocols of other programs: the source connector, the SDK's and CLI learning's run reports, computers' drivers,
   // signed webhooks, the OAuth and GitHub returns and the health and liveness probes.
-  for (const id of ["registerRemoteConnector", "pollRemoteConnector", "sdkRunEvents", "completeSdkRun", "startCliLearningRun", "pairComputer", "attachComputer", "getComputerDaemon", "receiveHook", "receiveHook_github", "receiveHook_composio", "mcpOAuthCallback", "gitHubCallback", "getHealth", "getLive"]) {
+  for (const id of ["registerRemoteConnector", "pollRemoteConnector", "sdkRunEvents", "completeSdkRun", "startCliLearningRun", "pairComputer", "receiveEmbeddedEvent", "receiveBoardEvent", "attachComputer", "getComputerDaemon", "receiveHook", "receiveHook_github", "receiveHook_composio", "mcpOAuthCallback", "gitHubCallback", "getHealth", "getLive"]) {
     assert.equal(ops.find(({ op }) => op.operationId === id)?.op["x-agentrun-audience"], "machine", `${id} is a machine's`);
   }
 });

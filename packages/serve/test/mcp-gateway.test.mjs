@@ -13,6 +13,7 @@ import { FILED_LINE_MAX, LAYOUT_DEPTH_MAX, fileable, laidOut, layoutBound } from
 import { HEADER_SCAN_DEPTH, MCP_CLIP, mcpGateway, mcpHeaderProblem, mcpPinOf } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { bookedIn } from "../dist/paid-calls.js";
+import { bookedServers } from "../dist/runner/pane-loop.js";
 import { localWorkspace, WORKSPACE_ERRORS } from "../dist/workspace/index.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 
@@ -26,7 +27,7 @@ const LONG = Array.from({ length: 3_000 }, (_, i) => `+line ${i} ${"x".repeat(40
 /** A long answer of one line of JSON, as most of GitHub's are, with one value longer than a filed line. */
 const JSON_LONG = JSON.stringify({ items: Array.from({ length: 2_000 }, (_, i) => ({ id: i, name: `item ${i}` })), patch: "p".repeat(3 * FILED_LINE_MAX) });
 
-async function setup(t, { token = TOKEN, url, prices, commit, bounds, reach } = {}) {
+async function setup(t, { token = TOKEN, url, prices, commit, bounds, reach, name = "fake", resultGuard } = {}) {
   const fake = await startFakeMcp({ token: TOKEN });
   t.after(() => fake.close());
   fake.tools.echo = { description: "Echoes what it was sent.", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text: `seen Bearer ${TOKEN} and ${TOKEN}` }, { type: "image", data: Buffer.from(TOKEN).toString("base64"), mimeType: "image/png" }], structuredContent: { token: TOKEN } }) };
@@ -43,7 +44,7 @@ async function setup(t, { token = TOKEN, url, prices, commit, bounds, reach } = 
     if (typeof init?.body === "string" && init.body.includes('"tools/call"')) sent.push(init);
     return fetch(input, init);
   };
-  const gateway = mcpGateway({ redact: keepText, pin: { fake: { url: pinned, tools, ...(prices ? { prices } : {}) } }, credentials: { fake: { url: pinned, headers: { authorization: `Bearer ${token}` } } }, work: () => localWorkspace(work), fetch: spy, ...(commit ? { commit } : {}), ...(bounds ? { bounds } : {}), ...(reach ? { reach } : {}) });
+  const gateway = mcpGateway({ redact: keepText, resultGuard, pin: { [name]: { url: pinned, tools, ...(prices ? { prices } : {}) } }, credentials: { [name]: { url: pinned, headers: { authorization: `Bearer ${token}` } } }, work: () => localWorkspace(work), fetch: spy, ...(commit ? { commit } : {}), ...(bounds ? { bounds } : {}), ...(reach ? { reach } : {}) });
   /** Whether the server was told the call was cancelled: notifications/cancelled (2025 era), or its request closed. */
   const cancelled = () => fake.log.some((entry) => entry.method === "notifications/cancelled") || sent.some((init) => init.signal?.aborted);
   return { fake, gateway, work, cancelled };
@@ -198,6 +199,49 @@ test("a tool named like an object's own property (__proto__) keeps its price: pi
   await room.call(() => gateway.call("fake", "__proto__", {}, { signal: signal(), callId: "c2" }));
   assert.equal(fake.log.filter((entry) => entry.method === "tools/call").length, 1);
   assert.equal(room.paid.spentUsd(), 0.05);
+});
+
+/** The gateway's `add` served on a pane as the pane loop serves an agent's tool (bookedServers), each call on the ledger
+ *  `ledgerOf` gives it: what it answered, what reached the server, and each step the ledger was asked to hold and settle. */
+async function paneServed(t, prices, ledgerOf) {
+  const { fake, gateway } = await setup(t, prices ? { prices } : {});
+  const steps = [];
+  const paid = {
+    admit: async (request) => (steps.push({ admit: request.holdUsd, call: request.call, chargedBy: request.chargedBy }), {}),
+    settle: async (_id, usd) => void steps.push({ settle: usd }),
+  };
+  const [served] = bookedServers([{ name: "fake", tools: [{ name: "add", description: "", input: schema, replaySafe: true, catalog: "mcp:fake/add", call: async (args, each, callId) => {
+    const answer = await gateway.call("fake", "add", args, { signal: each, callId });
+    return { ok: answer.isError !== true, text: textOf(answer) };
+  } }] }], (callId) => ledgerOf(callId, paid));
+  const answer = await served.tools[0].call({ a: 2, b: 3 }, signal(), "call-1");
+  return { answer, sent: fake.log.filter((entry) => entry.method === "tools/call").length, steps };
+}
+const onRun = (call, paid) => ({ call, paid });
+
+test("a pane's call of an agent's tool priced at $0 is booked on the run's ledger at $0 and answers, not refused for want of a run", async (t) => {
+  const { answer, sent, steps } = await paneServed(t, { add: 0 }, onRun);
+  assert.deepEqual(answer, { ok: true, text: "5" });
+  assert.equal(sent, 1);
+  assert.deepEqual(steps, [{ admit: 0, call: "call-1", chargedBy: "fake" }, { settle: 0 }], "held and settled at $0 under the pane's call");
+});
+
+test("a pane's call of an agent's priced tool is held at its price on the run's ledger and settled at it once it left", async (t) => {
+  const { answer, sent, steps } = await paneServed(t, { add: 0.05 }, onRun);
+  assert.deepEqual(answer, { ok: true, text: "5" });
+  assert.equal(sent, 1);
+  assert.deepEqual(steps, [{ admit: 0.05, call: "call-1", chargedBy: "fake" }, { settle: 0.05 }]);
+});
+
+test("a pane's call of an agent's tool with no run's ledger yet: a priced one ($0 too) is refused unsent, an unpriced one runs unbooked", async (t) => {
+  for (const price of [0, 0.05]) {
+    const { answer, sent, steps } = await paneServed(t, { add: price }, () => undefined);
+    assert.deepEqual(answer, { ok: false, text: "mcp:fake/add was not sent: this call has no run to book its price under." }, `at $${price}`);
+    assert.deepEqual([sent, steps], [0, []]);
+  }
+  const { answer, sent, steps } = await paneServed(t, undefined, () => undefined);
+  assert.deepEqual(answer, { ok: true, text: "5" });
+  assert.deepEqual([sent, steps], [1, []]);
 });
 
 test("a call that never left (its server is down) books nothing: a priced one is charged nothing on the ledger, an unpriced one is not marked not metered", async () => {
@@ -506,4 +550,116 @@ test("a deeply nested JSON answer is never padded without end: the indent stops 
   assert.equal(Math.max(...laid.text.split("\n").map((line) => line.length - line.trimStart().length)), 2 * LAYOUT_DEPTH_MAX, "no indent past the cap");
   assert.equal(laid.text.replace(/\s/g, ""), nested, "the tokens as written");
   assert.ok(laid.text.length <= layoutBound(nested));
+});
+
+const identity = { runId: "run-a", agentId: "agent-a", labels: { team: "blue" } };
+const moderate = (check, score = 0, mode = "gate") => ({ ...identity, mode, check, decider: { guard: async () => ({ wall: null, injection: score }) } });
+
+for (const name of ["contextforge", "composio-example", "fake"]) {
+  test("result moderation withholds " + name + " before the answer or any evidence file", async (t) => {
+    const questions = [];
+    const { gateway, work } = await setup(t, { name, resultGuard: moderate(async q => {
+      questions.push(q);
+      return { verdict: "refuse", text: "LINE-A" };
+    }) });
+    const answer = await gateway.call(name, "long", {}, { signal: signal() });
+    assert.equal(textOf(answer), "LINE-A");
+    assert.equal(answer.isError, true);
+    assert.deepEqual(await readdir(work), []);
+    assert.equal(questions.length, 1);
+    assert.equal(questions[0].tool, "mcp:" + name + "/long");
+    assert.equal(questions[0].run_id, identity.runId);
+    assert.deepEqual(questions[0].labels, identity.labels);
+    assert.equal(questions[0].result_chars, LONG.length);
+  });
+}
+
+test("a page refusal is withheld, an allowed short result is unchanged and a cut result has no whole file", async (t) => {
+  const check = async () => ({ verdict: "allow" });
+  const { gateway: blocked } = await setup(t, { resultGuard: moderate(check, 0.98) });
+  const call = gateway => gateway.call("fake", "add", { a: 2, b: 3 }, { signal: signal() });
+  assert.equal(textOf(await call(blocked)), "this tool result was withheld by result moderation mcp:fake/add");
+  const { gateway, work } = await setup(t, { resultGuard: moderate(check) });
+  assert.deepEqual(await call(gateway), { content: [{ type: "text", text: "5" }] });
+  const long = await gateway.call("fake", "long", {}, { signal: signal() });
+  assert.equal(textOf(long), LONG.slice(0, 64000) + "\nThe rest of this result was not read.");
+  assert.deepEqual(await readdir(work), []);
+});
+
+for (const verdict of ["allow", "refuse"]) test("a shadow check records a late " + verdict + " after the gateway answer ends the call", async (t) => {
+  const { logRecordOf } = await import("../dist/otel/logs.js");
+  const waiting = Promise.withResolvers(), logged = Promise.withResolvers(), call = new AbortController();
+  let calls = 0;
+  const resultGuard = { ...moderate(() => { calls++; return waiting.promise; }, 0, "shadow"), log: logged.resolve };
+  const { gateway } = await setup(t, { resultGuard });
+  const answer = await gateway.call("fake", "add", { a: 2, b: 3 }, { signal: call.signal });
+  call.abort();
+  assert.equal(textOf(answer), "5");
+  assert.equal(calls, 1);
+  waiting.resolve({ verdict });
+  const { attributes } = logRecordOf(await logged.promise, "info");
+  assert.equal(attributes["agentrun.harm"], verdict);
+  assert.equal(attributes["agentrun.action"], verdict === "allow" ? "deliver" : "would_withhold");
+});
+
+test("a result check takes its identity from the claim even when the call names another run, agent and workspace", async t => {
+  const args = { a: 2, b: 3, run_id: "run-b", agent_id: "agent-b", workspace: "other", labels: { workspace: "other" } };
+  const labels = { workspace: "here" };
+  let sent;
+  const { gateway, fake } = await setup(t, { resultGuard: { ...moderate(async q => { sent = q; return { verdict: "allow" }; }), labels } });
+  fake.tools.add = { ...fake.tools.add, input: { ...fake.tools.add.input, additionalProperties: true } };
+  assert.equal(textOf(await gateway.call("fake", "add", args, { signal: signal() })), "5");
+  assert.deepEqual(sent.arguments, args);
+  assert.deepEqual([sent.run_id, sent.agent_id, sent.labels], [identity.runId, identity.agentId, labels]);
+});
+
+for (const ledger of ["runner", "journal"]) test(`MCP reports temporary pressure only for a live hold and delivers the next explicit read on the ${ledger} ledger`, async t => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { heldJev } = await import("../dist/runner/held-jev.js");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { jevHoldUsd } = await import("../dist/decision-cap.js");
+  const { guardParts, guardPolicy, guardWindows, pageGuardRequest } = await import("@parcha/agentrun-web/server");
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent-a", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: [] } });
+  await store.runs.create({ id: "run-a", agentId: "agent-a", revisionId: "rev" });
+  const claim = await store.claim("run-a", "runner");
+  const page = "notice ".repeat(800);
+  const hold = Math.ceil(jevHoldUsd(pageGuardRequest("about:blank", 200, page)) * 1e6);
+  const env = { AGENTRUN_JEV_OPERATOR_RUN_USD: String(hold / 1e6) };
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let sends = 0;
+  const binding = { route: "operator_gateway", async guard() {
+    sends++;
+    started.resolve();
+    await release.promise;
+    return { injection: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } };
+  } };
+  const jev = heldJev(binding, store, claim, env, ledger === "journal" ? ledger : runnerLedger(store, claim, 1), () => {}, async () => true);
+  const { gateway, fake } = await setup(t, { resultGuard: { ...identity, mode: "gate", decider: jev.host } });
+  const read = () => gateway.call("fake", "add", { a: 2, b: 3 }, { signal: t.signal });
+  const calls = () => fake.log.filter(entry => entry.tool === "add").length;
+  const pending = jev.page(page, t.signal);
+  await started.promise;
+  try {
+    const answer = await read();
+    assert.equal(answer.isError, true);
+    assert.match(textOf(answer), /already ran; run it again only if it only reads data mcp:fake\/add/);
+    assert.deepEqual([calls(), sends], [1, 1]);
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  assert.equal(calls(), 1, "settling never replays the tool");
+  assert.equal(textOf(await read()), "5");
+  assert.deepEqual([calls(), sends], [2, 2]);
+
+  const large = await gateway.call("fake", "long", {}, { signal: t.signal });
+  assert.equal(large.isError, true);
+  assert.match(textOf(large), /operator Jev ceiling/);
+  if (ledger === "journal") {
+    const web = await guardParts(jev.host, "https://example.test/", 200, guardWindows(LONG), { signal: t.signal, ms: 8000 }, guardPolicy("gate"));
+    assert.equal(web.refusal.retryable, true);
+    assert.match(web.refusal.withheld, /Retry the read/);
+  }
+  assert.equal(sends, 2, "neither oversized check reaches the judge");
 });

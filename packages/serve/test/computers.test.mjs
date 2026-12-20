@@ -68,12 +68,14 @@ const DOCKER_OWN_IMAGES = { names: "an image this server's operator lists in AGE
 test("Mode 1 (run folders on this machine): a sandbox is Docker's alone; a desktop, phone or browser is any provider's, ready once its keys are saved", async (t) => {
   const { routes } = await setup(t);
   const view = await routes.view();
-  assert.deepEqual(view.kinds.map((kind) => kind.kind), ["none", "sandbox", "desktop", "phone", "browser"]);
+  assert.deepEqual(view.kinds.map((kind) => kind.kind), ["none", "sandbox", "desktop", "phone", "browser", "embedded"]);
+  assert.equal(kindOf(view, "embedded").offered, false);
+  assert.deepEqual(kindOf(view, "embedded").groups, ["wasm"]);
   assert.deepEqual([kindOf(view, "none").offered, kindOf(view, "none").providers], [true, []]);
   assert.deepEqual(kindOf(view, "sandbox").groups, ["exec", "files", "processes"]);
   assert.deepEqual(kindOf(view, "desktop").groups, ["screen", "input.pointer", "input.keys", "exec", "files", "processes", "apps", "ui", "stream"], "required, then optional");
   assert.deepEqual(kindOf(view, "desktop").tools, ["computer_observe", "computer_act"], "the kind's tools, from the kernel registry");
-  for (const kind of ["sandbox", "desktop", "phone", "browser"]) {
+  for (const kind of ["sandbox", "desktop", "phone", "browser", "embedded"]) {
     assert.deepEqual(kindOf(view, kind).providers.map((one) => one.id), PROVIDERS.filter((one) => one.kinds.includes(kind)).map((one) => one.id), `${kind}: the providers whose capabilities serve the kind, in the registry's order`);
   }
   assert.ok(kindOf(view, "sandbox").providers.some((one) => one.id === "docker"), "Docker serves the sandbox kind");
@@ -200,7 +202,7 @@ test("each kind says whether its runs can record their screen here: a desktop, p
   const bin = await mkdtemp(join(tmpdir(), "record-path-"));
   t.after(() => rm(bin, { recursive: true, force: true }));
   const noFfmpeg = "ffmpeg isn't installed on this server (no ffmpeg command on PATH)";
-  const never = { none: { available: false, why: "with no computer, there is no screen to record" }, sandbox: { available: false, why: "a sandbox has no screen to record (a desktop, a phone or a browser does)" } };
+  const never = { embedded: { available: false, why: "an embedded computer has no screen to record (a desktop, a phone or a browser does)" }, none: { available: false, why: "with no computer, there is no screen to record" }, sandbox: { available: false, why: "a sandbox has no screen to record (a desktop, a phone or a browser does)" } };
   assert.deepEqual(records(await viewOn(bin)), { ...never, desktop: { available: false, why: noFfmpeg }, phone: { available: false, why: noFfmpeg }, browser: { available: false, why: noFfmpeg } });
   await writeFile(join(bin, "ffmpeg"), "#!/bin/sh\n");
   await chmod(join(bin, "ffmpeg"), 0o755);

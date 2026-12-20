@@ -1157,9 +1157,11 @@ export interface ModelProxy {
 }
 
 /** What a policy is told of the request it applies: the label of the side key it came under (ModelProxy.sideKey), when
- *  it is the host's own request. */
+ *  it is the host's own request, and the headers its client sent, to read (a client's word for which of its threads
+ *  sent it). Which of them are forwarded is the policy's header list alone, as before. */
 export interface ProxyRequestContext {
   readonly host?: string;
+  readonly headers?: IncomingHttpHeaders;
 }
 
 // A colon is path text (Gemini's `/v1beta/models/<model>:generateContent`); a path still starts with one `/`, so a
@@ -2389,7 +2391,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const headers: Record<string, string> = { "content-type": "application/json" };
     try {
       sentBody = parseStrict(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
-      body = await policy.apply(sentBody, route, host === undefined ? {} : { host });
+      body = await policy.apply(sentBody, route, { ...(host === undefined ? {} : { host }), headers: req.headers });
       // The listed headers, as the policy keeps them (or refuses them), before the runner is asked.
       for (const name of route.headers ?? []) {
         const value = req.headers[name.toLowerCase()];
@@ -2606,6 +2608,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       });
     } catch (error) {
       const words = String((error as Error)?.message ?? error).slice(0, 300);
+      if (error instanceof Error && error.name === "UsageCutUnavailable") {
+        res.setHeader("Retry-After", "1");
+        return refuse(res, 503, "Usage is stale. Retry after a fresh reading.", req);
+      }
       // The turn's own request refused for the cap, on a policy that answers that in its client's words: answered so.
       if (answering && host === undefined && capRefusal(error) && policy.capRefusalAnswer) {
         let answer: { contentType: string; body: string } | undefined;

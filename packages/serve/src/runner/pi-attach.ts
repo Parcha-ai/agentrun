@@ -48,7 +48,7 @@ import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import { endClients, SESSION_GONE, type SessionEnd } from "./codex-front.js";
 import type { ModelRoute } from "./model-route.js";
 import { PANE_MCP_TOKEN_ENV } from "./pane-mcp.js";
-import { bearerIs, boxWork, startPaneBridge } from "./pane-bridge.js";
+import { bearerIs, boxWork, type PaneGithub, startPaneBridge } from "./pane-bridge.js";
 import { boxWrite } from "./pi-box.js";
 import { servePath } from "../serve-file.js";
 import { SESSION_STATUS } from "./pi-session-status.js";
@@ -123,6 +123,8 @@ export type PiAttachOptions = {
   readonly runId: string;
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
   readonly secrets?: PaneSecrets;
+  /** The run's operator GitHub tokens, for each command the bridge runs (pane-bridge.ts `github`). */
+  readonly github?: PaneGithub;
   /** The sandbox, got now, the agent's workspace at /workspace: asked when a tool call needs one and the session has
    *  none (the pane loop's makeBox, Codex's too). `lost` is told, with serve's words, when its provider is found to have
    *  lost it: the session lets it go then, so the next tool call makes a new one. */
@@ -179,9 +181,7 @@ const OWN = "agentrun-pane-";
 const ASK_MS = 10_000;
 /** The methods of pi's extension_ui_request that are a dialog pi waits on an answer to. */
 const DIALOGS = new Set(["select", "confirm", "input", "editor"]);
-/** The type of the front's own line to its clients that a dialog pi asked is closed: one client answered it, or its own
- *  timeout passed. pi's RPC says neither, so a TUI showing the dialog closes its copy on this line (pi-tui.mjs holds the
- *  same name; pi.test.mjs holds the two equal). */
+/** Tells connected clients to close a dialog when someone answers it or its timeout expires. */
 export const DIALOG_CLOSED = "agentrun_dialog_closed";
 
 /** The pi this pane's lists below were read against (package.json pins it exactly); a test fails when the installed pi
@@ -392,7 +392,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     };
     // The bridge (pane-bridge.ts): pi's tool operations, on loopback behind their own token (pi is this process's child),
     // and its output files kept in the sandbox by keepOutput.
-    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, keep: keepOutput, ...(opts.secrets ? { secrets: opts.secrets } : {}) });
+    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, keep: keepOutput, ...(opts.secrets ? { secrets: opts.secrets } : {}), ...(opts.github ? { github: opts.github } : {}) });
     const secrets = opts.secrets;
     const shownLine = secrets ? lineMask(() => secrets.shown()) : (line: string) => line;
     stops.push(() => bridge.close());

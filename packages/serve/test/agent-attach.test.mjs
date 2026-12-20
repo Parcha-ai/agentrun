@@ -12,8 +12,9 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
-import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
+import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, codexPaneSetup, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
+import { stopSignalled } from "../dist/runner/run-death.js";
 import { startUpstream } from "../dist/runner/codex-upstream.js";
 import { wellFormed } from "@parcha/agentrun-harness-codex";
 import { WebSocket } from "ws";
@@ -113,11 +114,12 @@ test("a hand-over that is not a session's is refused before it is written", asyn
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 1, token: token(), host: "a b" }), /host/);
 });
 
-test("the attach route names a run and a CLI a run attaches: Codex's, pi's and a Claude Code pane's, nothing else", () => {
+test("the attach route accepts only a Codex pane", () => {
   assert.deepEqual(attachRoute("/v2/runs/r1/attach/codex"), ["/v2/runs/r1/attach/codex", "r1", "codex"]);
-  assert.deepEqual(attachRoute("/v2/runs/r1/attach/pi")?.slice(1), ["r1", "pi"]);
-  assert.deepEqual(attachRoute("/v2/runs/r1/attach/claude")?.slice(1), ["r1", "claude"]);
-  for (const path of ["/v2/runs/r1/attach/cursor", "/v2/runs/r1/attach/", "/v2/runs/r1/attach/pi/x", "/v2/runs/a/b/attach/pi", "/runs/r1/attach/pi"]) assert.equal(attachRoute(path), undefined, path);
+  for (const cli of ["pi", "claude", "agy", "cursor", ""]) {
+    assert.equal(attachRoute(`/v2/runs/r1/attach/${cli}`), undefined, cli);
+  }
+  for (const path of ["/v2/runs/r1/attach/codex/x", "/v2/runs/a/b/attach/codex", "/runs/r1/attach/codex"]) assert.equal(attachRoute(path), undefined, path);
 });
 
 test("the server's proxy sends the session's token in place of the owner's bearer, drops Origin, and pipes both ways", async (t) => {
@@ -212,17 +214,17 @@ test("the server's proxy refuses a bad handshake and a session host it does not 
   assert.equal(await ask(randomBytes(16).toString("base64")), "HTTP/1.1 404 Not Found", "a runner host outside the server's reach is never dialled");
 });
 
-test("an unknown Codex or pi pane gets 403 in a workspace or with a required workspace missing, and 404 unscoped", async (t) => {
+test("an unknown Codex pane gets 403 in a workspace or with a required workspace missing, and 404 unscoped", async (t) => {
   const [scoped, free] = [token(), token()];
   const before = process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI;
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
   t.after(() => (before === undefined ? delete process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI : (process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = before)));
   const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "scoped", token: scoped }, { id: "free", token: free }], workspaceTokens: ["scoped"] });
   const { port } = new URL(server.url);
-  const status = async (bearer, extra = [], cli = "codex") => {
+  const status = async (bearer, extra = []) => {
     const client = connect(Number(port), "127.0.0.1");
     await once(client, "connect");
-    client.write([`GET /v2/runs/run-none/attach/${cli} HTTP/1.1`, `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${bearer}`, ...extra, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+    client.write([`GET /v2/runs/run-none/attach/codex HTTP/1.1`, `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${bearer}`, ...extra, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
     let text = "";
     client.on("data", (chunk) => (text += chunk));
     await once(client, "close");
@@ -232,11 +234,6 @@ test("an unknown Codex or pi pane gets 403 in a workspace or with a required wor
   assert.equal(await status(scoped, ["AgentRun-Workspace: org-1"]), "HTTP/1.1 403 Forbidden", "that token, naming one");
   assert.equal(await status(free, ["AgentRun-Workspace: org-1"]), "HTTP/1.1 403 Forbidden", "a free token naming one");
   assert.equal(await status(free), "HTTP/1.1 404 Not Found", "a free token naming none reaches the run's lookup (no such run)");
-  // pi's attach is the same route, refused the same way.
-  assert.equal(await status(scoped, [], "pi"), "HTTP/1.1 403 Forbidden", "pi: a token that must name a workspace, naming none");
-  assert.equal(await status(scoped, ["AgentRun-Workspace: org-1"], "pi"), "HTTP/1.1 403 Forbidden", "pi: that token, naming one");
-  assert.equal(await status(free, ["AgentRun-Workspace: org-1"], "pi"), "HTTP/1.1 403 Forbidden", "pi: a free token naming one");
-  assert.equal(await status(free, [], "pi"), "HTTP/1.1 404 Not Found", "pi: a free token naming none reaches the run's lookup");
 });
 
 test("the session's policy admits the tools each request offers, a namespace's among them, and nothing it does not", () => {
@@ -305,6 +302,14 @@ test("a fetch npm refuses says npm's reason, with no credential a URL or token i
   failing("not json");
   assert.match(run().stderr, /^npm could not fetch the pinned Codex: no reason given$/m);
   assert.equal(existsSync(join(home, "0.172.0", "pack.json")), false);
+  // npm ended by a machine's stop's signal: the script exits with its status (143), never npm's failure (5), so the
+  // runner reads the stop (run-death.ts stopSignalled) and hands the pane back while it closes.
+  writeFileSync(join(dir, "bin", "npm"), "#!/bin/sh\nkill -TERM $$\nsleep 5\n", { mode: 0o755 });
+  const stopped = run();
+  assert.equal(stopped.status, 143, stopped.stderr);
+  assert.match(stopped.stderr, /^npm was ended by signal 15$/m);
+  assert.doesNotMatch(stopped.stderr, /npm could not fetch/);
+  assert.equal(stopSignalled(Object.assign(new Error("Codex 0.172.0 on the runner: npm was ended by signal 15"), { cause: { code: stopped.status, signal: null, killed: false } })), true);
 });
 
 test("fetches into one cache at once: one refused never touches another's download, and a package in place is never moved, so a printed path stays good", async (t) => {
@@ -402,6 +407,38 @@ test("a box whose image carries the pinned Codex under the baked folder runs tha
   const wrongVersion = spawnSync("bash", ["-c", other], { encoding: "utf8", env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin` } });
   assert.notEqual(wrongVersion.status, 0, "a baked Codex of another version is not the pinned one: the script fetches");
   assert.ok(existsSync(join(dir, "npm-called")));
+});
+
+test("a server image baked by the script itself (its copy under pinned/) runs that one and fetches nothing, ahead of a package/ copy", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { spawnSync } = await import("node:child_process");
+  const triple = { "linux-x64": "x86_64-unknown-linux-musl", "linux-arm64": "aarch64-unknown-linux-musl", "darwin-x64": "x86_64-apple-darwin", "darwin-arm64": "aarch64-apple-darwin" }[`${process.platform}-${process.arch}`];
+  if (!triple) return t.skip("no pinned Codex for this machine");
+  const dir = mkdtempSync(join(tmpdir(), "baked-codex-pinned-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "bin"));
+  writeFileSync(join(dir, "bin", "npm"), `#!/bin/sh\ntouch "${join(dir, "npm-called")}"\nexit 9\n`, { mode: 0o755 });
+  // A folder with a space, as the root may be: the script quotes it.
+  const baked = join(dir, "baked root");
+  const at = (layout) => join(baked, "0.172.0", layout, "vendor", triple, "bin", "codex");
+  const lay = (path) => {
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "#!/bin/sh\n", { mode: 0o755 });
+  };
+  const run = () => spawnSync("bash", ["-c", boxCodexScript("0.172.0", ATTACH_CODEX_INTEGRITY, JSON.stringify(join(dir, "home")), JSON.stringify(baked))], { encoding: "utf8", env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin` } });
+
+  lay(at("pinned"));
+  const used = run();
+  assert.equal(used.status, 0, used.stderr);
+  assert.equal(used.stdout, at("pinned"), "the baked binary's path is printed");
+  assert.ok(!existsSync(join(dir, "npm-called")), "npm is never called");
+  assert.ok(!existsSync(join(dir, "home")), "nothing is written under the root");
+
+  lay(at("package"));
+  assert.equal(run().stdout, at("pinned"), "with both, the pinned/ copy is the one run");
+  assert.ok(!existsSync(join(dir, "npm-called")));
 });
 
 /** A stand-in app-server on its stdio (the one connection the front shares, codex-upstream.ts): a thread whose folder
@@ -655,6 +692,24 @@ test("a person's command's record is cut at a whole character: an emoji the cut 
   assert.match(lone, /\[\.\.\. 2 more characters not kept\]/, "half a character already in the output is no pair: the cut stays where it was");
 });
 
+// An open pane's Codex reads nothing of the box's folder as instructions or settings: no project doc (project_doc_max_bytes
+// = 0, no fallback names), and the folder untrusted, so its .codex/config.toml, which loads over the session's own file
+// in a trusted folder, loads not at all. A listed pane's config is unchanged, the folder trusted.
+test("an open pane's Codex config reads no project doc and trusts no project config in the box's folder; a listed pane's is unchanged", async () => {
+  const { parse } = await import("smol-toml");
+  const base = { model: "gpt-6-luna", proxyUrl: "http://x", keyEnv: "K" };
+  const open = JSON.parse(JSON.stringify(parse(sessionConfig({ ...base, openEgress: true }))));
+  assert.deepEqual([open.project_doc_max_bytes, open.project_doc_fallback_filenames], [0, []], "(a) no project doc on an open pane");
+  assert.deepEqual(open.projects, { "/workspace": { trust_level: "untrusted" } }, "(a2) the box's folder untrusted on an open pane: no project config loads");
+  assert.equal(open.approval_policy, "never", "the approval and sandbox stay as set");
+  assert.equal(open.sandbox_mode, "danger-full-access");
+  const listedText = sessionConfig(base);
+  const listed = JSON.parse(JSON.stringify(parse(listedText)));
+  assert.ok(!("project_doc_max_bytes" in listed) && !("project_doc_fallback_filenames" in listed), "(b) a listed pane's config keeps Codex's project docs");
+  assert.deepEqual(listed.projects, { "/workspace": { trust_level: "trusted" } }, "(b) and its folder trusted, as before");
+  assert.equal(sessionConfig({ ...base, openEgress: false }), listedText, "openEgress false is a listed pane's config, byte for byte");
+});
+
 test("the session's config names the model by its own id (a gateway's provider/model route stays the proxy's) and carries the run's effort when it has one", () => {
   const config = sessionConfig({ model: "openai/gpt-6.1-sol", effort: "high", proxyUrl: "http://127.0.0.1:9", keyEnv: "K" });
   assert.match(config, /^model = "gpt-6\.1-sol"\nmodel_reasoning_effort = "high"\nmodel_provider = "agentrun"$/m, "Codex shows and sizes the model it knows, at the run's effort");
@@ -662,8 +717,42 @@ test("the session's config names the model by its own id (a gateway's provider/m
   assert.match(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://x", keyEnv: "K" }), /^model = "gpt-6-luna"\nmodel_provider = "agentrun"$/m, "no effort: the model's own default, none written");
 });
 
-test("the session's config turns Codex's sub-agents off, so a V2 model is never told it can spawn agents the policy never offers", () => {
+test("the session's config turns Codex's sub-agents off with no setting or one that says off, so a V2 model is never told it can spawn agents the policy never offers", () => {
   assert.match(sessionConfig({ model: "openai/gpt-6.1-sol", proxyUrl: "http://x", keyEnv: "K" }), /^\[agents\]\nenabled = false\nmax_depth = 0$/m);
+  const off = sessionConfig({ model: "openai/gpt-6.1-sol", proxyUrl: "http://x", keyEnv: "K", subagents: { enabled: false, maxDepth: 1, maxThreads: 4 } });
+  assert.match(off, /^\[agents\]\nenabled = false\nmax_depth = 0\n$/m);
+  assert.doesNotMatch(off, /max_concurrent_threads_per_session/);
+});
+
+test("the session's config turns Codex's sub-agents on from the setting: depth and Codex 0.172's thread cap (sub-agents at once, the root not counted)", () => {
+  const on = sessionConfig({ model: "openai/gpt-6.1-sol", proxyUrl: "http://x", keyEnv: "K", subagents: { enabled: true, maxDepth: 1, maxThreads: 3 } });
+  assert.match(on, /^\[agents\]\nenabled = true\nmax_depth = 1\nmax_concurrent_threads_per_session = 3\n$/m);
+  assert.equal(on.match(/^\[agents\]$/gm).length, 1, "one agents table");
+});
+
+test("a session's sub-agents setting reaches both its proxy's policy and its config.toml (codexPaneSetup, what codexAttach runs on its options): Codex's collaboration tools only when on, for a code-mode model too", async () => {
+  const { codexPolicy } = await import("@parcha/agentrun-harness-codex");
+  const carrier = { type: "additional_tools", id: "at_1", role: "developer", tools: [
+    { type: "namespace", name: "functions", description: "", tools: [{ type: "custom", name: "exec", format: { type: "text" } }, { type: "function", name: "wait", parameters: {} }] },
+    { type: "namespace", name: "collaboration", description: "", tools: ["spawn_agent", "wait_agent", "send_message", "followup_task", "interrupt_agent", "list_agents"].map((name) => ({ type: "function", name, parameters: {} })) },
+  ] };
+  const body = { model: "gpt-6.1-sol", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }, carrier], tools: [{ type: "function", name: "spawn_agent", parameters: {} }], stream: true };
+  const setupOf = (subagents) => codexPaneSetup({ model: { model: "gpt-6.1-sol" }, ...(subagents ? { subagents } : {}) }, codexPolicy);
+  const namespaces = (setup) => attachPolicy(setup.policy).apply(body, { method: "POST", path: "/v1/responses" }, undefined)
+    .input.find((item) => item.type === "additional_tools").tools.map((namespace) => [namespace.name, namespace.tools.map((tool) => tool.name)]);
+  const agents = (setup) => setup.config("http://127.0.0.1:1/v1", "KEY").split("\n[agents]\n")[1].split("\n\n")[0].split("\n");
+  const off = setupOf({ enabled: false, maxDepth: 1, maxThreads: 4 });
+  assert.deepEqual(namespaces(off), [["functions", ["exec", "wait"]]], "off: as before, exec and wait alone");
+  assert.deepEqual(agents(off), ["enabled = false", "max_depth = 0"]);
+  const none = setupOf(undefined);
+  assert.deepEqual(namespaces(none), [["functions", ["exec", "wait"]]], "no setting: as before");
+  assert.deepEqual(agents(none), ["enabled = false", "max_depth = 0"]);
+  const on = setupOf({ enabled: true, maxDepth: 1, maxThreads: 6 });
+  assert.deepEqual(namespaces(on), [["functions", ["exec", "wait"]], ["collaboration", ["spawn_agent", "wait_agent", "send_message", "followup_task", "interrupt_agent", "list_agents"]]]);
+  assert.deepEqual(agents(on), ["enabled = true", "max_depth = 1", "max_concurrent_threads_per_session = 6"]);
+  // The caller's own policy maker (a test's) stands in for Codex's, setting or not.
+  const own = () => ({ apply: (b) => b });
+  assert.equal(codexPaneSetup({ model: { model: "gpt-6.1-sol" }, subagents: { enabled: true, maxDepth: 1, maxThreads: 4 }, policy: own }, codexPolicy).policy, own);
 });
 
 

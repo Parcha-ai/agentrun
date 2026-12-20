@@ -28,7 +28,7 @@
 import { NO_SHELL_WORDS } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
+import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
@@ -561,6 +561,18 @@ async function defaultSetting(mode: 1 | 2, registry: KindRegistry, side: ClaimSi
   return { kind: "none" };
 }
 
+/** Use the same dimensions for the held setting and its claim. A GPU shape is a catalog
+ *  estimate: the host chooses from live capacity, constrained by the caller's minimums alone. */
+export function sizeForCreate(entry: ProviderEntry, fit: SizeFit | undefined, ask: SizeAsk): ComputerSize | undefined {
+  const size = fit?.via === "range" || fit?.via === "type" ? fit
+    : fit?.via === "default" && entry.gpuShapes ? ask : undefined;
+  if (size?.cpus === undefined && size?.memoryGb === undefined) return undefined;
+  return {
+    ...(size.cpus === undefined ? {} : { cpus: size.cpus }),
+    ...(size.memoryGb === undefined ? {} : { memoryMb: Math.ceil(size.memoryGb * 1024) }),
+  };
+}
+
 /** The setting resolved for `mode` (none given: the server's default), or a refusal in words that name the setting. A
  *  workflow runs with no computer: its caller gives kind none. `noFolder`: a computer held with no agent (run-launch.ts
  *  hold.agent false), which holds no run's folder in either mode on any provider, so no sandbox is refused for the
@@ -643,9 +655,9 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
 
   // Its size, a sandbox's or a desktop's: fitted as the router fits it (offerOf), against the configuration the setting's
   // image and GPUs select: an exact type's own size where its image names one, a GPU's where the provider fixes it, else
-  // its catalog's (the range's, or the smallest named size that holds the CPUs and memory). A range's or a named size is
-  // sent to its create; one the provider fixes (its default, an exact type's snapshot, a GPU's) is sent no size: it has
-  // it already. One that can't be had is refused in the router's words. An exact type's size comes with its own image
+  // its catalog's (the range's, or the smallest named size that holds the CPUs and memory). sizeForCreate keeps the
+  // minimums for a live GPU choice and omits sizes fixed by an image or a GPU count.
+  // One that can't be had is refused in the router's words. An exact type's size comes with its own image
   // alone: a fit that is another type than the one the setting selected is refused, naming the image to set.
   const asked = setting.kind === "sandbox" || setting.kind === "desktop" ? { ...(setting.cpus === undefined ? {} : { cpus: setting.cpus }), ...(setting.memory_mb === undefined ? {} : { memoryGb: setting.memory_mb / 1024 }) } : {};
   let size: ComputerSize | undefined;
@@ -654,7 +666,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     if ("reason" in offered) return { refused: `${aLabel(entry.label, true)} ${kind} can't have this agent's size: ${offered.reason}. Change the size or the provider for this agent's computer in ${SETTINGS}.` };
     const { setting: typed, size: fit } = offered;
     if (typed?.type !== undefined && typed.type !== configuration.type) return { refused: `${aLabel(entry.label, true)} ${kind} of this agent's size is its ${typed.type} type, which starts from its own image: set image ${JSON.stringify(typed.image)}, or change the size, for this agent's computer in ${SETTINGS}.` };
-    if (fit?.via === "range" || fit?.via === "type") size = { ...(fit.cpus === undefined ? {} : { cpus: fit.cpus }), ...(fit.memoryGb === undefined ? {} : { memoryMb: Math.ceil(fit.memoryGb * 1024) }) };
+    size = sizeForCreate(entry, fit, asked);
   }
 
   // The agent's own computer, kept between its runs: only where the configuration keeps one, and never one that mounts
@@ -676,7 +688,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
 
   const ports: readonly Port[] = kind === "sandbox" ? FOLDER_PORTS
     : kind === "desktop" ? [...(mounts ? FOLDER_PORTS : []), "screen", "input"]
-    : kind === "phone" ? ["phone"] : ["browser"];
+    : kind === "phone" ? ["phone"] : kind === "browser" ? ["browser"] : [];
 
   return {
     kind,
@@ -907,6 +919,7 @@ function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: Lau
   if (!launched.client) return "it gave no computer protocol client";
   // Each call the agent's tools make is recorded on the tool call's row (computer-calls.ts): the run's one client.
   const client = recordedClient(sync ? syncingClient(launched.client, sync) : launched.client);
+  if (kind === "embedded") return hello ? { kind, computer: { client }, hello } : "it gave no hello";
   if (kind === "phone") return hello ? { kind, computer: { client }, hello, ...agent } : "it gave no hello";
   if (check && !launched.readBack) return "it gave no read-back of its mount";
   const readBack = launched.readBack ? (options?: ReadBackOptions) => launched.readBack!(options) : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });

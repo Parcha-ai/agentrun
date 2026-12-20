@@ -71,6 +71,9 @@ test("inline runs can share a definition while keeping separate host scopes", as
   assert.equal((await start(scope)).body.run_id, one.body.run_id);
   assert.equal(one.body.agent_id, two.body.agent_id);
   assert.notEqual(one.body.run_id, two.body.run_id);
+  const queued = await answered(api("GET", "/runs/" + one.body.run_id), 200);
+  assert.equal((await store.runs.get(one.body.run_id)).state, "queued");
+  assert.deepEqual(queued.body.host_scope, scope);
   const raw = await launch(store, one.body.run_id);
   assert.deepEqual((await store.runs.launch(two.body.run_id)).body.host_scope, other);
   assert.equal(readLaunchBody({ ...raw, host_scope: { ...scope, version: null } }), undefined);
@@ -173,4 +176,17 @@ for (const state of ["queued", "ended"]) test(`the host sees a named error for a
   const failure = await answered(api("GET", "/runs/" + id), 503);
   assert.equal(failure.body.error.details.reason, "invalid_host_scope");
   assert.doesNotMatch(JSON.stringify(failure.body), /scope-0042/);
+});
+
+test("only the host can stamp turn rates and only on a protected turn", async t => {
+  withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1" }, names);
+  const { api } = await serve(t, { runner: false });
+  await answered(api("POST", "/agents", agent("summary")), 201);
+  for (const [path, extra] of [[saved, {}], ["/runs", inline], ["/runs/media", {}]]) {
+    const body = { ...extra, input, turn_rates: { example: 1.2 } };
+    await answered(api("POST", path, body, { "agentrun-caller": "reader" }), 403);
+    if (path === "/runs/media") continue;
+    await answered(api("POST", path, body), 422);
+    await answered(api("POST", path, { ...body, host_scope: scope }), 422);
+  }
 });

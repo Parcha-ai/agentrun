@@ -1,20 +1,29 @@
 """Device authorization with an in-memory enrollment credential."""
 
 import json
+import sys
 import time
 from http.client import HTTPException
 from typing import Annotated
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, build_opener
+from urllib.request import build_opener
 
 from pydantic import Field, field_validator
 
-from . import __version__
-from .network import APIError, Envelope, NoRedirect
+from .network import APIError, Envelope, NoRedirect, http_request
 
 
 Visible = Annotated[str, Field(min_length=1, max_length=2048, pattern=r"^[\x21-\x7e]+$")]
+
+# Each hosted API has one console where its device sign-in is approved. Other
+# origins require an explicit self-hosted opt-in before device sign-in starts.
+HOSTED = {
+    "https://api.agentrun.ai": "https://console.agentrun.ai",
+    "https://api.grep.ai": "https://console.agentrun.ai",
+    "https://staging-api.agentrun.ai": "https://staging-console.agentrun.ai",
+    "https://staging-api.grep.ai": "https://staging-console.agentrun.ai",
+}
 
 
 class Metadata(Envelope):
@@ -73,9 +82,8 @@ def checked_url(value, api_origin, allow_query=False):
 
 
 def provider_request(url, body=None, timeout=10):
-    request = Request(url, data=None if body is None else urlencode(body).encode(),
-                      headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded",
-                               "User-Agent": "agentrun-cli/" + __version__})
+    request = http_request(url, data=None if body is None else urlencode(body).encode(),
+                           headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"})
     try:
         with build_opener(NoRedirect).open(request, timeout=timeout) as response:
             try:
@@ -90,18 +98,18 @@ def provider_request(url, body=None, timeout=10):
             except ValueError:
                 raise ValueError("device_invalid_response") from None
             if isinstance(payload, dict) and payload.get("error"):
-                raise APIError(400, payload)
+                raise APIError(400, payload, authenticated=False)
             return payload
     except HTTPError as error:
         try:
             payload = json.loads(error.read(65536))
-        except (ValueError, HTTPException):
+        except (ValueError, HTTPException, OSError):
             payload = {}
         try:
             retry_after = max(0, min(300, int(error.headers.get("Retry-After", ""))))
         except ValueError:
             retry_after = None
-        raise APIError(error.code, payload if isinstance(payload, dict) else {}, retry_after) from None
+        raise APIError(error.code, payload if isinstance(payload, dict) else {}, retry_after, authenticated=False) from None
     except OSError:
         raise
     except HTTPException:
@@ -126,23 +134,46 @@ def authorization_error(error):
     raise error
 
 
-def authenticate(api_origin, *, if_advertised=False):
+def authenticate(api_origin, *, if_advertised=False, self_hosted=False):
     try:
-        return authorize(api_origin, if_advertised=if_advertised)
+        return authorize(api_origin, if_advertised=if_advertised, self_hosted=self_hosted)
     except KeyboardInterrupt:
         raise ValueError("device_authorization_cancelled") from None
 
 
-def authorize(api_origin, *, if_advertised=False):
+def hosted(api_origin):
+    """Return the canonical hosted API and its approval console."""
+    own = checked_url(api_origin, api_origin)
+    return next(((origin, console) for origin, console in HOSTED.items() if checked_url(origin, origin) == own),
+                (None, None))
+
+
+def approval_page(value, api_origin, console, allow_query=False):
+    """Validate a device approval page for hosted or self-hosted sign-in."""
+    page = checked_url(value, api_origin, allow_query)
+    if console is not None and page != checked_url(console, console):
+        raise ValueError("device_invalid_response")
+
+
+def authorize(api_origin, *, if_advertised=False, self_hosted=False):
+    canonical, console = hosted(api_origin)
+    if console is None and not self_hosted:
+        if if_advertised:
+            return None
+        raise ValueError("device_origin_untrusted")
     try:
         metadata = validated(Metadata, provider_request(api_origin + "/api/v2/control/auth/device"))
         if frozenset(metadata["scope"].split()) not in DEVICE_SCOPES:
             raise ValueError("device_invalid_response")
-        issuer = checked_url(metadata["issuer"], api_origin)
-        if any(checked_url(metadata[key], api_origin) != issuer for key in ["device_authorization_endpoint", "token_endpoint"]):
+        own = checked_url(api_origin, api_origin)
+        if any(checked_url(metadata[key], api_origin) != own
+               for key in ["issuer", "device_authorization_endpoint", "token_endpoint"]):
+            raise ValueError("device_invalid_response")
+        expected_resource = (canonical or api_origin) + "/api/v2"
+        if metadata["resource"] != expected_resource:
             raise ValueError("device_invalid_response")
         if metadata["verification_uri"] is not None:
-            checked_url(metadata["verification_uri"], api_origin)
+            approval_page(metadata["verification_uri"], api_origin, console)
     except ValueError:
         raise ValueError("device_invalid_response") from None
     except APIError as error:
@@ -162,11 +193,15 @@ def authorize(api_origin, *, if_advertised=False):
         }))
     except APIError as error:
         authorization_error(error)
-    checked_url(device["verification_uri"], api_origin, allow_query=True)
+    approval_page(device["verification_uri"], api_origin, console, allow_query=True)
     if device["verification_uri_complete"] is not None:
-        checked_url(device["verification_uri_complete"], api_origin, allow_query=True)
+        approval_page(device["verification_uri_complete"], api_origin, console, allow_query=True)
+    if console is None:
+        print("Self-hosted device sign-in: approving sends an API key to " + api_origin
+              + ". Approve only if you started this sign-in and trust that origin.", file=sys.stderr, flush=True)
     print(json.dumps({"status": "device_authorization_pending", "verification_uri": metadata["verification_uri"] or device["verification_uri"],
-                      "user_code": device["user_code"]}), flush=True)
+                      "user_code": device["user_code"], "destination": canonical or api_origin,
+                      "self_hosted": console is None}), flush=True)
     interval = device.get("interval", 5)
     delay = interval
     deadline = requested_at + device["expires_in"]

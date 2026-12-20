@@ -16,6 +16,17 @@ import type { FailureCause } from "./failure-cause.js";
  *  one of a live pane (store-view.ts): working while busy, between turns once idle. */
 export const PANE_TURN = "agentrun.pane.turn";
 
+/** The workspace disk's instruction layers an open-egress pane started with (pane-loop.ts): `{workspace?, agent?}` as
+ *  its first claim read them (workspace/pane-folder.ts instructionLayers). Every later claim of that pane (a wake, a move)
+ *  is told these, never the disk's files again, so nothing written there after its start reaches it. */
+export const PANE_LAYERS = "agentrun.pane.layers";
+
+/** A claim of an open-egress pane whose start could not read a workspace disk instruction layer, or not in time, or
+ *  could not read a key granted to its agent to cut from them (pane-loop.ts): `{unread, keys?}`, the folders and the keys
+ *  it missed. The pane keeps no layers and starts no CLI on that claim; its count bounds the claims handed back so
+ *  (LAYER_READ_RETRIES). */
+export const PANE_LAYERS_UNREAD = "agentrun.pane.layers_unread";
+
 /** The session (sessions.ts journalSessions) a workflow run's call nodes log their effects on (KINDS.nodeEffect). */
 export const NODE_LOG_SESSION = "node-log";
 
@@ -210,6 +221,20 @@ export function ceilingNowOf(launchCeilingUsd: number | undefined, entries: read
   if (!raised) return launchCeilingUsd;
   const ceiling = (raised.data as RaiseData).ceilingUsd;
   return figure(ceiling) ? ceiling : undefined;
+}
+
+/** A pane's runner and its run view restore the same funded cap. Only a launch can opt into a ceiling, and no
+ *  later entry can lift it, including a cap-only entry left by an older runner. */
+export function paneBudgetNowOf(launch: { readonly maxCostUsd?: number; readonly ceilingUsd?: number }, entries: readonly { readonly kind: string; readonly data?: unknown }[]) {
+  const capUsd = capNowOf(launch.maxCostUsd, entries);
+  let ceilingUsd = launch.ceilingUsd;
+  if (ceilingUsd === undefined) return { capUsd, ceilingUsd };
+  for (const entry of entries) {
+    if (!raisedEntry(entry)) continue;
+    const ceiling = (entry.data as RaiseData).ceilingUsd;
+    if (figure(ceiling)) ceilingUsd = Math.min(ceilingUsd, ceiling);
+  }
+  return { capUsd: capUsd === undefined ? undefined : Math.min(capUsd, ceilingUsd), ceilingUsd };
 }
 
 /** What the run's own model key holds from its journal: the newest raise whose host grew it (RaiseData.keyUsd), else none

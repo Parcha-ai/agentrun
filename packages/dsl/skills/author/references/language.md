@@ -61,7 +61,7 @@ Their fields:
 
 A workflow has at most one terminal node, a `report` or an `artifact`, and it is the last step of the root chain. No terminal node sits inside a map, loop, parallel branch, route branch or child workflow.
 - An `artifact` of type `markdown` or `report` is the report writer: give it the report's fields.
-- Any other `artifact` type names a file: `path` is the workspace-relative file an earlier shell call declared in `produces`, and the node has no model fields (`instructions`, `state`, `sopSection`, `tools`, `effort`, `thinking`).
+- Any other `artifact` type names a file: `path` is the workspace-relative file an earlier shell call declared in `produces`, spelled as a fixed file (a path is never interpolated, so a placeholder in it is refused), and the node has no model fields (`instructions`, `state`, `sopSection`, `tools`, `effort`, `thinking`).
 
 ### Judgment nodes: judge, pick, sift, route
 

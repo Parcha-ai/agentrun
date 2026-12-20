@@ -16,12 +16,12 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`, `/tensorlake`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
-vendor's SDK is the host's: Modal's `modal` package is imported only when the Modal provider is built, and the package
-depends on nothing. A provider's mount kinds are its descriptor's `mounts`, read with `descriptorOf(id).mounts`,
+vendor's SDK is the host's: Modal's `modal` package is imported only when the Modal provider is built, and the surface
+loads WABT only when compiling WebAssembly text. A provider's mount kinds are its descriptor's `mounts`, read with `descriptorOf(id).mounts`,
 which loads no provider file at all.
 
 Every install carries all of `dist/`, whatever the host's architecture and whichever provider it uses: both daemons
@@ -41,8 +41,8 @@ full VM, a machine. The protocol has two layers:
   E2B (desktops) and boxd (microVMs, contributed by Michiel Voortman), each one line of the provider registry (see
   [Adding a computer](#adding-a-computer)).
 
-The protocol is published as a spec, [`spec/computer/`](../../spec/computer/README.md), at protocol version 0.2
-(`PROTOCOL_VERSION`, which `hello` carries as `protocol`). Its JSON Schema and constants are generated from
+The protocol is published as a spec, [`spec/computer/`](../../spec/computer/README.md), at base protocol version 0.2
+(`PROTOCOL_VERSION`). Embedded devices use the 0.3 Wasm extension (`EMBEDDED_PROTOCOL_VERSION`). Its JSON Schema and constants are generated from
 `src/protocol.ts` by `node scripts/generate-computer-spec.mjs`, and a test fails when they drift.
 
 ## What it does today
@@ -486,10 +486,8 @@ params and results of `files.*` and `tar.*` sit beside their code in `daemon/int
 
 ## Kinds: the computer an agent is given
 
-Two axes. The machine kind is the protocol's, `capabilities().kind` (`linux`, `desktop`, `android`, `ios`, `browser`;
-below). The setting kind is what an agent is given in Settings, `computer: { kind, provider? }`: one of five, each a
-set of machine kinds and capability groups (`src/kinds.ts`, `SETTING_KINDS`). The model's tools are not here: they live
-in the kernel's tool registry, keyed by these groups.
+A provider declares its machine kind in `capabilities().kind`. An agent selects a setting kind with
+`computer: { kind, provider? }`. The kernel uses the capability groups in `SETTING_KINDS` to offer tools.
 
 | setting kind | machine kinds | required groups | optional groups |
 | --- | --- | --- | --- |
@@ -498,6 +496,7 @@ in the kernel's tool registry, keyed by these groups.
 | `desktop` | `desktop` | `screen`, `input.pointer`, `input.keys` | `exec`, `files`, `processes`, `apps`, `ui`, `stream` |
 | `phone` | `android`, `ios` | `screen`, `input.touch`, `apps` | `input.keys`, `apps.install`, `ui`, `stream` |
 | `browser` | `browser` | `cdp` | `stream`, `downloads` |
+| `embedded` | `embedded` | `wasm` | |
 
 - `serves(capabilities, kind)` is true when `capabilities().kind` is one of the kind's machine kinds and every required
   group is declared, so a provider that drops a group stops serving the kind; `servingRefusals` says why not in words,
@@ -549,6 +548,120 @@ in the kernel's tool registry, keyed by these groups.
   result, a report or an error.
 - A provider passes a setting kind's conformance with `--kind` (see [Conformance](#conformance)).
 
+### Paired embedded devices
+
+Select `{ kind: "embedded", provider: "cmp-…" }` with the ID of an operator-paired device.
+Set `definition.tool_settings.embedded.permission` to `"allow"` on the agent. A server denial overrides this grant.
+The device hello declares
+`esp-idf` and only the `wasm` group. The agent calls `computer_wasm_run`, which maps to `surface.call("wasm.run", args)`.
+Pass exactly one of `wat` (UTF-8 WebAssembly text), `module` (standard base64) or a supported `preset`.
+The source and decoded module each have a 16 KiB limit. The host compiles text with WABT and sends
+the binary to the device. A default install includes WABT. If you omit optional dependencies, install
+`wabt@1.0.39` to use `wat` or `preset`.
+Compiled modules work without WABT.
+
+A device advertising `wasm.named` accepts a `tool` label of 1–40 ASCII letters, digits, dots, dashes or underscores
+starting with a letter or digit. With `wasm.mic_event`, `event` binds the call to a 32-digit lowercase hex event ID.
+The receipt reports the module SHA-256, timing, an integer result or rejection reason, and up to eight effects.
+Check `effectsApplied` for hardware confirmation. When `hello.features["wasm.simulated"] === true`,
+the surface adds `simulated: true` to every Wasm receipt and requires `effectsApplied: false`, even if
+a virtual speaker ran. Otherwise the surface omits `simulated`. A receipt cannot set its own mode.
+Folded WAT expressions and flat control instructions share a limit of 64 nested levels. The client waits up to 30 seconds for a Wasm reply. A lost reply or a mismatched receipt leaves the outcome uncertain. The surface never resends the call.
+
+### Run a reviewed StackChan preset
+
+On a paired M5Stack StackChan K151 with `wasm.named: true`, the surface can compile a reviewed guest
+for you. The tool label defaults to the preset name. Omit `tool`, pass an empty string or use that exact
+name. Only the compiled module, label and optional event ID go to the device.
+
+```js
+await surface.call("wasm.run", { preset: "dance" });
+await surface.call("wasm.run", { preset: "mail", voice_file: "greeting.wav" });
+```
+
+`dance` plays built-in clip 2 and `mail` plays built-in clip 1. Both reject `event` and `peak`.
+A nonempty `voice_file` replaces the final sound with clip 3 using the reader below. If the voice
+cannot be used, the surface never falls back to a built-in clip.
+
+For `clap`, pass the exact event ID and integer peak from the same double-clap event on a device
+advertising `wasm.mic_event: true`. The ID must be 32 lowercase hex digits and the peak must be
+500–32768 inclusive. This preset has no voice override.
+
+```js
+const { value } = await surface.call("wasm.run", { preset: "clap", event: id, peak });
+```
+
+The guest checks the event-bound microphone reading before staging any effects. An exact match
+runs the dance with clip 2 and returns 1. A mismatch or an expired reading of zero returns 0 with
+no effects. A driver refusal stays a refusal. The surface never retries without the event ID.
+
+### Draw a frame and time the next effect
+
+The `frame` argument requires `wat` and a device advertising `wasm.frame_mono`.
+Supply 128 × 64 binary digits in row order, with `1` for a lit pixel. The surface packs the left pixel
+into the most significant bit. It attaches a `board.frame.mono` section before any final audio section.
+Together with the program these must fit in 16 KiB. A program on the StackChan draws the image by calling
+`board.emit(4, 1)` once. It can use `board.emit(5, ms)` with `wasm.wait_ms`, from 1 to 1000 ms per pause and
+up to 2000 ms combined. Frames and waits count toward the eight effects. For example, on a board offering both,
+
+```js
+const frame = Array.from({length: 8192}, (_, i) =>
+  (i % 128 - 64) ** 2 + (Math.floor(i / 128) - 32) ** 2 < 24 ** 2 ? "1" : "0").join("");
+const wat = '(module (import "board" "emit" (func $e (param i32 i32))) ' +
+  '(func (export "run") (result i32) (call $e (i32.const 4) (i32.const 1)) ' +
+  '(call $e (i32.const 5) (i32.const 300)) (call $e (i32.const 1) (i32.const 80)) (i32.const 1)))';
+const { value } = await surface.call("wasm.run", { wat, frame });
+```
+
+Require a matching receipt with `screenRendered` and `effectsApplied` on a physical board.
+Its `elapsedMs` must cover the sum of all applied waits.
+A simulator will always report `effectsApplied: false`. Never automatically resend on a missing receipt.
+On a driver advertising `wasm.mic_once_75s`, use the event ID only once, before 75 seconds have elapsed.
+
+### Play one voice clip with a Wasm call
+
+On a device advertising `wasm.voice_ulaw8: true`, the host can supply a run-scoped reader to
+`createSurface(client, hello, { readVoice })`. Its signature is
+`(file: string, signal?: AbortSignal) => Promise<Uint8Array>`. Authorize the file for the current run,
+enforce the run directory boundary and limit the read to 66,000 bytes. Reject oversized files instead of
+returning a prefix. The surface has no default file reader.
+
+Pass `voice_file` with `wat` or the `dance` or `mail` preset. Use a basename matching `[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}\.wav`.
+An empty string omits the option. For example, a named call on a device that also advertises `wasm.named` can play a cue.
+
+```js
+const { value } = await surface.call("wasm.run", {
+  tool: "greeting",
+  voice_file: "greeting.wav",
+  wat: `(module
+    (import "board" "emit" (func $emit (param i32 i32)))
+    (func (export "run") (result i32)
+      i32.const 3 i32.const 3 call $emit
+      i32.const 1))`,
+});
+```
+
+Use a complete RIFF/WAVE file with mono signed 16-bit PCM at 8000 or 16000 Hz, up to two seconds.
+For an already authorized local MP3 export from fal or ElevenLabs, this FFmpeg command converts the
+whole file offline. Choose a short source. The surface rejects overlong clips without trimming them.
+
+```sh
+ffmpeg -v error -nostdin -n -protocol_whitelist pipe -f mp3 -i pipe:0 \
+  -map 0:a:0 -ac 1 -ar 8000 -c:a pcm_s16le -map_metadata -1 greeting.wav < authorized.mp3
+```
+
+Make the converted file available to the run through the host's normal file controls. The surface filters
+16 kHz PCM before downsampling and encodes G.711 mu-law at 8 kHz. It appends one final
+`board.voice.ulaw8` custom section. The complete module must still fit in 16 KiB. The file name stays
+with the host. The module contains audio, so treat it as private. The surface reserves that section for
+the reader and refuses `voice_file` with raw `module` input.
+
+Only one clip can be staged. Clips 0–2 keep their built-in meanings. A device refusal returns
+`outcome: "rejected"` with the reason. A completed voice request must confirm clip 3 and the exact
+byte count and SHA-256 of the complete upload. Physical playback requires `effectsApplied: true`.
+A simulator confirms the staged clip with `simulated: true` and `effectsApplied: false`. Missing or
+inconsistent confirmation raises a surface error. Check the outcome before considering another call.
+
 ## The protocol extension: kind, daemon modes, screen, input, apps, lifetime
 
 The types and the conformance cases for computers past a Linux shell: desktops, Android and iOS phones. This package
@@ -556,7 +669,7 @@ has the types, the cases, the daemon's screen and input on X11 ([The X11 shim](#
 a Docker desktop; a phone provider comes in a later change. Docker declares `linux` with computerd as PID 1 unless it is
 made a desktop, so on a plain Docker computer every new case skips in words.
 
-**Kind.** `capabilities().kind` is `"linux" | "desktop" | "android" | "ios" | "browser"`, and hello repeats it. `os` stays: it names
+**Kind.** `capabilities().kind` is `"linux" | "desktop" | "android" | "ios" | "browser" | "embedded"`, and hello repeats it. `os` stays: it names
 the platform the key table and exec need; kind names the shape the tools need. Only these pairs are valid
 (`kindRefusals(capabilities)` names any other in words, and the case `health.kind-consistent` fails it):
 
@@ -567,6 +680,7 @@ the platform the key table and exec need; kind names the shape the tools need. O
 | `android` | android | `none` | `screen`, `input.touch`; exec and files only when declared |
 | `ios` | ios | `none` | `screen`, `input.touch` |
 | `browser` | linux | `none` | `cdp`: its connection's CDP target (see [Browsers](#browsers-browserbase-and-kernel)) |
+| `embedded` | esp-idf | `none` | `wasm` |
 
 The groups `cdp`, `stream` and `downloads` are the provider's (`PROVIDER_GROUPS`): a browser's CDP target, a live view of
 the screen (`provider.stream()`), the files a browser saved. A computerd hello never lists them.
@@ -766,6 +880,7 @@ live under:
   | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
   | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
   | `ARCHIL_API_KEY` | Archil's `apiKey`: the key serve's Archil folders take; its `region` is the `archilRegion` setting, with no default and required: serve offers no Archil sandbox until a server names it |
+  | `TENSORLAKE_API_KEY` | Tensorlake's `apiKey`: the name Tensorlake's own CLI and SDK read |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -2504,6 +2619,66 @@ A live run must show:
 `packages/envd/internal/services/process/start.go`, `.../process/handler/handler.go:395-420`), and E2B's docs
 (network/restrict-public-access and network/internet-access, read 2026-11-07). Each is cited where it is used above and in `src/e2b.ts`.
 
+## Capacity checks
+
+A provider can implement `available({signal, deadline, cpus, memoryGb, size})`. The deadline
+is an absolute Unix time in milliseconds. A successful check returns rows for the shapes checked.
+An empty `regions_with_capacity` means no supply was observed. A null list means unknown.
+A check neither starts nor reserves a machine.
+
+* [Lambda](https://docs.lambda.com/api/cloud) lists every GPU instance type, its whole-instance
+  price and available regions in one `GET /instance-types`. A row with `startable: false` is
+  visible for discovery only. An omitted flag means the adapter supports the shape. A fresh
+  selection can carry over to that start once.
+* [Daytona](https://www.daytona.io/docs/en/gpu-sandboxes/#gpu-capacity) exposes on-demand GPU
+  availability for `earth` at `GET /organizations/{organizationId}/gpu-capacity`. The provider
+  uses `DAYTONA_ORGANIZATION_ID` if configured. Otherwise it reads `organizationId` once per
+  provider from `GET /api-keys/current` with the same key. Each check lists every GPU type and
+  count with a positive `availableSandboxes[].onDemand` value. Only the snapshot's exact type
+  and count can start. Other rows carry `startable: false`. Spot capacity and aggregate GPU
+  totals do not determine sandbox availability. This check does not measure remaining quota.
+* [Fly](https://community.fly.io/t/regional-capacity-in-machines-api-and-flyctl/24843) supplies
+  regional capacity only for the requested shared CPU size via `GET /v1/platform/regions?size=…`. The default
+  is two shared CPUs. A sized request checks the smallest supported shape that fits.
+
+## Lambda Cloud
+
+Use a sandbox with provider `lambda` and an explicit GPU request, for example
+`{"kind":"sandbox","provider":"lambda","needs":{"gpu":{"type":"H100","count":1}},"wait":false}`.
+Set `LAMBDA_API_KEY` for the provider and install the optional `ssh2` package. Allow up to 30 minutes
+for startup, within the run's own limit. Read the returned computer id while it is starting.
+The provider uses the default Lambda Stack image. Files use the normal computer file operations.
+
+[Lambda Cloud API v1, OpenAPI 1.10.0](https://docs.lambda.com/api/cloud) documents bearer authentication,
+the instance type catalog, launch limits and the instance lifecycle. The adapter reads
+`GET /instance-types` once and picks a region with capacity. Only an explicit insufficient-capacity
+answer permits a second catalog read and one launch in a different region. Requests sharing a key
+in this process are spaced a second apart, launches at least twelve seconds apart. The catalog's
+`price_cents_per_hour` is for the whole instance. Discovery shows the [published list price](https://lambda.ai/pricing)
+and `billing: "per hour, from launch"`. That label gives the rate unit and warns that startup counts
+toward the reservation. [Lambda's billing guide](https://docs.lambda.com/on-demand-cloud/billing/)
+describes one-minute increments after the instance launches and passes health checks.
+The static price and a capacity read are estimates. Neither reserves a machine.
+
+The [launch API](https://docs.lambda.com/api/cloud) accepts one registered SSH key, cloud-init user data
+and tags. The provider keeps an Ed25519 login key and each instance's public fingerprint
+in the provider store. Use the server's sealed store for SSH across restarts. Direct library
+users must supply a persistent `secrets` store for that guarantee. A fresh host key is installed
+through [cloud-init ssh_keys](https://docs.cloud-init.io/en/latest/reference/modules.html#ssh).
+SSH verifies that key before sending the login. It connects directly to the
+[instance IP as ubuntu](https://docs.lambda.com/public-cloud/on-demand/creating-managing-instances/)
+on port 22. The server uploads the arm64 daemon for [GH200](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)
+and amd64 for the other supported types. A port URL works on the server's loopback only.
+Send the returned header to that address. The server forwards the request over SSH to the guest's
+loopback. The guest relay binds only there, even when the account firewall permits inbound traffic.
+
+Keep the janitor running. It reads every page of [GET /instances](https://docs.lambda.com/api/cloud)
+and checks the scoped run hash in the instance name and the run, epoch, deadline, agent and lease tags.
+It can list and terminate an instance even after losing the entire local store. Losing the SSH pin
+prevents connecting to the computer. Release it and start another. The janitor checks ownership again before
+requesting termination. A deadline guard shuts down work inside the instance. **Release the computer
+and confirm termination**. Shutting down inside the instance does not end Lambda billing. Only termination does.
+
 ## Agent37
 
 ```ts
@@ -2815,6 +2990,9 @@ computer.
     scroll, and `hold`;
   - on macOS, a right-button double click or drag;
   - `+` as a key, since it joins Orgo's combinations.
+- **Scrolling.** Each Windows or macOS connection accepts up to 100 scroll calls across running and queued
+  batches. Each call covers up to 50 wheel clicks. A 120-click scroll uses three calls. If a batch would exceed
+  the limit, it returns `limit` with `done: 0`. Wait for earlier input to finish or split the batch.
 - **down and up.** Orgo has no separate press and release. A `down` is held in the client, across batches as the
   protocol says. Its `up` becomes one click (the pointer did not move) or one drag (from where it went down). A batch
   that fails releases a press it holds.
@@ -3809,6 +3987,53 @@ reaching its process through `sudo`'s kept names; the data plane running command
 `sudo`; the box build's time on `base`; a VM from the snapshot at another
 size than the build VM's; metadata taking the dotted label names with room for all of them; and a name reused once its
 VM ended making a new VM.
+
+## Tensorlake
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key is the caller's to pass (serve's TENSORLAKE_API_KEY).
+const tensorlake = await providerFor("tensorlake", { apiKey });
+const made = await tensorlake.create({ image: "tensorlake/ubuntu-minimal", lifetimeMs: 600_000, network: "none" }, { requestId: "r1#3" });
+```
+
+A Tensorlake computer is a [Tensorlake](https://docs.tensorlake.ai/llms.txt) sandbox: a microVM from one of Tensorlake's
+images (`"tensorlake/ubuntu-minimal"` by default) or a sandbox image registered in the key's project, by name. It is a
+sandbox alone: Tensorlake boots only images registered in the project, never the box image by its OCI name, so there is
+no desktop and no Archil mount, and a sandbox can't dial the server. Tensorlake runs on the shared machine-host adapter
+([PROVIDERS.md](PROVIDERS.md)): `src/tensorlake.ts` is its `MachineHost`, over the Tensorlake API
+(`https://api.tensorlake.ai`, `Authorization: Bearer <key>`, [OpenAPI](https://docs.tensorlake.ai/api-reference/openapi.yaml))
+with `fetch` and the shared REST client, and over SSH with the host's `ssh2` package, as Agent37 (no SDK).
+
+| MachineHost | Tensorlake |
+| --- | --- |
+| `create` | `POST /sandboxes` with the name, the image, the size, `timeout_secs` (an idle threshold) at the backstop's span within 60 s and a day, `network.allow_internet_access` as the request reaches out, `auto_resume: false`, `wait: false` and `max_pending_secs` at create's own bound; a 409 is a sandbox of that name, `exists`. Then the sandbox is read until it runs (`terminated` first is the reason in Tensorlake's words, `no_capacity` a `limit`), and the labels are written to a file only root reads, through the sandbox proxy's `POST /api/v1/processes/run` under `sudo` |
+| `get` | `GET /sandboxes/{id}`: pending is starting, running and snapshotting are running, suspending, suspended and resume_failed are stopped (resume_failed in its `error_details` words); a 404 or `terminated` is none |
+| `list` | `GET /sandboxes`, every page by `next_cursor` within the call's one bound (each page asked for what is left of it, none after it); only sandboxes named as computers whose name may carry the labels asked, a label beyond the name's read from the labels file, which fails the listing closed, naming the sandbox, where it can't be read within the call's bound, or at all as the sandbox stands (not running, or no file yet) |
+| `delete` | `DELETE /sandboxes/{id}`, a 404 done; then the sandbox's SSH connections end |
+| `exec` | The [certificate flow](https://docs.tensorlake.ai/sandboxes/pty-sessions) uses the system OpenSSH client and logs in as `tl-user`. After `POST /api/v1/ssh/setup`, the host reads `ssh_host_public_key` from the control plane, then obtains a sandbox-specific certificate from `POST /_tensorlake/ssh/certificate`. The transport pins the reported key before opening a channel through the authenticated WebSocket. An absent or mismatched pin refuses the connection. |
+
+A sandbox has no labels, only a name unique in the project, so the name carries the adapter's name, the run's hash, the
+epoch and the deadline (`computer-<12 hex>-r<run hash>-e<epoch>-d<deadline>`, base 36, a DNS label): the janitor reads
+the deadline from the name, so a sandbox still pending, or one Tensorlake suspended, is never ended for a label it
+can't read. Every other label is in `/var/lib/agentrun-computer/labels.json`, read once and kept for the process. The
+name holds only the run's hash, so the run itself is read from that file. A sandbox whose labels file can't be read
+(suspended, or the read fails) carries the hash as `agentrun.run.hash`, and serve's janitor sweeps it by that: at once
+when its run is over, at the deadline in its name when no claim holds the run, never while one does, and never a
+sandbox whose name has no run hash. Run cleanup scopes the hash to the original server, run and start time.
+The processes API answers output as lines with their line ends dropped, so it can't carry the exec contract's bytes: it
+reads and writes the labels file alone. No `upload` (the daemon goes through exec's stdin) and no `extend` (the janitor
+moves the deadline label). `check()` takes a Tensorlake or project image by name, at most 16 vCPUs, and 1024 to 8192 MB
+a vCPU. The daemon user can't be uid 1000, `tl-user`'s.
+
+The client needs `ssh` with OpenSSH certificate and control socket support, plus a writable private temporary
+directory. It ignores local SSH configuration and agents. Each connection uses its own short-lived identity.
+The provider strips the API key from the child environment. The control socket and files are removed on close.
+
+Run the [conformance suite](src/conformance/tensorlake.ts) with `AGENTRUN_COMPUTER_LIVE_TENSORLAKE=1` and
+`COMPUTER_TENSORLAKE_API_KEY` for a dedicated test project. Use `--kind sandbox --concurrency 4` between
+the shared sweep's before and after checks. A project key used for normal operations never enables the suite.
 
 ## Northflank
 

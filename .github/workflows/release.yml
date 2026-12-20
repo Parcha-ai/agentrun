@@ -928,9 +928,16 @@ jobs:
         with:
           name: release-verified
           path: ${{ runner.temp }}/release-verified
+      # BuildKit's own image from mirror.gcr.io, by the same digest: Docker Hub refused the anonymous pull (beta.956).
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
-          driver-opts: image=docker.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          # Docker Hub images (the Dockerfile's FROM lines) through mirror.gcr.io, as BuildKit runs in its own container and
+          # does not read the daemon's mirrors: anonymous pulls from docker.io fail from the runners' shared addresses at
+          # times. The mirror serves the same content by digest, and BuildKit falls back to docker.io for an image it lacks.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
@@ -992,9 +999,10 @@ jobs:
           pattern: image-digest-*
           merge-multiple: true
           path: ${{ runner.temp }}/digests
+      # BuildKit's own image from mirror.gcr.io, by the same digest: Docker Hub refused the anonymous pull (beta.956).
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
-          driver-opts: image=docker.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
@@ -1078,13 +1086,14 @@ jobs:
       # Every pending job waits its turn: by default GitHub keeps one pending job in a group and a newer one cancels it.
       queue: max
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     environment: npm-release
     permissions:
       contents: read
       packages: write
     env:
       IMAGE: ghcr.io/parcha-ai/agentrun-box
+      DEV_IMAGE: ghcr.io/parcha-ai/agentrun-box-dev
       RELEASE_TAG: ${{ inputs.tag }}
     outputs:
       recipe: ${{ steps.recipe.outputs.hash }}
@@ -1107,9 +1116,16 @@ jobs:
           hash="$(node --input-type=module -e "import { recipeHash } from './packages/computer/box/recipe.mjs'; console.log(recipeHash())")"
           [[ "$hash" =~ ^[0-9a-f]{12}$ ]] || { echo "box/recipe.mjs printed '$hash', not a recipe hash" >&2; exit 1; }
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      # BuildKit's own image from mirror.gcr.io, by the same digest: Docker Hub refused the anonymous pull (beta.956).
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
-          driver-opts: image=docker.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          # Docker Hub images (the Dockerfile's FROM lines) through mirror.gcr.io, as BuildKit runs in its own container and
+          # does not read the daemon's mirrors: anonymous pulls from docker.io fail from the runners' shared addresses at
+          # times. The mirror serves the same content by digest, and BuildKit falls back to docker.io for an image it lacks.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
@@ -1167,6 +1183,57 @@ jobs:
           BOX_IMAGE: ${{ env.IMAGE }}:${{ steps.recipe.outputs.hash }}
           E2B_API_KEY: ${{ secrets.E2B_API_KEY }}
         run: node packages/computer/box/build-e2b.mjs --image "$BOX_IMAGE" --public
+      # The dev box image (box/dev): this box image plus a coding agent's compilers, runtimes and databases, published the
+      # same way, once per recipe, as ghcr.io/parcha-ai/agentrun-box-dev:<dev recipe hash> (box/recipe.mjs devRecipeHash,
+      # which covers the box recipe's hash) and tagged with the release, for linux/amd64. An agent whose setting names
+      # image "dev" starts from it on a provider that offers it (Archil). In this job, after the template, so the box
+      # group orders its publication too and a failed dev build leaves the box image and the template published.
+      - name: The dev recipe's hash
+        id: dev-recipe
+        run: |
+          hash="$(node --input-type=module -e "import { devRecipeHash } from './packages/computer/box/recipe.mjs'; console.log(devRecipeHash())")"
+          [[ "$hash" =~ ^[0-9a-f]{12}$ ]] || { echo "box/recipe.mjs printed '$hash', not a recipe hash" >&2; exit 1; }
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Is this dev recipe published already?
+        id: dev-published
+        env:
+          IMAGE: ${{ env.DEV_IMAGE }}
+          RECIPE: ${{ steps.dev-recipe.outputs.hash }}
+        run: |
+          if read_error="$(docker buildx imagetools inspect "$IMAGE:$RECIPE" 2>&1 >/dev/null)"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$IMAGE:$RECIPE is published already: tagging it $RELEASE_TAG"
+          elif [[ "$read_error" == *": not found"* ]]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::reading $IMAGE:$RECIPE failed, so whether it is published is unknown: $read_error" >&2
+            exit 1
+          fi
+      - if: steps.dev-published.outputs.published != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: packages/computer/box/dev
+          file: packages/computer/box/dev/Dockerfile
+          build-args: BOX_IMAGE=${{ env.IMAGE }}:${{ steps.recipe.outputs.hash }}
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: |
+            ${{ env.DEV_IMAGE }}:${{ steps.dev-recipe.outputs.hash }}
+            ${{ env.DEV_IMAGE }}:${{ inputs.tag }}
+      - if: steps.dev-published.outputs.published == 'true'
+        name: Tag the published dev recipe with the release
+        env:
+          IMAGE: ${{ env.DEV_IMAGE }}
+          RECIPE: ${{ steps.dev-recipe.outputs.hash }}
+        run: docker buildx imagetools create --tag "$IMAGE:$RELEASE_TAG" "$IMAGE:$RECIPE"
+      # Archil pulls the image with no credentials, so a private package fails here, saying so.
+      - name: The dev image is public
+        env:
+          DEV_REF: ${{ env.DEV_IMAGE }}:${{ steps.dev-recipe.outputs.hash }}
+        run: |
+          node scripts/ghcr-published.mjs "$DEV_REF" || { echo "::error::$DEV_REF can't be pulled with no credentials (GHCR's answer is the line above): the package is private. An org admin makes ${DEV_REF%:*} public once, in the package's settings, then re-runs this job" >&2; exit 1; }
 
   # The Helm chart (deploy/helm/agentrun) as oci://ghcr.io/parcha-ai/charts/agentrun, once the image it installs is tagged
   # (image-release). Packaged from Chart.yaml, which the release pull request moves (railway-template.test.mjs).

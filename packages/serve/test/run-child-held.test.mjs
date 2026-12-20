@@ -20,7 +20,7 @@ import { test } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { seal } from "../dist/sealing.js";
-import { storeOn } from "./store-helpers.mjs";
+import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { landWorkflows, promoteChecked, startAt } from "./learned-workflow-seed-support.mjs";
 /** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
@@ -94,6 +94,34 @@ function heldOf(store, { env = {}, githubApi, data = "/nonexistent-data", revisi
   const reads = { claim: { runId: "run-own", epoch: 1 }, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch, revision, claimed, ...(login ? { login } : {}), ...(back ?? {}) };
   return host.heldFor(deps, reads, cut, (line) => void lines.push(line)).held;
 }
+
+test("a held computer starts the journal worker during boot and reuses it for the first large file answer", async (t) => {
+  const { answersCutOf, heldRedactorOf } = await import("../dist/runner/redact.js");
+  const cut = heldRedactorOf(["fake-test-key"], []);
+  const { Worker } = await import("node:worker_threads");
+  // The pool unrefs each new worker synchronously, before its first post.
+  const starts = t.mock.method(Worker.prototype, "unref").mock;
+  heldOf({}, { cut });
+  assert.equal(starts.callCount(), 0);
+  const launch = { hold: { agent: false } };
+  heldOf({}, { cut, launch });
+  heldOf({}, { cut, launch });
+  assert.equal(starts.callCount(), 1, "one worker while the computers start, before any file is read");
+
+  const answers = [];
+  const target = host.journalTarget({ stage: (write) => answers.push(write.take[0].answer.value.data) }, cut, () => undefined);
+  const send = (data) => target("stage", [{ take: [{ command: 1, effect: 1, answer: { ok: true, value: { data, eof: true } } }] }]);
+  const bytes = Buffer.alloc(128 * 1024, 97);
+  const file = bytes.toString("base64");
+  await send(file);
+  bytes.write("fake-test-key", 80_000);
+  const encoded = bytes.toString("base64");
+  await send(encoded);
+  assert.ok(answers[0] === file, "the entire file arrived");
+  assert.ok(answers[1].includes("[redacted]"), "the encoded held value was cut");
+  assert.ok(answers[1] === answersCutOf(cut)(encoded), "the worker applies the same in-place cut");
+  assert.equal(starts.callCount(), 1);
+});
 
 /** A held run's deferred refusal: its model kept from running (run-launch.ts hold.refused), every word fake. */
 const REFUSAL = {
@@ -499,7 +527,7 @@ test("the settings a run's process reads are the server's shared configuration a
   assert.equal(await call("settings.get", ["sdk-run:run-own"]), "own");
   assert.equal(await call("settings.get", ["tool-settings"]), "{}");
   assert.deepEqual((await call("settings.all", [])).map(({ key }) => key), ["tool-settings", "sdk-run:run-own", "archil.agent.agent-own"]);
-  assert.ok(lines.some((line) => /asked the store for settings\.get, which a run's process may not/.test(line)), lines.join("\n"));
+  assert.ok(lines.some((line) => /asked the store for "settings\.get", which a run's process may not/.test(line)), lines.join("\n"));
 });
 
 test("a capped run's process reads what its learning work took beside it (learning-end.ts childrenBesideOf) from its runner (held keyedBeside), which reads the claim's own learning_work row and the keyed replays that row names on the server's side; the process's store port reads none of them, its own row and replays refused unread as another run's are", async (t) => {
@@ -541,7 +569,7 @@ test("a capped run's process reads what its learning work took beside it (learni
     await assert.rejects(call(method, [arg]), /of another run or agent/, `${method} ${arg}`);
   }
   assert.deepEqual(asked, [], "a refused read reached the store");
-  assert.ok(lines.some((line) => /asked the store for runs\.get, which a run's process may not/.test(line)), lines.join("\n"));
+  assert.ok(lines.some((line) => /asked the store for "runs\.get", which a run's process may not/.test(line)), lines.join("\n"));
 });
 
 test("a run's process reads no channel post: a webhook post, its own run's or another's, is refused unread", async () => {
@@ -551,7 +579,7 @@ test("a run's process reads no channel post: a webhook post, its own run's or an
   const lines = [];
   await assert.rejects(host.storeCall(store, "channels.get", ["post-1"], bound, (line) => void lines.push(line)), /may not call the store's channels\.get/);
   assert.deepEqual(asked, [], "a refused read reached the store");
-  assert.ok(lines.some((line) => /asked the store for channels\.get, which a run's process may not/.test(line)), lines.join("\n"));
+  assert.ok(lines.some((line) => /asked the store for "channels\.get", which a run's process may not/.test(line)), lines.join("\n"));
 });
 
 test("a run that runs no agent's code here stays in its runner: a learning run, an SDK backend run, a CLI capture and a native run; any other run is a process of its own", () => {
@@ -561,7 +589,7 @@ test("a run that runs no agent's code here stays in its runner: a learning run, 
   assert.equal(host.runsInRunner("pi", { native: { runtime: "claude-code", remote: { connector_id: "c-1" } } }), true, "a native run");
   assert.equal(host.runsInRunner("cli", { cli_learning: { runtime: "codex-cli", connection_id: "connection", session_id: "session", turn_id: "turn" } }), true, "a source CLI capture runs no agent code here");
   // A pane opens the agent's workspace and seals its session's handover, its runner's alone (pane-loop.ts).
-  for (const pane of ["codex", "pi", "claude", "agy"]) assert.equal(host.runsInRunner("pi", { pane }), true, `a ${pane} pane`);
+  assert.equal(host.runsInRunner("pi", { pane: "codex" }), true, "a Codex pane");
   for (const harness of ["pi", "claude-agent", "codex", "cli"]) assert.equal(host.runsInRunner(harness, {}), false, harness);
 });
 
@@ -1035,7 +1063,7 @@ test("a function handed across the channel is let go by its sender once the rece
 // A Mode 2 run's folder is its runner's Workspace on the run's disk, which its process holds by handle (held.ts archil,
 // archil-claim.ts archilWhereHeld): a write through it is a call of the run's channel, one frame. A write bigger than a
 // frame crosses in pieces the runner pulls, and the runner writes the file once, on that Workspace (runner/big-writes.ts).
-const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { runDiskKey, saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
@@ -1046,16 +1074,47 @@ const { archilWhereHeld } = await import("../dist/workspace/archil-claim.js");
 const { openRunWorkspace } = await import("../dist/workspace/run-workspace.js");
 const bigWrites = await import("../dist/runner/big-writes.js").catch(() => ({}));
 
-test("a Mode 2 run's process writes a file bigger than its channel's frame through its held Workspace: its runner pulls the pieces and writes it once, byte for byte", async (t) => {
+test("a held claim uses its regional account settings to clear a carried Archil box region when the disk has no exec", async (t) => {
+  const { store, dir } = await storeOn(t);
+  const ids = { agentId: "agent-own", revisionId: "rev-own" };
+  await agentWithRevision(store, ids.agentId, ids.revisionId);
+  await store.runs.create({ id: "run-own", ...ids });
+  const claim = await store.claim("run-own", "runner-held", { leaseMs: 30_000 });
+  const region = "gcp-us-central1", diskId = "dsk-0000000000000001";
+  await storeAgentDisk(store, ids.agentId, { diskId, region }, true);
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: diskId }] });
+  const key = "fake-held-regional-key";
+  const env = { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY_GCP_US_CENTRAL1: key };
+  const deps = {
+    store, data: dir, sealKey: KEY, env, makeArchilDisk: () => new FakeArchilDisk(), mountControl: { fetch: control.fetch },
+    computerDeps: { settings: { archilRegion: "aws-us-east-1", other: "kept" } },
+    computerForClaim: async (_launch, _store, { settings, noExec }) => ({ settings, noExec }),
+  };
+  const reads = { claim, run: ids, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
+  const side = host.heldFor(deps, reads, heldRedactor(text => text), () => {});
+  t.after(() => side.release());
+  const got = await side.held.computer({ hadComputer: async () => false });
+  assert.deepEqual(got, { settings: { other: "kept" }, noExec: region });
+});
+
+for (const regional of [false, true]) test(`a Mode 2 run's process writes a file bigger than its channel's frame through its held Workspace: its runner pulls the pieces and writes it once, byte for byte (${regional ? "regional" : "single account"})`, async (t) => {
   const { store } = await storeOn(t);
   const DISK = { diskId: "dsk-0000000000000001", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
-  await saveArchilSettings(store, DISK);
-  await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId });
+  const settings = regional ? { region: "gcp-us-central1", s3Url: "https://s3.default.example" } : DISK;
+  await saveArchilSettings(store, settings);
+  await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId, region: DISK.region }, regional);
   await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
   const disk = new FakeArchilDisk();
   const control = archilControlFetch();
-  const deps = { store, sealKey: KEY, env: {}, data: "/nonexistent-data", makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
-  const reads = { claim: { runId: "run-own", epoch: 1 }, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
+  const eastKey = "fake-held-key";
+  const env = regional ? { ARCHIL_API_KEY_AWS_US_EAST_1: eastKey } : {};
+  const deps = { store, sealKey: KEY, env, data: "/nonexistent-data", makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
+  // Opening the runner's held workspace publishes a disk pin under its live lease.
+  const ids = { agentId: "agent-own", revisionId: "rev-own" };
+  await agentWithRevision(store, ids.agentId, ids.revisionId);
+  await store.runs.create({ id: "run-own", ...ids });
+  const lease = await store.claim("run-own", "runner-held", { leaseMs: 30_000 });
+  const reads = { claim: lease, run: { ...ids, signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
   // A channel of 1 MiB frames, its runner's side as the runner wires it (runChannel, heldFor's answers as "held"), the
   // pieces a quarter of a frame.
   const FRAME = 1024 * 1024;
@@ -1068,7 +1127,17 @@ test("a Mode 2 run's process writes a file bigger than its channel's frame throu
   t.after(async () => { setHeld(undefined); child.close(); runner.close(); await side.release(); });
   // The run's process opens its folder as a Mode 2 claim's does: the Workspace its runner opened on the disk.
   setHeld(child.remote("held"));
-  const claim = await archilWhereHeld({ signal: new AbortController().signal });
+  const claim = await archilWhereHeld({ settings, signal: new AbortController().signal });
+  const held = await side.held.archil();
+  assert.deepEqual(await store.settings.get(runDiskKey(lease.runId)), { diskId: DISK.diskId, ...(regional ? { region: DISK.region } : {}) });
+  assert.deepEqual(Object.keys(held), [...(regional ? ["region"] : []), "workspace", "pieces", "revoke", "inherit", "release"]);
+  assert.equal(claim.region, DISK.region, "the child can decide whether the claimed disk has exec");
+  if (!regional) {
+    const bare = await archilWhereHeld({ signal: new AbortController().signal });
+    assert.throws(() => bare.region, /region is its runner/);
+  }
+  assert.equal(claim.providerKey, undefined);
+  assert.equal(held.providerKey, undefined, "the runner keeps the account key");
   const ws = (await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: "agent-own", runId: "run-own", archil: claim, log: () => {} })).workspace;
   const bytes = randomBytes(3 * FRAME + 123);
   await ws.write("media/big.bin", bytes);

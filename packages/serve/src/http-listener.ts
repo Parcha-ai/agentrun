@@ -4,7 +4,7 @@ import { ATTACH_PATH } from "@parcha/agentrun-computer";
 import { attachRoute } from "./agent-attach.js";
 import { answerOf, clientGone, logged } from "./agents.js";
 import { apiOnlyRefusal, servedApiOnly, servedScoped } from "./api-only.js";
-import { CODEX_TUI_FLAG } from "./attach-clis.js";
+import { CODEX_CLI, CODEX_TUI_FLAG } from "./attach-clis.js";
 import type { LiveFamily } from "./browser-live.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { ApiError } from "./errors.js";
@@ -21,12 +21,12 @@ import { requestHeaderRefusal } from "./request-headers.js";
 import type { requestReporting } from "./request-reporting.js";
 import type { attachUpgradeRoutes } from "./routes/attach.js";
 import type { liveViewRoutes } from "./routes/live-view.js";
-import { asCaller } from "./run-caller.js";
+import { asCaller, CALLER_HEADER } from "./run-caller.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { SHARE_HOST_ROUTES } from "./share-host.js";
 import { answerSkill } from "./skill-route.js";
 import { ID } from "./validate.js";
-import { inWorkspace, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_TOKENS_ENV } from "./workspace-scope.js";
+import { ACCOUNT_HEADER, ACCOUNT_NAME, inWorkspace, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_TOKENS_ENV } from "./workspace-scope.js";
 
 type PathHandler = (req: IncomingMessage, res: ServerResponse, path: string) => Promise<void>;
 
@@ -37,6 +37,7 @@ interface ListenerDeps extends ReturnType<typeof requestReporting>, ReturnType<t
   readonly shareHost: boolean | undefined;
   readonly servesMcp: boolean;
   readonly hasLaunchHook: boolean;
+  readonly hasEmbeddedGrant: boolean;
   readonly fixedOperations: ReadonlyMap<string, string>;
   readonly upgrades: Pick<ReturnType<typeof attachUpgradeRoutes>, "paneUpgrade" | "machineUpgrade">;
   readonly fileContent: PathHandler;
@@ -103,6 +104,15 @@ export function httpListener(deps: ListenerDeps) {
     // A request's workspace (workspace-scope.ts): taken on an API-only server alone, from a request a server token opened,
     // and then served only for WORKSPACE_ROUTES, under the workspace for its every lookup, list and write.
     const named = req.headers[WORKSPACE_HEADER];
+    // The workspace's account (workspace-scope.ts ACCOUNT_NAME): taken as the workspace is, and only beside it. It scopes
+    // nothing and no answer carries it back.
+    const account = req.headers[ACCOUNT_HEADER];
+    if (account !== undefined) {
+      if (!deps.apiOnly) return fail(new ApiError("bad_request", `The ${ACCOUNT_NAME} header is taken only by an API-only server (${API_ONLY_ENV}=1): send the request without it.`));
+      if (named === undefined) return fail(new ApiError("bad_request", `The ${ACCOUNT_NAME} header is taken only beside the ${WORKSPACE_NAME} header: send the workspace too, or neither.`));
+      if (typeof account !== "string" || !WORKSPACE.test(account)) return fail(new ApiError("bad_request", `The ${ACCOUNT_NAME} header is 1 to 128 letters, digits, ':', '.', '_' or '-', sent once.`));
+      if (!serverTokenOrLog(req, raw)) return fail(new ApiError("bad_request", `The ${ACCOUNT_NAME} header is taken only on a request a server token (AGENTRUN_TOKENS) opens.`));
+    }
     if (named !== undefined) {
       if (!deps.apiOnly) return fail(new ApiError("bad_request", `The ${WORKSPACE_NAME} header is taken only by an API-only server (${API_ONLY_ENV}=1): send the request without it.`));
       if (typeof named !== "string" || !WORKSPACE.test(named)) return fail(new ApiError("bad_request", `The ${WORKSPACE_NAME} header is 1 to 128 letters, digits, ':', '.', '_' or '-', sent once.`));
@@ -116,8 +126,9 @@ export function httpListener(deps: ListenerDeps) {
       // body (JSON, an event stream, a file's bytes): set before the route writes a byte, so a proxy in front can check
       // that the server it reached kept the request in the workspace it sent, not one that ignores the header.
       res.setHeader(WORKSPACE_NAME, named);
-      if (preRouteOf(raw) === "fileContent") return void inWorkspace(named, () => fileContent(req, res, raw)).catch(fail);
-      return void inWorkspace(named, () => route(req, res, url, raw.slice(3))).catch(fail);
+      const scoped = account as string | undefined;
+      if (preRouteOf(raw) === "fileContent") return void inWorkspace(named, () => fileContent(req, res, raw), scoped).catch(fail);
+      return void inWorkspace(named, () => route(req, res, url, raw.slice(3)), scoped).catch(fail);
     }
     if (workspaceRequired(req)) return fail(new ApiError("forbidden", `This token's every request carries the ${WORKSPACE_NAME} header (${WORKSPACE_TOKENS_ENV}): send it.`));
     // The share host (share-host.ts): /r/ alone, before the page, the owner's routes, the MCP endpoint, the token-less
@@ -159,19 +170,30 @@ export function httpListener(deps: ListenerDeps) {
     socket.on("error", () => socket.destroy());
     const raw = rawPathOf(req);
     const viewing = LIVE_PATH.exec(raw);
-    const deny = (status: string) => void socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    // A refusal with a `code` says it in a JSON error body, as an API refusal does (message-check.ts PANE_UNCHECKED).
+    const deny = (status: string, code?: string) => {
+      const body = code === undefined ? "" : JSON.stringify({ error: { code, message: `The attach was refused: ${code}.` } });
+      void socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${code === undefined ? "" : "Content-Type: application/json\r\n"}Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    };
     // On loopback, the Host check every route gets (host-check.ts), first: a page that rebound a name of its own to this
     // address sends its own name as Origin too, which the Origin check below would take, so its Host is what gives it
     // away. Its name alone, on any port, as the HTTP routes check it.
     if (refusesHost(req, deps.names)) return deny("403 Forbidden");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (deps.shareHost) return deny("404 Not Found");
-    // EXPERIMENTAL (agent-attach.ts): the owner's own TUI (Codex's; pi's, `agentrun pi`; a Claude Code pane's terminal,
-    // `agentrun claude`) attaching to a pane's live session (a launch's pane), on the server's token: the run's runner
-    // handed the session over in the store, its token sealed. The socket ends with the session's claim.
+    // The owner attaches to a live Codex session. The runner hands it over in the store, its token sealed.
+    // The socket ends with the session's claim.
+    // Codex's attach is a Codex-harness run's own session too (runner/codex-run-front.ts), which needs no experiment: its
+    // route is always there, and a run that takes no client is answered 404 by it.
     const agentAttach = attachRoute(raw);
-    if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
+    if (agentAttach && (process.env[CODEX_TUI_FLAG] === "1" || agentAttach[2] === CODEX_CLI)) {
       return upgrades.paneUpgrade(req, socket, head, raw, agentAttach, deny);
+    }
+    // The attach handler checks the pairing against the API server's reservations.
+    if (raw === "/v2/embedded-device/attach") {
+      if (!deps.apiOnly || !deps.hasEmbeddedGrant) return deny("404 Not Found");
+      if (req.headers[WORKSPACE_HEADER] !== undefined || req.headers[CALLER_HEADER] !== undefined) return deny("403 Forbidden");
+      return upgrades.machineUpgrade(req, socket, head, raw, "embedded");
     }
     // API-only: paired computers are the console's (Settings), and refused with it, whose tokens the attach socket takes as
     // unknown there (machinesOnly). A run's hosted machine that dials still reaches it, and a run's computer live view takes

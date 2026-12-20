@@ -41,6 +41,10 @@ ERROR_MESSAGES = {
     "credential_origin_mismatch": "The credential file belongs to a different API origin.",
     "authentication_failed": "Authentication failed. Supply a fresh credential for this destination.",
     "permission_denied": "The credential cannot manage this workspace or connector.",
+    "scope_denied": "The credential lacks the required API scope. Sign in again or supply an API key with the needed scope.",
+    "workspace_denied": "This account or credential does not have access to the selected workspace. Check the signed-in account and --workspace-id.",
+    "role_denied": "Your team role in this workspace does not permit managing connectors. Ask a workspace admin for a member, builder, or admin role.",
+    "request_blocked": "The request was blocked before it reached AgentRun (HTTP 403), likely by a proxy or network filter. Check your network, VPN, or proxy settings and retry.",
     "service_unavailable": "The destination is unavailable. Retry later; pending metadata is retained.",
     "redirect_refused": "The destination redirected the request. Verify the API origin; credentials were not forwarded.",
     "not_connected": "Connect and explicitly select sources before starting observation.",
@@ -65,17 +69,43 @@ ERROR_MESSAGES = {
     "device_authorization_denied": "Device sign-in was denied. Run the command again and approve the displayed code to continue.",
     "device_authorization_expired": "The device sign-in code expired. Run the command again to obtain a new code.",
     "device_authorization_cancelled": "Device sign-in was cancelled. Run the command again when you are ready to approve a new code.",
+    "device_origin_untrusted": "Device sign-in sends its key only to the hosted AgentRun API. For a self-hosted destination you trust, add --device-auth-self-hosted; the approved key is sent to --origin.",
     "device_authorization_unavailable": "Device sign-in is unavailable for this destination. Ask its administrator to configure Descope device authorization, or use --credential-file.",
 }
 
 
+API_PERMISSION_CODES = frozenset({"scope_denied", "workspace_denied", "role_denied"})
+
+
 def safe_error(error):
     code = str(error) if isinstance(error, ValueError) and str(error) in ERROR_MESSAGES else "request_failed"
+    required_scope = None
     if isinstance(error, APIError):
-        code = ("authentication_failed" if error.status == 401 else "permission_denied" if error.status == 403 else
-                "redirect_refused" if 300 <= error.status < 400 else
-                "service_unavailable" if error.status == 429 or error.status >= 500 else "request_failed")
-    return {"error": code, "message": ERROR_MESSAGES[code]}
+        if error.status == 401:
+            code = "authentication_failed"
+        elif error.status == 403:
+            if error.is_api_permission_denial():
+                api_code, scope = error.permission_denial_detail()
+                code = api_code if api_code in API_PERMISSION_CODES else "permission_denied"
+                if code == "scope_denied":
+                    required_scope = scope
+            else:
+                code = "request_blocked"
+        elif 300 <= error.status < 400:
+            code = "redirect_refused"
+        elif error.status == 429 or error.status >= 500:
+            code = "service_unavailable"
+        else:
+            code = "request_failed"
+    message = ERROR_MESSAGES[code]
+    if code == "scope_denied" and required_scope:
+        message = f"The credential lacks the required API scope ({required_scope}). Sign in again or supply an API key with {required_scope}."
+    payload = {"error": code, "message": message}
+    if required_scope:
+        payload["required_scope"] = required_scope
+    if isinstance(error, APIError) and code == "request_blocked":
+        payload["http_status"] = error.status
+    return payload
 
 
 def capture_enrollment_environment(args):
@@ -90,7 +120,7 @@ def capture_enrollment_environment(args):
 def enrollment_credential(args, api_origin):
     capture_enrollment_environment(args)
     if args.device_auth:
-        return device_authenticate(api_origin)
+        return device_authenticate(api_origin, self_hosted=args.device_auth_self_hosted)
     if args.credential_file:
         return read_credential(args.credential_file, api_origin)
     if args.credential_env:
@@ -236,7 +266,7 @@ def _connect(args, state):
             print("Plain selection mode: interactive navigation requires a capable terminal on stdin and stdout.")
             for index, candidate in enumerate(candidates, 1):
                 print(f"{index}. {candidate.label} ({candidate.harness}) — {candidate.project_label}; project:{candidate.project_id}")
-            print("Numbers select only existing sessions. project:ID or harness:claude / harness:codex also include future matching sessions.")
+            print(f"Numbers select only existing sessions. project:ID or harness:NAME ({', '.join(ALL_HARNESSES)}) also include future matching sessions.")
             choice = input("Select comma-separated sessions/subscriptions, or none to cancel: ").strip()
             if not choice or choice.lower() in {"none", "cancel"}:
                 return {"status": "cancelled"}
@@ -292,11 +322,17 @@ def _connect(args, state):
             print("Remote replies and new turns run on this machine with nobody watching, and their tools run unattended. " +
                   ("They run with your own CLI permission settings (--remote-tools own-config), so whatever those allow runs without asking."
                    if remote_tools == "own-config" else
-                   "They run read-only, with no MCP server: Claude in plan mode with only its file-reading tools, Codex in its "
-                   "read-only sandbox without web search, pi and Copilot with only their file-reading tools, Goose with no tools. "
-                   "Remote turns on "
-                   "opencode, Cursor and Antigravity are refused. Connect with --remote-tools own-config to run them with your own "
-                   "CLI permission settings instead."))
+                   "They run read-only with no writes and no MCP servers: Claude in restricted safe mode with empty setting "
+                   "sources, no hooks or plugins, and file tools kept inside the project directory; Codex in its read-only, "
+                   "network-disabled sandbox without web search, apps, or MCP servers (sandboxed read-only shell commands "
+                   "remain available); pi with only its file-reading tools and no extensions; Copilot with only its "
+                   "file-reading tools, no plugins, no child processes, no MCP servers, and no hooks; Goose in chat mode "
+                   "with --no-profile and no tools. Turns fail closed when an installed CLI lacks required isolation flags "
+                   "or configured Copilot hooks cannot be turned off. Remote turns on opencode, Cursor, and Antigravity are "
+                   "refused. Read-only mode does not stop a model from reading files accessible to the harness (including "
+                   "user-readable files outside the project on Codex, pi, and Copilot) or returning text derived from them "
+                   "in its reply; output redaction catches recognized secret shapes but not encoded or paraphrased content. "
+                   "Connect with --remote-tools own-config to run them with your own CLI permission settings instead."))
         if share_details and allow_remote_commands:
             prompt = "Confirm workspace, session content sharing, and remote command execution?"
         elif allow_remote_commands:
@@ -431,11 +467,13 @@ def main(argv=None):
     credentials.add_argument("--credential-env", help="Environment variable name containing an enrollment API key")
     credentials.add_argument("--credential-file", help="Private origin-bound API key file for connect/disconnect")
     credentials.add_argument("--device-auth", action="store_true", help="Sign in on another device for connect/disconnect")
+    parser.add_argument("--device-auth-self-hosted", action="store_true",
+                        help="Allow --device-auth for a self-hosted --origin; the approved key is sent to that origin")
     parser.add_argument("--telemetry", action="store_true", help="Configure native OTLP collection for explicit future harness subscriptions")
     parser.add_argument("--share-session-details", action="store_true", help="Share selected sessions' conversation text, tool arguments and results with this workspace")
     parser.add_argument("--allow-remote-commands", action="store_true", help="Allow this workspace to run interactive replies, new turns, and setup capture on selected harnesses")
     parser.add_argument("--remote-tools", choices=["read-only", "own-config"], default="read-only",
-                        help="How remote replies and new turns run their tools, unattended: read-only (the default: no MCP server; Claude plan mode, pi and Copilot with only their file-reading tools, Codex read-only sandbox without web search, Goose with no tools; opencode, Cursor and Antigravity refused) or own-config (your own CLI permission settings, on every harness)")
+                        help="How remote replies and new turns run their tools, unattended: read-only (the default: no writes and no MCP servers; Claude in restricted safe mode with no hooks and file tools inside the project directory, Codex read-only network-disabled sandbox without web search or apps, pi with only its file-reading tools and no extensions, Copilot with only its file-reading tools, no plugins, no child processes, and no hooks, Goose chat mode with --no-profile; fails closed on unsupported CLI versions; opencode, Cursor and Antigravity refused; readable files can still be read and returned in replies on harnesses without path confinement) or own-config (your own CLI permission settings, on every harness)")
     parser.add_argument("--target", choices=["auto", "existing-sessions", "deployment"], default="auto", help="Setup recommendation target")
     parser.add_argument("--hook-endpoint", default="http://127.0.0.1:4318/v1/logs", help="Loopback Collector endpoint for the Claude lifecycle hook")
     parser.add_argument("--select", action="append", default=[])

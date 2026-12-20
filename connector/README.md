@@ -64,9 +64,10 @@ For existing local sessions, use `agentrun-connector discover`, then ordinary `a
 projects or harness subscriptions you want. This polling mode runs the existing observer daemon. OTLP mode uses
 the externally supervised Collector instead; `daemon stop` does not stop that Collector.
 
-Receivers advertise token support per harness. `agentrun connect` automatically reads reported Codex and
-Claude Code usage for the approved sessions, projects or harnesses, including native sessions that finish between
-polls. This works with ordinary local session recording. It requires no Collector, hooks or harness restart.
+Receivers advertise token support per harness. `agentrun connect` automatically reads reported usage for the
+approved coding-agent sessions, projects or harnesses (Claude Code, Codex, pi, OpenCode, Goose, Grok Build (Cursor), Antigravity,
+and Copilot), including native sessions that finish between polls. This works with ordinary local session recording.
+It requires no Collector, hooks or harness restart.
 
 Accounting starts at pairing. Existing Codex cumulative counters establish a baseline. Claude Code can repeat
 an API request on several content blocks, and only increases to that request's counters contribute. Input totals
@@ -86,12 +87,25 @@ ID suffix. An idle session's renamed title is refreshed without waiting for its 
 continue receiving the original activity metadata, without these additional fields.
 
 To share conversations with the workspace, run `agentrun connect --share-session-details` and select the
-Codex or Claude Code sessions, projects, or harnesses to share. On a compatible destination, the polling
+coding-agent sessions, projects, or harnesses to share. On a compatible destination, the polling
 connector sends retained user and assistant text plus tool calls, arguments and results for those selections.
 A project or harness selection also covers future matching sessions. Long entries are marked as truncated.
 The connector redacts recognized credential values and patterns; other sensitive content in messages and
 tool output can be visible to workspace members. Reconnect with the desired selections and omit the flag
 to end future transcript sharing. Previously delivered entries follow the destination's retention policy.
+
+To allow a workspace to run remote replies, new turns, and setup capture on selected harnesses, opt in with
+`agentrun connect --allow-remote-commands`. By default (`--remote-tools read-only`), remote turns run with
+no writes and no user or project MCP servers:
+
+- **Claude Code:** `--restricted --safe-mode --setting-sources ""` with `--permission-mode plan`, only its file-reading tools enabled (write, shell, and web tools disabled), and `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`. No user, project, or local settings, hooks, or plugins load, and file tools stay inside the session's project directory.
+- **Codex:** read-only, network-disabled sandbox (`sandbox_mode="read-only"`) with web search, apps, and every server returned by `codex mcp list --json` disabled. Sandboxed read-only shell commands remain available to Codex.
+- **pi:** `--tools read,grep,find,ls --no-extensions`.
+- **Copilot:** `--available-tools=view,grep,glob`, explicit tool denies (`shell`, `write`, `memory`, `url`), `--disable-builtin-mcps`, `--disallow-temp-dir`, `--disable-mcp-server=<name>` for every user, workspace, or plugin server listed by `copilot mcp list --json` and workspace MCP configs, plus `COPILOT_ALLOW_ALL=false`, `COPILOT_ALLOW_PROCESS_SPAWN=false`, `COPILOT_PLUGIN_DIR_ONLY=true`, `COPILOT_DISABLE_RESUME_AUTO_CD=true`, `COPILOT_ASSISTED_APPROVAL=false`, and `GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS=false`. Turns refuse to start if any user or repository hook is configured or unreadable.
+- **Goose:** `GOOSE_MODE=chat` with `--no-profile` so default profile extensions do not load.
+- **opencode, Cursor, and Antigravity:** refused in read-only mode.
+
+Read-only turns fail closed if an installed CLI lacks a required isolation flag or environment control, if MCP listing fails, or if configured Copilot hooks cannot be disabled. Read-only mode prevents unattended writes and MCP tool calls (and disables hooks and profile extensions on Claude Code, Copilot, and Goose), but it does **not** prevent the model from reading files accessible to the harness (including user-readable files outside the session's project directory on Codex, pi, and Copilot) or returning text derived from readable files in its reply. Output redaction catches recognized secret patterns and environment values, not encoded, split, or paraphrased content. Reconnect with `--remote-tools own-config` only if you want remote turns to run under your full local CLI permission settings.
 
 Receivers advertising `cli_learning.session_association: true` can also show learning status beside an
 observed session. The source checks the exact project (or an enclosing project) and runtime against existing

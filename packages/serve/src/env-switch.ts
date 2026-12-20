@@ -9,6 +9,21 @@ export const RUN_KEYS_ENV = "AGENTRUN_RUN_KEYS";
 export const SHARE_HOST_ENV = "AGENTRUN_SHARE_HOST";
 /** Jev off for the web tools (web-run.ts jevWebOf): web_search's results go unranked, whatever key the server holds. */
 export const WEB_JEV_OFF_ENV = "AGENTRUN_WEB_JEV_OFF";
+
+const warned = new Set<string>();
+function resultModeFrom(value: string | undefined, name: "AGENTRUN_RESULT_GUARD" | "AGENTRUN_WEB_RESULT_GUARD"): "off" | "shadow" | "gate" {
+  const mode = value?.trim() || "shadow";
+  if (mode === "off" || mode === "shadow" || mode === "gate") return mode;
+  if (!warned.has(name)) {
+    warned.add(name);
+    process.stderr.write(`at=${new Date().toISOString()} event=result_guard_setting level=warn setting=${name} mode=shadow reason=invalid meaning="${MEANS[name]}"\n`);
+  }
+  return "shadow";
+}
+
+export const resultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_RESULT_GUARD, "AGENTRUN_RESULT_GUARD");
+export const webResultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_WEB_RESULT_GUARD, "AGENTRUN_WEB_RESULT_GUARD");
+
 /** Operator policy for fetched pages and browser reads, shared across all runs on this runner. */
 export function pageGuardFrom(env: NodeJS.ProcessEnv) {
   const mode = env.AGENTRUN_PAGE_GUARD?.trim() || "shadow";
@@ -26,7 +41,7 @@ export const NO_COST_WORDS_ENV = "AGENTRUN_NO_COST_WORDS";
 export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS";
 
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
-const MEANS = {
+const SWITCHES = {
   AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
   AGENTRUN_LIVE_USAGE_V1: ["allow live usage when ready"],
   AGENTRUN_TURN_BUDGET_V1: ["allow turn budgets when ready"],
@@ -38,10 +53,16 @@ const MEANS = {
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
 
+const MEANS = {
+  ...SWITCHES,
+  AGENTRUN_RESULT_GUARD: "MCP result moderation",
+  AGENTRUN_WEB_RESULT_GUARD: "host result moderation for web fetches and browser reads, independent of page checks",
+} as const;
+
 /** Whether `env` turns setting `name` on: `1` or `true` on; unset, empty, `0` or `false` off. Any other value is refused
  *  in words that say what each means (a TypeError), so a typo never leaves the console open on a server meant to be
  *  API-only. */
-export function switchFrom(name: keyof typeof MEANS, env: NodeJS.ProcessEnv = process.env): boolean {
+export function switchFrom(name: keyof typeof SWITCHES, env: NodeJS.ProcessEnv = process.env): boolean {
   const given = env[name]?.trim().toLowerCase() ?? "";
   if (given === "1" || given === "true") return true;
   if (given === "" || given === "0" || given === "false") return false;

@@ -9,7 +9,7 @@
 // the setting.
 import { BACKGROUND_EXECUTORS, NEEDS_A_COMPUTER, NO_SHELL } from "./background.js";
 import { boundedBash } from "./bash.js";
-import { COMPUTER_TOOLS, computerExecutors, computerToolDefs, computerToolsFor } from "./computer.js";
+import { COMPUTER_TOOLS, computerExecutors, computerToolDefs, computerToolsFor, type WasmOffer, WASM_RUN_TOOL } from "./computer.js";
 import { CAPABILITY_KINDS, hostToolDefs, type ShellPlace, type ToolDef } from "./defs.js";
 import { answerOf, type CapabilityKind, type Executor, type HostExecutors, needsKindWords, type ToolAnswer, type ToolCall } from "./hands.js";
 import { BACKGROUND_TOOLS } from "./limits.js";
@@ -37,10 +37,10 @@ const grep: Executor = (args, call) => answerOf(call, async () => {
   return { text };
 });
 
-/** The registry of a run's host tools, by where its shell is, and its computer's kind (`kinds`: none, or the desktop or
- *  the phone it is) with its groups (`groups`, its hello's: which of the computer's tools it offers), with the host's
+/** The registry of a run's host tools, by where its shell is, and its computer's kind (`kinds`: none, or a desktop,
+ *  a phone or an embedded device) with its groups (`groups`, its hello's: which of the computer's tools it offers), with the host's
  *  executors. */
-export function createRegistry(options: { maxExecS: number; shell: ShellPlace; grep?: boolean; kinds?: readonly CapabilityKind[]; groups?: readonly string[]; executors: HostExecutors }): Registry {
+export function createRegistry(options: { maxExecS: number; shell: ShellPlace; grep?: boolean; kinds?: readonly CapabilityKind[]; groups?: readonly string[]; wasm?: WasmOffer; executors: HostExecutors }): Registry {
   const { shell, executors } = options;
   const kind = CAPABILITY_KINDS.find((each) => options.kinds?.includes(each));
   const own = hostToolDefs(options);
@@ -59,9 +59,9 @@ export function createRegistry(options: { maxExecS: number; shell: ShellPlace; g
   const defs = [...own];
   if (kind) {
     const groups = options.groups ?? [];
-    const offered = computerToolsFor(groups);
+    const offered = kind === "embedded" ? (groups.includes("wasm") ? [WASM_RUN_TOOL] : []) : computerToolsFor(groups);
     const kernel = computerExecutors(kind);
-    for (const def of computerToolDefs(kind, groups)) {
+    for (const def of computerToolDefs(kind, groups, options.wasm)) {
       if (!offered.includes(def.name)) continue;
       runs.set(def.name, kernel[def.name]!);
       defs.push(def);
@@ -80,6 +80,7 @@ export function createRegistry(options: { maxExecS: number; shell: ShellPlace; g
         }
         // No shell at all: bash is not listed, and a call of it anyway says how to get one.
         if (shell === "none" && name === "bash") throw new Error(NO_SHELL);
+        if (name === WASM_RUN_TOOL) throw new Error(needsKindWords(name, "embedded"));
         if ((COMPUTER_TOOLS as readonly string[]).includes(name)) {
           if (kind) throw new Error(`${name} is not offered by this ${kind} computer: it offers ${(options.groups ?? []).join(", ") || "no groups"}`);
           throw new Error(`${needsKindWords(name, "desktop")} A phone computer has it too.`);

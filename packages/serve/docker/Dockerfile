@@ -360,6 +360,20 @@ RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu ;; arm64) t=aarch64-linux-gn
       libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a \
       -lm -pthread -o /opt/ffmpeg/bin/agentrun-audio-samples \
  && /usr/bin/test -s /opt/ffmpeg/bin/agentrun-audio-samples
+# A native build also checks the process limits and syscall allowlist at
+# the first input read. The instrumented executable stays in this stage.
+COPY packages/serve/docker/audio-samples-limits.c /tmp/audio/
+RUN if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
+      cd /tmp/audio && gcc -std=c17 -O2 -static -I. audio-samples.c audio-samples-limits.c \
+        -Wl,--wrap=setrlimit,--wrap=alarm,--wrap=av_max_alloc,--wrap=fread \
+        libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a \
+        -lm -pthread -o limits || exit 1; \
+      rc=0; ./limits </dev/null || rc=$?; test "$rc" = 73 || exit 1; \
+      if [ "$TARGETARCH" = amd64 ]; then \
+        rc=0; CHECK_COMPAT_ARCH=1 ./limits </dev/null || rc=$?; \
+        test "$rc" = 159; \
+      fi; \
+    fi
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 COPY --from=node /opt/node/ /usr/local/
@@ -390,10 +404,10 @@ RUN s=0 && while [ "$s" -lt 256 ]; do \
 # The build then checks that the libatomic Node loads is that package's file (dpkg -S on ldd's path), not another copy.
 # /data is the server's, and a run's process (another uid) crosses it to its own folders without listing it (0711).
 RUN apt-get update -qq \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin libatomic1 >/dev/null \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin libatomic1 openssh-client >/dev/null \
  && rm -rf /var/lib/apt/lists/* \
  && a="$(readlink -f "$(ldd /usr/local/bin/node | awk '/libatomic/{print $3}')")" \
- && dpkg -S "$a" | grep -q '^libatomic1:' && node --version >/dev/null \
+ && dpkg -S "$a" | grep -q '^libatomic1:' && node --version >/dev/null && ssh -V \
  && install -d -o node -g node -m 0711 /data
 RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40 \
  || { echo "git $v is older than 2.40" >&2; exit 1; }

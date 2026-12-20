@@ -80,7 +80,7 @@ import {
 	VOLUME_NAME,
 } from "../provider.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "../protocol.js";
-import { type ComputerError, failAs, failFor, ok, type Result } from "../result.js";
+import { type ComputerError, failAs, failFor, ok, type Result, specRefused } from "../result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "../screen-watch.js";
 import { countTested } from "../test-connection.js";
 import { waitUntil } from "../wait.js";
@@ -489,10 +489,13 @@ function specUserOf(value: unknown): string | undefined {
 	return uid <= MAX_ID && gid <= MAX_ID ? `${uid}:${gid}` : undefined;
 }
 
-/** The GPUs a machine's GPU_LABEL records (type:count), as a spec's gpu field; none where it records none. */
-function gpuOf(written: string | undefined): { gpu?: { type: string; count: number } } {
-	const at = written?.lastIndexOf(":") ?? -1;
-	if (written === undefined || at < 1) return {};
+/** Keep the GPU as requested, even when the vendor names a more specific model.
+ * A machine without the create label can still report its assigned resources. */
+function gpuOf(machine: Machine): Pick<ComputerSpec, "gpu"> {
+	const written = machine.labels[GPU_LABEL];
+	if (written === undefined) return machine.resources?.gpu ? { gpu: machine.resources.gpu } : {};
+	const at = written.lastIndexOf(":");
+	if (at < 1) return {};
 	const count = Number(written.slice(at + 1));
 	return isWhole(count) ? { gpu: { type: written.slice(0, at), count } } : {};
 }
@@ -946,7 +949,8 @@ export class HostedProvider implements ComputerProvider {
 		}
 		const refusals = this.check(spec);
 		return this.#requests.create(spec, context, {
-			refuse: (code, message) => this.#fail(code, message),
+			// A refusal of check's is of the spec itself (ComputerError.spec): no try on a new machine answers otherwise.
+			refuse: (code, message) => (code === "refused" ? specRefused(this.#fail(code, message)) : this.#fail(code, message)),
 			...(refusals.length > 0 ? { refused: refusals.map(({ field, message }) => `${field}: ${message}`).join("; ") } : {}),
 			// The checks #again makes of a computer listed already, made here of the spec in flight: what it gives is shared
 			// only with a create that asks the same.
@@ -955,7 +959,7 @@ export class HostedProvider implements ComputerProvider {
 				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
 				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
 				try {
-					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
+					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark, context.choice, context.onProgress) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
 				} finally {
 					this.#takeOvers.delete(name);
 				}
@@ -1022,7 +1026,7 @@ export class HostedProvider implements ComputerProvider {
 	 * On a host whose names are unique (HostFacts.uniqueNames) the first try lists nothing: the vendor's refusal of a
 	 * name it holds is the check, and this runs again with taken, which lists.
 	 */
-	async #createOnce(spec: ComputerSpec, name: string, signal?: AbortSignal, taken?: Result<never>, mark?: CreateMark): Promise<Result<CreatedComputer>> {
+	async #createOnce(spec: ComputerSpec, name: string, signal?: AbortSignal, taken?: Result<never>, mark?: CreateMark, choice?: CreateContext["choice"], onProgress?: CreateContext["onProgress"]): Promise<Result<CreatedComputer>> {
 		const unique = this.host.facts.uniqueNames === true;
 		let at = performance.now();
 		if (unique && taken === undefined) {
@@ -1047,7 +1051,7 @@ export class HostedProvider implements ComputerProvider {
 			if (found.length === 1) return this.#again(spec, name, found[0] as Machine, signal);
 			if (taken) return taken;
 		}
-		const launched = await this.#launch(spec, name, signal, mark);
+		const launched = await this.#launch(spec, name, signal, mark, choice, onProgress);
 		if (!launched.ok) return launched.error.code === "exists" ? this.#createOnce(spec, name, signal, launched, mark) : launched;
 		const { ref, made } = launched.value;
 		if (this.#beside(spec)) return this.#createBeside(spec, name, ref, made, signal, mark);
@@ -1340,7 +1344,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** Everything create does up to the vendor's answer: the daemon read, the machine made, by its request. */
-	async #launch(spec: ComputerSpec, name: string, signal?: AbortSignal, mark?: CreateMark): Promise<Result<{ ref: ComputerRef; made: Made }>> {
+	async #launch(spec: ComputerSpec, name: string, signal?: AbortSignal, mark?: CreateMark, choice?: CreateContext["choice"], onProgress?: CreateContext["onProgress"]): Promise<Result<{ ref: ComputerRef; made: Made }>> {
 		const at = performance.now();
 		let read: DaemonRead;
 		try {
@@ -1364,7 +1368,7 @@ export class HostedProvider implements ComputerProvider {
 			labels = required;
 			stored = this.#stored(labels, name);
 		}
-		if ("problem" in stored) return this.#fail("refused", `labels: ${stored.problem}`);
+		if ("problem" in stored) return specRefused(this.#fail("refused", `labels: ${stored.problem}`));
 		const archil = spec.mount?.kind === "archil";
 		const user = this.#userOf(spec);
 		// A desktop whose host runs a window manager has computerd start it (init --window-manager).
@@ -1401,6 +1405,7 @@ export class HostedProvider implements ComputerProvider {
 		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
 		const request: MachineRequest = {
+			...(choice ? { choice } : {}),
 			name,
 			image: image ?? spec.image,
 			labels: stored.labels,
@@ -1424,9 +1429,13 @@ export class HostedProvider implements ComputerProvider {
 		const sent = performance.now();
 		// Never signalled, only raced: an aborted call could leave a machine made whose id never came back. One that lands
 		// after this gave up is deleted by its id; one that fails after it, by its name where it may have made one.
-		const created = await hostCall(this.host, `${this.#label}'s create`, (ctx) => this.host.create(request, { timeoutMs: ctx.timeoutMs }), createMs, signal, (made) =>
+		// Only the caller still waiting for the create owns its progress. Keep the late cleanup independent.
+		let progress = onProgress;
+		const report = (words: string) => { if (!signal?.aborted) progress?.(words); };
+		const created = await hostCall(this.host, `${this.#label}'s create`, (ctx) => this.host.create(request, { timeoutMs: ctx.timeoutMs, ...(onProgress ? { onProgress: report } : {}) }), createMs, signal, (made) =>
 			made.ok ? this.#kill(made.value.id) : mayHaveMade(made.error.code) ? this.#deleteNamed(name, nameAsk(this.host, spec)) : undefined,
 		);
+		progress = undefined;
 		marked(mark, "create", sent);
 		if (!created.ok) {
 			// A machine of this create's that lands after this never dials: its token goes with the create.
@@ -1441,7 +1450,7 @@ export class HostedProvider implements ComputerProvider {
 			if (!mayHaveMade(code)) return created;
 			this.#end(name);
 			const swept = await this.#deleteNamed(name, nameAsk(this.host, spec));
-			return this.#failAs(created.error, `${this.#label} did not create the machine: ${message}${swept}`);
+			return this.#failAs({ ...created.error, ...(swept.left ? { left: true as const } : {}) }, `${this.#label} did not create the machine: ${message}${swept.words}`);
 		}
 		this.#requests.made(name);
 		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
@@ -1703,7 +1712,10 @@ export class HostedProvider implements ComputerProvider {
 			: gone.error.code === "aborted"
 				? `was deleted, and the wait for it to go was aborted; ${this.#label} ends it at its deadline if the delete did not take`
 				: `could not be deleted (${gone.error.message}); it ends at its deadline`;
-		return this.#failAs(error, `the computer ${ref.name} ${after}: ${error.message}`);
+		// A delete that did not take leaves the machine running: the caller is told (ComputerError.left), never to start
+		// another for the same request beside it.
+		const left = !gone.ok && gone.error.code !== "aborted";
+		return this.#failAs({ ...error, ...(left ? { left: true as const } : {}) }, `the computer ${ref.name} ${after}: ${error.message}`);
 	}
 
 	/**
@@ -1711,26 +1723,29 @@ export class HostedProvider implements ComputerProvider {
 	 * id never came (mayHaveMade), never after a refusal, where a machine under the name is another's. The
 	 * listing shows a new machine a moment after the vendor makes it, so it is read for the name until one shows or
 	 * listedMs passes, as create's listing check reads it. Best effort, in words. `also`: this create's run and epoch
-	 * (nameAsk), which a machine it made carries in its name.
+	 * (nameAsk), which a machine it made carries in its name. `left`: one it found could not be deleted (ComputerError.left);
+	 * none found is not one, as most failed creates made none.
 	 */
-	async #deleteNamed(name: string, also?: Record<string, string>): Promise<string> {
+	async #deleteNamed(name: string, also?: Record<string, string>): Promise<{ readonly words: string; readonly left: boolean }> {
 		const { listedMs, pollMs } = this.#timeouts;
 		const until = Date.now() + listedMs;
 		let found: Machine[];
 		for (let delay = Math.min(LISTED_POLL_MS, pollMs); ; delay = Math.min(delay * 2, pollMs)) {
 			const listed = await foundBy(this.host, "the listing by name", byName(name), this.#timeouts, undefined, also);
-			if (!listed.ok) return `; a machine named ${name} may be left (${listed.error.message}), which ends at its deadline`;
+			if (!listed.ok) return { words: `; a machine named ${name} may be left (${listed.error.message}), which ends at its deadline`, left: false };
 			found = listed.value.filter((machine) => ours(machine.labels, name));
 			if (found.length > 0 || Date.now() >= until) break;
 			await pause(Math.min(delay, until - Date.now()));
 		}
-		if (found.length === 0) return `; no machine named ${name} was listed within ${seconds(listedMs)}, and any it made ends at its deadline`;
+		if (found.length === 0) return { words: `; no machine named ${name} was listed within ${seconds(listedMs)}, and any it made ends at its deadline`, left: false };
 		const said: string[] = [];
+		let left = false;
 		for (const machine of found) {
 			const { gone } = await this.#remove({ id: machine.id, name }, undefined);
+			left ||= !gone.ok;
 			said.push(gone.ok ? `${machine.id} was deleted and read back gone` : `${machine.id} may be left (${gone.error.message}), which ends at its deadline`);
 		}
-		return `; the machine named ${name} it made: ${said.join("; ")}`;
+		return { words: `; the machine named ${name} it made: ${said.join("; ")}`, left };
 	}
 
 	/** The host's delete, never signalled: a delete that cleans up after an abort must outlive it. Not found is done. */
@@ -2842,7 +2857,8 @@ export class HostedProvider implements ComputerProvider {
 		const image = machine.labels[IMAGE_LABEL] ?? "";
 		const labels = callerLabels(machine.labels);
 		if (lease) for (const key of OWNER_KEYS) delete labels[key];
-		const spec = { image, ...(owner ? { owner: owner.value } : { lifetimeMs: 1 }), network, labels } as ComputerSpec;
+		const gpu = gpuOf(machine);
+		const spec = { image, ...gpu, ...(owner ? { owner: owner.value } : { lifetimeMs: 1 }), network, labels } as ComputerSpec;
 		found.push(...this.check(spec).map(({ field, message }) => `${field}: ${message}, read back from the computer`));
 		let kind: AttachedComputer["spec"]["kind"];
 		let notes: string[] = [];
@@ -2885,7 +2901,7 @@ export class HostedProvider implements ComputerProvider {
 				...(owner ? { owner: owner.value } : { deadline }),
 				...(kind === undefined ? {} : { kind }),
 				...(mount === undefined ? {} : { mount }),
-				...gpuOf(machine.labels[GPU_LABEL]),
+				...gpu,
 			},
 			...(notes.length > 0 ? { notes } : {}),
 		});
@@ -3122,7 +3138,7 @@ export class HostedProvider implements ComputerProvider {
 				const detail = Buffer.from(check.value.stderr, "base64").toString("utf8").trim().slice(0, 300);
 				return this.#fail("refused", `Could not verify the listener on port ${port} (exit ${check.value.exitCode})${detail ? ": " + detail : "."}`);
 			}
-			relays = portCommands(port, String(read.value.uid));
+			relays = portCommands(port, String(read.value.uid), this.host.facts.loopbackPortRelay);
 			const started = await opened.value.client.call("process.start", { argv: relays.in }, { signal: bounded(this.#timeouts.requestMs, signal) });
 			if (!started.ok) return this.#fail(started.error.code, `port ${port}'s relay in ${ref.name} did not start: ${started.error.message}`);
 		} finally {

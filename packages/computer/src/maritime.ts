@@ -101,7 +101,7 @@ const BUILD_TTL_S = 2 * 60 * 60;
 const BUILD_CALL_MS = 60_000;
 /** The build's folder in its VM, the recipe's files in it. */
 const BUILD_DIR = "/tmp/agentrun-box";
-const RECIPE_FILES = ["install.sh", "agentrun-archil"] as const;
+const RECIPE_FILES = ["install.sh", "agentrun-archil", "op"] as const;
 /** How much of a failed build command's output its words keep: the end. */
 const BUILD_WORDS = 300;
 /**

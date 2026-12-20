@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { carry, computerFields, pickKind, runnerShellOf, takesOwnImage, withImage } from "./computers";
+import { carry, computerFields, pickKind, runnerShellOf, takesOwnImage, withImage, wordsOf } from "./computers";
 import type { Computer, ComputerKindView } from "./v2";
 
 // A switch of a computer's kind or provider carries what the old one set where the new one takes it, and says what it
@@ -110,4 +110,14 @@ describe("computerFields to the runner, by the choice's served shell", () => {
     }
     expect([...runnerShellOf({ kind: "desktop", provider: "e2b", exec: true } as Computer, kinds)]).toEqual(["bash"]);
   });
+});
+
+it("picks a named embedded device without carrying over a cloud sandbox or its shell", () => {
+  const board = kind("embedded", [], [provider("cmp-board", "Board")]);
+  expect(wordsOf(board.kind).label).toBe("Embedded");
+  const { computer, dropped } = pickKind(board, { kind: "sandbox", provider: "docker", needs: MEDIA });
+  expect(computer).toEqual({ kind: "embedded", provider: "cmp-board" });
+  expect(dropped).toEqual({ needs: MEDIA });
+  const tools = [{ name: "bash", sandbox_only: true as const }, { name: "read" }];
+  expect(computerFields(computer, ["bash", "read"], tools, [board])).toEqual({ computer, place: { mode: "runner" }, tools: ["read"] });
 });

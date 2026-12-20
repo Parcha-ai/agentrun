@@ -1,18 +1,15 @@
 // Public responses that must survive a change to server startup or dispatch.
-// Review any intentional change against the actual HTTP bytes. A parsed
-// object alone would miss a change in field order or whitespace.
+// Compare run reads byte for byte and the served OpenAPI document in key order.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { request } from "node:http";
-import { buffer } from "node:stream/consumers";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { PRE_ROUTES } from "../dist/pre-routes.js";
 import { ROUTES } from "../dist/server.js";
+import { checkServedOpenapi, response, servedOpenapi } from "./served-openapi.mjs";
 import { answerFlow, serve } from "./support.mjs";
 
-const host = "127.0.0.1:7340";
 const now = Date.UTC(2026, 6, 1);
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -79,24 +76,14 @@ async function seed(store) {
   assert.equal(held.runId, "run-2");
 }
 
-// Use the server's ephemeral loopback socket. The public Host determines
-// both the links in a run and the owner cookie name in the served document.
-function read(server, path, authenticated, method) {
-  const headers = { host, "x-request-id": "extraction-1" };
-  if (authenticated) headers.authorization = `Bearer ${server.token}`;
-  return new Promise((resolve, reject) => {
-    request(server.baseUrl + path, { method, headers, agent: false }, (res) => {
-      buffer(res).then((body) => resolve({ status: res.statusCode, headers: res.headers, body }), reject);
-    }).on("error", reject).end();
-  });
-}
-
 test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 267);
-  assert.equal(digest(JSON.stringify(routes)), "a2085ba882e94074b6f301b80d7f5114fa40a8a25817a694f7268d9741d54ad0");
+  assert.equal(routes.length, 278);
+  const inventory = routes.filter(([, , , name]) => name === "listEmbeddedReservations");
+  assert.deepEqual(inventory, [["GET", /^\/embedded-device\/reservations$/.source, "", "listEmbeddedReservations", undefined, undefined]]);
+  assert.equal(digest(JSON.stringify(routes)), "db9e37495ef4d54d49810e64e5704fab5a19fd1b2ec82c579da99ff1946fcb95");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {
@@ -116,21 +103,6 @@ test("the handlers ahead of dispatch keep their precedence and paths", () => {
 // Compare bytes before parsing. Each check also names the part of the
 // response a client depends on, so a digest failure can be investigated
 // by replaying one named request with the fixed inputs above.
-async function response(server, path, status, { authenticated = true, method = "GET" } = {}) {
-  const { status: actual, headers, body } = await read(server, path, authenticated, method);
-  assert.equal(actual, status, path);
-  // Exclude the transport headers added by Node and its wall-clock Date.
-  const { date, connection, "transfer-encoding": encoding, ...application } = headers;
-  assert.deepEqual(application, {
-    "x-request-id": "extraction-1",
-    "content-type": "application/json",
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    ...(status === 401 ? { "www-authenticate": "Bearer" } : {}),
-  }, path);
-  return body;
-}
-
 async function page(server, path, sha256) {
   const bytes = await response(server, path, 200);
   assert.equal(digest(bytes), sha256, path);
@@ -259,16 +231,78 @@ async function checkRefusals(server) {
 
 test("the served contract and run reads stay stable with accounts and in API-only mode", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now });
-  const accounts = await serve(t, { runner: false, accounts: true, openSetup: true });
+  // A second start must not append default_place again to places.required (openapi-repeat-starts.test.mjs).
+  const { accounts, document } = await servedOpenapi(t);
+  await checkServedOpenapi(document);
+  const { schemas, securitySchemes } = document.components;
+  const { paths } = document;
+  for (const [path, method, operation] of [
+    ["/embedded-device", "get", "getEmbeddedDevice"],
+    ["/embedded-device/reservations", "get", "listEmbeddedReservations"],
+    ["/embedded-device/pairings", "post", "createEmbeddedPairing"],
+    ["/embedded-device/pair", "post", "pairEmbeddedDevice"],
+    ["/embedded-device/attach", "get", "attachEmbeddedDevice"],
+    ["/embedded-device/{provider}", "delete", "deleteEmbeddedDevice"],
+    ["/embedded-device/events", "post", "receiveEmbeddedEvent"],
+    ["/computers/events", "post", "receiveBoardEvent"],
+  ]) assert.equal(paths[path][method].operationId, operation, path);
+  for (const path of ["/embedded-device", "/embedded-device/reservations", "/embedded-device/attach"]) {
+    const { responses } = paths[path].get;
+    assert.deepEqual(responses[429], { $ref: "#/components/responses/RateLimited" }, path);
+    assert.deepEqual(responses[503], { $ref: "#/components/responses/Unavailable" }, path);
+  }
+  const inventory = paths["/embedded-device/reservations"].get.responses[200].content["application/json"].schema;
+  assert.equal(inventory.additionalProperties, false);
+  assert.deepEqual(inventory.required, ["devices"]);
+  const { minItems, maxItems, items } = inventory.properties.devices;
+  assert.deepEqual([minItems, maxItems], [1, 16]);
+  assert.equal(items.additionalProperties, false);
+  assert.deepEqual(items.required, ["provider", "profile", "status"]);
+  assert.deepEqual(Object.keys(items.properties), items.required);
+  assert.deepEqual(items.properties.profile.enum, ["board.v1", "thermometer.v1"]);
+  assert.deepEqual(items.properties.status.enum, ["unpaired", "online", "offline", "retired", "unavailable"]);
 
-  // Capture the first start. Another call to openapiDocument in this process
-  // currently appends default_place again to the shared places.required.
-  const document = await response(accounts, "/openapi.json", 200, { authenticated: false });
-  assert.equal(document.length, 2_045_131);
-  assert.equal(digest(document), "524662dbd6a4e25e358328798a018c87ed51a6e1e81641bca37410586bde1b16");
-  const { schemas, securitySchemes } = JSON.parse(document).components;
+  const reserved = paths["/embedded-device/events"].post;
+  const paired = paths["/computers/events"].post;
+  const events = reserved.requestBody.content["application/json"].schema.oneOf;
+  assert.equal(events.length, 2);
+  const [event, reading] = events;
+  assert.deepEqual(paired.requestBody.content["application/json"].schema, event);
+  assert.equal(event.additionalProperties, false);
+  assert.deepEqual(event.required, ["id", "type", "gap_ms", "peak"]);
+  assert.deepEqual(Object.keys(event.properties), event.required);
+  assert.equal(event.properties.type.const, "board.double_clap");
+  assert.equal(reading.additionalProperties, false);
+  assert.deepEqual(reading.required, ["id", "type", "metric", "unit", "value", "observed_at"]);
+  assert.deepEqual(Object.keys(reading.properties), reading.required);
+  assert.equal(reading.properties.type.const, "sensor.reading");
+  assert.equal(reading.properties.metric.const, "temperature");
+  assert.equal(reading.properties.unit.const, "F");
+  assert.equal(reading.properties.value.type, "number");
+  assert.equal(reading.properties.observed_at.type, "integer");
+  // A single legacy grant still gets only an acknowledgement. A profile returns matching firing keys.
+  const responses = reserved.responses[202].content["application/json"].schema.oneOf;
+  assert.equal(responses.length, 2);
+  const [legacy, profiled] = responses;
+  assert.deepEqual(legacy.properties, { accepted: { const: true } });
+  assert.equal(profiled.additionalProperties, false);
+  assert.deepEqual(profiled.required, ["firings"]);
+  assert.deepEqual(profiled.properties.firings.items, {
+    type: "object", additionalProperties: false, required: ["key"],
+    properties: { key: { type: "string", pattern: "^fir_[0-9a-f]{32}$" } },
+  });
+  assert.deepEqual(paired.responses[202].content["application/json"].schema.required, ["firings"]);
+  const settings = schemas.DefinitionInput.properties.tool_settings.properties;
+  const updating = paths["/settings/tools"].put.requestBody.content["application/json"].schema.properties;
+  for (const fields of [settings, updating]) {
+    const permission = fields.embedded.properties.permission;
+    assert.deepEqual(permission.enum, ["allow", "deny"]);
+    assert.equal(permission.description, fields.read.properties.permission.description);
+  }
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
-  assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "unavailable"]);
+  assert.ok(schemas.Capabilities.required.includes("result_guard"));
+  assert.deepEqual(schemas.Capabilities.properties.result_guard.properties.injection.enum, ["off", "direct", "operator_gateway", "unavailable"]);
+  assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "operator_gateway", "unavailable"]);
   assert.ok(schemas.RunErrorCode.enum.includes("media_failed"));
   assert.equal(schemas.Features.properties.operator_system.type, "boolean");
   assert.equal(schemas.Features.properties.inline_media_program.type, "boolean");
@@ -276,6 +310,7 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   assert.equal(schemas.RunCreateMedia.properties.definition, undefined);
   assert.equal(schemas.Features.properties.messages.properties.durable_steer.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_follow_up.type, "boolean");
+  assert.equal(schemas.Features.properties.messages.properties.durable_answer.type, "boolean");
   assert.equal(schemas.MessageCreate.properties.follow_up_after.type, "string");
   assert.equal(schemas.Run.properties.completed_turn.type, "string");
   assert.equal(schemas.MessageCreate.properties.resolve_only.const, true);

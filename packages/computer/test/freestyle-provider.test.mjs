@@ -474,7 +474,7 @@ test("the constructor refuses a missing key, a fetch that is no function, an API
 
 const BOX = boxFreestyleSnapshot();
 const BUILD_DIR = "/tmp/agentrun-box";
-const RECIPE = ["install.sh", "agentrun-archil"].map((file) => [`${BUILD_DIR}/${file}`, readFileSync(new URL(`../box/${file}`, import.meta.url), "utf8")]);
+const RECIPE = ["install.sh", "agentrun-archil", "op"].map((file) => [`${BUILD_DIR}/${file}`, readFileSync(new URL(`../box/${file}`, import.meta.url), "utf8")]);
 /** A fake whose build VM's install.sh answers `outcome`, the files the VM held when it started kept in `seen`. */
 function building(outcome = { exit: 0, log: "" }, options = {}) {
 	const seen = [];

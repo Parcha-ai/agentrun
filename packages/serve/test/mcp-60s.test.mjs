@@ -319,7 +319,7 @@ const ago = (ms) => new Date(Date.now() - ms).toISOString();
 /** computers_list over scripted routes: `runs` its walks' runs, w-up.1 held; any step fails the test. */
 /** A start on its way as computers_list says it: its job's fields too (no limits asked, no GPU-seconds yet), and its age
  *  from its first attempt's create, `ago` ms back (to the second, give or take the test's own time). */
-const starting = (id, provider, ago) => ({ id, provider, state: "starting", name: null, limits: null, expires_at: null, age_s: ago / 1000, gpu_seconds: 0 });
+const starting = (id, provider, ago) => ({ id, provider, state: "starting", name: null, limits: null, expires_at: null, age_s: ago / 1000, gpu: null, size: null, size_text: null, gpu_seconds: 0 });
 /** `computers` with each age_s within a second of what `want` says, read as it. */
 const aged = (computers, want) => computers.map((one, i) => (typeof one.age_s === "number" && typeof want[i]?.age_s === "number" && one.age_s >= want[i].age_s && one.age_s <= want[i].age_s + 1 ? { ...one, age_s: want[i].age_s } : one));
 const listOver = (runs) => scripted((request) => {
@@ -340,6 +340,20 @@ test("computers_list leaves out a start past its deadline (WALK_MS from its firs
   const answer = await listOver(runs).run({});
   const want = [{ id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null }, starting("w-fresh", "docker", 30_000)];
   assert.deepEqual(aged(answer.structuredContent.computers, want), want, "only the start within its deadline");
+});
+
+test("computers_list shows a failed attempt alongside its pending fallback under the original start id", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const runs = [walk("w-retry", 0, "failed", ago(30_000)), walk("w-retry", 1, "failed", ago(10_000))];
+  for (const run of runs) run.labels["agentrun.computer.plan"] = "first second third";
+  const ended = runs.map((run, i) => ({ id: run.run_id, provider: i ? "second" : "first", state: "ended", ended_by: "start_failed" }));
+  const list = scripted(({ method, path }) => {
+    if (method === "GET" && path === "/computers/held") return { computers: ended };
+    if (method === "GET" && path === "/runs") return { runs, next_cursor: null };
+    assert.fail(`unexpected step: ${method} ${path}`);
+  }, "computers_list");
+  const answer = await list.run({});
+  assert.deepEqual(answer.structuredContent.computers, [...ended, starting("w-retry", "third", 30_000)]);
 });
 
 test("computers_list counts a run once when GET /runs's offset pages list it twice (a start made between two pages pushes the last row of one onto the next): a failed first attempt with a provider left stays starting, on that provider", async () => {

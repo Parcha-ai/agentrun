@@ -102,7 +102,7 @@ if args:
     gpu = args[1]
 
 here = os.path.dirname(os.path.abspath(__file__))
-recipe = b"".join(open(os.path.join(here, name), "rb").read() for name in ("Dockerfile", "install.sh", "agentrun-archil"))
+recipe = b"".join(open(os.path.join(here, name), "rb").read() for name in ("Dockerfile", "install.sh", "agentrun-archil", "op"))
 # The documents layer's folder, with a trailing separator: Daytona's SDK then files documents.sh at the top of the
 # build's context as documents.sh, beside the box's install.sh, never over it.
 layer = os.path.join(os.path.dirname(here), "documents", "")

@@ -54,7 +54,7 @@ test("warn and shadow keep the page, warn and log only its host, path, score and
     assert.match(answer.warning, /addressed to an AI reader/);
     await web.fetch(url, { part: { offset: 200 } });
     assert.equal(calls().length, 1);
-    assert.deepEqual(events, [{ mode, action: "would_withhold", host: "public.example", path: "/docs", score: "0.98", chars: "16000" }]);
+    assert.deepEqual(events, [{ mode, action: "would_withhold", host: "public.example", path: "/docs", url_host: "public.example", url_path: "/docs", score: "0.98", chars: "16000" }]);
   }
 });
 
@@ -94,7 +94,8 @@ test("a timed out guard holds only in gate mode and logs the decision", async ()
       if (mode === "gate") assertHeld(answer, receipt);
       else assert.equal(answer.text, DOC);
       assert.equal(receipt.wall.error.code, "timeout");
-      assert.deepEqual([events[0].action, events[0].error], [mode === "gate" ? "withhold" : "allow", "timeout"]);
+      assert.deepEqual([events[0].action, events[0].guard_error], [mode === "gate" ? "withhold" : "allow", "timeout"]);
+      assert.equal("error" in events[0], false, "a guard outcome is telemetry, not a logged failure");
     }
   } finally {
     clearTimeout(keepAlive);
@@ -114,8 +115,20 @@ test("a failed gate holds the page without copying exception text or arbitrary c
   const { web, events } = run("gate", 0, DOC, { decider: { id: "failed", async guard() { throw failure; } } });
   const { answer, receipt } = await web.fetch(PUBLIC);
   assertHeld(answer, receipt);
-  assert.equal(events[0].error, "error");
+  assert.equal(events[0].guard_error, "error");
+  assert.equal("error" in events[0], false);
   assert.doesNotMatch(JSON.stringify(events), /private/);
+});
+
+test("a check with no page judge logs guard_error=unavailable and no error field", async () => {
+  // Production runs with no page judge configured log one of these per page; serve's log export turns an
+  // error field into agentrun.error, which the logged-failures alert matches.
+  for (const mode of ["shadow", "warn", "gate"]) {
+    const { web, events } = run(mode, 0, DOC, { decider: () => undefined });
+    const delivery = await web.guardRead({ url: PUBLIC, text: DOC });
+    assert.equal(delivery.withheld !== undefined, mode === "gate");
+    assert.deepEqual(events, [{ mode, chars: String(DOC.length), action: mode === "gate" ? "withhold" : "allow", guard_error: "unavailable", ...(mode === "gate" && { url_host: "public.example", url_path: "/" }) }]);
+  }
 });
 
 function assertHeld(answer, receipt) {

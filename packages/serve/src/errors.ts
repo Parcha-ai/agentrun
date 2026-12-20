@@ -153,6 +153,13 @@ export const ERROR_STATUS = {
   script_jail_off: 503,
   too_many_scripts: 429,
   script_call_unasked: 409,
+  // EXPERIMENTAL: a pane start (POST /agents/{agent_id}/runs with `pane`) while the agent has as many live panes as the
+  // server allows (pane-names.ts AGENTRUN_PANES_PER_AGENT), none of the name it asked: nothing is made. details.panes names
+  // each live pane, which a start with its pane_name joins.
+  pane_limit: 409,
+  // A person's message the launch hook's host refused (message-check.ts, AGENTRUN_MESSAGE_CHECK=1): nothing was written,
+  // in the host's words (details.category, its name for why, when it gave one).
+  message_refused: 403,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;
@@ -169,6 +176,9 @@ export type ErrorExtra = {
   next_action?: Record<string, unknown>;
   details?: Record<string, unknown>;
   retry_after_ms?: number;
+  /** This refusal's own `retryable`, where it differs from its code's (one `agent_not_runnable` that passes once a pane
+   *  has ended, while the code's others stay). */
+  retryable?: boolean;
   /** A learning note the structural checks refuse: each problem, printable. */
   problems?: readonly unknown[];
 };

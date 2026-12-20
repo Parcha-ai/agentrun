@@ -6,6 +6,7 @@
 // environments.toml url) with an initialize, and sends one model request through the provider config.toml names. Given
 // the agentrun MCP server, it lists its tools and writes them, with the session's developer instructions, as a thread line,
 // and calls a web tool its instructions name.
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -32,21 +33,42 @@ process.stdin.on("data", (chunk) => {
   for (const line of lines) {
     const message = JSON.parse(line);
     if (message.method === undefined || message.id === undefined) continue;
+    // A turn from an attached test client makes another request through this session's model proxy.
+    if (message.method === "turn/start") {
+      void ask().then((answer) => process.stdout.write(`${JSON.stringify({ id: message.id, result: { answer } })}\n`));
+      continue;
+    }
     const result = message.method === "initialize" ? { userAgent: "stand-in/0.172.0", platformFamily: "unix", platformOs: "linux" } : { echoed: message.method };
     process.stdout.write(`${JSON.stringify({ id: message.id, result })}\n`);
   }
 });
 
-const [{ url, auth_bearer_token }] = parseToml(readFileSync(join(home, "environments.toml"), "utf8")).environments;
-const env = new WebSocket(url, { headers: { authorization: `Bearer ${auth_bearer_token}` } });
-env.on("open", () => env.send(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "codex-environment", resumeSessionId: null } })));
-env.on("message", (data) => {
-  report(`environment answered ${data.toString()}`);
-  env.close();
-});
-env.on("error", (error) => report(`environment error ${error.message}`));
-
 const config = readFileSync(join(home, "config.toml"), "utf8");
+// The busy publication test counts work starts. Environment initialization is work of its own.
+if (!config.includes("[fake: model requests only]")) {
+  const [{ url, auth_bearer_token }] = parseToml(readFileSync(join(home, "environments.toml"), "utf8")).environments;
+  const env = new WebSocket(url, { headers: { authorization: `Bearer ${auth_bearer_token}` } });
+  env.on("open", () => env.send(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "codex-environment", resumeSessionId: null } })));
+  // `[fake: run printenv NAME into PATH]` in the agent's instructions: once its environment answers, it starts `printenv NAME`
+  // there as Codex starts a command (exec-server's process/start, no variables of its own), and writes what it was sent of
+  // that command, its output then its exit, to PATH, as Codex would show it to its model and its person.
+  const shown = [];
+  env.on("message", (data) => {
+    report(`environment answered ${data.toString()}`);
+    const runs = /\[fake: run printenv ([A-Z_]+) into ([^\]\s]+)\]/.exec(config);
+    const message = JSON.parse(data.toString());
+    if (!runs) return void env.close();
+    if (message.id === 1) return void env.send(JSON.stringify({ id: 2, method: "process/start", params: { processId: "proc-printenv", argv: ["printenv", runs[1]], cwd: "/workspace", env: {}, tty: false } }));
+    if (message.method === "process/output") shown.push(Buffer.from(message.params.chunk, "base64").toString("utf8"));
+    if (message.method === "process/exited") shown.push(`exit ${message.params.exitCode}`);
+    if (message.method === "process/closed") {
+      writeFileSync(runs[2], shown.join(""));
+      env.close();
+    }
+  });
+  env.on("error", (error) => report(`environment error ${error.message}`));
+}
+
 const base = /base_url = "([^"]+)"/.exec(config)[1];
 const model = /^model = "([^"]+)"/m.exec(config)[1];
 const key = process.env[/env_key = "([^"]+)"/.exec(config)[1]];
@@ -84,7 +106,20 @@ if (mcp) {
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
   }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
   const tools = [...listed.matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1]).sort();
-  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: instructions ? JSON.parse(instructions[1]) : null })}\n`);
+  // What the config says of the box's folder: whether Codex would read project docs there (project_doc_max_bytes, the
+  // fallback names) and load its .codex/config.toml (the folder's trust_level). The real CLI's discovery isn't modelled.
+  const folder = {
+    docBytes: /^project_doc_max_bytes = (\d+)$/m.exec(config)?.[1] ?? null,
+    fallbacks: /^project_doc_fallback_filenames = (.*)$/m.exec(config)?.[1] ?? null,
+    trust: /^\[projects\."\/workspace"\]\n(?:#.*\n)*trust_level = "([a-z]+)"$/m.exec(config)?.[1] ?? null,
+  };
+  // And a digest of the words as this CLI was given them, which a cut of the mirrored line's text leaves as it is.
+  const given = instructions ? JSON.parse(instructions[1]) : null;
+  const instructionsSha256 = given === null ? null : createHash("sha256").update(given).digest("hex");
+  // The names of any GitHub credential variables in its own environment (a pane's CLI is handed none: repo-token.ts), by
+  // name alone, since a value would be cut by the run's redactor before a test could read it.
+  const githubEnv = Object.keys(process.env).filter((name) => /^(GH_|GITHUB_|GIT_CONFIG_|GIT_ASKPASS$)/.test(name)).sort();
+  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: given, folder, instructionsSha256, github_env: githubEnv })}\n`);
   // Told to in its instructions ("call web_search" or "call web_fetch"), it calls that tool once, as Codex would on the
   // model's call, and keeps what it answered as a thread line.
   const asked = instructions ? /call (web_search|web_fetch)/.exec(JSON.parse(instructions[1])) : null;
@@ -101,6 +136,10 @@ if (mcp) {
 if (during) for (const answer of await Promise.all(asked)) report(`model answered ${answer}`);
 // The agent's own MCP servers the pane serves (pane-mcp.ts `servers`), each its own [mcp_servers."<name>"] on the same
 // token: listed, and its add called once with {a: 2, b: 3} where it offers one, kept as a thread line of its own.
+// `[fake: call <tool> <JSON arguments>]` in the agent's instructions: that tool called once with those, in place of add,
+// where the server offers it.
+const given = /^developer_instructions = (".*")$/m.exec(config);
+const toCall = given ? /\[fake: call ([a-z_]+) (\{.*?\})\]/.exec(JSON.parse(given[1])) : null;
 for (const [, name, url, tokenEnv] of config.matchAll(/^\[mcp_servers\."([^"]+)"\]\nurl = "([^"]+)"\nbearer_token_env_var = "([^"]+)"$/gm)) {
   if (name === "agentrun") continue;
   const rpc = (id, method, params) => fetch(url, {
@@ -110,7 +149,8 @@ for (const [, name, url, tokenEnv] of config.matchAll(/^\[mcp_servers\."([^"]+)"
   }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
   const listed = await rpc(1, "tools/list", {});
   const tools = [...listed.matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1]).sort();
-  const added = tools.includes("add") ? await rpc(2, "tools/call", { name: "add", arguments: { a: 2, b: 3 } }) : undefined;
+  const added = toCall && tools.includes(toCall[1]) ? await rpc(2, "tools/call", { name: toCall[1], arguments: JSON.parse(toCall[2]) })
+    : tools.includes("add") ? await rpc(2, "tools/call", { name: "add", arguments: { a: 2, b: 3 } }) : undefined;
   appendFileSync(thread, `${JSON.stringify({ server: name, tools, add: added === undefined ? null : (/"text":"([^"]*)"/.exec(added)?.[1] ?? added.slice(0, 200)) })}\n`);
 }
 writeFileSync(join(home, "stand-in.ready"), "1");

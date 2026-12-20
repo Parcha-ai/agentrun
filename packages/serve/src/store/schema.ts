@@ -467,13 +467,25 @@ export const AGENT_ATTACHES = `CREATE TABLE IF NOT EXISTS agent_attaches (
     PRIMARY KEY (run_id, cli)
   ) STRICT`;
 
-/** EXPERIMENTAL (runner/pane-loop.ts): an agent's pane, at most one live at once: the run that is its agent's pane
- *  (Runs.create `pane`). A row whose run has ended is stale: the next pane start of the agent takes its place, in the
+/** EXPERIMENTAL (runner/pane-loop.ts): an agent's newest pane: the run that is its agent's pane (Runs.create `pane`),
+ *  each pane by name in AGENT_NAMED_PANES beside it. A row whose run has ended is stale: the next pane start of the agent takes its place, in the
  *  transaction that makes its run, so no end path keeps it. A table no earlier build reads: in STORE_DDL, and made at a
  *  server open on a store an earlier build of this version made, as AGENT_ATTACHES is. */
 export const AGENT_PANES = `CREATE TABLE IF NOT EXISTS agent_panes (
     agent_id TEXT PRIMARY KEY REFERENCES agents ON DELETE CASCADE,
     run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE
+  ) STRICT`;
+
+/** EXPERIMENTAL (runner/pane-loop.ts): an agent's panes by name, each the run that is that pane (Runs.create `pane`).
+ *  AGENT_PANES keeps the agent's newest pane beside it, which an earlier build reads; a live AGENT_PANES row with no row
+ *  here is the agent's pane `main` (Runs.livePanes). A row whose run has ended is stale: the next start of that name takes
+ *  its place. No foreign key, as on Postgres (0050_agent_named_panes.sql): a run's delete drops its row (dropRunContent).
+ *  A table no earlier build reads: in STORE_DDL, and made at a server open on a store an earlier build made. */
+export const AGENT_NAMED_PANES = `CREATE TABLE IF NOT EXISTS agent_named_panes (
+    agent_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    PRIMARY KEY (agent_id, name)
   ) STRICT`;
 
 /** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
@@ -725,6 +737,41 @@ export function listingUpgrade(runColumns: ReadonlySet<string>): readonly string
     "UPDATE store_meta SET schema_version = 12 WHERE singleton = 1",
   ];
 }
+
+export const TOOL_ADMISSION: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS tool_intents (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  PRIMARY KEY (run_id, turn_id, call_id),
+  UNIQUE (run_id, turn_id, group_id, ordinal)
+)`,
+  `CREATE TABLE IF NOT EXISTS tool_decisions (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  decision_id TEXT NOT NULL,
+  candidate TEXT NOT NULL,
+  decision TEXT,
+  state TEXT NOT NULL,
+  PRIMARY KEY (run_id, turn_id, group_id, generation),
+  UNIQUE (run_id, turn_id, decision_id)
+)`,
+  `CREATE TABLE IF NOT EXISTS tool_outcomes (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  record_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  acknowledged INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (run_id, turn_id, call_id, sequence),
+  UNIQUE (run_id, turn_id, call_id, record_id)
+)`,
+];
 
 export const STORE_DDL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS store_meta (
@@ -1105,10 +1152,12 @@ export const STORE_DDL: readonly string[] = [
   HAND_BACKS_RUN,
   AGENT_ATTACHES,
   AGENT_PANES,
+  AGENT_NAMED_PANES,
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
   COMPUTER_OWED,
   ...COMPUTER_LEASES,
+  ...TOOL_ADMISSION,
   RUN_ATTEMPTS,
   USAGE_CUTS,
   LEARNING_LEDGER,

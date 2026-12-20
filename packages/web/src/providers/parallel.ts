@@ -1,8 +1,8 @@
 // Parallel on the run's key: Extract for web_fetch, Search for web_search. Every request is paid through the injected
 // Pay at its endpoint's price, and a 401 or 403 stops both for the client's life. Nothing is retried; each ends at 60 s.
-import { type FeeLedger, type ParallelSearchMode, PARALLEL_SEARCH_MODE_USD, type Pay, PaidRefused, parallelChargeOf, parallelFeeOf, unmetered } from "../fees.js";
+import { type FeeLedger, type ParallelSearchMode, PARALLEL_SEARCH_INCLUDED, PARALLEL_SEARCH_MODE_USD, type Pay, PaidRefused, parallelChargeOf, parallelExtractBilled, parallelExtractFee, parallelFeeOf, unmetered } from "../fees.js";
 import { clip, cutAt, markdownRead, PAGE_READ_MAX_CHARS, type Read, TITLE_CAP } from "../page.js";
-import { type Failed, failed, failure, type Hit, keyWide, type Search, type SearchAsk, type Searched, searchArgs, searchFailed, snippetOf } from "../search.js";
+import { type Failed, failed, failure, type Hit, isoDay, keyWide, type Search, type SearchAsk, type Searched, searchArgs, searchFailed, snippetOf } from "../search.js";
 import { defineProvider, type ProviderRun, settingsOf, type WebClient } from "../provider.js";
 import { type Check, domains, type Keyed, keyedClient, matching, oneOf, settingsProblems, statusLimit, thrownFailure, wholeIn } from "./keyed.js";
 
@@ -64,7 +64,24 @@ export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay:
   // (fees.ts; serve's paid-calls.ts holds it to the run's cap; one with no price here sent at $0, then charged as unpricedCost says), one the cap refuses not sent
   // (PaidRefused), a stopped call sending nothing and one that never left not billed (paidSend). An extract is charged
   // the URLs Parallel's usage says it billed (parallelChargeOf): none for a URL it lists in errors.
-  return extractOver(keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf, timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay), settings);
+  return extractOver(keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf,
+    canReadBill(path, body, fee) {
+      if (path === "/v1/extract") return true;
+      // sku_search confirms one request, never the additional result units.
+      const n = (body as { advanced_settings?: { max_results?: unknown } } | null)?.advanced_settings?.max_results;
+      return path === "/v1/search" && !fee.unpriced && (n === undefined || typeof n === "number" && n <= PARALLEL_SEARCH_INCLUDED);
+    },
+    billedOf(path, json, fee) {
+      if (path === "/v1/search" && !fee.unpriced) {
+        // A search costs its mode's rate per request. Require the provider to confirm that unit.
+        const usage = (json as { usage?: unknown } | null)?.usage;
+        return Array.isArray(usage) && usage.length === 1 && usage[0]?.name === "sku_search" && usage[0].count === 1
+          ? fee.usd : undefined;
+      }
+      if (path !== "/v1/extract") return undefined;
+      const count = parallelExtractBilled(json);
+      return count === undefined ? undefined : parallelExtractFee(count).usd;
+    }, timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay), settings);
 }
 
 /** Parallel's extract and search over its keyed `client` (parallelExtract). */
@@ -156,8 +173,9 @@ export async function parallelSearched(args: Record<string, unknown>, parallel: 
     const { results } = (await response.json()) as { results?: unknown };
     const hits = (Array.isArray(results) ? results : []).flatMap((row: { url?: unknown; title?: unknown; publish_date?: unknown; excerpts?: unknown } | null): Hit[] => {
       if (typeof row?.url !== "string") return [];
+      const published = isoDay(row.publish_date);
       const excerpts = Array.isArray(row.excerpts) ? row.excerpts.filter((text): text is string => typeof text === "string") : [];
-      return [{ url: row.url, title: typeof row.title === "string" ? clip(row.title, TITLE_CAP) : "", snippet: snippetOf(excerpts.join(" … ")), ...(typeof row.publish_date === "string" ? { published: row.publish_date } : {}) }];
+      return [{ url: row.url, title: typeof row.title === "string" ? clip(row.title, TITLE_CAP) : "", snippet: snippetOf(excerpts.join(" … ")), ...(published ? { published } : {}) }];
     });
     return answer({ provider: "parallel", objective, queries, results: hits.slice(0, n) });
   } catch (error) {

@@ -19,6 +19,7 @@ import { VIEWER_PARAM } from "../viewer-credential.js";
 interface RunComputerDeps {
   readonly store: HeldStore & { readonly settings: ComputersDeps["walks"] };
   readonly heldComputers: ComputersDeps;
+  readonly heldLiveUsage?: (req: IncomingMessage) => boolean;
   readonly ctx: Context;
   readonly apiOnly: boolean | undefined;
   readonly publicUrl: string | undefined;
@@ -149,7 +150,7 @@ export function runComputerRoutes(deps: RunComputerDeps) {
       const body = name === "startHeldComputer" ? await bodyOf(req) : undefined;
       const key = req.headers["idempotency-key"];
       const processId = name === "getHeldComputerExec" && second ? decodeRouteParam(second, name) : undefined;
-      const answer = await heldComputersRoute(name, call, deps.heldComputers, { id, query: url.searchParams, ...(processId === undefined ? {} : { processId }), ...(body ? { body } : {}), ...(typeof key === "string" ? { key } : {}) });
+      const answer = await heldComputersRoute(name, call, deps.heldComputers, { id, query: url.searchParams, ...(processId === undefined ? {} : { processId }), ...(body ? { body, trustedLive: deps.heldLiveUsage?.(req) } : {}), ...(typeof key === "string" ? { key } : {}) });
       return send(res, answer.status, answer.body, { "cache-control": "no-store", ...answer.headers });
     },
   };

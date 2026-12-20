@@ -76,6 +76,11 @@ const poolOf = () =>
     },
   }));
 
+/** Start imports while a computer boots. No journal text or redactor is handed to the worker here. */
+export function warmRunCuts(): void {
+  poolOf().warm();
+}
+
 /** `make(cuts)` with `uses`' redactors, its texts cut off the event loop when they are more than INLINE_CUT_CHARS in all
  *  and every use can be made again; else here, as before. `make` must ask for the same texts whatever its redactors
  *  answer (cutCarriedWrites and stagedCut do: what they cut is read from the write, never from a cut). */

@@ -26,7 +26,7 @@
 //
 // The secret is the server's alone (runner/runner-check.ts SERVER_ONLY), so a runner never signs the ask itself:
 //   - a runner beside the server, in its process, asks the server's judge directly (besideLearningJudge);
-//   - a runner apart writes the ask as a settings row (LEARNING_ASK_PREFIX) and waits for its answer there, which the
+//   - a runner apart writes the ask as a settings row under its pool's prefix and waits for its answer there, which the
 //     server's relay (startLearningRelay) writes once the host answered.
 // The same relay carries the email hook's sends (email-hook.ts), kind `email_send`, to that hook's own URL under its own
 // secret: a run's email_send on a server with an email hook is put to the relay by emailSendOf, as a tool check is, and
@@ -34,22 +34,38 @@
 // Approval asks are not that path: they are a run's parked calls, refused once the run is final (as it is at its learning
 // end), shown in its owner's queue and answered by a person, and their answer is an approval.
 //
+// And a sixth, on any server with a launch hook: `github_token`, a run started with `github: "operator"` asking for its
+// GitHub token before a shell command (runner/operator-github.ts), with the run's id, its agent and its labels. The host
+// answers `{"token": "...", "expires_at": "<ISO-8601>"}`, or `{"unavailable": "<code>"}` for none; any other answer, or
+// none within LAUNCH_HOOK_TIMEOUT_MS, is none too. The token is never put in a verdict's words, a log or an error. Through
+// the store (a runner apart), the relay writes it sealed under the server's seal key (sealToken), which the runner opens
+// with its own: the settings row never holds it in the clear, and the row is removed once read.
+//
+// And a seventh, on a server with a launch hook and AGENTRUN_MESSAGE_CHECK=1 (message-check.ts): `message_check`, a
+// person's message to a run before it is written (a Codex client's turn, or a message a console key or session sends),
+// with the run's id, its agent, its workspace, the person, the run's labels, where it came from and its text. The host
+// answers `{"verdict": "allow"}` or `{"verdict": "refuse", "message": "...", "category": "..."}`; anything else is
+// unjudged, and an unjudged message is not written.
+//
 // Which servers judge is one settings row (LEARNING_JUDGE_KEY) the server writes at its start, as the approvers row is
 // (server-approvers.ts): a runner may run on another machine, with no server environment to read. A missing row (a
 // server from before it) judges nothing, as a self-hosted server judges nothing: what it learns is kept as it always was.
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { seal, unseal } from "./sealing.js";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fetch as undiciFetch } from "undici";
+import type { ConnectorResultAnswer, ConnectorResultQuestion, ResultGuardDeps } from "./result-guard.js";
 import { LONE_SURROGATE } from "./run-labels.js";
 import { signedRequest } from "./standard-webhooks.js";
 import { EMAIL_SEND_MS, sendToEmailHost } from "./email-hook.js";
 import { LAUNCH_HOOK_TIMEOUT_MS, type LaunchHook } from "./trigger-launch-hook.js";
+import { until as untilAbort } from "./until.js";
 import type { Settings } from "./store/index.js";
 
 /** The store.settings key of whether this server judges what its agents learn: `{ v: 1, judged, relay }`. */
 export const LEARNING_JUDGE_KEY = "learning_judge";
-/** The store.settings prefix of a runner apart's asks, each `learning_ask:<event_id>`. */
+/** The store.settings prefix of a runner apart's non-result asks, each `learning_ask:<event_id>`. */
 export const LEARNING_ASK_PREFIX = "learning_ask:";
 /** The whole ask's bound, from its write to its answer: past it, the learned text is unjudged. */
 export const LEARNING_JUDGE_MS = 10_000;
@@ -60,8 +76,15 @@ export const LEARNING_ASK_SWEEP_MS = 60_000;
 /** How often the relay reads the asks waiting, and how often a runner apart reads its own ask's answer. */
 export const LEARNING_RELAY_POLL_MS = 500;
 export const LEARNING_ANSWER_POLL_MS = 200;
-/** The most asks the relay has at the host at once. */
+/** The most non-result asks the relay has at the host at once. */
 const RELAY_IN_FLIGHT_MAX = 8;
+/** Separate row and request limits keep result checks out of the slots for calls waiting to run. */
+export const RESULT_CHECK_MS = 30_000;
+export const RESULT_SLOTS = 8;
+const RESULT_POOL = { prefix: "result_ask:", limit: RESULT_SLOTS };
+const HOST_POOL = { prefix: LEARNING_ASK_PREFIX, limit: LEARNING_ASKS_MAX };
+const poolFor = (ask: HostAsk) => ask.kind === "connector_result" ? RESULT_POOL : HOST_POOL;
+const RESULT_BUSY = "the result check pool is full";
 /** The most bytes of the host's answer read. */
 const ANSWER_MAX_BYTES = 16 * 1024;
 /** A category as the host may name it: lower case, digits and underscores; any other is left out. */
@@ -69,7 +92,7 @@ const CATEGORY = /^[a-z0-9_]{1,64}$/;
 /** The most characters of the host's words for a refusal that are kept. */
 export const MAX_HOST_WORDS = 500;
 /** The word the host answers yes with, by the ask's kind. */
-const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", learning_served: "keep", email_send: "sent" };
+const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent", github_token: "token", message_check: "allow" };
 /** The most items one `learning_served` answer is read for. */
 const SERVED_ITEMS_MAX = 256;
 
@@ -95,8 +118,17 @@ export type ServedQuestion = { readonly kind: "learning_served"; readonly agent_
 /** One email_send call of run `run_id` of agent `agent_id`, put to the email hook's host (email-hook.ts): its recipients,
  *  subject and text as the model made the call, and the Message-ID it answers (`in_reply_to`, null for none). */
 export type EmailSendQuestion = { readonly kind: "email_send"; readonly agent_id: string; readonly run_id: string; readonly to: readonly string[]; readonly cc: readonly string[]; readonly subject: string; readonly text: string; readonly in_reply_to: string | null };
-/** Any question the host is asked: a learning end's, a tool check's, what a run is about to be given, or a send. */
-export type HostQuestion = LearningQuestion | ToolCheckQuestion | ServedQuestion | EmailSendQuestion;
+/** A run started with `github: "operator"` asking for its GitHub token (runner/operator-github.ts): run `run_id` of agent
+ *  `agent_id`, and the run's labels, as its start gave them. */
+export type GithubTokenQuestion = { readonly kind: "github_token"; readonly agent_id: string; readonly run_id: string; readonly labels: Readonly<Record<string, string>> };
+/** A person's message to run `run_id` of agent `agent_id`, put to the host before it is written (message-check.ts): the
+ *  run's workspace and the person (null where the server names none), the run's labels as its start gave them, where it
+ *  came from (`attach`, a Codex client's turn; `api`, POST /runs/{id}/messages) and its text, cut of what the run holds.
+ *  `probe`: no message, only whether the host answers now (an attach's check, message-check.ts messageCheckProbe). */
+export type MessageCheckQuestion = { readonly kind: "message_check"; readonly agent_id: string; readonly run_id: string; readonly workspace: string | null; readonly caller: string | null; readonly labels: Readonly<Record<string, string>>; readonly source: "attach" | "api"; readonly text: string; readonly probe?: true };
+/** Any question the host is asked: a learning end's, a tool check's, what a run is about to be given, a send, a run's
+ *  GitHub token, or a person's message. */
+export type HostQuestion = LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | MessageCheckQuestion;
 /** One ask as it is sent: its question and `event_id`, which is its `webhook-id` too. */
 export type HostAsk = HostQuestion & { readonly event_id: string };
 export type LearningAsk = LearningQuestion & { readonly event_id: string };
@@ -107,7 +139,11 @@ export type EmailSendAsk = EmailSendQuestion & { readonly event_id: string };
  *  `message_id`, the host's, when it gave one); refused (`category`, the host's name for why, when it gave one in CATEGORY's shape; `message`, its words for
  *  it, on one line; `fix`, an `email_send` host's words for what would send it); or unjudged, in words that say why (no
  *  hook, a status, no answer in time). */
-export type HostVerdict = { readonly keep: true; readonly items?: readonly ItemVerdict[]; readonly message_id?: string } | { readonly refused: true; readonly category?: string; readonly message?: string; readonly fix?: string } | { readonly unjudged: string };
+export type HostVerdict = ({ readonly keep: true; readonly items?: readonly ItemVerdict[]; readonly message_id?: string; readonly token?: string; readonly sealed_token?: string; readonly expires_at?: number } | { readonly refused: true; readonly category?: string; readonly message?: string; readonly fix?: string; readonly result?: ConnectorResultAnswer } | { readonly unjudged: string }) & {
+  /** A `message_check` verdict's seal, as the server's relay writes it (message-check.ts sealVerdict): a runner takes
+   *  the verdict only when it opens under its seal key, for its ask. */
+  readonly seal?: string;
+};
 /** The host's verdict on one item of a `learning_served` ask, by its id. */
 export type ItemVerdict = { readonly id: string; readonly verdict: "keep" | "refuse" };
 export type LearningVerdict = HostVerdict;
@@ -118,7 +154,7 @@ export type LearningJudge = (question: LearningQuestion) => Promise<LearningVerd
 
 /** Whether this server judges (`judged`: API-only), whether it has a hook to ask (`relay`), and whether it sends its runs'
  *  mail through an email hook (`email`; absent on a row from before it: no). */
-export type LearningJudgeRow = { readonly judged: boolean; readonly relay: boolean; readonly email?: boolean };
+export type LearningJudgeRow = { readonly judged: boolean; readonly relay: boolean; readonly email?: boolean; /** The host checks each person's message first (message-check.ts). */ readonly message_check?: boolean };
 
 /** What capabilities.learning says of what this server keeps of what its agents learn (learningKeptOf). */
 export type LearningKept = { readonly kept: boolean; readonly judged_by: "host" | null; readonly not_kept?: "no_launch_hook" };
@@ -131,7 +167,7 @@ export const learningKeptOf = (apiOnly: boolean, hooked: boolean): LearningKept 
 
 /** Writes whether this server judges what its agents learn: at its start, before any runner reads it. */
 export async function writeLearningJudge(settings: Pick<Settings, "put">, row: LearningJudgeRow): Promise<void> {
-  await settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: row.judged, relay: row.relay, ...(row.email ? { email: true } : {}) });
+  await settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: row.judged, relay: row.relay, ...(row.email ? { email: true } : {}), ...(row.message_check ? { message_check: true } : {}) });
 }
 
 /** The row as the store says now: undefined when there is none (a server from before it: nothing judged); `unreadable`
@@ -144,19 +180,31 @@ export async function readLearningJudge(settings: Pick<Settings, "get">): Promis
     return "unreadable";
   }
   if (value === undefined) return undefined;
-  const row = value as { judged?: unknown; relay?: unknown; email?: unknown } | null;
+  const row = value as { judged?: unknown; relay?: unknown; email?: unknown; message_check?: unknown } | null;
   if (typeof row !== "object" || row === null || typeof row.judged !== "boolean" || typeof row.relay !== "boolean") return "unreadable";
-  return { judged: row.judged, relay: row.relay, ...(row.email === true ? { email: true } : {}) };
+  return { judged: row.judged, relay: row.relay, ...(row.email === true ? { email: true } : {}), ...(row.message_check === true ? { message_check: true } : {}) };
 }
 
 const LONE_SURROGATES = new RegExp(LONE_SURROGATE.source, "gu");
 /** The host's words for a refusal as a refusal says them: on one line, whole characters, at most MAX_HOST_WORDS of them;
  *  undefined for none (not text, or nothing left). */
 export function hostWordsOf(value: unknown): string | undefined {
+  return wordsOf(value, MAX_HOST_WORDS);
+}
+
+function wordsOf(value: unknown, max: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const line = value.replace(LONE_SURROGATES, "").replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim();
   const characters = [...line];
-  return characters.length === 0 ? undefined : characters.length > MAX_HOST_WORDS ? `${characters.slice(0, MAX_HOST_WORDS - 1).join("")}…` : line;
+  return characters.length === 0 ? undefined : characters.length > max ? `${characters.slice(0, max - 1).join("")}…` : line;
+}
+
+function refusedResult(value: Partial<ConnectorResultAnswer>): HostVerdict {
+  const text = wordsOf(value.text, 1_000);
+  const reason = value.reason_class;
+  return { refused: true, result: { verdict: "refuse", ...(text ? { text } : {}),
+    ...(typeof reason === "string" && CATEGORY.test(reason) ? { reason_class: reason } : {}),
+    ...(value.retryable === true ? { retryable: true } : {}) } };
 }
 
 /** A refusal's `category`, `message` and `fix` as the host gave them, each left out when it is not in its shape. */
@@ -180,15 +228,24 @@ function itemVerdictsOf(value: unknown): ItemVerdict[] | undefined {
   return items;
 }
 
-/** A verdict as a row or an answer holds it, or undefined when it is none. */
+/** A verdict as a row or an answer holds it (its `seal` kept beside it), or undefined when it is none. */
 export function verdictOf(value: unknown): HostVerdict | undefined {
+  const read = verdictRead(value);
+  const sealed = (value as { seal?: unknown } | null)?.seal;
+  return read && typeof sealed === "string" ? { ...read, seal: sealed } : read;
+}
+
+function verdictRead(value: unknown): HostVerdict | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const one = value as { keep?: unknown; message_id?: unknown; refused?: unknown; category?: unknown; message?: unknown; fix?: unknown; unjudged?: unknown; items?: unknown };
+  const one = value as { keep?: unknown; message_id?: unknown; refused?: unknown; category?: unknown; message?: unknown; fix?: unknown; unjudged?: unknown; items?: unknown; result?: unknown; sealed_token?: unknown; expires_at?: unknown };
   if (one.keep === true) {
+    // A run's GitHub token, as the relay writes it: sealed (sealToken), never in the clear.
+    if (typeof one.sealed_token === "string" && typeof one.expires_at === "number") return { keep: true, sealed_token: one.sealed_token, expires_at: one.expires_at };
     const items = itemVerdictsOf(one.items);
     if (items) return { keep: true, items };
     return typeof one.message_id === "string" && one.message_id ? { keep: true, message_id: one.message_id } : { keep: true };
   }
+  if (one.refused === true && one.result && typeof one.result === "object") return refusedResult(one.result);
   if (one.refused === true) return refusedOf(one);
   if (typeof one.unjudged === "string") return { unjudged: one.unjudged.slice(0, 300) };
   return undefined;
@@ -203,27 +260,79 @@ function answerVerdict(text: string, kind: HostQuestion["kind"]): HostVerdict {
   } catch {
     return { unjudged: "the host's answer is not JSON" };
   }
+  if (kind === "github_token") return githubAnswerOf(body);
   if (kind === "learning_served") {
     const items = itemVerdictsOf((body as { verdicts?: unknown } | null)?.verdicts);
     return items ? { keep: true, items } : { unjudged: "the host's answer names no verdicts" };
   }
   const verdict = (body as { verdict?: unknown } | null)?.verdict;
   if (verdict === YES[kind]) return { keep: true };
+  if (kind === "connector_result" && verdict === "refuse") return refusedResult(body as ConnectorResultAnswer);
   if (verdict === "refuse") return refusedOf(body as { category?: unknown; message?: unknown });
   return { unjudged: "the host's answer names no verdict" };
 }
 
-/** `ask` POSTed to `hook`, signed with its id, cut at `until` (ms on `now`'s clock, never past LAUNCH_HOOK_TIMEOUT_MS) or
+/** The operator's answer to a `github_token` ask: `{"token", "expires_at"}` with a token and a time that parses, kept
+ *  (expires_at in ms); `{"unavailable": "<code>"}` or anything else, none, in words that hold nothing of the answer. */
+function githubAnswerOf(body: unknown): HostVerdict {
+  const one = (typeof body === "object" && body !== null ? body : {}) as { token?: unknown; expires_at?: unknown; unavailable?: unknown };
+  const expiresAt = typeof one.expires_at === "string" ? Date.parse(one.expires_at) : Number.NaN;
+  if (typeof one.token === "string" && one.token !== "" && Number.isFinite(expiresAt)) return { keep: true, token: one.token, expires_at: expiresAt };
+  return { unjudged: typeof one.unavailable === "string" ? "the host has no GitHub token for this run" : "the host's answer names no GitHub token" };
+}
+
+/** The key a message check's verdicts are sealed with, from the server's seal key: never the seal key itself. */
+const verdictKey = (sealKey: Buffer): Buffer => createHmac("sha256", sealKey).update("agentrun message_check verdict/1").digest();
+/** A verdict's fields in one order, its seal aside: what its seal is over. */
+const verdictText = (eventId: string, verdict: HostVerdict): string => {
+  const { seal: _seal, ...rest } = verdict as HostVerdict & Record<string, unknown>;
+  return `${eventId}\n${JSON.stringify(rest, Object.keys(rest).sort())}`;
+};
+
+/** `verdict` to ask `ask` as the server writes it for a runner: a `message_check` verdict sealed (HMAC-SHA256 over its
+ *  ask's id and its fields, under a key made from `sealKey`), so a runner takes only a verdict the server gave for its
+ *  own ask, never one written into the store by anything else; with no key, unjudged. Any other kind as it is. */
+export function sealVerdict(verdict: HostVerdict, ask: HostAsk, sealKey: Buffer | undefined): HostVerdict {
+  if (ask.kind !== "message_check") return verdict;
+  if (!sealKey) return { unjudged: "the server has no key to seal a message check's verdict with" };
+  const { seal: _seal, ...plain } = verdict as HostVerdict & Record<string, unknown>;
+  return { ...(plain as HostVerdict), seal: createHmac("sha256", verdictKey(sealKey)).update(verdictText(ask.event_id, plain as HostVerdict)).digest("base64") };
+}
+
+/** `verdict` to ask `eventId` as a runner takes it: its seal opened under `sealKey` (sealVerdict), else unjudged. */
+export function openVerdict(verdict: HostVerdict, eventId: string, sealKey: Buffer | undefined): HostVerdict {
+  if (!sealKey || typeof verdict.seal !== "string") return { unjudged: "the check's answer carries no seal of this server's" };
+  const want = createHmac("sha256", verdictKey(sealKey)).update(verdictText(eventId, verdict)).digest();
+  const given = Buffer.from(verdict.seal, "base64");
+  if (given.length !== want.length || !timingSafeEqual(given, want)) return { unjudged: "the check's answer is not sealed by this server for this ask" };
+  const { seal: _seal, ...plain } = verdict as HostVerdict & Record<string, unknown>;
+  return plain as HostVerdict;
+}
+
+/** The AAD a run's GitHub token is sealed under in the relay's answer to ask `eventId`. */
+const tokenAad = (eventId: string): string => `learning_ask|github_token|${eventId}`;
+
+/** `verdict` as the relay writes it on ask `eventId`'s row: a GitHub token sealed under `sealKey`, never in the clear (no
+ *  key: none at all, unjudged); any other verdict as it is. */
+export function sealToken(verdict: HostVerdict, eventId: string, sealKey: Buffer | undefined): HostVerdict {
+  if (!("keep" in verdict) || verdict.token === undefined) return verdict;
+  if (!sealKey || verdict.expires_at === undefined) return { unjudged: "the relay has no key to seal a GitHub token with" };
+  return { keep: true, sealed_token: seal(sealKey, Buffer.from(verdict.token, "utf8"), tokenAad(eventId)).toString("base64"), expires_at: verdict.expires_at };
+}
+
+/** `ask` POSTed to `hook`, signed with its id, cut at `until` (ms on `now`'s clock, bounded by the question kind) or
  *  by `stop`. A redirect is not followed. Never throws. */
 export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, stop?: AbortSignal, now: () => number = Date.now): Promise<HostVerdict> {
-  const left = Math.min(LAUNCH_HOOK_TIMEOUT_MS, until - now());
-  if (left <= 0) return { unjudged: `the host was not asked within ${LEARNING_JUDGE_MS / 1000} s` };
+  const budget = ask.kind === "connector_result" ? RESULT_CHECK_MS : LAUNCH_HOOK_TIMEOUT_MS;
+  const left = Math.min(budget, until - now());
+  if (left <= 0) return { unjudged: `the host was not asked within ${budget / 1000} s` };
   const body = JSON.stringify(ask);
-  const headers = signedRequest(hook.secret, ask.event_id, String(Math.floor(now() / 1000)), body, ask.kind === "tool_check" ? "agentrun-serve-tool-check/1" : "agentrun-serve-learning-judge/1");
+  const headers = signedRequest(hook.secret, ask.event_id, String(Math.floor(now() / 1000)), body, ask.kind === "tool_check" ? "agentrun-serve-tool-check/1" : ask.kind === "github_token" ? "agentrun-serve-github-token/1" : ask.kind === "message_check" ? "agentrun-serve-message-check/1" : "agentrun-serve-learning-judge/1");
   const signal = AbortSignal.any([AbortSignal.timeout(left), ...(hook.bound ? [hook.bound(left)] : []), ...(stop ? [stop] : [])]);
   try {
     const res = await undiciFetch(hook.url, { method: "POST", redirect: "manual", signal, headers, body });
-    if (res.status < 200 || res.status > 299) {
+    // A GitHub token comes on 200 alone (githuboperator/1); every other kind takes any 2xx.
+    if (res.status < 200 || res.status > 299 || (ask.kind === "github_token" && res.status !== 200)) {
       await res.body?.cancel().catch(() => undefined);
       return { unjudged: `the host answered ${res.status}` };
     }
@@ -241,22 +350,24 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
     return answerVerdict(Buffer.concat(chunks).toString("utf8"), ask.kind);
   } catch (error) {
     if (stop?.aborted) return { unjudged: "the server stopped before the host answered" };
-    if ((error as Error).name === "TimeoutError" || signal.aborted) return { unjudged: `the host did not answer within ${LEARNING_JUDGE_MS / 1000} s` };
+    if ((error as Error).name === "TimeoutError" || signal.aborted) return { unjudged: `the host did not answer within ${budget / 1000} s` };
     return { unjudged: "the host was not reached" };
   }
 }
 
+export type AskStore = Pick<Settings, "get" | "putIfAbsent" | "removeIf" | "replaceIf">;
 type AskBase = { readonly v: 1; readonly until: number; readonly ask: HostAsk };
 type AskRow = AskBase & (
   | { readonly state: "asked" }
   | { readonly state: "taken" }
+  | { readonly state: "cancelled" }
   | { readonly state: "answered"; readonly verdict: HostVerdict; readonly answeredAt: number }
 );
 type AskIn<S extends AskRow["state"]> = AskRow & { readonly state: S };
 type TakenAsk = { readonly row: AskIn<"taken">; readonly raw: object };
 
-type AskSnapshot = { readonly raw: object; readonly until: number } & (
-  | { readonly state: "asked"; readonly ask: HostAsk }
+type AskSnapshot = { readonly raw: object; readonly until: number; readonly ask: HostAsk } & (
+  | { readonly state: "asked" | "cancelled" }
   | { readonly state: "taken" | "legacy-taken" }
   | { readonly state: "answered"; readonly verdict: unknown; readonly answeredAt: unknown }
 );
@@ -265,8 +376,8 @@ function askRowOf(value: unknown): AskSnapshot | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const row = value as { v?: unknown; state?: unknown; until?: unknown; ask?: unknown; verdict?: unknown; answeredAt?: unknown };
   if (row.v !== 1 || typeof row.until !== "number" || typeof row.ask !== "object" || row.ask === null) return undefined;
-  const snapshot = { raw: value, until: row.until };
-  if (row.state === "asked") return { ...snapshot, state: "asked", ask: row.ask as HostAsk };
+  const snapshot = { raw: value, until: row.until, ask: row.ask as HostAsk };
+  if (row.state === "asked" || row.state === "cancelled") return { ...snapshot, state: row.state };
   if (row.state === "taken") {
     // Extra answer fields on a legacy take carry no verdict. Its exact value still owns the take until expiry.
     return { ...snapshot, state: "verdict" in row || "answeredAt" in row ? "legacy-taken" : "taken" };
@@ -274,17 +385,22 @@ function askRowOf(value: unknown): AskSnapshot | undefined {
   if (row.state === "answered") return { ...snapshot, state: "answered", verdict: row.verdict, answeredAt: row.answeredAt };
 }
 
+function sameResult(row: AskSnapshot | undefined, expected: AskBase): row is AskSnapshot {
+  return row?.ask.kind === "connector_result" && row.ask.event_id === expected.ask.event_id && row.until === expected.until;
+}
+
 type AskMove =
   | [kind: "reserve", settings: Pick<Settings, "putIfAbsent">, row: AskIn<"asked">]
   | [kind: "take", settings: Pick<Settings, "replaceIf">, was: AskSnapshot]
   | [kind: "answer", settings: Pick<Settings, "replaceIf">, taken: TakenAsk, verdict: HostVerdict, at: number]
+  | [kind: "cancel", settings: AskStore, asked: AskIn<"asked">]
   | [kind: "remove", settings: Pick<Settings, "removeIf">, was: unknown];
 
 /** Use the original stored value for comparisons, including fields outside the canonical phase shapes. */
 async function moveAsk(key: string, ...move: AskMove): Promise<boolean | TakenAsk> {
   switch (move[0]) {
     case "reserve":
-      return (await move[1].putIfAbsent(key, move[2], { prefix: LEARNING_ASK_PREFIX, limit: LEARNING_ASKS_MAX })) !== undefined;
+      return (await move[1].putIfAbsent(key, move[2], poolFor(move[2].ask))) !== undefined;
     case "take": {
       const [, settings, was] = move;
       if (was.state !== "asked") return false;
@@ -297,6 +413,19 @@ async function moveAsk(key: string, ...move: AskMove): Promise<boolean | TakenAs
       const row: AskIn<"answered"> = { ...taken.row, state: "answered", verdict, answeredAt };
       return settings.replaceIf(key, taken.raw, { ...taken.raw, ...row });
     }
+    case "cancel": {
+      const [, settings, asked] = move;
+      // One attempt per possible phase: a take and then an answer may win the comparison.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const row = askRowOf(await settings.get(key));
+        if (!sameResult(row, asked)) return false;
+        if (row.state === "cancelled") return true;
+        if (row.state === "taken" || row.state === "legacy-taken") {
+          if (await settings.replaceIf(key, row.raw, { ...row.raw, state: "cancelled" })) return true;
+        } else if (await settings.removeIf(key, row.raw)) return true;
+      }
+      return false;
+    }
     case "remove":
       return move[1].removeIf(key, move[2]);
   }
@@ -304,29 +433,42 @@ async function moveAsk(key: string, ...move: AskMove): Promise<boolean | TakenAs
 
 /** A runner apart's ask: written as a row the server's relay answers, read until `until`, then taken back. A verdict the
  *  relay wrote past `until`, or with no time written, is unjudged however it is read. Never throws. */
-export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): Promise<HostVerdict> {
+export async function askThroughStore(settings: AskStore, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}, signal?: AbortSignal): Promise<HostVerdict> {
   const now = clock.now ?? Date.now;
   const sleep = clock.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
-  const key = `${LEARNING_ASK_PREFIX}${ask.event_id}`;
+  const key = poolFor(ask).prefix + ask.event_id;
+  const stop = ask.kind === "connector_result" ? signal : undefined;
+  const cancelled = { unjudged: "the result check stopped" };
+  if (stop?.aborted) return cancelled;
   // The bound as words say it: the whole ask's, from now.
   const bound = `${Math.max(1, Math.round((until - now()) / 1000))} s`;
   const asked: AskIn<"asked"> = { v: 1, state: "asked", until, ask };
   try {
-    if (!(await moveAsk(key, "reserve", settings, asked))) return { unjudged: `${LEARNING_ASKS_MAX} asks are already waiting for the host` };
+    if (!(await moveAsk(key, "reserve", settings, asked))) return { unjudged: ask.kind === "connector_result" ? RESULT_BUSY : `${LEARNING_ASKS_MAX} asks are already waiting for the host` };
   } catch {
     return { unjudged: "the ask could not be written" };
   }
+  const cancel = async () => {
+    await moveAsk(key, "cancel", settings, asked).catch(() => false);
+    return cancelled;
+  };
   let seen: unknown = asked;
   const answered = async (value: unknown): Promise<HostVerdict | undefined> => {
     const row = askRowOf(value);
+    if (ask.kind === "connector_result" && !sameResult(row, asked)) return { unjudged: "the result ask is no longer present" };
     if (row?.state !== "answered") return undefined;
     await moveAsk(key, "remove", settings, value).catch(() => undefined);
     if (typeof row.answeredAt !== "number" || row.answeredAt > until) return { unjudged: `the host did not answer within ${bound}` };
     return verdictOf(row.verdict) ?? { unjudged: "the relay's answer could not be read" };
   };
   while (now() < until) {
-    await sleep(Math.max(1, Math.min(clock.pollMs ?? LEARNING_ANSWER_POLL_MS, until - now())));
+    if (stop?.aborted) return cancel();
+    const wait = sleep(Math.max(1, Math.min(clock.pollMs ?? LEARNING_ANSWER_POLL_MS, until - now())));
+    if (stop) await untilAbort(wait, stop).catch(() => undefined);
+    else await wait;
+    if (stop?.aborted) return cancel();
     const value = await settings.get(key).catch(() => seen);
+    if (stop?.aborted) return cancel();
     if (value === undefined) return { unjudged: "the ask was gone before the host answered" };
     seen = value;
     const verdict = await answered(value);
@@ -334,6 +476,7 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
   }
   // Past the bound: taken back, so a relay still asking the host finds it gone and writes nothing.
   const last = await settings.get(key).catch(() => seen);
+  if (stop?.aborted) return cancel();
   const late = await answered(last);
   if (late) return late;
   if (last !== undefined) await moveAsk(key, "remove", settings, last).catch(() => undefined);
@@ -351,22 +494,33 @@ const hostAnswer = (hooks: { readonly hook?: LaunchHook | undefined; readonly em
  *  and set), asks its host (`hook`, or for a send `emailHook`: hostAnswer), and writes the verdict on its row; an ask its
  *  runner never took back is removed LEARNING_ASK_SWEEP_MS past its bound. A read or write that fails is tried at the
  *  next poll; close() stops it and cuts the asks in flight. */
-export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook?: LaunchHook | undefined; readonly emailHook?: LaunchHook | undefined; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number }): { close(): Promise<void> } {
+export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "get" | "replaceIf" | "removeIf">; readonly hook?: LaunchHook | undefined; readonly emailHook?: LaunchHook | undefined; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number; /** The server's seal key: a run's GitHub token is written sealed under it (sealToken), and a message check's verdict sealed with it (message-check.ts sealVerdict). */ readonly sealKey?: Buffer; /** Each GitHub token the host gave, and when it expires: the server's secret stores cut it while it lives. */ readonly seen?: (token: string, expiresAt: number) => void; /** Each ask the host answered, with its verdict (message-check.ts: a refusal forgets its person's attach probe). */ readonly answered?: (ask: HostAsk, verdict: HostVerdict) => void }): { close(): Promise<void> } {
+  const calls = startPool(deps, LEARNING_ASK_PREFIX, RELAY_IN_FLIGHT_MAX);
+  const results = deps.hook && startPool(deps, RESULT_POOL.prefix, RESULT_SLOTS);
+  return { close: async () => { await Promise.all([calls.close(), results?.close()]); } };
+}
+
+// Poll independently so even a slow read of result rows cannot hold up a call.
+function startPool(deps: Parameters<typeof startLearningRelay>[0], prefix: string, slots: number) {
   const now = deps.now ?? Date.now;
   const stopped = new AbortController();
-  const inFlight = new Set<Promise<void>>();
+  const results = prefix === RESULT_POOL.prefix;
+  const inFlight = new Set<{ key: string; row: AskBase; stop: AbortController; done: Promise<void> }>();
   let timer: NodeJS.Timeout | undefined;
   let tick: Promise<void> = Promise.resolve();
   let failing = false;
-  const answer = async (key: string, taken: TakenAsk): Promise<void> => {
-    const verdict = await hostAnswer(deps, taken.row.ask, taken.row.until, stopped.signal, now);
+  const answer = async (key: string, taken: TakenAsk, signal: AbortSignal): Promise<void> => {
+    const answered = await hostAnswer(deps, taken.row.ask, taken.row.until, signal, now);
+    if ("keep" in answered && answered.token !== undefined) deps.seen?.(answered.token, answered.expires_at ?? now());
+    deps.answered?.(taken.row.ask, answered);
+    const verdict = sealVerdict(sealToken(answered, taken.row.ask.event_id, deps.sealKey), taken.row.ask, deps.sealKey);
     // Its runner took it back past its bound: the verdict lands nowhere. One written past it is read as unjudged.
     await moveAsk(key, "answer", deps.settings, taken, verdict, now()).catch(() => false);
   };
   const pass = async (): Promise<void> => {
     let rows: Awaited<ReturnType<Settings["all"]>>;
     try {
-      rows = await deps.settings.all({ prefix: LEARNING_ASK_PREFIX });
+      rows = await deps.settings.all({ prefix });
       if (failing) deps.log?.("learning judge: the relay reads its asks again");
       failing = false;
     } catch (error) {
@@ -374,19 +528,48 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
       failing = true;
       return;
     }
-    for (const { key, value } of rows) {
+    // Results can disappear when a caller stops. Drain those requests before admitting more in this poll.
+    const snapshots = rows.map(({ key, value }) => ({ key, value, row: askRowOf(value) }));
+    if (results && inFlight.size) {
+      const live = new Map(snapshots.map(({ key, row }) => [key, row]));
+      const cancelled = [];
+      for (const job of inFlight) {
+        const row = live.get(job.key);
+        if (row?.state === "taken" && sameResult(row, job.row)) continue;
+        job.stop.abort();
+        cancelled.push(job.done);
+      }
+      await Promise.all(cancelled);
+    }
+    for (const { key, value, row } of snapshots) {
       if (stopped.signal.aborted) return;
-      const row = askRowOf(value);
+      if (row && (row.ask.kind === "connector_result") !== results) continue;
+      if (results && row && key !== prefix + row.ask.event_id) continue;
       const at = now();
-      if (!row || at > row.until + LEARNING_ASK_SWEEP_MS) {
+      if (!row || (results && row.state === "cancelled") || at > row.until + LEARNING_ASK_SWEEP_MS) {
         await moveAsk(key, "remove", deps.settings, value).catch(() => false);
         continue;
       }
-      if (row.state !== "asked" || at >= row.until || inFlight.size >= RELAY_IN_FLIGHT_MAX) continue;
+      if (row.state !== "asked" || at >= row.until || inFlight.size >= slots) continue;
       const taken = await moveAsk(key, "take", deps.settings, row).catch(() => false);
       if (typeof taken !== "object") continue;
-      const one = answer(key, taken).finally(() => inFlight.delete(one));
-      inFlight.add(one);
+      if (results) {
+        // A cancellation can land after the take and before the send.
+        let current: AskSnapshot | undefined;
+        try {
+          current = askRowOf(await deps.settings.get(key));
+        } catch {
+          await moveAsk(key, "answer", deps.settings, taken, { unjudged: "the taken result could not be read" }, now()).catch(() => false);
+          continue;
+        }
+        if (!sameResult(current, taken.row)) continue;
+        if (current.state === "cancelled") await moveAsk(key, "remove", deps.settings, current.raw).catch(() => false);
+        if (current.state !== "taken") continue;
+      }
+      const stop = new AbortController();
+      const signal = AbortSignal.any([stopped.signal, stop.signal]);
+      const job = { key, row: taken.row, stop, done: answer(key, taken, signal).finally(() => inFlight.delete(job)) };
+      inFlight.add(job);
     }
   };
   const arm = () => {
@@ -403,13 +586,13 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
       stopped.abort();
       clearTimeout(timer);
       await tick;
-      await Promise.all([...inFlight]);
+      await Promise.all([...inFlight].map(job => job.done));
     },
   };
 }
 
 /** The host a server answers runners beside it with, in its process, by the data directory they share. */
-const beside = new Map<string, (ask: HostAsk, until: number) => Promise<HostVerdict>>();
+const beside = new Map<string, (ask: HostAsk, until: number, signal?: AbortSignal) => Promise<HostVerdict>>();
 const dataKey = (data: string): string => {
   try {
     return realpathSync(resolve(data));
@@ -420,9 +603,15 @@ const dataKey = (data: string): string => {
 
 /** Sets the judge runners beside a server on `data` ask in its process (the server's hooks: its launch hook, and for a
  *  send its email hook); answers its removal. */
-export function besideLearningJudge(data: string, hook: LaunchHook | undefined, emailHook?: LaunchHook): () => void {
+export function besideLearningJudge(data: string, hook: LaunchHook | undefined, emailHook?: LaunchHook, seen?: (token: string, expiresAt: number) => void, answered?: (ask: HostAsk, verdict: HostVerdict) => void, sealKey?: Buffer): () => void {
   const key = dataKey(data);
-  const judge = (ask: HostAsk, until: number) => hostAnswer({ hook, emailHook }, ask, until);
+  const judge = async (ask: HostAsk, until: number, signal?: AbortSignal) => {
+    const verdict = await hostAnswer({ hook, emailHook }, ask, until, signal);
+    if ("keep" in verdict && verdict.token !== undefined) seen?.(verdict.token, verdict.expires_at ?? Date.now());
+    answered?.(ask, verdict);
+    // Sealed as the relay's are, so a runner takes a message check's verdict on one rule whichever way it came.
+    return sealVerdict(verdict, ask, sealKey);
+  };
   beside.set(key, judge);
   return () => {
     if (beside.get(key) === judge) beside.delete(key);
@@ -432,7 +621,7 @@ export function besideLearningJudge(data: string, hook: LaunchHook | undefined, 
 /** The judge a run's learning end on `data` asks, by the server's row read at each ask: none where the server judges
  *  nothing; where it judges, the server's judge in this process when the runner is beside it, else an ask through the
  *  store; unjudged where it judges with no hook to ask, or the row can't be read. */
-export function learningJudgeOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): LearningJudge {
+export function learningJudgeOf(settings: AskStore, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): LearningJudge {
   const now = clock.now ?? Date.now;
   return async (question) => {
     const row = await readLearningJudge(settings);
@@ -445,10 +634,27 @@ export function learningJudgeOf(settings: Pick<Settings, "get" | "putIfAbsent" |
 
 /** `ask` put to the server's host: in this process when the runner is beside it, else through the store (always, with no
  *  `data` to find it by). */
-const asked = (settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, data: string | undefined, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number }): Promise<HostVerdict> => {
+export const asked = (settings: AskStore, data: string | undefined, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number }, signal?: AbortSignal): Promise<HostVerdict> => {
   const here = data === undefined ? undefined : beside.get(dataKey(data));
-  return here ? here(ask, until) : askThroughStore(settings, ask, until, clock);
+  return here ? here(ask, until, signal) : askThroughStore(settings, ask, until, clock, signal);
 };
+
+/** One result check per delivery. Only the launch hook's host sees the question, through the same relay as tool checks. */
+export async function connectorResultCheckOf(
+  settings: AskStore, data?: string,
+  clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {},
+): Promise<ResultGuardDeps["check"]> {
+  const row = await readLearningJudge(settings);
+  if (row === "unreadable") return async () => ({ verdict: "unjudged" });
+  if (!row?.relay) return undefined;
+  return async (question, signal) => {
+    const until = (clock.now ?? Date.now)() + RESULT_CHECK_MS;
+    const answer = await asked(settings, data, { ...question, event_id: `res_${randomUUID().replaceAll("-", "")}` }, until, clock, signal);
+    if ("keep" in answer) return { verdict: "allow" };
+    if ("refused" in answer) return answer.result ?? { verdict: "refuse" };
+    return answer.unjudged === RESULT_BUSY ? { verdict: "unjudged", skipped: "busy" } : { verdict: "unjudged" };
+  };
+}
 
 /** Asks the host about one call a tool quota checks. Never throws: a failure is unjudged, and so is a server with no
  *  hook to ask (or a row that can't be read): a checked call is never let through unasked. */
@@ -456,7 +662,7 @@ export type ToolCheck = (question: ToolCheckQuestion) => Promise<HostVerdict>;
 
 /** The check a run's gate on `data` asks, by the server's row read at each ask (its `relay`: whether the server has a
  *  hook): the server's host in this process when the runner is beside it, else an ask through the store. */
-export function toolCheckOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): ToolCheck {
+export function toolCheckOf(settings: AskStore, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): ToolCheck {
   const now = clock.now ?? Date.now;
   return async (question) => {
     const row = await readLearningJudge(settings);
@@ -476,7 +682,7 @@ export type ServedCheck = (question: ServedQuestion) => Promise<HostVerdict | un
  *  agents learn as it is kept), the server's host, in this process when the runner is beside it, else an ask through the
  *  store. Any other server asks nothing (undefined): a hook's host on a server not API-only was never told it judges
  *  learning, and would answer an ask it does not know with no verdict, which would withhold everything its agents learned. */
-export function servedCheckOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): ServedCheck {
+export function servedCheckOf(settings: AskStore, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): ServedCheck {
   const now = clock.now ?? Date.now;
   return async (question) => {
     const row = await readLearningJudge(settings);
@@ -507,12 +713,43 @@ export async function emailModeOf(settings: Pick<Settings, "get">): Promise<Emai
 /** The send a run's email_send on `data` makes, by the server's row read at each send: the server's email hook's host,
  *  in this process when the runner is beside it, else through the store (always, with no `data`). `eventId`: the call's
  *  own (`<run_id>:<call id>`), its webhook-id, the same on a retry, so the host sends it once. */
-export function emailSendOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string | undefined, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): EmailSend {
+export function emailSendOf(settings: AskStore, data: string | undefined, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): EmailSend {
   const now = clock.now ?? Date.now;
   return async (question, eventId) => {
     const row = await readLearningJudge(settings);
     if (row === "unreadable") return { unjudged: "whether this server sends mail through its host could not be read" };
     if (row === undefined || row.email !== true) return { unjudged: "this server has no email hook to send mail with" };
     return asked(settings, data, { ...question, event_id: eventId }, now() + EMAIL_SEND_MS, clock);
+  };
+}
+
+/** Asks the operator's host for a run's GitHub token (runner/operator-github.ts): the token and when it expires (ms), or
+ *  undefined for none. Never throws. */
+export type GithubTokenAsk = (question: GithubTokenQuestion) => Promise<{ readonly token: string; readonly expiresAt: number } | undefined>;
+
+/** The ask a claim on `data` makes for its run's GitHub token, by the server's row read at each ask: none where the server
+ *  has no launch hook (`relay` false, or a row from before it); else the server's host, in this process when the runner is
+ *  beside it, else through the store, its answer opened with `sealKey` (the runner's: the relay seals it under the
+ *  server's). Its event id is a new UUID, its `webhook-id` too; its bound LAUNCH_HOOK_TIMEOUT_MS. */
+export function githubTokenOf(settings: AskStore, data: string | undefined, options: { readonly sealKey?: Buffer | undefined; readonly now?: () => number; readonly sleep?: (ms: number) => Promise<void>; readonly pollMs?: number } = {}): GithubTokenAsk {
+  const now = options.now ?? Date.now;
+  return async (question) => {
+    const row = await readLearningJudge(settings).catch(() => "unreadable" as const);
+    if (row === "unreadable" || row === undefined || !row.relay) return undefined;
+    const eventId = randomUUID();
+    let verdict: HostVerdict;
+    try {
+      verdict = await asked(settings, data, { ...question, event_id: eventId }, now() + LAUNCH_HOOK_TIMEOUT_MS, options);
+    } catch {
+      return undefined;
+    }
+    if (!("keep" in verdict) || verdict.expires_at === undefined) return undefined;
+    if (verdict.token !== undefined) return { token: verdict.token, expiresAt: verdict.expires_at };
+    if (verdict.sealed_token === undefined || !options.sealKey) return undefined;
+    try {
+      return { token: unseal(options.sealKey, Buffer.from(verdict.sealed_token, "base64"), tokenAad(eventId)).toString("utf8"), expiresAt: verdict.expires_at };
+    } catch {
+      return undefined;
+    }
   };
 }

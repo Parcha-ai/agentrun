@@ -7,6 +7,7 @@
 // fal call.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { SAMPLES } from "./fixtures/media-samples.mjs";
 
 const load = () => import("../dist/fal-price.js");
 const text = (body) => ({ content: [{ type: "text", text: JSON.stringify(body) }] });
@@ -149,7 +150,7 @@ test("a rise in get_pricing's rate raises the hold; a fall never lowers it under
   assert.match((await falQuote(OMNIHUMAN, input, { unit: "minutes", unitPrice: 8.4 }, { media })).unpriceable ?? "", /decided per second/);
 });
 
-test("a job held at the longest its OpenAPI takes, as its audio could not be read, is quoted as estimated; one held at its audio's own length is not", async () => {
+test("a job held at the longest its OpenAPI takes, as no length was read for it, is quoted as estimated; one held at its audio's own length is not", async () => {
   const { falQuote } = await load();
   const media = readers(9.4);
   const price = { unit: "seconds", unitPrice: 0.05 };
@@ -162,10 +163,10 @@ test("a job held at the longest its OpenAPI takes, as its audio could not be rea
   const read = await falQuote(H3_LIPSYNC, { image_url: IMAGE, audio_url: VOICE, resolution: "1080P" }, price, { media, lengths: NO_RULES });
   atLeast(read, 10 * 0.16, "read audio");
   assert.ok(!read.words.startsWith("estimated:"), read.words);
-  // H3 relight never reads its video, so it is always held at its longest, as before: charged, not estimated.
+  // H3 relight never reads its video, so it is always held at its longest, the same figure as before, and estimated.
   const relight = await falQuote("minimax/h3-max/relight", { video_url: MP4 }, { unit: "units", unitPrice: 0.05 }, { media, lengths: NO_RULES });
   atLeast(relight, 15 * 0.08, "relight");
-  assert.ok(!relight.words.startsWith("estimated:"), relight.words);
+  assert.ok(relight.words.startsWith("estimated: "), relight.words);
 });
 
 test("a measured 900 s audio and an unread one hold the same figures; only the unread one is estimated, and both name their units at the base rate, not as seconds", async () => {
@@ -197,6 +198,25 @@ test("an audio off fal's media is not read on a server's own fal key: held at th
   assert.match((await falQuote(SCRIBE_2, { audio_url: elsewhere }, { unit: "minutes", unitPrice: 0.008 }, { media })).unpriceable ?? "", /not an https URL on fal\.media/);
   assert.match((await falQuote(KLING_PRO, { image_url: IMAGE }, { unit: "seconds", unitPrice: 0.115 }, { media })).unpriceable ?? "", /names no audio_url/);
   assert.deepEqual(read, []);
+});
+
+test("a measured MP3 from another host keeps its format and bytes on upload", async () => {
+  const { falMeter } = await load();
+  const { bytes } = SAMPLES.mp3Cbr;
+  const uploads = [];
+  const copy = "https://v3b.fal.media/files/b/up/input.mp3";
+  const ask = async (tool, args) => {
+    if (tool === "get_pricing") return pricing(0.0125, "minutes")(tool, args);
+    assert.equal(tool, "upload_file");
+    uploads.push(args);
+    return text({ cdn_url: copy });
+  };
+  const media = async () => bytes;
+  const input = { audio_url: "https://media.example/clip" };
+  const quote = await falMeter({ media }).quote("run_model", { endpoint_id: CLEAN, input }, ask, signal);
+  assert.deepEqual(uploads, [{ file_name: "input.mp3", data: Buffer.from(bytes).toString("base64") }]);
+  assert.equal(quote.args.input.audio_url, copy);
+  assert.equal(quote.holdUsd, 0.0125);
 });
 
 test("on the MCP route an audio on another host is copied to fal's storage, the job leaves naming the copy, and is booked at its hold", async () => {
@@ -262,4 +282,16 @@ test("the per-minute endpoints billed by their input media are held in whole min
   atLeast(await falQuote("fal-ai/elevenlabs/speech-to-text", { audio_url: VOICE }, { unit: "minutes", unitPrice: 0.03 }, { media: readers(61), lengths: NO_RULES }), 0.06, "speech-to-text, 61 s");
   const named = new Map(falTable().endpoints.map((entry) => [entry.endpoint, entry.named]));
   for (const endpoint of ["fal-ai/elevenlabs/speech-to-text", "fal-ai/elevenlabs/audio-isolation", "fal-ai/sync-lipsync/v2"]) assert.ok(named.get(endpoint).includes("BILLING_STEP"), endpoint);
+});
+
+test("clean audio rounds to seconds before started minutes, only for this endpoint", async () => {
+  const { falQuote } = await load();
+  for (const [seconds, minutes] of [[0.4, 1], [60, 1], [60.25, 1], [60.499, 1], [60.5, 2], [119.9, 2], [120.4, 2], [120.5, 3], [181, 4], [1800, 30]]) {
+    const quote = await falQuote(CLEAN, { audio_url: VOICE }, { unit: "minutes", unitPrice: 0.0125 }, { media: readers(seconds), lengths: NO_RULES });
+    assert.equal(quote.units, minutes, String(seconds));
+    assert.equal(quote.usd, Number((minutes * 0.0125).toFixed(6)));
+    assert.ok(quote.words.includes(`${seconds} s as it plays`));
+  }
+  const other = await falQuote(SCRIBE_2, { audio_url: VOICE }, { unit: "minutes", unitPrice: 0.008 }, { media: readers(60.25), lengths: NO_RULES });
+  assert.equal(other.usd, 0.016);
 });

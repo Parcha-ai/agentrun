@@ -50,8 +50,9 @@ test("beforeCreate runs once the session's creating record is in the store, and 
     // Read inside the commit: a document read in a commit is that commit's, never used once it has settled.
     const seen = await open.commit(async (tx) => {
       const last = (await tx.doc(docs.Sessions, open.conversationId)).sessions.at(-1);
-      return last ? { state: last.state, tag: last.tag } : undefined;
+      return last ? { state: last.state, tag: last.tag, start: last.spent.chargedThrough } : undefined;
     });
+    assert.equal(open.createdAt, seen.start);
     order.push(["barrier", open.tag, seen?.state, seen?.tag]);
   });
   assert.equal(results[0]?.isError, false, JSON.stringify(results[0]));

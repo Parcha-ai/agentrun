@@ -6,7 +6,10 @@
 // A session is the CLI's process here on the runner, handed over to the person's machine (agent-attach.ts) and stopped
 // at the claim's end; its `ended` resolves, with why, when it ends with nobody stopping it.
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
-import { isAbsolute, join, relative } from "node:path";
+import type { PaneSlot } from "./run-child-host.js";
+import type { PaneGithub } from "./pane-bridge.js";
+import { chmod, realpath } from "node:fs/promises";
+import { isAbsolute, join, relative, sep } from "node:path";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { AGY_CLI, CLAUDE_CLI, CLAUDE_HARNESS, CODEX_CLI, CODEX_WIRE, PI_CLI, type AttachCli } from "../attach-clis.js";
@@ -23,6 +26,7 @@ import type { SectionSource } from "./pane-instructions.js";
 import type { PaneMcp, PaneMcpOptions } from "./pane-mcp.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
 import { PANE_STATE, ROLLOUT } from "./pane-rollout.js";
+import type { SubagentPolicy } from "../subagents-setting.js";
 
 const MARK = "agentrun.pane";
 export { PANE_STATE, ROLLOUT };
@@ -40,10 +44,13 @@ export const PANE_STATE_CEILING = 64 * 1024 * 1024;
 
 /** For tests: the pane's bounds. `turnSettleMs`: how long nothing works before its turn reads ended (PANE_TURN_SETTLE_MS).
  *  `generationWaitMs`: how long a stopped request's booking waits for OpenRouter's record of it (GENERATION_WAIT_MS). */
-export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number; readonly turnSettleMs?: number; readonly generationWaitMs?: number };
+/** `layerMs`: how long a claim waits for each instruction layer on the workspace disk (pane-folder.ts LAYER_MS).
+ *  `primeMs`: how long it waits for the keys granted to its agent (pane-loop.ts PRIME_MS). */
+export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number; readonly turnSettleMs?: number; readonly generationWaitMs?: number; readonly layerMs?: number; readonly primeMs?: number };
 
 /** What the pane's loop is given by its runner, the run spec's deps and the pane's own. */
 export type PaneHost = AdapterSpecDeps & {
+  readonly takePaneSlot?: () => Promise<PaneSlot | undefined>;
   readonly paneTimes?: PaneTimes;
   readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string>; readonly jail?: string };
   readonly panePi?: { readonly binary?: string };
@@ -65,11 +72,15 @@ export type PaneSession = { stop(end?: SessionEnd): Promise<void>; readonly ende
 
 /** What every session is started with, whatever its CLI: the claim's sandbox maker, booking, handover and clock. */
 export type PaneCommon = {
+  readonly serverFacts: AdapterSpecDeps["serverFacts"];
+  readonly paneSlot?: PaneSlot;
   /** The runner's claim, checked on the store's clock. The signal ends access even while the session drains. */
   readonly claim: { readonly signal: AbortSignal; underClaim<T>(operation: () => Promise<T>): Promise<T> };
   readonly runId: string;
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
   readonly secrets?: PaneSecrets;
+  /** The run's operator GitHub tokens, for each command the bridge runs (pane-bridge.ts `github`). */
+  readonly github?: PaneGithub;
   readonly makeBox: (lost: (words: string) => void) => Promise<CodexBox>;
   /** A private folder of this claim's (token files), removed with the claim's folder. */
   readonly dir: string;
@@ -77,6 +88,9 @@ export type PaneCommon = {
   /** A request of the CLI's the session's model proxy refused before it was sent (PtyPaneCommon.refused). */
   readonly refused?: (refusal: { readonly status: number; readonly message: string }) => void;
   readonly effort?: string;
+  /** Whether the CLI may start sub-agents of its own, and how many (subagents-setting.ts resolveSubagents). Absent: none,
+   *  as before the setting. */
+  readonly subagents?: SubagentPolicy;
   readonly live?: { readonly host: string; readonly bind: string };
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
   /** The session's one activity clock, shared with the loop's own uses (its model requests). */
@@ -87,6 +101,9 @@ export type PaneCommon = {
   readonly log: (line: string) => void;
   /** The agent's own instructions, then what the claim found or made of the agent's repository (agent-repo.ts). */
   readonly instructions?: string;
+  /** The run's computer has open egress (or keeps an egress this server does not read): a CLI that would read
+   *  instructions or settings from its working folder reads none (codex-attach.ts sessionConfig). */
+  readonly openEgress?: boolean;
 };
 
 /** The agentrun MCP server as the session is given it (pane-mcp.ts), with the agent's own MCP servers it serves. */
@@ -135,10 +152,12 @@ export type PaneStart<M, P> = {
 };
 
 /** The run a pane's claim is of. */
-export type PaneRun = { readonly agentId: string; readonly runId: string };
+export type PaneRun = { readonly agentId: string; readonly runId: string; readonly slotRoot?: string };
 
 export interface PaneDriver<M = unknown, P = unknown> {
   readonly cli: AttachCli;
+  /** Reserve one account for the claim, shared by all its terminals. */
+  readonly claimSlot?: boolean;
   /** The CLI as a person says it: in the run's log and its failures. */
   readonly name: string;
   /** The session's home, a folder of the claim's. */
@@ -184,13 +203,24 @@ export async function paneModel(pinned: ModelRef | undefined, ref: string | unde
  *  mounts. */
 export const codexDriver: PaneDriver<CodexAttachModel, string | undefined> = {
   cli: CODEX_CLI,
+  claimSlot: true,
   name: "Codex",
   home: "codex-home",
   sessions: "sessions",
   prepare: async (host) => {
     if (host.paneCodex?.binary !== undefined) return host.paneCodex.binary;
     const fetch = host.paneCodex?.fetch ?? (async (cache: string) => (await import("./codex-attach.js")).runnerCodex(cache));
-    return fetch(join(host.data, "cache", "codex"));
+    const cache = join(host.data, "cache", "codex");
+    const binary = await fetch(cache);
+    if (host.takePaneSlot && binary.startsWith(cache + "/")) {
+      // The image normally carries Codex under /opt. When fetched on demand, its first
+      // pane may precede layRunFolders. Give the slot the same traverse-only parents.
+      const { ATTACH_CODEX_VERSION } = await import("./codex-attach.js");
+      for (const parent of [host.data, join(host.data, "cache"), cache, join(cache, ATTACH_CODEX_VERSION)]) {
+        await chmod(parent, 0o711);
+      }
+    }
+    return binary;
   },
   model: async ({ launch, revisionModel, env, host, redact }) => {
     let route: ModelRoute | undefined;
@@ -251,10 +281,9 @@ export const piDriver: PaneDriver<ModelRoute, undefined> = {
  *  a letter or digit made `-`. */
 export const claudeProjectFolder = (cwd: string) => join(".claude", "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"));
 
-/** Claude Code's working directory on a runner: an empty folder in the run's scratch folder, the same at every claim of
- *  the run (its conversations' folder is keyed by it), and the run's own: under uid isolation its slot's, which the
- *  server's data folder (traverse-only to a slot) is not. */
-export const claudeCwd = (host: PaneHost, run: PaneRun) => host.paneClaude?.cwd ?? join(scratchFolder(host.data, run.agentId, run.runId), "pane-workspace");
+/** A slot gets a fresh working directory. The journal stores paths relative to
+ *  its project folder, so a wake restores them under the new working directory. */
+export const claudeCwd = (host: PaneHost, run: PaneRun) => run.slotRoot ? join(run.slotRoot, "pane-workspace") : host.paneClaude?.cwd ?? join(scratchFolder(host.data, run.agentId, run.runId), "pane-workspace");
 
 /** The conversation a wake goes on with: the journal's last written that was restored, a subagent's file
  *  (<id>/subagents/...) standing for its parent's (<id>.jsonl). */
@@ -283,6 +312,15 @@ async function installedClaude(host: PaneHost): Promise<string> {
     await (host.installForClaim ?? install.installForClaim)(entry, dir, async () => pins, lock ? { lock } : {});
   }
   const cli = await install.claudeCliOf(dir, pins);
+  // An image install runs from its own tree. A fresh runner may have no
+  // harnesses folder at all. Only a local install needs traversable parents.
+  if (host.takePaneSlot && cli) {
+    const local = install.installDirOf(await realpath(host.data), CLAUDE_HARNESS);
+    if (cli.startsWith(local + sep)) {
+      await install.shareInstall(dir);
+      for (const parent of [host.data, install.harnessesOf(host.data)]) await chmod(parent, 0o711);
+    }
+  }
   const checked = await claude.verifyClaudeAgentCliAsync(cli);
   if (checked instanceof Error) throw checked;
   return (checked as { path: string }).path;
@@ -296,6 +334,7 @@ type ClaudePaneModel = { readonly route: ModelRoute; readonly outputTokens: numb
  *  .claude/projects/<its working directory>/<id>.jsonl; a new terminal goes on with the last one that grew. */
 export const claudeDriver: PaneDriver<ClaudePaneModel, string> = {
   cli: CLAUDE_CLI,
+  claimSlot: true,
   name: "Claude Code",
   home: "claude-home",
   sessions: join(".claude", "projects"),
@@ -349,11 +388,9 @@ export async function agyPricedRoute(env: NodeJS.ProcessEnv, model: ModelRef, ro
   }
 }
 
-/** agy's working directory on a runner for a run: a folder in the run's scratch folder, the same at every claim of the
- *  run (agy keys its last conversation by it), and the run's own: under uid isolation its slot's, which the server's data
- *  folder (traverse-only to a slot) is not. Its last part is the run's id, which -c finds a conversation by when the
- *  folder above it moved (agyLastConversation). */
-export const agyCwd = (host: PaneHost, run: PaneRun) => join(host.paneAgy?.cwds ?? join(scratchFolder(host.data, run.agentId, run.runId), "pane-agy"), run.runId);
+/** The working directory in a fresh slot still ends in the run id. A wake
+ *  uses that id to move the conversation pointer to the new folder. */
+export const agyCwd = (host: PaneHost, run: PaneRun) => join(run.slotRoot ? join(run.slotRoot, "pane-agy") : host.paneAgy?.cwds ?? join(scratchFolder(host.data, run.agentId, run.runId), "pane-agy"), run.runId);
 
 /** The files of agy's home a conversation is, kept whole (they are rewritten in place: SQLite stores and protobufs), under
  *  its settings folder: each conversation's store and its implicit context, the summaries' store, its artifacts, the
@@ -376,6 +413,7 @@ type AgyRoute = Pick<ModelRoute, "model" | "price" | "fetch"> & { readonly provi
  *  (`state`), never appended to. */
 export const agyDriver: PaneDriver<AgyRoute, string> = {
   cli: AGY_CLI,
+  claimSlot: true,
   name: "agy",
   home: "agy-home",
   state: { paths: AGY_STATE_PATHS },

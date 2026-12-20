@@ -1,0 +1,261 @@
+// A run holding between turns for its Codex clients (spec.attached) whose session closes under the hold with a message
+// queued: the run ends as a closed session ends, and the queued message is never sent on the closed session
+// (adapter-loop.ts holdForClients, afterHold). Driven from the real adapter loop, the harness's close in the test's hand.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Harness } from "@earendil-works/pi-durable";
+import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { heldRedactor } from "../dist/runner/redact.js";
+import { queued, storeOn, T0 } from "./store-helpers.mjs";
+
+const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
+
+test("the session closing under a hold with a message queued ends the run, and the message is never sent on it", { timeout: 30_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  // The harness's close, the test's: every reader of `harness.closed` waits on this one.
+  const closed = Promise.withResolvers();
+  const open = Harness.open;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open(...args);
+    t.mock.method(harness.closed, "then", (yes, no) => closed.promise.then(yes, no));
+    return harness;
+  });
+  const sends = [];
+  const holding = Promise.withResolvers();
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      return {
+        state: "new",
+        async send(text) {
+          sends.push(text);
+          io.onEvent({ type: "text", delta: "Answer." });
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf() {} },
+    // A client attached: the run holds between turns, and says when it first looks.
+    attached: { held: () => (holding.resolve(), true), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  const ended = loop.start(claim);
+  await holding.promise;
+  // A message comes for the run's next turn, and its session closes before the hold looks again.
+  await loop.command({ id: "cmd-1", kind: "steer", body: { text: "queued", answers: false } });
+  closed.resolve();
+  await ended;
+  assert.deepEqual(sends, ["Job"], "nothing sent on the closed session");
+  const row = await store.runs.get("run-1");
+  assert.notEqual(row.status, "completed", `a closed session is no answer: ${row.state}/${row.status}`);
+});
+
+test("a run started with no input that holds for its first client runs no learned workflow first: it waits for the client", { timeout: 30_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const sends = [];
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      return {
+        state: "new",
+        async send(text) {
+          sends.push(text);
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  const looks = [];
+  const ran = [];
+  const workflow = { name: "learned_workflow", description: "Run a learned workflow.", inputSchema: { type: "object" }, replay: "safe", call: async () => (ran.push("workflow"), { text: "Answered by the workflow." }) };
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [workflow], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf() {} },
+    // A promoted workflow that would fit, were there a job: a blank start has none until its client's message.
+    workflowFirst: { name: "answer", digest: "d1", revision: "r1", input: {} },
+    // The first look holds, the next lets go: no client comes.
+    attached: { held: () => (looks.push(Date.now()), looks.length === 1), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  await loop.start(claim);
+  assert.deepEqual(ran, [], "no learned workflow ran");
+  assert.ok(looks.length >= 1, "it held for its first client");
+  assert.deepEqual(sends, [], "nothing sent, no workflow's handback among it");
+  const kinds = (await journal.entries?.()) ?? [];
+  assert.equal(JSON.stringify(kinds).includes("workflow_first"), false);
+});
+
+test("a turn cut at its output limit while a client is attached goes on at once, with no client message: the run holds only once the turn is done", { timeout: 30_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const events = [];
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      let sent = 0;
+      return {
+        state: "new",
+        async send(text, opts) {
+          events.push(`send ${opts?.id?.startsWith("agentrun:output-continue") ? "continue" : text}`);
+          io.onEvent({ type: "text", delta: "Part of it." });
+          // The first turn stops at its output limit; the next ends of its own accord.
+          io.onEvent({ type: "turn_end", status: "completed", ...(sent++ === 0 ? { stopReason: "length" } : {}) });
+        },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  let looks = 0;
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    // A client attached: held for two looks, then gone.
+    attached: { held: () => (events.push("look"), ++looks <= 2), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  await loop.start(claim);
+  assert.deepEqual(events.slice(0, 2), ["send Job", "send continue"], `the continuation before any hold: ${JSON.stringify(events)}`);
+  assert.ok(events.includes("look"), "held once the turn was done");
+});
+
+/** A loop whose session says what `answers` give, turn by turn, with a client attached that holds for `looks` looks. */
+async function correctiveRun(t, answers, more = {}) {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const events = [];
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      let sent = 0;
+      return {
+        state: "new",
+        async send() {
+          events.push("send");
+          const said = answers[Math.min(sent++, answers.length - 1)];
+          if (said) io.onEvent({ type: "text", delta: said });
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  let looks = 0;
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    attached: { held: () => (events.push("look"), ++looks <= 2), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+    ...more,
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  await loop.start(claim);
+  return events;
+}
+
+test("a turn that says nothing while a client is attached is asked to go on at once, with no client message: the run holds only after", { timeout: 30_000 }, async (t) => {
+  const events = await correctiveRun(t, ["", "The answer."]);
+  assert.deepEqual(events.slice(0, 2), ["send", "send"], `the continue before any hold: ${JSON.stringify(events)}`);
+  assert.ok(events.includes("look"));
+});
+
+test("an answer that misses its output schema while a client is attached is asked again at once, with no client message: the run holds only after", { timeout: 30_000 }, async (t) => {
+  const events = await correctiveRun(t, ["Not json at all.", '```json\n{"ok": true}\n```'], { outputSchema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } } });
+  assert.deepEqual(events.slice(0, 2), ["send", "send"], `the schema's retry before any hold: ${JSON.stringify(events)}`);
+  assert.ok(events.includes("look"));
+});
+
+test("a kernel fault that closes the session while the run holds after a client's interrupt runs a pass again, as after a completed turn's hold", { timeout: 30_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const closed = Promise.withResolvers();
+  const open = Harness.open;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open(...args);
+    t.mock.method(harness.closed, "then", (yes, no) => closed.promise.then(yes, no));
+    return harness;
+  });
+  let opens = 0;
+  let tools;
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(spec, io) {
+      opens += 1;
+      tools = spec.tools;
+      return {
+        state: "new",
+        async send() {
+          io.onEvent({ type: "turn_end", status: "interrupted" });
+        },
+        async turnEnd() { return { status: "interrupted" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  const lookup = { name: "lookup", description: "Look it up.", inputSchema: { type: "object" }, replay: "safe", call: async () => ({ text: "found" }) };
+  let faulted = false;
+  let looks = 0;
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", input: "Job", agentId: "agent-1",
+    hooks: { beforeIntent: async () => {}, beforeResult: async () => { if (!faulted) { faulted = true; throw new Error("the kernel's fault"); } } },
+    session: { key: "root", label: "root", system: [], tools: [lookup], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    // A client attached after its interrupt: at the first look, a call of the session's faults and the session closes.
+    attached: {
+      held: () => {
+        looks += 1;
+        if (looks === 1) void tools.find((tool) => tool.name === "lookup").call({}, { callId: "call-1", signal: new AbortController().signal }).catch(() => {}).then(() => closed.resolve());
+        return looks <= 3;
+      },
+      used: () => {},
+    },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    // A journal each pass, as the runner hands one.
+    journal: () => store.journal(claim), signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  await loop.start(claim);
+  assert.equal(faulted, true, "the session's call faulted");
+  assert.equal(opens, 2, "a pass again: the session opened anew");
+});
