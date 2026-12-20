@@ -72,7 +72,8 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
   // the runner's room alone, as its booked spend does (the kernel's runCap `absorbs`). Never a name the run's own MCP
   // servers book under (absorbedFor). The cut, the live usage feed and the public turn limits (readTurnLimits) still
   // count it.
-  const { head, cut, stopped, rated, limits } = await current(tx, claim.runId, journal, await absorbedFor(tx, claim.runId));
+  const absorbed = await absorbedFor(tx, claim.runId);
+  const { head, cut, stopped, rated, limits } = await current(tx, claim.runId, journal, absorbed);
   const clock = storeNow(tx.dialect, now);
   const fence = claimFence(claim, clock);
   const row = await tx.get<{ at: number | string }>(`SELECT ${clock.sql} AS at FROM runs WHERE ${fence.where}`, ...clock.params, ...fence.params);
@@ -100,7 +101,8 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
   const compute = cut.lines.filter(line => line.meter === "compute_time");
   const { reservations, ...measured } = cut;
   const time = ratedTurn({ ...measured, lines: compute, unmatched: [] }, limits);
-  const heldByFlight = Object.fromEntries(cut.unmatched.filter(one => one.turnId === head.turnId).map(one =>
+  // An absorbed provider's pending call is out of the rated holds (ratedTurn), and so out of the overlap they credit.
+  const heldByFlight = Object.fromEntries(cut.unmatched.filter(one => one.turnId === head.turnId && !absorbed.has(one.charged_by ?? one.provider ?? "")).map(one =>
     [one.callId, one.reservedProviderMicros! * (rate(one.charged_by ?? one.provider ?? undefined, channel(one.meter))) / 1e6]));
   return {
     turnId: head.turnId, baselineSequence: head.baselineSequence, heldByFlight,

@@ -59,7 +59,12 @@ export function ratedTurn(cut: PinnedUsageCut, limits: RunLimits | undefined, ab
     // affects settlement only.
     add(line.turnId, line.charged_by ?? line.provider, line.providerMicros, false, line.meter);
   }
-  for (const one of cut.unmatched) add(one.turnId, one.charged_by ?? one.provider, one.reservedProviderMicros, true, one.meter);
+  for (const one of cut.unmatched) {
+    // A pending call of an absorbed provider holds none of the room either.
+    const charger = one.charged_by ?? one.provider;
+    if (charger && absorbed?.has(charger)) continue;
+    add(one.turnId, charger, one.reservedProviderMicros, true, one.meter);
+  }
   if (cut.reservations) {
     const { reserved } = cut.reservations;
     if (!Number.isSafeInteger(reserved) || reserved <= 0) throw new UsageCutUnavailable(cut.runId);

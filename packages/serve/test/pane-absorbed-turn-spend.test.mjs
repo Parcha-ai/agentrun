@@ -14,7 +14,7 @@ import { createRegistry, Harness, ROOT_CONVERSATION_ID } from "@earendil-works/p
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
-import { paneCap } from "../dist/runner/pane-loop.js";
+import { paneCap, paneRequestData } from "../dist/runner/pane-loop.js";
 import { launchBody } from "../dist/run-launch.js";
 import { usageJournalSample } from "../dist/run-usage.js";
 import { ratedTurn, turnBudget } from "../dist/turn-budget.js";
@@ -210,4 +210,34 @@ test("the claim budget leaves a line out by its charger, then its provider, matc
 test("the names a run's own MCP servers book under: saved servers, granted servers, and pinned ones", () => {
   const own = ownMcpChargers(["saved"], ["mcp:granted/search", "mcp:wild/*", "web_search", 7], { pinned: { url: "u", tools: [] } }, undefined, { pane: {} });
   assert.deepEqual([...own].sort(), ["granted", "pane", "pinned", "saved", "wild"]);
+});
+
+test("a pane's absorbed model request, admitted by its own cap with no reservation, is booked with its charger: a $3 tool still fits before a sample", async (t) => {
+  absorbing(t);
+  const { store, claim, harness } = await started(t);
+  const { book, sessions } = await paneSessions(harness, store);
+  const own = ownMcpChargers((await store.mcp.servers()).map((one) => one.name), []);
+  const model = { id: MODEL, api: "anthropic-messages", price: { input: 1, output: 1 }, outputCeiling: 1000, chargedBy: HOST };
+  const cap = paneCap({ capUsd: () => CAP, modelOf: () => model, sessions, turnBudget: () => store.runs.turnBudget(claim) }, own);
+  // As pane-loop asks it, then books it (paneRequestData).
+  const answer = await cap.before({ model: MODEL, inputTokensMax: 10, key: "pane", label: "pane", turn: 1, maxTurns: null, spentUsd: 0, inFlight: [] });
+  assert.equal(answer?.chargedBy, HOST, "the cap names the absorbed charger");
+  assert.equal(answer?.reservation, undefined, "an absorbed request holds no turn reservation");
+  const data = paneRequestData(1, answer, MODEL, 3);
+  assert.equal(data.charged_by, HOST, "booked with its charger, reservation or not");
+  await book([{ kind: "runner.request", data }, { kind: "runner.turn", data: { turn: 1, usd: 3 } }]);
+  const paid = await cap.tools(await sessions.open(TOOL_SESSION));
+  assert.equal(await admits(paid, 3), true, "before a sample: the $3 tool fits");
+  await roomIs(paid, 5, "before a sample");
+});
+
+test("an absorbed provider's pending call holds none of the claim budget's room; another provider's does", () => {
+  const pending = (by) => ({ turnId: "t", meter: "tokens", charged_by: by, provider: by, reservedProviderMicros: 3_000_000 });
+  const held = (one, absorbed) => {
+    const rated = ratedTurn({ runId: "run", turnId: "t", turnBudgetV1: false, lines: [], unmatched: [one] }, undefined, new Set(absorbed));
+    return rated.turnMicros - rated.spentMicros;
+  };
+  assert.equal(held(pending("anthropic"), ["anthropic"]), 0);
+  assert.equal(held(pending("openai"), ["anthropic"]), 3_000_000);
+  assert.equal(held(pending("anthropic"), []), 3_000_000);
 });

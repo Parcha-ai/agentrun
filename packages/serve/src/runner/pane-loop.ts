@@ -174,6 +174,17 @@ async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{
   return typeof workspace === "string" ? { workspace } : {};
 }
 
+/** A pane's runner.request for model request `turn`, as its cap answered it: the charger the cap names on it whenever it
+ *  names one, as a headless run's runner.request carries it (the kernel's runner.ts), so the spend of a provider this
+ *  server absorbs, which holds no reservation, is told apart before any sample; and the ledger id of the turn
+ *  reservation it holds. */
+export function paneRequestData(turn: number, answer: { readonly reservation?: { readonly id: string }; readonly chargedBy?: string } | undefined | void, model: string, holdUsd?: number, noUsageUsd?: number) {
+  return {
+    turn, ...(answer?.reservation && { ledgerId: answer.reservation.id }), ...(answer?.chargedBy !== undefined && { charged_by: answer.chargedBy }),
+    model, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}),
+  };
+}
+
 /** A pane run's cap, held as a headless run's is (the kernel's runCap): a provider this server pays itself
  *  (AGENTRUN_ABSORBED_PROVIDERS, absorbed.ts absorbedProviders) counts against neither its cap nor its turn budget,
  *  unless the run's own MCP servers book under its name (`own`, absorbed.ts ownMcpChargers): absorbing applies only to
@@ -975,7 +986,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, { turn: next, ...(answer?.reservation && { ledgerId: answer.reservation.id, charged_by: answer.chargedBy }), model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
+                    await book(RUNNER_RECORDS.request, paneRequestData(next, answer, request.model ?? modelName, holdUsd, noUsageUsd));
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);
