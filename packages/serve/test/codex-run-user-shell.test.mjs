@@ -1000,6 +1000,33 @@ test("a held value written to standard output in three pieces, with error output
   assert.equal(commandTurn(got).completed.aggregatedOutput, "token: [redacted]\ndone\nwarning: slow\nwarning: slower\n", "standard output, then error output, each whole");
 });
 
+test("a held value in wrapped base64 whose start ends standard output and whose rest begins error output reaches neither the client nor the record", async (t) => {
+  const { computerShell } = await import("../dist/runner/cli-run-spec.js");
+  const value = Array.from({ length: 300 }, (_, i) => "Q7mZ2pLk9VtR4xNc8BwY1hJd6FsA3eGu0TiO"[(i * 7 + (i >> 5)) % 36]).join("");
+  const lines = Buffer.from(`X${value}`).toString("base64").match(/.{1,76}/g);
+  const half = Math.ceil(lines.length / 2);
+  const hands = {
+    maxExecS: 600,
+    exec: async (_c, o) => {
+      // No newline after the start: the join puts the one between the two, and the form is whole across it.
+      o.onOutput({ stream: "stdout", data: `listing\n${lines.slice(0, half).join("\n")}` });
+      o.onOutput({ stream: "stderr", data: `${lines.slice(half).join("\n")}\nwarning: done\n` });
+      return { exitCode: 0, signal: null, timedOut: false };
+    },
+  };
+  // The front's own redactor knows nothing of the value: only the shell's cuts stand between it and both.
+  const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), await realRedact([value]), () => [value]);
+  const { send, got, records } = await front(t, { shell, check: async (text) => text });
+  send("thread/shellCommand", { threadId: "th-1", command: "print-wrapped" });
+  await until(() => records.length === 1, "the record");
+  const shown = JSON.stringify(got);
+  for (const line of lines) {
+    const piece = line.slice(0, 16);
+    assert.ok(!shown.includes(piece), `the client was sent ${piece}`);
+    assert.ok(!records[0].includes(piece), `the record holds ${piece}`);
+  }
+});
+
 test("each command's exec runs in a call's own booking, user-shell-<uuid>, one per command, with no paid booking", async () => {
   const { computerShell } = await import("../dist/runner/cli-run-spec.js");
   const { carriedLedger, inToolCall } = await import("../dist/paid-calls.js");

@@ -1428,7 +1428,7 @@ const SHELL_READ_AHEAD_MIN = 64 << 10;
  *  command runs inside a call's booking, as the model's tool calls do (paid-calls.ts bookedIn), so a run's sandbox not
  *  made yet is made by it as by the model's first call. Each of its streams is cut by the run's redactor (`redact`, the
  *  values `held` holds) on its own before it is kept to SHELL_OUTPUT_MAX (keptOutput); its output is the standard output
- *  then the error output, never the two interleaved. */
+ *  then the error output, never the two interleaved, cut once more joined. */
 export function computerShell(hands: Hands, cwd: string, admit: RunShell["admit"], redact: (text: string) => string, held: () => readonly string[]): RunShell {
   return {
     cwd,
@@ -1465,10 +1465,18 @@ export function computerShell(hands: Hands, cwd: string, admit: RunShell["admit"
         const dropped = more + Math.max(raw.length - cap, 0);
         return kept.cut ? `${kept.text}${kept.text.endsWith("\n") ? "" : "\n"}[${dropped} more characters of ${what} not kept]\n` : kept.text;
       };
-      // Shown as the command's output: its standard output, then its error output, each as kept.
+      // Shown as the command's output: its standard output, then its error output, each as kept. Joined, the two are cut
+      // once more: a held value's form may run across lines, so one whose start ends the first and whose rest begins the
+      // second is whole again only here. A redactor that fails on it withholds the output.
       const out = keptOf(reads.stdout, "output");
       const errors = keptOf(reads.stderr, "error output");
-      const output = out && errors && !out.endsWith("\n") ? `${out}\n${errors}` : `${out}${errors}`;
+      const joined = out && errors && !out.endsWith("\n") ? `${out}\n${errors}` : `${out}${errors}`;
+      let output: string;
+      try {
+        output = redact(joined);
+      } catch {
+        output = "[redacted]\n";
+      }
       return { exitCode: exitCodeOf(ran) ?? null, output, timedOut: ran.timedOut };
     },
   };
