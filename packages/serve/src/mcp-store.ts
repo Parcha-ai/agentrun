@@ -10,7 +10,7 @@ import {
   sealColumn, sealedAt, sealMcpCredential, unsealColumn,
 } from "./store/index.js";
 import { GITHUB_MCP_ONLY, GITHUB_MCP_ORIGIN, githubMcpUrl } from "./github.js";
-import { tokenLeftOf } from "./mcp-probe.js";
+import { refuseAbsorbedName, tokenLeftOf } from "./mcp-probe.js";
 
 /** The most server-supplied text (server_info JSON, instructions) a row holds: both come from the remote server
  *  (untrusted), so they are bounded at save, never stored unbounded. */
@@ -69,6 +69,8 @@ export async function saveMcpServerIfCredential(
 
 /** The store's write of `server`: its credential sealed at its row key (`sealedAs`), its info and instructions bounded. */
 function serverWrite(sealKey: Buffer, server: McpServerSave, githubMcpOrigin: string, sealedAs: string): McpServerWrite {
+  // Every save writes through here: a name an absorbed provider takes is refused on every path (refuseAbsorbedName).
+  refuseAbsorbedName(server.name);
   // A github_app row at any other address is never written: the App's tokens go to GitHub's hosted MCP alone.
   if (server.auth === "github_app" && !githubMcpUrl(server.url, githubMcpOrigin)) throw new Error(`The MCP server ${server.name} is not kept: ${GITHUB_MCP_ONLY}.`);
   const sealed = server.credential ? sealMcpCredential(sealKey, sealedAs, server.credential, server.url) : null;

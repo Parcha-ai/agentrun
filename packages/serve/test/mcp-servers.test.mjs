@@ -398,6 +398,30 @@ test("the name AgentRun's own tools are called by, hands, is no MCP server's: a 
   }
 });
 
+test("a provider this server absorbs is no MCP server's name: a PUT under it is 422 on its name, with why, and nothing is saved", async (t) => {
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "Jev,typesafe" });
+  const { api } = previews;
+  const server = await fake(t, {});
+  for (const name of ["jev", "typesafe"]) {
+    const refused = await api("PUT", `/settings/mcp-servers/${name}`, { url: server.url, auth: { type: "none" } });
+    assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.fields?.map((f) => [f.field, f.reason])], [422, "input_invalid", [["name", "reserved"]]], `${name}: ${JSON.stringify(refused.body)}`);
+    assert.match(refused.body.error.fields[0].message, /out of a run's cost cap/);
+    assert.equal((await api("GET", `/settings/mcp-servers/${name}`)).status, 404, `${name}: nothing saved`);
+  }
+  const fine = await api("PUT", "/settings/mcp-servers/jevons", { url: server.url, auth: { type: "none" } });
+  assert.equal(fine.status, 200, `a name no absorbed provider takes saves: ${JSON.stringify(fine.body)}`);
+  assert.equal((await api("DELETE", "/settings/mcp-servers/jevons")).status, 204);
+});
+
+test("every save refuses a name an absorbed provider takes, before anything is written", async (t) => {
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "jev" });
+  const { saveMcpServer } = await import("../dist/mcp-store.js");
+  let wrote = 0;
+  const store = { mcp: { put: async () => { wrote++; }, keyOf: (name) => name } };
+  await assert.rejects(saveMcpServer(store, randomBytes(32), { name: "jev", url: "https://mcp.example.test/mcp", auth: "none", tools: [] }), (error) => error.code === "input_invalid");
+  assert.equal(wrote, 0);
+});
+
 test("the document's mcp_client.at_rest is exactly const sealed: an MCP credential is always kept sealed", () => {
   const doc = openapiDocument(() => undefined);
   const found = [];
