@@ -19,7 +19,8 @@ import { test } from "node:test";
 import { startTypesafeGateway, SYSTEMONE_PATH } from "./fixtures/faux-typesafe-gateway.mjs";
 import { asked } from "./fixtures/loopback-only-fetch.mjs";
 import { CANARY as PARALLEL_KEY } from "./fixtures/faux-parallel.mjs";
-import { toolLedger } from "./support.mjs";
+import { serve, toolLedger, withEnv } from "./support.mjs";
+import { atTestEnd, dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 
 const { openSqliteStore, sealRunLaunch } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -82,15 +83,16 @@ async function gatewayFor(t, options) {
  *  the gateway's origin, or none) through the runner's real dispatch (harness-loops.ts resolveRunnerLoop, as main.ts runs
  *  it), on a runner whose environment is `env` and whose store seals `sealed` (name -> value). No --faux: a run's own
  *  model key is opened only where its model is real. Each run's row once all end. */
-async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, triple, placement }) {
+async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, triple, placement, service }) {
   const workflow = structuredClone(FLOW);
   if (triple) for (const as of ["second", "third"]) workflow.root.steps.push({ ...workflow.root.steps[0], as, label: as });
   if (model !== undefined) workflow.root.steps[0].model = model;
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-jev-gateway-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const dir = service?.data ?? mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-jev-gateway-"));
+  const server = service?.store ?? await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = service?.store ?? await openSqliteStore({ dataDir: dir, role: "runner" });
   let runner;
   t.after(async () => {
+    if (service) return;
     await runner?.close();
     await store.close().catch(() => {});
     await server.close().catch(() => {});
@@ -101,7 +103,7 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, tr
   const local = placement === "documents" ? { documents: dir } : placement === "login" ? { harness: "claude-agent" } : {};
   if (placement === "login") await server.settings.put("claude_login", (await import("../dist/claude-login.js")).settingFor("agentrun", dir));
   for (const run of runs) {
-    const launch = { body: { ...local, ...(run.cap && { max_cost_usd: run.cap }), input: { doc: run.doc }, title: "t", place: { mode: "runner" } }, ...(run.key ? { sealed: sealRunLaunch(SEAL_KEY, run.id, { model: { key: run.key, origin: gw.url } }) } : {}) };
+    const launch = { body: { ...local, ...(run.limits && { limits: run.limits }), ...(run.cap && { max_cost_usd: run.cap }), input: { doc: run.doc }, title: "t", place: { mode: "runner" } }, ...(run.key ? { sealed: sealRunLaunch(SEAL_KEY, run.id, { model: { key: run.key, origin: gw.url } }) } : {}) };
     await server.runs.create({ id: run.id, agentId: "agent-1", revisionId: "rev-1" }, launch);
   }
   const deps = {
@@ -119,12 +121,18 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, tr
     ? (await import("../dist/runner/run-child-host.js")).childLoops({ deps, isolation: { kind: "process", why: "test" }, log: line => isolated.push(line) })
     : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps) });
   runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop });
+  if (service) service.runner = runner;
   const from = Date.now();
   const rows = {};
   for (const run of runs) {
+    let stopSent = false;
     for (;;) {
+      if (run.stopOnDispatch && gw.requests.length && !stopSent) {
+        await server.command(run.id, { kind: "stop" });
+        stopSent = true;
+      }
       const row = await server.runs.get(run.id);
-      if (["ended", "failed", "stopped"].includes(row.state) && row.runner === null) {
+      if (["ended", "failed", "stopped", "parked"].includes(row.state) && row.runner === null) {
         rows[run.id] = row;
         break;
       }
@@ -779,33 +787,195 @@ for (const model of ["jev-1.14.0", undefined, "jev-1.15.0"]) test(`document judg
   assert.equal(allowance.decisions, undefined);
 });
 
-for (const [placement, absorbed, sends, bill, infra] of [
-  ["documents", "typesafe", 0, 0, 0],
-  ["documents", "parallel,typesafe", 0, 0, 0],
-  ["documents", "parallel", 1, 0.01, 0],
-  ["documents", "", 1, 0.01, 0],
-  ["child", "typesafe", 1, 0, 0.01],
+async function readJobCost(store) {
+  const { runReadRoutes } = await import("../dist/routes/run-read.js");
+  const { runRead } = runReadRoutes({ ctx: BACKGROUND_CONTEXT, readSources: { store }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+    learning: "off", learningShown: async () => ({ name: x => x }) });
+  return (await runRead("run-1", "")).cost;
+}
+
+for (const [placement, absorbed, bill, infra] of [
+  ["documents", "typesafe", 0, 0],
+  ["documents", "parallel,typesafe", 0, 0],
+  ["documents", "parallel", 0.01, 0],
+  ["documents", "", 0.01, 0],
+  ["child", "typesafe", 0, 0.01],
 ]) test(`operator decision payer on ${placement} (absorbed=${absorbed})`, async t => {
   clearEnv(t);
   const gw = await gatewayFor(t, { cost: 0.01, keys: [OPERATOR] });
   const env = { ...hosted(gw), TYPESAFE_BASE_URL: undefined, PATH: process.env.PATH, AGENTRUN_ABSORBED_PROVIDERS: absorbed };
   const { rows, store, journal } = await workflowRuns(t, { gw, env, isolated: [], placement, runs: [{ id: "run-1", doc: "sample", cap: 1 }] });
-  assert.equal(gw.requests.length, sends);
-  assert.equal(rows["run-1"].state, sends ? "ended" : "failed");
-  if (!sends) {
-    assert.ok(rows["run-1"].summary.endsWith("Not sent: this decision runs in process, and the operator route can't record its payer there."));
-    assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
-    assert.equal(await store.settings.get("runner-jev.run-1"), undefined);
+  assert.equal(gw.requests.length, 1, rows["run-1"].summary);
+  assert.equal(rows["run-1"].state, "ended");
+  if (placement === "documents") {
+    assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [bill]);
+    assert.equal(rows["run-1"].costUsd, bill);
   }
   const { runUsageOverStore } = await import("../dist/run-usage.js");
   const { paidPartsOverStore } = await import("../dist/store-view.js");
-  const { runReadRoutes } = await import("../dist/routes/run-read.js");
-  const { runRead } = runReadRoutes({ ctx: BACKGROUND_CONTEXT, readSources: { store }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
-    learning: "off", learningShown: async () => ({ name: x => x }) });
-  const { cost } = await runRead("run-1", "");
+  const cost = await readJobCost(store);
   const usage = await runUsageOverStore(store, "run-1");
-  if (sends) assert.deepEqual(usage.lines.map(line => [line.usd, line.billable]), [[0.01, bill > 0]]);
-  else assert.deepEqual(usage.lines.map(line => [line.usd, line.requests, line.unmetered_requests]), [[0, 1, 1]]);
+  assert.deepEqual(usage.lines.map(line => [line.usd, line.requests]), [[bill + infra, 1]]);
+  if (bill + infra > 0) assert.equal(usage.lines[0].billable, bill > 0);
   assert.equal((await paidPartsOverStore(store, "run-1")).absorbed_usd, infra);
   assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd], [bill + infra, bill, bill]);
+});
+
+async function absorbedWorkflow(t, { gateway, run, triple, ceiling } = {}) {
+  clearEnv(t);
+  const gw = await gatewayFor(t, { keys: [OPERATOR], cost: 0.01, ...gateway });
+  const env = { ...hosted(gw), TYPESAFE_BASE_URL: undefined, PATH: process.env.PATH,
+    AGENTRUN_ABSORBED_PROVIDERS: "jev,typesafe", AGENTRUN_JEV_OPERATOR_RUN_USD: ceiling };
+  const result = await workflowRuns(t, { gw, env, isolated: [], placement: "documents", triple,
+    runs: [{ id: "run-1", doc: "sample", ...run }] });
+  return { ...result, gw, row: result.rows["run-1"], allowance: await result.store.settings.get("runner-jev.run-1") };
+}
+
+for (const run of [
+  { cap: 0.000001 },
+  { cap: 0.000002, limits: { time_usd: 0, other_usd: 0.000001, allowances: [{ provider: "typesafe", usd: 0.000001 }] } },
+]) test(`absorbed local decisions leave the next request its full ${run.limits ? "allowance" : "cap"}`, async t => {
+  const { row, gw, journal } = await absorbedWorkflow(t, { run, triple: true });
+  assert.equal(gw.requests.length, 3, row.summary);
+  assert.equal(row.state, "ended");
+  const requests = journal.entries.filter(e => e.kind === "runner.request");
+  assert.deepEqual(requests.map(e => e.data.heldUsd), [0, 0, 0]);
+  assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0, 0, 0]);
+});
+
+test("cancelling a workflow during an operator-paid decision leaves cap spend and usage at zero", async t => {
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { row, store, journal, gw } = await absorbedWorkflow(t, {
+    gateway: { hold: () => true }, run: { stopOnDispatch: true, cap: 0.000001 },
+  });
+  assert.equal(gw.requests.length, 1);
+  assert.equal(row.state, "stopped");
+  assert.deepEqual(journal.entries.filter(e => e.kind === "runner.request").map(e => e.data.heldUsd), [0]);
+  assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
+  assert.equal(row.costUsd, 0);
+  const usage = await runUsageOverStore(store, "run-1");
+  assert.deepEqual(usage.lines.map(line => [line.usd, line.unpriced ?? 0]), [[0, 0]]);
+  assert.equal(usage.total.usd, 0);
+});
+
+// Answer validation precedes usage validation. A missing answer leaves the operator price unknown.
+const rejectedAnswer = { observe: body => { body.questions = {}; } };
+
+for (const [status, gateway] of [["answered", {}], ["failed", rejectedAnswer]]) {
+  test(`absorbed local receipt keeps an explicit zero when ${status}`, async t => {
+    const { row, store, journal, gw } = await absorbedWorkflow(t, { gateway });
+    const { decisionsOverStore } = await import("../dist/store-reads/decisions.js");
+    const receipts = await decisionsOverStore(store, "run-1", BACKGROUND_CONTEXT);
+    assert.deepEqual(receipts.map(r => [r.status, r.cost_usd]), [[status, 0]]);
+    assert.equal(gw.requests.length, 1);
+    assert.equal(row.state, status === "answered" ? "ended" : "failed");
+    assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
+    assert.equal(row.costUsd, 0);
+    const cost = await readJobCost(store);
+    assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd], [0, 0, 0]);
+  });
+}
+
+for (const [name, gateway] of [
+  ["priced answer", {}],
+  ["rejected answer", rejectedAnswer],
+  ["missing price", { omitUsage: true }],
+]) test(`operator allowance retains the local cost for a ${name}`, async t => {
+  const { gw, allowance, row } = await absorbedWorkflow(t, { gateway });
+  assert.equal(gw.requests.length, 1, row.summary);
+  assert.equal(row.state, gateway === rejectedAnswer ? "failed" : "ended");
+  const unknown = gateway.omitUsage || gateway === rejectedAnswer;
+  assert.equal(allowance.spent, unknown ? 6 : 10000);
+  assert.deepEqual(allowance.local.map(r => r.operatorUsd), [unknown ? null : 0.01]);
+  assert.equal(allowance.decisions, undefined, "the journal is the only source of run usage");
+  assert.deepEqual(allowance.local.map(r => r.usd), [0]);
+});
+
+test("operator allowance stops absorbed decisions independently of the run cap", async t => {
+  const { gw, row, journal, allowance } = await absorbedWorkflow(t, { triple: true, ceiling: "0.01", run: { cap: 1 } });
+  assert.equal(gw.requests.length, 1, row.summary);
+  assert.equal(row.state, "failed");
+  assert.match(JSON.stringify(journal), /operator.*ceiling/i);
+  assert.equal(allowance.spent, 10000);
+  assert.deepEqual(allowance.local.map(r => r.usd), [0]);
+  assert.equal(row.costUsd, 0);
+});
+
+for (const [name, gateway] of [["answered", {}], ["failed", rejectedAnswer], ["unpriced", { omitUsage: true }]]) {
+  test(`absorbed local decision leaves aggregate tool and harness prices unchanged when ${name}`, async t => {
+    const { gw, row, store } = await absorbedWorkflow(t, { gateway });
+    assert.equal(gw.requests.length, 1, row.summary);
+    const cost = await readJobCost(store);
+    const { paidPartsOverStore } = await import("../dist/store-view.js");
+    const parts = await paidPartsOverStore(store, "run-1");
+    assert.equal(parts.tools_usd, 0);
+    assert.equal(cost.tools_usd, 0);
+    assert.equal(cost.all_in_usd, 0);
+    assert.equal(cost.billable_usd, 0);
+    assert.equal(cost.learning_spend.bill_usd, 0);
+    assert.equal(row.costUsd, 0);
+  });
+}
+
+test(`absorbed local decision owes zero at the usage endpoint and leaves run-other unchanged (store=${onPostgres ? "postgres" : "sqlite"})`, async t => {
+  clearEnv(t);
+  if (onPostgres) {
+    const schema = await freshSchema();
+    atTestEnd(() => dropSchema(schema));
+    withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
+  }
+  const service = await serve(t, { runner: false, log: () => {} });
+  const { api, store } = service;
+  assert.equal(store.where.startsWith("postgres:"), onPostgres);
+  const usage = async id => {
+    const response = await api("GET", `/runs/${id}/usage`);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.run_id, id);
+    assert.equal(response.body.reason, null);
+    return response.body;
+  };
+
+  // A positive charge in the same store makes accidental cross-run updates visible.
+  const { openToolSession } = await import("./tool-admission-support.mjs");
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const other = "run-other";
+  await store.runs.createInline({
+    agent: { id: "other-agent", name: "Other", ref: "example:other" },
+    revision: { id: "other-rev", version: "1", kind: "agentic", body: { instructions: "Read." } },
+    run: { id: other }, launch: { body: { title: "Other", input: { content: "Read." } } },
+  });
+  const claim = await store.claim(other, "other-runner", { leaseMs: 60000 });
+  const session = await openToolSession(store, other, claim.epoch, claim.runner);
+  try {
+    await session.paid.admit({ id: "tool", name: "example", tool: "job", chargedBy: "example", holdUsd: 0.02, basis: "quoted" });
+    await session.paid.settle("tool", 0.02);
+  } finally { await session.close(); }
+  await store.runs.update(claim, { state: "ended", costUsd: 0.02 });
+  await store.release(claim);
+  const before = await usage(other);
+  assert.equal(before.total.usd, 0.02);
+  // An ended run can have a cached response. Check its uncached store read too.
+  const persisted = await runUsageOverStore(store, other);
+  assert.equal(persisted.total.usd, 0.02);
+
+  const gw = await gatewayFor(t, { keys: [OPERATOR], cost: 0.01 });
+  const env = { ...hosted(gw), TYPESAFE_BASE_URL: undefined, PATH: process.env.PATH, AGENTRUN_ABSORBED_PROVIDERS: "jev,typesafe" };
+  assert.equal(await store.settings.get("runner-jev.run-1"), undefined);
+  try {
+    const { rows } = await workflowRuns(t, { service, gw, env, isolated: [], placement: "documents", runs: [{ id: "run-1", doc: "sample" }] });
+    assert.equal(rows["run-1"].state, "ended", rows["run-1"].summary);
+    assert.equal(gw.requests.length, 1);
+    const allowance = await store.settings.get("runner-jev.run-1");
+    assert.equal(allowance.spent, 10000);
+    assert.deepEqual(allowance.local.map(r => [r.operatorUsd, r.usd]), [[0.01, 0]]);
+    const result = await usage("run-1");
+    const owed = result.lines.filter(line => line.billable).reduce((sum, line) => sum + line.usd, 0);
+    assert.equal(owed, 0, "run-1 owes no billable usage");
+    assert.equal(result.total.usd, 0, "the operator price is absent even as a nonbillable residual");
+    assert.deepEqual(result.lines.map(line => [line.meter, line.requests, line.usd]), [["tokens", 1, 0]]);
+    assert.equal((await api("GET", "/runs/run-1")).body.cost.billable_usd, 0);
+    assert.equal(rows["run-1"].costUsd, 0);
+    assert.deepEqual(await usage(other), before);
+    assert.deepEqual(await runUsageOverStore(store, other), persisted);
+  } finally { await service.runner?.close(); }
 });

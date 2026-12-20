@@ -101,6 +101,7 @@
         "GET /workspace/disk/files/{path}",
         "PUT /workspace/disk/files/{path}",
         "DELETE /workspace/disk/files/{path}",
+        "POST /workspace/disk/import",
         "GET /agents/{agent_id}/archil",
         "DELETE /agents/{agent_id}/archil",
         "GET /settings/prices",
@@ -317,6 +318,7 @@
         "MessageCreate.model_key",
         "MessageCreate.mcp_auth",
         "MessageCreate.trigger_firing",
+        "MessageCreate.onepassword_token",
         "MessageCreate.keys",
         "Cost.free",
         "Cost.so_far_usd",
@@ -354,6 +356,7 @@
         "RunCreate.raises",
         "RunCreate.model_key",
         "RunCreate.keys",
+        "RunCreate.onepassword_token",
         "RunCreate.mcp_auth",
         "RunCreate.labels",
         "RunCreate.workflow_first",
@@ -543,6 +546,7 @@
         "Features.tool_quotas",
         "Features.run_tool_denies",
         "Features.tool_quota_check",
+        "Features.run_onepassword",
         "Features.github_operator",
         "Features.operator_system",
         "Features.egress_open",
@@ -18959,6 +18963,219 @@
           }
         },
         "x-agentrun-audience": "customer"
+      }
+    },
+    "/workspace/disk/import": {
+      "post": {
+        "x-agentrun-serve": "archil/1",
+        "operationId": "importWorkspaceDiskFolder",
+        "tags": [
+          "agents"
+        ],
+        "summary": "EXPERIMENTAL: copy an agent's folder from another disk onto the workspace's own",
+        "description": "Copies the files under `agents/<from_agent_id>/` on disk `from_disk` that are in `home/`, `workspace/` and `runs/<run>/` for each run in `runs` (any depth, names that start with `.` included) to the same paths under the folder of the workspace's agent with external reference `external`; any other file, another run's folder among them, is named in `not_copied`. That agent's id is the one the reference names in this workspace, else one reserved for the reference, which the reference's first run takes. The disk read from is opened to list and read only: nothing on it is written, renamed or deleted. Only this server's own token, sent in a workspace (`AgentRun-Workspace`) and for no person: anything else is 403. Also 403 when `from_disk` is a workspace's own disk, another workspace's agent's own disk or a launch disk another workspace holds, when `from_agent_id` is no agent or another workspace's, when no run of `from_agent_id` ever named `from_disk`, when a run in `runs` is not a run of `from_agent_id`, is another workspace's, or never named `from_disk`, or when any run of `from_agent_id` is another workspace's. A listed key outside the agent's folder, or with an empty, `.` or `..` segment, is not copied. Each file is read once, written whole (one PUT up to 16 MiB, else a multipart upload), then listed and read back: the answer gives its size and etag as the source listed it, the MD5 of the bytes read, and the size, etag and MD5 the destination holds. The server compares nothing: the caller does. A file not copied is named in `not_copied` with why. 404 when the workspace has no disk yet; 412 in Mode 1; 424 when a disk is not reached (what was written is kept: import again).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "from_disk",
+                  "from_agent_id",
+                  "runs",
+                  "external"
+                ],
+                "properties": {
+                  "from_disk": {
+                    "type": "string",
+                    "pattern": "^dsk-[0-9a-f]{16}$",
+                    "description": "The disk the folder is copied from."
+                  },
+                  "from_region": {
+                    "type": "string",
+                    "description": "The region of `from_disk`, one of the Archil regions; this server's own when left out."
+                  },
+                  "from_agent_id": {
+                    "type": "string",
+                    "description": "The agent of this server whose folder is copied."
+                  },
+                  "runs": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1000,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "The runs of `from_agent_id` the caller vouches for as this workspace's (each in this workspace, or in none): only their `runs/<run>/` folders are copied."
+                  },
+                  "external": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "source",
+                      "kind",
+                      "id"
+                    ],
+                    "properties": {
+                      "source": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "type": "string"
+                      },
+                      "id": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What was copied, with what each side holds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "agent_id",
+                    "disk_id",
+                    "files",
+                    "not_copied"
+                  ],
+                  "properties": {
+                    "agent_id": {
+                      "type": "string",
+                      "description": "The workspace's agent the folder was copied to."
+                    },
+                    "disk_id": {
+                      "type": "string",
+                      "description": "The workspace's disk."
+                    },
+                    "files": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "path",
+                          "size",
+                          "source_etag",
+                          "md5",
+                          "written"
+                        ],
+                        "properties": {
+                          "path": {
+                            "type": "string",
+                            "description": "From the agent's folder."
+                          },
+                          "size": {
+                            "type": "integer"
+                          },
+                          "source_etag": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "The etag the source listed, unquoted and lower case."
+                          },
+                          "md5": {
+                            "type": "string",
+                            "description": "The MD5 of the bytes read from the source."
+                          },
+                          "written": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "size",
+                              "etag",
+                              "md5"
+                            ],
+                            "properties": {
+                              "size": {
+                                "type": "integer"
+                              },
+                              "etag": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "md5": {
+                                "type": "string",
+                                "description": "The MD5 of the bytes read back from the destination."
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "not_copied": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "path",
+                          "reason"
+                        ],
+                        "properties": {
+                          "path": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "424": {
+            "description": "`upstream_failed`: a disk was not reached; what was written is kept.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "operator"
       }
     },
     "/agents/{agent_id}/archil": {
@@ -64978,6 +65195,11 @@
             "description": "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "toolquotacheck/1"
           },
+          "run_onepassword": {
+            "type": "boolean",
+            "description": "Whether POST /agents/{agent_id}/runs, POST /runs and POST /runs/{run_id}/messages take `onepassword_token` (RunCreate `onepassword_token`): the run's own 1Password service account token, handed to each of its shell commands as `OP_SERVICE_ACCOUNT_TOKEN`. The runner that claims a run reads it, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1089 or later or a canary of this server's own build, or while none is. While an earlier one is there, a start or a message that hands one is 503 `unavailable`, nothing written. Absent on an earlier server, which refuses the field (422).",
+            "x-agentrun-serve": "runonepassword/1"
+          },
           "github_operator": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `github: \"operator\"` (RunCreate `github`): each shell command of the run handed a GitHub installation token the launch hook's host gives for it. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`). False or absent elsewhere, where the field is refused (422).",
@@ -68440,6 +68662,14 @@
             "description": "The run's own tool keys, by name: a value for each tool key its revision reads (its tools', its workflow nodes' and decision providers', and those its template declares), which its tools use in place of the server's key of that name. Sealed into the run's launch, opened at each claim for its tools alone, erased from the store by the write that ends the run's turn; never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint, and cut from what the run writes. 422 at `keys.<NAME>` for a name that is not a tool key, or one no tool of the run's revision reads (a model key goes in `model_key`), and 422 `invalid` there for a value under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII). On a server started with AGENTRUN_RUN_KEYS=1, a run of an agent made from a template that declares a tool key the server does not hold is 409 `agent_not_runnable` at `keys.<NAME>` without it.",
             "x-agentrun-serve": "runkeys/1"
           },
+          "onepassword_token": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 4096,
+            "pattern": "^[\\x21-\\x7e]+$",
+            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace: each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account, and the run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token.",
+            "x-agentrun-serve": "runonepassword/1"
+          },
           "mcp_auth": {
             "type": "object",
             "minProperties": 1,
@@ -69022,6 +69252,10 @@
                 "type": "string",
                 "description": "With `model_error` or `harness_error`: the run's model as its start pinned it, `provider/model`. Absent on a run that pinned none."
               },
+              "spec": {
+                "const": true,
+                "description": "With `start_refused`: the computer's provider refused its spec itself, before any call to its vendor (an image, a network form, labels that don't fit what the vendor keeps), so no machine was made. Starting the run again gets the same answer until the agent's computer settings change. Absent on any other refusal."
+              },
               "provider": {
                 "type": "string",
                 "description": "With `rate_limited`: the computer provider whose rate limit refused the run's computer, by its id (`groundbox`). Absent for a provider that is not built in."
@@ -69306,8 +69540,8 @@
               "null"
             ],
             "minimum": 0,
-            "description": "On the run read (GET /v2/runs/{run_id}) alone: `usd` less what its absorbed usage lines cost (`absorbed` on GET /v2/runs/{run_id}/usage: the time of a browser a create race left running that the run never held, the infrastructure's own), the figure a caller bills the run's owner by. `usd`, `total` and `all_in_usd` keep the absorbed time, so the run's cost record is whole; this alone leaves it out. With no absorbed line it is exactly `usd` (an imported, native or SDK run has none), so a run whose `usd` is known never has this null for want of a race. While the run is at work it is `usd` less the absorbed time booked so far. While `usd` is only a bound (`upper_bound`), this is that bound less the absorbed time, a bound too. Null only when `usd` is null or an absorbed line's cost is unknown: never `usd` for unknown. Since `billable/2`, one exception: an ended run whose every unknown part is a paid call absorbed with no figure (`absorbed: \"cut_unpriced\"`) reports its known billable lines here, those calls left out, while its `usd` and `unpriced` stay as they are.",
-            "x-agentrun-serve": "billable/2"
+            "description": "On GET /v2/runs/{run_id}, `usd` less every usage line with `billable: false`, counted once whether or not it has an `absorbed` tag. This excludes an unfinished request retried on a later attempt. When the journal matches an ended job's bound and every bounded line is excluded with evidence of a priced retry, this is the exact sum of billable lines. In that case `usd` is null, `upper_bound` is absent, and `so_far_usd` and `unpriced` still describe gross cost. The usage total retains its bound. Otherwise, while `upper_bound` is true, this field retains the entire bound. As in billable/2, when an ended run's only unknowns are paid calls marked `cut_unpriced` and all remaining costs are exact, this is the sum of the known billable lines even though `usd` is null. Otherwise null if `usd` or any excluded cost is unknown.",
+            "x-agentrun-serve": "billable/3"
           },
           "all_in_usd": {
             "type": [
@@ -69380,7 +69614,7 @@
                   "null"
                 ],
                 "minimum": 0,
-                "description": "What the run's cap left its learning after its job: `cap_usd` less `usd`, never below 0 (on a run with `limits.rates`, the cap read at its highest rate, so in `usd`'s dollars). Null for a run with no cap (every line billable, none absorbed), or one whose `usd` is unknown or only a bound, or whose `cost.repair` is `pending` (every split figure null)."
+                "description": "What the run's cap left its learning after its job: `cap_usd` less `usd`, never below 0 (on a run with `limits.rates`, the cap read at its highest rate, so in `usd`'s dollars). With an exact bill beside a null gross cost, reserve the full job bound when only excluded lines are bounded, or the known job spend for absorbed unpriced calls. Null without a cap, during pending repair or when the job cannot be split."
               },
               "billable_usd": {
                 "type": [
@@ -69404,7 +69638,7 @@
                   "null"
                 ],
                 "minimum": 0,
-                "description": "The run's bill on this server's figures, never more than its cap: the job's `cost.billable_usd`, at most the cap (read as `room_usd` reads it, in `usd`'s dollars), and this object's `billable_usd`. With `cap_pricing: \"expected\"`, a cache miss can book the job alone past its cap, so `cost.billable_usd` can be above it. That excess is the host's, as absorbed learning is (RunCreate `cap_pricing`), and this leaves it out. With no cap: `cost.billable_usd` and every line. Null when the job's `billable_usd`, `usd` or a line is unknown, or `usd` is only a bound: never $0 for unknown. Null too while `cost.repair` is `pending`: what the repair writes may still move it, so hold the run until it lands (then it is what an on-time end gives)."
+                "description": "The run's bill on this server's figures, never more than its cap: the job's `cost.billable_usd`, at most the cap (read as `room_usd` reads it, in `usd`'s dollars), and this object's `billable_usd`. With `cap_pricing: \"expected\"`, a cache miss can book the job alone past its cap, so `cost.billable_usd` can be above it. That excess is the host's, as absorbed learning is (RunCreate `cap_pricing`), and this leaves it out. With no cap: `cost.billable_usd` and every line. An exact `cost.billable_usd` can be used even when gross `usd` is null. Null if the billable job or a learning line is unknown or `upper_bound` is present. Null too while `cost.repair` is `pending`: what the repair writes may still move it, so hold the run until it lands (then it is what an on-time end gives)."
               },
               "lines": {
                 "type": "array",
@@ -74684,6 +74918,14 @@
             "description": "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the message firing the hook handed this host as kind `message` (a message_run trigger's firing, or a later event of a conversation), which this message delivers. The server delivers no such firing itself: the host admits it and sends it here. Only the host sends it: it is taken from a request a server token (AGENTRUN_TOKENS) opened that names no person (no `AgentRun-Caller`); a key made in the console, a console or owner session, or a server token with `AgentRun-Caller` is 403 `forbidden` with field `trigger_firing`, and nothing is written. (RunCreate's `trigger_firing` keeps its own rule: a host's start may name the person it is for.) A conversation's events are handed in order: the next one only once the host answered the one before it, 2xx or final. The message is the trigger's, as one the server sent would be: its origin is the trigger's (never the caller's), it waits within the trigger's bound for the run, and a conversation's event steers, answers the run's question or opens a completed run again as a person's message does. `content` is what the run is told (the hand's `input.content`); the message's id is the firing's. Its launch secrets (`model_key`, `mcp_auth`, `keys`) ride as on any message: sealed for the run in the message's own write, whether it is queued for a run that is working or opens a completed one again. It carries no person's words for learning: `said` or `learn` with it is 422 `not_allowed`. The firing reads `sent` with the run in the same write. A second delivery of the same firing writes nothing and answers the same `message_id`, with `Idempotent-Replayed: true`: the firing is the message's key, so the request takes no Idempotency-Key (422 with one). The host may deliver it before or after it answers the hook: a firing it answered 2xx is `sent` to the run with a `start_by` 10 minutes after that answer, until which it takes this one delivery. Every 422 for it is `input_invalid`, with its field saying which case: `trigger_firing` with reason `not_allowed` when this server has no launch hook; `trigger_firing.trigger_id` with reason `not_found` for a trigger the server does not have; `trigger_firing.firing_id` with reason `not_found` for a firing the trigger does not have, and `not_due` for one not handed for this run (another run's, skipped, failed, or past its `start_by`). A run that takes no message from the trigger now (it waits on an approval or its cap, a message_run firing reaches a run that waits on a question, or the trigger's messages already waiting fill its bound) is 409 `not_continuable`, and the firing is `skipped` in those words, as it would be here; any other refusal of the message is answered as for any message and ends the firing as the server's own delivery would.",
             "x-agentrun-serve": "launchhook/2"
           },
+          "onepassword_token": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 4096,
+            "pattern": "^[\\x21-\\x7e]+$",
+            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace: each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account, and the run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token. On a message it replaces the run's token in the message's own write, handed from the run's next claim on; a message without one keeps the token the run holds, which is none once the run ended.",
+            "x-agentrun-serve": "runonepassword/1"
+          },
           "keys": {
             "type": "object",
             "propertyNames": {
@@ -75968,6 +76210,14 @@
             },
             "description": "The run's own tool keys, by name: a value for each tool key its revision reads (its tools', its workflow nodes' and decision providers', and those its template declares), which its tools use in place of the server's key of that name. Sealed into the run's launch, opened at each claim for its tools alone, erased from the store by the write that ends the run's turn; never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint, and cut from what the run writes. 422 at `keys.<NAME>` for a name that is not a tool key, or one no tool of the run's revision reads (a model key goes in `model_key`), and 422 `invalid` there for a value under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII). On a server started with AGENTRUN_RUN_KEYS=1, a run of an agent made from a template that declares a tool key the server does not hold is 409 `agent_not_runnable` at `keys.<NAME>` without it.",
             "x-agentrun-serve": "runkeys/1"
+          },
+          "onepassword_token": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 4096,
+            "pattern": "^[\\x21-\\x7e]+$",
+            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace: each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account, and the run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token.",
+            "x-agentrun-serve": "runonepassword/1"
           },
           "mcp_auth": {
             "type": "object",

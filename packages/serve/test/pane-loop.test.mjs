@@ -72,7 +72,7 @@ const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
 const { keepPaneDisk, runDiskKey, saveArchilSettings } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
-const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+const { sealColumn, sealedAt, sealRunLaunch } = await import("../dist/store/seal.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { archilControlFetch } = await import("./archil-control-fake.mjs");
 
@@ -586,7 +586,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerMs, primeMs, launched = {}, hosted = {}, setup, workspace, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, chargedBy, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerMs, primeMs, launched = {}, hosted = {}, setup, workspace, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, chargedBy, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false, handed } = {}) {
   const dir = started?.data ?? scratch(t, "pane-run");
   const server = started?.store ?? await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -601,7 +601,8 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerM
     // `workspace`: the agent is a workspace's, so its runs are in that workspace (Runs.workspace).
     await server.agents.create({ id: "agent-1", name: "Pane", ...(workspace !== undefined ? { workspace } : {}) }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
     const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
-    await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+    // `handed`: the secrets its start was handed (a run's own 1Password token), sealed in its launch as the server seals them.
+    await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch, ...(handed ? { sealed: sealRunLaunch(SEAL_KEY, RUN, handed) } : {}) });
   }
   // What the server keeps before the claim (a Mode 2 server's Archil settings and key; a launch hook beside it).
   await setup?.(server, dir);
@@ -1528,6 +1529,87 @@ test("a pane in a workspace started with github operator: its repository is clon
   assert.ok(!kept.includes(token) && !kept.includes(authorization.slice("Basic ".length)), "nothing of the token is written into the workspace's repository");
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+// A pane run started with its own 1Password token (onepassword/run-token.ts): the claim carries it into the run's
+// redactor before the CLI starts and hands it to each command the CLI starts in the sandbox, cut from what the CLI is
+// shown; under a bash policy it is carried and handed to no command. `printenv` runs in the stand-in exec-server with the
+// environment the relay sent it, and the stand-in app-server writes what came back of it as Codex would show it.
+async function paneWithRunToken(t, policy) {
+  const token = `ops_pane-run-token-${"x9Kq2".repeat(8)}`;
+  const shown = join(scratch(t, "pane-op-shown"), "shown.txt");
+  const { server, entries, logged } = await paneRun(t, {
+    handed: { onepassword: token },
+    // The token in the thread as a person who pasted it into the conversation would leave it there.
+    instructions: `Code. [fake: run printenv OP_SERVICE_ACCOUNT_TOKEN into ${shown}] Pasted: ${token}`,
+    ...(policy ? { revised: async () => ({ body: { toolSettings: { bash: { policy } } } }) } : {}),
+  });
+  const said = () => logged.join("\n");
+  await until(() => existsSync(shown), `the command's output reached the CLI: ${said()}`);
+  const mirrored = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.instructions), `the thread's instructions line mirrored: ${said()}`);
+  const journal = JSON.stringify(await entries());
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  return { token, shown: readFileSync(shown, "utf8"), mirrored, journal, said: said() };
+}
+
+test("a pane started with its own 1Password token: the command its CLI starts in the sandbox gets it, the CLI is shown it as *s, and the run's journal holds none of it", { timeout: 120_000 }, async (t) => {
+  const { token, shown, mirrored, journal, said } = await paneWithRunToken(t);
+  assert.equal(shown, `${"*".repeat(token.length)}\nexit 0`, "the command had the token; the CLI was sent *s of its length");
+  assert.match(mirrored.instructions, /Pasted: \S/, "the thread's line holding the token reached the journal");
+  assert.ok(!journal.includes(token), "the journal cuts the token the run's redactor carries");
+  assert.ok(!said.includes(token), "nor does the runner's log hold it");
+});
+
+test("a pane under a bash policy started with its own 1Password token: no command it starts gets the token, and the journal still holds none of it", { timeout: 120_000 }, async (t) => {
+  const { token, shown, journal } = await paneWithRunToken(t, "read-only");
+  assert.equal(shown, "exit 1", "printenv found no token in the command's environment");
+  assert.ok(!journal.includes(token), "carried into the run's redactor all the same");
+});
+
+// A message that replaces the run's own 1Password token while a pane's claim is still set up (its run and revision read,
+// its sandbox, its CLI) reaches the run's next claim: this claim's commands and lease share the token it started with.
+test("a pane whose run's token is replaced while its claim is set up uses, for this claim, the token it started with; the next claim gets the replacement", { timeout: 120_000 }, async (t) => {
+  const { claimRunToken, dropLease } = await import("../dist/onepassword/lease.js");
+  const first = `ops_pane-first-token-${"a1B2c".repeat(8)}`;
+  const replacement = `ops_pane-later-token-${"d3E4f".repeat(8)}`;
+  let held = first;
+  let runs;
+  let revisions = 0;
+  const { store, requests } = await paneRun(t, {
+    handed: { onepassword: first },
+    // The runner's store reads the run's launch as the server holds it at each read: its token is the one held then. A
+    // message lands as the pane's claim reads the run's revision in its setup: the launch holds the replacement from there
+    // on.
+    storeOpen: async (options) => {
+      const opened = await openSqliteStore(options);
+      if (options.role === "runner") {
+        const read = opened.runs.launch.bind(opened.runs);
+        opened.runs.launch = async (id) => {
+          const now = held;
+          return { ...(await read(id)), sealed: sealRunLaunch(SEAL_KEY, id, { onepassword: now }) };
+        };
+        const revision = opened.agents.revision.bind(opened.agents);
+        opened.agents.revision = async (id) => {
+          revisions += 1;
+          // The runner reads the revision once as it takes the claim; the second read is the pane's own, in its setup.
+          if (revisions === 2) held = replacement;
+          return revision(id);
+        };
+        runs = opened.runs;
+      }
+      return opened;
+    },
+  });
+  await until(() => requests.length > 0, "the pane's CLI started on its claim");
+  assert.equal(held, replacement, "the replacement landed while the claim was set up");
+  assert.ok(revisions >= 2, "the pane read its revision in its setup");
+  const claim = { runId: RUN, epoch: (await store.runs.get(RUN)).epoch };
+  // The claim's token, read from its open while the claim still holds it: the one its commands and its lease share.
+  assert.ok((await claimRunToken(claim, { runs, sealKey: SEAL_KEY })) === first, "SETUP (pane): the claim holds the token it started with, never the replacement");
+  const next = { runId: RUN, epoch: claim.epoch + 1 };
+  assert.ok((await claimRunToken(next, { runs, sealKey: SEAL_KEY })) === replacement, "the next claim opens the replacement");
+  dropLease(next);
 });
 
 /** An MCP server on loopback (fixtures/fake-mcp-server.mjs) saved on the server as `name`, and a revision granted its add,

@@ -671,7 +671,7 @@ with no call; Agent37 registers the published image as a template (`agentrun-box
 If your vendor builds images in your account (a snapshot, a blueprint, a template), build the box image there.
 `box/install.sh` is every step of its build, as POSIX shell. Boot your vendor's base (`python:3.12-slim`, the box
 Dockerfile's `FROM`, or an Ubuntu 24.04 base, where the desktop step takes `firefox-esr` from Mozilla's APT repository,
-key-checked and pinned: `box/README.md`), put `install.sh` and `agentrun-archil` in one folder, run `install.sh` as root, and snapshot the
+key-checked and pinned: `box/README.md`), put `install.sh`, `agentrun-archil` and `op` in one folder, run `install.sh` as root, and snapshot the
 machine under a name that carries the recipe's hash. The provider in `test/conformance-image.test.mjs` runs this on the
 fake host, with an in-memory vendor:
 
@@ -684,7 +684,7 @@ async prepareImage(ctx: CallContext & { onWait?: (making: "build" | "pull", tag:
 		ctx.onWait?.("build", name);
 		const machine = await vendor.boot("python:3.12-slim", ctx);
 		try {
-			for (const file of ["install.sh", "agentrun-archil"]) {
+			for (const file of ["install.sh", "agentrun-archil", "op"]) {
 				await vendor.upload(machine, `/tmp/agentrun-box/${file}`, await readFile(new URL(`../box/${file}`, import.meta.url)), ctx);
 			}
 			await vendor.run(machine, ["sh", "-c", "sh /tmp/agentrun-box/install.sh && rm -rf /tmp/agentrun-box"], ctx); // as root
@@ -717,7 +717,7 @@ Two more shapes take `box/Dockerfile` as it is, with no other base, layer or ent
   run in `box/`). [`src/vercel.ts`](src/vercel.ts) answers that tag with no call, since the push needs Docker, which a
   provider doesn't run; a project without it refuses the create in words that give that command.
 - **Your vendor builds from a Dockerfile on its side** (Hyperbrowser, `hx vm image build --remote`, which uploads the
-  build context): send `box/Dockerfile` with the rest of `RECIPE` (`install.sh` and `agentrun-archil`) as the context,
+  build context): send `box/Dockerfile` with the rest of `RECIPE` (`install.sh`, `agentrun-archil` and `op`) as the context,
   and name the result `agentrun-box-<hash>`. A Hyperbrowser team image is a name, not an OCI tag.
 
 Either way, find the image by that tag or name before you build, so a second call is no build. The provider in
@@ -734,7 +734,7 @@ async prepareImage(ctx: CallContext & { onWait?: (making: "build" | "pull", tag:
 		if (image === undefined) {
 			ctx.onWait?.("build", name); // only here: a second call finds the image and is told nothing
 			const box = (file: string) => readFile(new URL(`../box/${file}`, import.meta.url));
-			const context = { Dockerfile: await box("Dockerfile"), "install.sh": await box("install.sh"), "agentrun-archil": await box("agentrun-archil") };
+			const context = { Dockerfile: await box("Dockerfile"), "install.sh": await box("install.sh"), "agentrun-archil": await box("agentrun-archil"), op: await box("op") };
 			await vendor.build(name, context, ctx).catch(async (error) => {
 				// refused because another server's build took the name since the list: wait on that one
 				if (!(await vendor.listImages(ctx)).some((one) => one.name === name)) throw error;

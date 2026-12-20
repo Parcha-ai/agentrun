@@ -891,6 +891,48 @@ test("a protected scrape below its one-page minimum never reaches Firecrawl", as
   assert.deepEqual(booked, []);
 });
 
+// A keyed step (admitted at a rated figure) whose booking meter is a direct no-charge receipt: the runner's replay closes
+// it at 0. Its child still holds its booking under the host's id, so that id must be the host's on the row, and an
+// operator decision's room is the whole cap.
+test("a keyed step whose booking meter replays as free keeps its booking id, its child hold not counted", async t => {
+  const { besideHostSpend } = await import("../dist/runner/metrics.js");
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { direct: { journal }, store } = await fixture(t);
+  const { candidate: c } = await journal.begin({ ...call, route: "direct", carrier: "web" }, read);
+  const decision = { ...response("equality"), call_id: c.call_id, decision_id: c.decision_id };
+  await journal.decide(c, decision);
+  assert.ok((await journal.claim(c, read, () => decision.room_revision)).won);
+  const step = c.decision_id + ":0";
+  const { paid, close } = await openToolSession(store, call.run_id, claim.epoch);
+  t.after(close);
+  const beside = async host => {
+    const reading = store.readJournal(call.run_id);
+    try { return besideHostSpend(await journalEntries(reading, BACKGROUND_CONTEXT), new Set(), undefined, host); }
+    finally { await reading.close(BACKGROUND_CONTEXT); }
+  };
+  const ledger = runnerLedger(store, claim, 1, undefined, undefined, undefined, undefined, beside);
+  let hostId;
+  const parent = ledger.over({
+    admit: request => { hostId = request.ledgerId; return paid.admit(request); },
+    settle: (...args) => paid.settle(...args),
+  }, new Map([[step, 400_000]]));
+  await parent.admit({ id: step, name: "search", tool: "job", chargedBy: "parallel", holdUsd: 0.4, basis: "quoted" });
+  assert.ok(hostId);
+  const admitted = await store.settings.get(runnerLedgerKey(call.run_id));
+  assert.equal(admitted.open[step]?.admittedUsd, 0.4);
+  await journal.record({ ...observation(c, "not_charged"), actual_provider_micros: 0, billable: false });
+  assert.equal((await journal.bookingMeters(call.run_id, [step], "all")).get(step)?.free, true);
+  const operator = ledger.over(undefined);
+  const ask = (id, holdUsd) => operator.admit({ id, name: "Jev decision", tag: "operator_jev", chargedBy: "typesafe", holdUsd, basis: "test" });
+  let refused = null;
+  try { await ask("fits", 1); } catch (error) { if (error?.name !== "CapRefusal") throw error; refused = error.message; }
+  const at = await store.settings.get(runnerLedgerKey(call.run_id));
+  assert.equal(step in at.open, false, "the replay closed the keyed step");
+  assert.deepEqual(at.booked, [hostId]);
+  assert.equal(refused, null);
+});
+
 for (const mode of ["search", "fetch", "denied", "unpriced"]) test(`protected operator ranking uses a single host booking for ${mode}`, async t => {
   const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
   const { withinCarried } = await import("../dist/paid-calls.js");

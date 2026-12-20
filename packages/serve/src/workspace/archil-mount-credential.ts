@@ -103,12 +103,12 @@ export const isRunNickname = (nickname: unknown): boolean => claimOfNickname(nic
 /** `text` with each secret replaced. */
 export const scrub = (text: string, secrets: readonly string[]): string => secrets.filter((one) => one.length >= 4).reduce((out, one) => out.split(one).join("[redacted]"), text);
 
-/** Archil's words for a failed call, from its error envelope ({error, code}), cut short and scrubbed. */
+/** Archil's words for a failed call, from its error envelope ({error, code}), scrubbed, then cut short. */
 export async function wordsOf(response: Response, secrets: readonly string[]): Promise<string> {
   return (await errorOf(response, secrets)).words;
 }
 
-/** Archil's error envelope ({error, code}): its words, cut short and scrubbed, and its code when it gives one. */
+/** Archil's error envelope ({error, code}): its words, scrubbed, then cut short, and its code when it gives one. */
 export async function errorOf(response: Response, secrets: readonly string[]): Promise<{ words: string; code?: string }> {
   const text = await response.text().catch(() => "");
   let said = text;
@@ -120,7 +120,7 @@ export async function errorOf(response: Response, secrets: readonly string[]): P
   } catch {
     // not JSON: its text
   }
-  return { words: scrub(said.trim().slice(0, 300), secrets), ...(code !== undefined ? { code } : {}) };
+  return { words: scrub(said.trim(), secrets).slice(0, 300), ...(code !== undefined ? { code } : {}) };
 }
 
 /** Mints the run's mount credential on the disk: a token user named `nickname`, which Archil ends after `ttlMs`. With

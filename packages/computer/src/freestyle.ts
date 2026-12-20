@@ -113,7 +113,7 @@ const BUILD_LOG = `${BUILD_DIR}/log`;
 const BUILD_EXIT = `${BUILD_DIR}/exit`;
 /** How much of install.sh's output a failed build's words keep: its end. */
 const BUILD_LOG_BYTES = 1_000;
-const RECIPE_FILES = ["install.sh", "agentrun-archil"] as const;
+const RECIPE_FILES = ["install.sh", "agentrun-archil", "op"] as const;
 /**
  * install.sh's start, detached as agentrun-dial's is: exec-await answers within 300 s, and an install takes longer, so
  * the build reads its exit file until it is there.

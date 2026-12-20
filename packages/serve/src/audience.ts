@@ -76,6 +76,8 @@ const OPERATOR = [
   "quoteFalJob", "createMediaRun",
   // A script run here whose calls the backend answers (remote-script.ts): its users' code mode over the backend's own API.
   "answerScript", "startScript", "stopScript",
+  // An agent's folder copied from another disk onto the workspace's own (workspace/disk-import.ts): the server's token.
+  "importWorkspaceDiskFolder",
 ];
 
 /** Each operation's audience, by operationId. */

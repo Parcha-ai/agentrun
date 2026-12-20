@@ -161,6 +161,10 @@ export interface Held {
    *  none; throws, in words, where the launch does not open under the runner's seal key. Asked again for each message's
    *  key (ClaimModelKey.fresh). */
   runModelKey(): Promise<RunModelKey | undefined>;
+  /** The run's own 1Password service account token, opened from the claim's run's launch (claim-secrets.ts
+   *  openRunOnePassword) and held in the runner's redactor for the run: none where it holds none; throws, in words, where
+   *  the launch does not open under the runner's seal key. */
+  runOnePassword(): Promise<string | undefined>;
   /** Whether the server has a gateway and holds no key for it (claim-secrets.ts serverKeyless): a boolean, never a key. */
   serverKeyless(): Promise<boolean>;
   /** The zone the claim's run's day is told in (environment.ts runZone): its trigger's, read by the runner from the

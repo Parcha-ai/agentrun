@@ -341,6 +341,35 @@ export async function runToolDeniesKnown(runners: Pick<Runners, "live">, build: 
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRunToolDenies(row.version, build));
 }
 
+/** The first release that knows a run's own 1Password token (runonepassword/1, onepassword/run-token.ts): its runner
+ *  opens the token from the run's launch at each claim, hands it to the run's commands and reads the run's 1Password
+ *  references with it. A runner before it ignores the sealed token: its commands get none, and on a server where the
+ *  runner holds a token of its own it would read the run's references with that one. By RUN_TOOL_DENIES_FLOOR's rule:
+ *  at least two past the newest release tag when the change lands (v0.1.0-beta.1086 when this was written), so no
+ *  release cut before it lands counts as knowing it; once it has shipped, the floor moves down to the first release tag
+ *  that carries it. A floor too high only makes runners that know the token wait as if earlier. */
+export const RUN_ONEPASSWORD_FLOOR = "0.1.0-beta.1089";
+
+/** Whether a runner whose row says `version` knows a run's own 1Password token (RUN_ONEPASSWORD_FLOOR), by knowsLearn's
+ *  rule. */
+export function knowsRunOnePassword(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(RUN_ONEPASSWORD_FLOOR, version, server);
+}
+
+/** Refuses a start or a message that hands `onepassword_token` while a runner that does not know it (knowsRunOnePassword)
+ *  is there, by refuseRunToolDeniesWhileEarlierRunner's rule: such a runner could claim the run, hand its commands no
+ *  token and read its 1Password references with its own. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseRunOnePasswordWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsRunOnePassword, "onepassword_token", RUN_ONEPASSWORD_FLOOR, "it could claim this run and read its 1Password references with its own token, never the run's");
+}
+
+/** features.run_onepassword (GET /capabilities) on a server of build `build`: true while every runner seen within
+ *  RUNNER_STALE_MS knows a run's own 1Password token (knowsRunOnePassword), or while none is, by runToolDeniesKnown's
+ *  rule. */
+export async function runOnePasswordKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRunOnePassword(row.version, build));
+}
+
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
 
 export function knowsOperatorSystem(version: string | null, server: string = RUNNER_VERSION): boolean {

@@ -35,8 +35,7 @@ PNPM_VERSION=12.22.0
 PNPM_SHA512=894940a3d9a57dfa6fd373990fb4e41e09c2f2d76d982ed1d75275d39267f988fb4e2d40900cbe9921c68d97c67aa1a1096d276633db248f7b34927ac9ddb7a4
 PG_MAJOR=17
 SERVICES=/usr/local/bin/agentrun-dev-services
-# The 1Password CLI's shim (this folder's op): the binary itself is never in the image. gpgv, from Debian, is what the
-# shim checks 1Password's signature on the download with.
+# The 1Password CLI's shim, installed by the box image this one is built FROM (../install.sh): checked here alone.
 OP_SHIM=/usr/local/bin/op
 # The setuid and setgid files the box image had before this build: the dev image adds none (openssh-client's
 # ssh-keysign and ssh-agent come with them, and lose them here; a tool runs with no_new_privs anyway).
@@ -142,7 +141,6 @@ setid_stripped() {
 
 services() {
 	install -m 0755 -o root -g root "$here/agentrun-dev-services" "$SERVICES"
-	install -m 0755 -o root -g root "$here/op" "$OP_SHIM"
 }
 
 # Each tool at its pinned version, where the tool user's PATH finds it, the box image's Node still the default, and
