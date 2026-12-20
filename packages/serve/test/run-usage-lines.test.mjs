@@ -1088,6 +1088,32 @@ for (const [where, proven] of [
   assert.equal(cost.tools_usd, parts.tools_usd, "GET /runs");
 });
 
+// A second learning receipt with a price of its own that the runner reported apart (booked 0.25, reported 0.125), beside
+// the learning call with no price. While only learning has a call with no price, every learning receipt with a
+// disagreement takes the runner's amount, not only that call's, so the bound that proves the bill counts this one at
+// 0.125: 2.25, never 2.375. The job's lookup keeps its acknowledged 0.25 either way.
+for (const usd of [2.125, 2.25, 2.375]) test(`a stored bound of ${usd} prices every disagreeing learning receipt at the runner's amount`, async t => {
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { serve } = await import("./support.mjs");
+  const served = await serve(t, { runner: false });
+  const tool = (turn, key, price) => {
+    const records = paid(turn, key, "tools", price);
+    records[1].data.awaitingCharge = { key };
+    return records;
+  };
+  const { store, runId, parts } = await retryBill(t, usd - 1.75, async (store, claim) => {
+    const mismatches = ["lookup", "late", "priced"].map(key => ({ intended: receiptDigest(key), observed: receiptDigest(key), usd: 0.125 }));
+    await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches }, undefined, claim);
+    return tool(1, "lookup", 0.25);
+  }, [...tool(2, "late", null), ...tool(3, "priced", 0.25)], { served });
+  assert.deepEqual(parts.exactBill, usd === 2.25 ? exactAt : undefined);
+  assert.equal(parts.tools_usd, 0.25);
+  assert.equal((await store.snapshot(s => paidPartsOverStore(s, runId))).tools_usd, parts.tools_usd, "the read without a bound");
+  const { cost } = (await served.api("GET", `/runs/${runId}`)).body;
+  assert.equal(cost.tools_usd, parts.tools_usd, "GET /runs");
+});
+
 for (const where of ["learning turn", "job", "job without learning"]) test(`a retry bound checks the only missing tool price in the ${where}`, async t => {
   const learning = where === "learning turn";
   const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
