@@ -1,4 +1,4 @@
-// The attach point of a Claude Agent session: clients (a person's Claude Code TUI, through its host's socket) on the
+// The attach point of a Claude Agent session: clients (a person's stock `claude` terminal UI, through its host's socket) on the
 // session's conversation. Written for AgentRun.
 //
 // One run is one conversation, whatever the client. A client never reaches the CLI: the harness drives every turn, and
@@ -48,9 +48,13 @@ export interface AttachTap {
 /** A client id, kept as a turn's id and as its user message's id on the wire; else the hub makes one. */
 export const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** The most of the conversation a client is sent on joining, in bytes of its JSON: the latest messages whole, the rest
- *  left out (`truncated`), so one frame stays well under what a host lets a client leave unread. */
+/** The most of the conversation a client is sent on joining, in bytes of its JSON as UTF-8: the latest messages whole,
+ *  the rest left out (`truncated`). Half of what a host lets a client leave unread, so the frame fits with room for the
+ *  host's redaction. */
 export const HISTORY_MAX = 4 << 20;
+/** How many of the ids sent live the hub keeps, to refuse a client's turn under one of them (the journal has them a
+ *  moment later). */
+const WIRE_KEPT = 4096;
 /** The SDK message types a client is sent. */
 const SHOWN = new Set(['user', 'assistant', 'result']);
 
@@ -63,7 +67,8 @@ export interface AttachSource {
   history(): Promise<{ lines: readonly TranscriptLine[]; submissionOf(uuid: string): string | undefined }>;
   /** A turn is running now. */
   open(): boolean;
-  /** The session already holds a submission with this id: a client's repeated id is replaced. */
+  /** The session already holds a submission, or a transcript line, with this id: a client's repeated id is replaced, so
+   *  no turn is sent under an id another client already has for another message. */
   used(id: string): boolean;
   log?: (message: string, fields?: Record<string, unknown>) => void;
 }
@@ -87,10 +92,12 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
   };
 }
 
-/** A drive's message as a client is sent it, or undefined. A result keeps its turn's facts but no cost: the CLI's own
- *  estimate is not what the run is billed. */
+/** A drive's message as a client is sent it, or undefined: the main thread's alone, as the history has it (a sub-agent's
+ *  message names its parent call). A result keeps its turn's facts but no cost: the CLI's own estimate is not what the
+ *  run is billed. */
 export function liveMessage(message: Frame, submission?: string): Frame | undefined {
   if (typeof message.type !== 'string' || !SHOWN.has(message.type)) return undefined;
+  if (message.parent_tool_use_id !== undefined && message.parent_tool_use_id !== null) return undefined;
   if (message.type === 'user') return { ...message, uuid: wireId(message.uuid, submission) };
   if (message.type === 'result') {
     const { total_cost_usd: _cost, modelUsage: _models, ...rest } = message;
@@ -123,6 +130,8 @@ export class ClaudeAttachHub implements AttachTap {
   private readonly live = new Set<AttachClient>();
   /** Clients whose history is being read: what comes meanwhile is kept, and sent after it unless it already holds it. */
   private readonly joining = new Map<AttachClient, Frame[]>();
+  /** The ids of the latest messages sent live, oldest first. */
+  private readonly wire = new Set<unknown>();
 
   constructor(private readonly source: AttachSource) {}
 
@@ -134,6 +143,8 @@ export class ClaudeAttachHub implements AttachTap {
   message(message: Frame, submission?: string): void {
     const shown = liveMessage(message, submission);
     if (!shown) return;
+    this.wire.add(shown.uuid);
+    if (this.wire.size > WIRE_KEPT) this.wire.delete(this.wire.values().next().value);
     for (const kept of this.joining.values()) kept.push(shown);
     for (const client of this.live) this.deliver(client, { message: shown });
   }
@@ -186,7 +197,7 @@ export class ClaudeAttachHub implements AttachTap {
       const messages = lines.map((line) => lineMessage(line, submissionOf)).filter((one): one is Frame => one !== undefined);
       let bytes = 0;
       let from = messages.length;
-      while (from > 0 && (bytes += JSON.stringify(messages[from - 1]).length) <= HISTORY_MAX) from -= 1;
+      while (from > 0 && (bytes += Buffer.byteLength(JSON.stringify(messages[from - 1])) + 1) <= HISTORY_MAX) from -= 1;
       return { history: messages.slice(from), open, ...(from > 0 ? { truncated: true } : {}) };
     } catch (error) {
       this.source.log?.('claude attach: the history could not be read', { error: String((error as Error)?.message ?? error).slice(0, 200) });
@@ -208,7 +219,7 @@ export class ClaudeAttachHub implements AttachTap {
       try {
         const text = textOf((event.message as { content?: unknown } | undefined)?.content);
         const given = event.uuid;
-        const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.source.used(given) ? given : randomUUID();
+        const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.wire.has(given) && !this.source.used(given) ? given : randomUUID();
         await door.submit(text, id);
         done();
       } catch (error) {

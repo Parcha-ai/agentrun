@@ -1,14 +1,14 @@
-# Design note: the Claude Code TUI attached to a Claude Agent run
+# Design note: the stock `claude` terminal UI attached to a Claude Agent run
 
 Status: step 1 (the harness's attach point), 2026-12-20. The Codex design (`docs/codex-attach.md`) is the model: one run
 is one session, whatever the client, and every turn goes through the run's one door.
 
-**The rule.** A person's Claude Code TUI is a client of a regular `claude-agent` run. It runs no loop and no tools of its
-own. The run's journal holds the conversation; the console, the API and every attached TUI read the same history.
+**The rule.** A person's stock `claude` terminal UI is a client of a regular `claude-agent` run. It runs no loop and no
+tools of its own. The run's journal holds the conversation; the console, the API and every attached TUI read the same history.
 
 ## What the stock TUI needs
 
-Claude Code has a thin-client mode, `claude --cloud <session>`: the UI reads a session's history and live events and
+The `claude` CLI has a thin-client mode, `claude --cloud <session>`: the UI reads a session's history and live events and
 posts the person's turns, while the loop runs elsewhere. A small shim on the person's machine (step 3) answers that
 mode's session calls from one WebSocket to the run. What the pinned CLI (2.1.286) does in that mode, checked against a
 stand-in session with the CLI's own recorded output:

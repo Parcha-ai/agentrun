@@ -54,8 +54,8 @@ const runNode = createHarnessRunner(
   hands it to the model at its next step, after the tool calls in flight finish, in the same turn. The session's
   `message_taken` event says when the transcript holds it. One placed as the turn ends starts the next turn, and one
   placed again under the same id places nothing.
-- **Clients, by option.** With `attach: true` each session gets `attach(client, door)`: a person's Claude Code TUI, through
-  the host's socket, is sent the conversation from the session's records, then each message as it comes, and its turns
+- **Clients, by option.** With `attach: true` each session gets `attach(client, door)`: a person's stock `claude` terminal UI,
+  through the host's socket, is sent the conversation from the session's records, then each message as it comes, and its turns
   go through the host's `door`, never to the CLI. Design: `docs/claude-attach.md`.
 
 `./testing` has a scripted Agent SDK (no CLI, key or network) and a scripted Anthropic Messages API for the real CLI.

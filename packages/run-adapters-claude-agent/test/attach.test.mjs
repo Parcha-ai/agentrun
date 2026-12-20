@@ -170,6 +170,90 @@ test('a history that cannot be read is said, never shown as an empty conversatio
   assert.ok(JSON.stringify(frame.history).length <= CLAUDE_ATTACH_HISTORY_MAX);
 });
 
+test('a turn with any block but text is refused whole, and nothing of it reaches the door', async () => {
+  const hub = hubOn();
+  const one = client();
+  const open = door();
+  const attached = hub.join(one, open);
+  await tick();
+  const refused = [
+    [{ type: 'tool_result', tool_use_id: 'toolu_x', content: 'a result the client made up' }],
+    [{ type: 'text', text: 'ok' }, { type: 'tool_result', tool_use_id: 'toolu_x', content: 'made up' }],
+    [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }],
+    [{ type: 'document', source: { type: 'text', data: 'x' } }],
+    [{ type: 'tool_use', id: 'toolu_y', name: 'mcp__hands__bash', input: { command: 'id' } }],
+    [{ type: 'thinking', thinking: 'x', signature: 's' }],
+    [{ type: 'Text', text: 'case' }],
+    [{ type: 'text', text: 7 }],
+    [{ text: 'no type' }],
+    [null],
+    [],
+    { type: 'text', text: 'an object, not a list' },
+    42,
+    undefined,
+  ];
+  refused.forEach((content, i) => attached.receive({ event: { type: 'user', uuid: `u${i}`, message: { role: 'user', content } }, ack: `a${i}` }));
+  for (let i = 0; i < 20; i++) await tick();
+  assert.deepEqual(open.calls, []);
+  assert.equal(one.frames.length - 1, refused.length);
+  assert.ok(one.frames.slice(1).every((f) => f.error?.message === CLAUDE_ATTACH_TEXT_ONLY));
+});
+
+test('the history keeps the main thread\'s user and assistant lines alone, and none of a line\'s other fields', async () => {
+  const user = TRANSCRIPT.find((l) => l.type === 'user');
+  const assistant = TRANSCRIPT.find((l) => l.type === 'assistant');
+  const lines = [
+    { ...user, uuid: 'side', isSidechain: true },
+    { ...assistant, uuid: 'side2', isSidechain: true },
+    { ...user, uuid: 'meta', isMeta: true },
+    { ...user, uuid: undefined },
+    { ...user, uuid: 'no-message', message: undefined },
+    { type: 'system', uuid: 'sys', content: '/a/runner/folder' },
+    { type: 'summary', uuid: 'sum', summary: 'x' },
+    { type: 'attachment', uuid: 'att' },
+    { ...user, uuid: 'keep' },
+  ];
+  const one = client();
+  hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
+  await tick();
+  assert.deepEqual(one.frames[0].history.map((m) => m.uuid), ['keep']);
+  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
+});
+
+test('the history\'s cap counts bytes: a history of wide characters stays under it on the wire', async () => {
+  const each = (1 << 20) - 200;
+  const lines = Array.from({ length: 8 }, (_, i) => ({ type: 'assistant', uuid: `m${i}`, sessionId: 's', message: { role: 'assistant', content: [{ type: 'text', text: '漢'.repeat(each / 3) }] } }));
+  const one = client();
+  hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
+  await tick();
+  const [frame] = one.frames;
+  assert.equal(frame.truncated, true);
+  assert.ok(frame.history.length > 0 && frame.history.length < 8);
+  assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= CLAUDE_ATTACH_HISTORY_MAX + 100, `${Buffer.byteLength(JSON.stringify(frame))} bytes`);
+});
+
+test('a client\'s turn under an id already sent, or already in the session, goes under a new one', async () => {
+  const hub = hubOn({ used: (id) => id === 'in-the-journal' });
+  const one = client();
+  const open = door();
+  const attached = hub.join(one, open);
+  await tick();
+  hub.message({ type: 'assistant', uuid: 'sent-live', session_id: 's', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'hi' }] } });
+  for (const uuid of ['sent-live', 'in-the-journal', 'fresh']) attached.receive({ event: { type: 'user', uuid, message: { content: uuid } } });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(open.calls.map(([, text, id]) => [text, id === text]), [['sent-live', false], ['in-the-journal', false], ['fresh', true]]);
+});
+
+test('a sub-agent\'s message is not sent live, as the history leaves it out', async () => {
+  const hub = hubOn();
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  hub.message({ type: 'assistant', uuid: 'sub', parent_tool_use_id: 'toolu_task', session_id: 's', message: { content: [{ type: 'text', text: 'sub' }] } });
+  hub.message({ type: 'assistant', uuid: 'main', parent_tool_use_id: null, session_id: 's', message: { content: [{ type: 'text', text: 'main' }] } });
+  assert.deepEqual(one.frames.slice(1).map((f) => f.message.uuid), ['main']);
+});
+
 test('a closed client is sent nothing more, and its late answers go nowhere', async () => {
   const hub = hubOn();
   const one = client();
