@@ -111,6 +111,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   const expected = digest(`Bearer ${token}`);
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 << 20 });
   const clients = new Set<WebSocket>();
+  /** The session's own folder on the runner, as its thread names it (sessionFolderOf): shown to every client as the run's
+   *  folder (RUN_FOLDER), never as the runner's path. */
+  let sessionFolder: string | undefined;
   const openedAt = Date.now();
   let joined = false;
   let leftAt = -Infinity;
@@ -147,6 +150,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // under its id, so the client waits on nothing; a notification goes in its own shape with its words withheld
     // (withheldShape), so an item's or a turn's end still reaches the client with its status; a request of the
     // session's, or a notification whose shape would carry a held value, is dropped.
+    // The session's folder is named as the run's (asRunFolderText) only in what the redactor already cut, and only where
+    // the redactor leaves the rewritten text as it is: a held value is withheld whole in either order, never changed by
+    // the rewrite before the redactor sees it, nor made by the rewrite after.
     const toClient = (message: RpcMessage): boolean => {
       if (ws.readyState !== WebSocket.OPEN) return false;
       let text: string;
@@ -160,6 +166,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         if (!answer && !shaped) return false;
         text = shaped ?? JSON.stringify({ id: message.id, error: { code: -32603, message: WITHHELD_ANSWER } });
       }
+      // The rewrite can make a held value that was in no text the redactor saw (one that names /workspace): its text is
+      // sent only when the redactor leaves it as it is, else the redacted text goes unrewritten. A streamed piece is never
+      // rewritten: checked one piece at a time, a value cut across pieces would pass each check and join whole in the
+      // client. Its item's end carries the whole text, rewritten as one frame.
+      const streamed = typeof message.method === "string" && STREAMED.some(([kind]) => kind.test(message.method as string));
+      const shown = streamed ? text : asRunFolderText(text, sessionFolder);
+      try {
+        if (shown !== text && opts.redact(shown) === shown) text = shown;
+      } catch {}
       ws.send(text);
       if (backedUp(ws)) drop(ws, `that left over ${sendMax} bytes unread`);
       return true;
@@ -168,6 +183,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // Streamed text held back across its deltas (streamScreen), each client's own: one may join in the middle of an item.
     const streams = opts.held ? clientStreams(opts.redact, opts.held) : undefined;
     const attached = opts.session.attach({ send: (message) => {
+      // Learned from the session's own answers about its thread alone, read before screenOut frees the id: a later one
+      // corrects it. A list's entries (hooks/list's are the client's own folders) never set it.
+      sessionFolder = sessionFolderOf(message, message.method === undefined ? asked.get(message.id) : undefined) ?? sessionFolder;
       const screened = screenOut(message, asked, folders);
       if (!screened) return;
       // An item streams to this client only once its start was sent to it (clientStreams' sent).
@@ -314,6 +332,40 @@ const INIT_KEPT = ["userAgent", "platformFamily", "platformOs"] as const;
 /** What a client is told of the session's config (`config/read`): the run's model and how it runs, never its provider's
  *  address, its key's name, its environment, its servers or its profiles. */
 const CONFIG_KEPT = ["model", "model_reasoning_effort", "model_reasoning_summary", "model_verbosity", "approval_policy", "sandbox_mode", "personality"] as const;
+/** The run's folder as the run's tools see it, which a client is told in place of the session's folder on the runner. */
+export const RUN_FOLDER = "/workspace";
+
+/** The requests whose answer names the run's thread (its `result.thread`), as the session answers them. */
+const THREAD_ANSWERS = new Set(["thread/start", "thread/resume", "thread/read"]);
+
+/** The session's folder on the runner, from a message that names the run's thread: the answer to one of THREAD_ANSWERS
+ *  (`answers`, the method its id asked), or a thread's notification (`thread/...` with its `params.thread`). The thread's
+ *  `cwd`, or its first environment's. Undefined for any other message (a list's entries among them: hooks/list's are the
+ *  client's own folders), for a folder that is no absolute path past the root, and for RUN_FOLDER itself. */
+export function sessionFolderOf(message: RpcMessage, answers?: string): string | undefined {
+  const notice = typeof message.method === "string" && message.method.startsWith("thread/");
+  const thread = (notice ? (message.params as { thread?: unknown } | undefined)?.thread : answers !== undefined && THREAD_ANSWERS.has(answers) ? (message.result as { thread?: unknown } | undefined)?.thread : undefined) as { cwd?: unknown; environments?: { cwd?: unknown }[] } | undefined;
+  const cwd = thread?.cwd ?? thread?.environments?.[0]?.cwd;
+  if (typeof cwd === "string" && /^\/[^/]/.test(cwd) && cwd.replace(/\/+$/, "") !== RUN_FOLDER) return cwd.replace(/\/+$/, "");
+  return undefined;
+}
+
+/** `text`, a message's JSON as a client is sent it, with the session's folder on the runner (`folder`), and every path
+ *  under it, named as the run's folder (RUN_FOLDER) where it is written as a whole path in a string: the folder alone, or
+ *  followed by a `/`, a closing quote or an escape. A path split, encoded, or counted (a text element's byte range) is
+ *  left as it is: this is the client's view, cosmetic only, and the session's own folder is unchanged. */
+export function asRunFolderText(text: string, folder: string | undefined): string {
+  if (!folder) return text;
+  const said = JSON.stringify(folder).slice(1, -1);
+  if (!text.includes(said)) return text;
+  // As a whole path only: never inside a longer one (`/var<folder>/x`: a path character before it), and at its end only
+  // (the folder itself, or a path under it, never a longer name it begins).
+  return text.replace(new RegExp(`(?<![A-Za-z0-9._~/-])${said.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=/|"|\\\\|$)`, "g"), RUN_FOLDER);
+}
+
+/** `message` as a client is shown it (asRunFolderText). */
+export const asRunFolder = (message: RpcMessage, folder: string | undefined): RpcMessage => JSON.parse(asRunFolderText(JSON.stringify(message), folder)) as RpcMessage;
+
 /** The longest folder a client's config/read may name for its answer to call trusted (trustedFolder). */
 const FOLDER_MAX = 4096;
 
