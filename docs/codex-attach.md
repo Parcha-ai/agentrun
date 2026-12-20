@@ -59,6 +59,40 @@ app-server.
 7. **Cost is the run's.** Every model request of a client's turn goes through the drive's model proxy and the session's
    booking hooks (`io.models`), the same as any turn. There is no second meter.
 
+## The host: serve and `agentrun codex` (step 2)
+
+- **The front.** For a Codex-harness run, the runner makes the adapter with `attach` and opens a WebSocket front for
+  the session (`runner/codex-run-front.ts`): a token of 32 random bytes, checked in constant time, handed over sealed
+  under the run's claim (`store.agentAttaches`), as a pane's is. A runner that runs each run in a process of its own
+  makes the front's listening socket itself and hands it down, so the address in the hand-over is the runner's. The
+  front answers the session's account, MCP status and skills itself, cuts `initialize` and `config/read` to what a
+  client may know, sends only thread, turn, item, model and error notifications, and passes everything through the
+  run's redactor.
+- **The attach route.** `GET /v2/runs/{run_id}/attach/codex` takes a regular Codex-harness run (no `pane`, the harness
+  `codex`), with the checks of a message to the run: the caller's workspace, on an open-egress run a token that may
+  send it messages, and a harness the server offers. A run on another harness, or one that ended, gets the same refusal
+  as before, and so does a pane run while panes (`AGENTRUN_EXPERIMENTAL_CODEX_TUI`) are off. The route serves
+  Codex-harness runs with no experiment flag. An open attach is checked again every 2 s: once the caller's key is
+  revoked, or the run is over, the socket closes.
+- **Streamed text.** A client is sent the pieces of an item (its deltas, a terminal's stdin) only when it was sent the
+  item's start; one that joins in the middle of an item, a TUI that reconnects, gets that item whole at its end,
+  redacted whole. Each piece is joined to what came before it and redacted on the joined text, less a tail as long as
+  the widest spelling of a held value, so a value split across pieces never reaches a client that streams the item.
+  The window slides: what was sent is dropped, so a long stream costs linear time and bounded memory. What is held
+  back goes before the item's end. An MCP tool's progress message is redacted whole, as every frame is.
+- **The door.** A client's turn is the run's next message, written the way the console writes one (the same checks and
+  the same row), under the client's id, so the hub answers its `turn/start`. It passes a message's guards
+  (`message-guards.ts`): its harness offered, written in its agent's delete turn, and cut of what the run holds.
+- **The hold.** A regular run ends after its turn. While a client is attached, the run holds between turns instead, and
+  takes the next message as its next turn, with no cap on how long, as on a laptop. The front pings each client and
+  drops one it has not heard from for 60 s (a laptop shut mid-session), as the computer's attach does, and one that
+  leaves more than 8 MiB of what it is sent unread. It stops holding 30 s after the last client leaves, and then ends
+  as any run does; a message opens it again. A run started with no input waits up to 120 s for its first client's
+  message, and ends stopped if none comes.
+- **`agentrun codex`.** Each start creates a new regular run of the agent (its input `--task`, else none) and attaches
+  the TUI through the route; a task run that ends before the TUI attaches is said with its answer and link.
+  `--run RUN_ID` attaches to a run still going. There is no pane and no joining.
+
 ## Carry-over from the pane path (later steps, same shape)
 
 - **exec-server in the box.** The TUI expects Codex's own shell and `apply_patch`. An attach session runs the harness

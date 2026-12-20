@@ -24,19 +24,25 @@ interface AttachUpgradeDeps {
   workspaceRequired(req: IncomingMessage): boolean;
   canNameWorkspace(req: IncomingMessage): boolean;
   pane(runId: string, cli: PanePath[2], signal: AbortSignal): Promise<AttachHandover | undefined>;
+  /** Whether the run is a Codex-harness run with no pane, whose own session takes the TUI (agent-attach.ts harnessAttach). */
+  harnessRun(runId: string, cli: PanePath[2]): Promise<boolean>;
+  /** Whether panes are on (the experiment, AGENTRUN_EXPERIMENTAL_CODEX_TUI): off, a pane run is answered as a missing one. */
+  panes(): boolean;
+  /** Why `cli`'s harness is not one this server offers now, as a message to the run is refused (refuseHarness), else none. */
+  harnessOff(cli: PanePath[2]): Promise<string | undefined>;
   runOver(runId: string): Promise<boolean>;
   proxy(req: IncomingMessage, socket: Duplex, head: Buffer, handover: AttachHandover, runId: string, piped: () => void): void;
 }
 
 // The backend checks the person's write access. Check the run's workspace before reading its launch, and the
 // launch's CLI before paneAttach can open a live handover or wake a parked pane.
-async function paneInWorkspace(runs: AttachUpgradeDeps["runs"], workspace: string, runId: string, cli: PanePath[2]): Promise<boolean> {
+async function paneInWorkspace(runs: AttachUpgradeDeps["runs"], workspace: string, runId: string, cli: PanePath[2], { harnessRun, panes }: Pick<AttachUpgradeDeps, "harnessRun" | "panes">): Promise<boolean> {
   if ((await runs.workspace(runId)) !== workspace) return false;
   const launch = await runs.launch(runId).catch((error: unknown) => {
     if (error instanceof StoreLaunchMissing) return undefined;
     throw error;
   });
-  return isObject(launch?.body) && launch.body.pane === cli;
+  return isObject(launch?.body) && ((panes() && launch.body.pane === cli) || (launch.body.pane === undefined && (await harnessRun(runId, cli))));
 }
 
 export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
@@ -58,19 +64,24 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
         socket.once("end", () => gone.abort());
         const signal = AbortSignal.any([gone.signal, stopping.signal]);
         if (workspace !== undefined) {
-          if (!(await paneInWorkspace(deps.runs, workspace, runId, cli))) return deny("403 Forbidden");
+          if (!(await paneInWorkspace(deps.runs, workspace, runId, cli, deps))) return deny("403 Forbidden");
           if (signal.aborted) return void socket.destroy();
-        }
+        } else if (!deps.panes() && !(await deps.harnessRun(runId, cli))) return deny("404 Not Found");
         // Every attach CLI's session, before a parked pane is woken: the start's and the join's rule (openRunStatus).
         if (!deps.serverToken(req)) {
           const refused = await openRunStatus(deps.runs, runId);
           if (refused) return deny(refused);
           if (signal.aborted) return void socket.destroy();
         }
+        // A run whose harness this server no longer offers takes no turn, as it takes no message (409 harness_not_allowed).
+        if (await deps.harnessOff(cli)) return deny("409 Conflict");
+        if (signal.aborted) return void socket.destroy();
         const handover = await pane(runId, cli, signal);
         if (!handover) return deny("404 Not Found");
         if (socket.destroyed || deps.closing) return void socket.destroy();
-        viewers.watch(socket, async () => !(await runOver(runId)));
+        // Held while the caller's credential still opens this server (a key revoked, a session signed out: closed within
+        // LIVE_RECHECK_MS, the session's socket with it) and the run is not over.
+        viewers.watch(socket, async () => bearer(req.headers.authorization, req) && !(await runOver(runId)));
         proxy(req, socket, head, handover, runId, () => { piping = true; });
       })().catch(() => (piping ? void socket.destroy() : deny("500 Internal Server Error")));
       return;

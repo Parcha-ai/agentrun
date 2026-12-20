@@ -28,6 +28,10 @@ const READ_MS = 2_000;
 /** How often the run is read while a TUI is attached: its end ends the TUI, which would only try to reconnect. */
 export const WATCH_MS = 5_000;
 export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
+/** How run `answer` (GET /runs/{id}) ended, or undefined while it goes on: an end's status, or "stopped" for a run that
+ *  stopped (input_required, waiting on a message, its pending a stop's: a person's, or a first client's wait that lapsed):
+ *  its session is gone with it. */
+export const endOf = (answer) => (ENDED.has(answer?.status) ? answer.status : answer?.status === "input_required" && answer?.pending?.kind === "stopped" ? "stopped" : undefined);
 /** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
 const CAP_READ_MS = 3_000;
 
@@ -131,12 +135,47 @@ async function agentsOf(cli, target, io, { archived = false } = {}) {
   return all;
 }
 
+/** An agent's harness as its listed definition names it: none named is the server's default, pi. */
+const harnessOf = (agent) => (typeof agent?.definition?.harness === "string" ? agent.definition.harness : "pi");
+
+/** Why agent `id` (its `definition`) is no agent for `agentrun codex`, in words, else undefined: it runs another harness,
+ *  or it has no sandbox, where the TUI's every command runs: its computer's kind is not sandbox, or, naming no computer,
+ *  its place's mode is not. One that names neither takes the server's default place, which can be a runner with no
+ *  computer at all (place.ts defaultPlaceOf), so it is refused too: it fails closed. */
+export function codexAgentRefusal(id, definition) {
+  if (definition === null || typeof definition !== "object" || Array.isArray(definition)) return `agent ${printable(id)} has no definition to check (an agent with no revision answers none), so no run was started. Name an agent on Codex's harness with a sandbox with --agent AGENT_ID.`;
+  const harness = harnessOf({ definition });
+  if (harness !== "codex") return `agent ${printable(id)} runs the ${printable(harness)} harness, and a Codex TUI attaches only to a run on Codex's harness, so no run was started. Name an agent on Codex's harness with --agent AGENT_ID.`;
+  const computer = typeof definition?.computer?.kind === "string" ? definition.computer.kind : undefined;
+  const place = typeof definition?.place?.mode === "string" ? definition.place.mode : undefined;
+  const not = computer !== undefined ? (computer === "sandbox" ? undefined : `its computer is a ${computer}`) : place === "sandbox" ? undefined : place !== undefined ? `it runs in its ${place} place, with no computer` : "it names no computer or place, so it takes the server's default, which may have no computer";
+  if (not) return `agent ${printable(id)} has no sandbox (${printable(not)}), and a Codex TUI's commands run in the run's sandbox, so no run was started. Give it "computer": {"kind": "sandbox"}, or name another agent with --agent AGENT_ID.`;
+  return undefined;
+}
+
 /** The agents bound to `repo` (their definition's `repo`, as GitHub names compare: in any case), oldest first: the list
  *  is newest first. */
 const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definition?.repo === "string" && agent.definition.repo.toLowerCase() === repo.toLowerCase() && typeof agent.agent_id === "string").reverse();
 
-/** The agent `repo` is, for the pane CLI `name`: the first made of those bound to it, whichever CLI made it,
- *  else one made now. A new one runs `harness` on a sandbox with the repo bound (the pane checks it out in its workspace),
+/** Agent `agent`, read before a run of it is started (`agentrun ${name}`), and refused in words unless its definition
+ *  passes codexAgentRefusal. Fails closed: any read that is not a 2xx with a definition refuses, and no run is started.
+ *  A 404 says what a start's 404 says (`missing`, the next step when the agent was the default one). */
+export async function checkCodexAgent({ cli, target, io, say, agent, missing }) {
+  const read = await call(cli, target, io, "GET", `/agents/${encodeURIComponent(agent)}`);
+  if (read.refused) {
+    const words = `${printable(read.refused.code)}: ${printable(read.refused.message)}`;
+    const end = /[.!?]$/.test(words) ? "" : ".";
+    if (read.refused.status === 404) throw cli.fail(1, `${say}: the run was not started: ${words}${missing ? `${end} ${missing}` : ""}`);
+    if (read.refused.status === 403) throw cli.fail(refusalExit(403), `${say}: this key can't read agent ${printable(agent)} (${words}), so its harness and sandbox can't be checked, and no run was started. Use a key that may read the agent.`);
+    throw cli.fail(refusalExit(read.refused.status), `${say}: agent ${printable(agent)} was not read (${words}), so its harness and sandbox can't be checked, and no run was started.`);
+  }
+  const refused = codexAgentRefusal(agent, read.answer?.definition);
+  if (refused) throw cli.fail(REFUSED, `${say}: ${refused}`);
+}
+
+/** The agent `repo` is, for the CLI `name`: the first made of those bound to it on `harness`, whichever CLI made it,
+ *  else one made now. Agents bound to it on other harnesses alone refuse the start, in words, before any run: a run of
+ *  one runs its own harness, which the CLI's client never attaches to. A new one runs `harness` on a sandbox with the repo bound (the pane checks it out in its workspace),
  *  on the computer and model of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is
  *  a sandbox (a pane needs both), else an E2B sandbox and the server's model. Its id is the repo's name, made unique
  *  (agentIdOf); an id taken meanwhile (by an archived agent, or another pane CLI in the same checkout) reads the list
@@ -151,8 +190,17 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
   let checked = false;
   for (let tries = 0, taken = new Set(); tries < ID_TRIES; tries++) {
     const agents = await agentsOf(cli, target, io);
-    const [bound, ...others] = boundTo(agents, repo);
+    const all = boundTo(agents, repo);
+    const [bound, ...others] = all.filter((agent) => harnessOf(agent) === harness);
+    if (!bound && all.length) {
+      const which = all.map((agent) => `${printable(agent.agent_id)} (on ${printable(harnessOf(agent))})`).join(", ");
+      throw cli.fail(REFUSED, `${say}: the agent${all.length > 1 ? "s" : ""} bound to ${repo}, ${which}, ${all.length > 1 ? "are" : "is"} not on ${harness}'s harness, and ${say} attaches only to a run on it, so no run was started. Name an agent on ${harness}'s harness with --agent AGENT_ID, or set "harness": "${harness}" in the definition of the one bound to ${repo}.`);
+    }
     if (bound) {
+      const refused = codexAgentRefusal(bound.agent_id, bound.definition);
+      if (refused) throw cli.fail(REFUSED, `${say}: ${refused}`);
+      // Bound with no checkout: its runs start with no copy of the repository in their workspace.
+      if (bound.definition?.checkout === undefined) io.stderr.write(`${say}: agent ${printable(bound.agent_id)} has no checkout, so its run starts with no copy of ${repo}; set "checkout": "repository" in its definition to have each run check it out\n`);
       io.stderr.write(`agentrun ${name}: agent ${bound.agent_id}, bound to ${repo}${others.length ? ` (also bound to it: ${others.map((agent) => agent.agent_id).join(", ")}; --agent picks another)` : ""}\n`);
       return bound.agent_id;
     }
@@ -168,7 +216,8 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
     }
     const base = agents.find((agent) => agent?.agent_id === fallback)?.definition;
     const computer = base?.computer?.kind === "sandbox" ? base.computer : { kind: "sandbox", provider: SANDBOX_PROVIDER };
-    const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace.`, harness, computer, ...(typeof base?.model === "string" ? { model: base.model } : {}), repo };
+    // `checkout: repository`: the server checks the repo out in each run's folder before its first turn (runner/pr-checkout.ts).
+    const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace/repo.`, harness, computer, ...(typeof base?.model === "string" ? { model: base.model } : {}), repo, checkout: "repository" };
     const made = await call(cli, target, io, "POST", "/agents", { definition });
     if (made.refused?.code === "agent_exists") {
       taken.add(id);
@@ -531,11 +580,12 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
     // 503: a server still starting (its store opening), waited for like a session not yet up.
     if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${read.refused.code}: ${read.refused.message}`);
     const run = read.answer ?? {};
-    if (ENDED.has(run.status)) {
-      if (ended) return ended(run.status);
+    const over = endOf(run);
+    if (over) {
+      if (ended) return ended(over);
       // Why it ended, where its read says (a failed run's error), so the person sees the reason, not only the end.
       const why = typeof run.error?.message === "string" && run.error.message ? `: ${run.error.message}` : ".";
-      throw cli.fail(1, `Run ${runId} ended (${run.status}) before its ${label} came up${why}`);
+      throw cli.fail(1, `Run ${runId} ended (${over}) before its ${label} came up${why}`);
     }
     const phase = read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "";
     if (phase && phase !== said) say((said = phase));

@@ -1,0 +1,322 @@
+// A Codex session's streamed text as the run's front sends it to a client (runner/codex-run-front.ts streamScreen,
+// clientStreams): a held value split across pieces, in any spelling the redactor finds, never reaches a client; a long
+// stream costs linear time and bounded memory; a client sees pieces only of items it saw start; each client has its own.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { WebSocket } from "ws";
+import { clientStreams, startRunFront, STREAM_MAX, STREAM_WINDOW, streamScreen, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { heldRedactor, secretRedactor } from "../dist/runner/redact.js";
+
+const S1 = `Qz7Lk2Wm${"9Xp4Rt8Vb3Nc"}`;
+
+/** The front's own composition (cli-run-spec.ts openFront): the run's redactor over the runner's, holding `values`. */
+function redactorOf(values) {
+  const run = heldRedactor(secretRedactor(values));
+  const cut = heldRedactor(secretRedactor([]));
+  return { redact: (text) => run(cut(text)), held: () => [...(run.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])] };
+}
+const b64 = (s) => Buffer.from(s).toString("base64");
+const hex = (s) => Buffer.from(s).toString("hex");
+const uEsc = (s) => [...s].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+const pctAll = (s) => [...Buffer.from(s)].map((b) => `%${b.toString(16).toUpperCase().padStart(2, "0")}`).join("");
+/** Each spelling of `s` the redactor finds. */
+const formsOf = (s) => ({ raw: s, json: JSON.stringify(s).slice(1, -1), jsonU: uEsc(s), b64o0: b64(s), b64o1: b64(`x${s}`), b64o2: b64(`xy${s}`), hexLower: hex(s), hexUpper: hex(s).toUpperCase(), pctAll: pctAll(s), pctURI: encodeURIComponent(s) });
+const piecesOf = (s, n) => Array.from({ length: Math.max(0, s.length - n + 1) }, (_, i) => s.slice(i, i + n));
+const coreOf = (name, form) => (name.startsWith("b64") ? form.slice(4, -4) : form);
+
+const delta = (text, itemId = "i1", method = "item/agentMessage/delta", extra = {}) => ({ method, params: { threadId: "th", turnId: "tu", itemId, delta: text, ...extra } });
+const completed = (itemId = "i1") => ({ method: "item/completed", params: { threadId: "th", turnId: "tu", item: { id: itemId, type: "agentMessage", text: "" } } });
+const started = (itemId = "i1") => ({ method: "item/started", params: { threadId: "th", turnId: "tu", item: { id: itemId, type: "agentMessage", text: "" } } });
+
+/** What a client is sent of `pieces` (one item) then its end, joined. */
+function streamed(screen, pieces, { method = "item/agentMessage/delta", extra = {}, field = "delta" } = {}) {
+  const out = [];
+  for (const one of pieces) out.push(...screen(field === "delta" ? delta(one, "i1", method, extra) : { method, params: { threadId: "th", itemId: "i1", [field]: one } }));
+  out.push(...screen(completed()));
+  return out.filter((m) => m.method === method).map((m) => m.params[field]).join("");
+}
+function clean(out, s, name, form, label) {
+  const core = coreOf(name, form);
+  const n = name === "raw" || name === "json" ? 8 : 10;
+  for (const piece of piecesOf(core, Math.min(n, core.length))) if (out.includes(piece)) assert.fail(`${label}: a piece of the ${name} spelling (${JSON.stringify(piece)}) reached the client`);
+  for (const piece of piecesOf(s, 8)) if (out.includes(piece)) assert.fail(`${label}: a piece ${JSON.stringify(piece)} of the value reached the client`);
+}
+
+test("a held value in every spelling the redactor finds, split at every boundary of two pieces and sent one character a piece, never reaches the client", { timeout: 300_000 }, () => {
+  const { redact, held } = redactorOf([S1]);
+  const tail = 9 * S1.length + 16;
+  const head = `Before: ${S1} and [redacted] text. ${"lorem ipsum dolor sit amet ".repeat(Math.ceil((tail + 60) / 27))}`;
+  for (const [name, form] of Object.entries(formsOf(S1))) {
+    const text = `${head}${form} after the value.`;
+    for (let i = 1; i < text.length; i++) clean(streamed(streamScreen(redact, held), [text.slice(0, i), text.slice(i)]), S1, name, form, `${name} at ${i}`);
+    clean(streamed(streamScreen(redact, held), text.split("")), S1, name, form, `${name}, a character a piece`);
+  }
+});
+
+test("every streamed notification Codex sends a client is held back across its pieces: each delta kind, and a terminal's stdin", () => {
+  const { redact, held } = redactorOf([S1]);
+  const text = `${"x ".repeat(150)}${S1} tail`;
+  const kinds = [["item/agentMessage/delta"], ["item/plan/delta"], ["item/commandExecution/outputDelta"], ["item/fileChange/outputDelta"], ["item/reasoning/summaryTextDelta", { summaryIndex: 0 }], ["item/reasoning/textDelta", { contentIndex: 0 }], ["item/commandExecution/terminalInteraction", {}, "stdin"]];
+  for (const [method, extra = {}, field = "delta"] of kinds) {
+    for (let i = 300; i <= 300 + S1.length; i++) {
+      const out = streamed(streamScreen(redact, held), [text.slice(0, i), text.slice(i)], { method, extra, field });
+      clean(out, S1, "raw", S1, `${method} at ${i}`);
+      assert.equal(out, redact(text), `${method} at ${i}: the whole text, redacted, once`);
+    }
+  }
+});
+
+test("a 10 MiB stream in 8 KiB pieces with no end costs linear time and bounded memory", { timeout: 120_000 }, () => {
+  const { redact, held } = redactorOf([`${"Lk".repeat(100)}`, S1, `K${"é€Ω"}-ü✓-Zq9Pw`]);
+  const screen = streamScreen(redact, held);
+  const chunk = "output line 0123456789 abcdefghij\n".repeat(241).slice(0, 8192);
+  global.gc?.();
+  const heap = process.memoryUsage().heapUsed;
+  const started = Date.now();
+  let sent = 0;
+  for (let k = 0; k < 1280; k++) {
+    for (const m of screen(delta(chunk, "c1", "item/commandExecution/outputDelta"))) sent += m.params.delta.length;
+    if (Date.now() - started > 30_000) assert.fail(`past 30 s after ${k} pieces of 8 KiB`);
+  }
+  const ms = Date.now() - started;
+  const grown = (process.memoryUsage().heapUsed - heap) / 1048576;
+  assert.ok(ms < 30_000, `10 MiB took ${ms} ms`);
+  assert.ok(grown < 64, `the heap grew ${grown.toFixed(0)} MiB`);
+  assert.ok(sent > 10 * 1048576 - 64 * 1024, `the stream was sent as it came, less its tail: ${sent}`);
+});
+
+test("a client that joins in the middle of an item is sent none of its pieces, only its end, redacted whole", () => {
+  const { redact, held } = redactorOf([S1]);
+  const late = clientStreams(redact, held);
+  const head = "s ".repeat(150);
+  const sent = [...late(delta(`${head}key: ${S1.slice(0, 6)}`)), ...late(delta(`${S1.slice(6)} and more ${"q ".repeat(150)}`)), ...late({ method: "item/completed", params: { item: { id: "i1", type: "agentMessage", text: `${head}key: ${S1} and more` } } })];
+  assert.deepEqual(sent.map((m) => m.method), ["item/completed"], "no piece of an item it never saw start");
+  const from = clientStreams(redact, held);
+  const whole = [started(), delta(`${head}key: ${S1.slice(0, 6)}`), delta(`${S1.slice(6)} and more`), completed()].flatMap((m) => from(m));
+  assert.equal(whole.filter((m) => m.method === "item/agentMessage/delta").map((m) => m.params.delta).join(""), `${head}key: [redacted] and more`, "one that saw it start is sent its pieces");
+});
+
+test("an MCP tool's progress message is redacted whole, as each frame is", async (t) => {
+  const { redact, held } = redactorOf([S1]);
+  const clients = [];
+  const front = await startRunFront({ session: { attach: (client) => (clients.push(client), { receive: () => {}, close: () => {} }) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact, held });
+  t.after(() => front.close());
+  const { got } = await dial(t, front);
+  await until(() => clients.length === 1, "joined");
+  clients[0].send({ method: "item/mcpToolCall/progress", params: { threadId: "th", itemId: "m1", message: `fetched with ${S1}` } });
+  await until(() => got.length === 1, "the progress");
+  assert.equal(got[0].params.message, "fetched with [redacted]");
+});
+
+function dial(t, front) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+    t.after(() => ws.terminate());
+    const got = [];
+    ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+    ws.once("open", () => resolve({ ws, got }));
+    ws.once("error", reject);
+  });
+}
+const until = async (check, what, ms = 5_000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 20))) if (check()) return;
+  assert.fail(`timed out: ${what}`);
+};
+
+test("a frame the redactor withholds whole is never sent broken: an answer becomes a fixed error under its id, a notification goes in its own shape, its words withheld", async (t) => {
+  const { redact, held } = redactorOf([S1]);
+  const split = `${S1.slice(0, 10)} ${S1.slice(10)}`;
+  assert.equal(redact(JSON.stringify({ id: 1, result: { text: split } })), "[redacted]", "withheld whole: no longer JSON");
+  const clients = [];
+  const front = await startRunFront({
+    session: { attach: (client) => (clients.push(client), { receive: (m) => {
+      client.send({ method: "item/completed", params: { item: { id: "i9", type: "agentMessage", text: split } } });
+      client.send({ id: m.id, result: { thread: { preview: split } } });
+      client.send({ id: m.id + 1000, result: {} });
+    }, close: () => {} }) },
+    door: { submit: async () => {}, interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact,
+    held,
+  });
+  t.after(() => front.close());
+  // Its frames as they come, unparsed.
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+  t.after(() => ws.terminate());
+  const raw = [];
+  ws.on("message", (data) => raw.push(String(data)));
+  await new Promise((resolve, reject) => ws.once("open", resolve).once("error", reject));
+  ws.send(JSON.stringify({ id: 4, method: "thread/read", params: {} }));
+  await until(() => raw.length >= 1, "an answer");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const json = (frame) => {
+    try {
+      return JSON.parse(frame), true;
+    } catch {
+      return false;
+    }
+  };
+  for (const frame of raw) assert.ok(json(frame), `a frame that is no JSON reached the client: ${frame}`);
+  assert.deepEqual(raw.map((frame) => JSON.parse(frame)), [{ method: "item/completed", params: { item: { id: "i9", type: "agentMessage", text: "[redacted]" } } }, { id: 4, error: { code: -32603, message: WITHHELD_ANSWER } }], "the notification in its shape, the answer's id answered, nothing broken");
+});
+
+test("an item's and a turn's end withheld whole still reach a client that joined mid-item, as JSON with their status; one whose key holds a held value, or whose kept fields hold one split between them, is dropped", async (t) => {
+  const { redact, held } = redactorOf([S1]);
+  const split = `${S1.slice(0, 10)} ${S1.slice(10)}`;
+  const clients = [];
+  const front = await startRunFront({ session: { attach: (client) => (clients.push(client), { receive: () => {}, close: () => {} }) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact, held });
+  t.after(() => front.close());
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+  t.after(() => ws.terminate());
+  const raw = [];
+  ws.on("message", (data) => raw.push(String(data)));
+  await new Promise((resolve, reject) => ws.once("open", resolve).once("error", reject));
+  await until(() => clients.length === 1, "joined");
+  // Joined mid-item: no item/started seen, so the item's end is its first word of it.
+  clients[0].send(delta(`x ${split}`, "i1"));
+  clients[0].send({ method: "item/completed", params: { threadId: "th", turnId: "tu", item: { id: "i1", type: "agentMessage", status: "completed", text: `said ${split}` } } });
+  clients[0].send({ method: "turn/completed", params: { threadId: "th", turn: { id: "tu", status: "interrupted", error: { message: `failed on ${split}` } } } });
+  // A held value as a key, and one split between two kept fields: their shapes would carry it.
+  clients[0].send({ method: "item/updated", params: { threadId: "th", item: { id: "i2", [S1]: `x ${split}` } } });
+  clients[0].send({ method: "item/completed", params: { threadId: S1.slice(0, 10), turnId: S1.slice(10), item: { id: "i3", type: "agentMessage", text: split } } });
+  clients[0].send({ method: "turn/started", params: { threadId: "th", turn: { id: "tu2", status: "inProgress" } } });
+  await until(() => raw.some((frame) => frame.includes("tu2")), "the marker");
+  const frames = raw.map((frame) => JSON.parse(frame));
+  assert.deepEqual(frames.slice(0, 2), [
+    { method: "item/completed", params: { threadId: "th", turnId: "tu", item: { id: "i1", type: "agentMessage", status: "completed", text: "[redacted]" } } },
+    { method: "turn/completed", params: { threadId: "th", turn: { id: "tu", status: "interrupted", error: { message: "[redacted]" } } } },
+  ]);
+  assert.equal(frames.length, 3, `the key and the split shapes dropped: ${JSON.stringify(frames)}`);
+  for (const piece of [S1, S1.slice(0, 10), S1.slice(10)]) assert.ok(!raw.join("").includes(piece), `${piece} reached the client`);
+});
+
+test("two clients from an item's start: each is sent exactly its own text redacted, from a buffer of its own", async (t) => {
+  const { redact, held } = redactorOf([S1]);
+  const clients = [];
+  const front = await startRunFront({ session: { attach: (client) => (clients.push(client), { receive: () => {}, close: () => {} }) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact, held });
+  t.after(() => front.close());
+  const A = await dial(t, front);
+  const B = await dial(t, front);
+  await until(() => clients.length === 2, "both joined");
+  const parts = ["t ".repeat(150), `one ${S1.slice(0, 9)}`, `${S1.slice(9)} two `, "t ".repeat(150)];
+  for (const client of clients) client.send(started());
+  for (const part of parts) for (const client of clients) client.send(delta(part));
+  for (const client of clients) client.send(completed());
+  await until(() => A.got.some((m) => m.method === "item/completed") && B.got.some((m) => m.method === "item/completed"), "both completed");
+  const want = parts.join("").replace(S1, "[redacted]");
+  for (const [name, one] of [["A", A], ["B", B]]) assert.equal(one.got.filter((m) => m.method === "item/agentMessage/delta").map((m) => m.params.delta).join(""), want, `${name}'s stream`);
+});
+
+// The window's cuts (streamScreen's slide): at a blank only, where the two sides redact as the whole does.
+
+let seed = 7;
+const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648), seed / 2147483648);
+const randOf = (n, alph = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789") => Array.from({ length: n }, () => alph[Math.floor(rnd() * alph.length)]).join("");
+const OUT = "item/commandExecution/outputDelta";
+const chunks = (text, d) => Array.from({ length: Math.ceil(text.length / d) }, (_, i) => text.slice(i * d, (i + 1) * d));
+/** What a screen sends of `text` in pieces of `d`, then its end, joined. */
+function sentOf(screen, text, d) {
+  const out = [];
+  for (const one of chunks(text, d)) out.push(...screen(delta(one, "c1", OUT)));
+  out.push(...screen(completed("c1")));
+  return out.filter((m) => m.method === OUT).map((m) => m.params.delta).join("");
+}
+/** The cuts a screen takes on `text` in pieces of `d`, as offsets in `text`: each slide redacts its window whole twice. */
+function cutsOf(redact, held, text, d) {
+  const cuts = [];
+  let fed = 0;
+  let calls = [];
+  const screen = streamScreen((one) => (calls.push(one), redact(one)), held);
+  for (const one of chunks(text, d)) {
+    calls = [];
+    fed += one.length;
+    screen(delta(one, "c1", OUT));
+    const at = calls.findIndex((call, i) => i > 0 && call === calls[i - 1]);
+    if (at >= 0) cuts.push(...calls.slice(at + 1).filter((call) => call.length < calls[at].length && calls[at].startsWith(call)).map((call) => fed - calls[at].length + call.length));
+  }
+  return cuts;
+}
+const LOREM = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do ";
+
+test("a JWT in compact JSON, or glued to lorem, placed across the window's first cuts, never streams its signature", { timeout: 300_000 }, () => {
+  const { redact, held } = redactorOf([S1]);
+  const b64u = (text) => Buffer.from(text).toString("base64url");
+  const signature = randOf(43, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+  const jwt = `${b64u('{"alg":"HS256","typ":"JWT"}')}.${b64u(JSON.stringify({ sub: "u", data: randOf(1200) }))}.${signature}`;
+  assert.notEqual(redact(`x ${jwt} y`), `x ${jwt} y`, "the redactor finds the JWT whole");
+  let json = "";
+  for (let i = 0; json.length < 20_000; i++) json += `{"id":"r${i}","v":"${randOf(12)}"},`;
+  const lorem = "lorem ipsum dolor sit amet ".repeat(1500);
+  // The field's name joined here: the source holds no credential-shaped assignment.
+  const field = ["access", "token"].join("_");
+  const wraps = [["a JSON field", json, (token) => `"${field}":${JSON.stringify(token)},`, 37], ["bare in JSON", json, (token) => token, 149], ["glued to lorem", lorem, (token) => `${field.slice(7)}=${token}&`, 149]];
+  for (const [name, base, wrap, step] of wraps) {
+    let streamed = 0;
+    let placements = 0;
+    for (let at = 15_000; at < 18_000; at += step) {
+      const out = sentOf(streamScreen(redact, held), base.slice(0, at) + wrap(jwt) + base.slice(at), 1024);
+      if (out.includes(signature.slice(5, 25))) streamed++;
+      placements++;
+    }
+    assert.equal(`${name}: ${streamed}/${placements}`, `${name}: 0/${placements}`, "the signature streamed");
+  }
+  assert.ok(cutsOf(redact, held, lorem.repeat(2), 1024).length > 0, "lorem still cuts");
+  assert.deepEqual(cutsOf(redact, held, json, 1024), [], "compact JSON, with no blank, takes no cut");
+});
+
+test("a long stream with a held value every few words, in each spelling: the pieces joined are the whole text redacted, nothing lost or doubled across cuts", { timeout: 300_000 }, () => {
+  const { redact, held } = redactorOf([S1]);
+  for (const [name, form] of Object.entries(formsOf(S1))) {
+    let text = "";
+    for (let i = 0; text.length < 50_000; i++) text += `${LOREM.slice(0, 8 + (i % 40))}${i % 3 === 0 ? `${form} ` : ""}`;
+    for (const d of [977, 4093]) assert.equal(sentOf(streamScreen(redact, held), text, d), redact(text), `${name}, pieces of ${d}`);
+  }
+});
+
+test("a held value (three-byte characters, their percent spelling near the tail's width) straddling the first cuts in lorem: no piece reaches the client, and the stream is the whole text redacted", { timeout: 600_000 }, () => {
+  const value = "€✓€✓€✓€✓€✓";
+  const { redact, held } = redactorOf([value]);
+  const hold = 9 * value.length + 16;
+  const length = 2 * (STREAM_WINDOW + 2 * hold) + 4096;
+  const text = LOREM.repeat(Math.ceil(length / LOREM.length)).slice(0, length);
+  const cuts = cutsOf(redact, held, text, 1009);
+  assert.ok(cuts.length > 0, "lorem cuts");
+  const first = Math.max(...cuts.slice(0, 2));
+  for (const [name, form] of Object.entries(formsOf(value)).filter(([key]) => ["raw", "b64o0", "hexLower", "pctAll", "jsonU"].includes(key))) {
+    for (let start = first - form.length - 2; start <= first + 2; start++) {
+      const placed = text.slice(0, start) + form + text.slice(start + form.length);
+      const out = sentOf(streamScreen(redact, held), placed, 1009);
+      clean(out, value, name, form, `${name} at ${start}`);
+      // A spelling the redactor cuts in place: the stream is the whole text redacted. One it withholds wide (\uXXXX, every
+      // byte %XX: the redactor withholds from where it starts) streams what came before it, no piece of the value.
+      if (["raw", "b64o0", "hexLower"].includes(name)) assert.equal(out, redact(placed), `${name} at ${start}: the whole text redacted`);
+    }
+  }
+});
+
+test("a held value split by a blank, the blank on each of lorem's first cuts: the window never cuts between its halves, and no half reaches the client", { timeout: 600_000 }, () => {
+  const { redact, held } = redactorOf([S1]);
+  const hold = 9 * S1.length + 16;
+  const length = 2 * (STREAM_WINDOW + 2 * hold) + 4096;
+  const text = LOREM.repeat(Math.ceil(length / LOREM.length)).slice(0, length);
+  const split = `${S1.slice(0, 10)} ${S1.slice(10)}`;
+  assert.equal(redact(`lorem ${split} ipsum`), "[redacted]", "the redactor finds it split, and withholds the text");
+  const cuts = cutsOf(redact, held, text, 1009).slice(0, 3);
+  assert.ok(cuts.length > 0, "lorem cuts");
+  for (const cut of cuts) {
+    for (let start = cut - split.length - 2; start <= cut + 2; start++) {
+      const placed = text.slice(0, start) + split + text.slice(start + split.length);
+      const out = sentOf(streamScreen(redact, held), placed, 1009);
+      for (const half of [S1.slice(0, 10), S1.slice(10)]) assert.ok(!out.includes(half), `split at ${start} (cut ${cut}): ${half} reached the client`);
+    }
+  }
+});
+
+test("a 2 MiB stream with no blank, in 8 KiB pieces: no piece redacts more than STREAM_MAX, a piece and two tails", { timeout: 300_000 }, () => {
+  const { redact, held } = redactorOf([S1]);
+  let widest = 0;
+  const screen = streamScreen((text) => ((widest = Math.max(widest, text.length)), redact(text)), held);
+  const text = randOf(2 << 20, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+  for (const one of chunks(text, 8192)) screen(delta(one, "c1", OUT));
+  assert.ok(widest <= STREAM_MAX + 8192 + 2 * (9 * S1.length + 16), `a piece redacted ${widest} characters`);
+});

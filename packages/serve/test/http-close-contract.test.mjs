@@ -228,6 +228,7 @@ test("pane waits watch socket close then end before lookup and also stop at shut
   const atLookup = [];
   const { paneUpgrade } = attachUpgradeRoutes({
     stopping, bearer: () => true, serverToken: () => true, workspaceRequired: () => false,
+    panes: () => true, harnessOff: async () => undefined,
     pane(_id, _cli, signal) {
       atLookup.push(sockets[waits.length].eventNames());
       waits.push(signal);
@@ -247,6 +248,8 @@ test("pane waits watch socket close then end before lookup and also stop at shut
     req.emit("close");
     return denied.promise;
   });
+  // Past the route's checks, the harnesses offered among them (an await), to the lookup.
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(atLookup, sockets.map(() => ["close", "end"]));
   assert.deepEqual(waits.map((s) => s.aborted), [false, false, false]);
   sockets[0].emit("close");

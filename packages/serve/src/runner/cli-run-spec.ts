@@ -26,7 +26,11 @@ import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimi
 import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec } from "@parcha/agentrun-kernel";
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
-import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
+import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
+import { putAgentAttach } from "../agent-attach.js";
+import { CODEX_CLI } from "../attach-clis.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachable, attachMessage, handedAttachFd, type RunFront, startRunFront } from "./codex-run-front.js";
+import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
 import { stepMarks, stepNow } from "../step-marks.js";
@@ -81,7 +85,7 @@ import { atRunEnd } from "../learning-work.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
-import { held as runnerSeam, heldSignInReads } from "./held.js";
+import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
@@ -920,6 +924,61 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // lay chose the workflows, below): each on a proxy of its own beside the CLI session's (openTierProxies, pi's), on the
   // session's booking, reached through the session's port with a `tier`. The CLI never sees them.
   const tierRoutes = new Map<Tier, ModelRoute>();
+  // The Codex TUI on the run's session (codex-run-front.ts): its front, once the session is open, and the hold it gives the
+  // loop between turns. One front a session; a session closed takes its front and hand-over with it.
+  let front: RunFront | undefined;
+  const attached = name === CODEX_CLI ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used() } : undefined;
+  const openFront = async (session: AttachableSession, interrupt: () => Promise<void>): Promise<() => Promise<void>> => {
+    const sealKey = deps.sealKey;
+    const redact = (text: string) => run.redact(cut(text));
+    // In a run's own process, the listening socket its runner made (run-child-host.ts), which the hand-over names: the
+    // process never picks where the server connects. In the runner's own, its live address or loopback.
+    const fd = sealKey ? undefined : handedAttachFd(process.env);
+    const live = fd === undefined ? await claimLiveAt(deps, claim.runId) : undefined;
+    // None handed (its runner could not make one, and said so): the run goes on with no front, as its runner hands none
+    // over, so no client attaches and it holds for none.
+    if (!sealKey && fd === undefined) {
+      log("codex-run-front: no listening socket was handed to this process: the session has no front");
+      return async () => {};
+    }
+    const bounds = codexStandIn(env);
+    const opened = await startRunFront({
+      session,
+      door: {
+        // A client's words are cut of what the run holds, as a console message's are, before they are written.
+        submit: (text, id) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness)) : heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id)),
+        interrupt,
+      },
+      listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
+      redact,
+      // The values both redactors hold, read as each streamed delta comes (codex-run-front.ts streamScreen).
+      held: () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])],
+      ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
+      ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
+      ...(bounds?.attachIdleMs ? { idleMs: bounds.attachIdleMs } : {}),
+      log,
+    });
+    hold([opened.token]);
+    try {
+      const handed = sealKey
+        ? await putAgentAttach(deps.store, sealKey, claim, { cli: CODEX_CLI, port: opened.port, token: opened.token, ...(live?.host !== undefined ? { host: live.host } : {}) })
+        : await heldOrThrow("a Codex session's hand-over").codexAttachPut(opened.token);
+      if (!handed) log("codex-run-front: the claim is stale: no hand-over");
+    } catch (error) {
+      await opened.close();
+      throw error;
+    }
+    front = opened;
+    return async () => {
+      front = undefined;
+      await (sealKey ? deps.store.agentAttaches.drop(claim, CODEX_CLI) : heldOrThrow("a Codex session's hand-over").codexAttachDrop()).catch(() => undefined);
+      // A person's stop or cancel ends the run: its clients are told so (RUN_ENDED), and leave. Any other close (a pass
+      // again, the runner's shutdown, a lost claim) leaves the run to go on: they are told the session stopped, and may
+      // attach again.
+      const reason = run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined) : undefined;
+      await opened.close(reason?.kind === "command" ? RUN_ENDED : SESSION_GONE);
+    };
+  };
   const adapter: typeof built = {
     ...built,
     open: async (spec, io) => {
@@ -932,6 +991,15 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         throw error;
       }
       io.signal.addEventListener("abort", () => void tiers.close(), { once: true });
+      // A client's stop is the session's interrupt of its turn: the turn ends interrupted, and the run holds for its clients.
+      let closeFront: (() => Promise<void>) | undefined;
+      try {
+        closeFront = attached && attachable(session) ? await openFront(session, () => session.interrupt()) : undefined;
+      } catch (error) {
+        await tiers.close().catch(() => undefined);
+        await session.close().catch(() => undefined);
+        throw error;
+      }
       const turnEnd = session.turnEnd.bind(session);
       const close = session.close.bind(session);
       const port = session.port?.bind(session);
@@ -942,6 +1010,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
           return end.error && end.error !== PLAN_LIMIT_WORDS ? { ...end, error: `${name}: ${end.error}` } : end;
         },
         close: async () => {
+          await closeFront?.();
           await close();
           await tiers.close();
         },
@@ -1218,6 +1287,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
 
   return {
     adapter,
+    ...(attached ? { attached } : {}),
     facts: factsOn(ownerFacts, chosen.model),
     session,
     input,

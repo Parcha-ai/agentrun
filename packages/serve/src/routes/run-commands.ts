@@ -7,6 +7,7 @@ import { handedSecretValues } from "../handed-values.js";
 import { DEFAULT_HARNESS } from "../harness.js";
 import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
+import type { MessageGuards } from "../message-guards.js";
 import { SAID_MAX } from "../learning.js";
 import type { BesideRunner } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
@@ -25,7 +26,7 @@ const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's ho
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
-interface RunCommandDeps<Handed> {
+interface RunCommandDeps<Handed> extends MessageGuards {
   readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage">;
   readonly beside: BesideRunner;
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
@@ -37,9 +38,6 @@ interface RunCommandDeps<Handed> {
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   messageSeal(run: RunMoment, handed: Handed): Promise<LaunchSealed | undefined>;
-  refuseHarness(harness: string): Promise<void>;
-  runWrite<T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T>;
-  cutHeld(runId: string, text: string, handed?: readonly string[]): Promise<string>;
   beforeSubmit(): ((runId: string, content: string) => Promise<void> | void) | undefined;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;

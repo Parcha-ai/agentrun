@@ -1,5 +1,5 @@
-// Named panes from the CLI (EXPERIMENTAL). Exercise unavailable names, listing and removal against stand-in servers.
-// Successful starts and joins use the test terminal in codex.test.mjs.
+// Named panes from the CLI (EXPERIMENTAL): listing and removal against stand-in servers. `agentrun codex` starts a regular
+// run (codex.test.mjs), never a pane.
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -22,51 +22,10 @@ test("a pane's name is checked here as the server checks it (serve's pane-names.
   for (const name of ["", "-x", "Feat", "feat_x", "a".repeat(33), "a/b"]) assert.ok(!PANE_NAME.test(name), name);
 });
 
-test("agentrun codex --pane refuses unavailable names before making an agent or starting a run", { timeout: 60_000 }, async (t) => {
-  const { dir, env } = scratch("panes-start");
-  const git = checkout(dir, "git@github.com:acme/widget.git");
-  async function refused(options, exit, message, { agent, gitDir = git } = {}) {
-    const { base, seen } = await panesServer(t, options);
-    const args = agent ? ["--agent", agent] : [];
-    const out = await cli({ ...env, GIT_DIR: gitDir, AGENTRUN_API_KEY: TOKEN, AGENTRUN_CODEX_AGENT: "codex" },
-      ["codex", "--pane", "feat-x", "--base-url", base, "--codex", process.execPath, ...args]);
-    assert.equal(out.code, exit, out.err);
-    assert.match(out.err, message);
-    // In a checkout with no --agent, the CLI first asks whether the server is AgentRun cloud (a 404 here: one's own).
-    const list = agent || gitDir !== git ? [] : ["GET /v2/capabilities", "GET /v2/agents?limit=100"];
-    assert.deepEqual(seen, [...list, `GET /v2/agents/${options.id ?? "widget"}/panes`], "only reads");
-  }
-
-  // Before binding a checkout, read the setting from the default agent or any listed agent.
-  for (const id of ["codex", "gadget"]) {
-    await refused({ id, agents: [{ agent_id: id, definition: { id } }], panes: { panes: [], max_panes: 1 } },
-      1, /named panes are off on this server.*Start without --pane \(or with --pane main\)/);
-  }
-  // With no binding, a server missing the route needs different advice from one missing the agent.
-  for (const agents of [[], [WIDGET]]) {
-    await refused({ agents }, 1, /this server lists no panes, so it has no named panes\. Start without --pane for the agent's one pane\./);
-  }
-  await refused({ agents: [], listing: [404, { error: { code: "not_found", message: "no agent widget" } }] },
-    1, /named panes need an existing agent: run once without --pane, or pass --agent\./);
-  await refused({ id: "codex", listing: [404, { error: { code: "not_found", message: "no agent codex" } }] },
-    1, /not_found: no agent codex\. Run agentrun codex in a checkout whose origin is on GitHub/, { gitDir: join(dir, "none") });
-
-  for (const [status, code, message, exit] of [[500, "internal", "the store is down", 1], [429, "rate_limited", "too many requests", 1], [401, "unauthorized", "token refused", 4]]) {
-    const listing = [status, { error: { code, message } }];
-    const reason = new RegExp(`the server's panes were not read: ${code}: ${message}\\n`);
-    await refused({ listing, agents: [] }, exit, reason);
-    await refused({ listing, agents: [{ agent_id: "codex", definition: { id: "codex" } }], id: "codex" }, exit, reason);
-    await refused({ listing }, exit, reason);
-    await refused({ listing }, exit, reason, { agent: "widget" });
-  }
-});
-
-test("the Codex exit line carries the --effort given, named or by run, and none not given", () => {
+test("the Codex exit line attaches again by the run, with the --effort given and none not given", () => {
   const say = "agentrun codex";
-  assert.equal(againCommand(say, { pane: "feat-x", effort: "high" }, "run-7", "widget"), `${say} --agent widget --pane feat-x --effort high`);
-  assert.equal(againCommand(say, { pane: "feat-x", effort: "low", "max-cost-usd": "3", "base-url": "http://h/v2" }, "run-7", "widget"), `${say} --agent widget --pane feat-x --max-cost-usd 3 --effort low --base-url http://h/v2`);
   assert.equal(againCommand(say, { effort: "medium" }, "run-7"), `${say} --run run-7 --effort medium`);
-  assert.equal(againCommand(say, { pane: "feat-x" }, "run-7", "widget"), `${say} --agent widget --pane feat-x`);
+  assert.equal(againCommand(say, { effort: "low", "base-url": "http://h/v2" }, "run-7"), `${say} --run run-7 --effort low --base-url http://h/v2`);
   assert.equal(againCommand(say, {}, "run-7"), `${say} --run run-7`);
 });
 
@@ -92,17 +51,13 @@ test("panes ls and rm accept dotted agent ids with --agent and from the checkout
   }
 });
 
-test("--pane is checked before any request: a name the server would refuse, or beside --run", { timeout: 60_000 }, async () => {
+test("agentrun codex takes no --pane or --new: each start is a new run; refused before any request", { timeout: 60_000 }, async () => {
   const { env } = scratch("panes-flags");
-  for (const [argv, said] of [
-    [["--pane", "Feat_X"], /--pane Feat_X: a pane's name is 1 to 32 lowercase letters, digits and dashes, starting with a letter or a digit\./],
-    [["--pane", "feat-x", "--run", "run-7"], /agentrun codex takes --pane NAME \(a pane by its name\) or --run RUN_ID \(one already started\), not both\./],
-  ]) {
+  for (const argv of [["--pane", "feat-x"], ["--new"], ["--pane", "feat-x", "--run", "run-7"]]) {
     const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", ...argv, "--base-url", "http://127.0.0.1:9/v2"]);
     assert.equal(out.code, 2, out.err);
-    assert.match(out.err, said);
   }
-  assert.match((await cli(env, ["codex", "--help"])).out, /--pane NAME/);
+  assert.doesNotMatch((await cli(env, ["codex", "--help"])).out, /--pane NAME|--new\b/);
 });
 
 /** A server with `agents` (the agent widget), its panes (`panes`, a body; undefined: no such route, a bare 404; `listing`

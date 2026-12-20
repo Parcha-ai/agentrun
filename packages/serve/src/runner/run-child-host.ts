@@ -89,6 +89,9 @@ import { GITHUB_OPERATOR, type OperatorGithubTokens, runOperatorGithub } from ".
 import { githubPullOf, githubTargetOf } from "../github.js";
 import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
+import { putAgentAttach } from "../agent-attach.js";
+import { CODEX_CLI } from "../attach-clis.js";
+import { ATTACH_FD_ENV, attachMessage } from "./codex-run-front.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
 import { messageText } from "../run-manifest.js";
@@ -1022,6 +1025,9 @@ interface ClaimReads {
   /** The listener this runner made for the run's browser viewer and handed its process (openRunViewer): where every
    *  hand-over of the claim says its viewer answers, whatever the process names. None: no viewer is handed over. */
   readonly viewer?: ViewerListener;
+  /** The listener this runner made for a Codex-harness run's front (codex-run-front.ts) and handed its process: where its
+   *  hand-over says the front answers, whatever the process names. None: no front is handed over. */
+  readonly front?: ViewerListener;
   /** The uid this runner starts the claim's process as through its run-as helper (slotId of its slot), told the process
    *  on its seam with the harness look (HarnessLook.slotUid), never in its environment. None: a process of the runner's
    *  own user. */
@@ -1089,19 +1095,21 @@ export type RunnerCut = HeldRedact;
 
 /** The descriptor a run's process is handed its viewer's listening socket on (VIEWER_FD_ENV names it there). */
 const VIEWER_FD = 5;
+/** The descriptor a Codex-harness run's process is handed its front's listening socket on (ATTACH_FD_ENV names it there). */
+const ATTACH_FD = 6;
 
 /** The listening socket for run `runId`'s browser viewer: made by this runner on its live address (live-reach.ts
  *  runnerLiveOf: its bind, its host in the row) or on loopback, so the address every hand-over of the run names is one
  *  this runner chose and its process serves on. None, said on the log, where it can't be made: the run then hands over
  *  no viewer. */
-async function openRunViewer(deps: Pick<AdapterSpecDeps, "env"> & { readonly sealKey: Buffer }, runId: string, log: (line: string) => void): Promise<{ readonly fd: number; readonly at: ViewerListener; close(): void } | undefined> {
+async function openRunViewer(deps: Pick<AdapterSpecDeps, "env"> & { readonly sealKey: Buffer }, runId: string, log: (line: string) => void, what = "browser viewer"): Promise<{ readonly fd: number; readonly at: ViewerListener; close(): void } | undefined> {
   try {
     const live = runnerLiveOf(deps.env ?? {}, deps.sealKey);
     const made = await openViewerListener(live?.bind ?? LIVE_LOOPBACK);
     if (!made) throw new Error("this platform gives no descriptor for a listening socket");
     return { fd: made.fd, at: { port: made.port, ...(live ? { host: live.host } : {}) }, close: made.close };
   } catch (error) {
-    log(`run ${runId}: no browser viewer can be handed over: its listening socket could not be made: ${(error as Error)?.message ?? error}`);
+    log(`run ${runId}: no ${what} can be handed over: its listening socket could not be made: ${(error as Error)?.message ?? error}`);
     return undefined;
   }
 }
@@ -1635,6 +1643,15 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     liveViewerDrop: async (receipt) => {
       if (isObject(receipt) && typeof receipt.tag === "string" && typeof receipt.id === "string") await viewers.drop(receipt);
     },
+    // The claim's own run and Codex's own row, on the listener this runner made: the process names the token alone.
+    codexAttachPut: async (token) => {
+      if (!reads.front || typeof token !== "string") return false;
+      cut.hold([token]);
+      return putAgentAttach(store, sealKey, claim, { cli: CODEX_CLI, port: reads.front.port, token, ...(reads.front.host !== undefined ? { host: reads.front.host } : {}) });
+    },
+    codexAttachDrop: async () => void (await store.agentAttaches.drop(claim, CODEX_CLI)),
+    // The claim's own run: the message's checks and row are the console's (attachMessage).
+    codexAttachMessage: (text, id) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness)),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
     handOn: async (from, id, keyed) => {
@@ -2574,8 +2591,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // The run's browser viewer's listening socket, made here and handed to its process (fd 5): the one address any
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
+        // A Codex-harness run's front's, the same way (fd 6): the one address its hand-over names.
+        const front = (launch.harness ?? (revision.body as { harness?: string }).harness) === CODEX_CLI ? await openRunViewer(deps, claim.runId, log, "Codex front") : undefined;
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
@@ -2644,7 +2663,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             const scratch = scratchFolder(deps.data, runRow.agentId, claim.runId);
             const tmp = join(scratch, "tmp");
             extra = { TMPDIR: tmp, HOME: scratch };
-            argv = [isolation.helper, "run", String(slot), "--keep-fd", "3", "--keep-fd", "4", ...(viewer ? ["--keep-fd", String(VIEWER_FD)] : []), "--", ...argv];
+            argv = [isolation.helper, "run", String(slot), "--keep-fd", "3", "--keep-fd", "4", ...(viewer ? ["--keep-fd", String(VIEWER_FD)] : []), ...(front ? ["--keep-fd", String(ATTACH_FD)] : []), "--", ...argv];
           }
           // Nothing is awaited from here to the spawn: a claim still held now is held when its process starts.
           if (startLetGo(loopDeps.signal, claim.runId, "its process was spawned", log)) return settled({ state: "interrupted" });
@@ -2653,13 +2672,13 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // The OOM kill's choice (oom-score.ts): the run's process raises its own score above the runner's at its first line
           // (run-child.ts), as the slot's uid where it has one, and each process it starts inherits it.
           const score = runScoreOf(options);
-          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }) }, log);
+          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(front ? { [ATTACH_FD_ENV]: String(ATTACH_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }) }, log);
           // Under the shim, perl's startup variables are the shim's to give back (subreaper.ts subreaperEnv).
           const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;
           at = stepNow();
           oomKillsAtSpawn = (options.oomKills ?? oomKills)();
-          child = spawn(program!, rest, { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
+          child = spawn(program!, rest, { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe", ...(viewer || front ? [viewer?.fd ?? ("ignore" as const)] : []), ...(front ? [front.fd] : [])], env, detached: true });
           // What it writes to its stdout and stderr is the run's: each line on the runner's log as a line it posted is,
           // never written to the runner's own streams as it came.
           outputEnded = new AbortController();
@@ -2679,6 +2698,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // The process holds the viewer's socket now: the runner's own copy goes, so only the run's viewer takes its
           // connections.
           viewer?.close();
+          front?.close();
           exited = new Promise((resolve) => {
             child!.once("exit", (code, signal) => resolve((exit = { code, signal })));
             // A process that never started has no exit to wait for.
@@ -2878,6 +2898,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         } finally {
           ready();
           viewer?.close();
+          front?.close();
           // A process gone before it ended its trace: its spans end with the claim (after its own end, a no-op), by how
           // the claim ended (traceFailed). One the runner may still hand back ends once it has decided (it decides once
           // this cleanup is done and the loop has thrown), or failed TRACE_DECISION_MS after the cleanup where no runner
