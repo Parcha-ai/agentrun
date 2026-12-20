@@ -485,7 +485,7 @@ const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
  *  so a run's own process never names a person of its own. */
 export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string): Promise<void> {
   // The server's own modules, loaded where this runs (the runner), never in a run's own process.
-  const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { messageCheckOf, refuseUnlessAllowed }, { ApiError }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js")]);
+  const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { messageCheckOf, refuseUnlessAllowed }, { ApiError }, { cutHanded }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js")]);
   if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a turn needs some text");
   if (text.length > MAX_MESSAGE) throw new Error(`agentrun: a message is at most ${MAX_MESSAGE} characters`);
   if (typeof id !== "string" || !CLIENT_ID.test(id)) throw new Error("agentrun: a turn's id is not a client's");
@@ -500,21 +500,26 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
   // it would be written: refused, or unanswered, nothing is written and no turn starts. Outside the delete turn: the
   // host's answer holds no other message to the agent's runs.
   // Its refusal reaches the client with the error envelope a POST would answer (its JSON-RPC error's data).
-  // What the run holds before the check waits on the host: the host's text is cut of it, and the written one of it and of
-  // what the run holds when it is written, both, so an end that erases the run's values meanwhile leaves none in it.
   // A refusal (a seal that does not open: 409 withheld; the check's own) reaches the client with the error envelope a POST
   // would answer, as its JSON-RPC error's data.
   const enveloped = (error: unknown): never => {
     throw error instanceof ApiError ? Object.assign(new Error(error.message), { envelope: error.body(String(id)) }) : error;
   };
-  const atCheck = await guards.heldValues(runId).catch(enveloped);
+  // The values the write is cut of, beside what the run holds then: those read before the check, and those the host's text
+  // was cut of (`cutFor`, read again as it is made: another message may have handed the run one between the two).
+  let cutFor = await guards.heldValues(runId).catch(enveloped);
   let checked = false;
-  await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ((checked = true), { agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: await guards.cutHeld(runId, text, atCheck) })).catch(enveloped);
-  // Written to the run as it is once the host answered (it may have ended, or begun to wait, meanwhile), in its delete turn.
+  const hostText = async (): Promise<string> => {
+    cutFor = [...cutFor, ...(await guards.heldValues(runId))];
+    return cutHanded(text, cutFor);
+  };
+  await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ((checked = true), { agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: await hostText() })).catch(enveloped);
+  // Written to the run as it is once the host answered (it may have ended, or begun to wait, meanwhile), in its delete turn,
+  // cut of `cutFor` and of what the run holds now in one cut: a seal that no longer opens is refused in its envelope.
   const sent = await guards.runWrite(moment.agentId, runId, async () => {
     const now = checked ? await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey }) : moment;
     if (!now) throw new Error("agentrun: the run is gone");
-    return message(store, now, await guards.cutHeld(runId, text, atCheck), { requestId: id });
+    return message(store, now, await guards.cutHeld(runId, text, cutFor).catch(enveloped), { requestId: id });
   });
   if (sent.messageId !== id) throw new Error("agentrun: the message declined the call the run waits on; no turn of its own starts. Read the thread for what ran.");
 }

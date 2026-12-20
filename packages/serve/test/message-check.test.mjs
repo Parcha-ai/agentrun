@@ -895,3 +895,60 @@ test("a client's turn to a run whose seal does not open here is refused 409 with
   });
   assert.deepEqual(checks(server.hook), [], "nothing asked");
 });
+
+/** `store` as attachMessage reads it, its first read of the server's judge row (after the turn's first read of what the
+ *  run holds, before the host's text is cut) running `then` first. */
+function judgeReadRuns(store, then) {
+  let ran = false;
+  const settings = new Proxy(store.settings, { get: (target, name) => {
+    const value = Reflect.get(target, name, target);
+    if (name !== "get") return typeof value === "function" ? value.bind(target) : value;
+    return async (key) => {
+      if (key === "learning_judge" && !ran) (ran = true), await then();
+      return target.get(key);
+    };
+  } });
+  return new Proxy(store, { get: (target, name) => {
+    if (name === "settings") return settings;
+    const value = Reflect.get(target, name, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+}
+
+test("a client's turn is written cut of every value the host's text was cut of: a key handed after the turn's first read and before the host's cut, the run's values erased while the host answers, is stored nowhere", { timeout: 240_000 }, async (t) => {
+  const KEY = `not-a-secret-${"between-reads"}-${randomBytes(12).toString("hex")}`;
+  let runId;
+  const server = await checkedServe(t, { host: async () => {
+    await write(server.data, "UPDATE run_launch SET sealed = NULL WHERE run_id = ?", runId);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  runId = run.body.run_id;
+  const handed = judgeReadRuns(server.store, () => write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HANDED: KEY } }), runId));
+  await attachMessage(handed, server.sealKey, runId, `the key is ${KEY} here`, "tui-b1", async () => {}, undefined, server.data);
+  const asked = checks(server.hook);
+  assert.equal(asked.length, 1);
+  assert.ok(!asked[0].body.toString("utf8").includes(KEY), "the host's text was cut of it");
+  const written = JSON.stringify(await server.store.commands(runId, 0));
+  assert.ok(written.includes("the key is"), "the turn was written");
+  assert.ok(!written.includes(KEY), "and cut of the key the host's text was cut of");
+});
+
+test("a client's turn whose run's seal stops opening while the host answers is refused 409 withheld inside the error envelope, and nothing is written", { timeout: 240_000 }, async (t) => {
+  let runId;
+  const server = await checkedServe(t, { host: async () => {
+    await write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", new Uint8Array(64).fill(9), runId);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  runId = run.body.run_id;
+  await assert.rejects(attachMessage(server.store, server.sealKey, runId, "a turn after the seal broke", "tui-w2", async () => {}, undefined, server.data), (error) => {
+    assert.equal(error?.envelope?.error?.code, "not_continuable", JSON.stringify(error?.envelope));
+    assert.equal(error.envelope.error.details?.reason, "withheld");
+    return true;
+  });
+  assert.equal(checks(server.hook).length, 1, "the host answered first");
+  assert.ok(!JSON.stringify(await server.store.commands(runId, 0)).includes("a turn after the seal broke"), "nothing written");
+});
