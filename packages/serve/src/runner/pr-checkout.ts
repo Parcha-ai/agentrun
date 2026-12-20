@@ -481,7 +481,10 @@ export async function checkoutWhereNoExec(
     say?.(`No checkout in repo/: ${why}.`);
     // A repo/ there now can only be an earlier claim's checkout whose removal at its release failed: the run is told so
     // either way, with no look at the folder (a computer's stat has no deadline of its own).
-    return noCheckout(`No checkout was made: ${why}. A ${CHECKOUT_DIR}/ folder in the run's folder, if there is one, is not this claim's checkout: an earlier claim's, whose removal failed, so it may be stale. ${instead}`);
+    // A repository's repo/ there is the run's own, kept from an earlier claim (repoCheckout); a pull request's is one whose
+    // removal at its release failed.
+    const there = kind === "repository" ? `is the run's own checkout from an earlier claim, as it was left, with its edits` : `is not this claim's checkout: an earlier claim's, whose removal failed, so it may be stale`;
+    return noCheckout(`No checkout was made: ${why}. A ${CHECKOUT_DIR}/ folder in the run's folder, if there is one, ${there}. ${instead}`);
   }
   say?.(`No checkout in repo/: ${where}, and this run has none. Give the agent a sandbox computer to get its checkout.`);
   return noCheckout(`No checkout was made, so there is no ${CHECKOUT_DIR}/ folder: ${where}, and this run has none. ${instead}`);
@@ -540,7 +543,7 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   // into nor deleted: it is moved aside first, whole, and the run is told where.
   const aside = earlier ? {} : await moveAside(workspace, options.asideName);
   if (aside.refused !== undefined) return noCheckout(aside.refused);
-  if (earlier) return { note: `The repository ${repo} is in ${CHECKOUT_DIR}/ as an earlier claim of this run checked it out and left it, with its edits and local commits: the server fetched nothing over it. No credential is kept in it.`, end: async () => {} };
+  if (earlier) return { note: `The repository ${repo} is in ${CHECKOUT_DIR}/ as an earlier claim of this run checked it out and left it, with its edits and local commits: the server fetched nothing over it, and put no credential in it.`, end: async () => {} };
 
   let token: string | undefined;
   let anonymous = "";
@@ -560,9 +563,11 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   const claim = randomUUID();
   const where = checkoutPlace(workspace, claim, secrets);
   const removal = where.removal;
+  // Where an earlier repo/ was moved aside to, said whatever the fetch then does.
+  const moved = aside.moved === undefined ? "" : ` What was in ${CHECKOUT_DIR}/ before (an unfinished checkout, or one whose .git changed) is in ${aside.moved}/, as it was left.`;
   const failed = async (why: string): Promise<PrCheckout> => {
     await removal().catch(() => {});
-    return noCheckout(`The repository ${repo} could not be checked out (${why}), so there is no ${CHECKOUT_DIR}/ folder: read it through the GitHub tools if you have them, else say that you could not read it.`);
+    return noCheckout(`The repository ${repo} could not be checked out (${why}), so there is no ${CHECKOUT_DIR}/ folder: read it through the GitHub tools if you have them, else say that you could not read it.${moved}`);
   };
 
   options.held?.({ end: removal });
@@ -594,8 +599,7 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   const named_ = /^[A-Za-z0-9._\/-]{1,255}$/.test(branch) ? ` ${branch}` : "";
   const files = /^\d{1,9}$/.test(count) ? `Its ${count} ${count === "1" ? "file is" : "files are"} listed in ${CHECKOUT_DIR}/.git/${FILE_LIST}, one path a line. ` : "";
   // Kept at the claim's end (no removal): the run's next claim finds it as this one leaves it (kept above).
-  const moved = aside.moved === undefined ? "" : ` What was in ${CHECKOUT_DIR}/ before (an unfinished checkout, or one whose .git changed) is in ${aside.moved}/, as it was left.`;
-  return { note: `The repository ${repo} is checked out in ${CHECKOUT_DIR}/ at the head of its default branch${named_}, commit ${at} (ref repo/head), by the server before this run began. ${files}It is a shallow clone (that one commit, no history), and no credential is kept in it. It stays in the run's folder from one claim of the run to the next, with your edits.${moved}`, end: async () => {} };
+  return { note: `The repository ${repo} is checked out in ${CHECKOUT_DIR}/ at the head of its default branch${named_}, commit ${at} (ref repo/head), by the server before this run began. ${files}It is a shallow clone (that one commit, no history), and the server put no credential in it. It stays in the run's folder from one claim of the run to the next, with your edits.${moved}`, end: async () => {} };
 }
 
 /** Whether the run's folder holds a whole checkout a claim of the server's made (its .git's COMPLETE_FILE, written last),
@@ -655,7 +659,9 @@ async function movedAside(workspace: Workspace, named?: () => string): Promise<{
   } catch (error) {
     return refused(`it could not be moved aside to ${target} (${(error as Error)?.message ?? error})`);
   }
-  if ((await workspace.stat(CHECKOUT_DIR)) !== undefined) return refused(`it was still there after its move to ${target}`);
+  // Moved: whatever the folder says now, the run is told where repo/ went.
+  const after = await workspace.stat(CHECKOUT_DIR).then((at) => (at === undefined ? "gone" : "there"), (error: unknown) => `unread: ${(error as Error)?.message ?? error}`);
+  if (after !== "gone") return { refused: `No checkout was made: the run's ${CHECKOUT_DIR}/ was not a whole checkout of the server's, and was moved aside to ${target}/, as it was; but the run's folder ${after === "there" ? `had a ${CHECKOUT_DIR}/ again after the move` : `could not be read after the move (${after.slice("unread: ".length)})`}, so nothing was fetched.` };
   return { moved: target };
 }
 

@@ -37,6 +37,9 @@ const INFRA = /Archil|serverless|gcp-us-central1|docker box/;
 const REUSED_WORDS = /the run's computer is not one this claim started \(a sandbox kept through a wait, the agent's own computer or a paired one\): it may already have run the agent's code, so the server hands it no GitHub token/;
 /** What a computer this claim did not start is told about a repo/ folder its mount may still hold. */
 const NOT_ITS_REPO = /A repo\/ folder in the run's folder, if there is one, is not this claim's checkout: an earlier claim's, whose removal failed, so it may be stale\./;
+/** What it is told of a repository's repo/: the run's own earlier checkout, kept with its edits (repoCheckout). */
+const RUNS_OWN_REPO = /A repo\/ folder in the run's folder, if there is one, is the run's own checkout from an earlier claim, as it was left, with its edits\./;
+const repoNote = (kind) => (kind === "repository" ? RUNS_OWN_REPO : NOT_ITS_REPO);
 
 async function scratch(t) {
   const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "no-exec-checkout-"));
@@ -139,7 +142,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
         assert.deepEqual(execsOf(disk), [], "the disk's exec was never asked");
         assert.ok(line, `the run is told about its checkout: ${spec.session.system.join(" | ")}`);
         assert.match(line, /^No checkout was made: /, `${which}, ${kind}`);
-        assert.match(line, NOT_ITS_REPO, `${which}, ${kind}`);
+        assert.match(line, repoNote(kind), `${which}, ${kind}`);
         assert.match(line, NO_EXEC, `${which}, ${kind}`);
         assert.doesNotMatch(line, INFRA, `${which}, ${kind}`);
         assert.match(line, REUSED_WORDS, `${which}, ${kind}`);
@@ -192,7 +195,7 @@ test("checkoutWhereNoExec, a computer that mounts the run's folder but that the 
     assert.deepEqual(ran, [], `${kind}: nothing ran in the computer`);
     assert.deepEqual(held, [], `${kind}: no removal to hold`);
     assert.match(made.note, /^No checkout was made: /);
-    assert.match(made.note, NOT_ITS_REPO);
+    assert.match(made.note, repoNote(kind));
     assert.match(made.note, REUSED_WORDS);
     assert.match(made.note, kind === "pull_request" ? /Read the change through the GitHub tools/ : /Read it through the GitHub tools/);
     assert.equal(said.length, 1);
@@ -220,7 +223,7 @@ test("checkoutWhereNoExec, a computer the claim did not start: whatever its moun
     ]) {
       const made = await checkoutWhereNoExec(deps, "run-1", { workspace: computer(stat), fresh: false }, launch, { hold: () => {} }, undefined, () => {}, kind, () => {});
       assert.match(made.note, /^No checkout was made: /, `${kind}, ${what}: ${made.note}`);
-      assert.match(made.note, NOT_ITS_REPO, `${kind}, ${what}: ${made.note}`);
+      assert.match(made.note, repoNote(kind), `${kind}, ${what}: ${made.note}`);
       assert.doesNotMatch(made.note, /there is no repo\/ folder/, `${kind}, ${what}`);
       assert.match(made.note, REUSED_WORDS);
       notes.push(made.note);

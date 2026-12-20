@@ -40,7 +40,7 @@ test("the checkout lands in repo/ at the head of the default branch the run's wo
   assert.equal(git(repo, "rev-list", "--count", "HEAD"), "1", "one commit deep");
   assert.throws(() => git(repo, "cat-file", "-e", head), "the feature branch's head was never fetched");
   assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "base 1\n");
-  assert.equal(made.note, `The repository acme/widgets is checked out in repo/ at the head of its default branch main, commit ${base} (ref repo/head), by the server before this run began. Its 1 file is listed in repo/.git/agentrun-files, one path a line. It is a shallow clone (that one commit, no history), and no credential is kept in it. It stays in the run's folder from one claim of the run to the next, with your edits.`);
+  assert.equal(made.note, `The repository acme/widgets is checked out in repo/ at the head of its default branch main, commit ${base} (ref repo/head), by the server before this run began. Its 1 file is listed in repo/.git/agentrun-files, one path a line. It is a shallow clone (that one commit, no history), and the server put no credential in it. It stays in the run's folder from one claim of the run to the next, with your edits.`);
   assert.equal(await readFile(join(repo, ".git", "agentrun-files"), "utf8"), "main.txt\n", "the file list, for an agent with read and no shell");
   await made.end();
   assert.deepEqual(await readdir(folder), [CHECKOUT_DIR], "the end keeps the checkout: it is the run's work");
@@ -145,7 +145,7 @@ test("a repository's checkout outlives its claim: edits and a local commit survi
   assert.equal(git(repo, "rev-parse", "HEAD"), local, "the local commit survived the release");
   // The next claim of the same run: it finds the checkout as it was left, and fetches nothing over it.
   const next = await repoCheckout({ workspace, repo: "acme/private", input: { content: "x" }, mint, web: server.url });
-  assert.match(next.note, /as an earlier claim of this run checked it out and left it, with its edits and local commits/);
+  assert.equal(next.note, "The repository acme/private is in repo/ as an earlier claim of this run checked it out and left it, with its edits and local commits: the server fetched nothing over it, and put no credential in it.");
   assert.equal(mints.length, 1, "no token minted for the next claim");
   assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "edited\n");
   assert.equal(git(repo, "rev-parse", "HEAD"), local);
@@ -203,6 +203,18 @@ for (const [where, through] of [["this machine's folder", (w) => w], ["a folder 
     assert.match(next.note, new RegExp(aside.replace(/[.]/g, "\\.")));
   });
 }
+
+test("when repo/ was moved aside and the fetch then fails, the note still names where its files went", { timeout: 120_000 }, async (t) => {
+  const { folder, repo, again } = await checkedOut(t);
+  writeFileSync(join(repo, "main.txt"), "edited\n");
+  await rm(join(repo, ".git", "agentrun-complete"));
+  const next = await again({ repo: "acme/nowhere" });
+  const [aside] = await asidesOf(folder);
+  assert.ok(aside, next.note);
+  assert.match(next.note, /^The repository acme\/nowhere could not be checked out/);
+  assert.ok(next.note.endsWith(`What was in repo/ before (an unfinished checkout, or one whose .git changed) is in ${aside}/, as it was left.`), next.note);
+  assert.equal(await readFile(join(folder, aside, "main.txt"), "utf8"), "edited\n");
+});
 
 test("the move-aside fails closed, with nothing fetched and repo/ left as it is: its name already taken (a link, a file, a folder), too many moved aside already, or a run folder it can't write", { timeout: 120_000 }, async (t) => {
   const { dir, folder, repo, again } = await checkedOut(t);
