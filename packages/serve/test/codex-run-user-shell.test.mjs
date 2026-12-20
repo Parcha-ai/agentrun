@@ -14,7 +14,7 @@ import { WebSocket } from "ws";
 import { tuiConfig } from "../../agentrun/lib/codex.mjs";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
-import { attachCheck, NO_COMPUTER, startRunFront } from "../dist/runner/codex-run-front.js";
+import { ALTERED, attachCheck, NO_COMPUTER, startRunFront } from "../dist/runner/codex-run-front.js";
 import { runFolder } from "../dist/workspace/index.js";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
@@ -87,7 +87,7 @@ const commandTurn = (got) => {
 
 test("a person's !command runs in the run's computer, is told the client as Codex tells one, and its record goes into the thread", async (t) => {
   const ran = [];
-  const shell = { cwd: "/workspace", run: async (command, options) => (ran.push({ command, timeoutMs: options.timeoutMs }), { exitCode: 0, output: "bang-out\n", timedOut: false }) };
+  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => undefined, run: async (command, options) => (ran.push({ command, timeoutMs: options.timeoutMs }), { exitCode: 0, output: "bang-out\n", timedOut: false }) };
   const { got, send, records, reached } = await front(t, { shell, check: async (text) => text });
   const id = send("thread/shellCommand", { threadId: "th-1", command: "echo bang-out" });
   await until(() => got.some((m) => m.method === "turn/completed"), "the command's turn ends");
@@ -104,7 +104,7 @@ test("a person's !command runs in the run's computer, is told the client as Code
 });
 
 test("a held value the command prints is cut on the client's screen and in the thread's record", async (t) => {
-  const shell = { cwd: "/workspace", run: async () => ({ exitCode: 0, output: `token ${SECRET}\n`, timedOut: false }) };
+  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => undefined, run: async () => ({ exitCode: 0, output: `token ${SECRET}\n`, timedOut: false }) };
   const { got, send, records } = await front(t, { shell, check: async (text) => text });
   send("thread/shellCommand", { threadId: "th-1", command: `echo token ${SECRET}` });
   await until(() => records.length === 1, "the record");
@@ -132,69 +132,8 @@ test("a run with no computer runs nothing and says so as the command's output: a
 // is asked about as an attach turn's is, and runs only once allowed.
 for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
   test(`${where}: a !command the message check's host refuses, or does not answer, never reaches the computer and is not recorded; one it allows runs`, { timeout: 240_000 }, async (t) => {
-    const { mintSecret } = await import("../dist/standard-webhooks.js");
-    const dir = await scratch(t);
-    const standIn = join(dir, "codex-stand-in.mjs");
-    await copyStandIn(standIn);
-    withEnv(t, {
-      AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
-      AGENTRUN_CODEX_STANDIN: "1",
-      // Every line app-server is sent, kept: the record of a command that ran goes to it (thread/inject_items).
-      AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", FAKE_CODEX_FRAMES: join(dir, "frames") }, attachGraceMs: 2_000 }),
-      AGENT_MODEL_BASE_URL: "http://127.0.0.1:9",
-      AGENT_MODEL: "gpt-test",
-      AGENT_MODEL_API_KEY: GATEWAY_KEY,
-      AGENT_MODEL_PRICE: "1,2,0.5",
-    }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
-    // The host refuses one command, never answers another (its ask cut at 1 s), and allows the rest.
-    const hook = await hookServer(t, (res, sent) => {
-      if (sent.kind !== "message_check") return void res.writeHead(200, { "content-type": "application/json" }).end("{}");
-      if (sent.text === "touch unanswered-ran") return;
-      const body = sent.text === "touch refused-ran" ? { verdict: "refuse", message: "Not here.", category: "abuse" } : { verdict: "allow" };
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
-    });
-    const data = join(dir, "agents");
-    const server = await serve(t, { faux: undefined, data, launchHook: { url: hook.url, secret: mintSecret(), bound: () => AbortSignal.timeout(1_000) }, messageCheck: true, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)), accounts: true, openSetup: true, ...more });
-    assert.equal((await server.api("POST", "/agents", agent("coder", { harness: "codex" }))).status, 201);
-    // A key the run was started with: the run holds it, so a command naming it is cut of it before it is checked.
-    const held = `sk-held-${randomBytes(30).toString("base64url")}`;
-    const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" }, model_key: held });
-    assert.equal(run.status, 202, JSON.stringify(run.body));
-    const id = run.body.run_id;
-    const folder = runFolder(data, "coder", id);
-    await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
-    // A runner of a build before the check's floor is live (a test's runner says a dev build): every attach is refused
-    // 503, as for a turn, so no !command reaches a front at all.
-    const early = await new Promise((resolve) => {
-      const probe = new WebSocket(`${server.url.replace(/^http/, "ws")}/v2/runs/${id}/attach/codex`, { headers: { authorization: `Bearer ${server.token}` } });
-      probe.once("open", () => (probe.close(), resolve(101)));
-      probe.once("unexpected-response", (_req, res) => (res.resume(), resolve(res.statusCode)));
-      probe.once("error", () => resolve(0));
-    });
-    assert.equal(early, 503, "below the floor, no attach");
-    await runnersAtFloor(server.store);
-    let ws;
-    for (const end = Date.now() + 60_000; ; await new Promise((r) => setTimeout(r, 250))) {
-      ws = new WebSocket(`${server.url.replace(/^http/, "ws")}/v2/runs/${id}/attach/codex`, { headers: { authorization: `Bearer ${server.token}` } });
-      t.after(() => ws.terminate());
-      const opened = await new Promise((resolve) => (ws.once("open", () => resolve(true)), ws.once("error", () => resolve(false)), ws.once("unexpected-response", () => resolve(false))));
-      if (opened) break;
-      if (Date.now() > end) assert.fail("the attach never opened");
-    }
-    const got = [];
-    ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
-    let next = 0;
-    const ask = (method, params) => ws.send(JSON.stringify({ id: `u${++next}`, method, params }));
-    ask("initialize", { clientInfo: { name: "codex-tui" } });
-    ask("thread/resume", { threadId: "any" });
-    await until(() => got.some((m) => m.result?.thread?.id), "the thread open", 60_000);
-    /** The command's item as it ended. */
-    const shell = async (command) => {
-      got.length = 0;
-      ask("thread/shellCommand", { threadId: "any", command });
-      await until(() => got.some((m) => m.method === "turn/completed"), `${command}'s turn ends`, 30_000);
-      return got.find((m) => m.method === "item/completed").params.item;
-    };
+    const host = (sent) => (sent.text === "touch unanswered-ran" ? undefined : sent.text === "touch refused-ran" ? { verdict: "refuse", message: "Not here.", category: "abuse" } : { verdict: "allow" });
+    const { id, folder, dir, hook, shell, got } = await servedShell(t, { host, bound: 1_000, more, envWith: { AGENTRUN_TEST_SHELL_TOKEN: SECRET } });
     const refused = await shell("touch refused-ran");
     assert.equal(refused.status, "failed");
     assert.match(refused.aggregatedOutput, /^agentrun: the command was not run: This message was not sent: Not here\./);
@@ -204,39 +143,96 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     const allowed = await shell("touch allowed-ran && echo allowed");
     assert.deepEqual([allowed.status, allowed.exitCode, allowed.aggregatedOutput], ["completed", 0, "allowed\n"]);
     assert.deepEqual(["refused-ran", "unanswered-ran", "allowed-ran"].map((name) => existsSync(join(folder, name))), [false, false, true], "only the allowed command reached the computer");
-    // What runs and what the thread is told ran is the text the host checked: cut once of the run's key, never the
-    // person's words cut afresh, and never the key.
-    const named = await shell(`echo held=${held}`);
     const asked = hook.got.filter(({ sent }) => sent.kind === "message_check");
-    const checkedText = asked.at(-1).sent.text;
-    assert.ok(checkedText.startsWith("echo held=") && !checkedText.includes(held), checkedText);
-    assert.deepEqual([named.status, named.aggregatedOutput], ["completed", `${checkedText.slice("echo ".length)}\n`], "what ran is what was checked");
-    assert.ok(!JSON.stringify(got).includes(held) && !asked.at(-1).body.toString("utf8").includes(held));
-    asked.pop();
+    // A command naming a value the runner holds (its environment's): the host is asked about it cut of the value, and
+    // since the cut changed it, it is never run (a placeholder is live shell) nor recorded. A run's own process holds no
+    // value of its runner's environment, as for a typed turn, so this part is the runner's.
+    if (!more.childRuns) {
+      const named = await shell(`touch named-ran; echo held=${SECRET}`);
+      asked.push(...hook.got.filter(({ sent }) => sent.kind === "message_check").slice(asked.length));
+      const checkedText = asked.at(-1).sent.text;
+      assert.ok(checkedText.startsWith("touch named-ran; echo held=") && !checkedText.includes(SECRET), checkedText);
+      assert.deepEqual([named.status, named.aggregatedOutput], ["failed", `${ALTERED}\n`]);
+      assert.equal(existsSync(join(folder, "named-ran")), false, "never run");
+      assert.ok(!JSON.stringify(got).includes(SECRET) && !asked.at(-1).body.toString("utf8").includes(SECRET));
+      asked.pop();
+    }
     assert.deepEqual(asked.map(({ sent }) => [sent.source, sent.run_id, sent.agent_id, sent.text]), [["attach", id, "coder", "touch refused-ran"], ["attach", id, "coder", "touch unanswered-ran"], ["attach", id, "coder", "touch allowed-ran && echo allowed"]]);
     for (const { sent } of asked) assert.match(sent.caller ?? "", /^token:/, "the person the server named at the attach");
     // The allowed command's record alone reaches the thread.
     await until(() => existsSync(join(dir, "frames")) && readFileSync(join(dir, "frames"), "utf8").includes("allowed-ran"), "the allowed command's record", 10_000);
-    await until(() => readFileSync(join(dir, "frames"), "utf8").includes("echo held="), "the named command's record", 10_000);
+    await new Promise((r) => setTimeout(r, 500));
     const records = readFileSync(join(dir, "frames"), "utf8").split("\n").filter((line) => line.includes("thread/inject_items") && line.includes("user_shell_command"));
-    assert.equal(records.length, 2, records.join("\n"));
-    assert.ok(records[0].includes("touch allowed-ran") && !records.some((line) => /refused-ran|unanswered-ran/.test(line)));
-    assert.ok(records[1].includes(JSON.stringify(`<command>\n${checkedText}\n</command>`).slice(1, -1)) && !records[1].includes(held), "the record names the checked text");
+    assert.equal(records.length, 1, records.join("\n"));
+    assert.ok(records[0].includes("touch allowed-ran") && !records.some((line) => /refused-ran|unanswered-ran|named-ran/.test(line)));
+    if (!more.childRuns) assert.ok(!readFileSync(join(dir, "frames"), "utf8").includes(SECRET));
   });
 }
 
-test("what runs and what the thread is told ran is the text the checks returned, never the client's words again", async (t) => {
-  // A check that hands back other text than it was given (as attachCheck hands back the text cut of what the run holds):
-  // that text alone is run and recorded, so nothing is cut afresh once the run's values may be gone.
+test("a command the run's cut changed is never run: refused in words, shown only as cut, never recorded; an unchanged one runs as checked", async (t) => {
+  // A check that hands back other text than it was given, as attachCheck hands back the text cut of what the run holds:
+  // a placeholder in it would be live shell, so it is not run, and the client's raw words are never shown at its end.
   const ran = [];
-  const shell = { cwd: "/workspace", run: async (command) => (ran.push(command), { exitCode: 0, output: "ok\n", timedOut: false }) };
-  const { got, send, records } = await front(t, { shell, check: async (text) => text.replace("the-raw-words", "[cut]") });
-  send("thread/shellCommand", { threadId: "th-1", command: "echo the-raw-words" });
-  await until(() => records.length === 1, "the record");
-  assert.deepEqual(ran, ["echo [cut]"], "run as checked");
-  assert.match(records[0], /<command>\necho \[cut\]\n<\/command>/, "recorded as checked");
-  assert.ok(!records[0].includes("the-raw-words"));
-  assert.equal(commandTurn(got).completed.aggregatedOutput, "ok\n");
+  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => undefined, run: async (command) => (ran.push(command), { exitCode: 0, output: "ok\n", timedOut: false }) };
+  const { got, send, records } = await front(t, { shell, check: async (text) => text.replace("the-raw-words", "[redacted]") });
+  send("thread/shellCommand", { threadId: "th-1", command: "rm -fv the-raw-words" });
+  await until(() => got.some((m) => m.method === "turn/completed"), "the refused command's turn");
+  const refused = commandTurn(got).completed;
+  assert.deepEqual([refused.status, refused.aggregatedOutput], ["failed", `${ALTERED}\n`]);
+  assert.equal(refused.command, "/bin/bash -lc 'rm -fv [redacted]'", "shown as cut");
+  assert.deepEqual(ran, [], "never run");
+  got.length = 0;
+  send("thread/shellCommand", { threadId: "th-1", command: "echo plain" });
+  await until(() => records.length === 1, "the plain command's record");
+  assert.deepEqual(ran, ["echo plain"]);
+  assert.match(records[0], /<command>\necho plain\n<\/command>/);
+});
+
+test("the run's gate decides each command after its checks: a deny, an ask or anything but a plain allow runs nothing and says why; a door with no check runs nothing", async (t) => {
+  for (const [answer, said] of [[undefined, null], ["agentrun: the command was not run: bash is denied here", /bash is denied here/], ["agentrun: the command was not run: this run's bash asks for approval first", /asks for approval/]]) {
+    const ran = [];
+    const admitted = [];
+    const shell = { cwd: "/workspace", maxMs: 600_000, admit: async (command) => (admitted.push(command), answer), run: async (command) => (ran.push(command), { exitCode: 0, output: "ok\n", timedOut: false }) };
+    const { got, send } = await front(t, { shell, check: async (text) => text });
+    send("thread/shellCommand", { threadId: "th-1", command: "touch gated" });
+    await until(() => got.some((m) => m.method === "turn/completed"), "the turn");
+    assert.deepEqual(admitted, ["touch gated"], "the gate asked about the command as checked");
+    const item = commandTurn(got).completed;
+    if (said === null) assert.deepEqual([ran, item.status], [["touch gated"], "completed"]);
+    else assert.deepEqual([ran.length, item.status, said.test(item.aggregatedOutput)], [0, "failed", true]);
+  }
+  // No check on the door: fail closed.
+  const ran = [];
+  const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => undefined, run: async (command) => (ran.push(command), { exitCode: 0, output: "", timedOut: false }) };
+  const { got, send } = await front(t, { shell });
+  send("thread/shellCommand", { threadId: "th-1", command: "touch unchecked" });
+  await until(() => got.some((m) => m.method === "turn/completed"), "the turn");
+  assert.deepEqual(ran, []);
+  assert.match(commandTurn(got).completed.aggregatedOutput, /checks no command/);
+});
+
+test("a command with no id, a null or an object id never runs; only a time and a signal reach the shell; the time is cut at the computer's bound and said so", async (t) => {
+  const ran = [];
+  const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => undefined, run: async (command, options) => (ran.push({ command, options }), { exitCode: command === "slow" ? null : 0, output: "", timedOut: command === "slow" }) };
+  const { got, ws, send } = await front(t, { shell, check: async (text) => text });
+  ws.send(JSON.stringify({ id: null, method: "thread/shellCommand", params: { threadId: "th", command: "a" } }));
+  ws.send(JSON.stringify({ id: { o: 1 }, method: "thread/shellCommand", params: { threadId: "th", command: "b" } }));
+  ws.send(JSON.stringify({ method: "thread/shellCommand", params: { threadId: "th", command: "c" } }));
+  await until(() => got.filter((m) => m.error?.code === -32600).length === 2, "two refusals");
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(ran.length, 0);
+  for (const timeoutMs of [1e12, Infinity, -5, 0, "9999999", null, 1_000]) send("thread/shellCommand", { threadId: "th", command: `t ${timeoutMs}`, timeoutMs, cwd: "/etc", env: { X: "1" }, sandboxPolicy: { type: "dangerFullAccess" } });
+  await until(() => ran.length === 7, "seven ran");
+  for (const { command, options } of ran) {
+    assert.deepEqual(Object.keys(options).sort(), ["signal", "timeoutMs"], "only a time and a signal reach the shell");
+    assert.ok(options.timeoutMs > 0 && options.timeoutMs <= 600_000, `${command}: ${options.timeoutMs}`);
+  }
+  assert.equal(ran.find((r) => r.command === "t 1000").options.timeoutMs, 1_000);
+  assert.equal(ran.find((r) => r.command === "t 1000000000000").options.timeoutMs, 600_000, "cut at the computer's bound, not 30 minutes");
+  got.length = 0;
+  send("thread/shellCommand", { threadId: "th", command: "slow" });
+  await until(() => got.some((m) => m.method === "turn/completed"), "the slow command's turn");
+  assert.match(commandTurn(got).completed.aggregatedOutput, /\[timed out after 600 s\]/, "the timeout said is the one that cut it");
 });
 
 test("a !command whose person's proof does not hold for the run is not run and not recorded; one whose proof holds runs as theirs", async (t) => {
@@ -256,7 +252,7 @@ test("a !command whose person's proof does not hold for the run is not run and n
     door: { submit: async () => {}, interrupt: async () => {}, check: (text, said) => attachCheck(store, sealKey, "run-1", text, async () => {}, said) },
     listen: { bind: "127.0.0.1" },
     redact,
-    shell: { cwd: "/workspace", run: async (command) => (ran.push(command), { exitCode: 0, output: "ok\n", timedOut: false }) },
+    shell: { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => undefined, run: async (command) => (ran.push(command), { exitCode: 0, output: "ok\n", timedOut: false }) },
   });
   t.after(() => opened.close());
   const caller = "token:t1/user:alice";
@@ -286,6 +282,8 @@ test("while the run's turn works a command runs beside it, as a pane's did; a st
   let release;
   const shell = {
     cwd: "/workspace",
+    maxMs: 30 * 60_000,
+    admit: async () => undefined,
     run: (command, { signal }) => new Promise((resolve, reject) => {
       if (command === "echo now") return resolve({ exitCode: 0, output: "now\n", timedOut: false });
       release = () => resolve({ exitCode: 0, output: "late\n", timedOut: false });
@@ -381,11 +379,11 @@ test("the pinned Codex TUI: a !command runs in the run's computer, its output on
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: `http://127.0.0.1:${gw.address().port}`, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: GATEWAY_KEY, AGENT_MODEL_PRICE: "1,2,0.5" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"]);
   const root = await scratch(t);
   const data = join(root, "agents");
-  const { api, url, token } = await serve(t, { faux: undefined, data, envWith: { AGENTRUN_TEST_SHELL_TOKEN: SECRET }, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) });
-  assert.equal((await api("POST", "/agents", agent("coder", { harness: "codex" }))).status, 201);
-  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
-  assert.equal(run.status, 202, JSON.stringify(run.body));
-  const id = run.body.run_id;
+  const { url, token, store } = await serve(t, { faux: undefined, data, envWith: { AGENTRUN_TEST_SHELL_TOKEN: SECRET }, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) });
+  // Granted bash on the runner's place, its claim handed the sandbox (a start's own check asks a server box for bash).
+  await store.agents.create({ id: "coder", name: "coder" }, { id: "rev-tui", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: ["bash"] } });
+  const id = `run-tui-${randomBytes(4).toString("hex")}`;
+  await store.runs.create({ id, agentId: "coder", revisionId: "rev-tui" }, { body: { input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "agent-model", modelId: "gpt-test" }, caller: "token:default" } });
 
   // The relay, as the CLI's: each connection on the socket is one on the attach route, its upgrade sent there with the
   // bearer in place of anything of the caller's own.
@@ -467,4 +465,124 @@ test("the pinned Codex TUI: a !command runs in the run's computer, its output on
   const asked = bodies.join("\n");
   assert.ok(asked.includes("user_shell_command") && asked.includes("bang-out [redacted]"), "the model's next turn has the command's record, cut");
   assert.ok(!asked.includes(SECRET), "never the held value");
+});
+
+// A served Codex run (the stand-in app-server, a sandbox computer whose commands run for real in the run's folder, the
+// message check on and allowing), its TUI attached: what a person's `!command` does under the agent's tool settings.
+async function servedShell(t, { body = { tools: ["bash"] }, computer = true, more = {}, envWith, host = () => ({ verdict: "allow" }), bound = 2_000 } = {}) {
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const dir = await scratch(t);
+  const standIn = join(dir, "codex-stand-in.mjs");
+  await copyStandIn(standIn);
+  withEnv(t, {
+    AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
+    AGENTRUN_CODEX_STANDIN: "1",
+    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", FAKE_CODEX_FRAMES: join(dir, "frames") }, attachGraceMs: 2_000 }),
+    AGENT_MODEL_BASE_URL: "http://127.0.0.1:9",
+    AGENT_MODEL: "gpt-test",
+    AGENT_MODEL_API_KEY: GATEWAY_KEY,
+    AGENT_MODEL_PRICE: "1,2,0.5",
+  }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+  // The host answers each message check with `host(sent)`, or not at all (undefined: its ask cut at `bound`).
+  const hook = await hookServer(t, (res, sent) => {
+    if (sent.kind !== "message_check") return void res.writeHead(200, { "content-type": "application/json" }).end("{}");
+    const said = host(sent);
+    if (said !== undefined) res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(said));
+  });
+  const data = join(dir, "agents");
+  const server = await serve(t, { faux: undefined, data, launchHook: { url: hook.url, secret: mintSecret(), bound: () => AbortSignal.timeout(bound) }, messageCheck: true, ...(envWith ? { envWith } : {}), ...(computer ? { computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) } : {}), ...more });
+  // Its revision and run written as the store keeps them (a start's own check asks a server box for bash, which a test
+  // server has none of): on the runner's place, its claim handed the test's sandbox, so bash runs in that computer.
+  await server.store.agents.create({ id: "coder", name: "coder" }, { id: "rev-ushell", kind: "agentic", body: { instructions: "Answer.", harness: "codex", ...body } });
+  const id = `run-ushell-${randomBytes(4).toString("hex")}`;
+  await server.store.runs.create({ id, agentId: "coder", revisionId: "rev-ushell" }, { body: { input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "agent-model", modelId: "gpt-test" }, caller: "token:default" } });
+  const folder = runFolder(data, "coder", id);
+  await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000).catch(async (error) => assert.fail(`${error.message}: ${JSON.stringify((await server.api("GET", `/runs/${id}`)).body).slice(0, 1500)}`));
+  // A runner of a build before the check's floor is live (a test's runner says a dev build): every attach is refused 503,
+  // as for a turn, so no !command reaches a front at all.
+  const early = await new Promise((resolve) => {
+    const probe = new WebSocket(`${server.url.replace(/^http/, "ws")}/v2/runs/${id}/attach/codex`, { headers: { authorization: `Bearer ${server.token}` } });
+    probe.once("open", () => (probe.close(), resolve(101)));
+    probe.once("unexpected-response", (_req, res) => (res.resume(), resolve(res.statusCode)));
+    probe.once("error", () => resolve(0));
+  });
+  assert.equal(early, 503, "below the floor, no attach");
+  await runnersAtFloor(server.store);
+  let ws;
+  for (const end = Date.now() + 60_000; ; await new Promise((r) => setTimeout(r, 250))) {
+    ws = new WebSocket(`${server.url.replace(/^http/, "ws")}/v2/runs/${id}/attach/codex`, { headers: { authorization: `Bearer ${server.token}` } });
+    t.after(() => ws.terminate());
+    const opened = await new Promise((resolve) => (ws.once("open", () => resolve(true)), ws.once("error", () => resolve(false)), ws.once("unexpected-response", () => resolve(false))));
+    if (opened) break;
+    if (Date.now() > end) assert.fail("the attach never opened");
+  }
+  const got = [];
+  ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+  let next = 0;
+  const ask = (method, params) => ws.send(JSON.stringify({ id: `s${++next}`, method, params }));
+  ask("initialize", { clientInfo: { name: "codex-tui" } });
+  ask("thread/resume", { threadId: "any" });
+  await until(() => got.some((m) => m.result?.thread?.id), "the thread open", 60_000);
+  const shell = async (command) => {
+    got.length = 0;
+    ask("thread/shellCommand", { threadId: "any", command });
+    await until(() => got.some((m) => m.method === "turn/completed"), `${command}'s turn ends`, 30_000);
+    return got.find((m) => m.method === "item/completed").params.item;
+  };
+  return { id, folder, dir, hook, shell, got };
+}
+
+for (const [name, body, said] of [
+  ["no bash granted (tools: [])", { tools: [] }, /no computer with bash granted/],
+  ["bash denied in the agent's tool settings", { tools: ["bash"], toolSettings: { bash: { permission: "deny" } } }, /not run/],
+  ["bash under the read-only policy", { tools: ["bash"], toolSettings: { bash: { policy: "read-only" } } }, /not run/],
+  ["bash asks first (approval)", { tools: ["bash"], toolSettings: { bash: { permission: "ask" } } }, /not run/],
+]) {
+  test(`${name}: a person's !command goes through the run's gate as the model's bash does, and does not run`, { timeout: 240_000 }, async (t) => {
+    const { folder, shell } = await servedShell(t, { body });
+    const item = await shell("touch gate-ran && echo wrote");
+    assert.equal(item.status, "failed", JSON.stringify(item));
+    assert.match(item.aggregatedOutput, said);
+    assert.equal(existsSync(join(folder, "gate-ran")), false, "never ran in the computer");
+  });
+}
+
+test("bash granted with no setting: a person's !command runs in the computer", { timeout: 240_000 }, async (t) => {
+  const { folder, shell } = await servedShell(t);
+  const item = await shell("touch gate-ran && echo wrote");
+  assert.deepEqual([item.status, item.aggregatedOutput], ["completed", "wrote\n"]);
+  assert.equal(existsSync(join(folder, "gate-ran")), true);
+});
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: a run with no computer runs nothing anywhere: nothing on the runner, no check asked`, { timeout: 240_000 }, async (t) => {
+    const marker = join(process.env.TMPDIR ?? "/tmp", `ushell-runner-marker-${randomBytes(4).toString("hex")}`);
+    const { folder, shell, hook } = await servedShell(t, { computer: false, more });
+    const item = await shell(`touch ${marker}; touch nocomp-ran`);
+    assert.equal(item.status, "failed");
+    assert.match(item.aggregatedOutput, /no computer/);
+    await new Promise((r) => setTimeout(r, 1_000));
+    assert.equal(existsSync(marker), false, "ran on the runner");
+    assert.equal(existsSync(join(folder, "nocomp-ran")), false, "ran in the run's folder on the runner");
+    assert.equal(hook.got.filter(({ sent }) => sent.kind === "message_check").length, 0);
+  });
+}
+
+test("a command naming a value the run holds is never run with that value cut out: an unquoted placeholder would be a live glob", { timeout: 240_000 }, async (t) => {
+  const { folder, shell, got } = await servedShell(t, { envWith: { AGENTRUN_TEST_SHELL_TOKEN: SECRET } });
+  for (const name of ["a", "e", "keep"]) writeFileSync(join(folder, name), "x");
+  const echoed = await shell(`echo X ${SECRET} Y`);
+  const removed = await shell(`rm -fv ${SECRET}`);
+  for (const item of [echoed, removed]) assert.deepEqual([item.status, item.aggregatedOutput], ["failed", `${ALTERED}\n`]);
+  assert.deepEqual(["a", "e", "keep"].filter((name) => existsSync(join(folder, name))), ["a", "e", "keep"], "nothing removed");
+  assert.ok(!JSON.stringify(got).includes(SECRET));
+});
+
+test("a long blankless token the cut takes with its punctuation never runs as a changed command: no quote paired anew", { timeout: 240_000 }, async (t) => {
+  const { folder, shell } = await servedShell(t);
+  const blob = "QUJD".repeat(2300);
+  const item = await shell(`echo "x${blob} y" ; echo "; touch PWNED; #"`);
+  assert.equal(item.status, "failed", JSON.stringify(item).slice(0, 300));
+  assert.equal(item.aggregatedOutput, `${ALTERED}\n`);
+  assert.equal(existsSync(join(folder, "PWNED")), false);
 });

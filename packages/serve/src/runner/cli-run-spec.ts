@@ -16,7 +16,7 @@ import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
 import { runToolCheck, servedCheckOf, toolCheckOf } from "../learning-judge.js";
 import { constants } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, type FileHandle, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import { stopRunWith } from "../paid-calls.js";
 import { basename, dirname, join } from "node:path";
@@ -92,7 +92,8 @@ import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
-import { entriesOf } from "./loop.js";
+import { agentEntriesOf, entriesOf } from "./loop.js";
+import { toolCalls } from "./journal-kinds.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
 import { claudeSkillArgs, KNOWS_NOTHING } from "../claude-skill-args.js";
 import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, runCostOf } from "./metrics.js";
@@ -955,7 +956,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller)),
         interrupt,
       },
-      ...(tools.shell === "computer" ? { shell: computerShell(tools.hands, tools.cwd) } : {}),
+      // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as
+      // the model's bash call goes: asked as `bash` with its command, counted with the journal's calls of it.
+      ...(tools.shell === "computer" && granted.includes("bash")
+        ? { shell: computerShell(tools.hands, tools.cwd, async (command) => gateWords(await gate({ callId: `user-shell-${randomUUID()}`, tool: "bash" as never, args: { command } }, { ran: async (tool) => toolCalls(await agentEntriesOf(deps.journal(claim), context), tool) }))) }
+        : {}),
       listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
       redact,
       // The values both redactors hold, read as each streamed delta comes (codex-run-front.ts streamScreen).
@@ -1396,14 +1401,25 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   };
 }
 
+/** Why the run's gate does not let a person's `!command` run, from its answer: undefined on a plain allow alone. An ask is
+ *  refused too: no one can approve a person's own command mid-run. */
+function gateWords(answer: unknown): string | undefined {
+  if (answer === "allow") return undefined;
+  if (answer && typeof answer === "object" && "deny" in answer && typeof (answer as { deny: unknown }).deny === "string") return `agentrun: the command was not run: ${(answer as { deny: string }).deny}`;
+  if (answer === "ask" || (answer && typeof answer === "object" && "ask" in answer)) return "agentrun: the command was not run: this run's bash asks for approval first, and a ! command can't be approved";
+  return "agentrun: the command was not run: this run's tool settings deny bash";
+}
+
 /** The most of a person's `!command`'s output kept: what is past it is said dropped, never held. */
 const SHELL_OUTPUT_MAX = 1 << 20;
 
 /** The run's shell in its computer, for a person's `!command` (codex-run-front.ts RunShell): the run's own exec (`hands`,
  *  in the run's folder there, with the environment the model's commands get), its time cut at what one exec may run. */
-function computerShell(hands: Hands, cwd: string): RunShell {
+function computerShell(hands: Hands, cwd: string, admit: (command: string) => Promise<string | undefined>): RunShell {
   return {
     cwd,
+    maxMs: hands.maxExecS * 1000,
+    admit,
     run: async (command, { timeoutMs, signal }) => {
       let output = "";
       let dropped = 0;

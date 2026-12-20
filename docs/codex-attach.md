@@ -69,8 +69,8 @@ app-server.
   client may know, sends only thread, turn, item, model and error notifications, and passes everything through the
   run's redactor. Its `config/read` answer says the folder the client asks about is trusted, so the TUI opens on its
   composer, not on a folder-trust dialog whose "Trust" would write the session's config (`config/batchWrite`, which no
-  client may send). The run's own config still keeps its folder untrusted. A person's `!command` (`thread/shellCommand`) is the front's own, as a pane's front answers it. It is held to
-  the checks a turn of theirs is (`attachCheck`, the message check's host asked about its text among them), run in the run's computer through the run's own exec, told the client
+  client may send). The run's own config still keeps its folder untrusted. A person's `!command` (`thread/shellCommand`) is the front's own, as a pane's front answers it. It is taken only
+  by a run with a computer and bash granted, held to the checks a turn of theirs is (`attachCheck`, the message check's host asked about its text among them), refused if the run's cut changed it, put to the run's own gate as a model bash call, run in the run's computer through the run's own exec, told the client
   in Codex's notifications for one (a turn holding one `commandExecution` item, source `userShell`), and its record
   (`<user_shell_command>`) goes into the run's thread for the model's next turn, cut by the run's redactor. A run with
   no computer, or a command its checks refuse, runs nothing, and the command's output says why.

@@ -14,11 +14,12 @@
 //
 // A person's `!command` (`thread/shellCommand`) is the front's own, as a pane's front answers it (codex-front.ts): Codex
 // would run it in its own local shell, which the session has none of. The front holds it to a turn's checks (the door's
-// `check`), runs it in the run's computer through the run's shell (`shell`), never on the runner, and tells the client in
-// Codex's own notifications for one (a turn holding one `commandExecution` item, source `userShell`). The model is then
-// given Codex's record of it (`<user_shell_command>`, `record`), cut by the run's redactor as everything a client is sent
-// is. A run with no computer, or a command its checks refuse, runs nothing and says so as the command's output: Codex's
-// TUI leaves on an error answer to one.
+// `check`), then to the run's own gate as the model's bash call (`shell.admit`), and runs it in the run's computer through
+// the run's shell (`shell`, given only to a run granted bash), never on the runner. A command the run's cut changed is
+// never run. The client is told in Codex's own notifications for one (a turn holding one `commandExecution` item, source
+// `userShell`). The model is then given Codex's record of it (`<user_shell_command>`, `record`), cut by the run's redactor
+// as everything a client is sent is. A run with no shell for it, or a command its checks or its gate refuse, runs nothing
+// and says so as the command's output: Codex's TUI leaves on an error answer to one.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -55,6 +56,12 @@ export interface AttachDoor {
  *  ran out. An abort of `signal` stops it there. */
 export interface RunShell {
   readonly cwd: string;
+  /** The longest one command runs there (one exec's bound): a command's time is cut at it, and its timeout says so. */
+  readonly maxMs: number;
+  /** The run's own gate asked about `command` as the model's bash call is (its grant, its settings' deny and ask, its
+   *  bash policy's command check, its tool quotas, the operator's check, its computer turned off): undefined on a plain
+   *  allow, else why it does not run. */
+  admit(command: string): Promise<string | undefined>;
   run(command: string, options: { readonly timeoutMs: number; readonly signal: AbortSignal }): Promise<{ readonly exitCode: number | null; readonly output: string; readonly timedOut: boolean }>;
 }
 
@@ -97,7 +104,8 @@ export interface RunFrontOptions {
   /** A client's liveness (a test's): pinged every `heartbeatMs`, dropped after `silentMs` with nothing heard, or with
    *  more than `sendMax` bytes sent it still unsent. */
   readonly liveness?: { readonly heartbeatMs: number; readonly silentMs: number; readonly sendMax?: number };
-  /** The run's shell in its computer, for a person's `!command`; absent for a run with no computer, where none runs. */
+  /** The run's shell in its computer, for a person's `!command`; absent for a run with no computer, or not granted bash,
+   *  where none runs. */
   readonly shell?: RunShell;
   readonly log?: (line: string) => void;
 }
@@ -115,8 +123,11 @@ export function handedAttachFd(env: NodeJS.ProcessEnv): number | undefined {
 /** The most a client may leave unread of what it is sent (bytes the front still holds for it) before it is dropped: a
  *  client that writes but never reads is no live terminal, and what it is sent would otherwise grow without a bound. */
 export const ATTACH_SEND_MAX = 8 << 20;
-/** A person's `!command` on a run with no computer: said as its output, and nothing runs. */
-export const NO_COMPUTER = "agentrun: this run has no computer, so a ! command has nowhere to run: give its agent a computer (a sandbox) to run commands in";
+/** A person's `!command` on a run with no shell for it (no computer, or bash not granted): said as its output, and nothing
+ *  runs. */
+export const NO_COMPUTER = "agentrun: this run has no computer with bash granted, so a ! command has nowhere to run: give its agent a computer (a sandbox) and the bash tool";
+/** A person's `!command` the run's cut changed (it named a value the run holds, or text that looks like one): not run. */
+export const ALTERED = "agentrun: the command was not run: it holds a value the run holds or looks like a secret, and is never run with that cut out";
 /** The folder a person's command is shown in when the run has no computer to name one. */
 const RUN_CWD = "/workspace";
 const wordsOf = (error: unknown): string => String((error as Error)?.message ?? error).replace(/^agentrun: /, "").slice(0, 500);
@@ -260,7 +271,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       const params = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as { threadId?: unknown; command?: unknown; timeoutMs?: unknown };
       const { threadId, command } = params;
       if (typeof threadId !== "string" || typeof command !== "string" || !command.trim()) return void toClient({ id, error: { code: -32602, message: "thread/shellCommand takes a threadId and a command" } });
-      const timeoutMs = typeof params.timeoutMs === "number" && params.timeoutMs > 0 ? Math.min(params.timeoutMs, SHELL_MS) : SHELL_MS;
+      const asked = typeof params.timeoutMs === "number" && params.timeoutMs > 0 ? Math.min(params.timeoutMs, SHELL_MS) : SHELL_MS;
+      // Cut at what one exec runs in the computer, so the timeout said is the one that cut it.
+      const timeoutMs = Math.min(asked, opts.shell?.maxMs ?? asked);
       const { shell } = opts;
       const turnId = randomUUID();
       const itemId = randomUUID();
@@ -281,13 +294,19 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       // words cut afresh.
       let toRun = command;
       try {
+        // A door with no check runs nothing: the front fails closed.
         const checked: { text: string } | { refused: string } = !shell
           ? { refused: NO_COMPUTER }
           : opts.door.check
             ? await opts.door.check(command, caller).then((text) => ({ text }), (error: unknown) => ({ refused: `agentrun: the command was not run: ${wordsOf(error)}` }))
-            : { text: command };
-        if ("refused" in checked) output = `${checked.refused}\n`;
-        else if (shell) {
+            : { refused: "agentrun: the command was not run: this session checks no command" };
+        // What the checks hand back is the text cut of what the run holds. Text that cut changed is never run: a placeholder
+        // in it is live shell (a glob), and a cut that took punctuation with a long token can pair a quote anew. What is
+        // shown is the cut text alone.
+        if (!("refused" in checked) && checked.text !== command) toRun = checked.text;
+        const refused = "refused" in checked ? checked.refused : checked.text !== command ? ALTERED : shell ? await shell.admit(checked.text) : NO_COMPUTER;
+        if (refused !== undefined) output = `${refused}\n`;
+        else if (shell && !("refused" in checked)) {
           toRun = checked.text;
           ran = true;
           const done = await shell.run(toRun, { timeoutMs, signal: stop.signal });
@@ -302,7 +321,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       }
       const completedAt = Date.now();
       if (output) toClient({ method: "item/commandExecution/outputDelta", params: { threadId, turnId, itemId, delta: output }, emittedAtMs: Date.now() });
-      toClient({ method: "item/completed", params: { item: { ...item, status: exitCode === 0 ? "completed" : "failed", aggregatedOutput: output, exitCode: exitCode ?? null, durationMs: completedAt - startedAt, startedAtMs: startedAt, completedAtMs: completedAt }, threadId, turnId, contentTokenCount: null, completedAtMs: completedAt }, emittedAtMs: Date.now() });
+      // The item as it ended names the command as the checks read it (cut), never the client's raw words.
+      const ended = toRun === command ? item : { ...item, command: `/bin/bash -lc ${quoted(toRun)}`, commandActions: [{ type: "unknown", command: toRun }] };
+      toClient({ method: "item/completed", params: { item: { ...ended, status: exitCode === 0 ? "completed" : "failed", aggregatedOutput: output, exitCode: exitCode ?? null, durationMs: completedAt - startedAt, startedAtMs: startedAt, completedAtMs: completedAt }, threadId, turnId, contentTokenCount: null, completedAtMs: completedAt }, emittedAtMs: Date.now() });
       toClient({ method: "thread/status/changed", params: { threadId, status: { type: "idle" } }, emittedAtMs: Date.now() });
       toClient({ method: "turn/completed", params: { threadId, turn: turn(stop.signal.aborted ? "interrupted" : "completed", completedAt) }, emittedAtMs: Date.now() });
       // What ran is the model's to know at its next turn; a command that never ran is not.
