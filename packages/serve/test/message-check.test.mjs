@@ -20,9 +20,15 @@ import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { putAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
+import { sealRunLaunch } from "../dist/store/seal.js";
+import { raw } from "./store-target.mjs";
 
 const { mintSecret, verify } = await import("../dist/standard-webhooks.js");
-const { messageCheckFrom, MESSAGE_CHECK_PROBE_CACHE_MS } = await import("../dist/message-check.js");
+const { messageCheckFrom, MESSAGE_CHECK_PROBE_CACHE_MS, PANE_UNCHECKED, serverMessageCheck } = await import("../dist/message-check.js");
+const { MESSAGE_CHECK_FLOOR } = await import("../dist/runner/presence.js");
+const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
+const { callerProof } = await import("../dist/run-caller.js");
+const { attachMessage } = await import("../dist/runner/codex-run-front.js");
 
 const json = { "content-type": "application/json" };
 const answer = (res, status, body) => res.writeHead(status, json).end(JSON.stringify(body));
@@ -31,6 +37,31 @@ const until = async (check, what, ms = 30_000) => {
   assert.fail(`timed out: ${what}`);
 };
 const checks = (hook) => hook.got.filter(({ sent }) => sent.kind === "message_check");
+
+/** Every live runner's row made to say a release at MESSAGE_CHECK_FLOOR: a build from main says main's package.json
+ *  version, a release below the floor, and an attach is refused (503) while it is there. Its renewals touch only when it
+ *  was seen, so its row keeps the version put here. */
+async function runnersAtFloor(store) {
+  for (let i = 0; ; i++) {
+    const rows = await store.runners.live(RUNNER_STALE_MS);
+    if (rows.length) {
+      for (const row of rows) await store.runners.put({ ...row, version: MESSAGE_CHECK_FLOOR });
+      return;
+    }
+    assert.ok(i < 600, "a runner says it is there");
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+/** One raw write to the server's store under `data`. */
+async function write(data, sql, ...params) {
+  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  try {
+    await db.run(sql, ...params);
+  } finally {
+    await db.close();
+  }
+}
 
 test("AGENTRUN_MESSAGE_CHECK is an operator's switch: unset or 0 off, 1 on only with a launch hook, anything else refused", () => {
   const hook = { url: "https://host.example/hook", secret: mintSecret() };
@@ -63,14 +94,15 @@ async function gateway(t) {
 }
 
 /** A server whose launch hook's host answers each message check with `host(sent)` ({ status, body }, or none to never
- *  answer), checked (`check`) or not, a Codex agent `coder` on the stand-in. `bound`: how long an ask may wait. */
+ *  answer; or a promise of either), checked (`check`) or not, a Codex agent `coder` on the stand-in. `bound`: how long an ask may wait. */
 async function checkedServe(t, { host = () => ({ status: 200, body: { verdict: "allow" } }), check = true, bound, more = {} } = {}) {
   const gw = await gateway(t);
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
   await copyStandIn(standIn);
+  const sealKey = randomBytes(32);
   withEnv(t, {
-    AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
+    AGENTRUN_SEAL_KEY: sealKey.toString("base64"),
     AGENTRUN_CODEX_STANDIN: "1",
     AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote" }, attachGraceMs: 2_000 }),
     AGENT_MODEL_BASE_URL: gw.origin,
@@ -79,14 +111,15 @@ async function checkedServe(t, { host = () => ({ status: 200, body: { verdict: "
     AGENT_MODEL_PRICE: "1,2,0.5",
   }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
   const secret = mintSecret();
-  const hook = await hookServer(t, (res, sent) => {
-    const said = sent.kind === "message_check" ? host(sent) : { status: 200, body: {} };
+  const hook = await hookServer(t, async (res, sent) => {
+    const said = sent.kind === "message_check" ? await host(sent) : { status: 200, body: {} };
     if (said) answer(res, said.status, said.body);
   });
   const launchHook = { url: hook.url, secret, ...(bound ? { bound: () => AbortSignal.timeout(bound) } : {}) };
   const server = await serve(t, { faux: undefined, launchHook, ...(check ? { messageCheck: true } : {}), ...more });
+  await runnersAtFloor(server.store);
   assert.equal((await server.api("POST", "/agents", agent("coder", { harness: "codex" }))).status, 201);
-  return { ...server, gw, hook, secret };
+  return { ...server, gw, hook, secret, sealKey };
 }
 
 /** A client on the attach route of run `runId`: what it was sent, and a request answered with its reply. */
@@ -231,9 +264,9 @@ const team = "org:team.one";
 
 /** An API-only server with a launch hook whose host answers each check (the attach's probe among them) with
  *  `host(sent)`, checked (`check`) or not, and run `run-a` of a Codex agent with its session handed over. */
-async function gateServer(t, { check, host = () => ({ status: 200, body: { verdict: "allow" } }) }) {
+async function gateServer(t, { check, host = () => ({ status: 200, body: { verdict: "allow" } }), panes = false }) {
   const key = randomBytes(32);
-  withEnv(t, { AGENTRUN_SEAL_KEY: key.toString("base64") }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_SERVE_HARNESSES"]);
+  withEnv(t, { AGENTRUN_SEAL_KEY: key.toString("base64"), ...(panes ? { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" } : {}) }, [...(panes ? [] : ["AGENTRUN_EXPERIMENTAL_CODEX_TUI"]), "AGENTRUN_SERVE_HARNESSES"]);
   const scoped = randomBytes(32).toString("base64url");
   const hook = await hookServer(t, (res, sent) => {
     const said = host(sent);
@@ -242,26 +275,33 @@ async function gateServer(t, { check, host = () => ({ status: 200, body: { verdi
   const server = await serve(t, { runner: false, apiOnly: true, workspaceTokens: ["scoped"], tokens: [{ id: "scoped", token: scoped }], launchHook: { url: hook.url, secret: mintSecret(), bound: () => AbortSignal.timeout(1_000) }, ...(check ? { messageCheck: true } : {}) });
   const { store, url } = server;
   await store.agents.create({ id: "coder", name: "Coder", workspace: team }, { id: "codex-rev", kind: "agentic", body: { instructions: "Answer.", harness: "codex" } });
-  await store.runs.create({ id: "run-a", agentId: "coder", revisionId: "codex-rev", workspace: team }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" } }) });
-  const claim = await store.claim("run-a", "runner", { leaseMs: 60_000 });
   const session = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await once(session, "listening");
   t.after(() => session.close());
   const told = [];
   session.on("connection", (peer, req) => (told.push(req.headers["agentrun-caller"]), peer.on("message", (bytes) => peer.send(bytes))));
-  assert.equal(await putAgentAttach(store, key, claim, { cli: "codex", port: session.address().port, token: randomBytes(32).toString("base64url") }), true);
-  /** The route's answer to `headers`' attach: 101 and an echo, or its refusal's status. */
-  const attachAs = (headers) => new Promise((resolve, reject) => {
-    const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/run-a/attach/codex`, { headers: { authorization: `Bearer ${scoped}`, "AgentRun-Workspace": team, ...headers }, handshakeTimeout: 10_000 });
+  // run-a: a Codex-harness run, its own session; run-p, where panes are on: a pane session of Codex.
+  for (const [id, more] of [["run-a", {}], ...(panes ? [["run-p", { pane: "codex" }]] : [])]) {
+    await store.runs.create({ id, agentId: "coder", revisionId: "codex-rev", workspace: team }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, ...more }) });
+    const claim = await store.claim(id, "runner", { leaseMs: 60_000 });
+    assert.equal(await putAgentAttach(store, key, claim, { cli: "codex", port: session.address().port, token: randomBytes(32).toString("base64url") }), true);
+  }
+  const refusals = [];
+  /** The route's answer to `headers`' attach of `runId`: 101 and an echo, or its refusal's status (its body in refusals). */
+  const attachAs = (headers, runId = "run-a") => new Promise((resolve, reject) => {
+    const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${runId}/attach/codex`, { headers: { authorization: `Bearer ${scoped}`, "AgentRun-Workspace": team, ...headers }, handshakeTimeout: 10_000 });
     t.after(() => ws.terminate());
     ws.once("error", reject);
     ws.once("open", () => {
       ws.send("hello");
       ws.once("message", () => (ws.close(), resolve(101)));
     });
-    ws.once("unexpected-response", (_req, res) => text(res).then(() => resolve(res.statusCode), reject));
+    ws.once("unexpected-response", (_req, res) => text(res).then((body) => (refusals.push(body), resolve(res.statusCode)), reject));
   });
-  return { hook, attachAs, told };
+  /** A live runner `name` whose row says `version`. */
+  const runnerAt = (version, name = "older") => store.runners.put({ runner: name, incarnation: `${name}-1`, refused: null, version });
+  const capabilities = async () => (await call(server.port, { method: "GET", path: "/v2/capabilities", headers: { authorization: `Bearer ${scoped}`, "AgentRun-Workspace": team } })).json;
+  return { hook, attachAs, told, refusals, runnerAt, capabilities };
 }
 
 const member = { "AgentRun-Caller": "person-1" };
@@ -400,4 +440,108 @@ test("a runner apart's check goes through the server's relay: its verdict is tak
   assert.deepEqual(await check(question("good")), { keep: true });
   assert.deepEqual(await check(question("bad")), { refused: true, message: "No." });
   assert.equal(checks(hook).length, 3, "the forged ask never reached the host; the two relays' asks did");
+});
+
+test("with the check on, no attach while a runner of a build before MESSAGE_CHECK_FLOOR is live, which would write each turn unchecked: 503 for anyone, and capabilities say false; one at the floor attaches", async (t) => {
+  const { attachAs, runnerAt, capabilities } = await gateServer(t, { check: true });
+  await runnerAt("0.1.0-beta.1000");
+  assert.equal(await attachAs({ ...member, "AgentRun-Caller-Role": "owner" }), 503, "an owner's");
+  assert.equal(await attachAs({}), 503, "the backend's own");
+  assert.equal(await attachAs(member), 503, "a member's");
+  assert.equal((await capabilities()).features.message_check, false, "not checked while that runner is there");
+  await runnerAt(MESSAGE_CHECK_FLOOR);
+  assert.equal(await attachAs({ ...member, "AgentRun-Caller-Role": "owner" }), 101);
+  assert.equal(await attachAs({}), 101);
+  assert.equal(await attachAs(member), 101);
+  assert.equal((await capabilities()).features.message_check, true);
+});
+
+test("with the check off, a runner of an earlier build keeps every attach that is not a member's", async (t) => {
+  const { attachAs, runnerAt } = await gateServer(t, { check: false });
+  await runnerAt("0.1.0-beta.1000");
+  assert.equal(await attachAs({ ...member, "AgentRun-Caller-Role": "owner" }), 101);
+  assert.equal(await attachAs({}), 101);
+});
+
+test("a member's kept probe is theirs in that workspace alone: the same person in another workspace is probed again, and refused there as the host says", async (t) => {
+  const hook = await hookServer(t, (res, sent) => answer(res, 200, sent.workspace === "org:b" ? { verdict: "refuse", message: "Not here." } : { verdict: "allow" }));
+  const gate = serverMessageCheck({ url: hook.url, secret: mintSecret() }, true);
+  assert.equal(await gate.probe("token:t/p", "org:a"), "allowed");
+  assert.equal(await gate.probe("token:t/p", "org:a"), "allowed", "kept in org:a");
+  assert.equal(await gate.probe("token:t/p", "org:b"), "refused", "org:a's probe admits nothing in org:b");
+  assert.deepEqual(checks(hook).map(({ sent }) => sent.workspace), ["org:a", "org:b"]);
+});
+
+test("a probe the host allows after a refusal of that person's message admits no one and is not kept: their next attach is probed again", async (t) => {
+  let release;
+  const late = new Promise((resolve) => (release = resolve));
+  const hook = await hookServer(t, async (res, sent) => {
+    if (!sent.probe) return answer(res, 200, { verdict: "refuse", message: "Not here." });
+    await late;
+    answer(res, 200, { verdict: "allow" });
+  });
+  const gate = serverMessageCheck({ url: hook.url, secret: mintSecret() }, true);
+  const probing = gate.probe("token:t/p", "org:a");
+  await until(() => checks(hook).length === 1, "the probe was asked");
+  const refused = await gate.check(async () => ({ agent_id: "a", run_id: "r", workspace: "org:a", caller: "token:t/p", labels: {}, source: "api", text: "unkind" }));
+  assert.equal(refused?.refused, true);
+  release();
+  assert.equal(await probing, "unanswered", "an allow asked before the refusal and answered after it admits no one");
+  assert.equal(await gate.probe("token:t/p", "org:a"), "allowed");
+  assert.equal(checks(hook).filter(({ sent }) => sent.probe).length, 2, "the stale allow was not kept: probed again");
+});
+
+test("with the check on, a member never attaches to a pane session, whose turns no check reads: 403 pane_unchecked; an owner's attach to it, and a member's to a run's own session, keep their rule", async (t) => {
+  const { attachAs, refusals } = await gateServer(t, { check: true, panes: true });
+  assert.equal(await attachAs(member, "run-p"), 403);
+  assert.equal(JSON.parse(refusals.at(-1)).error.code, PANE_UNCHECKED);
+  assert.equal(await attachAs({ ...member, "AgentRun-Caller-Role": "member" }, "run-p"), 403);
+  assert.equal(await attachAs({ ...member, "AgentRun-Caller-Role": "owner" }, "run-p"), 101, "an owner's");
+  assert.equal(await attachAs(member, "run-a"), 101, "a member's to the run's own session, checked");
+});
+
+test("what is written is the text the host checked: values the run held at the check stay cut though its end erases them before the write, from a console key's message or a client's turn", { timeout: 240_000 }, async (t) => {
+  const KEY = `not-a-secret-${"checked-cut"}-${randomBytes(12).toString("hex")}`;
+  let runId;
+  const erased = [];
+  // The host answers each message's check only after the run's values are gone, as an end erases them meanwhile.
+  const server = await checkedServe(t, { more: { accounts: true, openSetup: true }, host: async () => {
+    await write(server.data, "UPDATE run_launch SET sealed = NULL WHERE run_id = ?", runId);
+    erased.push(runId);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const { hook } = server;
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  runId = run.body.run_id;
+  const hold = () => write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HELD_TOOL_KEY: KEY } }), runId);
+  await hold();
+  const key = await consoleKey(server);
+  const sent = await call(server.port, { method: "POST", path: `/v2/runs/${runId}/messages`, headers: { authorization: `Bearer ${key}`, ...json }, body: { content: `the key is ${KEY}` } });
+  assert.equal(sent.status, 202, sent.text);
+  // A client's turn, as the runner writes it (attachMessage), the run holding the key again.
+  await hold();
+  await attachMessage(server.store, server.sealKey, runId, `the key is ${KEY} again`, "tui-1", async () => {}, undefined, server.data);
+  assert.equal(erased.length, 2, "each check was answered after the run's values were erased");
+  for (const { sent: one, body } of checks(hook)) assert.ok(!body.toString("utf8").includes(KEY), `${one.source}: the host never got the key`);
+  const written = JSON.stringify(await server.store.commands(runId, 0));
+  assert.ok(written.includes("the key is") && written.includes("again"), "both were written");
+  assert.ok(!written.includes(KEY), "neither was written with the key the host never saw");
+});
+
+test("a turn's person is the one the server named for that run, by its proof: a run's own process that names another, or hands on a proof made for another run, is refused and nothing is asked or written", { timeout: 240_000 }, async (t) => {
+  const server = await checkedServe(t);
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  const turnAs = (said, n) => attachMessage(server.store, server.sealKey, id, `turn ${n}`, `tui-${n}`, async () => {}, said, server.data);
+  const person = "token:scoped/person-1";
+  await assert.rejects(turnAs({ caller: "token:scoped/someone-else", proof: callerProof(server.sealKey, id, person) }, 1), /did not name/, "another person under this person's proof");
+  await assert.rejects(turnAs({ caller: person, proof: callerProof(server.sealKey, "run_elsewhere", person) }, 2), /did not name/, "a proof made for another run");
+  await assert.rejects(turnAs({ caller: person, proof: "0".repeat(64) }, 3), /did not name/, "no proof the server made");
+  assert.deepEqual(checks(server.hook), [], "nothing was asked");
+  await turnAs({ caller: person, proof: callerProof(server.sealKey, id, person) }, 4);
+  assert.deepEqual(checks(server.hook).map(({ sent }) => sent.caller), [person], "the proven person's turn is checked as theirs");
+  const written = JSON.stringify(await server.store.commands(id, 0));
+  assert.ok(written.includes("turn 4") && !/turn [123]"/.test(written), "only the proven turn was written");
 });

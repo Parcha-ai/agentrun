@@ -11,7 +11,7 @@
 //
 // What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC, pi's RPC), unread: the server checks who dials and
 // where to, nothing else. The socket ends with the run (watched like a live viewer's) or the session's stop.
-import { SESSION_CALLER } from "./run-caller.js";
+import { type AttachCaller, SESSION_CALLER } from "./run-caller.js";
 import type { IncomingMessage } from "node:http";
 import { connect, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
@@ -119,10 +119,11 @@ const refuse = (socket: Duplex, status: string): void => {
  *  the session's bytes may be on the socket, so a later failure only ends it. Both sockets go with Nagle off: what crosses
  *  is a person's keystrokes and a terminal's frames, each small, and one held back for the last one's ACK is a
  *  round trip of lag on every keystroke typed fast. `dial`: the session's socket (tests). `caller`: the person as this
- *  server names them (server.ts callerOf), told to the session as AgentRun-Caller beside its token, so each of their
- *  turns is checked as theirs (message-check.ts); the session takes it only behind its own token.
+ *  server names them (server.ts callerOf), told to the session as AgentRun-Caller beside its token with its proof for the
+ *  run (AgentRun-Caller-Proof, run-caller.ts callerProof), so each of their turns is checked as theirs (message-check.ts):
+ *  the runner takes the name only with a proof that holds (provenCaller).
  */
-export function proxyAgentAttach(req: IncomingMessage, socket: Duplex, head: Buffer, handover: AttachHandover, reach: LiveReach | undefined, onPiping?: () => void, dial: (options: { host: string; port: number; noDelay: boolean }) => Socket = (options) => connect(options), caller?: string): void {
+export function proxyAgentAttach(req: IncomingMessage, socket: Duplex, head: Buffer, handover: AttachHandover, reach: LiveReach | undefined, onPiping?: () => void, dial: (options: { host: string; port: number; noDelay: boolean }) => Socket = (options) => connect(options), caller?: AttachCaller): void {
   const key = String(req.headers["sec-websocket-key"] ?? "");
   const version = String(req.headers["sec-websocket-version"] ?? "");
   if (!/^[A-Za-z0-9+/]{22}==$/.test(key) || version !== "13") return refuse(socket, "400 Bad Request");
@@ -138,7 +139,7 @@ export function proxyAgentAttach(req: IncomingMessage, socket: Duplex, head: Buf
         "GET / HTTP/1.1",
         `Host: ${host}:${handover.port}`,
         `Authorization: Bearer ${handover.token}`,
-        ...(caller !== undefined && SESSION_CALLER.test(caller) ? [`AgentRun-Caller: ${caller}`] : []),
+        ...(caller !== undefined && SESSION_CALLER.test(caller.caller) && /^[0-9a-f]{64}$/.test(caller.proof) ? [`AgentRun-Caller: ${caller.caller}`, `AgentRun-Caller-Proof: ${caller.proof}`] : []),
         "Upgrade: websocket",
         "Connection: Upgrade",
         `Sec-WebSocket-Key: ${key}`,

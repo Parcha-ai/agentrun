@@ -170,7 +170,11 @@ export function httpListener(deps: ListenerDeps) {
     socket.on("error", () => socket.destroy());
     const raw = rawPathOf(req);
     const viewing = LIVE_PATH.exec(raw);
-    const deny = (status: string) => void socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    // A refusal with a `code` says it in a JSON error body, as an API refusal does (message-check.ts PANE_UNCHECKED).
+    const deny = (status: string, code?: string) => {
+      const body = code === undefined ? "" : JSON.stringify({ error: { code, message: `The attach was refused: ${code}.` } });
+      void socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${code === undefined ? "" : "Content-Type: application/json\r\n"}Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    };
     // On loopback, the Host check every route gets (host-check.ts), first: a page that rebound a name of its own to this
     // address sends its own name as Origin too, which the Origin check below would take, so its Host is what gives it
     // away. Its name alone, on any port, as the HTTP routes check it.

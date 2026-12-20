@@ -18,10 +18,15 @@
 // person (AgentRun-Caller) and their role in the workspace (AgentRun-Caller-Role: member, owner or staff) on a
 // server-token request. A person it names whose role is not owner or staff (none named counts as a member) attaches only
 // while the check is on and the host allows a probe for that person (`probe: true`, their caller and workspace) within
-// MESSAGE_CHECK_PROBE_MS. An allowed probe is kept for that person alone for MESSAGE_CHECK_PROBE_CACHE_MS, and forgotten
-// at any verdict on one of their messages that is not an allow. Otherwise the attach is refused: 403 with the check off
-// or the host refusing them, 503 with the host not answering. Any other attach (a console key or session, a server token
-// that names no person) keeps its rule.
+// MESSAGE_CHECK_PROBE_MS. An allowed probe is kept for that person in that workspace alone for
+// MESSAGE_CHECK_PROBE_CACHE_MS, and forgotten in every workspace at any verdict on one of their messages that is not an
+// allow; a probe whose answer comes after such a verdict admits no one and is not kept. Otherwise the attach is refused:
+// 403 with the check off or the host refusing them, 503 with the host not answering. A member's attach to a pane session
+// (AGENTRUN_EXPERIMENTAL_CODEX_TUI), whose turns no check reads, is refused 403 (PANE_UNCHECKED) while the check is on.
+// Any other attach (a console key or session, a server token that names no person) keeps its rule.
+//
+// Every attach, with the check on, waits for the runners: one of a build before MESSAGE_CHECK_FLOOR (runner/presence.ts)
+// writes a client's turns with no check, so while one is live an attach is refused 503 and capabilities say false.
 //
 // A runner apart takes a verdict only when the server's relay sealed it for its ask (learning-judge.ts sealVerdict): a
 // verdict written into the store by anything else is unjudged. capabilities.features.message_check says whether the
@@ -41,6 +46,8 @@ const NOT_MEMBER = new Set(["owner", "staff"]);
 export const MESSAGE_CHECK_PROBE_MS = 3_000;
 /** How long a probe the host answered stands for the next attach. */
 export const MESSAGE_CHECK_PROBE_CACHE_MS = 60_000;
+/** The code a member's attach to a pane session is refused with while the check is on (its body's error.code). */
+export const PANE_UNCHECKED = "pane_unchecked";
 /** Why a message was not written when the host refused it in no words of its own. */
 export const MESSAGE_REFUSED = "This message was not sent: the server's host refused it.";
 
@@ -118,13 +125,29 @@ export async function refuseUnlessAllowed(check: MessageCheck, question: () => P
 export type ProbeAnswer = "allowed" | "refused" | "unanswered";
 
 /** The server's own check (its launch hook, asked in its process) and a member's attach probe. `on`: messageCheckFrom's.
- *  A probe the host allowed is kept for its person alone (`caller`) for MESSAGE_CHECK_PROBE_CACHE_MS, and forgotten
- *  (forget) at any verdict on that person's message that is not an allow, here or through the relay: a person refused
- *  once is probed again at their next attach, so a host that has struck them refuses it. */
+ *  A probe the host allowed is kept for its person (`caller`) in its workspace alone for MESSAGE_CHECK_PROBE_CACHE_MS,
+ *  and forgotten in every workspace (forget) at any verdict on that person's message that is not an allow, here or
+ *  through the relay: a person refused once is probed again at their next attach, so a host that has struck them refuses
+ *  it. Each forget moves the person's generation on: a probe asked before it and answered after it is stale, so it
+ *  admits no one (unanswered: the attach is tried again) and is never kept. A person is held only while a probe of theirs
+ *  is kept or asked. */
 export function serverMessageCheck(hook: LaunchHook | undefined, on: boolean, now: () => number = Date.now): { readonly on: boolean; check: MessageCheck; probe(caller: string, workspace: string | null): Promise<ProbeAnswer>; forget(caller: string | null): void } {
-  const allowedAt = new Map<string, number>();
+  type Person = { generation: number; asking: number; readonly allowedAt: Map<string | null, number> };
+  const people = new Map<string, Person>();
+  const personOf = (caller: string): Person => {
+    let person = people.get(caller);
+    if (!person) people.set(caller, (person = { generation: 0, asking: 0, allowedAt: new Map() }));
+    return person;
+  };
+  const release = (caller: string, person: Person) => void (person.asking === 0 && person.allowedAt.size === 0 && people.get(caller) === person && people.delete(caller));
   const ask = (question: MessageQuestion, until: number) => askHost(hook!, { kind: "message_check", ...question, event_id: `msg_${randomUUID().replaceAll("-", "")}` }, until, undefined, now);
-  const forget = (caller: string | null) => void (caller !== null && allowedAt.delete(caller));
+  const forget = (caller: string | null) => {
+    const person = caller === null ? undefined : people.get(caller);
+    if (!person) return;
+    person.generation += 1;
+    person.allowedAt.clear();
+    release(caller!, person);
+  };
   return {
     on,
     forget,
@@ -138,14 +161,22 @@ export function serverMessageCheck(hook: LaunchHook | undefined, on: boolean, no
     },
     async probe(caller, workspace) {
       if (!on || !hook) return "unanswered";
-      const at = allowedAt.get(caller);
+      const person = personOf(caller);
+      const at = person.allowedAt.get(workspace);
       if (at !== undefined && now() - at < MESSAGE_CHECK_PROBE_CACHE_MS) return "allowed";
-      allowedAt.delete(caller);
-      const verdict = await ask({ agent_id: "", run_id: "", workspace, caller, labels: {}, source: "attach", text: "", probe: true }, now() + MESSAGE_CHECK_PROBE_MS);
-      if ("refused" in verdict) return "refused";
-      if (!("keep" in verdict)) return "unanswered";
-      allowedAt.set(caller, now());
-      return "allowed";
+      person.allowedAt.delete(workspace);
+      const generation = person.generation;
+      person.asking += 1;
+      try {
+        const verdict = await ask({ agent_id: "", run_id: "", workspace, caller, labels: {}, source: "attach", text: "", probe: true }, now() + MESSAGE_CHECK_PROBE_MS);
+        if ("refused" in verdict) return "refused";
+        if (!("keep" in verdict) || person.generation !== generation) return "unanswered";
+        person.allowedAt.set(workspace, now());
+        return "allowed";
+      } finally {
+        person.asking -= 1;
+        release(caller, person);
+      }
     },
   };
 }

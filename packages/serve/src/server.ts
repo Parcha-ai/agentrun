@@ -126,7 +126,7 @@ import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
-import { CALLER_HEADER, keyCaller, tokenCaller } from "./run-caller.js";
+import { CALLER_HEADER, callerProof, keyCaller, tokenCaller } from "./run-caller.js";
 import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, signedIn } from "./page.js";
 import { loopbackNames } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
@@ -155,7 +155,7 @@ import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.
 import { workspaceRoutes } from "./routes/workspace.js";
 import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
-import { harnessBehind, mediaRunnersReady, messageFieldsKnown, offersRunnersRun, operatorSystemKnown, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
+import { harnessBehind, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, offersRunnersRun, operatorSystemKnown, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, heldEgressOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
@@ -4135,8 +4135,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     triggers, targets, runWrite, cutHeld,
     // A console key's or session's message, never a server token's (message-check.ts): put to the launch hook's host first.
     checkMessage: async (req, run, text) => {
-      if (!messageChecks.on || byServerToken(req)) return;
-      await refuseUnlessAllowed(messageChecks.check, async () => ({ agent_id: run.agentId, run_id: run.id, workspace: (await store.runs.workspace(run.id)) ?? null, caller: callerOf(req) ?? null, labels: { ...(await store.runs.get(run.id))?.labels }, source: "api", text: await text() }));
+      if (!messageChecks.on || byServerToken(req)) return undefined;
+      let checked: string | undefined;
+      await refuseUnlessAllowed(messageChecks.check, async () => ({ agent_id: run.agentId, run_id: run.id, workspace: (await store.runs.workspace(run.id)) ?? null, caller: callerOf(req) ?? null, labels: { ...(await store.runs.get(run.id))?.labels }, source: "api", text: (checked = await text()) }));
+      return checked;
     },
     beforeSubmit: () => options.beforeSubmit,
     purgeInTurn: (agentId, id) => deleteInTurn(agentId, () => purgeRun(agentDeleteHost, id)),
@@ -4312,7 +4314,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
       // One read of the computers' view: the kinds offered (computers.ts computerCapabilities) and the providers ready here.
       const computerView = await computersOf().view({ scoped: workspaceNow() !== undefined });
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, message_check: messageChecks.on, run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -5327,16 +5329,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     harnessOff: async (cli) => harnessRefusal(await harnessesAllowed(), paneHarnessOf(cli)),
     runOver: (runId) => runOver(store, runId),
     // A member's attach (message-check.ts memberAttach), on a server behind a launch hook's host: only while each of their
-    // turns is checked and the host answers. A server with no launch hook attaches as it always did.
-    memberGate: async (req) => {
-      if (!options.launchHook || !memberAttach(req.headers, byServerToken(req))) return undefined;
-      if (!messageChecks.on) return "403 Forbidden";
+    // turns is checked and the host answers. A server with no launch hook attaches as it always did. With the check on,
+    // no attach while a runner that writes a client's turns unchecked is live (messageCheckKnown).
+    member: (req) => options.launchHook !== undefined && memberAttach(req.headers, byServerToken(req)),
+    messageGate: async (req) => {
+      const member = options.launchHook !== undefined && memberAttach(req.headers, byServerToken(req));
+      if (member && !messageChecks.on) return "403 Forbidden";
+      if (messageChecks.on && !(await messageCheckKnown(store.runners).catch(() => false))) return "503 Service Unavailable";
+      if (!member) return undefined;
       const workspace = req.headers[WORKSPACE_HEADER];
       const answered = await messageChecks.probe(callerOf(req) ?? "", typeof workspace === "string" ? workspace : null);
       return answered === "allowed" ? undefined : answered === "refused" ? "403 Forbidden" : "503 Service Unavailable";
     },
-    // The person the session's turns are checked for (message-check.ts), as this server names them.
-    proxy: (req, socket, head, handover, runId, piped) => proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), piped, undefined, callerOf(req)),
+    // The person the session's turns are checked for (message-check.ts), as this server names them, with its proof for the
+    // run (run-caller.ts callerProof), which the runner checks before it takes the name.
+    proxy: (req, socket, head, handover, runId, piped) => {
+      const caller = callerOf(req);
+      proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), piped, undefined, caller !== undefined && sealKey ? { caller, proof: callerProof(sealKey, runId, caller) } : undefined);
+    },
   });
 
   const { onRequest, onUpgrade } = httpListener({
