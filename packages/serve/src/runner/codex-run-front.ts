@@ -89,6 +89,8 @@ export function handedAttachFd(env: NodeJS.ProcessEnv): number | undefined {
 /** The most a client may leave unread of what it is sent (bytes the front still holds for it) before it is dropped: a
  *  client that writes but never reads is no live terminal, and what it is sent would otherwise grow without a bound. */
 export const ATTACH_SEND_MAX = 8 << 20;
+/** What a client is told in place of an answer the run's redactor withheld so much of that it was no longer JSON. */
+export const WITHHELD_ANSWER = "agentrun: the answer was withheld: it carried a value the run holds";
 /** The most requests one client may have unanswered at once: each holds its screen's entry (screenOut) until answered. */
 export const ATTACH_ASKED_MAX = 256;
 
@@ -129,14 +131,20 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     ws.on("pong", alive).on("ping", alive).on("message", alive);
     /** The methods of this client's requests still unanswered, by id: an answer is screened by what it answers. */
     const asked = new Map<unknown, string>();
-    // Never throws: a message its redactor fails on is dropped, never sent as it is.
+    // Never throws: a message its redactor fails on is dropped, never sent as it is. One the redactor cut so it is no
+    // longer JSON (a held value withheld with what was around it) is never sent broken: an answer goes as a fixed error
+    // under its id, so the client waits on nothing; a notification or a request of the session's is dropped.
     const toClient = (message: RpcMessage) => {
       if (ws.readyState !== WebSocket.OPEN) return;
       let text: string;
       try {
         text = opts.redact(JSON.stringify(message));
+        JSON.parse(text);
       } catch (error) {
-        return void opts.log?.(`codex-run-front: a message to a client was dropped: ${error instanceof Error ? error.name : "failure"}`);
+        opts.log?.(`codex-run-front: a message to a client was dropped: ${error instanceof Error ? error.name : "failure"}`);
+        const answer = message.method === undefined && (typeof message.id === "string" || typeof message.id === "number");
+        if (!answer) return;
+        text = JSON.stringify({ id: message.id, error: { code: -32603, message: WITHHELD_ANSWER } });
       }
       ws.send(text);
       if (backedUp(ws)) drop(ws, `that left over ${sendMax} bytes unread`);

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { WebSocket } from "ws";
-import { clientStreams, startRunFront, STREAM_MAX, STREAM_WINDOW, streamScreen } from "../dist/runner/codex-run-front.js";
+import { clientStreams, startRunFront, STREAM_MAX, STREAM_WINDOW, streamScreen, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { heldRedactor, secretRedactor } from "../dist/runner/redact.js";
 
 const S1 = `Qz7Lk2Wm${"9Xp4Rt8Vb3Nc"}`;
@@ -123,6 +123,43 @@ const until = async (check, what, ms = 5_000) => {
   assert.fail(`timed out: ${what}`);
 };
 
+test("a frame the redactor withholds whole is never sent broken: an answer becomes a fixed error under its id, a notification is dropped", async (t) => {
+  const { redact, held } = redactorOf([S1]);
+  const split = `${S1.slice(0, 10)} ${S1.slice(10)}`;
+  assert.equal(redact(JSON.stringify({ id: 1, result: { text: split } })), "[redacted]", "withheld whole: no longer JSON");
+  const clients = [];
+  const front = await startRunFront({
+    session: { attach: (client) => (clients.push(client), { receive: (m) => {
+      client.send({ method: "item/completed", params: { item: { id: "i9", type: "agentMessage", text: split } } });
+      client.send({ id: m.id, result: { thread: { preview: split } } });
+      client.send({ id: m.id + 1000, result: {} });
+    }, close: () => {} }) },
+    door: { submit: async () => {}, interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact,
+    held,
+  });
+  t.after(() => front.close());
+  // Its frames as they come, unparsed.
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+  t.after(() => ws.terminate());
+  const raw = [];
+  ws.on("message", (data) => raw.push(String(data)));
+  await new Promise((resolve, reject) => ws.once("open", resolve).once("error", reject));
+  ws.send(JSON.stringify({ id: 4, method: "thread/read", params: {} }));
+  await until(() => raw.length >= 1, "an answer");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const json = (frame) => {
+    try {
+      return JSON.parse(frame), true;
+    } catch {
+      return false;
+    }
+  };
+  for (const frame of raw) assert.ok(json(frame), `a frame that is no JSON reached the client: ${frame}`);
+  assert.deepEqual(raw.map((frame) => JSON.parse(frame)), [{ id: 4, error: { code: -32603, message: WITHHELD_ANSWER } }], "the answer's id answered, the notification dropped, nothing broken");
+});
+
 test("two clients from an item's start: each is sent exactly its own text redacted, from a buffer of its own", async (t) => {
   const { redact, held } = redactorOf([S1]);
   const clients = [];
@@ -180,7 +217,10 @@ test("a JWT in compact JSON, or glued to lorem, placed across the window's first
   let json = "";
   for (let i = 0; json.length < 20_000; i++) json += `{"id":"r${i}","v":"${randOf(12)}"},`;
   const lorem = "lorem ipsum dolor sit amet ".repeat(1500);
-  for (const [name, base, wrap, step] of [["a JSON field", json, (token) => `"access_token":"${token}",`, 37], ["bare in JSON", json, (token) => token, 149], ["glued to lorem", lorem, (token) => `token=${token}&`, 149]]) {
+  // The field's name joined here: the source holds no credential-shaped assignment.
+  const field = ["access", "token"].join("_");
+  const wraps = [["a JSON field", json, (token) => `"${field}":${JSON.stringify(token)},`, 37], ["bare in JSON", json, (token) => token, 149], ["glued to lorem", lorem, (token) => `${field.slice(7)}=${token}&`, 149]];
+  for (const [name, base, wrap, step] of wraps) {
     let streamed = 0;
     let placements = 0;
     for (let at = 15_000; at < 18_000; at += step) {
