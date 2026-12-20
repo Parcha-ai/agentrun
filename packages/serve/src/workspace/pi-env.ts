@@ -81,12 +81,47 @@ function utf8Start(data: Uint8Array, at: number): number {
  *    refuses where it holds a held value instead of cutting it. */
 export function spillCut(data: Uint8Array, forms: readonly Uint8Array[] = []): number {
   const floor = Math.max(0, data.length - SPILL_CARRY_BYTES);
+  const placed = (at: number): number => utf8Start(data, outsideMatches(data, at, forms, floor));
   for (let at = floor; at < data.length; at++) {
     if (isBlank(data[at])) continue;
-    for (const form of forms) if (data[at] === form[0] && startsForm(data, at, form)) return utf8Start(data, at);
+    for (const form of forms) if (data[at] === form[0] && startsForm(data, at, form)) return placed(at);
   }
-  for (let at = data.length - 1; at >= floor; at--) if (isBlank(data[at])) return at + 1;
-  return utf8Start(data, floor);
+  for (let at = data.length - 1; at >= floor; at--) if (isBlank(data[at])) return placed(at + 1);
+  return placed(floor);
+}
+
+/** Where `data` ends from `at` on (blanks skipped) a whole `form`: the index past its last byte, or -1. */
+function wholeFormEnd(data: Uint8Array, at: number, form: Uint8Array): number {
+  let k = 0;
+  for (let j = at; j < data.length; j++) {
+    if (k === form.length) return j;
+    if (isBlank(data[j])) continue;
+    if (data[j] !== form[k]) return -1;
+    k++;
+  }
+  return k === form.length ? data.length : -1;
+}
+
+/** `cut` moved back to the start of any whole held value (in any of its spellings, blanks skipped) it falls inside, again
+ *  until it falls inside none, never below `floor`: a cut never splits a value that is whole in the append, which the
+ *  Workspace would then see in neither part. One value's whole spelling can end where another's start begins. */
+function outsideMatches(data: Uint8Array, cut: number, forms: readonly Uint8Array[], floor: number): number {
+  let at = cut;
+  for (let moved = true; moved && at > floor;) {
+    moved = false;
+    for (let start = floor; start < at && !moved; start++) {
+      if (isBlank(data[start])) continue;
+      for (const form of forms) {
+        if (data[start] !== form[0]) continue;
+        if (wholeFormEnd(data, start, form) > at) {
+          at = start;
+          moved = true;
+          break;
+        }
+      }
+    }
+  }
+  return at;
 }
 /** How much one step of a line scan reads. */
 const SCAN_CHUNK = 1024 * 1024;
@@ -457,6 +492,9 @@ export function readAnywhereInComputer(read: ToolRegistration, workspace: Worksp
     ...read,
     async execute(args, api, context) {
       const path = (args as { path?: unknown } | null)?.path;
+      // A read under the view (readViewInComputer) has its file's bytes already, from the descriptor it checked: pi's read
+      // shows them, an image too, and the path is never opened again here.
+      if ((api as { env?: unknown }).env instanceof Object && VIEW_ENV in ((api as { env: object }).env)) return read.execute(args, api, context);
       if (typeof path !== "string" || !imagePath(path) || portPath(path, names) !== undefined) return read.execute(args, api, context);
       const ran = await workspace.exec(["sh", "-c", READ_IMAGE_SCRIPT, "agentrun-read-image", path, String(READ_IMAGE_MAX_BYTES + 1)], {
         env, timeoutMs: 30_000, maxOutput: READ_IMAGE_MAX_BYTES + 1, ...(context.abortSignal ? { signal: context.abortSignal } : {}),
@@ -473,6 +511,9 @@ export function readAnywhereInComputer(read: ToolRegistration, workspace: Worksp
   };
 }
 
+/** What marks the one-file environment a read under the view hands pi's read (readViewInComputer): a wrapper under it
+ *  shows the bytes it has and opens nothing again. */
+const VIEW_ENV: unique symbol = Symbol("agentrun view read");
 /** The most of a file under the workspace's view (/ws) read hands the model's read in one go, in bytes. */
 export const READ_VIEW_MAX_BYTES = 8 * 1024 * 1024;
 /** The computer's side of a read under the view: `$1` opened first (on fd 3, through any links), then where that open
@@ -525,6 +566,13 @@ export function readViewInComputer(read: ToolRegistration, workspace: Workspace,
       // The computer kept less than it was sent (its output ring dropped bytes): never its tail as the whole file.
       if (bytes.byteLength > READ_VIEW_MAX_BYTES) throw new Error(`${abs} is over read's ${READ_VIEW_MAX_BYTES} bytes under ${root}: read part of it with bash (head, tail or sed -n).`);
       if (ran.truncated) throw new Error(`${abs} could not be read whole in the box (its output was cut short), so none of it is shown: read part of it with bash (head, tail or sed -n).`);
+      // An image is shown from these same bytes, as an image read in a computer shows one (readAnywhereInComputer), never
+      // by opening its path again.
+      const mimeType = imageTypeOf(bytes);
+      if (mimeType) {
+        if (bytes.byteLength > READ_IMAGE_MAX_BYTES) throw new Error(`${abs} is an image over read's ${READ_IMAGE_MAX_BYTES} bytes: scale it down first (for example with ffmpeg in bash).`);
+        return forModelBlocks([{ type: "text", text: `${abs}: ${mimeType}, ${bytes.byteLength} bytes` }, { type: "image", data: Buffer.from(bytes).toString("base64"), mimeType }]);
+      }
       const info: FileInfo = { name: posix.basename(abs), path: abs, kind: "file", size: bytes.byteLength, mtimeMs: 0 };
       const at = (offset: number, length: number) => bytes.subarray(Math.min(offset, bytes.length), Math.min(offset + length, bytes.length));
       const reader: BinaryReader = {
@@ -539,8 +587,10 @@ export function readViewInComputer(read: ToolRegistration, workspace: Workspace,
       };
       const refused = (name: string) => async (): Promise<Result<never, FileError>> => err(new FileError("permission_denied", `${name}: ${root} is read-only`, abs));
       // The one file, as pi's read asks for it: its path as given (already absolute), there, and its bytes.
-      const viewEnv = new Proxy({} as ExecutionEnv, {
+      const viewEnv = new Proxy({ [VIEW_ENV]: true } as unknown as ExecutionEnv, {
+        has: (_target, key) => key === VIEW_ENV,
         get: (_target, key) => {
+          if (key === VIEW_ENV) return true;
           if (key === "absolutePath") return async () => ok(abs);
           if (key === "exists") return async () => ok(true);
           if (key === "fileInfo") return async () => ok(info);

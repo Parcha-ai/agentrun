@@ -509,3 +509,71 @@ test("a read under the view whose output the computer cut short is refused: neve
   assert.match(answer.text, /could not be read whole in the box/);
   assert.doesNotMatch(answer.text, /only the tail/);
 });
+
+test("a spill's cut never falls inside a held value whole in the append: one value's end that starts another's is held back from the first value's start", async () => {
+  const { heldFilesWorkspace } = await import("../dist/workspace/held-files.js");
+  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+  const { spillCut, spillForms } = await import("../dist/workspace/pi-env.js");
+  const first = "01234567abcdefgh", second = "abcdefghZZZZZZZZ";
+  // The unit: the output ends right after `first`, whose last half is `second`'s start.
+  const ends = Buffer.from(`${"a".repeat(100)}\nkey=${first}`);
+  const cut = spillCut(ends, spillForms([first, second]));
+  assert.equal(ends.subarray(cut).toString(), first, "held back from the first value's start, never inside it");
+  // End to end: the first value whole at the flush's end, then more output: neither value's start is left on the disk raw.
+  const root = scratch();
+  const redact = heldRedactor(keepText);
+  redact.carry("run-1", [first, second]);
+  const line = `${"a".repeat(99)}\n`;
+  const head = Buffer.from(line.repeat(Math.ceil((1024 * 1024) / line.length)) + `key=${first}`);
+  const tail = Buffer.from(`\n${line.repeat(3)}`);
+  const local = localWorkspace(root);
+  const base = new Proxy(local, { get: (target, key) => key === "exec"
+    ? async (_argv, options) => { options.onOutput({ stream: "stdout", data: head }); options.onOutput({ stream: "stdout", data: tail }); return { stdout: Buffer.alloc(0), stderr: "", code: 0, signal: null, timedOut: false, truncated: false }; }
+    : (typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  const env = piEnv(heldFilesWorkspace(base, redact), { cwd: "/workspace", env: {}, defaultTimeoutS: 120, held: () => redact.heldValues() });
+  const ran = await env.exec("true", { timeout: 60, spill: { afterBytes: 1000, afterLines: 10 } }, ctx);
+  assert.ok(ran.ok, ran.error?.message);
+  const onDisk = readFileSync(join(root, ran.value.spillPath.slice("/workspace/".length)), "utf8");
+  assert.ok(!onDisk.includes("01234567"), "no raw part of the first value");
+  assert.ok(onDisk.includes("key=[redacted]\n"), "cut whole");
+  assert.ok(onDisk.endsWith(line.repeat(3)), "the whole output kept");
+});
+
+test("an image read under the view is shown from the bytes of the descriptor it checked: the path is opened once, and an image swapped for a link out of the view never shows outside bytes", { timeout: 120_000 }, async () => {
+  const { readViewInComputer } = await import("../dist/workspace/pi-env.js");
+  const { spawn } = await import("node:child_process");
+  const root = scratch();
+  const view = scratch();
+  const outside = scratch();
+  const OUTSIDE_PNG = Buffer.concat([PNG, Buffer.from("outside-image")]);
+  mkdirSync(join(view, "d"));
+  writeFileSync(join(view, "d", "img.png"), PNG);
+  writeFileSync(join(outside, "img.png"), OUTSIDE_PNG);
+  const computer = realProcesses(fakeComputer(root), root);
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const execs = [];
+  const counted = new Proxy(attached, { get: (target, key) => key === "exec" ? (argv, options) => (execs.push(argv[2]), target.exec(argv, options)) : (typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const pathEnv = { PATH: "/usr/bin:/bin" };
+  const read = readViewInComputer(readAnywhereInComputer(fileTools().find((tool) => tool.name === "read"), counted, ["/workspace"], pathEnv), counted, pathEnv, view);
+  const [tool] = hostToolsOf({ env: async () => env }, ["read"], ctx, new Map(), [read]);
+  const shown = await call([tool], "read", { path: join(view, "d", "img.png") });
+  assert.deepEqual(shown.images, [{ mimeType: "image/png", data: PNG.toString("base64") }], JSON.stringify(shown));
+  assert.equal(execs.length, 1, "one exec: the view's checked read, never the image read that opens the path again");
+  const flip = "import os,sys\nos.chdir(sys.argv[1])\nwhile True:\n  os.rename('d', 'd.real'); os.symlink(sys.argv[2], 'd')\n  os.unlink('d'); os.rename('d.real', 'd')\n";
+  const swap = spawn("python3", ["-c", flip, view, outside], { stdio: "ignore" });
+  const seen = { inside: 0, refused: 0, leaked: 0 };
+  try {
+    for (let i = 0; i < 400; i++) {
+      const answer = await call([tool], "read", { path: join(view, "d", "img.png") });
+      const data = answer.images?.[0]?.data;
+      if (data === OUTSIDE_PNG.toString("base64")) seen.leaked++;
+      else if (data === PNG.toString("base64")) seen.inside++;
+      else seen.refused++;
+    }
+  } finally {
+    swap.kill("SIGKILL");
+  }
+  assert.equal(seen.leaked, 0, JSON.stringify(seen));
+  assert.ok(seen.inside > 0, JSON.stringify(seen));
+});
