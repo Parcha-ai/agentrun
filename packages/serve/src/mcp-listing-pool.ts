@@ -107,6 +107,13 @@ export const listingCheck = { ms: LISTING_CHECK_MS, heapMb: HEAP_MB, lightTurnMs
 
 const refused = (why: string) => new ApiError("upstream_failed", `The MCP server's listing could not be checked: ${why}. Try again.`);
 
+/** A check refused for time alone: its wait for other listings' checks, or its own run past the ceiling. Which listings
+ *  run out depends on the host's load when they are checked, so the same listing may pass when it is checked again. */
+export class ListingCheckLate extends ApiError {}
+
+/** A check its wait cut short or dropped: one to send again. */
+const waitedOut = (why: string): ApiError => new ListingCheckLate("upstream_failed", `The MCP server's listing could not be checked: ${why}. Try again.`);
+
 /** A workspace's check past LISTING_CHECKS_PER_WORKSPACE: to send again once one of its checks ends, within the longest
  *  one check runs. */
 function busy(): ApiError {
@@ -121,9 +128,9 @@ function busy(): ApiError {
 
 const NOUN = "check of the listing";
 
-/** A check that ran out of time would run out again: what to do instead, as a listing too large to check takes it. */
+/** A check that ran out of its own time may run out again: what to do instead, as a listing too large to check takes it. */
 const ranOut = (why: string): ApiError =>
-  new ApiError("upstream_failed", `The MCP server's listing could not be checked: ${why}. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
+  new ListingCheckLate("upstream_failed", `The MCP server's listing could not be checked: ${why}. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
 
 let pool: WorkerPool<{ listed: Listed; sent: readonly string[] }, Held> | undefined;
 const poolOf = () =>
@@ -274,7 +281,7 @@ function dropped(check: Check): void {
   if (within!.waiting.size === 0) lane.waiting.delete(check.key);
   // Its wait counts toward the turns line's longest: the log's alone, never the refusal's words.
   lane.worst = Math.max(lane.worst, performance.now() - check.queued);
-  check.reject(refused(WAITED));
+  check.reject(waitedOut(WAITED));
 }
 
 /** The kind the worker takes next: light while any wait, but heavy once light checks have had listingCheck.lightTurnMs
@@ -328,7 +335,7 @@ function next(): void {
   const full = Math.max(1, Math.floor(check.full));
   const late =
     check.full - ms >= check.full / 10
-      ? () => refused(`${WAITED}, and the ${NOUN} did not finish within what its listing had left of ${full} ms`)
+      ? () => waitedOut(`${WAITED}, and the ${NOUN} did not finish within what its listing had left of ${full} ms`)
       : () => ranOut(`the ${NOUN} did not finish within ${full} ms`);
   void poolOf()
     .run({ listed: check.listed, sent: check.sent }, ms, late)

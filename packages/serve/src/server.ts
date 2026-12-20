@@ -3762,9 +3762,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       blockers.push(...added.filter((b) => !warns(b)).map((b) => ({ ...b, reason: "not_an_option", fix: "Pick another provider for this tool in definition.tool_settings, or clear the agent's default cap (max_cost_usd: 0).", host: false })));
     }
     // A shell tool with no place is refused there already (runnable.ts shellOnRunner); no tools named is refused here.
-    const never = blockers.filter((b) => !b.host).map(issueOf);
+    // A grant of a server whose listing's check ran out of time twice reads as unlisted: no refusal of the request's.
+    const unchecked = (b: Blocker) => b.tool !== undefined && listing.lateServers.has(mcpServerOf(b.tool) ?? "");
+    const never = blockers.filter((b) => !b.host && !unchecked(b)).map(issueOf);
     if (noPlace && !never.some((issue) => issue.field === noPlace.field)) never.unshift(noPlace);
     if (never.length) throw invalid(never);
+    // Nothing else is wrong with the request: it is one to send again (503).
+    if (listing.late) throw listing.late;
     return { unlearned, checked: { blockers, listing, monid, usage, shape, harnessId, workflowWarnings } };
   }
 
