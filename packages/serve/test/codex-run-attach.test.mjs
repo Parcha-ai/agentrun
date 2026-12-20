@@ -679,6 +679,39 @@ test("a run started with no input whose first turn is a console message sent onc
   await follow(api, id, ["completed"], { deadlineMs: 90_000 });
 });
 
+test("a person's stop of a run with its TUI attached closes the TUI's socket for the run's end (1000, the run ended), so the CLI leaves and never reconnects", { timeout: 180_000 }, async (t) => {
+  const { api, url, token, store } = await codexServe(t);
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+  const id = run.body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).length > 0, "the session's front handed over", 60_000);
+  const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${id}/attach/codex`, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 60_000 });
+  t.after(() => ws.terminate());
+  await once(ws, "open");
+  ws.send(JSON.stringify({ id: 1, method: "initialize", params: { clientInfo: { name: "codex-tui" } } }));
+  await once(ws, "message");
+  const closed = once(ws, "close");
+  assert.ok([200, 202].includes((await api("POST", `/runs/${id}/stop`, {})).status), "the stop taken");
+  const [code, reason] = await closed;
+  assert.deepEqual([code, String(reason)], [1000, "the run ended"]);
+});
+
+test("the front counts a client once it says something: a readiness probe that opens and closes leaves a run with no input its first client's wait, not the grace", async (t) => {
+  const { front } = await echoFront(t, { graceMs: 200, firstMs: 3_000 });
+  const probe = await dialFront(t, front, front.token);
+  probe.ws.close();
+  await once(probe.ws, "close");
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.equal(front.held(), true, "past the grace, still within the first client's wait");
+  // The TUI, late: it attaches and is answered.
+  const { ws } = await dialFront(t, front, front.token);
+  ws.send(JSON.stringify({ id: 1, method: "model/list", params: {} }));
+  const [reply] = await once(ws, "message");
+  assert.equal(JSON.parse(String(reply)).id, 1);
+  ws.close();
+  await once(ws, "close");
+  await until(() => front.held() === false, "the grace past the client that spoke", 2_000);
+});
+
 test("a run started with no input whose TUI never comes stops once its first wait lapses (idle, waiting on a message), with no turn; a message starts it then", { timeout: 180_000 }, async (t) => {
   const { api, gw } = await codexServe(t, {}, { attachFirstMs: 1_500 });
   const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });

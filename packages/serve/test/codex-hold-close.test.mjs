@@ -148,3 +148,56 @@ test("a turn cut at its output limit while a client is attached goes on at once,
   assert.deepEqual(events.slice(0, 2), ["send Job", "send continue"], `the continuation before any hold: ${JSON.stringify(events)}`);
   assert.ok(events.includes("look"), "held once the turn was done");
 });
+
+/** A loop whose session says what `answers` give, turn by turn, with a client attached that holds for `looks` looks. */
+async function correctiveRun(t, answers, more = {}) {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const events = [];
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      let sent = 0;
+      return {
+        state: "new",
+        async send() {
+          events.push("send");
+          const said = answers[Math.min(sent++, answers.length - 1)];
+          if (said) io.onEvent({ type: "text", delta: said });
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  let looks = 0;
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    attached: { held: () => (events.push("look"), ++looks <= 2), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+    ...more,
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  await loop.start(claim);
+  return events;
+}
+
+test("a turn that says nothing while a client is attached is asked to go on at once, with no client message: the run holds only after", { timeout: 30_000 }, async (t) => {
+  const events = await correctiveRun(t, ["", "The answer."]);
+  assert.deepEqual(events.slice(0, 2), ["send", "send"], `the continue before any hold: ${JSON.stringify(events)}`);
+  assert.ok(events.includes("look"));
+});
+
+test("an answer that misses its output schema while a client is attached is asked again at once, with no client message: the run holds only after", { timeout: 30_000 }, async (t) => {
+  const events = await correctiveRun(t, ["Not json at all.", '```json\n{"ok": true}\n```'], { outputSchema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } } });
+  assert.deepEqual(events.slice(0, 2), ["send", "send"], `the schema's retry before any hold: ${JSON.stringify(events)}`);
+  assert.ok(events.includes("look"));
+});

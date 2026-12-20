@@ -30,6 +30,7 @@ import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thi
 import { putAgentAttach } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { ATTACH_FIRST_MS, type AttachableSession, attachable, attachMessage, handedAttachFd, type RunFront, startRunFront } from "./codex-run-front.js";
+import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
 import { stepMarks, stepNow } from "../step-marks.js";
@@ -971,7 +972,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     return async () => {
       front = undefined;
       await (sealKey ? deps.store.agentAttaches.drop(claim, CODEX_CLI) : heldOrThrow("a Codex session's hand-over").codexAttachDrop()).catch(() => undefined);
-      await opened.close();
+      // A person's stop or cancel ends the run: its clients are told so (RUN_ENDED), and leave. Any other close (a pass
+      // again, the runner's shutdown, a lost claim) leaves the run to go on: they are told the session stopped, and may
+      // attach again.
+      const reason = run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined) : undefined;
+      await opened.close(reason?.kind === "command" ? RUN_ENDED : SESSION_GONE);
     };
   };
   const adapter: typeof built = {

@@ -57,6 +57,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
   let status = "queued";
+  let pending;
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -77,7 +78,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.reads <= startingReads) return res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "unavailable", message: "AgentRun is starting: its store is opening. Send the request again in 2 s.", retryable: true } }));
     // A run that answered and ended before its session came up (`finished`, its read).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && finished) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(finished));
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status }));
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, ...(pending ? { pending } : {}) }));
     seen.other.push(`${req.method} ${req.url}`);
     res.writeHead(404).end();
   });
@@ -113,7 +114,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => (held.forEach((res) => res.destroy()), server.close()));
-  return { seen, base: `http://127.0.0.1:${server.address().port}/v2`, end: () => void (status = "cancelled") };
+  return { seen, base: `http://127.0.0.1:${server.address().port}/v2`, end: () => void (status = "cancelled"), stop: () => void ((status = "input_required"), (pending = { kind: "stopped" })) };
 }
 
 test("agentrun codex --agent: a regular run started (no pane, no input), the TUI attached through the server's attach route on the CLI's token", { timeout: 60_000 }, async (t) => {
@@ -368,6 +369,21 @@ test("the run's end while the TUI is attached closes the TUI, which would only t
   const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { timeout: 30_000 });
   assert.equal(out.code, 0, out.err);
   assert.match(out.err, /run run-7 ended \(cancelled\)/);
+  assert.deepEqual(seen.other, []);
+});
+
+test("a person's stop of the run (it waits on a message, stopped) ends the attached CLI cleanly: the TUI closed, no reconnect, said as stopped", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-stopped");
+  const { seen, base, stop } = await standIn(t, { readyAfter: 0 });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\nsetTimeout(() => process.exit(9), 12_000);\nprocess.on('SIGTERM', () => process.exit(143));\n");
+  chmodSync(codex, 0o755);
+  setTimeout(stop, 1_000);
+  const started = Date.now();
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { timeout: 30_000 });
+  assert.equal(out.code, 0, out.err);
+  assert.ok(Date.now() - started < 10_000, "ended at the read that found it stopped, not by the TUI's own exit");
+  assert.match(out.err, /agentrun codex: run run-7 ended \(stopped\): its Codex session with it\n/);
   assert.deepEqual(seen.other, []);
 });
 

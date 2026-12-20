@@ -3648,22 +3648,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
               if (cutBy || deps.signal.aborted) return await interrupted(cutBy?.kind ?? "its claim's signal aborted");
             }
-            // Clients attached to the session: the run holds for their next message before it ends. A stop meanwhile ends it
-            // stopped, as above. Not a turn cut at its output limit that goes on (below): its client waits on that
-            // continuation, so the run holds once the turn is truly done.
-            const goesOn = limitCut !== undefined && nextContinuation(settledEntries) !== undefined;
-            if (!cut && !goesOn && afterTurn.length === 0 && steeredIn.length === 0 && specNow?.attached) {
-              await holdForClients(harness.closed);
-              const cutBy = loopStop.snapshot.reason as StopReason | undefined;
-              const afterHeld = afterHold({ stop: cutBy, aborted: deps.signal.aborted, closed: heldClosed, fault: fault !== undefined });
-              if (afterHeld === "stopped" && cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
-              if (afterHeld === "interrupted") return await interrupted(cutBy?.kind ?? (deps.signal.aborted ? "its claim's signal aborted" : "the Session closed"));
-              // The session closed under the hold on a kernel fault: a pass again, as a turn's close on one goes (above).
-              if (afterHeld === "restart") {
-                await closeSession();
-                continue passes;
-              }
-            }
             // A message taken while the turn ran (afterTurn): the run's next turn, on the same session, before its end.
             const next = cut ? undefined : afterTurn.shift();
             if (next) {
@@ -3720,6 +3704,27 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (miss !== undefined && !(await wrapUp())) {
               turn = sendOutputRetry(miss);
               continue;
+            }
+            // Clients attached to the session: the run holds for their next message before it ends, once its turn is truly
+            // done: after any corrective turn above (a continuation past the output limit, a turn that said nothing, a
+            // missed output schema), so a client never waits on one. A stop meanwhile ends it stopped, as above; a message
+            // that came during the hold is the run's next turn.
+            if (!cut && afterTurn.length === 0 && steeredIn.length === 0 && specNow?.attached) {
+              await holdForClients(harness.closed);
+              const cutBy = loopStop.snapshot.reason as StopReason | undefined;
+              const afterHeld = afterHold({ stop: cutBy, aborted: deps.signal.aborted, closed: heldClosed, fault: fault !== undefined });
+              if (afterHeld === "stopped" && cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
+              if (afterHeld === "interrupted") return await interrupted(cutBy?.kind ?? (deps.signal.aborted ? "its claim's signal aborted" : "the Session closed"));
+              // The session closed under the hold on a kernel fault: a pass again, as a turn's close on one goes (above).
+              if (afterHeld === "restart") {
+                await closeSession();
+                continue passes;
+              }
+              const held = afterTurn.shift();
+              if (held) {
+                turn = sendAfterTurn(gate, held);
+                continue;
+              }
             }
             data = cut ? { state: "failed", summary: cut, cause: "limit", stop: CAP_CUT, ...(answerCut?.outputTokens !== undefined ? { outputTokens: answerCut.outputTokens } : {}) } : blankCut ? { state: "failed", summary: cutWords(blankCut), cause: "limit", stop: blankCut.by === "cap" ? CAP_CUT : OUTPUT_LIMIT, ...(blankCut.outputTokens !== undefined ? { outputTokens: blankCut.outputTokens } : {}) } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : silent ? { state: "failed", summary: NO_ANSWER_WORDS, cause: "no_answer" } : { state: "ended" };
           }

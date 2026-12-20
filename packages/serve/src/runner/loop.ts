@@ -251,8 +251,11 @@ export class Parked extends Error {
   }
 }
 export class Interrupted extends Error {
+  /** The stop's kind (StopReason["kind"]): "command" for a person's stop or cancel. */
+  readonly kind: string;
   constructor(reason: string) {
     super(`the loop stopped (${reason}): it writes nothing more`);
+    this.kind = reason;
   }
 }
 /** The kernel's own fault between a call and its result: the Session restarts, the call before its result. */

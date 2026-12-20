@@ -52,6 +52,10 @@ async function endedFirst({ cli, target, io, runId, status, flags }) {
   return 0;
 }
 
+/** How run `answer` (GET /runs/{id}) ended, or undefined while it goes on: an end's status, or "stopped" for a run a person
+ *  stopped (input_required, waiting on a message, its pending a stop's): its session is gone with it. */
+const endOf = (answer) => (ENDED.has(answer?.status) ? answer.status : answer?.status === "input_required" && answer?.pending?.kind === "stopped" ? "stopped" : undefined);
+
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
 
@@ -448,7 +452,8 @@ export const CODEX = {
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     const watch = setInterval(async () => {
       const read = await readRun();
-      if (read?.answer && ENDED.has(read.answer.status)) end(read.answer.status);
+      const over = endOf(read?.answer);
+      if (over) end(over);
     }, WATCH_MS);
     const { code, signal } = await new Promise((resolve) => {
       codex.once("error", (error) => (io.stderr.write(`agentrun codex: ${error.code === "ENOENT" ? "no codex to run (--codex PATH, or CODEX_BIN)" : error.message}\n`), resolve({ code: 1 })));
@@ -462,9 +467,9 @@ export const CODEX = {
     if (ended) {
       // Ended at the server's close: its status once the run reads ended, else the end alone. That read is for the words
       // only, given END_READ_MS: a server slow to answer (one restarting) never holds the shell.
-      const status = ended.status ?? (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer?.status;
+      const status = ended.status ?? endOf((await readRun(AbortSignal.timeout(END_READ_MS)))?.answer);
       if (capLine) io.stderr.write(`${capLine}\n`);
-      io.stderr.write(`agentrun codex: run ${runId} ended${ENDED.has(status) ? ` (${status})` : ""}: its Codex session with it\n`);
+      io.stderr.write(`agentrun codex: run ${runId} ended${status ? ` (${status})` : ""}: its Codex session with it\n`);
       return 0;
     }
     // A plain exit: the summary Codex printed under the cursor names this machine's socket and a command that dies with

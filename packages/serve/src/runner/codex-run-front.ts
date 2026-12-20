@@ -126,9 +126,10 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   function join(ws: WebSocket): void {
     clients.add(ws);
     heard.set(ws, Date.now());
-    joined = true;
     const alive = () => void heard.set(ws, Date.now());
-    ws.on("pong", alive).on("ping", alive).on("message", alive);
+    // A client has joined once it says something: a connection that opens and closes unheard (a CLI's readiness probe)
+    // leaves a run started with no input its first client's wait (firstMs), not the grace past a client.
+    ws.on("pong", alive).on("ping", alive).on("message", () => ((joined = true), alive()));
     /** The methods of this client's requests still unanswered, by id: an answer is screened by what it answers. */
     const asked = new Map<unknown, string>();
     // Never throws: a message its redactor fails on is dropped, never sent as it is. One the redactor cut so it is no
