@@ -489,6 +489,46 @@ test("an archived run, or a run of an archived agent, runs no !command, as it ta
   assert.deepEqual(records, []);
 });
 
+test("a cancelled run runs no !command, as it takes no message: refused before its end is written, nothing runs or is recorded", async (t) => {
+  const { openSqliteStore } = await import("../dist/store/index.js");
+  const root = await scratch(t);
+  const store = await openSqliteStore({ dataDir: root, role: "server" });
+  t.after(() => store.close());
+  await store.agents.create({ id: "coder", name: "Coder" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "codex" } });
+  await store.runs.create({ id: "run-1", agentId: "coder", revisionId: "rev-1" }, { body: { input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex" } });
+  const sealKey = Buffer.alloc(32, 5);
+  const offered = async () => {};
+  assert.equal(await attachCheck(store, sealKey, "run-1", "touch x", offered), "touch x");
+  // The cancel saved, the run's end not written yet: the front is still up.
+  await store.command("run-1", { kind: "cancel", body: {} });
+  await assert.rejects(attachCheck(store, sealKey, "run-1", "touch x", offered), /This run was cancelled/);
+  const ran = [];
+  const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => ({ release: () => {} }), run: async (command) => (ran.push(command), { exitCode: 0, output: "", timedOut: false }) };
+  const { send, got, records } = await front(t, { shell, check: (text) => attachCheck(store, sealKey, "run-1", text, offered) });
+  send("thread/shellCommand", { threadId: "th-1", command: "touch x" });
+  await until(() => got.some((m) => m.method === "turn/completed"), "the command's turn ends");
+  assert.match(commandTurn(got).completed.aggregatedOutput, /not run: This run was cancelled/);
+  assert.deepEqual(ran, []);
+  assert.deepEqual(records, []);
+});
+
+test("a check's refusal is redacted before its words are cut: a held value across the cut leaves no part of it, nor a part of its mark", async (t) => {
+  for (const at of [490, 495, 499]) {
+    const words = `agentrun: ${"w".repeat(at)}${SECRET} after`;
+    const ran = [];
+    const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => ({ release: () => {} }), run: async (command) => (ran.push(command), { exitCode: 0, output: "", timedOut: false }) };
+    const { send, got } = await front(t, { shell, check: async () => { throw new Error(words); } });
+    send("thread/shellCommand", { threadId: "th-1", command: "ls" });
+    await until(() => got.some((m) => m.method === "turn/completed"), "the command's turn ends");
+    const output = commandTurn(got).completed.aggregatedOutput;
+    assert.ok(!output.includes(SECRET.slice(0, 4)), `${at}: ${output.slice(-40)}`);
+    const said = output.replace(/^agentrun: the command was not run: /, "").trimEnd();
+    assert.ok(said === `${"w".repeat(at)}[redacted]` || said === "w".repeat(at), `${at}: ${said.slice(-30)}`);
+    assert.ok(said.length <= 500, `${at}: ${said.length}`);
+    assert.deepEqual(ran, []);
+  }
+});
+
 // The pinned Codex TUI on a served run whose claim has a sandbox computer (fixtures/streaming-sandbox.mjs: its commands
 // run for real in the run's folder), attached through the attach route by a relay of the test's own on a unix socket (as
 // the CLI's: a bearer put on the route's socket). No --cd: a remote TUI checks folder trust only with one. Needs tmux and

@@ -154,7 +154,23 @@ export function keptOutput(raw: string, cap: number, carry: number, redact: (tex
 
 /** A person's `!command` the run's cut changed (it named a value the run holds, or text that looks like one): not run. */
 export const ALTERED = "agentrun: the command was not run: it holds a value the run holds or looks like a secret, and is never run with that cut out";
-const wordsOf = (error: unknown): string => String((error as Error)?.message ?? error).replace(/^agentrun: /, "").slice(0, 500);
+/** The most of an error's words said in a command's output. */
+const WORDS_MAX = 500;
+const MARK = "[redacted]";
+/** An error's words as a command's output says them: cut by the run's redactor (`redact`) first, then to WORDS_MAX, never
+ *  inside a cut's mark, so no held value across the cut is left in part. Never throws: words the redactor fails on are
+ *  withheld. */
+export function wordsOf(error: unknown, redact: (text: string) => string): string {
+  let words: string;
+  try {
+    words = redact(String((error as Error)?.message ?? error).replace(/^agentrun: /, ""));
+  } catch {
+    return "(its words were withheld)";
+  }
+  if (words.length <= WORDS_MAX) return words;
+  const mark = words.lastIndexOf(MARK, WORDS_MAX - 1);
+  return words.slice(0, mark >= 0 && mark + MARK.length > WORDS_MAX ? mark : WORDS_MAX);
+}
 /** What a client is told in place of an answer the run's redactor withheld so much of that it was no longer JSON. */
 export const WITHHELD_ANSWER = "agentrun: the answer was withheld: it carried a value the run holds";
 /** The most requests one client may have unanswered at once: each holds its screen's entry (screenOut) until answered. */
@@ -352,7 +368,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
           : !shell
           ? { refused: NO_COMPUTER }
           : opts.door.check
-            ? await opts.door.check(command, caller).then((text) => ({ text }), (error: unknown) => ({ refused: `agentrun: the command was not run: ${wordsOf(error)}` }))
+            ? await opts.door.check(command, caller).then((text) => ({ text }), (error: unknown) => ({ refused: `agentrun: the command was not run: ${wordsOf(error, opts.redact)}` }))
             : { refused: "agentrun: the command was not run: this session checks no command" };
         // What the checks hand back is the text cut of what the run holds. Text that cut changed is never run: a placeholder
         // in it is live shell (a glob), and a cut that took punctuation with a long token can pair a quote anew. What is
@@ -371,7 +387,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
           output = done.timedOut ? `${done.output}${done.output.endsWith("\n") || !done.output ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : done.output;
         }
       } catch (error) {
-        output = stop.signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `agentrun: the command's result did not come back from the box (check what it did before running it again): ${wordsOf(error)}\n`;
+        output = stop.signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `agentrun: the command's result did not come back from the box (check what it did before running it again): ${wordsOf(error, opts.redact)}\n`;
         release?.();
       } finally {
         shells.delete(turnId);
@@ -725,20 +741,22 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
 
 /** A person's `!command` held to the checks a turn of theirs is (attachMessage) before it runs (the runner's, with the
  *  store and its seal key): some text, no longer than a message, the person (`said`, with the server's proof for this
- *  run: provenCaller) proven, the run still there and neither it nor its agent archived (refuseArchived), its harness
- *  offered, and the message check's host asked about its
+ *  run: provenCaller) proven, the run still there, neither it nor its agent archived (refuseArchived), not cancelled
+ *  (refuseCancelled), its harness offered, and the message check's host asked about its
  *  text as an attach turn's is (message-check.ts). Resolves with the text to run and record: the text cut once of what
  *  the run holds, the text the host read, never cut afresh after. Refused, unanswered, or naming a person the server did
  *  not name, it rejects in words, and the command never runs. Nothing is written: the command is no message. */
 export async function attachCheck(store: Store, sealKey: Buffer, runId: string, text: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string): Promise<string> {
-  const [{ MAX_MESSAGE }, { refuseArchived }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { messageCheckOf, refuseUnlessAllowed }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js")]);
+  const [{ MAX_MESSAGE }, { refuseArchived, refuseCancelled }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { messageCheckOf, refuseUnlessAllowed }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js")]);
   if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a command needs some text");
   if (text.length > MAX_MESSAGE) throw new Error(`agentrun: a command is at most ${MAX_MESSAGE} characters`);
   const caller = provenCaller(sealKey, runId, said);
   const moment = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
   if (!moment) throw new Error("agentrun: the run is gone");
-  // An archived run, or one of an archived agent, takes no message, and so runs no command (as message() refuses it).
+  // An archived run, one of an archived agent, or a cancelled one takes no message, and so runs no command (as message()
+  // refuses it).
   await refuseArchived(store, moment);
+  refuseCancelled(moment);
   const guards = runnerMessageGuards(store, sealKey, refuseHarness);
   await guards.refuseHarness(moment.harness ?? DEFAULT_HARNESS);
   const checked = await guards.cutHeld(runId, text);

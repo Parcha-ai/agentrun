@@ -3,7 +3,7 @@ packages: @parcha/agentrun-serve, @parcha/agentrun-harness-codex
 kind: feature
 ---
 A person's `!command` in a Codex TUI attached to a regular Codex-harness run (`agentrun codex`) now runs in the run's computer, as the model's bash would. Before, the TUI exited on one, with "thread/shellCommand failed in TUI". The run's front answers it the way a pane's front does:
-- Only a run with a computer and the `bash` tool granted takes one. An archived run, or a run of an archived agent, takes none, as it takes no message.
+- Only a run with a computer and the `bash` tool granted takes one. An archived run, a run of an archived agent, or a cancelled run takes none, as it takes no message.
 - It first applies the checks a turn of that person's gets. With the message check on (`AGENTRUN_MESSAGE_CHECK=1`), the launch hook's host is asked about the command's text as it is about an attach turn's. The check is made as the person the server named at the attach, taken only with the server's proof for the run. A refused or unanswered command, or one naming a person the server did not name, never runs and is not recorded.
 - A command the run's cut changes (one naming a value the run holds, or text that looks like a secret) is never run. A placeholder in it would be live shell. The cut text alone is what is checked and shown.
 - It then goes through the run's own gate as a model bash call does, asked as `bash` with its command. The gate applies the bash grant, the settings' deny and ask, the bash policy's command check, the tool quotas (it counts against them for the claim) and the operator's check. Only a plain allow runs it; a deny or an ask says why in its output.

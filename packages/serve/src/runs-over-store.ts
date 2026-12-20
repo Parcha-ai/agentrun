@@ -131,6 +131,11 @@ function finished(moment: RunMoment): ApiError {
   });
 }
 
+/** A cancelled run takes no message (nor a person's `!command`: attachCheck), whether or not its end is written yet. */
+export function refuseCancelled(moment: RunMoment): void {
+  if (moment.cancelled) throw finished(moment);
+}
+
 /** A new message id, as runs.ts minted one for a message with no caller id. */
 const newMessageId = (): string => `m${Date.now().toString(36)}${randomBytes(4).toString("hex")}`;
 
@@ -318,8 +323,7 @@ export async function message(
   const heldModel = readLaunchBody(launchBody)?.hold?.refused;
   if (heldModel) throw heldRefused(heldModel);
   await refuseArchived(store, moment);
-  // A cancelled run takes no message, whether or not its end is written yet.
-  if (moment.cancelled) throw finished(moment);
+  refuseCancelled(moment);
   // A message that may not answer a person (a trigger's) is refused while the run waits on one, before anything else, as the
   // old door refused it (WAITING): it never declines a parked approval, nor answers a question or a cap's pause.
   if (answers === false && moment.waitsOnPerson) throw waitingRefusal();
