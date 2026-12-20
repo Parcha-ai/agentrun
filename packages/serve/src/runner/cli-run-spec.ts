@@ -18,7 +18,8 @@ import { runToolCheck, servedCheckOf, toolCheckOf } from "../learning-judge.js";
 import { constants } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, type FileHandle, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
-import { stopRunWith } from "../paid-calls.js";
+import { bookedIn, stopRunWith } from "../paid-calls.js";
+import { widestForm } from "../held-form.js";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
@@ -30,7 +31,7 @@ import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { putAgentAttach } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
-import { ATTACH_FIRST_MS, type AttachableSession, attachable, attachCheck, attachMessage, handedAttachFd, type RunFront, type RunShell, startRunFront } from "./codex-run-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachable, attachCheck, attachMessage, handedAttachFd, keptOutput, type RunFront, type RunShell, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
@@ -959,7 +960,13 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as
       // the model's bash call goes: asked as `bash` with its command, counted with the journal's calls of it.
       ...(tools.shell === "computer" && granted.includes("bash")
-        ? { shell: computerShell(tools.hands, tools.cwd, async (command) => gateWords(await gate({ callId: `user-shell-${randomUUID()}`, tool: "bash" as never, args: { command } }, { ran: async (tool) => toolCalls(await agentEntriesOf(deps.journal(claim), context), tool) }))) }
+        ? {
+            shell: computerShell(tools.hands, tools.cwd, async (command) => {
+              const callId = `user-shell-${randomUUID()}`;
+              const refused = gateWords(await gate({ callId, tool: "bash" as never, args: { command } }, { ran: async (tool) => toolCalls(await agentEntriesOf(deps.journal(claim), context), tool) }));
+              return refused !== undefined ? { refused } : { release: () => gate.release(callId) };
+            }, redact, () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])]),
+          }
         : {}),
       listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
       redact,
@@ -1414,24 +1421,31 @@ function gateWords(answer: unknown): string | undefined {
 const SHELL_OUTPUT_MAX = 1 << 20;
 
 /** The run's shell in its computer, for a person's `!command` (codex-run-front.ts RunShell): the run's own exec (`hands`,
- *  in the run's folder there, with the environment the model's commands get), its time cut at what one exec may run. */
-function computerShell(hands: Hands, cwd: string, admit: (command: string) => Promise<string | undefined>): RunShell {
+ *  in the run's folder there, with the environment the model's commands get), its time cut at what one exec may run. Each
+ *  command runs inside a call's booking, as the model's tool calls do (paid-calls.ts bookedIn), so a run's sandbox not
+ *  made yet is made by it as by the model's first call. Its output is cut by the run's redactor (`redact`, the values
+ *  `held` holds) before it is kept to SHELL_OUTPUT_MAX (keptOutput). */
+export function computerShell(hands: Hands, cwd: string, admit: RunShell["admit"], redact: (text: string) => string, held: () => readonly string[]): RunShell {
   return {
     cwd,
     maxMs: hands.maxExecS * 1000,
     admit,
     run: async (command, { timeoutMs, signal }) => {
-      let output = "";
-      let dropped = 0;
-      const ran = await hands.exec(command, {
+      const carry = widestForm(held());
+      let raw = "";
+      let more = 0;
+      const ran = await bookedIn({ call: `user-shell-${randomUUID()}` }, () => hands.exec(command, {
         timeoutS: Math.max(1, Math.min(Math.ceil(timeoutMs / 1000), hands.maxExecS)),
         onOutput: ({ data }) => {
-          const room = SHELL_OUTPUT_MAX - output.length;
-          output += data.slice(0, Math.max(room, 0));
-          dropped += Math.max(data.length - Math.max(room, 0), 0);
+          // Read to the cap and one held value's widest form past it: whatever begins before the cut is cut whole.
+          const room = SHELL_OUTPUT_MAX + carry - raw.length;
+          raw += data.slice(0, Math.max(room, 0));
+          more += Math.max(data.length - Math.max(room, 0), 0);
         },
-      }, signal);
-      if (dropped) output += `${output.endsWith("\n") ? "" : "\n"}[${dropped} more characters of output not kept]\n`;
+      }, signal));
+      const kept = keptOutput(raw, SHELL_OUTPUT_MAX, carry, redact);
+      const dropped = more + Math.max(raw.length - SHELL_OUTPUT_MAX, 0);
+      const output = kept.cut ? `${kept.text}${kept.text.endsWith("\n") ? "" : "\n"}[${dropped} more characters of output not kept]\n` : kept.text;
       return { exitCode: exitCodeOf(ran) ?? null, output, timedOut: ran.timedOut };
     },
   };

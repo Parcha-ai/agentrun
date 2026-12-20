@@ -87,7 +87,7 @@ const commandTurn = (got) => {
 
 test("a person's !command runs in the run's computer, is told the client as Codex tells one, and its record goes into the thread", async (t) => {
   const ran = [];
-  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => undefined, run: async (command, options) => (ran.push({ command, timeoutMs: options.timeoutMs }), { exitCode: 0, output: "bang-out\n", timedOut: false }) };
+  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => ({ release: () => {} }), run: async (command, options) => (ran.push({ command, timeoutMs: options.timeoutMs }), { exitCode: 0, output: "bang-out\n", timedOut: false }) };
   const { got, send, records, reached } = await front(t, { shell, check: async (text) => text });
   const id = send("thread/shellCommand", { threadId: "th-1", command: "echo bang-out" });
   await until(() => got.some((m) => m.method === "turn/completed"), "the command's turn ends");
@@ -104,7 +104,7 @@ test("a person's !command runs in the run's computer, is told the client as Code
 });
 
 test("a held value the command prints is cut on the client's screen and in the thread's record", async (t) => {
-  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => undefined, run: async () => ({ exitCode: 0, output: `token ${SECRET}\n`, timedOut: false }) };
+  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 0, output: `token ${SECRET}\n`, timedOut: false }) };
   const { got, send, records } = await front(t, { shell, check: async (text) => text });
   send("thread/shellCommand", { threadId: "th-1", command: `echo token ${SECRET}` });
   await until(() => records.length === 1, "the record");
@@ -173,7 +173,7 @@ test("a command the run's cut changed is never run: refused in words, shown only
   // A check that hands back other text than it was given, as attachCheck hands back the text cut of what the run holds:
   // a placeholder in it would be live shell, so it is not run, and the client's raw words are never shown at its end.
   const ran = [];
-  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => undefined, run: async (command) => (ran.push(command), { exitCode: 0, output: "ok\n", timedOut: false }) };
+  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => ({ release: () => {} }), run: async (command) => (ran.push(command), { exitCode: 0, output: "ok\n", timedOut: false }) };
   const { got, send, records } = await front(t, { shell, check: async (text) => text.replace("the-raw-words", "[redacted]") });
   send("thread/shellCommand", { threadId: "th-1", command: "rm -fv the-raw-words" });
   await until(() => got.some((m) => m.method === "turn/completed"), "the refused command's turn");
@@ -192,7 +192,7 @@ test("the run's gate decides each command after its checks: a deny, an ask or an
   for (const [answer, said] of [[undefined, null], ["agentrun: the command was not run: bash is denied here", /bash is denied here/], ["agentrun: the command was not run: this run's bash asks for approval first", /asks for approval/]]) {
     const ran = [];
     const admitted = [];
-    const shell = { cwd: "/workspace", maxMs: 600_000, admit: async (command) => (admitted.push(command), answer), run: async (command) => (ran.push(command), { exitCode: 0, output: "ok\n", timedOut: false }) };
+    const shell = { cwd: "/workspace", maxMs: 600_000, admit: async (command) => (admitted.push(command), answer === undefined ? { release: () => {} } : { refused: answer }), run: async (command) => (ran.push(command), { exitCode: 0, output: "ok\n", timedOut: false }) };
     const { got, send } = await front(t, { shell, check: async (text) => text });
     send("thread/shellCommand", { threadId: "th-1", command: "touch gated" });
     await until(() => got.some((m) => m.method === "turn/completed"), "the turn");
@@ -203,7 +203,7 @@ test("the run's gate decides each command after its checks: a deny, an ask or an
   }
   // No check on the door: fail closed.
   const ran = [];
-  const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => undefined, run: async (command) => (ran.push(command), { exitCode: 0, output: "", timedOut: false }) };
+  const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => ({ release: () => {} }), run: async (command) => (ran.push(command), { exitCode: 0, output: "", timedOut: false }) };
   const { got, send } = await front(t, { shell });
   send("thread/shellCommand", { threadId: "th-1", command: "touch unchecked" });
   await until(() => got.some((m) => m.method === "turn/completed"), "the turn");
@@ -213,7 +213,7 @@ test("the run's gate decides each command after its checks: a deny, an ask or an
 
 test("a command with no id, a null or an object id never runs; only a time and a signal reach the shell; the time is cut at the computer's bound and said so", async (t) => {
   const ran = [];
-  const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => undefined, run: async (command, options) => (ran.push({ command, options }), { exitCode: command === "slow" ? null : 0, output: "", timedOut: command === "slow" }) };
+  const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => ({ release: () => {} }), run: async (command, options) => (ran.push({ command, options }), { exitCode: command === "slow" ? null : 0, output: "", timedOut: command === "slow" }) };
   const { got, ws, send } = await front(t, { shell, check: async (text) => text });
   ws.send(JSON.stringify({ id: null, method: "thread/shellCommand", params: { threadId: "th", command: "a" } }));
   ws.send(JSON.stringify({ id: { o: 1 }, method: "thread/shellCommand", params: { threadId: "th", command: "b" } }));
@@ -221,8 +221,12 @@ test("a command with no id, a null or an object id never runs; only a time and a
   await until(() => got.filter((m) => m.error?.code === -32600).length === 2, "two refusals");
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(ran.length, 0);
-  for (const timeoutMs of [1e12, Infinity, -5, 0, "9999999", null, 1_000]) send("thread/shellCommand", { threadId: "th", command: `t ${timeoutMs}`, timeoutMs, cwd: "/etc", env: { X: "1" }, sandboxPolicy: { type: "dangerFullAccess" } });
-  await until(() => ran.length === 7, "seven ran");
+  // One at a time (a client runs at most four at once).
+  for (const timeoutMs of [1e12, Infinity, -5, 0, "9999999", null, 1_000]) {
+    const before = ran.length;
+    send("thread/shellCommand", { threadId: "th", command: `t ${timeoutMs}`, timeoutMs, cwd: "/etc", env: { X: "1" }, sandboxPolicy: { type: "dangerFullAccess" } });
+    await until(() => ran.length === before + 1, `t ${timeoutMs} ran`);
+  }
   for (const { command, options } of ran) {
     assert.deepEqual(Object.keys(options).sort(), ["signal", "timeoutMs"], "only a time and a signal reach the shell");
     assert.ok(options.timeoutMs > 0 && options.timeoutMs <= 600_000, `${command}: ${options.timeoutMs}`);
@@ -233,6 +237,91 @@ test("a command with no id, a null or an object id never runs; only a time and a
   send("thread/shellCommand", { threadId: "th", command: "slow" });
   await until(() => got.some((m) => m.method === "turn/completed"), "the slow command's turn");
   assert.match(commandTurn(got).completed.aggregatedOutput, /\[timed out after 600 s\]/, "the timeout said is the one that cut it");
+});
+
+test("a command's exec runs inside a call's booking, as the model's tool calls do, so a run's sandbox not made yet is made by the first !command", async () => {
+  const { computerShell } = await import("../dist/runner/cli-run-spec.js");
+  const { inToolCall } = await import("../dist/paid-calls.js");
+  const { NO_COMPUTER_YET } = await import("../dist/workspace/computer-for-claim.js");
+  // A lazy sandbox's hands: made only inside a tool call, as computer-for-claim.ts makes the first one.
+  const seen = [];
+  const hands = {
+    maxExecS: 600,
+    exec: async (command, options) => {
+      seen.push(inToolCall());
+      if (!inToolCall()) throw new Error(NO_COMPUTER_YET);
+      options.onOutput?.({ stream: "stdout", data: "made\n" });
+      return { exitCode: 0, signal: null, timedOut: false };
+    },
+  };
+  const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), (text) => text, () => []);
+  const done = await shell.run("echo made", { timeoutMs: 5_000, signal: new AbortController().signal });
+  assert.deepEqual(seen, [true], "inside a call's booking");
+  assert.deepEqual(done, { exitCode: 0, output: "made\n", timedOut: false });
+});
+
+test("output is cut by the redactor before its cap and the record's cut: a held value across either cut leaves no part of it", async (t) => {
+  const { keptOutput, RECORD_CAP } = { ...(await import("../dist/runner/codex-run-front.js")), RECORD_CAP: 10_000 };
+  // At the 1 MiB cap: a held value that begins before the cut is read whole and cut whole, never its first characters.
+  for (const at of [-3, -10, -SECRET.length + 1, 0, 1]) {
+    const raw = `${"x".repeat(1_000 + at)}${SECRET}${"y".repeat(50)}`;
+    const kept = keptOutput(raw, 1_000, 64, redact);
+    assert.ok(!kept.text.includes(SECRET.slice(0, 5)), `${at}: ${kept.text.slice(-30)}`);
+    assert.equal(kept.cut, true);
+  }
+  // At the record's cut (10,000 characters of output for the model): redacted first.
+  const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 0, output: `${"x".repeat(RECORD_CAP - 4)}${SECRET}tail\n`, timedOut: false }) };
+  const { send, records } = await front(t, { shell, check: async (text) => text });
+  send("thread/shellCommand", { threadId: "th-1", command: "cat big" });
+  await until(() => records.length === 1, "the record");
+  assert.ok(!records[0].includes(SECRET.slice(0, 4)), records[0].slice(RECORD_CAP - 20, RECORD_CAP + 40));
+});
+
+test("an admitted command whose exec fails or is stopped gives its quota slot back; one that ran to its end keeps it", async (t) => {
+  const released = [];
+  const shell = {
+    cwd: "/workspace",
+    maxMs: 600_000,
+    admit: async (command) => ({ release: () => released.push(command) }),
+    run: (command, { signal }) => new Promise((resolve, reject) => {
+      if (command === "fails") return reject(new Error("the box went"));
+      if (command === "ends") return resolve({ exitCode: 1, output: "no\n", timedOut: false });
+      signal.addEventListener("abort", () => reject(new Error("stopped")));
+    }),
+  };
+  const { got, send } = await front(t, { shell, check: async (text) => text });
+  for (const command of ["fails", "ends"]) {
+    got.length = 0;
+    send("thread/shellCommand", { threadId: "th-1", command });
+    await until(() => got.some((m) => m.method === "turn/completed"), `${command} ends`);
+  }
+  got.length = 0;
+  send("thread/shellCommand", { threadId: "th-1", command: "hangs" });
+  await until(() => got.some((m) => m.method === "turn/started"), "the hanging one's turn");
+  send("turn/interrupt", { threadId: "th-1", turnId: commandTurn(got).turnId });
+  await until(() => got.some((m) => m.method === "turn/completed"), "the hanging one stopped");
+  assert.deepEqual(released, ["fails", "hangs"]);
+});
+
+test("a client runs at most four !commands at once: the fifth is refused in words and runs nothing, and one more runs once one ends", async (t) => {
+  const { USER_SHELLS_MAX } = await import("../dist/runner/codex-run-front.js");
+  assert.equal(USER_SHELLS_MAX, 4);
+  const ran = [];
+  const ends = [];
+  const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => ({ release: () => {} }), run: (command) => new Promise((resolve) => (ran.push(command), ends.push(() => resolve({ exitCode: 0, output: "", timedOut: false })))) };
+  const { got, send } = await front(t, { shell, check: async (text) => text });
+  for (let i = 1; i <= 4; i++) send("thread/shellCommand", { threadId: "th-1", command: `long ${i}` });
+  await until(() => ran.length === 4, "four running");
+  send("thread/shellCommand", { threadId: "th-1", command: "fifth" });
+  await until(() => got.some((m) => m.method === "item/completed" && m.params.item.commandActions[0].command === "fifth"), "the fifth refused");
+  const fifth = got.find((m) => m.method === "item/completed" && m.params.item.commandActions[0].command === "fifth").params.item;
+  assert.match(fifth.aggregatedOutput, /at most 4 ! commands run at once/);
+  assert.equal(ran.includes("fifth"), false);
+  ends.shift()();
+  await until(() => got.filter((m) => m.method === "turn/completed").length >= 2, "one ended");
+  send("thread/shellCommand", { threadId: "th-1", command: "after" });
+  await until(() => ran.includes("after"), "one more runs once one ended");
+  for (const end of ends) end();
 });
 
 test("a !command whose person's proof does not hold for the run is not run and not recorded; one whose proof holds runs as theirs", async (t) => {
@@ -252,7 +341,7 @@ test("a !command whose person's proof does not hold for the run is not run and n
     door: { submit: async () => {}, interrupt: async () => {}, check: (text, said) => attachCheck(store, sealKey, "run-1", text, async () => {}, said) },
     listen: { bind: "127.0.0.1" },
     redact,
-    shell: { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => undefined, run: async (command) => (ran.push(command), { exitCode: 0, output: "ok\n", timedOut: false }) },
+    shell: { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => ({ release: () => {} }), run: async (command) => (ran.push(command), { exitCode: 0, output: "ok\n", timedOut: false }) },
   });
   t.after(() => opened.close());
   const caller = "token:t1/user:alice";
@@ -283,7 +372,7 @@ test("while the run's turn works a command runs beside it, as a pane's did; a st
   const shell = {
     cwd: "/workspace",
     maxMs: 30 * 60_000,
-    admit: async () => undefined,
+    admit: async () => ({ release: () => {} }),
     run: (command, { signal }) => new Promise((resolve, reject) => {
       if (command === "echo now") return resolve({ exitCode: 0, output: "now\n", timedOut: false });
       release = () => resolve({ exitCode: 0, output: "late\n", timedOut: false });

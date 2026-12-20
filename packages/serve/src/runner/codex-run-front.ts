@@ -59,9 +59,10 @@ export interface RunShell {
   /** The longest one command runs there (one exec's bound): a command's time is cut at it, and its timeout says so. */
   readonly maxMs: number;
   /** The run's own gate asked about `command` as the model's bash call is (its grant, its settings' deny and ask, its
-   *  bash policy's command check, its tool quotas, the operator's check, its computer turned off): undefined on a plain
-   *  allow, else why it does not run. */
-  admit(command: string): Promise<string | undefined>;
+   *  bash policy's command check, its tool quotas, the operator's check, its computer turned off): on a plain allow, the
+   *  give-back of the quota slots it took (`release`, for a command whose exec fails or is stopped); else why it does not
+   *  run (`refused`). */
+  admit(command: string): Promise<{ readonly refused: string } | { readonly release: () => void }>;
   run(command: string, options: { readonly timeoutMs: number; readonly signal: AbortSignal }): Promise<{ readonly exitCode: number | null; readonly output: string; readonly timedOut: boolean }>;
 }
 
@@ -126,6 +127,24 @@ export const ATTACH_SEND_MAX = 8 << 20;
 /** A person's `!command` on a run with no shell for it (no computer, or bash not granted): said as its output, and nothing
  *  runs. */
 export const NO_COMPUTER = "agentrun: this run has no computer with bash granted, so a ! command has nowhere to run: give its agent a computer (a sandbox) and the bash tool";
+/** The most `!command`s one client runs at once: one past it is refused in words until one ends. */
+export const USER_SHELLS_MAX = 4;
+
+/** `raw`, a command's output, as kept: cut by the run's redactor (`redact`) before it is cut at `cap` characters, never
+ *  after, so no value the redactor holds is left in part at the cut. Only the first `cap` plus `carry` characters are
+ *  read (`carry`: at least the widest form of a held value, so one that begins before the cut is read whole and cut
+ *  whole); what came from past the cut is dropped. `cut`: whether anything was dropped. */
+export function keptOutput(raw: string, cap: number, carry: number, redact: (text: string) => string): { readonly text: string; readonly cut: boolean } {
+  if (raw.length <= cap) return { text: redact(raw), cut: false };
+  const head = redact(raw.slice(0, cap + carry));
+  // What follows the cut came through the redactor as it was (nothing held begins before the cut and ends in it unread):
+  // its longest run the redacted head still ends with is dropped, a held value's first characters among them.
+  const tail = raw.slice(cap, cap + carry);
+  let kept = tail.length;
+  while (kept > 0 && !head.endsWith(tail.slice(tail.length - kept))) kept--;
+  return { text: head.slice(0, head.length - kept), cut: true };
+}
+
 /** A person's `!command` the run's cut changed (it named a value the run holds, or text that looks like one): not run. */
 export const ALTERED = "agentrun: the command was not run: it holds a value the run holds or looks like a secret, and is never run with that cut out";
 /** The folder a person's command is shown in when the run has no computer to name one. */
@@ -180,6 +199,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // A client has joined once it says something: a connection that opens and closes unheard (a CLI's readiness probe)
     // leaves a run started with no input its first client's wait (firstMs), not the grace past a client.
     ws.on("pong", alive).on("ping", alive).on("message", () => ((joined = true), alive()));
+    /** This client's `!command`s running (by the turn the front made for each): at most USER_SHELLS_MAX at once. */
+    const active = new Set<string>();
     /** The methods of this client's requests still unanswered, by id: an answer is screened by what it answers. */
     const asked = new Map<unknown, string>();
     /** The folder each of its config/read requests still unanswered asks about (trustedFolder), by id. */
@@ -243,14 +264,18 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         // An id still unanswered is never asked again: its answer is screened by what it asked (screenOut), and a second
         // request under it would have the first's answer screened as the second's.
         if (request && asked.has(id)) return void refuse(id, "a request under this id is still unanswered; ids may not repeat while one is");
-        // A person's `!command` is the front's own (userShell), and so is a stop of the turn the front made for one.
-        if (request && method === "thread/shellCommand") return void userShell(id, (message as RpcMessage).params);
+        // A person's `!command` is the front's own (userShell), and so is a stop of the turn the front made for one. Its
+        // commands running count against the client's unanswered requests too (ATTACH_ASKED_MAX).
+        if (request && method === "thread/shellCommand") {
+          if (asked.size + active.size >= ATTACH_ASKED_MAX) return void refuse(id, `at most ${ATTACH_ASKED_MAX} requests may be unanswered at once`);
+          return void userShell(id, (message as RpcMessage).params);
+        }
         const stopping = request && method === "turn/interrupt" ? shells.get(String(((message as RpcMessage).params as { turnId?: unknown } | undefined)?.turnId)) : undefined;
         if (stopping) return void (stopping.abort(), toClient({ id, result: {} }));
         // The session's account, servers and skills are the run's, not the client's: answered here, from nothing of its own.
         const own = request ? FRONT_ANSWERS.get(method as string) : undefined;
         if (own) return void toClient({ id, ...own() });
-        if (request && asked.size >= ATTACH_ASKED_MAX) return void refuse(id, `at most ${ATTACH_ASKED_MAX} requests may be unanswered at once`);
+        if (request && asked.size + active.size >= ATTACH_ASKED_MAX) return void refuse(id, `at most ${ATTACH_ASKED_MAX} requests may be unanswered at once`);
         if (request) (asked.set(id, method as string), (took = true));
         const folder = method === "config/read" ? trustedFolder((message as RpcMessage).params) : undefined;
         if (request && folder !== undefined) folders.set(id, folder);
@@ -277,6 +302,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       const { shell } = opts;
       const turnId = randomUUID();
       const itemId = randomUUID();
+      // One past the client's bound is answered, runs nothing, and says so: its item ends at once.
+      const over = active.size >= USER_SHELLS_MAX;
+      if (!over) active.add(turnId);
       const startedAt = Date.now();
       const item = { type: "commandExecution", id: itemId, pluginId: null, scriptPath: null, command: `/bin/bash -lc ${quoted(command)}`, cwd: shell?.cwd ?? RUN_CWD, processId: null, source: "userShell", commandActions: [{ type: "unknown", command }] };
       const turn = (status: string, completedAt: number | null) => ({ id: turnId, rootTurnId: turnId, items: [], itemsView: "notLoaded", status, error: null, startedAt: Math.floor(startedAt / 1000), completedAt: completedAt === null ? null : Math.floor(completedAt / 1000), durationMs: completedAt === null ? null : completedAt - startedAt });
@@ -290,12 +318,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       let exitCode: number | null | undefined;
       let output = "";
       let ran = false;
+      let release: (() => void) | undefined;
       // What runs and what the thread is told ran: the text the checks read (cut once, attachCheck), never the client's
       // words cut afresh.
       let toRun = command;
       try {
         // A door with no check runs nothing: the front fails closed.
-        const checked: { text: string } | { refused: string } = !shell
+        const checked: { text: string } | { refused: string } = over
+          ? { refused: `agentrun: the command was not run: at most ${USER_SHELLS_MAX} ! commands run at once; send it again once one ends` }
+          : !shell
           ? { refused: NO_COMPUTER }
           : opts.door.check
             ? await opts.door.check(command, caller).then((text) => ({ text }), (error: unknown) => ({ refused: `agentrun: the command was not run: ${wordsOf(error)}` }))
@@ -304,19 +335,24 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         // in it is live shell (a glob), and a cut that took punctuation with a long token can pair a quote anew. What is
         // shown is the cut text alone.
         if (!("refused" in checked) && checked.text !== command) toRun = checked.text;
-        const refused = "refused" in checked ? checked.refused : checked.text !== command ? ALTERED : shell ? await shell.admit(checked.text) : NO_COMPUTER;
-        if (refused !== undefined) output = `${refused}\n`;
+        const admitted = "refused" in checked ? checked : checked.text !== command ? { refused: ALTERED } : shell ? await shell.admit(checked.text) : { refused: NO_COMPUTER };
+        if ("refused" in admitted) output = `${admitted.refused}\n`;
         else if (shell && !("refused" in checked)) {
           toRun = checked.text;
           ran = true;
+          // A command whose exec fails or is stopped never ran to its end: the quota slot its admission took is given back.
+          release = admitted.release;
           const done = await shell.run(toRun, { timeoutMs, signal: stop.signal });
+          release = undefined;
           exitCode = done.exitCode;
           output = done.timedOut ? `${done.output}${done.output.endsWith("\n") || !done.output ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : done.output;
         }
       } catch (error) {
         output = stop.signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `agentrun: the command's result did not come back from the box (check what it did before running it again): ${wordsOf(error)}\n`;
+        release?.();
       } finally {
         shells.delete(turnId);
+        active.delete(turnId);
         usedAt = Date.now();
       }
       const completedAt = Date.now();
@@ -328,7 +364,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       toClient({ method: "turn/completed", params: { threadId, turn: turn(stop.signal.aborted ? "interrupted" : "completed", completedAt) }, emittedAtMs: Date.now() });
       // What ran is the model's to know at its next turn; a command that never ran is not.
       if (ran && opts.session.record) {
-        await opts.session.record(opts.redact(userShellRecord(toRun, exitCode, completedAt - startedAt, output))).catch((error: unknown) => opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`));
+        // Cut by the run's redactor before the record keeps its first RECORD_CHARS, so no held value is cut in two there.
+        await opts.session.record(opts.redact(userShellRecord(toRun, exitCode, completedAt - startedAt, opts.redact(output)))).catch((error: unknown) => opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`));
       }
       opts.log?.(ran ? `codex-run-front: a person's command ran in the computer (exit ${exitCode === undefined ? "unknown" : (exitCode ?? "signal")}, ${completedAt - startedAt} ms)` : "codex-run-front: a person's command was not run");
     }
