@@ -1,0 +1,236 @@
+// The attach point of a Claude Agent session: clients (a person's Claude Code TUI, through its host's socket) on the
+// session's conversation. Written for AgentRun.
+//
+// One run is one conversation, whatever the client. A client never reaches the CLI: the harness drives every turn, and
+// the hub only shows what the session holds and hands a client's turn to the host's door.
+// - On joining, a client is sent the conversation so far, read from the journal's transcript (the session's record of
+//   what the CLI wrote), as the Agent SDK's messages. No drive needs to run for that.
+// - Then each message a drive's CLI emits goes to every client: each turn's user message (whoever sent it), the model's
+//   blocks, tool results, and each turn's result. Never a stream event (a TUI draws a block only once it ends, as it
+//   does with a local loop) and never a system message (it names the runner's folders and config).
+// - A client's `user` event is the run's next message, through the host's door (the console's own way in), under the
+//   client's id. Its `interrupt` is the host's stop of the run's turn. Every other control request is refused in words.
+// The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
+// only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
+import { randomUUID } from 'node:crypto';
+import type { TranscriptLine } from './store.js';
+
+export type Frame = Record<string, unknown>;
+
+/** A client's end: the host sends each frame on (its WebSocket), redacted. A send that throws loses that frame for that
+ *  client alone. */
+export interface AttachClient {
+  send(frame: Frame): void;
+}
+
+/** The host's door for a client: the run's own ways in, the same a console's message and stop take. */
+export interface AttachDoor {
+  /** A client's turn: queue `text` as the run's next message under `id`. Resolves once queued; a rejection is the
+   *  client's answer (its `error`, and the host's error envelope as `envelope` when it has one). */
+  submit(text: string, id: string): Promise<void>;
+  /** A client's stop: the run's turn stopped, as a person's stop-turn does. */
+  interrupt(): Promise<void>;
+}
+
+/** A client joined: the host hands it each frame the client sent, and closes it when the client goes. */
+export interface Attached {
+  receive(frame: Frame): void;
+  close(): void;
+}
+
+/** What the harness tells the hub while it drives (ClaudeCodeHarnessOptions.attach). */
+export interface AttachTap {
+  /** A message of the drive's CLI, or a user message the drive sent it (`submission`: the id of the first submission it
+   *  carries). */
+  message(message: Frame, submission?: string): void;
+}
+
+/** A client id, kept as a turn's id and as its user message's id on the wire; else the hub makes one. */
+export const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** The most of the conversation a client is sent on joining, in bytes of its JSON: the latest messages whole, the rest
+ *  left out (`truncated`), so one frame stays well under what a host lets a client leave unread. */
+export const HISTORY_MAX = 4 << 20;
+/** The SDK message types a client is sent. */
+const SHOWN = new Set(['user', 'assistant', 'result']);
+
+export const NOT_OFFERED = 'agentrun: an attached client cannot ask that: the run decides it';
+export const TEXT_ONLY = 'agentrun: a turn of an attached session takes text only';
+
+/** The session's side of the hub: its transcript as the journal holds it, whether a turn runs, and the ids it holds. */
+export interface AttachSource {
+  /** The transcript's lines, and each user line's submission id where the session knows it (uuidFrom of the id). */
+  history(): Promise<{ lines: readonly TranscriptLine[]; submissionOf(uuid: string): string | undefined }>;
+  /** A turn is running now. */
+  open(): boolean;
+  /** The session already holds a submission with this id: a client's repeated id is replaced. */
+  used(id: string): boolean;
+  log?: (message: string, fields?: Record<string, unknown>) => void;
+}
+
+/** A user message's id on the wire: its submission's id when that is a client's (a UUID, as a TUI makes), so the TUI
+ *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own. */
+const wireId = (uuid: unknown, submission: string | undefined): unknown => (submission && UUID.test(submission) ? submission : uuid);
+
+/** A transcript line as the SDK's message, or undefined for a line no client is shown: only the main thread's user and
+ *  assistant lines (no sidechain, no meta line, no attachment, queue, cost or summary line). */
+export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) => string | undefined): Frame | undefined {
+  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; toolUseResult?: unknown };
+  if ((l.type !== 'user' && l.type !== 'assistant') || l.isSidechain === true || l.isMeta === true || !l.message || typeof l.uuid !== 'string') return undefined;
+  return {
+    type: l.type,
+    message: l.message,
+    uuid: l.type === 'user' ? wireId(l.uuid, submissionOf(l.uuid)) : l.uuid,
+    session_id: l.sessionId,
+    parent_tool_use_id: null,
+    ...(l.toolUseResult === undefined ? {} : { tool_use_result: l.toolUseResult }),
+  };
+}
+
+/** A drive's message as a client is sent it, or undefined. A result keeps its turn's facts but no cost: the CLI's own
+ *  estimate is not what the run is billed. */
+export function liveMessage(message: Frame, submission?: string): Frame | undefined {
+  if (typeof message.type !== 'string' || !SHOWN.has(message.type)) return undefined;
+  if (message.type === 'user') return { ...message, uuid: wireId(message.uuid, submission) };
+  if (message.type === 'result') {
+    const { total_cost_usd: _cost, modelUsage: _models, ...rest } = message;
+    return { ...rest, total_cost_usd: 0 };
+  }
+  return message;
+}
+
+/** A turn's text from a `user` event's content: a string, or text blocks alone (an image or a file names the client's
+ *  machine, not the run's). */
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content) || content.length === 0) throw new Error(TEXT_ONLY);
+  return content
+    .map((block) => {
+      const one = block as { type?: unknown; text?: unknown };
+      if (one?.type !== 'text' || typeof one.text !== 'string') throw new Error(TEXT_ONLY);
+      return one.text;
+    })
+    .join('\n');
+}
+
+const said = (error: unknown): string => {
+  const text = String((error as Error)?.message ?? error).slice(0, 300);
+  return text.startsWith('agentrun:') ? text : `agentrun: ${text}`;
+};
+
+export class ClaudeAttachHub implements AttachTap {
+  /** Clients sent their history, to whom each live message goes. */
+  private readonly live = new Set<AttachClient>();
+  /** Clients whose history is being read: what comes meanwhile is kept, and sent after it unless it already holds it. */
+  private readonly joining = new Map<AttachClient, Frame[]>();
+
+  constructor(private readonly source: AttachSource) {}
+
+  /** How many clients are attached. */
+  get size(): number {
+    return this.live.size + this.joining.size;
+  }
+
+  message(message: Frame, submission?: string): void {
+    const shown = liveMessage(message, submission);
+    if (!shown) return;
+    for (const kept of this.joining.values()) kept.push(shown);
+    for (const client of this.live) this.deliver(client, { message: shown });
+  }
+
+  private deliver(client: AttachClient, frame: Frame): void {
+    try {
+      client.send(frame);
+    } catch (error) {
+      this.source.log?.('claude attach: a client could not be sent a frame', { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
+  }
+
+  /** A client joins: it is sent the conversation, then each live message; its events go through `door`. */
+  join(client: AttachClient, door: AttachDoor): Attached {
+    let open = true;
+    // A client's turns go to the door one after another, in the order it sent them: the run's messages keep its order.
+    // Its stop never waits behind them.
+    let turns: Promise<void> = Promise.resolve();
+    this.joining.set(client, []);
+    void this.history().then((frame) => {
+      const kept = this.joining.get(client);
+      this.joining.delete(client);
+      if (!open || !kept) return;
+      this.deliver(client, frame);
+      // A message the history already holds (written while it was read) goes once.
+      const had = new Set((frame.history as Frame[]).map((one) => one.uuid));
+      for (const one of kept) if (!had.has(one.uuid)) this.deliver(client, { message: one });
+      this.live.add(client);
+    });
+    return {
+      receive: (frame) => {
+        if (!open) return;
+        if ((frame?.event as Frame | undefined)?.type === 'user') turns = turns.then(() => this.answer(client, door, frame));
+        else void this.answer(client, door, frame);
+      },
+      close: () => {
+        open = false;
+        this.joining.delete(client);
+        this.live.delete(client);
+      },
+    };
+  }
+
+  /** The conversation so far, the latest HISTORY_MAX bytes of it, whole messages. A read that fails is said in the frame:
+   *  the client is told, never shown an empty conversation as the run's. */
+  private async history(): Promise<Frame> {
+    const open = this.source.open();
+    try {
+      const { lines, submissionOf } = await this.source.history();
+      const messages = lines.map((line) => lineMessage(line, submissionOf)).filter((one): one is Frame => one !== undefined);
+      let bytes = 0;
+      let from = messages.length;
+      while (from > 0 && (bytes += JSON.stringify(messages[from - 1]).length) <= HISTORY_MAX) from -= 1;
+      return { history: messages.slice(from), open, ...(from > 0 ? { truncated: true } : {}) };
+    } catch (error) {
+      this.source.log?.('claude attach: the history could not be read', { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      return { history: [], open, error: "agentrun: the run's conversation could not be read: attach again" };
+    }
+  }
+
+  private async answer(client: AttachClient, door: AttachDoor, frame: Frame): Promise<void> {
+    const ack = frame.ack;
+    if (ack !== undefined && (typeof ack !== 'string' || !CLIENT_ID.test(ack))) return;
+    const event = frame.event as Frame | undefined;
+    if (!event || typeof event !== 'object' || Array.isArray(event)) return;
+    const done = (error?: unknown) => {
+      if (ack === undefined) return;
+      const envelope = (error as { envelope?: unknown } | undefined)?.envelope;
+      this.deliver(client, error === undefined ? { ack } : { ack, error: { message: said(error), ...(envelope && typeof envelope === 'object' ? { data: envelope } : {}) } });
+    };
+    if (event.type === 'user') {
+      try {
+        const text = textOf((event.message as { content?: unknown } | undefined)?.content);
+        const given = event.uuid;
+        const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.source.used(given) ? given : randomUUID();
+        await door.submit(text, id);
+        done();
+      } catch (error) {
+        done(error);
+      }
+      return;
+    }
+    if (event.type === 'control_request') {
+      const requestId = event.request_id;
+      if (typeof requestId !== 'string' || !CLIENT_ID.test(requestId)) return;
+      const subtype = (event.request as { subtype?: unknown } | undefined)?.subtype;
+      const reply = (error?: string) => this.deliver(client, { message: { type: 'control_response', response: error === undefined ? { subtype: 'success', request_id: requestId } : { subtype: 'error', request_id: requestId, error } } });
+      if (subtype !== 'interrupt') return void (reply(NOT_OFFERED), done());
+      try {
+        await door.interrupt();
+        reply();
+        done();
+      } catch (error) {
+        reply(said(error));
+        done(error);
+      }
+    }
+    // A control_response (an answer to a run's ask) is for a later version: dropped, as any other frame is.
+  }
+}
