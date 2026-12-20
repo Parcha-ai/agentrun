@@ -897,7 +897,13 @@ class ArchilWorkspace implements Workspace {
           root: this.#root, spill: this.#spill, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
           stdin: options.stdin !== undefined && inline === undefined, ...(inline === undefined ? {} : { stdinBytes: inline }), tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
         };
-        if (options.mounts !== undefined) job = { ...job, mounts: extraMounts(options.mounts) };
+        if (options.mounts !== undefined) {
+          const mounts = extraMounts(options.mounts);
+          // A folder an exec mounts has to be there: one the server keeps beside the run's (a warm repository copy,
+          // pr-checkout.ts) is made at its first use, as the root and its spill folder are.
+          for (const folder of Object.values(mounts)) await this.#makeFolder(folder);
+          job = { ...job, mounts };
+        }
         const deny = options.network === "deny";
         let read: ExecResult | undefined;
         if (deny && this.#egressOpen === undefined) {
@@ -943,10 +949,13 @@ class ArchilWorkspace implements Workspace {
   /** The root and its spill folder made on the disk: an exec mounts both, so they have to be there. Called inside the
    *  exec queue, so it does not wait for it. */
   async #makeRoot(): Promise<void> {
-    for (const folder of [this.#root, this.#spill]) {
-      await this.#put(`${folder}/`, () => this.#disk.putObject(`${folder}/`, new Uint8Array(0)), true).catch((error: unknown) => { throw this.#failed(error, "", "mkdir"); });
-    }
+    for (const folder of [this.#root, this.#spill]) await this.#makeFolder(folder);
     this.#rooted = true;
+  }
+
+  /** `folder`, a key from the disk's root, made on the disk (its marker put) when it is not there yet. */
+  async #makeFolder(folder: string): Promise<void> {
+    await this.#put(`${folder}/`, () => this.#disk.putObject(`${folder}/`, new Uint8Array(0)), true).catch((error: unknown) => { throw this.#failed(error, "", "mkdir"); });
   }
 
   /** One exec's spill files deleted, failed deletes tried once more. Whatever still stays is reported (onCleanupFailed)
@@ -1230,13 +1239,15 @@ function folderMetaOf(bytes: Uint8Array): FolderMeta {
 
 /** A Workspace on folder `root` of Archil disk `disk` (a relative key, e.g. agents/<agent>/runs/<run>/work). */
 /** ExecOptions.mounts checked: each name lowercase letters, never the exec's own two; each folder a key from the disk's
- *  root of plain segments (no ".", "..", empty or link-like part). */
+ *  root of plain segments (no ".", "..", empty or link-like part), under repos/ alone: the folders the server keeps of a
+ *  repository (repo-mirror.ts's mirrors, pr-checkout.ts's warm copies), never another run's or agent's folder. */
 function extraMounts(mounts: Readonly<Record<string, string>>): Record<string, string> {
   const checked: Record<string, string> = {};
   for (const [name, folder] of Object.entries(mounts)) {
     if (!/^[a-z]{1,32}$/.test(name) || name === EXEC_MOUNT || name === SPILL_MOUNT) throw new WorkspaceError("REFUSED", `${JSON.stringify(name)} is no name for an exec's mount: lowercase letters, never "${EXEC_MOUNT}" or "${SPILL_MOUNT}"`);
     const parts = folder.split("/");
     if (!parts.every((part) => /^[A-Za-z0-9._@-]{1,255}$/.test(part) && part !== "." && part !== "..")) throw new WorkspaceError("REFUSED", `${JSON.stringify(folder)} is no folder of the disk for an exec's mount`);
+    if (parts[0] !== "repos" || parts.length < 2) throw new WorkspaceError("REFUSED", `${JSON.stringify(folder)} is no folder of the disk for an exec's mount: only a folder under repos/ is`);
     checked[name] = folder;
   }
   return checked;

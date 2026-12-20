@@ -435,7 +435,7 @@ function checkoutNote(pull: GithubPull, mergeBase: string | undefined): string {
  *  checkout: the pull request the run's event names, or the repository the run names (repoCheckout). `run`: the claim's
  *  run; one in a workspace fetches with no token (github-app.ts). */
 export async function prCheckoutForClaim(
-  deps: Pick<AdapterSpecDeps, "store" | "sealKey" | "githubApi" | "githubWeb">,
+  deps: Pick<AdapterSpecDeps, "store" | "sealKey" | "githubApi" | "githubWeb"> & { readonly data?: string },
   run: string,
   workspace: Workspace,
   launch: { readonly input: unknown; readonly repo?: string | undefined; readonly inputOrigin?: { readonly kind: string; readonly source?: string } | undefined },
@@ -443,11 +443,15 @@ export async function prCheckoutForClaim(
   signal?: AbortSignal,
   held?: (part: { end(): Promise<void> }) => void,
   kind: Checkout = "pull_request",
+  warm = true,
 ): Promise<PrCheckout> {
   const fromGitHub = launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github";
   const access = await githubAppAccess(deps.store, deps.sealKey, launch.input, { run, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub, hold: (values) => redact.hold(values), ...(launch.repo !== undefined ? { repo: launch.repo } : {}) });
   const common = { workspace, input: launch.input, fromGitHub, ...(access ? { mint: access.mint } : {}), ...(access?.revoke ? { revoke: access.revoke } : {}), hold: (secrets: readonly string[]) => redact.hold(secrets), ...(deps.githubWeb ? { web: deps.githubWeb } : {}), ...(signal ? { signal } : {}), ...(held ? { held } : {}) };
-  if (kind === "repository") return repoCheckout({ ...common, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) });
+  // A repository's checkout borrows from the repository's warm copy on the run's disk where the fetch runs on it (Archil's
+  // exec, or this machine), never in a computer, whose exec mounts nothing else; and is made on the run's own branch.
+  const data = deps.data;
+  if (kind === "repository") return repoCheckout({ ...common, ...(launch.repo !== undefined ? { repo: launch.repo } : {}), branch: `agentrun/${run}`, ...(warm && data !== undefined ? { warm: (repo: string) => warmCopyOf(workspace, data, repo) } : {}) });
   return prCheckout(common);
 }
 
@@ -472,7 +476,7 @@ export async function checkoutWhereNoExec(
   kind: Checkout,
   say?: (words: string) => void,
 ): Promise<PrCheckout> {
-  if (mounted?.fresh) return prCheckoutForClaim(deps, run, mounted.workspace, launch, redact, signal, held, kind);
+  if (mounted?.fresh) return prCheckoutForClaim(deps, run, mounted.workspace, launch, redact, signal, held, kind, false);
   const instead = kind === "pull_request" ? "Read the change through the GitHub tools if you have them." : "Read it through the GitHub tools if you have them, else say that you could not read it.";
   const where = `${NO_SHELL_WORDS}, so the server checks a repository out only in a computer that mounts the run's folder`;
   if (mounted) {
@@ -494,40 +498,161 @@ export async function checkoutWhereNoExec(
  *  shell can still find what to open. */
 export const FILE_LIST = "agentrun-files";
 
+/** The file in a warm copy (WarmCopy) naming the commit its objects were last refreshed to: a hint for the next fetch's
+ *  negotiation alone, never trusted for what a run checks out. */
+const WARM_TIP = "agentrun-tip";
+/** Past this many packs (each refresh adds one) a warm copy is made again from a full fetch, which also drops anything
+ *  that was planted in it: a bound on its files, never a repack run in it. */
+export const WARM_PACKS = 24;
+/** Where an Archil exec mounts a warm copy (ExecOptions.mounts). */
+const WARM_MOUNT = "warm";
+
 /** The exec's script for a repository's checkout: $1 the remote's URL (no credential), $2 the folder, $3 the URL prefix
- *  the header is for, $4 this claim's checkout id. Its stdin's first line is an Authorization header, or empty. It fetches
- *  the remote's HEAD (its default branch) one commit deep, and checks it out detached (ref repo/head). Its exit codes name
- *  the step that failed (10 the folder, 11 the fetch, 12 the checkout); on success it lists the files in
- *  .git/${FILE_LIST} and prints the commit, how many files there are and the default branch's name (empty when the
- *  remote did not say). */
+ *  the header is for, $4 this claim's checkout id, $5 the warm copy's folder (or empty: none), $6 the run's own branch
+ *  (or empty: detached). Its stdin's first line is an Authorization header, or empty. Its exit codes name the step that
+ *  failed (10 the folder, 11 the fetch, 12 the checkout); on success it lists the files in .git/${FILE_LIST} and prints
+ *  the commit, how many files there are, the default branch's name (empty when the remote did not say), how the warm copy
+ *  was used (borrowed, built or none) and how many objects came from the remote.
+ *
+ *  With no warm copy: the remote's HEAD (its default branch) is fetched one commit deep into $P, and checked out.
+ *
+ *  With one, the warm copy is a folder of git objects alone (objects/pack/*.pack and .idx, and WARM_TIP): no config, no
+ *  HEAD, no hook, nothing git reads as a repository's settings, and no git ever runs in it (its config would be read
+ *  there, and a box's root can write the disk it is on). Its objects are borrowed, never trusted:
+ *   1. $P borrows them read-only (objects/info/alternates; core.alternateRefsCommand=true, so git reads no ref of it and
+ *      runs nothing there), and WARM_TIP's commit, where $P can read it, is a ref of $P's: the fetch from GitHub then
+ *      asks only for what is newer (borrowed). With no usable copy (none yet, past WARM_PACKS, its tip unreadable) the
+ *      whole default branch is fetched (built). The token is only ever in that fetch, in $P, this exec's own folder.
+ *   2. The commit checked out is the one GitHub just sent (FETCH_HEAD), never one the copy names.
+ *   3. The run's repository is a second private one ($Q) that fetches that commit, one deep, from $P through git's own
+ *      transport (file://, upload-pack in $P), with transfer.fsckObjects: index-pack hashes every object it takes and the
+ *      fetch checks the commit's whole tree is there. An object of the copy whose bytes are not its name (planted under a
+ *      known hash, a pack changed or cut) gives another hash, so the tree is missing a name and the fetch fails: then the
+ *      copy is dropped and everything is fetched again from GitHub (built). The run never reads the copy; nothing it
+ *      writes reaches another run's checkout.
+ *   4. Only once that holds are $P's own new packs (index-pack's, so whole) copied into the copy, and WARM_TIP written,
+ *      by one checkout at a time (a lock folder, taken over once older than the checkout's time; a checkout that finds it
+ *      held leaves the copy as it is). A copy made again is built beside the old one and swapped in. Its refresh failing
+ *      never fails the run's checkout.
+ *  A full fetch that fails (too big for the checkout's time, say) falls back to the one-deep fetch, with no copy kept. */
 const REPO_SCRIPT = `set -u
-url=$1 dir=$2 scope=$3 claim=$4
+url=$1 dir=$2 scope=$3 claim=$4 warm=\${5:-} mine=\${6:-}
 IFS= read -r auth || true
 ${GIT_PRELUDE}
 branch=$(net ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" { sub("^refs/heads/", "", $2); print $2; exit }')
-net -c maintenance.auto=false -c gc.auto=0 fetch -q --no-tags --no-recurse-submodules --depth=1 origin HEAD || exit 11
+up() { net -c core.alternateRefsCommand=true -c maintenance.auto=false -c gc.auto=0 -c fetch.unpackLimit=1 -c transfer.unpackLimit=1 fetch -q --no-tags --no-recurse-submodules "$@" origin HEAD; }
+unborrow() { rm -f .git/objects/info/alternates; g update-ref -d refs/warm/have >/dev/null 2>&1; }
+afresh() { unborrow; g update-ref -d refs/repo/head >/dev/null 2>&1; rm -f .git/shallow .git/FETCH_HEAD; for f in .git/objects/pack/*; do rm -f "$f"; done; }
+mode=none
+if [ -n "$warm" ]; then
+  mode=built
+  have=$(head -c 100 "$warm/${WARM_TIP}" 2>/dev/null | tr -d '\n')
+  packs=0
+  for f in "$warm"/objects/pack/*.pack; do [ -f "$f" ] && packs=$((packs + 1)); done
+  if [ -d "$warm/objects" ] && [ "$packs" -le ${WARM_PACKS} ] && printf '%s' "$have" | grep -Eqx '[0-9a-f]{40}([0-9a-f]{24})?'; then
+    printf '%s/objects\n' "$warm" > .git/objects/info/alternates || exit 10
+    if g -c core.alternateRefsCommand=true update-ref refs/warm/have "$have" >/dev/null 2>&1; then mode=borrowed; else unborrow; fi
+  fi
+fi
+Q=$P/.agentrun-run
+verified() {
+  tip=$(g rev-parse --verify -q 'FETCH_HEAD^{commit}') && g update-ref refs/repo/head "$tip" || return 1
+  rm -rf "$Q" && g init -q --template= "$Q" >/dev/null 2>&1 && g --git-dir="$Q/.git" remote add origin "$url" || return 1
+  g --git-dir="$Q/.git" -c protocol.file.allow=always -c transfer.fsckObjects=true -c fetch.fsckObjects=true -c core.alternateRefsCommand=true fetch -q --no-tags --depth=1 "file://$P" refs/repo/head:refs/repo/head >/dev/null 2>&1
+}
+if [ "$mode" = none ]; then
+  up --depth=1 || exit 11
+  tip=$(g rev-parse --verify -q 'FETCH_HEAD^{commit}') || exit 12
+  g update-ref refs/repo/head "$tip" || exit 12
+  R=$P
+else
+  ok=
+  if [ "$mode" = borrowed ] && up && verified; then ok=1; fi
+  if [ -z "$ok" ]; then
+    afresh; mode=built
+    if up && verified; then ok=1; fi
+  fi
+  if [ -n "$ok" ]; then R=$Q; else
+    afresh; mode=none
+    up --depth=1 || exit 11
+    tip=$(g rev-parse --verify -q 'FETCH_HEAD^{commit}') || exit 12
+    g update-ref refs/repo/head "$tip" || exit 12
+    R=$P
+  fi
+fi
 auth=
-g update-ref refs/repo/head FETCH_HEAD || exit 12
+fetched=$(g count-objects -v | awk '$1 == "in-pack:" { print $2 }')
+if [ "$mode" != none ] && mkdir -p "$warm" 2>/dev/null; then
+  L=$warm/.lock
+  [ -n "$(find "$L" -maxdepth 0 -mmin +${Math.ceil(CHECKOUT_MS / 60_000) + 1} 2>/dev/null)" ] && rmdir "$L" 2>/dev/null
+  if mkdir "$L" 2>/dev/null; then
+    (
+      o=$warm/objects
+      if [ "$mode" = built ]; then rm -rf "$warm/.new" "$warm/.old" "$warm/${WARM_TIP}" && o=$warm/.new; fi
+      mkdir -p "$o/pack" || exit 1
+      for f in .git/objects/pack/*.pack .git/objects/pack/*.idx; do
+        [ -f "$f" ] || continue
+        n=\${f##*/}
+        [ -e "$o/pack/$n" ] || { cp "$f" "$o/pack/.$n.part" && mv "$o/pack/.$n.part" "$o/pack/$n"; } || exit 1
+      done
+      if [ "$mode" = built ]; then { [ ! -e "$warm/objects" ] || mv "$warm/objects" "$warm/.old"; } && mv "$warm/.new" "$warm/objects" || exit 1; rm -rf "$warm/.old"; fi
+      printf '%s\n' "$tip" > "$warm/.${WARM_TIP}.part" && mv "$warm/.${WARM_TIP}.part" "$warm/${WARM_TIP}"
+    ) >/dev/null 2>&1
+    rmdir "$L" 2>/dev/null
+  fi
+fi
+rg() { g --git-dir="$R/.git" "$@"; }
 place || exit 10
-pg --work-tree=. -c advice.detachedHead=false checkout -q --detach refs/repo/head || exit 12
-pg ls-tree -r --name-only HEAD > "$P/.git/${FILE_LIST}" || exit 12
-commit=$(pg rev-parse HEAD) || exit 12
-files=$(wc -l < "$P/.git/${FILE_LIST}" | tr -d ' ')
-land || exit 10
-printf '%s\\n' "$claim" > .git/${COMPLETE_FILE} || exit 10
-printf '%s %s %s\\n' "$commit" "$files" "$branch"
+if [ -n "$mine" ] && g check-ref-format "refs/heads/$mine"; then
+  rg --work-tree=. checkout -q -B "$mine" refs/repo/head || exit 12
+else
+  rg --work-tree=. -c advice.detachedHead=false checkout -q --detach refs/repo/head || exit 12
+fi
+rg ls-tree -r --name-only HEAD > "$R/.git/${FILE_LIST}" || exit 12
+commit=$(rg rev-parse HEAD) || exit 12
+files=$(wc -l < "$R/.git/${FILE_LIST}" | tr -d ' ')
+mv "$R/.git"/* .git/ || exit 10
+printf '%s\n' "$claim" > .git/${COMPLETE_FILE} || exit 10
+printf '%s %s %s %s %s\n' "$commit" "$files" "\${branch:--}" "$mode" "\${fetched:-0}"
 `;
+
+/** A warm copy of a repository (REPO_SCRIPT): a folder of git objects on the run's own disk that a checkout borrows from
+ *  and refreshes, so a second run on the same repository fetches only what is new. `path`, a folder of this machine's
+ *  (Mode 1: under the server's data directory, beside the agents' folders, never in a run's); `key`, a folder of the run's
+ *  Archil disk the exec mounts (repos/<owner>/<name>.warm: the agent's own disk, or its workspace's when the run is on
+ *  it). Neither is in any run's folder, so no computer mounts it. */
+export type WarmCopy = { readonly path: string } | { readonly key: string };
+
+/** Where repository `repo`'s warm copy is for a checkout on `workspace`: a folder of this machine's under `data` where the
+ *  run's folder is this machine's, else the folder of its disk. Undefined for a name the server never builds a path from. */
+export function warmCopyOf(workspace: Workspace, data: string, repo: string): WarmCopy | undefined {
+  const [owner = "", name = "", extra] = repo.split("/");
+  if (extra !== undefined || !REPO_OWNER.test(owner) || !REPO_NAME_PART.test(name) || name === "." || name === "..") return undefined;
+  return localFolderOf(workspace) !== undefined ? { path: join(data, "disk", "repos", owner, `${name}.warm`) } : { key: `repos/${owner}/${name}.warm` };
+}
 
 /** What a repository's checkout reads of the run, beside a pull request's options: `repo`, the launch's (the start body's,
  *  checked against the agent's binding), else the first https://github.com/<owner>/<repo> the run's first message names
  *  (github.ts githubTargetOf: its owner's words, or a github trigger's payload tag). */
-export type RepoCheckoutOptions = PrCheckoutOptions & { readonly repo?: string; /** For tests: the move-aside folder's name (moveAside). */ readonly asideName?: () => string };
+export type RepoCheckoutOptions = PrCheckoutOptions & {
+  readonly repo?: string;
+  /** For tests: the move-aside folder's name (moveAside). */
+  readonly asideName?: () => string;
+  /** Where the repository's warm copy is (warmCopyOf), for the repository the run names; none: a one-deep fetch alone. */
+  readonly warm?: (repo: string) => WarmCopy | undefined;
+  /** The run's own branch the checkout is made on (agentrun/<run>); none: detached, as before. */
+  readonly branch?: string;
+};
+
+/** What a repository's checkout says of its fetch, beside its note: how it used the warm copy, and how many objects came
+ *  from the remote (the count a second run on the same repository keeps small). */
+export type RepoCheckout = PrCheckout & { readonly warm?: "borrowed" | "built" | "none"; readonly fetched?: number };
 
 /** The repository the run names, checked out in the run's folder at the head of its default branch, one commit deep: the
  *  server's own fetch, with the App's token for that one repository and `contents: read` alone (or none: anonymous, which
  *  a public repository answers), revoked once the fetch is done, never kept. Never throws for a checkout that could not be
  *  made: the run is told why. */
-export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrCheckout> {
+export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCheckout> {
   const { workspace } = options;
   const named = options.repo !== undefined ? { repo: options.repo } : githubTargetOf(isObject(options.input) ? options.input.content : options.input, { payload: options.fromGitHub === true });
   const [owner, name, extra] = (named?.repo ?? "").split("/");
@@ -573,11 +698,13 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   options.held?.({ end: removal });
   // The fetch and the copy into the run's folder share the checkout's time.
   const deadline = Date.now() + (options.timeoutMs ?? CHECKOUT_MS);
+  const warm = options.warm?.(repo);
+  const warmAt = warm === undefined ? "" : "path" in warm ? warm.path : `/mnt/archil/${WARM_MOUNT}`;
   let result;
   try {
     result = await where.run(
-      ["sh", "-c", REPO_SCRIPT, "sh", `${web}/${repo}.git`, CHECKOUT_DIR, `${web}/`, claim],
-      { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), secretStdin: true, timeoutMs: options.timeoutMs ?? CHECKOUT_MS, ...(options.signal ? { signal: options.signal } : {}) },
+      ["sh", "-c", REPO_SCRIPT, "sh", `${web}/${repo}.git`, CHECKOUT_DIR, `${web}/`, claim, warmAt, options.branch ?? ""],
+      { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), secretStdin: true, timeoutMs: options.timeoutMs ?? CHECKOUT_MS, ...(warm !== undefined && "key" in warm ? { mounts: { [WARM_MOUNT]: warm.key } } : {}), ...(options.signal ? { signal: options.signal } : {}) },
     );
   } catch (error) {
     if (options.signal?.aborted) throw error;
@@ -594,12 +721,19 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   }
   const placed = await placedOr(where, options.signal, deadline, secrets);
   if (placed !== undefined) return failed(placed);
-  const [sha = "", count = "", branch = ""] = Buffer.from(result.stdout).toString("utf8").trim().split(/\s+/);
+  const [sha = "", count = "", branch = "", used = "", fetched = ""] = Buffer.from(result.stdout).toString("utf8").trim().split(/\s+/);
   const at = /^[0-9a-f]{40}$/.test(sha) ? sha : "its head";
-  const named_ = /^[A-Za-z0-9._\/-]{1,255}$/.test(branch) ? ` ${branch}` : "";
+  const named_ = branch !== "-" && /^[A-Za-z0-9._\/-]{1,255}$/.test(branch) ? ` ${branch}` : "";
   const files = /^\d{1,9}$/.test(count) ? `Its ${count} ${count === "1" ? "file is" : "files are"} listed in ${CHECKOUT_DIR}/.git/${FILE_LIST}, one path a line. ` : "";
+  const own = options.branch !== undefined ? `, on the run's own branch ${options.branch},` : ",";
+  const share = options.branch !== undefined ? ` Its origin is ${web}/${repo}: push your branch there to share your work, and fetch another run's branch (agentrun/<run>) from there.` : "";
   // Kept at the claim's end (no removal): the run's next claim finds it as this one leaves it (kept above).
-  return { note: `The repository ${repo} is checked out in ${CHECKOUT_DIR}/ at the head of its default branch${named_}, commit ${at} (ref repo/head), by the server before this run began. ${files}It is a shallow clone (that one commit, no history), and the server put no credential in it. It stays in the run's folder from one claim of the run to the next, with your edits.${moved}`, end: async () => {} };
+  return {
+    note: `The repository ${repo} is checked out in ${CHECKOUT_DIR}/ at the head of its default branch${named_}, commit ${at} (ref repo/head)${own} by the server before this run began. ${files}It is a shallow clone (that one commit, no history), and the server put no credential in it. It stays in the run's folder from one claim of the run to the next, with your edits.${share}${moved}`,
+    end: async () => {},
+    ...(used === "borrowed" || used === "built" || used === "none" ? { warm: used } : {}),
+    ...(/^\d{1,12}$/.test(fetched) ? { fetched: Number(fetched) } : {}),
+  };
 }
 
 /** Whether the run's folder holds a whole checkout a claim of the server's made (its .git's COMPLETE_FILE, written last),
