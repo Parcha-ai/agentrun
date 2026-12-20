@@ -13,4 +13,4 @@ A server with a launch hook can put each person's message to the hook's host bef
   - Owners, staff, console keys and sessions, and a server token that names no person attach as before. A server with no launch hook attaches as before.
 - With the check on, every attach is refused 503 while a runner of a build that does not check a client's turns is live: it would write them unchecked.
 - The attach tells the run's session which person it is for, with a proof for that run made under the server's seal key, so each turn is checked as theirs. The runner takes the person only when the proof holds; a turn that names a person without one is refused and nothing is written.
-- What is written is the text the host checked, cut again of what the run holds then: an end that erased the run's values between the check and the write never leaves them in the written text.
+- What is written is the text the host checked, and a message's `said` cut before the check waits, each cut again of what the run holds then: an end that erased the run's values between the check and the write never leaves them in what is written or in what learning keeps.

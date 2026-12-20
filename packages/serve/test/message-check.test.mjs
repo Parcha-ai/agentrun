@@ -500,7 +500,7 @@ test("with the check on, a member never attaches to a pane session, whose turns 
   assert.equal(await attachAs(member, "run-a"), 101, "a member's to the run's own session, checked");
 });
 
-test("what is written is the text the host checked: values the run held at the check stay cut though its end erases them before the write, from a console key's message or a client's turn", { timeout: 240_000 }, async (t) => {
+test("what is written is the text the host checked: values the run held at the check stay cut though its end erases them before the write, from a console key's message (its said too) or a client's turn", { timeout: 240_000 }, async (t) => {
   const KEY = `not-a-secret-${"checked-cut"}-${randomBytes(12).toString("hex")}`;
   let runId;
   const erased = [];
@@ -517,7 +517,7 @@ test("what is written is the text the host checked: values the run held at the c
   const hold = () => write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HELD_TOOL_KEY: KEY } }), runId);
   await hold();
   const key = await consoleKey(server);
-  const sent = await call(server.port, { method: "POST", path: `/v2/runs/${runId}/messages`, headers: { authorization: `Bearer ${key}`, ...json }, body: { content: `the key is ${KEY}` } });
+  const sent = await call(server.port, { method: "POST", path: `/v2/runs/${runId}/messages`, headers: { authorization: `Bearer ${key}`, ...json }, body: { content: `the key is ${KEY}`, said: `my own words: ${KEY}` } });
   assert.equal(sent.status, 202, sent.text);
   // A client's turn, as the runner writes it (attachMessage), the run holding the key again.
   await hold();
@@ -525,7 +525,7 @@ test("what is written is the text the host checked: values the run held at the c
   assert.equal(erased.length, 2, "each check was answered after the run's values were erased");
   for (const { sent: one, body } of checks(hook)) assert.ok(!body.toString("utf8").includes(KEY), `${one.source}: the host never got the key`);
   const written = JSON.stringify(await server.store.commands(runId, 0));
-  assert.ok(written.includes("the key is") && written.includes("again"), "both were written");
+  assert.ok(written.includes("the key is") && written.includes("again") && written.includes("my own words"), "both were written, the message with its said");
   assert.ok(!written.includes(KEY), "neither was written with the key the host never saw");
 });
 

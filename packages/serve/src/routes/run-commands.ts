@@ -190,6 +190,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       }
       // A console key's or session's message is put to the launch hook's host first (message-check.ts), as it would be
       // written: refused, or unanswered, nothing is written.
+      // `said`, which the run's learning keeps, is cut of what the run holds before the check waits on the host, as the
+      // checked text is: an end that erases the run's values while the host answers never leaves them in it.
+      const saidCut = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
       const checked = await checkMessage(req, run, () => cutHeld(run.id, given, handedSecretValues(secrets)));
       // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
       // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
@@ -217,7 +220,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         // The text the host checked, when it checked one, cut again of what the run holds now, which can only withhold
         // more: never `given` cut afresh, which an end that erased the run's values since would leave whole.
         const content = await cutHeld(run.id, checked ?? given, handedSecretValues(secrets));
-        const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
+        const said = saidCut !== undefined ? await cutHeld(run.id, saidCut, handedSecretValues(secrets)) : undefined;
         return message(store, now, content, {
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
