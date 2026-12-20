@@ -712,6 +712,7 @@ export type RunError = {
   details?: {
     reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
     model?: string;
+    spec?: true;
     provider?: string;
     status?: number;
   };
@@ -784,7 +785,7 @@ export type Run = {
   poll_after_ms: number;
   completed_turn?: string;
   existing?: true;
-  pane?: "codex" | "pi" | "claude" | "agy";
+  pane?: string;
   sdk?: {
     runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
     model: string | null;
@@ -1246,6 +1247,7 @@ export type RunCreateInline = {
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
+  onepassword_token?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1270,7 +1272,7 @@ export type RunCreateInline = {
   tool_settings?: Record<string, {
     permission: "deny";
   }>;
-  pane?: "codex" | "pi" | "claude" | "agy";
+  pane?: "codex";
   pane_name?: string;
 };
 
@@ -1318,6 +1320,7 @@ export type MessageCreate = {
     trigger_id: string;
     firing_id: string;
   };
+  onepassword_token?: string;
   keys?: Record<string, string>;
 };
 
@@ -1371,6 +1374,7 @@ export type RunCreate = {
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
+  onepassword_token?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1413,7 +1417,7 @@ export type RunCreate = {
   tool_settings?: Record<string, {
     permission: "deny";
   }>;
-  pane?: "codex" | "pi" | "claude" | "agy";
+  pane?: "codex";
   pane_name?: string;
   mcp_grants?: Array<{
     server: string;
@@ -1570,11 +1574,11 @@ export type Capabilities = {
   limits: Limits;
   result_guard: {
     mode: "off" | "shadow" | "gate";
-    injection: "off" | "direct" | "unavailable";
+    injection: "off" | "direct" | "operator_gateway" | "unavailable";
   };
   page_guard: {
     mode: "off" | "warn" | "shadow" | "gate";
-    route: "direct" | "unavailable";
+    route: "direct" | "operator_gateway" | "unavailable";
   };
   hosted?: boolean;
   deployments?: boolean;
@@ -1835,6 +1839,7 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  run_onepassword?: boolean;
   github_operator?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;

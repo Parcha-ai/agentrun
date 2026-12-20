@@ -168,7 +168,8 @@ test('a Box question is refused before any request unless the named model answer
     const t = transport(ok(boxAnswers));
     await assert.rejects(createJevRunner({ ...quick, model, fetch: t.fetch })(params), error => {
       code('invalid_request')(error); assert.equal(error.attempts, 0); assert.equal(error.requestDiagnostic.reason, 'unsupported_model');
-      assert.match(error.message, /jev-1\.14\.0/, 'the message names the model Box needs');
+      assert.match(error.message, /default jev-1\.16\.0/, 'the message names the Box default');
+      assert.match(error.message, /jev-1\.14\.0/, 'the message keeps the minimum supported version');
       assert.doesNotMatch(error.message, /jev-latest is \d/, 'the message gives the alias no version: it moves'); return true;
     }, String(model));
     assert.equal(t.seen.length, 0, `${model}: nothing was sent`);

@@ -5,17 +5,26 @@
 //     and every variable no reference of this claim names is dropped at once.
 //   - Refresh: a value older than the TTL is read again at its next ask; a reference not yet read is read at its ask.
 //     Concurrent asks share one read.
-//   - Connection: the token is the server's (OP_SERVICE_ACCOUNT_TOKEN where it starts, else the one saved in Settings),
-//     read again at every ask. A token removed or replaced since the lease read with it purges what it read.
+//   - Connection: the token is the run's own when it carries one (onepassword/run-token.ts), opened once per claim and
+//     shared with its commands (claimRunToken); else the server's (OP_SERVICE_ACCOUNT_TOKEN where
+//     it starts, else the one saved in Settings), read again at every ask. A run's own token wins over both: on a
+//     server that hosts many workspaces, the runner's token is the whole install's, and a run of one workspace reads
+//     with that workspace's alone. On an API-only server (AGENTRUN_API_ONLY=1, which the
+//     store holds for its runners: mcp-api-only-origins.ts API_ONLY_MCP_ORIGINS_KEY) the server's token is never read:
+//     a run that carries none of its own reads no 1Password, and a listing reads none. A self-hosted server keeps its
+//     own. A run's launch that does not open is a failure of the connection, never a fallback to the server's. A token
+//     removed or replaced since the lease read with it purges what it read.
 //   - Failure, closed: any failure of the connection (a token 1Password refuses, revoked or expired, 1Password out of
 //     reach) purges every value the lease holds, and each ask is refused by name until a read succeeds again. A rate
 //     limit refuses what is not held and keeps what is.
 //   - Cut: a value shorter than MIN_SECRET is refused: the run's redactor could not cut it from what the run writes.
 import { createHash } from "node:crypto";
 import { MIN_SECRET } from "../redact/secrets.js";
+import { heldApiOnlyMcpOrigins } from "../mcp-api-only-origins.js";
 import { getSealedKey } from "../server-keys.js";
 import type { SealedKeys } from "../store/store.js";
 import { parseRef, type VaultRef } from "./refs.js";
+import { openRunOnePassword, type RunLaunchReader } from "./run-token.js";
 import { type ClientMaker, failureOf, makerFor, TOKEN_ENV, VaultFailure, type VaultReader, vaultReader } from "./vault.js";
 
 /** How long a value read is served before the next ask reads it again: the longest a revoked token's value is served. */
@@ -25,11 +34,16 @@ export const LEASE_TTL_MS = 5 * 60_000;
 export type Granted = { value: string } | { refused: string };
 
 export interface LeaseDeps {
-  /** The store's sealed keys (the saved token's row) and the seal key it opens under. */
-  readonly store: { readonly sealedKeys: Pick<SealedKeys, "get"> };
+  /** The store's sealed keys (the saved token's row), its runs' launches (a run's own token), its settings (whether the
+   *  server is API-only, hostsWorkspaces), and the seal key the first two open under. */
+  readonly store: { readonly sealedKeys: Pick<SealedKeys, "get">; readonly runs?: RunLaunchReader; readonly settings?: { get(key: string): Promise<unknown> } };
   readonly sealKey: Buffer | undefined;
   /** The runner's environment: its own OP_SERVICE_ACCOUNT_TOKEN wins over the saved one, and AGENTRUN_1PASSWORD_FAKE. */
   readonly env: NodeJS.ProcessEnv;
+  /** The claim's run, whose own token (its launch's, run-token.ts) wins over the runner's and the saved one. */
+  readonly runId?: string;
+  /** The claim's epoch (leaseFor's): the run's token is then the one its claim opened for its commands (claimRunToken). */
+  readonly epoch?: number;
   readonly ttlMs?: number;
   readonly now?: () => number;
   /** A test's client maker, in place of makerFor(env)'s. */
@@ -41,6 +55,17 @@ type Connection = { token: string; version: string; reader: VaultReader };
 
 /** Why no value is granted while no token is set. */
 export const NOT_CONNECTED = "this server has no 1Password connected (Settings → API Keys → 1Password)";
+
+/** Why no value is granted to a run that carries no token of its own on a server that hosts many workspaces. */
+export const NO_RUN_TOKEN = "this run was handed no 1Password token of its own, and this server hosts many workspaces: it never reads with its own";
+
+/** Whether the store's server hosts many workspaces: it serves the API-only profile (AGENTRUN_API_ONLY=1), which it holds
+ *  in the store for its runners at start (mcp-api-only-origins.ts holdApiOnlyMcpOrigins). A store with no settings is
+ *  a self-hosted one's; a read that fails is taken as hosting many, so it never falls back to the server's token. */
+export async function hostsWorkspaces(store: LeaseDeps["store"]): Promise<boolean> {
+  if (!store.settings) return false;
+  return heldApiOnlyMcpOrigins({ settings: store.settings }).then((held) => held !== undefined, () => true);
+}
 
 export class VaultLease {
   private readonly ttl: number;
@@ -195,11 +220,37 @@ export class VaultLease {
     return this.connecting;
   }
 
+  /** The claim's run's own token, opened once and kept for the claim (runToken). */
+  private runTokenRead: Promise<string | undefined> | undefined;
+
+  /** The run's own token as the claim first opened it from its launch, the same for every later ask of the claim. A
+   *  claim's lease (leaseFor) reads the one open its commands read (claimRunToken), whichever asks first; a lease made
+   *  apart opens it once itself. A read that throws is not kept: the next ask opens the launch again. */
+  private runToken(): Promise<string | undefined> {
+    const { runId, epoch, store, sealKey } = this.deps;
+    if (runId === undefined || !store.runs || !sealKey) return Promise.resolve(undefined);
+    const runs = store.runs;
+    if (epoch !== undefined) return claimRunToken({ runId, epoch }, { runs, sealKey });
+    this.runTokenRead ??= openRunOnePassword({ runs, sealKey }, runId).catch((error: unknown) => {
+      this.runTokenRead = undefined;
+      throw error;
+    });
+    return this.runTokenRead;
+  }
+
   private async connectOnce(): Promise<Connection | undefined> {
+    const carried = await this.runToken();
+    if (!carried && (await hostsWorkspaces(this.deps.store))) {
+      this.purge(undefined, NO_RUN_TOKEN);
+      return undefined;
+    }
     const own = this.deps.env[TOKEN_ENV];
     let token: string | undefined;
     let version: string;
-    if (own) {
+    if (carried) {
+      token = carried;
+      version = "run";
+    } else if (own) {
       token = own;
       version = "env";
     } else {
@@ -232,37 +283,84 @@ export class VaultLease {
   /** The claim's end: every value forgotten, and every later ask refused. */
   drop(): void {
     this.dropped = true;
+    this.runTokenRead = undefined;
     this.held.clear();
     this.refusals.clear();
     this.connection = undefined;
   }
 }
 
-/** The runner's leases, one per run it holds a claim of, each with its claim's epoch. */
-const leases = new Map<string, { epoch: number; lease: VaultLease }>();
+/** The store a claim is of, by its runs' launches where it has them, else by the store itself: one process may hold claims
+ *  of several stores (servers apart, a test's), and a run id and an epoch are only one store's. */
+type StoreScope = object;
+
+/** Each scope's entry for `runId` in `map`, made empty at the first ask. */
+function inScope<T>(map: Map<string, Map<StoreScope, T>>, runId: string): Map<StoreScope, T> {
+  let scoped = map.get(runId);
+  if (!scoped) map.set(runId, (scoped = new Map()));
+  return scoped;
+}
+
+/** `scope`'s entry for `runId` in `map` forgotten when it is still `entry`, and the run's emptied map with it. */
+function forget<T>(map: Map<string, Map<StoreScope, T>>, runId: string, scope: StoreScope, entry: T): void {
+  const scoped = map.get(runId);
+  if (scoped?.get(scope) !== entry) return;
+  scoped.delete(scope);
+  if (scoped.size === 0) map.delete(runId);
+}
+
+/** The runner's leases, one per run it holds a claim of in each store, each with its claim's epoch. */
+const leases = new Map<string, Map<StoreScope, { epoch: number; lease: VaultLease }>>();
+
+/** The run's own token per claim this runner holds, by run and store, with its claim's epoch (claimRunToken). */
+const runTokens = new Map<string, Map<StoreScope, { epoch: number; read: Promise<string | undefined> }>>();
+
+/** `claim`'s run's own token, opened from its launch once for the claim and shared by its commands
+ *  (runner/claim-secrets.ts claimOnePasswordToken) and its lease: a message that replaces the token between the two
+ *  reaches both at the run's next claim, never one of them in this one. Kept by the store the launch is read from
+ *  (`deps.runs`): a claim of the same run id and epoch in another store opens its own. An open that throws is not kept;
+ *  an earlier claim's ask opens it unkept. Forgotten at the claim's release (dropLease). `launch`: the claim's launch as
+ *  a read already asked for it (the runner's claim read, run-child-host.ts), opened in place of a read of its own when
+ *  this is the claim's first ask. */
+export function claimRunToken(claim: { readonly runId: string; readonly epoch: number }, deps: { readonly runs: RunLaunchReader; readonly sealKey: Buffer }, launch?: Promise<{ readonly sealed: Uint8Array | null }>): Promise<string | undefined> {
+  const scoped = inScope(runTokens, claim.runId);
+  const had = scoped.get(deps.runs);
+  if (had?.epoch === claim.epoch) return had.read;
+  if (had && had.epoch > claim.epoch) return openRunOnePassword(deps, claim.runId);
+  const kept = { epoch: claim.epoch, read: openRunOnePassword(deps, claim.runId, launch) };
+  kept.read.catch(() => forget(runTokens, claim.runId, deps.runs, kept));
+  scoped.set(deps.runs, kept);
+  return kept.read;
+}
 
 /** The lease of `claim` while this runner holds it: made at its first ask, shared by every consumer of the claim (an MCP
  *  server's headers, a pane's commands), so an Environment is read once for all of them. A claim of the run taken again
  *  (a later epoch) gets a new lease, and the earlier one is dropped: no value read for one claim serves another. An
- *  earlier claim still asking gets a lease that refuses everything. */
+ *  earlier claim still asking gets a lease that refuses everything. Kept by store (`deps.store`, by its runs' launches
+ *  where it has them): a claim of the same run id and epoch in another store gets its own lease. */
 export function leaseFor(claim: { readonly runId: string; readonly epoch: number }, deps: LeaseDeps): VaultLease {
-  const had = leases.get(claim.runId);
+  const scope: StoreScope = deps.store.runs ?? deps.store;
+  const scoped = inScope(leases, claim.runId);
+  const had = scoped.get(scope);
   if (had?.epoch === claim.epoch) return had.lease;
-  const lease = new VaultLease(deps);
+  const lease = new VaultLease({ ...deps, runId: claim.runId, epoch: claim.epoch });
   if (had && had.epoch > claim.epoch) {
     lease.drop();
     return lease;
   }
   had?.lease.drop();
-  leases.set(claim.runId, { epoch: claim.epoch, lease });
+  scoped.set(scope, { epoch: claim.epoch, lease });
   return lease;
 }
 
 /** `claim` let go (runner.ts, beside its carried values): its lease forgets every value, and a consumer still holding it
- *  is refused from here on. A later claim's lease is not touched. */
+ *  is refused from here on. A later claim's lease is not touched. The release names no store, so a claim of the same run
+ *  id and epoch in another store of this process is let go too: what it read is forgotten, never served to this one. */
 export function dropLease(claim: { readonly runId: string; readonly epoch: number }): void {
-  const had = leases.get(claim.runId);
-  if (had?.epoch !== claim.epoch) return;
-  had.lease.drop();
-  leases.delete(claim.runId);
+  for (const [scope, kept] of [...(runTokens.get(claim.runId) ?? [])]) if (kept.epoch === claim.epoch) forget(runTokens, claim.runId, scope, kept);
+  for (const [scope, had] of [...(leases.get(claim.runId) ?? [])]) {
+    if (had.epoch !== claim.epoch) continue;
+    had.lease.drop();
+    forget(leases, claim.runId, scope, had);
+  }
 }

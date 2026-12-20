@@ -1392,6 +1392,25 @@ test("a create whose answer is lost or broken is swept by its name: the machine 
 	await nothingLeft(answered.fake, "a create whose host answered a timeout");
 });
 
+test("a broken create whose machine the name sweep finds but cannot delete is marked left; one the sweep deletes, or none listed, carries no mark", async () => {
+	for (const [what, refusing] of [
+		["its delete refused", true],
+		["its delete taken", false],
+	]) {
+		const fake = fakeHost({ create: "broken" });
+		const host = { ...fake.host, delete: async (id, ctx) => { if (refusing) throw new HostError("vendor", "503 from the vendor"); return fake.host.delete(id, ctx); } };
+		const failed = await create(new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }));
+		assert.equal(failed.error?.code, "vendor", what);
+		if (refusing) {
+			assert.match(failed.error.message, /the machine named computer-[0-9a-f]{12} it made: .* may be left \(.*503 from the vendor.*\)/, what);
+			assert.equal(failed.error.left, true, `${what}: ${JSON.stringify(failed.error)}`);
+		} else {
+			assert.match(failed.error.message, /deleted and read back gone/, what);
+			assert.equal(failed.error.left, undefined, `${what}: ${JSON.stringify(failed.error)}`);
+		}
+	}
+});
+
 test("a create that lands after an abort is deleted as it lands", async () => {
 	const { provider, fake } = setup({}, { create: "hold" });
 	const controller = new AbortController();
@@ -2818,9 +2837,13 @@ test("facts.labels.packed at the edge: check() answers a spec the same every tim
 	const roomy = packedHost(fakeHost(), { packed: {} });
 	made(await create(new HostedProvider(roomy, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }), spec));
 	const part = roomy.requests[0].labels["agentrun-0"].length;
-	// One name and one part: the part's room steps across the map's length, so some creates land on the edge.
+	// The same map's one part against the dictionary, which a part too short for it plain falls back to.
+	const dictionary = VALUES.packLabels(VALUES.unpackLabels(roomy.requests[0].labels), roomy.requests[0].name, { count: 2, packed: { valueBytes: part - 1 } }).labels["agentrun-0"].length;
+	assert.ok(dictionary < part, `${dictionary} < ${part}`);
+	// One name and one part: the part's room steps from below the dictionary's length to past the plain one, so some creates
+	// land on each edge.
 	const sizes = [];
-	for (let valueBytes = part - 10; valueBytes <= part + 10; valueBytes++) {
+	for (let valueBytes = dictionary - 10; valueBytes <= part + 10; valueBytes++) {
 		const fake = fakeHost();
 		const host = packedHost(fake, { count: 2, packed: { valueBytes } });
 		const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
@@ -3432,4 +3455,25 @@ test("facts.labels.packed.unpacked: a listing by name asked both ways keeps to o
 	assert.ok(took < ms + 150, `the listing took ${took} ms, past its bound of ${ms}`);
 	assert.equal(host.budgets[0], ms);
 	assert.ok(host.budgets[1] <= ms * 0.25 + 20, `the second ask was given ${host.budgets[1]} ms, more than what the first left of ${ms}`);
+});
+
+test("a machine create gives up on whose delete does not take is marked left: the caller is told one may still run, so it never starts another for the same request; one deleted carries no mark", async () => {
+	for (const [what, refusing] of [
+		["its delete refused", true],
+		["its delete taken", false],
+	]) {
+		const fake = fakeHost({ failed: "the image could not be pulled" });
+		const host = { ...fake.host, delete: async (id, ctx) => { if (refusing) throw new HostError("vendor", "503 from the vendor"); return fake.host.delete(id, ctx); } };
+		const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+		const failed = await create(provider);
+		assert.equal(failed.ok, false, what);
+		assert.match(failed.error.message, /could not start computer-[0-9a-f]{12}: the image could not be pulled/, what);
+		if (refusing) {
+			assert.match(failed.error.message, /could not be deleted \(.*503 from the vendor.*\); it ends at its deadline/, what);
+			assert.equal(failed.error.left, true, `${what}: ${JSON.stringify(failed.error)}`);
+		} else {
+			assert.match(failed.error.message, /was deleted/, what);
+			assert.equal(failed.error.left, undefined, `${what}: ${JSON.stringify(failed.error)}`);
+		}
+	}
 });

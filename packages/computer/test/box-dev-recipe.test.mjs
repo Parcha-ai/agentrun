@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -36,10 +36,9 @@ test("the dev Dockerfile builds FROM the box image it is given, copies install-d
     "FROM ${BOX_IMAGE}",
     "COPY install-dev.sh /tmp/agentrun-box-dev/install-dev.sh",
     "COPY agentrun-dev-services /tmp/agentrun-box-dev/agentrun-dev-services",
-    "COPY op /tmp/agentrun-box-dev/op",
     "RUN sh /tmp/agentrun-box-dev/install-dev.sh && rm -rf /tmp/agentrun-box-dev",
   ]);
-  assert.deepEqual([...DEV_RECIPE], ["dev/Dockerfile", "dev/install-dev.sh", "dev/agentrun-dev-services", "dev/op"], "a change to any of them is a new dev image");
+  assert.deepEqual([...DEV_RECIPE], ["dev/Dockerfile", "dev/install-dev.sh", "dev/agentrun-dev-services"], "a change to any of them is a new dev image");
 });
 
 test("the dev recipe's hash covers the box recipe's: a changed box, or a changed dev file, is a new dev image", (t) => {
@@ -286,7 +285,10 @@ const OP_REVOKED = {
   fingerprint: "010B8302DFAA47F9CA4B5C68D4841D0963F0F5EC",
   sig: "iHUEABYKAB0WIQQBC4MC36pH+cpLXGjUhB0JY/D17AUCayR+6AAKCRDUhB0JY/D17P9sAQDEbJwEI09Jr2oYTRY2d4jkd9VG/BbQjqiuv5QKFWQtYAEArnw3vIObgtLrsQDeo6qe4jFzcabb62xfpv5VZOgA5Qk=",
 };
-const OP = read("op");
+// The shim is the box image's (box/op), which the dev image is built FROM.
+const shim = new URL("../box/op", import.meta.url);
+const OP = readFileSync(shim, "utf8");
+const BOX_INSTALL = readFileSync(new URL("../box/install.sh", import.meta.url), "utf8").replace(/\\\n\s*/g, " ");
 const OP_VERSION = /^OP_VERSION=(\S+)$/m.exec(OP)?.[1];
 const has = (name) => spawnSync("sh", ["-c", `command -v ${name}`]).status === 0;
 const NEEDS = { unzip: !has("unzip") && "needs unzip", gpgv: !has("unzip") ? "needs unzip" : !has("gpgv") && "needs gpgv" };
@@ -381,17 +383,18 @@ function opFixture(t, { serve = {}, binSum = {}, key = { key: OP_TEST_KEY, finge
 const url = (arch) => `https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip`;
 
 test("op is a shim, never the 1Password CLI: its one download is 1Password's own, pinned by the zip's and the binary's sha256 and by 1Password's key", () => {
-  assert.equal(spawnSync("sh", ["-n", fileURLToPath(dev("op"))]).status, 0);
+  assert.equal(spawnSync("sh", ["-n", fileURLToPath(shim)]).status, 0);
   assert.match(OP, /^#!\/bin\/sh\n/);
   const code = OP.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
   assert.deepEqual([...code.matchAll(/https?:\/\/[^\s"']+/g)].map((match) => match[0]), ["https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"]);
   assert.ok(OP.includes('dir="${HOME:?HOME is not set}/.local/share/agentrun-op/v$OP_VERSION"'), "the user's own folder");
-  assert.ok(INSTALL.includes('install -m 0755 -o root -g root "$here/op" "$OP_SHIM"'), "the image installs the shim");
-  assert.ok(!/cache\.agilebits\.com/.test(INSTALL), "the build never downloads the CLI");
+  assert.ok(BOX_INSTALL.includes('install -m 0755 -o root -g root "$here/op" "$OP_SHIM"'), "the box image installs the shim");
+  assert.ok(!/cache\.agilebits\.com/.test(INSTALL) && !/cache\.agilebits\.com/.test(BOX_INSTALL), "neither build downloads the CLI");
   const pinned = (name) => new RegExp(`^${name}=(\\S+)$`, "m").exec(OP)?.[1];
   for (const name of ["OP_ZIP_SHA256_AMD64", "OP_ZIP_SHA256_ARM64", "OP_SHA256_AMD64", "OP_SHA256_ARM64"]) assert.match(pinned(name) ?? "", /^[0-9a-f]{64}$/, name);
   assert.equal(pinned("OP_KEY_FINGERPRINT"), "3FEF9748469ADBE15DA7CA80AC2D62742012EA22", "1Password's code-signing key");
   assert.ok(/apt-get install [^\n]* gpgv\b/.test(INSTALL) && /for x in [^\n]* gpgv /.test(INSTALL), "the image installs gpgv and checks it is there");
+  assert.ok(/apt-get install [^\n]* unzip gpgv\b/.test(BOX_INSTALL) && /\/usr\/bin\/unzip \/usr\/bin\/gpgv "\$OP_SHIM"/.test(BOX_INSTALL), "and so does the box image, with unzip, before the shim");
 });
 
 test("op's embedded key decodes to its pinned sha256, and its v4 fingerprint is 1Password's 3FEF9748469ADBE15DA7CA80AC2D62742012EA22", () => {
@@ -504,6 +507,34 @@ function verifiedCache(fx) {
   assert.deepEqual(readFileSync(join(fx.cache, "op.sig")), Buffer.from(OP_FAKE.amd64.sig, "base64"), "op.sig is kept beside op");
   assert.deepEqual(cacheEntries(fx), ["op", "op.sig", "op.verified"], "nothing staged or set aside is left");
 }
+
+/** Every file under `root` as latin1 text, by path. */
+function filesIn(root) {
+  const out = [];
+  const walk = (dir) => {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      const stat = lstatSync(path);
+      if (stat.isDirectory()) walk(path);
+      else if (stat.isFile()) out.push([path, readFileSync(path).toString("latin1")]);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+test("op signs in from the environment alone: a run's OP_SERVICE_ACCOUNT_TOKEN, through the first call's download and a cached call, lands in no file of the box (home, cache, scratch)", { skip: NEEDS.gpgv }, (t) => {
+  const fx = opFixture(t);
+  const token = `ops_${createHash("sha256").update(String(Math.random())).digest("base64url")}`;
+  const forms = [token, Buffer.from(token).toString("base64"), Buffer.from(token).toString("hex")];
+  for (const call of ["first", "cached"]) {
+    const ran = fx.run({ env: { OP_SERVICE_ACCOUNT_TOKEN: token } });
+    assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], `${call}: ${ran.stderr}`);
+    for (const form of forms) assert.ok(!ran.stderr.includes(form), `${call}: op's words hold the token`);
+    for (const [path, text] of filesIn(fx.root)) for (const form of forms) assert.ok(!text.includes(form), `${call}: ${path} holds the token`);
+  }
+  verifiedCache(fx);
+});
 
 test("op's calls racing to repair a folder or a link at op's path each run the verified binary, and the cache ends whole", { skip: NEEDS.gpgv }, async (t) => {
   for (const kind of ["folder", "link"]) {
@@ -984,7 +1015,7 @@ test("licenses.json lists each pinned tool at install-dev.sh's version", () => {
   assert.equal(version("uv"), pin("UV_VERSION"));
   assert.equal(version("pnpm"), pin("PNPM_VERSION"));
   for (const name of ["PostgreSQL", "pgvector", "Valkey"]) assert.ok(version(name), name);
-  const op = /^OP_VERSION=(\S+)$/m.exec(read("op"))?.[1];
+  const op = /^OP_VERSION=(\S+)$/m.exec(OP)?.[1];
   assert.ok(version("1Password CLI (op)").startsWith(`${op} `), "the op shim's pinned version, never in the image");
   for (const tool of tools) assert.ok(tool.license && tool.source, tool.name);
 });

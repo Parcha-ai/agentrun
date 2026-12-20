@@ -37,6 +37,7 @@ import { JournalPositionChanged, type Command, type Store } from "../store/store
 import { limitsNowOf, type RunLimits } from "../run-limits.js";
 import type { LedgerCharge, LedgerProof } from "../store/usage-snapshots.js";
 import type { Claim } from "./loop-contract.js";
+import type { BesideHost } from "./metrics.js";
 
 /** Announce the report before it waits behind another amendment. Keep the
  *  price callback behind all the existing receipt and claim checks. A stale
@@ -75,7 +76,10 @@ export { digest as receiptDigest };
 export const reportDigest = (observed: string, usd: number) => digest(JSON.stringify([observed, usd]));
 // A refused redirect's record (`refused`) names no copy: the child wrote nothing on the other receipt, so usage sets
 // nothing aside there, whatever that receipt's own reports are.
-type Mismatch = { intended: string; observed: string; usd: number; report?: string; refused?: true };
+// Delivery names both receipts before the child can write a charge. Only its
+// acknowledgement tells us which charge on the destination to set aside.
+type Redirect = { intended: string; observed: string; usd: number };
+type Mismatch = Redirect & { report?: string; refused?: true };
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
  *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
@@ -84,7 +88,7 @@ type Open = { readonly meteredMcp?: true; readonly fal?: true; readonly unpriced
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
-type Charges = Record<string, { fal?: true; turnId: string; micros: number; amendRate?: number; corrected?: true; inherited?: { meter: Meter; rate?: number } }>;
+type Charges = Record<string, { fal?: true; turnId: string; micros: number; by?: string; amendRate?: number; corrected?: true; inherited?: { meter: Meter; rate?: number } }>;
 type Folded = { count: number; hostCount?: number; hash: string; run: number; turn: number; turnId: string };
 type Metered = Record<number, number>;
 function metered(previous: Metered | undefined, through: number, micros: number): Metered {
@@ -102,7 +106,19 @@ function sampled(booked: Metered, through: number) {
   if (micros) pending[end] = micros;
   return { pending, micros };
 }
-type Row = { readonly by?: Record<string, number>; readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+// `booked`: the host booking ids of ordinary steps (no turn) closed, at any charge. A turn's keep theirs in `charges`.
+export type Row = { readonly booked?: readonly string[]; readonly by?: Record<string, number>; readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly pendingRedirects?: readonly Redirect[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+
+/** The host booking ids this ledger answers for: its open steps', its turns' positive charges' and its ordinary closed
+ *  steps' (`booked`), whatever they closed at. A step closed at 0 is the host's still: its child's hold under that id
+ *  (its settle written after the host's, or never) is not spend. A child's paid request is left out of the cap's read
+ *  beside the host (besideHostSpend) only by one of these. */
+function hostBooked(at: Row): ReadonlySet<string> {
+  const ids = new Set(at.booked);
+  for (const step of Object.values(at.open)) if (step.ledgerId) ids.add(step.ledgerId);
+  for (const [id, charge] of Object.entries(at.charges ?? {})) if (charge.micros > 0) ids.add(id);
+  return ids;
+}
 
 /** Only positive durable charges from this turn can cover unknowns. Failed writes and releases cannot. */
 export async function keptCharges(store: Pick<Store, "settings">, runId: string, turnId: string) {
@@ -131,7 +147,15 @@ export async function journalBookings(store: Pick<Store, "settings">, runId: str
   const journal = (folded?.count ?? 0) - hosts;
   const prefix = folded && hosts <= hostCount && journal <= ordered.length - hostCount &&
     (folded.count === ordered.length ? hash : proofHash([...ordered.slice(0, hosts), ...ordered.slice(hostCount, hostCount + journal)])) === folded.hash;
-  const ledgerProof: LedgerProof = { count: ordered.length, hash, ...(hostCount && { hostCount }), ...(prefix && { after: folded.hash }) };
+  // Count all mirrors before dropping the acknowledged prefix. A token and a
+  // tool at the same provider can have different rates on this turn.
+  const mirrors = new Map<string, number>();
+  for (const { provider, meter = "tools", providerMicros } of ordered) {
+    if (!provider) continue;
+    const key = provider + "/" + meter;
+    mirrors.set(key, (mirrors.get(key) ?? 0) + providerMicros);
+  }
+  const ledgerProof: LedgerProof = { count: ordered.length, hash, mirroredBy: Object.fromEntries(mirrors), ...(hostCount && { hostCount }), ...(prefix && { after: folded.hash }) };
   const ledgerCharges = prefix ? [...ordered.slice(hosts, hostCount), ...ordered.slice(hostCount + journal)] : ordered;
   return { ledgerProof, ...(ledgerCharges.length && { ledgerCharges }) };
 }
@@ -212,7 +236,7 @@ function turnSpendOf(at: Row, turn: Budget | undefined, explicit: number | undef
 export async function receiptReports(settings: Store["settings"] | undefined, runId: string) {
   const row = await settings?.get(runnerLedgerKey(runId)) as Row | undefined;
   const committed = Object.entries(row?.awaiting ?? {}).flatMap(([key, step]) => step.reported === undefined ? [] : [{ key, usd: step.reported }]);
-  return { committed, mismatches: row?.mismatches ?? [] };
+  return { committed, mismatches: row?.mismatches ?? [], ...(row?.pendingRedirects && { pendingRedirects: row.pendingRedirects }) };
 }
 
 export type ReceiptReports = Awaited<ReturnType<typeof receiptReports>>;
@@ -314,7 +338,7 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
 }
 
 // Round each protected hold up. Decimal multiplication reserves exactly 110 micros for 100 at 1.1x.
-function protectedMicros(usd: number, rate = 1): number {
+export function protectedMicros(usd: number, rate = 1): number {
   let coefficient = 1n, power = 6;
   for (const part of [usd, rate]) {
     const [mantissa, exponent = "0"] = String(part).split("e");
@@ -365,7 +389,7 @@ type LedgerStore = Pick<Store, "runs" | "settings" | "commands">;
 const owners = new WeakMap<LedgerStore, Map<string, WeakRef<Owner>>>();
 const admitting = new AsyncLocalStorage<{ owner: object; request?: TurnAsk }>();
 export function protectedLedger(store: LedgerStore, claim: Claim,
-    launch: Pick<import("../run-launch.js").RunLaunch, "turnRates" | "maxCostUsd">, log?: (line: string) => void) {
+    launch: Pick<import("../run-launch.js").RunLaunch, "turnRates" | "maxCostUsd" | "limits">, log?: (line: string) => void) {
   const rate = turnRate(launch.turnRates, claim.runId, true);
   const key = JSON.stringify([claim.runId, claim.epoch]);
   let ledgers = owners.get(store);
@@ -373,13 +397,17 @@ export function protectedLedger(store: LedgerStore, claim: Claim,
   const active = ledgers.get(key)?.deref();
   if (active) return active;
   if (ledgers.size > 64) for (const [id, ref] of ledgers) if (!ref.deref()) ledgers.delete(id);
-  const ledger = runnerLedger(store, claim, launch.maxCostUsd, log, rate, () => store.runs.turnBudget(claim));
+  const ledger = runnerLedger(store, claim, launch.maxCostUsd, log, rate, () => store.runs.turnBudget(claim), launch.limits);
   ledgers.set(key, new WeakRef(ledger));
   return ledger;
 }
 
-export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions" | "readJournal" | "runs" | "runAttempts" | "usageSnapshots">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: Rate, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>, limits?: RunLimits, childSpend?: () => Promise<number | null>): RunnerLedger & TurnReservations {
+export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions" | "readJournal" | "runs" | "runAttempts" | "usageSnapshots">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: Rate, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>, limits?: RunLimits, childSpend?: (host: BesideHost, byMicros: Map<string, number>) => Promise<number | null>): RunnerLedger & TurnReservations {
   const key = runnerLedgerKey(claim.runId);
+  // An ordinary step's host booking id joins `booked` once, and only on a ledger the cap reads its child's spend beside
+  // (childSpend, a hosted Jev binding): every other run's row is written as before. Undefined when nothing is added.
+  const bookedWith = (was: readonly string[] | undefined, id: string | undefined) =>
+    !childSpend || id === undefined || was?.includes(id) ? undefined : [...(was ?? []), id];
   // Only live handoffs on this claim can make a refusal transient. No credit
   // is given for them: a retry always reads the cut and prices the hold anew.
   const handingOff = new Set<string>();
@@ -441,6 +469,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const meters = await store.toolAdmissions.bookingMeters(claim.runId, keyed, "all");
     let open: Record<string, Open> | undefined;
     let charges: Charges | undefined;
+    let booked: string[] | undefined;
     const turn = at.turn && { ...at.turn };
     let settled = at.settled;
     const by = { ...at.by };
@@ -459,10 +488,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       if (step.ledgerId && turn && charge > 0) {
         charges ??= { ...at.charges };
         charges[step.ledgerId] = { turnId: turn.id, micros: charge };
-      }
+      } else if (step.ledgerId && !turn) booked = bookedWith(booked ?? at.booked, step.ledgerId) ?? booked;
       delete open[id];
     }
-    return open ? { ...at, open, settled, ...(Object.keys(by).length && { by }), ...(turn && { turn }), ...(charges && { charges }) } : at;
+    return open ? { ...at, open, settled, ...(Object.keys(by).length && { by }), ...(turn && { turn }), ...(charges && { charges }), ...(booked && { booked }) } : at;
   };
 
   /** The row at this claim's first step: an earlier claim's open steps closed (counted at their holds, a hold-only one
@@ -480,6 +509,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const turn = was?.turn && { ...was.turn };
     const awaiting = { ...was?.awaiting };
     const charges = { ...was?.charges };
+    let booked = was?.booked;
     // A keyed dispatch may still prove nonexecution. Keep it counted and
     // addressable across a reclaim until that exact generation is retired.
     const open: Record<string, Open> = {};
@@ -495,7 +525,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       }
       if (turn) turn.settled += step.usd;
       if (step.ledgerId && turn) charges[step.ledgerId] = { turnId: turn.id, micros: step.usd, ...(step.fal && !step.receipt && { fal: true }),
-        ...(step.meter && { inherited: { meter: step.meter, ...(step.rate !== undefined && { rate: step.rate }) } }) };
+        ...(step.meter && { ...(step.by && { by: step.by }), inherited: { meter: step.meter, ...(step.rate !== undefined && { rate: step.rate }) } }) };
+      else if (step.ledgerId) booked = bookedWith(booked, step.ledgerId) ?? booked;
       const { receipt, meteredMcp, ...amount } = step;
       if (meteredMcp && !receipt) missing++;
       // A receipt kept with the step's charge as its ceiling (its hold: an estimate) may lower it once, never raise it.
@@ -503,8 +534,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const ceiling = kept !== undefined && reservationMicros(kept, step.rate) === step.usd ? { ceilingUsd: kept } : {};
       if (receipt) awaiting[receipt.key] ??= { ...amount, ...(turn && { turnId: turn.id }), step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...ceiling, ...evidenceFields(receipt) };
     }
-    const fresh = await replayMeters({ ...(Object.keys(by).length && { by }), ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
-      ...(was?.mismatches ? { mismatches: was.mismatches } : {}) });
+    const fresh = await replayMeters({ ...(Object.keys(by).length && { by }), ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(booked && { booked }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+      ...(was?.mismatches ? { mismatches: was.mismatches } : {}),
+      ...(was?.pendingRedirects && { pendingRedirects: was.pendingRedirects }) });
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     // A claim can be lost before the send. Count candidates only after the transition lands.
     if (missing && was && was.epoch < claim.epoch) {
@@ -535,15 +567,20 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   };
   // A held Jev decision may use the shared pool and TypeSafe's allowance, never the part
   // of another provider's allowance that provider has yet to draw. Rates are already applied.
-  const capNow = async (at: Row, tag?: string) => {
+  const capNow = async (at: Row, journalBy: ReadonlyMap<string, number>, tag?: string) => {
     if (launchCapUsd === undefined) return undefined;
     const commands = await store.commands(claim.runId, 0);
     const cap = capOf(launchCapUsd, commands)!;
     if (tag !== "operator_jev" || !limits) return cap;
     const paid = { ...at.by };
     for (const step of Object.values(at.open)) if (step.by) paid[step.by] = (paid[step.by] ?? 0) + step.usd;
-    const reserved = limitsNowOf(limits, commands)!.allowances.reduce((sum, a) =>
-      sum + (a.provider === "typesafe" ? 0 : Math.max(0, micro(a.usd) - (paid[a.provider] ?? 0))), 0);
+    // The journal share is in the same rated micros as settled and open steps.
+    // Round only the resulting cap, since individual shares can be fractional.
+    const reserved = limitsNowOf(limits, commands)!.allowances.reduce((sum, a) => {
+      if (a.provider === "typesafe") return sum;
+      const used = (paid[a.provider] ?? 0) + (journalBy.get(a.provider) ?? 0);
+      return sum + Math.max(0, micro(a.usd) - used);
+    }, 0);
     return cap - reserved / 1e6;
   };
   const settledRead = async (): Promise<LedgerRead> => {
@@ -556,7 +593,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     // Admission's own cap read (capNow): undefined exactly when the run has no cap, which is when its learning room is
     // the guard's (learning-end.ts guardBound); turnSpendOf reads it only for whether it is undefined, so a step's tag
     // never changes which of the run's or the turn's spend this reads.
-    const explicit = await capNow(at);
+    const explicit = await capNow(at, turn.journalBy ?? new Map());
     const { own, credit } = turnSpendOf(at, turn, explicit);
     // The bookings `own` holds, from the same row: with a cap, every charge kept by booking (`own` is the run's settled);
     // under the guard, the cut's turn's, and only while the row's own turn is the cut's (reconcileBookings keeps it), as
@@ -626,7 +663,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     if (!owed) {
       if (unpricedMeter) throw new Error("A recorded MCP meter is unpriced.");
       const turn = await turnBudget?.();
-      const explicit = await capNow(at, request.tag);
+      // A protected budget already counts the journal and subtracts reservations
+      // from room even when live spend is null. Never add a second journal read.
+      const journalBy = turn?.journalBy ?? new Map<string, number>();
+      const beside = launchCapUsd !== undefined && !turn && request.tag === "operator_jev" && childSpend ? await childSpend({ booked: hostBooked(at) }, journalBy) : 0;
+      if (beside === null) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the run has unpriced work.`);
+      const explicit = await capNow(at, journalBy, request.tag);
       const read = turnSpendOf(at, turn, explicit);
       at = read.at;
       const cap = turn && explicit !== undefined && meter === "tokens" && options?.compiling?.()
@@ -636,10 +678,6 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         // The runner only sees a subset of all charges. Never subtract
         // unrelated, earlier model spend from this ledger's open holds (turnSpendOf).
         const { own, measured, heldElsewhere, credit: settledCredit } = read;
-        // The turn cut already includes the journal. For ordinary capped runs read it under the
-        // same lock as admission, since a direct Jev decision has no child-side cap check.
-        const beside = !turn && request.tag === "operator_jev" && childSpend ? await childSpend() : 0;
-        if (beside === null) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the run has unpriced work.`);
         const tally = measured + own - settledCredit + micro(beside);
         // A reclaim can keep a hold open after the journal billed that booking.
         // Credit only the part already in this cap's spend, leaving the hold releasable.
@@ -716,7 +754,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   });
 
   /** Closes step `id` in memory at once; its write goes in its turn, never waited for by the settle. */
-  const close = (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2], ratedMicros?: number, amendable = false): Promise<void> => inTurn(async () => {
+  const close = (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2], ratedMicros?: number, amendable = false, servedBy?: string): Promise<void> => inTurn(async () => {
     const at = row;
     const step = at?.open[id];
     if (!at || !step) return;
@@ -732,12 +770,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const given = options?.givenBack ? undefined : options?.awaitingCharge;
     const ceiling = given?.ceilingUsd;
     const receipt = usd === null ? (ceiling === undefined ? given : undefined) : typeof usd === "number" && Number.isFinite(usd) && usd > 0 && ceiling === usd ? given : undefined;
-    const next: Row = { ...at, settled: at.settled + charge, open,
-      ...(step.by && { by: { ...at.by, [step.by]: (at.by?.[step.by] ?? 0) + charge } }),
+    const booked = at.turn ? undefined : bookedWith(at.booked, step.ledgerId);
+    // A routed model draws the serving provider's allowance at its settled rate.
+    const by = limits && servedBy && ratedMicros !== undefined ? servedBy : step.by;
+    const next: Row = { ...at, settled: at.settled + charge, open, ...(booked && { booked }),
+      ...(by && { by: { ...at.by, [by]: (at.by?.[by] ?? 0) + charge } }),
       ...(step.computeEnd !== undefined && { compute: metered(at.compute, step.computeEnd, charge) }),
       ...(step.ledgerId && at.turn && (charge > 0 || amendable) && {
         charges: { ...at.charges, [step.ledgerId]: { turnId: at.turn.id, micros: charge,
-          ...(amendable && step.meter && { amendRate: step.rate }) } },
+          ...(amendable && step.meter && { amendRate: step.rate, ...(by && { by }) }) } },
       }),
       ...(at.turn && { turn: { ...at.turn, settled: at.turn.settled + charge,
         ...(step.computeEnd !== undefined && { compute: metered(at.turn.compute, step.computeEnd, charge) }) } }),
@@ -792,7 +833,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         if (!first && micros === was.micros) return;
         const released = was.micros - micros;
         const next = { ...at, settled: at.settled - released,
-          charges: { ...at.charges, [id]: { turnId: was.turnId, micros, amendRate: rate, corrected: true as const } },
+          ...(was.by && { by: { ...at.by, [was.by]: (at.by?.[was.by] ?? 0) - released } }),
+          charges: { ...at.charges, [id]: { turnId: was.turnId, micros, amendRate: rate, corrected: true as const, ...(was.by && { by: was.by }) } },
           ...(at.turn?.id === was.turnId && { turn: { ...at.turn, settled: at.turn.settled - released } }) };
         await persist(next);
         row = next;
@@ -813,7 +855,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           const micros = reservationMicros(usd, rate);
           const delta = micros - was.micros;
           const charges = { ...at.charges, [id]: { turnId: was.turnId, micros } };
-          const next = { ...at, charges, settled: at.settled + delta,
+          const by = { ...at.by };
+          if (was.by) by[was.by] = (by[was.by] ?? 0) - was.micros;
+          const provider = servedBy ?? was.by;
+          if (limits && provider) by[provider] = (by[provider] ?? 0) + micros;
+          const next = { ...at, charges, settled: at.settled + delta, ...(limits && { by }),
             ...(at.turn?.id === was.turnId && { turn: { ...at.turn, settled: at.turn.settled + delta } }) };
           await persist(next);
           row = next;
@@ -821,7 +867,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       }
       const charge = usd !== null && Number.isFinite(usd) && usd >= 0 && servedBy
         ? reservationMicros(usd, rateOf(servedBy, meter)) : undefined;
-      await close(id, usd, undefined, charge, amendable);
+      await close(id, usd, undefined, charge, amendable, servedBy);
       if (!row?.open[id]) kernel.delete(id);
     },
     over(child, rated) {
@@ -896,7 +942,23 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               }
               // Commit before delivery. If the acknowledgement is lost, the
               // next claim can deliver this same amount without another delta.
-              if (held.reported !== undefined) return (usd = held.reported);
+              const intended = digest(key);
+              const observed = digest(matched);
+              const recordDelivery = (value: Row, amount: number): Row => {
+                if (matched === key || value.pendingRedirects?.some(m => m.intended === intended && m.observed === observed)) return value;
+                return { ...value, pendingRedirects: [...(value.pendingRedirects ?? []), { intended, observed, usd: amount }] };
+              };
+              if (held.reported !== undefined) {
+                // A retry can name a new destination. Record it before delivery,
+                // without moving the committed amount a second time.
+                const next = recordDelivery(at, held.reported);
+                if (next !== at) {
+                  writing = persist(next).then(() => { row = next; });
+                  await writing;
+                }
+                if (live) return (usd = held.reported);
+                return;
+              }
               // A source refused on a redirect keeps the amount its record holds, which usage reads: its own report later
               // commits that same figure, never a second price.
               const redirected = (row ?? at).mismatches?.find((m) => m.intended === digest(key) && m.observed !== digest(key))?.usd;
@@ -907,12 +969,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
               // A sponsored price or a floor cannot be reconstructed from a multiplier.
               const delta = held.fixedRating ? 0 : reservationMicros(amount, held.rate) - held.usd;
-              const next = { ...at, awaiting, settled: at.settled + delta,
+              const next = recordDelivery({ ...at, awaiting, settled: at.settled + delta,
                 ...(held.by && { by: { ...at.by, [held.by]: (at.by?.[held.by] ?? 0) + delta } }),
                 ...(held.ledgerId && held.turnId && {
                   charges: { ...at.charges, [held.ledgerId]: { turnId: held.turnId, micros: held.usd + delta } },
                 }),
-                ...(at.turn && at.turn.id === held.turnId && { turn: { ...at.turn, settled: at.turn.settled + delta } }) };
+                ...(at.turn && at.turn.id === held.turnId && { turn: { ...at.turn, settled: at.turn.settled + delta } }) }, amount);
               writing = persist(next).then(() => { row = next; });
               await writing;
               if (held.fixedRating) log(`event=kept_rating step=${held.step} receipt=${digest(key)}`);
@@ -975,7 +1037,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
                 ...(matched !== key && usd !== accepted ? { report: reportDigest(observed, accepted) } : {}) }
               : undefined;
             const { [key]: _done, ...awaiting } = row.awaiting;
-            const next = { ...row, awaiting, ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
+            // Confirm just this delivery. A later acknowledgement on another
+            // receipt cannot identify a charge left by a lost response.
+            const { pendingRedirects, ...rest } = row;
+            const remaining = pendingRedirects?.filter(m => m.intended !== digest(key) || m.observed !== observed);
+            const next = { ...rest, awaiting, ...(remaining?.length && { pendingRedirects: remaining }),
+              ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
             await persist(next);
             row = next;
             if (mismatch) log(`level=error event=charge_mismatch step=${held.step} receipt=${mismatch.intended} child_receipt=${mismatch.observed} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);

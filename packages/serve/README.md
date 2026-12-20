@@ -2613,9 +2613,48 @@ with too little left they are dropped and spend nothing. GET `/v2/runs/{run_id}`
 | An owner's replay, an SDK run's compile turn | Tied to no run's key | 409 or skipped, in words |
 | A trigger's firing | Starts a run with no key | 422 `model_key_required` for the firing |
 
-Jev and the other decision providers run on their own keys (`TYPESAFE_API_KEY`, `PARALLEL_API_KEY`,
-`OPENROUTER_API_KEY`), which are not model keys and which a run's key does not replace. On a run that brings its own
-key, no model key is on the env its decision nodes run under, so Jev's route on an openrouter.ai gateway's key is off.
+### Jev on a model gateway
+
+For LiteLLM with a TypeSafe pass-through, set `AGENT_MODEL_BASE_URL` to the gateway at startup on the server
+and every runner. Use HTTPS or a trusted loopback forwarder. Serve drops a trailing `/v1` and sends Jev requests
+to `/typesafe/v1/systemone`. Supply a separate virtual key restricted to this route as
+`AGENTRUN_JEV_OPERATOR_KEY`. The runner keeps the key and admits each run's request before sending it.
+For page checks the run sends only bounded text. The runner supplies the questions and returns the verdict.
+
+| AGENTRUN_JEV_ROUTE | Workflow decisions and web ranking | Page, browser and MCP result checks |
+| --- | --- | --- |
+| `operator_gateway` | Operator account, including runs without a model key | Operator account |
+| `run_gateway` | Workflow decisions require the run's own model key. Protected direct-web runs skip ranking even with a key. | Operator account |
+
+With `run_gateway` and direct web admission (`tool_admission_v1`), a ranking request is refused before
+dispatch with “Web admission unavailable for this route.” The run's key incurs no ranking charge.
+
+On `operator_gateway`, workflow decisions default to `jev-1.16.0`. A node may explicitly name `jev-1.16.0` or
+`jev-1.14.0`. Serve rejects other models before sending a request. Ranking and guard checks always use
+`jev-1.16.0`. On `run_gateway`, the run may choose its decision model.
+
+Both selections keep decision and ranking receipts and spend limits. On the operator route, decisions and
+ranking draw the run's `typesafe` allowance and pool unless `AGENTRUN_ABSORBED_PROVIDERS` includes `typesafe`.
+Guard checks never draw on the run's budget.
+
+`AGENTRUN_JEV_OPERATOR_RUN_USD` sets the operator spend safety ceiling per run, including runs in the runner process. It defaults to
+USD 0.50 when unset. Set it to a non-negative decimal amount in USD.
+`0` turns off operator Jev calls. In gate mode a missing check withholds the page. Set the guard mode to off to skip checks.
+An empty or malformed value prevents the server and runner from starting. Both routes count operator
+guard calls against it. The operator route also counts decisions and ranking, including absorbed calls.
+The runner reserves the input bound before sending, rounds spend up to a microdollar and retains the hold
+for an unknown outcome across restarts. Raising the run budget cannot raise the operator ceiling.
+When a check cannot fit, gate withholds the content. Shadow and warn record the check as unjudged with
+reason `operator_jev_ceiling`. Off skips the check. A refused decision or ranking fails its step.
+Runs in the runner process use the same ceiling for operator decisions and checks. A page held by a
+positive ceiling there can be retried. Operator ranking requires an isolated run with a ranking handle.
+
+A missing operator key makes operator checks unavailable. A bad route or gateway makes Jev unavailable.
+Neither selection uses a saved gateway, direct TypeSafe key or OpenRouter as a fallback. Capabilities report
+configuration. To verify access, make a test decision and check the account on the gateway.
+
+Leave the selector unset to use the automatic routes, including a direct `TYPESAFE_API_KEY` or OpenRouter.
+Parallel and OpenRouter retain their own provider keys.
 
 ### Per-run tool keys
 
@@ -3469,12 +3508,13 @@ body stays available. In page shadow mode, each `browser_read` or `snapshot` log
 and delivered before inline clipping, whether gate would truncate, cache status, the check's failure code as `guard_error` (`none` when the check ran) and latency.
 A cache hit reports the shared verdict's coverage and this read's wait time.
 
-The operator pays for page checks on the server's TypeSafe key (`TYPESAFE_API_KEY`, set or saved).
+The operator pays for page checks. See [Jev on a model gateway](#jev-on-a-model-gateway).
 Page checks never use a run's gateway key or enter its ledger. The startup log `page_guard_config` and
-`GET /capabilities` field `page_guard` report the mode and configured route. The route is `direct` with the
-key and web Jev enabled, otherwise `unavailable`. This reports configuration without probing TypeSafe.
+`GET /capabilities` field `page_guard` report the mode and configured route without a probe.
+The route is `operator_gateway` on either configured gateway selection, `direct` with a set or saved
+`TYPESAFE_API_KEY` on automatic routing, or `unavailable` without the required credentials or with web Jev off.
 Each guard request writes a `page_guard_usage` server log record with the operator's usage and cost when known.
-A gateway-only server logs each unavailable decision.
+A server without an operator judge logs each unavailable decision.
 
 With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
 the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
@@ -3485,7 +3525,7 @@ for a positive verdict. Failed checks, and checks with no page judge, log their 
 log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
 All modes delimit the model's page text as untrusted content, including when Jev is disabled.
 
-Where the server holds a TypeSafe key (`TYPESAFE_API_KEY`, set or saved), Jev runs on the web tools by default, and
+On automatic routing, where the server holds a TypeSafe key (`TYPESAFE_API_KEY`, set or saved), Jev runs on the web tools by default, and
 run content goes to TypeSafe. Each `web_search` sends TypeSafe its objective and each result's URL, title, snippet and
 published date (when the provider gives one).
 Each `web_fetch` given an objective sends TypeSafe the page's text (up to 1,000,000 characters, in chunks) and the
@@ -4167,6 +4207,29 @@ and the next command that asks for the key gets it again.
 A pane is told the names it may ask for: its instructions end with a generated "Keys" section (`Keys: GH_TOKEN,
 LINEAR_API_KEY.`, and the command), read from the grants at each claim. It holds names only, never a reference or a
 value. An agent granted nothing gets no such section.
+
+#### A run's own token
+
+A host that keeps one service account per workspace (a hosted backend in front of this server) starts each run with
+its workspace's token instead: `onepassword_token` on `POST /agents/{agent_id}/runs`, `POST /runs` or a message
+(`capabilities.features.run_onepassword`). It is a launch secret, as `model_key` is: taken off the body before anything
+reads it, sealed with the run's launch, erased when the run ends, and never in the run's saved body, its timeline, its
+view, a log or an Idempotency-Key's fingerprint. Each claim of the run opens it and carries it into the run's redactor
+before any command runs, so the token, its base64 and its hex are cut from what the run writes. Then every shell
+command of the run (bash, a background command, a computer's shell, a pane's commands) gets it as
+`OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, and the box image's `op` (the 1Password CLI's shim) signs
+in with it: `op read op://Vault/Item/field` and `op run -- cmd` work as they do on a laptop. Nothing writes it to a file,
+the image or the run's folder. A shell under a bash policy is handed none. The run's 1Password references (an MCP
+header, a pane's grants) are read with the run's token too, never the server's own: a server that sets
+`OP_SERVICE_ACCOUNT_TOKEN` where it starts serves its own runs with it, and a run that brings its own reads with that.
+An API-only server (`AGENTRUN_API_ONLY=1`), which hosts many workspaces, never reads with its own token: a run there
+that brings none reads no 1Password, and its commands get no `OP_SERVICE_ACCOUNT_TOKEN`. Its runners learn it from the
+store, where the server holds it at start. A self-hosted server keeps its own token for runs that bring none.
+A message that brings a token replaces the run's from its next claim on, for its commands and its 1Password references
+alike; one that brings none keeps it. A run that ended has its token erased with its launch secrets, so a message that
+opens it again brings the token afresh. The runner that claims the run reads the token, so while a runner of a release
+that does not know it is there, a start or a message that brings one is 503 `unavailable` and
+`capabilities.features.run_onepassword` is false.
 
 ## MCP servers
 
@@ -6927,9 +6990,12 @@ The built-in harnesses promise `exact`, `every_call` and `proxy`. These fields a
 
 ## Decision workflows
 
-A workflow's typed questions (its `judge`, `pick`, `sift`, `route` and `ask` nodes) run on a decision provider when
-this server's environment sets the provider's key. They are fast decisions, not agent turns: one request per node, with
-typed answers and their probabilities.
+A workflow's typed questions (its `judge`, `pick`, `sift`, `route` and `ask` nodes) run on a decision provider.
+Each node makes one request for typed answers and their probabilities.
+
+For hosted Jev, [choose the model gateway account](#jev-on-a-model-gateway). Use the `jev` provider for
+Jev models on that route. Explicit Jev requests through the OpenRouter provider are refused before sending.
+With automatic routing the server uses the following provider keys.
 
 - Jev, TypeSafe's System One, through `@parcha/agentrun-jev`, answers a node that names no provider.
   Both direct and gateway TypeSafe requests default to `jev-1.16.0`. Set the node's `model` to use another version.
@@ -7866,14 +7932,18 @@ and says how its figure was reached.
   Since `toolsusd/6`, nor is a paid call the run ended with no figure for (its charge unknown: cut by a stop or a lost
   claim, or settled with none): it is absorbed (`absorbed: "cut_unpriced"` on its usage line) and never billed, so an
   ended run's `tools_usd` is what its calls with a figure cost, where before it read null.
-- `billable_usd` (on `GET /runs/{id}` alone, `billable/2`): `usd` less what its absorbed usage lines cost, the figure a
-  caller bills the run's owner by. `usd`, `total` and `all_in_usd` keep the absorbed time so the run's cost record is
-  whole; `billable_usd` alone leaves it out. With no absorbed line it is exactly `usd` (an imported, native or SDK run
-  has none), so a run whose `usd` is known never has it null for want of a race; while the run is at work it is `usd`
-  less the absorbed time booked so far, read from the same journal records as `usd`, and a bound `usd` gives a bound. Null only when `usd` is null or an absorbed
-  line's cost is unknown. Since `billable/2`, one exception: an ended run whose every unknown part is a paid call
-  absorbed with no figure (`absorbed: "cut_unpriced"`) reports its known billable lines, those calls left out; its
-  `usd` and `unpriced` stay as they are, and `learning_spend` reads its room and `bill_usd` against those lines.
+- `billable_usd` (on `GET /runs/{id}` alone, `billable/3`) excludes every usage line with `billable: false` from
+  `usd` exactly once. For example, when a runner stops during a request and the next attempt sends it again,
+  the unfinished request is excluded even without an `absorbed` tag. While the run is active the deduction uses the same snapshot as `usd`.
+  An ended job has an exact bill if its journal matches the stored bound and all holds are on excluded
+  requests with a priced retry in the same session and logical turn.
+  The run read omits `upper_bound` and reports gross `usd` as null, keeping `so_far_usd` and `unpriced`.
+  The usage total keeps its bound. Learning room reserves that whole bound even though the bill counts
+  only the exact billable lines. If a hold is billable, a retry has no price, or the totals disagree,
+  the run keeps `upper_bound`, reports the full bound in `billable_usd` and leaves `learning_spend.bill_usd` null.
+  The `billable/2` exception still applies when an ended run's only unknowns are paid calls marked
+  `cut_unpriced` and the remaining costs are exact. Then `billable_usd` gives the known billable lines while
+  `usd` stays null. Otherwise an unknown total or excluded cost makes `billable_usd` null.
 - `GET /stats` (`cost.basis`) and `GET /usage` (`basis`) say the same words over the runs they sum: `estimate` when any
   run's is, else `reported` when any run's is, else `unpriced`. A run whose end stored no basis (one that ended before
   this, or a workflow run: its run read still says its basis from its booking) counts as `estimate` when it cost anything.

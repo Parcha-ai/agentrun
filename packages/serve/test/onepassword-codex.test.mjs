@@ -14,6 +14,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -24,8 +25,10 @@ import { VaultLease } from "../dist/onepassword/lease.js";
 import { LATE, paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { SECRET_USAGE } from "../dist/onepassword/secret-command.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
+import { parse as parseToml } from "smol-toml";
 
-const { bridgeConnection, runnerCodex } = await import("../dist/runner/codex-attach.js");
+const { bridgeConnection, PANE_COMMAND_ENV, PANE_MODEL_KEY_ENV, runnerCodex, sessionConfig } = await import("../dist/runner/codex-attach.js");
+const { PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { secretRun } = await import("../dist/onepassword/codex-secrets.js");
 
@@ -70,8 +73,10 @@ async function paneKeys(t, grants = GRANTS, { readMs = () => 0 } = {}) {
 }
 
 /** A sandbox's computer client whose processes run here: process.start, write, read and signal as the protocol has them.
- *  `written`: every byte written to a process's stdin (the frames the relay sent exec-server). */
-function localClient() {
+ *  `written`: every byte written to a process's stdin (the frames the relay sent exec-server). `env`: variables each
+ *  process starts with besides PATH and HOME, as computerd gives each program the same list. `files`: what files.read
+ *  answers, by path (any other path is not found). exec.run runs here with the same environment. */
+function localClient(env = {}, files = {}) {
   const procs = new Map();
   const written = [];
   let next = 0;
@@ -79,13 +84,23 @@ function localClient() {
     async call(method, params) {
       if (method === "process.start") {
         const id = `x${++next}`;
-        const child = spawn(params.argv[0], params.argv.slice(1), { stdio: ["pipe", "pipe", "ignore"], env: { PATH: process.env.PATH, HOME: tmpdir() } });
+        const child = spawn(params.argv[0], params.argv.slice(1), { stdio: ["pipe", "pipe", "ignore"], env: { PATH: process.env.PATH, HOME: tmpdir(), ...env } });
         const p = { child, out: Buffer.alloc(0), exited: false, waiters: [] };
         const wake = () => p.waiters.splice(0).forEach((w) => w());
         child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, d])), wake()));
         child.on("exit", () => ((p.exited = true), wake()));
         procs.set(id, p);
         return { ok: true, value: { id } };
+      }
+      if (method === "files.read") {
+        if (!(params.path in files)) return { ok: false, error: { code: "not_found", message: `${params.path}: no such file` } };
+        const bytes = Buffer.from(files[params.path]);
+        const part = bytes.subarray(params.offset ?? 0, (params.offset ?? 0) + (params.length ?? bytes.length));
+        return { ok: true, value: { data: part.toString("base64"), eof: (params.offset ?? 0) + part.length >= bytes.length, size: bytes.length } };
+      }
+      if (method === "exec.run") {
+        const ran = await new Promise((resolve) => execFile(params.argv[0], params.argv.slice(1), { env: { PATH: process.env.PATH, HOME: tmpdir(), ...env }, encoding: "buffer" }, (error, stdout) => resolve({ code: error ? (error.code ?? 1) : 0, stdout })));
+        return { ok: true, value: { exitCode: ran.code, stdout: ran.stdout.toString("base64"), stderr: "", timedOut: false, truncated: false } };
       }
       const p = procs.get(params?.id);
       if (method === "process.write") return written.push(Buffer.from(params.data, "base64").toString("utf8")), p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
@@ -107,7 +122,8 @@ const fakeSocket = () => Object.assign(new EventEmitter(), { readyState: 1, OPEN
 
 /** Codex's process/start for a shell command, as app-server 0.172 sends it (its exec_command): the command under
  *  `/bin/bash -lc`, its folder a file URI, the environment Codex adds and its policy for the rest. */
-const startFrame = (id, processId, command, folder, shell = ["/bin/bash", "-lc"]) => ({
+const CODEX_DEFAULT_POLICY = { inherit: "all", ignoreDefaultExcludes: true, exclude: ["CODEX_VERSION"], set: {}, includeOnly: [] };
+const startFrame = (id, processId, command, folder, shell = ["/bin/bash", "-lc"], envPolicy = CODEX_DEFAULT_POLICY) => ({
   id,
   method: "process/start",
   params: {
@@ -116,7 +132,7 @@ const startFrame = (id, processId, command, folder, shell = ["/bin/bash", "-lc"]
     argv: [...shell, command],
     cwd: pathToFileURL(folder).href,
     env: { TERM: "dumb", CODEX_CI: "1", PAGER: "cat" },
-    envPolicy: { inherit: "all", ignoreDefaultExcludes: true, exclude: ["CODEX_VERSION"], set: {}, includeOnly: [] },
+    envPolicy,
     tty: false,
     pipeStdin: false,
     arg0: null,
@@ -127,14 +143,16 @@ const startFrame = (id, processId, command, folder, shell = ["/bin/bash", "-lc"]
 });
 
 /** Codex's environment connection, relayed to the pinned exec-server: `run(command)` starts one command as Codex does and
- *  answers what reached Codex of it (its output, as Codex's client joins it, and its exit). */
-async function relayed(t, secrets, github) {
+ *  answers what reached Codex of it (its output, as Codex's client joins it, and its exit). `boxEnv`: exec-server's own
+ *  environment besides PATH and HOME. */
+async function relayed(t, secrets, github, boxEnv, files) {
   const binary = await codexBinary();
   const folder = scratch(t);
-  const client = localClient();
+  const client = localClient(boxEnv, files);
+  const lines = [];
   const ws = fakeSocket();
   t.after(() => (ws.close(), client.stop()));
-  bridgeConnection(ws, { get: async () => ({ client, codex: binary }), drop: async () => {} }, new Set(), { underClaim: (operation) => operation(), clock: activityClock(), ...(secrets ? { secrets } : {}), ...(github ? { github } : {}) });
+  bridgeConnection(ws, { get: async () => ({ client, codex: binary }), drop: async () => {} }, new Set(), { underClaim: (operation) => operation(), clock: activityClock(), log: (line) => lines.push(line), ...(secrets ? { secrets } : {}), ...(github ? { github } : {}) });
   let id = 0;
   const send = (frame) => ws.emit("message", Buffer.from(JSON.stringify(frame)));
   const frames = () => ws.sent.map((frame) => JSON.parse(frame));
@@ -148,10 +166,12 @@ async function relayed(t, secrets, github) {
   send({ id: ++id, method: "initialize", params: { clientName: "codex-test" } });
   await until((m) => m.id === id && m.result, "initialize");
   send({ method: "initialized" });
-  const run = async (command, shell) => {
+  const run = async (command, shell, envPolicy) => {
     const processId = `proc-${++id}`;
-    send(startFrame(id, processId, command, folder, shell));
+    send(startFrame(id, processId, command, folder, shell, envPolicy));
+    // exec-server sends process/exited and process/closed in either order: wait for both before reading the exit code.
     await until((m) => m.method === "process/closed" && m.params.processId === processId, `${command}'s end`);
+    await until((m) => m.method === "process/exited" && m.params.processId === processId, `${command}'s exit`);
     const mine = frames().filter((m) => m.params?.processId === processId);
     const output = Buffer.concat(mine.filter((m) => m.method === "process/output").sort((a, b) => a.params.seq - b.params.seq).map((m) => Buffer.from(m.params.chunk, "base64"))).toString("utf8");
     return { processId, output, exitCode: mine.find((m) => m.method === "process/exited")?.params.exitCode };
@@ -167,7 +187,7 @@ async function relayed(t, secrets, github) {
     send({ id: ++id, method: "fs/readFile", params: { path: pathToFileURL(path).href } });
     return until((m) => m.id === id && (m.result || m.error), "file answer");
   };
-  return { run, read, readFile, folder, sent: () => ws.sent.join("\n"), forwarded };
+  return { run, read, readFile, folder, sent: () => ws.sent.join("\n"), forwarded, lines };
 }
 
 test("a Codex pane's command gets its granted keys in its own process's environment through the exec-server relay; what it prints reaches Codex as *s; ls lists the names", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
@@ -258,6 +278,171 @@ test("a Codex pane on a runner with no keys: a command that asks is refused, say
   assert.equal((await codex.run("cat plain.txt")).output, "nothing to cut here\n");
 });
 
+// app-server holds the model proxy's key and the pane MCP server's token in its environment. Codex builds a command's
+// environment from that one by the session config's shell_environment_policy, and exec-server applies the same policy
+// to its own: here the pinned exec-server holds both names, as app-server does, and applies the policy the pane writes.
+/** The pane's session config's shell_environment_policy as app-server sends it to exec-server
+ *  (exec_env_policy_from_shell_policy): Codex's default for each key the file leaves out. */
+const panePolicy = () => {
+  const written = parseToml(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://proxy.test", keyEnv: PANE_MODEL_KEY_ENV, mcp: { name: "agentrun", url: "http://loopback.test:4321/mcp", tokenEnv: PANE_MCP_TOKEN_ENV } })).shell_environment_policy ?? {};
+  return { inherit: written.inherit ?? "all", ignoreDefaultExcludes: written.ignore_default_excludes ?? true, exclude: written.exclude ?? [], set: written.set ?? {}, includeOnly: written.include_only ?? [] };
+};
+
+test("a command the Codex pane's model runs gets neither the model proxy's key nor the pane MCP server's token: the session config's shell_environment_policy, applied by the pinned exec-server", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const held = { [PANE_MODEL_KEY_ENV]: `key-${randomUUID()}`, [PANE_MCP_TOKEN_ENV]: `token-${randomUUID()}` };
+  const envPolicy = panePolicy();
+  const codex = await relayed(t, undefined, undefined, held);
+  const names = (output) => output.split("\n").filter(Boolean).map((line) => line.slice(0, line.indexOf("=")));
+  // The control: under Codex's own default policy the same command sees both, so the check below can fail.
+  const open = await codex.run("env", undefined, CODEX_DEFAULT_POLICY);
+  assert.deepEqual(Object.keys(held).filter((name) => !names(open.output).includes(name)), [], "Codex's default policy passes both on");
+  const ran = await codex.run("env", undefined, envPolicy);
+  assert.equal(ran.exitCode, 0, ran.output);
+  assert.deepEqual(Object.keys(held).filter((name) => names(ran.output).includes(name)), [], `a held name reached the command: ${names(ran.output).join(", ")}`);
+  for (const value of Object.values(held)) assert.equal(ran.output.includes(value), false, "a held value reached the command");
+  assert.ok(names(ran.output).includes("PATH") && names(ran.output).includes("HOME"), "the core variables reach it");
+  assert.ok(names(ran.output).includes("TERM"), "the variables Codex adds are set over the policy");
+});
+
+// A box's exec-server starts with computerd's own list (packages/computer daemon/internal/execrun/credential.go
+// environment()): PATH, the image's declared env (image.env, also read by the relay), HOME, USER and LOGNAME, and, on a
+// box whose way out is its egress relay, the relay's proxy variables (daemon/internal/egress/relay.go Env). Here the
+// pinned exec-server starts with such a list, the proxy pointed at a stand-in on this machine, plus names computerd never
+// sets: the pane's two credentials and a sentinel no pattern matches.
+const IMAGE_ENV = "/etc/agentrun/image.env";
+const BOX_PROXY_NAMES = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY"];
+async function standInProxy(t) {
+  const asked = [];
+  const server = createHttpServer((req, res) => {
+    asked.push(`${req.method} ${req.url}`);
+    res.end("through-the-proxy\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return { url: `http://127.0.0.1:${server.address().port}`, asked };
+}
+/** computerd's list for a box: the image's declared env (`image`, as image.env holds it), the account, the proxy, then
+ *  `extra` (names computerd never sets, put there by the test). */
+const boxEnvOf = ({ image = { APP_MODE: "eval" }, proxyUrl = "http://127.0.0.1:9", extra = {} } = {}) => ({
+  ...image,
+  USER: "box",
+  LOGNAME: "box",
+  HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, http_proxy: proxyUrl, https_proxy: proxyUrl,
+  NO_PROXY: "localhost,127.0.0.1,::1", no_proxy: "localhost,127.0.0.1,::1",
+  NODE_USE_ENV_PROXY: "1",
+  ...extra,
+});
+const imageFile = (image) => ({ [IMAGE_ENV]: Object.entries(image).map(([name, value]) => `${name}=${value}\n`).join("") });
+const envOf = (output) => Object.fromEntries(output.split("\n").filter((line) => line.includes("=")).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+/** The pane's credentials and a sentinel no pattern matches, by name, each with a value of its own. */
+const heldSecrets = () => ({ [PANE_MODEL_KEY_ENV]: `key-${randomUUID()}`, [PANE_MCP_TOKEN_ENV]: `token-${randomUUID()}`, ZZ_PLATFORM_SECRET: `zz-${randomUUID()}` });
+const noneOf = (held, output, what) => {
+  assert.deepEqual(Object.keys(held).filter((name) => name in envOf(output)), [], `${what}: a held name reached the command`);
+  for (const [name, value] of Object.entries(held)) assert.equal(output.includes(value), false, `${what}: ${name}'s value reached the command`);
+};
+
+test("(P1) on a box whose way out is its egress proxy, a Codex pane model command gets computerd's proxy variables and curl goes out through them", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const proxy = await standInProxy(t);
+  const box = boxEnvOf({ proxyUrl: proxy.url });
+  const codex = await relayed(t, undefined, undefined, box, imageFile({ APP_MODE: "eval" }));
+  const got = envOf((await codex.run("env", undefined, panePolicy())).output);
+  assert.deepEqual(Object.fromEntries(BOX_PROXY_NAMES.map((name) => [name, got[name]])), Object.fromEntries(BOX_PROXY_NAMES.map((name) => [name, box[name]])), "every proxy variable computerd sets, as it set it");
+  const curl = await codex.run("curl -sS --max-time 10 http://egress.test/ && echo curl-ok", undefined, panePolicy());
+  assert.deepEqual([curl.exitCode, curl.output], [0, "through-the-proxy\ncurl-ok\n"], "curl reached out through the box's proxy");
+  assert.deepEqual(proxy.asked, ["GET http://egress.test/"], "the proxy was asked for the host");
+});
+
+test("(P2) a variable the box's image declares (APP_MODE=eval) reaches a Codex pane model command", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const codex = await relayed(t, undefined, undefined, boxEnvOf(), imageFile({ APP_MODE: "eval" }));
+  const ran = await codex.run("env", undefined, panePolicy());
+  assert.equal(envOf(ran.output).APP_MODE, "eval");
+  const started = codex.forwarded().filter((m) => m.method === "process/start").at(-1);
+  assert.deepEqual(started.params.envPolicy.includeOnly, [...PANE_COMMAND_ENV, "APP_MODE"], "the relay added the image's name to the list, and nothing else");
+});
+
+test("a box whose image's env can't be read: a Codex pane model command gets the core names and the proxy alone, and the image's variable is told missing", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const proxy = await standInProxy(t);
+  const codex = await relayed(t, undefined, undefined, boxEnvOf({ proxyUrl: proxy.url }));
+  const got = envOf((await codex.run("env", undefined, panePolicy())).output);
+  assert.equal(got.APP_MODE, undefined, "the image's variable, not readable, is not given");
+  assert.equal(got.HTTPS_PROXY, proxy.url, "the proxy still is");
+  assert.ok(codex.lines.some((line) => line.includes("model commands get none of the image's env") && line.includes(IMAGE_ENV)), `told in the log: ${codex.lines.join(" | ")}`);
+  assert.deepEqual(codex.forwarded().filter((m) => m.method === "process/start").at(-1).params.envPolicy.includeOnly, [...PANE_COMMAND_ENV]);
+});
+
+test("a Codex pane model command gets none of the pane's credentials nor a sentinel no pattern matches, in the runner's environment or the box's, by name or by value", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const held = heldSecrets();
+  process.env.ZZ_PLATFORM_SECRET = held.ZZ_PLATFORM_SECRET;
+  t.after(() => delete process.env.ZZ_PLATFORM_SECRET);
+  const codex = await relayed(t, undefined, undefined, boxEnvOf({ extra: held }), imageFile({ APP_MODE: "eval" }));
+  // The control: Codex's default policy passes all three on, so the check below can fail.
+  const open = await codex.run("env", undefined, CODEX_DEFAULT_POLICY);
+  assert.deepEqual(Object.keys(held).filter((name) => envOf(open.output)[name] !== held[name]), [], "Codex's default policy passes them on");
+  const ran = await codex.run("env", undefined, panePolicy());
+  assert.equal(ran.exitCode, 0, ran.output);
+  noneOf(held, ran.output, "the pane's policy");
+});
+
+test("an image's env declaring a name the platform sets with another value (ZZ_PLATFORM_SECRET=imgval, the box's platval) gives the command neither; a name whose value matches (APP_MODE=eval) arrives", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const image = { APP_MODE: "eval", ZZ_PLATFORM_SECRET: "imgval" };
+  const codex = await relayed(t, undefined, undefined, boxEnvOf({ image, extra: { ZZ_PLATFORM_SECRET: "platval" } }), imageFile(image));
+  const ran = await codex.run("env", undefined, panePolicy());
+  const got = envOf(ran.output);
+  assert.equal(got.APP_MODE, "eval", "the control: a matching value arrives");
+  assert.equal("ZZ_PLATFORM_SECRET" in got, false, "the platform's value of a name the image declares");
+  assert.equal(ran.output.includes("platval") || ran.output.includes("imgval"), false);
+  assert.ok(codex.lines.includes("codex-attach: dropped 1 image env name: 1 box-value-differs"), "told by count");
+  assert.equal(codex.lines.join("\n").includes("ZZ_PLATFORM_SECRET"), false, "never by name");
+  assert.equal(codex.lines.join("\n").includes("platval") || codex.lines.join("\n").includes("imgval"), false, "never by value");
+});
+
+test("an image's env naming a glob (*, *TOKEN*) or a credential's name (FOO_TOKEN, the model proxy's key) lets none of them, nor the session's credentials or the sentinel, through", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const held = heldSecrets();
+  // computerd gives every program what image.env declares, a glob name included: so the box's env holds them too, with
+  // the values the file says, and only the name check can stop them.
+  const image = { "*": "all", "*TOKEN*": "tokens", FOO_TOKEN: `foo-${randomUUID()}`, [PANE_MODEL_KEY_ENV]: held[PANE_MODEL_KEY_ENV] };
+  const codex = await relayed(t, undefined, undefined, boxEnvOf({ image, extra: held }), imageFile(image));
+  const ran = await codex.run("env", undefined, panePolicy());
+  assert.equal(ran.exitCode, 0, ran.output);
+  noneOf({ ...held, FOO_TOKEN: image.FOO_TOKEN }, ran.output, "a name the image declares");
+  assert.deepEqual(codex.forwarded().filter((m) => m.method === "process/start").at(-1).params.envPolicy.includeOnly, [...PANE_COMMAND_ENV], "no name of the image's was added");
+  assert.ok(codex.lines.includes("codex-attach: dropped 4 image env names: 2 not-a-plain-name, 2 excluded"), `told by count: ${codex.lines.join("\n")}`);
+  for (const name of ["*TOKEN*", "FOO_TOKEN", PANE_MODEL_KEY_ENV]) assert.equal(codex.lines.join("\n").includes(name), false, `${name}, never by name`);
+});
+
+test("the exclude is a second guard: a list widened by a *TOKEN* name (FOO_TOKEN) still keeps it from a Codex pane model command", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const value = `foo-${randomUUID()}`;
+  const codex = await relayed(t, undefined, undefined, boxEnvOf({ extra: { FOO_TOKEN: value } }));
+  const widened = { ...panePolicy(), includeOnly: [...panePolicy().includeOnly, "FOO_TOKEN"] };
+  const ran = await codex.run("env", undefined, widened);
+  assert.equal("FOO_TOKEN" in envOf(ran.output), false);
+  assert.equal(ran.output.includes(value), false);
+});
+
+test("only the run's grants and GH_TOKEN enter a Codex pane command through the frame overlay; no platform name, session credential (model key, MCP token) or ZZ_PLATFORM_SECRET does, by name or by value", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  // exec-server sets the frame's env over the policy's result (local_process.rs child_env), past include_only. What
+  // enters there: Codex's own variables (startFrame's env), the keys a command asked for and the operator token's
+  // variables (codex-secrets.ts envOf and asSent), nothing else.
+  const held = heldSecrets();
+  const { fx, secrets } = await paneKeys(t);
+  const { github } = operatorTokens();
+  const codex = await relayed(t, secrets, github, boxEnvOf({ extra: held }), imageFile({ APP_MODE: "eval" }));
+  await codex.run("agentrun-secret exec --keys LINEAR_API_KEY -- true", undefined, panePolicy());
+  await codex.run("true", undefined, panePolicy());
+  const codexOwn = Object.keys(startFrame(0, "p", "true", "/").params.env);
+  const github_ = /^(GH_TOKEN|GH_PROMPT_DISABLED|GIT_TERMINAL_PROMPT|GIT_CONFIG_COUNT|GIT_CONFIG_(KEY|VALUE)_\d+)$/;
+  const starts = codex.forwarded().filter((m) => m.method === "process/start");
+  assert.equal(starts.length, 2);
+  for (const [i, start] of starts.entries()) {
+    const env = start.params.env;
+    assert.deepEqual(Object.keys(env).filter((name) => !codexOwn.includes(name) && !github_.test(name) && !(i === 0 && name === "LINEAR_API_KEY")), [], `start ${i + 1}: a name outside Codex's own, the grant and the operator token's`);
+    assert.equal(env.GH_TOKEN, TOKEN, "the operator token, by design");
+    assert.equal(env.LINEAR_API_KEY, i === 0 ? fx.values.envLinear : undefined, "the key, to the command that asked alone");
+    const text = JSON.stringify(start);
+    for (const [name, value] of Object.entries(held)) assert.equal(text.includes(value) || Object.keys(env).includes(name), false, `start ${i + 1} holds ${name}`);
+  }
+});
+
 test("a Codex pane's key, its token revoked: the next claim's command that asks is refused by name, and nothing runs", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
   const { fx, secrets, next } = await paneKeys(t);
   const codex = await relayed(t, secrets);
@@ -305,6 +490,104 @@ test("a file read whose content holds a value only in its JSON-escaped form (a q
   assert.equal(held.result, undefined);
   const plain = await answer(2, JSON.stringify({ token: "other" }));
   assert.equal(Buffer.from(plain.result.dataBase64, "base64").toString(), '{"token":"other"}');
+});
+
+/** The relay's answer to an `fs/readFile` whose file is `bytes`, as the Codex side gets it. */
+async function fileRead(relay, id, bytes) {
+  await relay.inbound(JSON.stringify({ id, method: "fs/readFile", params: { path: "/tmp/file" } }));
+  return JSON.parse(relay.outbound(JSON.stringify({ id, result: { dataBase64: Buffer.from(bytes).toString("base64") } })));
+}
+
+test("a file read holding a held value as written is refused, a value with a quote and a backslash in it too", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  for (const value of ["ghp_written0123456789abcdefghij", 'ghp_wr"itten\\0123456789abcdefg']) {
+    const held = await fileRead(codexRelay({ shown: () => [value] }), 1, `token=${value}\n`);
+    assert.equal(held.error?.code, -32000, value);
+    assert.equal(held.result, undefined);
+  }
+});
+
+const FORMED = "ghp_forms0123456789abcdefghij";
+for (const [i, file] of [
+  `token=${FORMED.slice(0, 12)}\n${FORMED.slice(12)}\n`,
+  `token=${FORMED.slice(0, 12)}\r\n    ${FORMED.slice(12)}\n`,
+  `token=${FORMED.slice(0, 12)}\x1b[1m${FORMED.slice(12)}\x1b[0m\n`,
+].entries()) {
+  test(`a file read holding a held value in a form command output masks is refused (form ${i + 1})`, async () => {
+    const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+    const { byteMask } = await import("../dist/onepassword/screen-mask.js");
+    assert.equal(file.includes(FORMED), false, "the file never holds the value as written");
+    assert.notEqual(byteMask(() => [FORMED])(Buffer.from(file)).toString(), file, "command output masks it");
+    const held = await fileRead(codexRelay({ shown: () => [FORMED] }), 1, file);
+    assert.equal(held.error?.code, -32000);
+    assert.equal(held.result, undefined);
+  });
+}
+
+test("a file read holding a held value base64, base64url or hex encoded, or wrapped as base64 (76 characters) and xxd -p (60) print it, is refused", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  // Bytes that make base64 use + and / and base64url use - and _; long enough that both wraps apply.
+  const value = `??>??/${FORMED}${FORMED}`;
+  const bytes = Buffer.from(value);
+  const base64 = bytes.toString("base64");
+  const hex = bytes.toString("hex");
+  const files = {
+    base64: `token=${base64}\n`,
+    base64url: `token=${bytes.toString("base64url")}\n`,
+    hex: `${hex.toUpperCase()}\n`,
+    "base64 wrapped": `${base64.slice(0, 76)}\n${base64.slice(76)}\n`,
+    "hex wrapped": `${hex.slice(0, 60)}\n${hex.slice(60, 120)}\n${hex.slice(120)}\n`,
+  };
+  for (const [name, file] of Object.entries(files)) {
+    assert.equal(file.includes(value), false, `${name}: the file never holds the value as written`);
+    const held = await fileRead(codexRelay({ shown: () => [value] }), 1, file);
+    assert.equal(held.error?.code, -32000, name);
+    assert.equal(held.result, undefined, name);
+  }
+});
+
+test("a file read holding a held value's hex only inside a terminal link's URL, which a person never sees, is refused, as command output masks it", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const { byteMask } = await import("../dist/onepassword/screen-mask.js");
+  const value = FORMED;
+  const hex = Buffer.from(value).toString("hex");
+  // An OSC 8 link: the URL is in the bytes, and only "open" is shown.
+  const file = `\x1b]8;;https://example.test/?k=${hex}\x1b\\open\x1b]8;;\x1b\\\n`;
+  assert.equal(file.includes(value), false, "the file never holds the value as written");
+  assert.equal(byteMask(() => [value])(Buffer.from(file)).toString(), file.replace(hex, "*".repeat(hex.length)), "command output masks the URL's hex");
+  const held = await fileRead(codexRelay({ shown: () => [value] }), 1, file);
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+});
+
+test("a file read holding a held value's base64 with its slashes escaped (\\/) is refused, as command output masks it", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const { byteMask } = await import("../dist/onepassword/screen-mask.js");
+  // ? is 0x3f: its base64 is full of slashes.
+  const value = `??????${FORMED}`;
+  const escaped = Buffer.from(value).toString("base64").replaceAll("/", "\\/");
+  const file = `{"token":"${escaped}"}\n`;
+  assert.equal(byteMask(() => [value])(Buffer.from(file)).toString().includes(escaped), false, "command output masks it");
+  const held = await fileRead(codexRelay({ shown: () => [value] }), 1, file);
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+});
+
+test("a file read with no held value in it comes back byte for byte: text, binary bytes, an empty file and control bytes", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const value = "ghp_clean0123456789abcdefghij";
+  const relay = codexRelay({ shown: () => [value] });
+  const files = [
+    Buffer.from("plain text, with a line\nand another\n"),
+    Buffer.from(Array.from({ length: 256 }, (_, i) => 255 - i)),
+    Buffer.alloc(0),
+    Buffer.from(`\x1b[31mred\x1b[0m\r\n\x00\x07\x08\t${value.slice(0, 7)}\n`),
+  ];
+  for (const [i, file] of files.entries()) {
+    const back = await fileRead(relay, i + 1, file);
+    assert.equal(back.error, undefined, `file ${i + 1}: not refused`);
+    assert.deepEqual(Buffer.from(back.result.dataBase64, "base64"), file, `file ${i + 1}: byte for byte`);
+  }
 });
 
 test("a command whose grant the pane's keys don't answer in time is refused at the relay's deadline, so the frames after it go on; the late answer is not used", { timeout: 10_000 }, async () => {
@@ -422,6 +705,28 @@ test("a Codex pane of a run with its operator's GitHub token: each command Codex
     assert.deepEqual([start.params.env.TERM, start.params.env.PAGER], ["dumb", "cat"], "Codex's own variables kept");
     assert.equal(JSON.stringify({ ...start, params: { ...start.params, env: undefined } }).includes(TOKEN), false, "the token in the environment alone: no argv, folder or other field holds it");
   }
+});
+
+// The pane's policy cuts a command's environment to its list and excludes *TOKEN*. What the relay hands a command
+// (a granted key, the operator's GH_TOKEN) is in the frame's env, which exec-server sets over the policy, so it still
+// reaches the command, a name the policy excludes included.
+test("under the Codex pane's shell_environment_policy, a granted key (an op-env grant and one named *TOKEN*) and the operator's GH_TOKEN still reach the command through the pinned exec-server", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const envPolicy = panePolicy();
+  assert.deepEqual(envPolicy.includeOnly, [...PANE_COMMAND_ENV], "the pane's own policy, not Codex's default");
+  const digest = (value) => createHash("sha256").update(value).digest("hex");
+  // Whether the command's $name is `value`, compared by its digest so no command's text holds it.
+  const same = (name, value) => `test "$(printf %s "$${name}" | sha256sum | cut -c1-64)" = ${digest(value)} && echo ${name}=same || echo ${name}=missing`;
+  const { fx, secrets } = await paneKeys(t);
+  const { github } = operatorTokens();
+  const codex = await relayed(t, secrets, github);
+  const asked = await codex.run(`agentrun-secret exec --keys LINEAR_API_KEY -- sh -c '${same("LINEAR_API_KEY", fx.values.envLinear)}; ${same("GH_TOKEN", TOKEN)}'`, undefined, envPolicy);
+  assert.deepEqual([asked.exitCode, asked.output], [0, "LINEAR_API_KEY=same\nGH_TOKEN=same\n"], "the granted key and the operator's token, under the pane's policy");
+  const plain = await codex.run(`${same("GH_TOKEN", TOKEN)}; echo "key=\${LINEAR_API_KEY:-none}"`, undefined, envPolicy);
+  assert.deepEqual([plain.exitCode, plain.output], [0, "GH_TOKEN=same\nkey=none\n"], "a command that asks for no key still gets the operator's token");
+  // A granted key whose name the policy excludes (*TOKEN*), on a pane with no operator token.
+  const keysOnly = await relayed(t, secrets);
+  const named = await keysOnly.run(`agentrun-secret exec --keys GH_TOKEN -- sh -c '${same("GH_TOKEN", fx.values.github)}'`, undefined, envPolicy);
+  assert.deepEqual([named.exitCode, named.output], [0, "GH_TOKEN=same\n"], "a granted GH_TOKEN, under the pane's policy");
 });
 
 test("a Codex pane with keys and the operator's token: a command that asks for a key gets both, Codex's own git config entries kept before the helper; a refused command gets neither", async (t) => {

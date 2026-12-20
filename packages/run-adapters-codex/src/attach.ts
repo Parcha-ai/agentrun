@@ -1,0 +1,423 @@
+// The attach point of a Codex session: clients (a person's Codex TUI, through its host's socket) on the session's live
+// app-server. Written for AgentRun; the design is docs/codex-attach.md.
+//
+// The harness owns app-server: its drive spawns it and is its one connection (stdio). A client never reaches it. The hub
+// is the session's, so it outlives drives: the drive that is live links itself (`link`) once its thread is up, and a
+// later drive (after a restart, a hold that ended, the next claim) links again. Clients see no seam.
+//
+// What a client asks is answered as one run, one thread (CLIENT_METHODS):
+// - `turn/start` and `turn/steer` are never forwarded: their text goes to the host's door (the run's message queue, the
+//   one the console posts to), under the client's message id. The host sends it to the session, the drive places it
+//   (durable) and starts the Codex turn itself, and the client's `turn/start` is answered with that turn. Every turn has
+//   one writer and an intent before it starts, whoever typed it.
+// - `turn/interrupt` is the host's interrupt of the run's turn, when it names the turn running (or none).
+// - `thread/unsubscribe` is the client's own: answered here, the harness's one connection kept subscribed.
+// - `thread/start` and `thread/fork` are refused: a new conversation is a new run. `thread/resume` and `thread/read` name
+//   the run's thread whatever id was sent, and `thread/list` lists it alone.
+// - A few read-only methods pass as asked. Every other is refused.
+// app-server's notifications go to every client; its requests (a tool call, an approval) are the harness's to answer.
+import { randomUUID } from 'node:crypto';
+import { RpcError } from './app-server.js';
+
+export type RpcMessage = Record<string, unknown>;
+
+/** A client's end: the host sends each message on (its WebSocket). The host applies the run's redactor here, as it does
+ *  to the session's live events: app-server's notifications come as Codex wrote them, and only the host holds the run's
+ *  secrets. A send that throws is the host's to report; it never reaches the session (CodexAttachHub catches it). */
+export interface AttachClient {
+  send(message: RpcMessage): void;
+}
+
+/** The host's door for a client: the run's own ways in, the same a console's message and stop take. */
+export interface AttachDoor {
+  /** A client's turn: queue `text` as the run's next message, under `id`, which the host sends to the session as
+   *  `send(text, { id })`. Resolves once it is queued; a rejection is the client's answer. */
+  submit(text: string, id: string): Promise<void>;
+  /** A client's `turn/interrupt`: the run's turn stopped, as a person's stop-turn does. */
+  interrupt(): Promise<void>;
+}
+
+/** A client joined: the host hands it each message the client sent, and closes it when the client goes. */
+export interface Attached {
+  receive(message: RpcMessage): void;
+  close(): void;
+}
+
+/** The live drive's side: its app-server's `initialize` answer, the run's thread, and requests on its one connection. */
+export interface AttachLink {
+  readonly init: unknown;
+  readonly threadId: string;
+  request(method: string, params: unknown): Promise<unknown>;
+}
+
+/** What the harness reads of the hub while it drives (CodexHarnessOptions.attach). */
+export interface AttachPoint {
+  /** A client is attached, or the last left less than `graceMs` ago: a drive with nothing to do holds app-server. */
+  wanted(): boolean;
+  /** Called when that may have changed; returns the unsubscribe. */
+  onChange(listener: () => void): () => void;
+  link(link: AttachLink): void;
+  unlink(link: AttachLink): void;
+  /** app-server's notification, for every client. */
+  notify(notification: { method: string; params?: unknown }): void;
+  /** The drive started the Codex turn of submission `id` (app-server's answer to its turn/start), or it ended unstarted. */
+  started(id: string, answer: unknown): void;
+}
+
+/** How long a session holds app-server after its last client left. */
+export const ATTACH_GRACE_MS = 30_000;
+/** How long a client's request waits for a drive to link, before it is refused. */
+export const LINK_WAIT_MS = 120_000;
+/** A client's message id kept as the submission's id when it is one of these; else the hub makes one. */
+export const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** The words a new conversation is refused with. */
+/** A stop or a correction naming a turn that is not the one running. */
+export const NOT_RUNNING = 'agentrun: that turn is not running';
+/** A request whose drive ended at once (it could not start, or had no time to hold): the client asks again. */
+export const DRIVE_DOWN = 'agentrun: the session could not start its drive: try again';
+
+export const NEW_RUN = 'agentrun: a new conversation is a new run: start one with `agentrun codex`. This run keeps one thread.';
+
+/** Methods passed to app-server as asked: they read and change nothing of the session's. */
+const PASS = new Set(['model/list', 'account/read', 'account/rateLimits/read', 'config/read', 'configRequirements/read', 'collaborationMode/list', 'experimentalFeature/list', 'permissionProfile/list', 'mcpServerStatus/list', 'skills/list', 'thread/loaded/list', 'thread/turns/list', 'thread/items/list']);
+/** Every method a client may ask: PASS, and those the hub answers itself. */
+export const CLIENT_METHODS: readonly string[] = ['initialize', 'thread/start', 'thread/fork', 'thread/resume', 'thread/read', 'thread/list', 'turn/start', 'turn/steer', 'turn/interrupt', 'thread/unsubscribe', 'hooks/list', 'plugin/installed', ...PASS];
+
+const METHOD_NOT_FOUND = -32601;
+const INVALID_PARAMS = -32602;
+const INVALID_REQUEST = -32600;
+
+class Refused extends Error {
+  constructor(readonly code: number, message: string) {
+    super(message);
+  }
+}
+
+/** A turn's text from a client's input items: text items alone (a file, an image or a mention names the client's machine). */
+function textOf(input: unknown): string {
+  if (!Array.isArray(input) || input.length === 0) throw new Refused(INVALID_PARAMS, "agentrun: a turn's input is a list of text items");
+  return input
+    .map((item) => {
+      const one = item as { type?: unknown; text?: unknown };
+      if (one?.type !== 'text' || typeof one.text !== 'string') throw new Refused(INVALID_PARAMS, `agentrun: a turn of an attached session takes text, not ${JSON.stringify(one?.type ?? null).slice(0, 40)}`);
+      return one.text;
+    })
+    .join('\n');
+}
+
+export class CodexAttachHub implements AttachPoint {
+  private readonly clients = new Set<AttachClient>();
+  /** Clients on the run's thread (a resume answered, or a turn of theirs): app-server's notifications go to these, as
+   *  app-server sends a connection a thread's notifications only once it has subscribed. A client that joins later is
+   *  not sent what the session's app-server said before (its startup notices, a thread it started for the harness). */
+  private readonly subscribed = new Set<AttachClient>();
+  /** Clients with a resume still unanswered: what app-server says meanwhile is kept for each, and sent after the last of
+   *  its resumes is answered (a turn that starts and ends during them reaches it all the same, whichever answer comes
+   *  first). `ok`: one of them was answered with the client still subscribing. */
+  private readonly resuming = new Map<AttachClient, { pending: number; kept: RpcMessage[]; ok: boolean }>();
+  /** Each client's unsubscribes so far: a resume answered after one subscribes no one (the client said it was done). */
+  private readonly unsubscribes = new Map<AttachClient, number>();
+  private readonly listeners = new Set<() => void>();
+  private live: AttachLink | undefined;
+  private linked: { promise: Promise<AttachLink>; resolve: (link: AttachLink) => void; reject: (error: Error) => void };
+  private leftAt = -Infinity;
+  private graceTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The Codex turn running, as app-server's notifications say (`turn/started` to its end). */
+  private turnId: string | undefined;
+  /** Clients' turns not yet started, by submission id. */
+  private readonly starts = new Map<string, (answer: unknown) => void>();
+
+  /**
+   * `used`: whether the session already holds a submission with this id (one an earlier turn took): a client's
+   * repeated id is replaced, as the session would replace it, before its start is waited on.
+   */
+  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; wake?: () => void; used?: (id: string) => boolean; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
+    this.linked = this.waiting();
+  }
+
+  private waiting() {
+    let resolve!: (link: AttachLink) => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<AttachLink>((r, j) => ((resolve = r), (reject = j)));
+    // Refused with no request waiting: nothing to tell.
+    promise.catch(() => {});
+    return { promise, resolve, reject };
+  }
+
+  private changed(): void {
+    for (const listener of [...this.listeners]) listener();
+  }
+
+  /** How many clients are attached. */
+  get size(): number {
+    return this.clients.size;
+  }
+
+  wanted(): boolean {
+    return this.clients.size > 0 || Date.now() - this.leftAt < (this.options.graceMs ?? ATTACH_GRACE_MS);
+  }
+
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  link(link: AttachLink): void {
+    this.live = link;
+    this.linked.resolve(link);
+    this.changed();
+  }
+
+  unlink(link: AttachLink): void {
+    if (this.live !== link) return;
+    this.live = undefined;
+    // That app-server's turn went with it: a recovered one is announced anew.
+    this.turnId = undefined;
+    this.linked = this.waiting();
+    // Clients still here: the next drive is wanted now, not at their next request.
+    if (this.clients.size) this.options.wake?.();
+  }
+
+  /** No drive will link soon (the one a wake started ended at once, or waking has stopped): each request waiting for a
+   *  link is refused now, in `reason`, never left until LINK_WAIT_MS. A later request asks for a drive again. */
+  refuseWaiting(reason: string): void {
+    if (this.live) return;
+    const waited = this.linked;
+    this.linked = this.waiting();
+    waited.reject(new Refused(INVALID_REQUEST, reason));
+  }
+
+  notify(notification: { method: string; params?: unknown }): void {
+    const turn = (notification.params as { turn?: { id?: unknown } } | undefined)?.turn?.id;
+    if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
+    else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
+    const message = { method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) };
+    for (const resume of this.resuming.values()) resume.kept.push(message);
+    // A client still resuming (one that started a turn before its resume was answered, too) gets these after the answer.
+    for (const client of this.subscribed) if (!this.resuming.has(client)) this.deliver(client, message);
+  }
+
+  /** A message to one client: one whose send throws loses it, and no other client or the session does. */
+  private deliver(client: AttachClient, message: RpcMessage): void {
+    try {
+      client.send(message);
+    } catch (error) {
+      this.options.log?.('codex attach: a client could not be sent a message', { method: String(message.method ?? 'answer'), error: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
+  }
+
+  started(id: string, answer: unknown): void {
+    // Codex answers turn/start before it announces the turn: a client's stop right after its answer names this turn.
+    const turn = (answer as { turn?: { id?: unknown } } | undefined)?.turn?.id;
+    if (typeof turn === 'string') this.turnId = turn;
+    const resolve = this.starts.get(id);
+    this.starts.delete(id);
+    resolve?.(answer);
+  }
+
+  /** No turn will start for these clients' turns (the turn failed or was stopped, its input settled, the session closed):
+   *  each is answered now, with an error. `keep`: a turn still to come (its submission queued behind the one that ended,
+   *  or pending for the host to recover), whose client waits on. */
+  drop(keep: (id: string) => boolean = () => false): void {
+    for (const [id, resolve] of [...this.starts]) {
+      if (keep(id)) continue;
+      this.starts.delete(id);
+      resolve(undefined);
+    }
+  }
+
+  /** A client joins, its turns going through `door`. With no drive live, the host is asked for one (`wake`): a session
+   *  attached between turns resumes its thread and holds, with no turn. */
+  join(client: AttachClient, door: AttachDoor): Attached {
+    this.clients.add(client);
+    clearTimeout(this.graceTimer);
+    if (!this.live) this.options.wake?.();
+    this.changed();
+    let open = true;
+    const own = new Set<string>();
+    return {
+      receive: (message) => {
+        if (!open || typeof message?.method !== 'string' || message.id === undefined) return;
+        const id = message.id;
+        const method = message.method;
+        if (method === 'thread/unsubscribe') {
+          this.subscribed.delete(client);
+          this.resuming.delete(client);
+          this.unsubscribes.set(client, (this.unsubscribes.get(client) ?? 0) + 1);
+        }
+        const asOf = this.unsubscribes.get(client) ?? 0;
+        // A resume while another is unanswered shares its buffer: neither answer drops what the other's client waits for.
+        let resume: { pending: number; kept: RpcMessage[]; ok: boolean } | undefined;
+        if (method === 'thread/resume' && !this.subscribed.has(client)) {
+          resume = this.resuming.get(client) ?? { pending: 0, kept: [], ok: false };
+          resume.pending += 1;
+          this.resuming.set(client, resume);
+        }
+        /** This resume answered: once it is the client's last, what was kept goes out and the client is subscribed. */
+        const settled = (subscribes: boolean) => {
+          if (!resume) {
+            // A client gone before its answer (closed) is never subscribed again.
+            if (subscribes && open) this.subscribed.add(client);
+            return;
+          }
+          resume.ok ||= subscribes;
+          resume.pending -= 1;
+          if (resume.pending > 0 || this.resuming.get(client) !== resume) return;
+          this.resuming.delete(client);
+          if (!open || !resume.ok) return;
+          for (const one of resume.kept) this.deliver(client, one);
+          this.subscribed.add(client);
+        };
+        // A turn the door took: its client hears it (a closed one, or one that unsubscribed since, nothing). One refused
+        // subscribes no one.
+        const took = () => {
+          if (open && (this.unsubscribes.get(client) ?? 0) === asOf) this.subscribed.add(client);
+        };
+        void this.answer(method, message.params, door, own, took).then(
+          (result) => {
+            if (open) this.deliver(client, { id, result });
+            settled(method === 'thread/resume' && (this.unsubscribes.get(client) ?? 0) === asOf);
+          },
+          (error: unknown) => {
+            if (open) this.deliver(client, { id, error: errorOf(error) });
+            settled(false);
+          }
+        );
+      },
+      close: () => {
+        if (!open) return;
+        open = false;
+        for (const one of own) this.starts.delete(one);
+        this.clients.delete(client);
+        this.subscribed.delete(client);
+        this.resuming.delete(client);
+        this.unsubscribes.delete(client);
+        if (this.clients.size === 0) {
+          this.leftAt = Date.now();
+          // The grace's end is a change too: a holding drive looks again then.
+          this.graceTimer = setTimeout(() => this.changed(), (this.options.graceMs ?? ATTACH_GRACE_MS) + 5);
+          this.graceTimer.unref?.();
+        }
+        this.changed();
+      },
+    };
+  }
+
+  /** The live drive's link, waited for (a drive is starting) up to LINK_WAIT_MS. */
+  private async whenLinked(): Promise<AttachLink> {
+    if (this.live) return this.live;
+    this.options.wake?.();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.linked.promise,
+        new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Refused(INVALID_REQUEST, 'agentrun: the session did not come up in time: attach again')), this.options.linkWaitMs ?? LINK_WAIT_MS))),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async answer(method: string, raw: unknown, door: AttachDoor, own: Set<string>, took: () => void): Promise<unknown> {
+    const params = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+    switch (method) {
+      case 'thread/start':
+      case 'thread/fork':
+        throw new Refused(INVALID_REQUEST, NEW_RUN);
+      case 'turn/start':
+      case 'turn/steer': {
+        const text = textOf(params.input);
+        const given = params.clientUserMessageId;
+        const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.starts.has(given) && !this.options.used?.(given) ? given : randomUUID();
+        if (method === 'turn/steer') {
+          // A correction for a turn that already ended (sent late, or another turn runs now) is refused, as app-server
+          // refuses one whose expected turn is not the running one: it never starts work of its own.
+          const expected = params.expectedTurnId;
+          if (this.turnId === undefined || (typeof expected === 'string' && expected !== this.turnId)) throw new Refused(INVALID_REQUEST, NOT_RUNNING);
+          // Steered or not, it is the run's next message: answered once queued, with the turn the client named.
+          await door.submit(text, id);
+          took();
+          return { turnId: typeof params.expectedTurnId === 'string' ? params.expectedTurnId : null };
+        }
+        const started = new Promise<unknown>((resolve) => this.starts.set(id, resolve));
+        own.add(id);
+        try {
+          await door.submit(text, id);
+        } catch (error) {
+          this.starts.delete(id);
+          throw error;
+        }
+        took();
+        const answer = await started;
+        own.delete(id);
+        if (answer === undefined) throw new Refused(INVALID_REQUEST, 'agentrun: no start was seen for this turn (it failed, was stopped, or its answer was lost): read the thread for what ran');
+        return answer;
+      }
+      case 'turn/interrupt': {
+        // A stop for a turn that already ended (sent late, or another client's turn runs now) stops nothing.
+        const named = params.turnId;
+        if (typeof named === 'string' && named !== this.turnId) throw new Refused(INVALID_REQUEST, NOT_RUNNING);
+        await door.interrupt();
+        return {};
+      }
+      case 'hooks/list':
+        // The run's hooks are the session's, not the client's to review or run: none, for each folder it names. A TUI
+        // holds its prompts until its startup review of these has an answer.
+        return { data: (Array.isArray(params.cwds) ? params.cwds : []).filter((cwd): cwd is string => typeof cwd === 'string').map((cwd) => ({ cwd, hooks: [], warnings: [], errors: [] })) };
+      case 'plugin/installed':
+        // Plugins are the session's too: a client installs none into it.
+        return { marketplaces: [], marketplaceLoadErrors: [] };
+      case 'thread/unsubscribe':
+        // app-server's subscription is the harness's connection, which every client shares: unsubscribing it would
+        // stop the turn's own notifications. The client is taken off the hub's own list (above) instead.
+        return { status: 'unsubscribed' };
+    }
+    if (method !== 'initialize' && !CLIENT_METHODS.includes(method)) throw new Refused(METHOD_NOT_FOUND, `agentrun: ${method.slice(0, 80)} is not offered to an attached client`);
+    const link = await this.whenLinked();
+    switch (method) {
+      case 'initialize':
+        return link.init;
+      case 'thread/resume':
+        // The run's thread as the session's app-server holds it: a client's own model, folder, policy or config are not
+        // the run's to change. What it asks of the answer's shape (turns left out, its first page) it keeps.
+        return link.request('thread/resume', {
+          ...(params.excludeTurns === true ? { excludeTurns: true } : {}),
+          ...(params.initialTurnsPage && typeof params.initialTurnsPage === 'object' ? { initialTurnsPage: params.initialTurnsPage } : {}),
+          threadId: link.threadId,
+        });
+      case 'thread/read':
+        return link.request('thread/read', { ...withoutPaths(params), threadId: link.threadId });
+      case 'thread/list': {
+        // The run's thread, whatever the client filters on: a TUI's `resume --last` asks app-server's index only, for its
+        // own sources and account, and the harness's thread is in neither. Read from the thread itself. A list of
+        // sub-agents (a thread's children, or sub-agent sources only) is empty: the run's thread is no one's sub-agent, and
+        // a TUI that finds its own thread there takes it for one and stops sending its prompts.
+        const kinds = Array.isArray(params.sourceKinds) ? params.sourceKinds : [];
+        const children = typeof params.parentThreadId === 'string' || typeof params.ancestorThreadId === 'string' || (kinds.length > 0 && kinds.every((kind) => typeof kind === 'string' && kind.startsWith('subAgent')));
+        if (children) return { data: [], readStates: {}, nextCursor: null, backwardsCursor: null };
+        const read = (await link.request('thread/read', { threadId: link.threadId })) as { thread?: unknown } | undefined;
+        return { data: read?.thread ? [read.thread] : [], readStates: {}, nextCursor: null, backwardsCursor: null };
+      }
+      case 'thread/turns/list':
+      case 'thread/items/list':
+        return link.request(method, { ...withoutPaths(params), threadId: link.threadId });
+      default:
+        // A folder a client names is on the runner, not in the run's computer: the session's own are used.
+        return link.request(method, withoutPaths(params));
+    }
+  }
+}
+
+/** `params` without the folders and files a client names (`cwd`, `cwds`, `path`, `paths`): app-server reads them where it
+ *  runs, and a client is given only the session's own. */
+function withoutPaths(params: Record<string, unknown>): Record<string, unknown> {
+  const { cwd: _cwd, cwds: _cwds, path: _path, paths: _paths, ...rest } = params;
+  return rest;
+}
+
+/** A JSON-RPC error for a client: the hub's refusal, app-server's own answer, or the failure in words. */
+function errorOf(error: unknown): { code: number; message: string; data?: unknown } {
+  if (error instanceof Refused) return { code: error.code, message: error.message };
+  if (error instanceof RpcError) return { code: error.code, message: error.said, ...(error.data === undefined ? {} : { data: error.data }) };
+  return { code: -32000, message: `agentrun: ${String((error as Error)?.message ?? error).slice(0, 300)}` };
+}

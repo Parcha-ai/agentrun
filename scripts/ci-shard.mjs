@@ -9,7 +9,7 @@
 // (scripts/ci-affected.mjs), or every test where that cannot be trusted, and a shard of it with nothing to run passes. The
 // merge queue and main set none and run every test.
 //
-// Two limits make a stall fail by name, its log kept, before the test job's 30 minutes (ci.yml) cancel it:
+// Two limits make a stall fail by name, its log kept, before the test job's 36 minutes (ci.yml) cancel it:
 // - A `node --test` a shard runs gets --test-timeout, 3 min (CI_SHARD_TEST_TIMEOUT_MS), unless its script sets its own.
 //   Node 24 applies it to each test, not to a suite or a file: a test still running then fails, named. A test that hangs
 //   (a child process that never exits) cost 10 min a shard at the old limit, and a rerun. Without their own `timeout` the
@@ -18,7 +18,8 @@
 //   22 nothing.
 // - A shard's suites get 24 min in all (CI_SHARD_TIMEOUT_MS): the suite still running then is killed with every process it
 //   started, those after it are not run, and an ::error:: line names each. This catches a suite whose tests all end but
-//   whose process stays alive. The slowest shard takes 5 min; the steps before this one, up to 3.
+//   whose process stays alive. The slowest shard takes 5 min; the steps before this one, up to 3, and two tries at setting
+//   Node up, up to 6 more.
 import { spawnArgv } from './npm-command.mjs';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';

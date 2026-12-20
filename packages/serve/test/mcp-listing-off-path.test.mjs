@@ -236,8 +236,17 @@ test("a run's first pin of a server whose listing check is refused pins nothing,
 });
 
 test("a check refused at its deadline is worded in whole milliseconds", async () => {
+  // Given 10.5 ms, the refusal names 10 ms, never 10.5. Which words it takes is the pool's call on how long the check
+  // waited for the worker (mcp-listing-pool.ts next): it ran out of its own time, or its wait left it a tenth or more
+  // short of that; one that waited the whole of it is refused before it starts, naming no time. Each is held to its words.
   const listed = proseListing(256 * 2 ** 10, 160);
-  await assert.rejects(unechoedOff(listed, SENT, undefined, 10.5), (error) => error.code === "upstream_failed" && /^The MCP server's listing could not be checked: the check of the listing did not finish within ([1-9]|10) ms\. Grant this server's tools by name \(mcp:<server>\/<tool>\), so only those are checked, or try again\.$/.test(error.message));
+  const head = "The MCP server's listing could not be checked:";
+  const words = [
+    `${head} the check of the listing did not finish within 10 ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`,
+    `${head} it waited for other listings' checks, and the check of the listing did not finish within what its listing had left of 10 ms. Try again.`,
+    `${head} it waited for other listings' checks. Try again.`,
+  ];
+  await assert.rejects(unechoedOff(listed, SENT, undefined, 10.5), (error) => error.code === "upstream_failed" && words.includes(error.message));
 });
 
 test("a listing that leaves its check less than a second of its 30 s is refused at the 30 s, in words that hold no form of a header value", async (t) => {

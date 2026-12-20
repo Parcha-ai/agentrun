@@ -1,18 +1,49 @@
 import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { rmSync } from "node:fs";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { isMain } from "../../../../scripts/is-main.mjs";
 import { startUpstream } from "../../dist/runner/codex-upstream.js";
 
-export async function openCodex(t, command, args, wellFormed) {
-  const { spawn } = await import("node:child_process");
-  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+// Closing the control pipe asks the watcher to kill the group. Wait for both the CLI
+// and any remaining writers before removing its home, even on a timed-out test.
+async function waitForExit(app, signal) {
+  if (app.exitCode === null && app.signalCode === null) await once(app, "exit", { signal });
+  for (let poll = 1; ; poll++) {
+    try {
+      process.kill(-app.pid, 0);
+    } catch (error) {
+      if (error.code === "ESRCH") return;
+      throw error;
+    }
+    // Under a non-reaping init, signal 0 still sees zombies. Check the detached
+    // session only if it lingers. Without ps, keep waiting for ESRCH.
+    if (process.platform === "linux" && poll % 10 === 0) {
+      const states = await promisify(execFile)("ps", ["--sid", String(app.pid), "-o", "stat="], { signal })
+        .then(({ stdout }) => stdout.trim().split(/\s+/), () => []);
+      if (states.length && states.every(state => state.startsWith("Z"))) return;
+    }
+    await delay(20, undefined, { signal });
+  }
+}
+
+export async function removeCodexHome(app, home, signal = AbortSignal.timeout(5_000)) {
+  if (app?.pid) await waitForExit(app, signal);
+  rmSync(home, { recursive: true, force: true });
+}
+
+export async function startCodex(t, command, args) {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const home = mkdtempSync(join(tmpdir(), "agentrun-upstream-well-formed-"));
   let app;
-  t.after(() => {
+  t.after(async () => {
     for (const pipe of app?.stdio ?? []) pipe.destroy();
-    rmSync(home, { recursive: true, force: true });
+    await removeCodexHome(app, home);
   });
   // No turn runs, so the provider is never called: nothing listens on its port.
   writeFileSync(join(home, "config.toml"), 'model = "stand-in"\nmodel_provider = "none"\n[model_providers.none]\nname = "none"\nbase_url = "http://127.0.0.1:9/v1"\nenv_key = "NONE_KEY"\nwire_api = "responses"\n');
@@ -24,6 +55,11 @@ export async function openCodex(t, command, args, wellFormed) {
     env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NONE_KEY: "x" },
   });
   app.once("exit", () => app.stdio[3].destroy());
+  return { app, home };
+}
+
+export async function openCodex(t, command, args, wellFormed) {
+  const { app, home } = await startCodex(t, command, args);
   const stderr = [];
   app.stderr.setEncoding("utf8").on("data", (chunk) => stderr.push(chunk));
   const upstream = startUpstream({ input: app.stdin, output: app.stdout, version: "0.174.0", wellFormed });

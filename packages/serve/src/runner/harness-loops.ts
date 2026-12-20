@@ -31,11 +31,13 @@ import { webCheckFor } from "./web-check.js";
 import { savedModelKeys, withModelKeys } from "./claim-secrets.js";
 import { withRequestMetadata } from "../request-metadata.js";
 import { noServerKeyFor } from "../run-model-key.js";
-import { createDispatchLoop } from "./dispatch.js";
+import { createDispatchLoop, type DispatchDeps } from "./dispatch.js";
 import { ClaimRefused, type LoopFactory } from "./loop-contract.js";
 import { storeSettings } from "./adapter-run-spec.js";
 import { claimPlane, overCeilings } from "../tool-plane.js";
-import { SECRET_NAMES } from "../secrets.js";
+import { copyEnv, SECRET_NAMES } from "../secrets.js";
+import { bindJev, hostedJev } from "../jev-operator.js";
+import { heldJev } from "./held-jev.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { sealedKeyNames } from "../server-keys.js";
 import { toolingOf } from "../tools.js";
@@ -110,8 +112,8 @@ export async function refuseInactiveDevice(deps: Pick<AdapterSpecDeps, "store" |
  *  it never counts them again; its claim's spec opens the claim's own keys and refuses the run if not every one opened.
  *  Nor does it ask again whether its harness is offered (refuseHarnessOff): its runner asked first, with its server's
  *  facts, before it made the process. */
-export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly keysCounted?: boolean } = {}): (harness: string, launch: RunLaunch, runId: string) => Promise<LoopFactory | undefined> {
-  return async (harness, launch, runId) => {
+export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly keysCounted?: boolean } = {}): DispatchDeps["resolve"] {
+  return async (harness, launch, runId, claim) => {
     if (!options.keysCounted) {
       await refuseHarnessOff(given, harness);
       // A pane's process is its CLI's harness, whatever the agent's is: that one must be offered too.
@@ -122,7 +124,15 @@ export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly ke
     // The model gateway saved in the console (model-gateway.ts), read from the store at each claim and laid over the run
     // environment as its variables would be, so a gateway saved or removed since reaches the next run with no restart. A
     // gateway the runner's environment names wins, and nothing saved is read over it.
-    const deps = await withSavedGatewayDeps(given);
+    let deps = await withSavedGatewayDeps(given);
+    const env = deps.env ?? process.env;
+    const binding = hostedJev(env);
+    if (binding && !binding.relayed && (binding.provider || binding.guard)) {
+      if (!claim || claim.runId !== runId) throw new ClaimRefused("Operator Jev requires a live run claim.");
+      // The local workflow and tool gates authorize calls. Only the runner's child channel issues ranking handles.
+      const local = heldJev(binding, deps.store, claim, env, "journal", deps.log ?? (() => {}), async kind => kind === "decision");
+      deps = { ...deps, env: bindJev(copyEnv(env), { ...local.host!, provider: local.child?.provider }) };
+    }
     const made = await loopOn(deps, harness, launch, runId);
     return made && holdingGatewayKey(made, deps.env);
   };
@@ -294,6 +304,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
  *  start and the test server pass this to startRunner. */
 export function dispatchRunner(deps: AdapterSpecDeps): LoopFactory {
   return createDispatchLoop({
+    recoveryStore: deps.store,
     // A run started while its agent's learning round was open reads its seed again first (learning-reseed.ts).
     launchOf: reseededLaunchOf({ store: deps.store, data: deps.data, shown: runnerShown(deps), log: deps.log ?? (() => undefined), waitMs: roundWaitMsOf(deps.env) }),
     resolve: resolveRunnerLoop(deps),

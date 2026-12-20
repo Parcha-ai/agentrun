@@ -14,7 +14,8 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
-import { LAUNCH_RETRY, launchUnreached, retryRequestId } from "../dist/workspace/computer-for-claim.js";
+import { LAUNCH_RETRY, launchMachineGone, launchUnreached, retryRequestId } from "../dist/workspace/computer-for-claim.js";
+import { errorOfRow } from "../dist/run-failure.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -89,7 +90,7 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
 }
 
 /** A Docker sandbox claimed on `script`'s provider, made as the run's first tool call of it makes it. */
-async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId = HERE, startNow } = {}) {
+async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId = HERE, startNow, compute, signal, spec = { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" } } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-launch-retry-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -107,7 +108,7 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
   const answer = await computerForClaim(
     { runId: "run-1", epoch: 3, server: serverId, startedAt: STARTED, computer: { kind: "sandbox", provider: id } },
     store,
-    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry, ...(startNow ? { startNow } : {}) },
+    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ ...spec }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry, ...(startNow ? { startNow } : {}), ...(compute ? { compute } : {}), ...(signal ? { signal } : {}) },
   );
   const made = answer.computer?.lazy ? bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()) : Promise.resolve();
   return { answer, made, record, lines };
@@ -318,4 +319,296 @@ test("a leftover's delete that answers past the budget is not waited on: the sta
   assert.ok(took < 1_500, `the start ended inside its budget, not after the 5 s delete: ${took} ms`);
   assert.deepEqual(record.requests, [REQUEST], "no create while the leftover may be up");
   assert.deepEqual(record.released, [["late", "delete"]], "the delete was asked once, and left to finish");
+});
+
+const LABELS_OVER = "mount: a Fakebox computer keeps its labels packed, and its labels pack into 2 labels of 517 bytes in all, past the 10 labels and 512 bytes it keeps: give a shorter image, mount folder, network list or labels";
+
+test("a machine its vendor answered gone or refused is tried once more; a refusal of the spec itself, or of this server's setup, never is", () => {
+  for (const error of [
+    { code: "gone", message: "the machine is gone" },
+    { code: "not_found", message: "POST /sandboxes answered 404", status: 404 },
+    { code: "stale", message: "the machine's state moved on" },
+    { code: "refused", message: "POST /sandboxes answered 409: sandbox refused", status: 409 },
+  ]) {
+    assert.equal(launchMachineGone(error), true, JSON.stringify(error));
+  }
+  for (const error of [
+    { code: "refused", message: LABELS_OVER, spec: true },
+    { code: "refused", message: "the server has no public https address", serverLacks: "public_url" },
+    { code: "refused", message: "refused with no answer of the vendor's" },
+    { code: "denied", message: "POST /sandboxes answered 401 unauthorized", status: 401 },
+    { code: "limit", message: "POST /sandboxes answered 429 concurrency_limit", status: 429 },
+    TIMEOUT,
+  ]) {
+    assert.equal(launchMachineGone(error), false, JSON.stringify(error));
+  }
+});
+
+test("a create its vendor answered with the machine gone is tried exactly once more, on a new request, and the run starts on it", async () => {
+  const { answer, made, record, lines } = await claim({ creates: [{ code: "not_found", message: "POST /sandboxes answered 404: sandbox not found", status: 404 }] });
+  await made;
+  assert.deepEqual(record.requests, [REQUEST, `${REQUEST}#retry-1`]);
+  assert.equal(lines.filter((line) => line.includes("trying once more on a new one")).length, 1);
+  await answer.release();
+});
+
+test("a second gone machine ends the start: one more try, never two", async () => {
+  const gone = { code: "gone", message: "the machine is gone" };
+  const { made, record } = await claim({ creates: [gone, gone, gone] });
+  await assert.rejects(made, /computer_unavailable: Docker could not start a sandbox computer: /);
+  assert.deepEqual(record.requests, [REQUEST, `${REQUEST}#retry-1`]);
+});
+
+// The budget at 1/600 of the time: a first create that answers gone 300 of 400 ms in, with 150 ms the least a try
+// begins with. The one more try is owed under the first create's deadline, which has no room for it.
+test("a slow first create answered gone near the start's deadline gets no second create past it, and the run ends with the refusal in words", async () => {
+  const gone = { code: "not_found", message: "POST /sandboxes answered 404: sandbox not found", status: 404 };
+  const startedAt = Date.now();
+  const { made, record, lines } = await claim({ creates: [gone], slowCreates: [300] }, { retry: { pausesMs: [1, 1], leastMs: 150, totalMs: 400 } });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "no second create: less than leastMs of the first create's budget was left");
+  assert.equal(lines.filter((line) => line.includes("trying once more on a new one")).length, 0);
+  assert.equal(thrown.code, "computer_unavailable");
+  assert.match(thrown.message, /^computer_unavailable: Docker could not start a sandbox computer: \S/);
+  assert.ok(Date.now() - startedAt < 400 + 1_000, "the start ends near its deadline, never held past it");
+});
+
+test("a create refused for its spec is never tried again, says what to change and invites no retry, and its run's error carries details.spec", async () => {
+  const { made, record, lines } = await claim({ creates: [{ code: "refused", message: LABELS_OVER, spec: true }] });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "one create: the same spec is refused the same way");
+  assert.equal(record.connects, 0);
+  assert.equal(thrown.code, "computer_unavailable");
+  assert.equal(thrown.message, `computer_unavailable: Docker could not start a sandbox computer: the run's computer settings were refused before Docker was called (${LABELS_OVER}). Change the agent's computer settings: starting the run again gets the same answer.`);
+  assert.doesNotMatch(thrown.message, /try again|a new one starts/i);
+  assert.deepEqual(lines.filter((line) => line.includes("refused its computer's spec")), [`run run-1: docker refused its computer's spec before any call to its vendor: ${LABELS_OVER}`]);
+  assert.deepEqual(errorOfRow(thrown.message), { code: "computer_unavailable", message: thrown.message.slice("computer_unavailable: ".length), retryable: false, details: { reason: "start_refused", spec: true } });
+  // A provider's own refusal keeps its reason, without the mark.
+  const other = errorOfRow("computer_unavailable: Docker could not start a sandbox computer: Docker refused its key. Check the Docker key in Settings.");
+  assert.deepEqual(other.details, { reason: "start_refused" });
+});
+
+/** A run's ledger with room under its cap for one held stretch at a time: a hold admitted while another is held is
+ *  refused at the cap (`room` 0: every hold is). A hold given back leaves the ledger `settleMs` after it is asked (never,
+ *  with `settleMs` Infinity). A stretch owed (a made computer's first) is never refused. */
+function oneStretchLedger({ room = 1, settleMs = 60, laterAdmitMs = 0 } = {}) {
+  const held = new Set();
+  const record = { admitted: [], refused: [], givenBack: [] };
+  const paid = {
+    admit: async (request) => {
+      // A hold after the first is admitted laterAdmitMs late (Infinity: it never answers).
+      if (request.hold && !request.owed && record.admitted.length + record.refused.length > 0 && laterAdmitMs > 0) {
+        if (laterAdmitMs === Number.POSITIVE_INFINITY) return new Promise(() => {});
+        await new Promise((resolve) => setTimeout(resolve, laterAdmitMs));
+      }
+      if (request.hold && !request.owed && held.size >= room) {
+        record.refused.push(request.id);
+        throw Object.assign(new Error("This run reached its spend cap of $0.05."), { code: "spend_cap_reached", forGood: true });
+      }
+      if (request.hold) held.add(request.id);
+      record.admitted.push(request.id);
+      return {};
+    },
+    settle: async (id, usd, options) => {
+      if (options?.givenBack) {
+        if (settleMs === Number.POSITIVE_INFINITY) return new Promise(() => {});
+        await new Promise((resolve) => setTimeout(resolve, settleMs));
+        record.givenBack.push(id);
+      }
+      held.delete(id);
+      return usd;
+    },
+  };
+  return { record, compute: { ledger: { paid }, env: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_E2B: "0.0001" }, every: () => () => {} } };
+}
+
+const PRICED_KEY = "opaque0key0for0the0priced0rows";
+const PRICED = { provider: "e2b", mode: 2, keys: { E2B_API_KEY: PRICED_KEY }, spec: { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none", cpus: 2, memoryMb: 2048 } };
+const GONE_404 = { code: "not_found", message: "POST /sandboxes answered 404: sandbox not found", status: 404 };
+
+test("a run with room under its cap for one stretch: the retry after a failed create holds its stretch once the failed one's is given back, and the run starts", async () => {
+  const { record: ledger, compute } = oneStretchLedger();
+  const { answer, made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute });
+  await made;
+  assert.deepEqual(record.requests, [REQUEST, `${REQUEST}#retry-1`], "one more try");
+  assert.deepEqual(ledger.refused, [], "the retry's hold is never refused for the failed try's");
+  assert.equal(ledger.givenBack[0], "compute:e2b#hold-1", "the failed try's hold given back first");
+  assert.ok(ledger.admitted.indexOf("compute:e2b#hold-2") > -1, "the retry held its own stretch");
+  await answer.release();
+});
+
+test("a run with no room under its cap is still refused at it, before any create", async () => {
+  const { record: ledger, compute } = oneStretchLedger({ room: 0 });
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute });
+  await assert.rejects(made, /spend cap/);
+  assert.deepEqual(record.requests, [], "nothing is made");
+  assert.deepEqual(ledger.refused, ["compute:e2b#hold-1"]);
+});
+
+test("a failed try's hold that is never given back ends the start at its budget, in words, with no other create", async () => {
+  const { compute } = oneStretchLedger({ settleMs: Number.POSITIVE_INFINITY });
+  const startedAt = Date.now();
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, retry: { pausesMs: [1, 1], leastMs: 1, totalMs: 400 } });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "no other create");
+  assert.equal(thrown.code, "computer_unavailable");
+  assert.match(thrown.message, /^computer_unavailable: E2B could not start a sandbox computer: the run's spend held for its computer's try that failed was not given back in time for another try within the start's budget, so no other computer was started/);
+  assert.ok(Date.now() - startedAt < 400 + 1_000, "ends at the budget, never held past it");
+});
+
+const NO_HOLD_BACK = "was not given back in time for another try within the start's budget";
+
+// The budget at 1/600 of the time: a hold given back 300 of 400 ms in, with 150 ms the least a try begins with.
+test("a failed try's hold given back too late for a try to begin with leastMs left starts no other computer, and the start ends in words", async () => {
+  const { record: ledger, compute } = oneStretchLedger({ settleMs: 300 });
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, retry: { pausesMs: [1, 1], leastMs: 150, totalMs: 400 } });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "no create with less than leastMs of the budget left");
+  assert.equal(ledger.admitted.includes("compute:e2b#hold-2"), false, "no other stretch held");
+  assert.equal(thrown.code, "computer_unavailable");
+  assert.ok(thrown.message.includes(NO_HOLD_BACK), thrown.message);
+});
+
+test("a stop while a failed try's hold is given back ends the wait at once: no other hold, no other create, the failed try's refusal", async () => {
+  const { record: ledger, compute } = oneStretchLedger({ settleMs: Number.POSITIVE_INFINITY });
+  const stop = new AbortController();
+  const startedAt = Date.now();
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, signal: stop.signal });
+  setTimeout(() => stop.abort(new Error("the run was stopped")), 100);
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.ok(Date.now() - startedAt < 5_000, "ended by the stop, never by the 60 s budget");
+  assert.deepEqual(record.requests, [REQUEST]);
+  assert.equal(ledger.admitted.includes("compute:e2b#hold-2"), false, "no other stretch held");
+  assert.equal(thrown.message.includes(NO_HOLD_BACK), false, thrown.message);
+});
+
+test("a retry's hold the ledger admits too late for a try to begin with leastMs left starts no other computer, the late hold is given back, and the start ends in words", async () => {
+  const { record: ledger, compute } = oneStretchLedger({ settleMs: 1, laterAdmitMs: 300 });
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, retry: { pausesMs: [1, 1], leastMs: 150, totalMs: 400 } });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "no create past the room a try begins with");
+  assert.equal(thrown.code, "computer_unavailable");
+  assert.ok(thrown.message.includes("was not held in time within the start's budget, so no other computer was started"), thrown.message);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.ok(ledger.givenBack.includes("compute:e2b#hold-2"), "the hold admitted after the start ended is given back");
+});
+
+test("a stop while a retry's hold is admitted ends the start at once: no other create, the failed try's refusal", async () => {
+  const { compute } = oneStretchLedger({ settleMs: 1, laterAdmitMs: Number.POSITIVE_INFINITY });
+  const stop = new AbortController();
+  const startedAt = Date.now();
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, signal: stop.signal });
+  setTimeout(() => stop.abort(new Error("the run was stopped")), 100);
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.ok(Date.now() - startedAt < 5_000, "ended by the stop, never by the 60 s budget");
+  assert.deepEqual(record.requests, [REQUEST]);
+  assert.equal(/not (given back|held) in time/.test(thrown.message), false, thrown.message);
+});
+
+test("a retry's computer.meter step is the hold alone, not the failed create, its cleanup or its pause before it", async () => {
+  const { answer, made, lines } = await claim({ creates: [GONE_404], slowCreates: [300] }, { ...PRICED, compute: oneStretchLedger({ settleMs: 1 }).compute });
+  await made;
+  const meters = lines.filter((line) => / step=computer\.meter /.test(line)).map((line) => Number(/ ms=(\d+)/.exec(line)[1]));
+  assert.equal(meters.length, 2, lines.join("\n"));
+  assert.ok(meters[1] < 200, `the retry's meter step took ${meters[1]} ms`);
+  await answer.release();
+});
+
+/** The claim's two ledgers as a runner hands them (run-child-host.ts heldComputeLedgers): the runner's own, which answers
+ *  at once and records what it holds, and the run's process's, whose holds from the `stallFrom`th on never answer until
+ *  `answer` is called (a process whose channel stalled, or that is gone). */
+function stalledProcessLedgers({ stallFrom = 1 } = {}) {
+  const runner = { held: new Set(), admitted: [], givenBack: [] };
+  const process = { asked: 0, givenBack: [] };
+  let answer;
+  const answered = new Promise((resolve) => (answer = resolve));
+  const own = {
+    admit: async (request) => {
+      if (request.hold) runner.held.add(request.id);
+      runner.admitted.push(request.id);
+      return {};
+    },
+    settle: async (id, usd, options) => {
+      if (options?.givenBack) runner.givenBack.push(id);
+      runner.held.delete(id);
+      return usd;
+    },
+  };
+  const theirs = {
+    admit: async (request) => {
+      if (request.hold && !request.owed && (process.asked += 1) >= stallFrom) await answered;
+      return {};
+    },
+    settle: async (id, usd, options) => {
+      if (options?.givenBack) process.givenBack.push(id);
+      return usd;
+    },
+  };
+  const compute = { ledger: { paid: theirs, judges: () => true }, runner: { paid: own, judges: () => true }, env: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_E2B: "0.0001" }, every: () => () => {} };
+  return { runner, process, compute, answer: () => answer() };
+}
+
+test("a stop while the run's process never answers the first try's hold ends the start: no create, and the runner's own hold is let go, not left counted against its cap", async () => {
+  const { runner, process, compute, answer } = stalledProcessLedgers();
+  const stop = new AbortController();
+  const { made, record } = await claim({}, { ...PRICED, compute, signal: stop.signal });
+  let outcome = "pending";
+  void made.then(() => (outcome = "made"), (error) => (outcome = error));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(outcome, "pending", "the start waits on the process's hold until the stop");
+  stop.abort(new Error("the run was stopped"));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(outcome instanceof Error, `the stop ends the start, not left waiting on the process (${outcome})`);
+  assert.deepEqual(record.requests, [], "no create");
+  assert.equal(runner.admitted.length, 1, "the runner held the first try's stretch");
+  assert.deepEqual([...runner.held], [], "and let it go with the stop");
+  answer();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(process.givenBack.length, 1, "the process's hold, landing after the stop, is given back");
+});
+
+test("a retry's hold the run's process never answers within the start's budget starts no other computer, and the runner's own hold for it is let go", async () => {
+  const { runner, compute } = stalledProcessLedgers({ stallFrom: 2 });
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, retry: { pausesMs: [1, 1], leastMs: 150, totalMs: 400 } });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "no create past the room a try begins with");
+  assert.ok(thrown.message.includes("was not held in time within the start's budget, so no other computer was started"), thrown.message);
+  assert.equal(runner.admitted.length, 2, "the runner held the retry's stretch");
+  // The runner's hold is let go as the meter gives up, which the start's end does not wait for: given a few turns.
+  for (let i = 0; i < 20 && runner.held.size > 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual([...runner.held], [], "and let it go when the start ran out of room: nothing stays counted against its cap");
+});
+
+test("a create whose machine its provider could not delete (left) is never tried again, gone or not reached: the first may still run, and a second would run and bill beside it", async () => {
+  for (const error of [
+    { code: "not_found", message: "POST /sandboxes answered 404: sandbox not found; the computer computer-0 could not be deleted (503); it ends at its deadline", status: 404, left: true },
+    { code: "gone", message: "the machine is gone; the computer computer-0 could not be deleted (503); it ends at its deadline", left: true },
+    { ...TIMEOUT, left: true },
+    { ...BAD_GATEWAY, left: true },
+  ]) {
+    assert.equal(launchMachineGone(error), false, `gone: ${JSON.stringify(error)}`);
+    assert.equal(launchUnreached(error), false, `not reached: ${JSON.stringify(error)}`);
+    const { made, record, lines } = await claim({ creates: [error] });
+    await assert.rejects(made, /computer_unavailable: /, JSON.stringify(error));
+    assert.deepEqual(record.requests, [REQUEST], `one create only: ${JSON.stringify(error)}`);
+    assert.equal(lines.filter((line) => line.includes("computer start, try") || line.includes("trying once more")).length, 0, lines.join("\n"));
+  }
+});
+
+test("a capacity refusal's log line cuts the provider's saved keys from the provider's words", async () => {
+  const KEY = "opaque0key0with0no0known0shape";
+  const { made, lines } = await claim({ creates: [{ code: "limit", message: `POST /sandboxes answered 429: team over its sandbox quota ${KEY}`, status: 429 }] }, { provider: "e2b", mode: 2, keys: { E2B_API_KEY: KEY } });
+  await assert.rejects(made);
+  const said = lines.filter((line) => line.includes("refused its computer's create for capacity"));
+  assert.equal(said.length, 1, lines.join("\n"));
+  assert.ok(!said[0].includes(KEY), said[0]);
+  assert.match(said[0], /team over its sandbox quota /);
 });

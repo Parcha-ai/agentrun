@@ -1,5 +1,5 @@
 import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
-import { CAPACITY_REASON, capacityEndMessage, rateLimitedDetails, rateLimitedEndMessage, START_REFUSED_REASON, startRefusedEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
+import { CAPACITY_REASON, capacityEndMessage, rateLimitedDetails, rateLimitedEndMessage, startRefusedDetails, startRefusedEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
 import { unofferedEndMessage } from "./computer-unoffered.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
@@ -34,7 +34,8 @@ export const computerStartRefused = (summary: string | null): boolean =>
  *  reached past its launch's tries (unreachedEnd), retryable, `details.reason` `unreached`, or whose provider's rate
  *  limit refused its start past the waits (rateLimitedEnd), retryable, `details.reason` `rate_limited` with its `provider`
  *  and `status` 429, or that its provider would not
- *  start for any other reason (startRefusedEnd), `details.reason` `start_refused`; every other failure is run_failed. */
+ *  start for any other reason (startRefusedEnd), `details.reason` `start_refused`, with `spec` where its provider refused the
+ *  computer's spec itself (SpecRefused); every other failure is run_failed. */
 export const errorOfRow = (summary: string | null, stop?: EndData["stop"], kept?: FailureCause): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
   const over = overCapMessage(summary);
   if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false, limit: "usd" };
@@ -55,7 +56,7 @@ export const errorOfRow = (summary: string | null, stop?: EndData["stop"], kept?
   if (lost !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: lost, retryable: false };
   // A computer its provider would not start for any other reason (computer-capacity.ts startRefusedEnd): not retryable.
   const startRefused = startRefusedEndMessage(summary);
-  if (startRefused !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: startRefused, retryable: false, details: { reason: START_REFUSED_REASON } };
+  if (startRefused !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: startRefused, retryable: false, details: startRefusedDetails(startRefused) };
   // A run still queued when every runner here refused to claim (runner/presence.ts refusedEnd): runner_refused.
   const refused = refusedEndMessage(summary);
   if (refused !== undefined) return { code: RUNNER_REFUSED_CODE, message: refused, retryable: false };

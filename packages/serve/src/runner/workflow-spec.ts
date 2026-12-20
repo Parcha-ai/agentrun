@@ -66,6 +66,7 @@ import { type ModelRoute, routeOf } from "./model-route.js";
 import { capModelOf, PI_WIRES, storeSettings, traceOfRoute } from "./adapter-run-spec.js";
 import { policyFor } from "./adapters/pi.js";
 import { sessionProvider } from "../port-models.js";
+import { admittingDecision } from "./decision-ticket.js";
 import { journalSessions } from "./sessions.js";
 import { allowancesNowOf, type BudgetData, type EndData, KINDS, NODE_LOG_SESSION, type RaiseData, WORKFLOW_SESSION } from "./journal-kinds.js";
 import type { NodeLine } from "../pause.js";
@@ -1303,8 +1304,9 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
         const request = priced.get(params);
         const cap = deps.getCap();
         if (!request || !cap) return judge(params);
+        const admission = { decisionId: request.id };
         try {
-          await cap.admit(request);
+          await admittingDecision.run(admission, () => cap.admit(request));
         } catch (error) {
           // A refusal the cap read: told to `before` (which parks or fails the run once the driver has ended the request),
           // and thrown here as a request that never left, so the driver ends it failed with nothing spent.
@@ -1317,14 +1319,15 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
           throw error;
         }
         try {
-          const result = await judge(params);
+          const result = await admittingDecision.run(admission, () => judge(params));
           await cap.settle(request.id, { end: "charged", usd: finiteUsd(result?.cost_usd) });
           return result;
         } catch (error) {
-          // Sent and maybe billed (its outcome lost, its answer rejected): at what it was charged, else at its hold (null).
-          // One its provider refused unbilled, or that never left, charged nothing: booked at $0 so no later process counts it.
+          // A stop after dispatch can still report the run's share, including an explicit zero.
+          // Keep the hold for a sent failure with no price. An unsent or unbilled request costs nothing.
           const charged = chargedCost(error);
-          await cap.settle(request.id, { end: "charged", usd: charged !== undefined ? charged : unbilled(error) ? 0 : null });
+          const reported = error instanceof DecisionProviderError && error.costBasis === "reported" ? finiteUsd(error.costUsd) : null;
+          await cap.settle(request.id, { end: "charged", usd: charged !== undefined ? charged : unbilled(error) ? 0 : reported });
           throw error;
         }
       }) as F;

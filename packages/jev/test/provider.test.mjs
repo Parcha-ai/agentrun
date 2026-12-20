@@ -30,7 +30,7 @@ test('provider openrouter reaches OpenRouter with the OpenRouter key and its def
   await runner(params);
   assert.equal(sent[0].url, 'https://openrouter.ai/api/v1/systemone');
   assert.equal(sent[0].authorization, `Bearer ${routerKey}`);
-  assert.equal(sent[0].body.model, '~typesafe/jev-latest');
+  assert.equal(sent[0].body.model, 'typesafe/jev-1.16');
   sent.length = 0;
   await createJevRunner({ ...quick, provider: 'openrouter', apiKey: routerKey, model: 'typesafe/jev-1.14', fetch: capture({ answers }) })(params);
   assert.equal(sent[0].body.model, 'typesafe/jev-1.14', 'a pinned model passes through');
