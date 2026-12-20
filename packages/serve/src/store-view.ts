@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { billAtBound, billedEntries, computeCovered, includeOperatorDecisions, infraUsdOf, paidForCost, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed, type OperatorOverlap, displayReceipts, mayHaveRedelivered, redirectPricesGap, reportedEntries } from "./run-usage.js";
+import { billAtBound, computeCovered, gapPricedEntries, includeOperatorDecisions, infraUsdOf, paidForCost, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed, type OperatorOverlap, displayReceipts, mayHaveRedelivered, redirectPricesGap, reportedEntries } from "./run-usage.js";
 import type { ReceiptReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { operatorDecisions } from "./runner/jev-allowance.js";
@@ -968,8 +968,8 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const checkedReports = reportsFor(runRow, checked);
   const reports = checkedReports === undefined ? await usageReports(store, runId, atBound ? full : entries) : checkedReports;
   const rawGap = unpricedPaidCalls(entries).size > 0;
-  const priced = (rows: EntryLike[], gap: boolean) => billedEntries(store, runId, rows, reports, gap);
-  const paid = await priced(entries, rawGap);
+  const priced = (rows: EntryLike[]) => reports ? gapPricedEntries(rows, reports, entries) : rows;
+  const paid = priced(entries);
   const checkBound = reports && atBound;
   const decisions = booksDecisions(checkBound ? full : entries) ? await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL) : [];
   // The same decision receipt and claim payer as /usage apply to both sides of the bound.
@@ -982,10 +982,10 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
     return { ...overlap, ...usageLinesOf(journal, launch, receipts, { ...computers, bookedOnly }, attempts, full, { ended, operator, overlap }) };
   };
   const split = entries.length !== full.length;
-  // Price the bound once, then remove learning. A missing learning price can
-  // select runner amounts even for a job whose own receipts all have prices.
+  // Price the bound once, then remove learning. A learning call with no price takes the runner's amount, but the job's
+  // receipts follow the job's own gap, as the tools split prices them (gapPricedEntries).
   const fullGap = checkBound && split ? unpricedPaidCalls(full).size > 0 : rawGap;
-  const pricedFull = checkBound && split ? await priced(full, fullGap) : undefined;
+  const pricedFull = checkBound && split ? priced(full) : undefined;
   const job = pricedFull ? jobEntriesOf(records, pricedFull) : paid;
   const covered = !pricedFull || computeCovered(pricedFull, rows);
   const booked = checkBound ? book(job, split && covered) : undefined;
@@ -1002,7 +1002,7 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const parallel = parallelChargedDecisions(decisions);
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
-  // The tools split reads the same corrected receipts as the bill (billedEntries): a confirmed redirect prices its
+  // The tools split reads the same corrected receipts as the bill (gapPricedEntries): a confirmed redirect prices its
   // source at the runner's amount and undoes only its copy, so unrelated acknowledgements keep their journaled prices.
   const tools = paid;
   // The host's ranked prices and its payer rule apply to the split; a pending report leaves it unknown.
@@ -1052,7 +1052,7 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   // As on the tools line, a redirect alone must leave unrelated
   // acknowledgements at their journaled prices.
   const rawGap = unpricedPaidCalls(entries).size > 0;
-  const billed = reportedEntries(entries, reports, rawGap);
+  const billed = gapPricedEntries(entries, reports);
   // A missing acknowledgement withholds the destination from the display
   // only. The known lines still include its durable charge.
   if (!reports.pendingRedirects?.length && !rawGap && !unpricedPaidCalls(billed).size) return undefined;

@@ -1049,28 +1049,39 @@ for (const other of ["confirmed", "pending"]) test(`an unrelated ${other} redire
   assert.equal(parts.absorbed_usd, null, "only a redirect from the unpriced call itself prices it");
 });
 
-test("a retry bound priced by reports uses the same lookup price for the job and its tools", async t => {
+// A job's lookup booked at 0.25 that the runner reported at 0.125, beside a late paid call. Only a job call with no
+// price but the runner's lets the runner's amount price the lookup. A learning turn's call takes the runner's amount
+// for itself alone. Each stored bound reads one lookup price on every path: the bound, the tools split and GET.
+const exactAt = { usd: 1.5, billable_usd: 0.5 };
+for (const [where, proven] of [
+  ["only a learning turn has a call with no price", 2.125],
+  ["the job has a call with no price", 2],
+  ["no call lacks a price", 2.125],
+  ["only a learning turn lacks a price, the lookup agreed", 2.125],
+]) for (const usd of [2, 2.125, 2.25, 2.5, 3, 3.75]) test(`a stored bound of ${usd} reads one lookup price on every path: ${where}`, async t => {
   const { paidPartsOverStore } = await import("../dist/store-view.js");
   const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { serve } = await import("./support.mjs");
+  const served = await serve(t, { runner: false });
+  const inJob = where.startsWith("the job");
   const lookup = paid(1, "lookup", "tools", 0.25);
-  const late = paid(2, "late", "tools", null);
+  const late = paid(2, "late", "tools", where.startsWith("no call") ? 0.125 : null);
   lookup[1].data.awaitingCharge = { key: "lookup" };
   late[1].data.awaitingCharge = { key: "late" };
-  const { store, runId, parts: cost, usage } = await retryBill(t, 0.25, async (store, claim) => {
-    const mismatches = ["lookup", "late"].map(key => ({
-      intended: receiptDigest(key), observed: receiptDigest(key), usd: 0.125,
-    }));
+  const { store, runId, parts } = await retryBill(t, usd - 1.75, async (store, claim) => {
+    const keys = where.endsWith("agreed") ? ["late"] : ["lookup", "late"];
+    const mismatches = keys.map(key => ({ intended: receiptDigest(key), observed: receiptDigest(key), usd: 0.125 }));
     await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches }, undefined, claim);
-    return lookup;
-  }, late);
-  const bound = { usd: 2, upper_bound: true, so_far_usd: 1, unpriced: 1 };
-  const atBound = await store.snapshot(s => paidPartsOverStore(s, runId, undefined, bound));
-  assert.equal(usage.total.usd, 1.375);
-  for (const read of [atBound, cost]) {
-    assert.deepEqual(read.exactBill, { usd: 1.375, billable_usd: 0.375 });
-    assert.equal(read.tools_usd, 0.125);
-  }
-  assert.equal((await store.snapshot(s => paidPartsOverStore(s, runId))).tools_usd, 0.25);
+    return inJob ? [...lookup, ...late] : lookup;
+  }, inJob ? [] : late, { served });
+  // The bound proves a bill only where it prices the lookup as the tools split does.
+  assert.deepEqual(parts.exactBill, usd === proven ? exactAt : undefined);
+  assert.equal(parts.tools_usd, 0.25);
+  // The bill's tools part: what it bills less the retried model turn (0.25).
+  if (parts.exactBill) assert.equal(parts.exactBill.billable_usd - 0.25, parts.tools_usd);
+  assert.equal((await store.snapshot(s => paidPartsOverStore(s, runId))).tools_usd, parts.tools_usd, "the read without a bound");
+  const { cost } = (await served.api("GET", `/runs/${runId}`)).body;
+  assert.equal(cost.tools_usd, parts.tools_usd, "GET /runs");
 });
 
 for (const where of ["learning turn", "job", "job without learning"]) test(`a retry bound checks the only missing tool price in the ${where}`, async t => {
