@@ -40,7 +40,7 @@ function standIn(history = { history: fixture("history.jsonl"), open: false }) {
       ws.dispatchEvent(Object.assign(new Event("close"), { code, reason }));
     };
     hub.sockets.push(ws);
-    setImmediate(() => hub.send(hub.history));
+    setImmediate(() => hub.history && hub.send(hub.history));
     return ws;
   };
   hub.send = (frame) => hub.sockets.at(-1).dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) }));
@@ -321,6 +321,12 @@ test("the TUI's header: a system/init of the shim's own on its first stream, wit
   await until(() => inits(freshText()).length === 2);
   assert.equal(inits(freshText())[1].model, "claude-sonnet-5-5");
   assert.ok(freshText().indexOf('"subtype":"init","cwd":"/workspace","model"') < freshText().indexOf("u-first"), "named before the reply is drawn");
+});
+
+test("a run whose conversation never comes in time: the shim gives up, says so, and closes its socket", { timeout: 10_000 }, async () => {
+  const hub = standIn(null);
+  await assert.rejects(startClaudeShim({ runId: RUN, attach: hub.attach, firstMs: 1_000 }), /the run's conversation was not read within 1 s/);
+  assert.equal(hub.sockets[0].readyState, 3, "its socket closed");
 });
 
 test("a lost connection: the shim dials again, says so, and serves only what it had not served (dedupe by uuid)", async (t) => {

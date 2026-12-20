@@ -58,11 +58,12 @@ const frame = (op, payload) => {
 };
 const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user", content: "hello" } }], open: false };
 
-/** The server. Agents by id (`agents`, each a definition); the run run-7, `status`; the attach route answers 101 and the
- *  history, or `refused` ({ status, body }), or `answers` in turn (a status each, then 101); `closeWith` ({ code, reason,
- *  afterMs }) closes each socket, `endsWith` the status the run reads once it did. */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith } = {}) {
-  const seen = { requests: [], creates: [], upgrades: [], cancels: 0 };
+/** The server. Agents by id (`agents`, each a definition); the run run-7, `status`, its reads answered `runAnswers` in
+ *  turn first (a status each) or, with `stall`, never; the attach route answers 101 and the history, or `refused`
+ *  ({ status, body }), or `answers` in turn (a status each, then 101); `closeWith` ({ code, reason, afterMs }) closes each
+ *  socket, `endsWith` the status the run reads once it did. */
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false } = {}) {
+  const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [] };
   let status = "queued";
   const sockets = new Set();
   const server = createServer(async (req, res) => {
@@ -75,6 +76,8 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
     if (agent && !Object.hasOwn(agents, agent[1])) return json(404, { error: { code: "not_found", message: `no agent ${agent[1]}` } });
     if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]] });
     if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && stall) return seen.stalled.push(res);
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && runAnswers.length) return json(runAnswers.shift(), { error: { code: "internal", message: "stand-in" } });
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, { run_id: "run-7", status });
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), json(202, { already_terminal: false });
@@ -96,7 +99,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => (sockets.forEach((socket) => socket.destroy()), server.close()));
+  t.after(() => (sockets.forEach((socket) => socket.destroy()), seen.stalled.forEach((res) => res.destroy()), server.closeAllConnections(), server.close()));
   return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
 }
 
@@ -179,6 +182,40 @@ test("a refused attach says the server's words: the run this command started is 
   assert.match(named.err, /This run's terminal belongs to someone else\./);
   assert.equal(seen.cancels, 1, "a run named with --run is the person's own");
   assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
+
+  // Any refusal of the route while the session comes up (a 409 here) ends the wait at once, in the server's words.
+  const inUse = await standIn(t, { refused: { status: 409, body: JSON.stringify({ error: { code: "conflict", message: "This run's terminal is in use." } }) } });
+  const began = Date.now();
+  const conflict = await cli(env, ["claude", "--agent", "coder", "--base-url", inUse.base, "--claude", claude], { cwd: dir, timeout: 20_000 });
+  assert.equal(conflict.code, 1, conflict.err);
+  assert.match(conflict.err, /This run's terminal is in use\./);
+  assert.ok(Date.now() - began < 10_000, "never waited out");
+  assert.equal(inUse.seen.cancels, 1);
+  // A 404 meanwhile is a session not up yet: waited for.
+  const later = await standIn(t, { answers: [404, 404] });
+  assert.equal((await cli(env, ["claude", "--agent", "coder", "--base-url", later.base, "--claude", claude], { cwd: dir })).code, 0);
+  assert.equal(later.seen.cancels, 0);
+});
+
+test("a run this command started whose TUI never comes to it is cancelled, once, however the start failed", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-start-failed");
+  // The session not up yet, and the run's read failing: the wait ends, and the run goes.
+  const { seen, base } = await standIn(t, { answers: [404], runAnswers: [500] });
+  const out = await cli(env, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude], { cwd: dir });
+  assert.equal(out.code, 1, out.err);
+  assert.match(out.err, /run run-7: cancellation requested, as its terminal never attached, so nothing more runs or bills\./);
+  assert.equal(seen.cancels, 1);
+  assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
+});
+
+test("a watching read the server never answers never holds the shell once the TUI is gone", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-stalled-read");
+  const { seen, base } = await standIn(t, { stall: true });
+  const began = Date.now();
+  const out = await cli({ ...env, FAKE_STAY_MS: "6500" }, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude], { cwd: dir, timeout: 30_000 });
+  assert.equal(out.code, 0, out.err);
+  assert.ok(seen.stalled.length >= 1, "a read was left unanswered");
+  assert.ok(Date.now() - began < 12_000, `the command ended ${Date.now() - began} ms in, with its TUI at 6.5 s`);
 });
 
 test("the shim's attach: passing failures (a 5xx, no server) are tried again with a wait between; a 4xx throws at once in the server's words", { timeout: 60_000 }, async (t) => {

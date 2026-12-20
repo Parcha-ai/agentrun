@@ -547,7 +547,7 @@ const personMessage = (row) => row?.kind === "user_message" && typeof row.text =
  *  the cancel is queued (202): said as requested, or nothing for a run that had ended (`already_terminal`, or 409 and
  *  410). A read or a cancel that fails, or that `deadlineMs` (CANCEL_MS) passes, is said in one line with how to cancel
  *  it. Never throws, and never takes past `deadlineMs`: the refusal is still what is said after it. */
-export async function cancelUnattached({ cli, target, io, say, runId, ownMessages = 0, deadlineMs = CANCEL_MS }) {
+export async function cancelUnattached({ cli, target, io, say, runId, ownMessages = 0, deadlineMs = CANCEL_MS, why = "its terminal was refused" }) {
   const signal = AbortSignal.timeout(deadlineMs);
   let timer;
   const expired = new Promise((resolve) => {
@@ -588,7 +588,7 @@ export async function cancelUnattached({ cli, target, io, say, runId, ownMessage
     if (done.late) return unconfirmed(late);
     if (done.answer) {
       if (done.answer.already_terminal === true) return;
-      return void io.stderr.write(`${say}: run ${runId}: cancellation requested, as its terminal was refused, so nothing more runs or bills.\n`);
+      return void io.stderr.write(`${say}: run ${runId}: cancellation requested, as ${why}, so nothing more runs or bills.\n`);
     }
     // A run that ended already (409, 410) has nothing to cancel, and nothing more to say.
     if (done.refused?.status === 409 || done.refused?.status === 410) return;
@@ -741,18 +741,19 @@ export const attachPath = (target, runId, cli) => `${new URL(target.base).pathna
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
  *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
  *  returns), as an attached TUI ends with the run, instead of a failure. */
-export async function paneUp({ cli, target, io, runId, path, name, label, say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended, refused }) {
+export async function paneUp({ cli, target, io, runId, path, name, label, say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403 }) {
   const base = new URL(target.base);
   const until = Date.now() + READY_MS;
   let said = "";
   let readAt = 0;
   for (;;) {
     if (signal?.aborted) return;
-    const { status, message } = await probe(base, path, target.token, signal);
+    const { status, message } = await probe(base, path, target.token, signal, { refusal });
     if (signal?.aborted) return;
     if (status === 101) return;
-    // Refused, the person is told so in the server's words, never left to wait out a run that then ends unattached.
-    if (status === 401 || status === 403) {
+    // Refused (`refusal`: 401 and 403 unless the command says more), the person is told so in the server's words, never
+    // left to wait out a run that then ends unattached.
+    if (refusal(status)) {
       // What a refusal leaves to undo (`refused`: a run this command started, cancelled), before it is said.
       await refused?.();
       throw cli.fail(1, attachRefusal(status, message));

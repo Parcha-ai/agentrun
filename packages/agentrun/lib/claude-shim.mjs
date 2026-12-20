@@ -196,9 +196,10 @@ const MAX_BODY = 16 * 1024 * 1024;
  * a passing failure itself, since a throw is final. Resolves
  * once the run's first `history` frame is in: `{ sessionId, proxyUrl, caPem, port, close(), closed }`, `closed` a promise
  * of the final close `{ code, reason }` (or `{ error }` when a redial fails). Rejects when that first frame says the
- * conversation could not be read, or the socket closes first: no TUI should open on an empty conversation.
+ * conversation could not be read, or the socket closes first, or it is not in within `firstMs`: no TUI should open on an
+ * empty conversation, nor wait on one that never comes.
  */
-export async function startClaudeShim({ runId, attach, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000 }) {
+export async function startClaudeShim({ runId, attach, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, firstMs = 60_000 }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -449,11 +450,14 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
     endWith({ code: 1000, reason: "closed here" });
   };
   dial();
+  const late = setTimeout(() => settleFirst.reject(new Error(`agentrun: the run's conversation was not read within ${Math.round(firstMs / 1000)} s`)), firstMs);
   try {
     await first;
   } catch (error) {
     close();
     throw error;
+  } finally {
+    clearTimeout(late);
   }
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";

@@ -120,7 +120,7 @@ export async function pinnedPackage({ env, io, say, label, platform, path, dir, 
     for (const entry of readdirSync(work, { recursive: true, withFileTypes: true })) {
       if (entry.isSymbolicLink()) continue;
       const path = join(entry.parentPath ?? entry.path, entry.name);
-      chmodSync(path, statSync(path).mode & 0o7755);
+      chmodSync(path, statSync(path).mode & 0o0755);
     }
     try {
       renameSync(work, dir);

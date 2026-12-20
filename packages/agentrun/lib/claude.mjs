@@ -152,16 +152,28 @@ export const CLAUDE = {
     if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT" }));
     const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
     const path = attachPath(target, runId, "claude");
-    // A run this command started that never attached is cancelled while it holds no work but this command's (as codex.mjs).
-    const ownRun = made ? () => cancelUnattached({ cli, target, io, say, runId, ownMessages: values.task?.replace(/﻿/g, "").trim() ? 1 : 0 }) : undefined;
+    // A run this command started whose TUI never comes to it is cancelled while it holds no work but this command's (as
+    // codex.mjs), once, whichever way that happens: refused, no session in time, a read that failed, no conversation read,
+    // or a TUI that never started. `why` ends the line said.
+    let cancelled = false;
+    const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
+    const ownRun = made ? (why) => (cancelled ? undefined : ((cancelled = true), cancelUnattached({ cli, target, io, say, runId, ownMessages, ...(why ? { why } : {}) }))) : undefined;
     let over;
-    await paneUp({ cli, target, io, runId, path, name: "claude", label: "Claude Code session", ...(ownRun ? { refused: ownRun } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+    // The wait for the run's session stops at a refusal of the attach route as the shim's own does (a 4xx but 408 and
+    // 429), but for its 404: a session not up yet.
+    const waitRefusal = (status) => status !== 404 && refusal(status);
+    try {
+      await paneUp({ cli, target, io, runId, path, name: "claude", label: "Claude Code session", refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+    } catch (error) {
+      await ownRun?.("its terminal never attached");
+      throw error;
+    }
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values), say });
     let shim;
     try {
       shim = await startClaudeShim({ runId, attach: attachOf(target, path) });
     } catch (error) {
-      await ownRun?.();
+      await ownRun?.("its terminal never attached");
       throw cli.fail(1, `${say}: ${printable(error.message).replace(/^agentrun: /, "").slice(0, 300) || "the run's conversation was not read."}`);
     }
 
@@ -179,20 +191,28 @@ export const CLAUDE = {
     const close = () => void tui.kill("SIGTERM");
     shim.closed.then((how) => !exited && !ended && ((closed = how), close()));
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
+    // Each watching read has WATCH_MS, and any still out when the TUI exits is dropped: a server gone quiet never holds
+    // the shell.
+    const reads = new AbortController();
     const watch = setInterval(async () => {
-      const status = endOf((await readRun())?.answer);
+      const status = endOf((await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer);
       if (status && !exited && !closed && !ended) (ended = { status }), close();
     }, WATCH_MS);
     // Its exit, never only a spawn error: a TUI that started is gone before its folder is removed.
-    const { code, signal } = await new Promise((resolve) => {
-      tui.once("error", (error) => (io.stderr.write(`${say}: ${error.code === "ENOENT" ? "no claude to run (--claude PATH, or CLAUDE_BIN)" : printable(error.message)}\n`), tui.pid === undefined && resolve({ code: 1 })));
+    const { code, signal, unstarted } = await new Promise((resolve) => {
+      tui.once("error", (error) => (io.stderr.write(`${say}: ${error.code === "ENOENT" ? "no claude to run (--claude PATH, or CLAUDE_BIN)" : printable(error.message)}\n`), tui.pid === undefined && resolve({ code: 1, unstarted: true })));
       tui.once("exit", (exit, by) => resolve({ code: exit ?? 1, signal: by }));
     });
     exited = true;
     clearInterval(watch);
+    reads.abort();
     signals.off();
     shim.close();
     launch.cleanup();
+    if (unstarted) {
+      await ownRun?.("its terminal never started");
+      return 1;
+    }
     // Stopped by a signal passed on: nothing more said. A hung-up terminal (SIGHUP) takes nothing at all.
     if (signals.by) {
       if (signal && signals.by !== "SIGHUP") terminal?.restore();
