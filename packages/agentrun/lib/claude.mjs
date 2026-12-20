@@ -14,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
-import { childSignals, endedFirst, keptTerminal, signalled, startingSignals, textMessages } from "./codex.mjs";
+import { childSignals, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, attachPath, attachRefusal, call, cancelUnattached, endOf, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
@@ -160,8 +160,7 @@ export const CLAUDE = {
     const ownRun = made ? (why, said = io) => (cancelled ? undefined : ((cancelled = true), cancelUnattached({ cli, target, io: said, say, runId, ownMessages, ...(why ? { why } : {}) }))) : undefined;
     // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before its TUI: that run goes too. A hung-up terminal
     // (SIGHUP) is told nothing.
-    const quiet = { stdout: { write: () => true }, stderr: { write: () => true } };
-    const starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? quiet : io)) : undefined;
+    const starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? QUIET : io)) : undefined;
     let over;
     // The wait for the run's session stops at a refusal of the attach route as the shim's own does (a 4xx but 408 and
     // 429), but for its 404: a session not up yet.

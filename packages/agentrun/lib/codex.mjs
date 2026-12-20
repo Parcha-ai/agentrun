@@ -209,6 +209,9 @@ export function childSignals(child, killMs = KILL_MS) {
   return signals;
 }
 
+/** What a hung-up terminal is told: nothing (its writes would fail). */
+export const QUIET = Object.freeze({ stdout: { write: () => true }, stderr: { write: () => true } });
+
 /** While a command starts, before its TUI: a Ctrl-C, SIGTERM or SIGHUP calls `undo(signal)` (a run it started, cancelled)
  *  and exits as signalled says; a second one meanwhile ends it at once. Returns `off()`, called as the TUI starts. */
 export function startingSignals(undo) {
@@ -442,7 +445,9 @@ export const CODEX = {
     // holds no work but what this command gave it, its task's message if it had one (cancelUnattached counts its
     // messages first). A task that says nothing (spaces, a byte-order mark) is no message: the server takes it as no input.
     // A run named with --run is the person's own, never cancelled here.
-    const ownRun = made ? () => cancelUnattached({ cli, target, io, say: "agentrun codex", runId, ownMessages: values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0 }) : undefined;
+    const ownRun = made ? (said = io, why) => cancelUnattached({ cli, target, io: said, say: "agentrun codex", runId, ownMessages: values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0, ...(why ? { why } : {}) }) : undefined;
+    // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before Codex: a run it started goes too.
+    const starting = ownRun ? startingSignals((signal) => ownRun(signal === "SIGHUP" ? QUIET : io, "its terminal never attached")) : undefined;
     await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", ...(ownRun ? { refused: ownRun } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values) });
 
@@ -485,6 +490,7 @@ export const CODEX = {
     const room = leaveRoom(io.stdout, args, sock, env.AGENTRUN_CODEX_HOME !== undefined);
     // The terminal as Codex found it, put back when a signal ends Codex (it puts back nothing itself).
     const terminal = keptTerminal(io.stdout);
+    starting?.();
     const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(comeBack(args))], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
     const signals = childSignals(codex);
     end = (status) => {
@@ -496,8 +502,11 @@ export const CODEX = {
     // Refused before Codex was started: it is closed at once.
     if (refusedWith !== undefined) refuse();
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
+    // Each watching read has WATCH_MS, and any still out when Codex exits is dropped: a server gone quiet never holds the
+    // shell.
+    const reads = new AbortController();
     const watch = setInterval(async () => {
-      const read = await readRun();
+      const read = await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)]));
       const over = endOf(read?.answer);
       if (over) end(over);
     }, WATCH_MS);
@@ -506,6 +515,7 @@ export const CODEX = {
       codex.once("exit", (exit, by) => resolve({ code: exit ?? 1, signal: by }));
     });
     clearInterval(watch);
+    reads.abort();
     signals.off();
     server.close();
     rmSync(dir, { recursive: true, force: true });

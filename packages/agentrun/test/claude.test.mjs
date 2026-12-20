@@ -370,7 +370,8 @@ test("the laptop's pinned Claude Code is the harness's: its SDK and CLI versions
 });
 
 test("a SIGTERM or SIGHUP, to the CLI alone or to its group, is passed on to the TUI, and the launch folder goes once the TUI has exited; Ctrl-C (SIGINT to the group) is the TUI's own", { timeout: 120_000 }, async (t) => {
-  const { base } = await standIn(t);
+  const { seen, base } = await standIn(t);
+  t.after(() => assert.equal(seen.cancels, 0, "a run its TUI came to is never cancelled by a signal"));
   for (const [signal, group] of [["SIGTERM", false], ["SIGHUP", false], ["SIGTERM", true], ["SIGHUP", true], ["SIGINT", true]]) {
     const what = `${signal} to the ${group ? "group" : "CLI"}`;
     const { dir, claude, env } = setUp(`claude-signal-${signal}-${group ? "group" : "cli"}`);

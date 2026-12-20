@@ -3,13 +3,15 @@
 // that dials the --remote socket it is given: the CLI starts a run (a new one each time, no pane), waits for its session,
 // and carries the TUI's handshake to the server's attach route with its token (the TUI never holds it).
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { constants as osConstants } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { cli, scratch as scratchOf } from "./support.mjs";
 
 /** A scratch HOME whose Codex config and cache are its own: none of this machine's (CODEX_HOME, XDG_CACHE_HOME). */
@@ -44,7 +46,8 @@ c.on("data", (d) => {
   if (got.endsWith("hello")) {
     writeFileSync(process.env.SAW, JSON.stringify({ args, self: process.argv[1], got, cwd: process.cwd(), files: readdirSync(process.cwd()), key: process.env.AGENTRUN_API_KEY ?? null, home: process.env.CODEX_HOME ?? null, homeThere: existsSync(process.env.CODEX_HOME ?? ""), config: existsSync(process.env.CODEX_HOME + "/config.toml") ? readFileSync(process.env.CODEX_HOME + "/config.toml", "utf8") : null }));
     c.end();
-    process.exit(0);
+    // FAKE_CODEX_STAY_MS: kept running that long (a SIGTERM ends it), as a TUI a person is using.
+    setTimeout(() => process.exit(0), Number(process.env.FAKE_CODEX_STAY_MS || 0));
   }
 });
 `;
@@ -52,7 +55,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0 } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0 } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -102,6 +105,8 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     // A server still opening its store answers 503 (a restart's first seconds).
     // A server that answers nothing more once the session closed for the run's end (one restarting, say).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && readsHangAfterEnd && seen.endFrames) return void held.push(res);
+    // A server that answers no read of the run once Codex is attached (readsHangAfterAttach): each held, counted.
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && readsHangAfterAttach && seen.attachedAt !== undefined) return void ((seen.hung = (seen.hung ?? 0) + 1), held.push(res));
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.reads <= startingReads) return res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "unavailable", message: "AgentRun is starting: its store is opening. Send the request again in 2 s.", retryable: true } }));
     // A run that answered and ended before its session came up (`finished`, its read).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && finished) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(finished));
@@ -1841,4 +1846,60 @@ test("agentrun codex: the exit line names the server the command did (--base-url
     assert.equal(again.code, 0, again.err);
     assert.deepEqual(server.seen.requests.slice(before), reached, "the same server reached");
   }
+});
+
+const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
+const until = async (check, ms = 30_000) => {
+  for (const end = Date.now() + ms; !check(); await sleep(50)) if (Date.now() > end) throw new Error("timed out");
+};
+/** `agentrun codex ARGS` in a process group of its own (as a terminal's foreground job), with its stderr kept. */
+function codexJob(t, env, args, cwd) {
+  const child = spawn(process.execPath, [BIN, "codex", ...args], { env, cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
+  t.after(() => child.kill("SIGKILL"));
+  const job = { child, err: "", closed: once(child, "close") };
+  child.stderr.on("data", (chunk) => (job.err += chunk));
+  return job;
+}
+
+test("stopped while it starts (Ctrl-C, a SIGTERM), before Codex: the run it created is cancelled, and it exits as signalled; a --run is never cancelled", { timeout: 90_000 }, async (t) => {
+  const { dir, env } = scratch("codex-starting");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const runEnv = { ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") };
+  for (const [signal, group] of [["SIGTERM", false], ["SIGINT", true]]) {
+    // A session that never comes up: the command waits on it.
+    const { seen, base } = await standIn(t, { readyAfter: 1e9 });
+    const job = codexJob(t, runEnv, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+    await until(() => seen.probes >= 2);
+    if (group) process.kill(-job.child.pid, signal);
+    else job.child.kill(signal);
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals[signal], `${signal}: ${job.err}`);
+    assert.equal(seen.cancels?.length, 1, `${signal}: the run it created cancelled`);
+    assert.match(job.err, /run run-7: cancellation requested, as its terminal never attached/);
+  }
+  const { seen, base } = await standIn(t, { readyAfter: 1e9 });
+  const named = codexJob(t, runEnv, ["--run", "run-7", "--base-url", base, "--codex", codex], dir);
+  await until(() => seen.probes >= 2);
+  named.child.kill("SIGTERM");
+  await named.closed;
+  assert.equal(seen.cancels, undefined, "a run named with --run is the person's own");
+  assert.equal(existsSync(join(dir, "saw.json")), false, "no Codex started");
+});
+
+test("a SIGTERM while Codex runs ends the command at once, a read of the run the server never answers included", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-stop-hung-read");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const { seen, base } = await standIn(t, { readyAfter: 0, readsHangAfterAttach: true });
+  const job = codexJob(t, { ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json"), FAKE_CODEX_STAY_MS: "60000" }, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+  await until(() => existsSync(join(dir, "saw.json")) && (seen.hung ?? 0) >= 1);
+  const stopped = Date.now();
+  job.child.kill("SIGTERM");
+  const [code] = await Promise.race([job.closed, sleep(10_000).then(() => ["still running 10 s after the SIGTERM"])]);
+  assert.equal(code, 128 + osConstants.signals.SIGTERM, job.err);
+  assert.ok(Date.now() - stopped < 3_000, `ended ${Date.now() - stopped} ms after the SIGTERM`);
+  assert.equal(seen.cancels, undefined, "a run its Codex attached to is never cancelled by a signal");
 });
