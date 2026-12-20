@@ -304,8 +304,8 @@ const STREAMED: readonly [RegExp, string][] = [[/^item\/.+[dD]elta$/, "delta"], 
  *  widest spelling of a held value (held-form.ts widestForm), so a value split across pieces, two or more, is found whole
  *  and never sent in pieces; only output that comes from raw text before the tail goes (as key-refusal.ts redactedLive
  *  keeps it). A window, not the whole stream: once the unsent text passes STREAM_WINDOW, what was sent is dropped up to a
- *  cut a tail before what was sent, at a blank where one is, and only where redacting the two sides apart gives what
- *  redacting them together does, so no held value ever spans the cut. What is held back goes, redacted whole, before the
+ *  cut two tails back, at a blank only, and only where redacting the two sides apart gives what redacting them together
+ *  does, so no held value ever spans the cut. A stream with no such cut runs to STREAM_MAX, then sends no more pieces. What is held back goes, redacted whole, before the
  *  item's end (`item/completed`) or the turn's (`turn/completed`). */
 export function streamScreen(redact: (text: string) => string, held: () => readonly string[]): (message: RpcMessage) => RpcMessage[] {
   type Stream = { message: RpcMessage; field: string; itemId: unknown; raw: string; sent: number; over: boolean };
@@ -323,7 +323,8 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
     let blank = limit - 1;
     while (blank > 0 && !/\s/.test(stream.raw[blank]!)) blank--;
     const whole = redact(stream.raw);
-    for (const cut of blank > 0 ? [blank + 1, limit] : [limit]) {
+    // At a blank only: a cut elsewhere can split a shape the redactor finds whole alone (a JWT in compact JSON).
+    for (const cut of blank > 0 ? [blank + 1] : []) {
       const before = redact(stream.raw.slice(0, cut));
       if (before.length > stream.sent) continue;
       if (before + redact(stream.raw.slice(cut)) !== whole) continue;

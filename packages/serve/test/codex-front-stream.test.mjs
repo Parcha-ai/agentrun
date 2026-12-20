@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { WebSocket } from "ws";
-import { clientStreams, startRunFront, streamScreen } from "../dist/runner/codex-run-front.js";
+import { clientStreams, startRunFront, STREAM_MAX, STREAM_WINDOW, streamScreen } from "../dist/runner/codex-run-front.js";
 import { heldRedactor, secretRedactor } from "../dist/runner/redact.js";
 
 const S1 = `Qz7Lk2Wm${"9Xp4Rt8Vb3Nc"}`;
@@ -138,4 +138,115 @@ test("two clients from an item's start: each is sent exactly its own text redact
   await until(() => A.got.some((m) => m.method === "item/completed") && B.got.some((m) => m.method === "item/completed"), "both completed");
   const want = parts.join("").replace(S1, "[redacted]");
   for (const [name, one] of [["A", A], ["B", B]]) assert.equal(one.got.filter((m) => m.method === "item/agentMessage/delta").map((m) => m.params.delta).join(""), want, `${name}'s stream`);
+});
+
+// The window's cuts (streamScreen's slide): at a blank only, where the two sides redact as the whole does.
+
+let seed = 7;
+const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648), seed / 2147483648);
+const randOf = (n, alph = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789") => Array.from({ length: n }, () => alph[Math.floor(rnd() * alph.length)]).join("");
+const OUT = "item/commandExecution/outputDelta";
+const chunks = (text, d) => Array.from({ length: Math.ceil(text.length / d) }, (_, i) => text.slice(i * d, (i + 1) * d));
+/** What a screen sends of `text` in pieces of `d`, then its end, joined. */
+function sentOf(screen, text, d) {
+  const out = [];
+  for (const one of chunks(text, d)) out.push(...screen(delta(one, "c1", OUT)));
+  out.push(...screen(completed("c1")));
+  return out.filter((m) => m.method === OUT).map((m) => m.params.delta).join("");
+}
+/** The cuts a screen takes on `text` in pieces of `d`, as offsets in `text`: each slide redacts its window whole twice. */
+function cutsOf(redact, held, text, d) {
+  const cuts = [];
+  let fed = 0;
+  let calls = [];
+  const screen = streamScreen((one) => (calls.push(one), redact(one)), held);
+  for (const one of chunks(text, d)) {
+    calls = [];
+    fed += one.length;
+    screen(delta(one, "c1", OUT));
+    const at = calls.findIndex((call, i) => i > 0 && call === calls[i - 1]);
+    if (at >= 0) cuts.push(...calls.slice(at + 1).filter((call) => call.length < calls[at].length && calls[at].startsWith(call)).map((call) => fed - calls[at].length + call.length));
+  }
+  return cuts;
+}
+const LOREM = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do ";
+
+test("a JWT in compact JSON, or glued to lorem, placed across the window's first cuts, never streams its signature", { timeout: 300_000 }, () => {
+  const { redact, held } = redactorOf([S1]);
+  const b64u = (text) => Buffer.from(text).toString("base64url");
+  const signature = randOf(43, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+  const jwt = `${b64u('{"alg":"HS256","typ":"JWT"}')}.${b64u(JSON.stringify({ sub: "u", data: randOf(1200) }))}.${signature}`;
+  assert.notEqual(redact(`x ${jwt} y`), `x ${jwt} y`, "the redactor finds the JWT whole");
+  let json = "";
+  for (let i = 0; json.length < 20_000; i++) json += `{"id":"r${i}","v":"${randOf(12)}"},`;
+  const lorem = "lorem ipsum dolor sit amet ".repeat(1500);
+  for (const [name, base, wrap, step] of [["a JSON field", json, (token) => `"access_token":"${token}",`, 37], ["bare in JSON", json, (token) => token, 149], ["glued to lorem", lorem, (token) => `token=${token}&`, 149]]) {
+    let streamed = 0;
+    let placements = 0;
+    for (let at = 15_000; at < 18_000; at += step) {
+      const out = sentOf(streamScreen(redact, held), base.slice(0, at) + wrap(jwt) + base.slice(at), 1024);
+      if (out.includes(signature.slice(5, 25))) streamed++;
+      placements++;
+    }
+    assert.equal(`${name}: ${streamed}/${placements}`, `${name}: 0/${placements}`, "the signature streamed");
+  }
+  assert.ok(cutsOf(redact, held, lorem.repeat(2), 1024).length > 0, "lorem still cuts");
+  assert.deepEqual(cutsOf(redact, held, json, 1024), [], "compact JSON, with no blank, takes no cut");
+});
+
+test("a long stream with a held value every few words, in each spelling: the pieces joined are the whole text redacted, nothing lost or doubled across cuts", { timeout: 300_000 }, () => {
+  const { redact, held } = redactorOf([S1]);
+  for (const [name, form] of Object.entries(formsOf(S1))) {
+    let text = "";
+    for (let i = 0; text.length < 50_000; i++) text += `${LOREM.slice(0, 8 + (i % 40))}${i % 3 === 0 ? `${form} ` : ""}`;
+    for (const d of [977, 4093]) assert.equal(sentOf(streamScreen(redact, held), text, d), redact(text), `${name}, pieces of ${d}`);
+  }
+});
+
+test("a held value (three-byte characters, their percent spelling near the tail's width) straddling the first cuts in lorem: no piece reaches the client, and the stream is the whole text redacted", { timeout: 600_000 }, () => {
+  const value = "€✓€✓€✓€✓€✓";
+  const { redact, held } = redactorOf([value]);
+  const hold = 9 * value.length + 16;
+  const length = 2 * (STREAM_WINDOW + 2 * hold) + 4096;
+  const text = LOREM.repeat(Math.ceil(length / LOREM.length)).slice(0, length);
+  const cuts = cutsOf(redact, held, text, 1009);
+  assert.ok(cuts.length > 0, "lorem cuts");
+  const first = Math.max(...cuts.slice(0, 2));
+  for (const [name, form] of Object.entries(formsOf(value)).filter(([key]) => ["raw", "b64o0", "hexLower", "pctAll", "jsonU"].includes(key))) {
+    for (let start = first - form.length - 2; start <= first + 2; start++) {
+      const placed = text.slice(0, start) + form + text.slice(start + form.length);
+      const out = sentOf(streamScreen(redact, held), placed, 1009);
+      clean(out, value, name, form, `${name} at ${start}`);
+      // A spelling the redactor cuts in place: the stream is the whole text redacted. One it withholds wide (\uXXXX, every
+      // byte %XX: the redactor withholds from where it starts) streams what came before it, no piece of the value.
+      if (["raw", "b64o0", "hexLower"].includes(name)) assert.equal(out, redact(placed), `${name} at ${start}: the whole text redacted`);
+    }
+  }
+});
+
+test("a held value split by a blank, the blank on each of lorem's first cuts: the window never cuts between its halves, and no half reaches the client", { timeout: 600_000 }, () => {
+  const { redact, held } = redactorOf([S1]);
+  const hold = 9 * S1.length + 16;
+  const length = 2 * (STREAM_WINDOW + 2 * hold) + 4096;
+  const text = LOREM.repeat(Math.ceil(length / LOREM.length)).slice(0, length);
+  const split = `${S1.slice(0, 10)} ${S1.slice(10)}`;
+  assert.equal(redact(`lorem ${split} ipsum`), "[redacted]", "the redactor finds it split, and withholds the text");
+  const cuts = cutsOf(redact, held, text, 1009).slice(0, 3);
+  assert.ok(cuts.length > 0, "lorem cuts");
+  for (const cut of cuts) {
+    for (let start = cut - split.length - 2; start <= cut + 2; start++) {
+      const placed = text.slice(0, start) + split + text.slice(start + split.length);
+      const out = sentOf(streamScreen(redact, held), placed, 1009);
+      for (const half of [S1.slice(0, 10), S1.slice(10)]) assert.ok(!out.includes(half), `split at ${start} (cut ${cut}): ${half} reached the client`);
+    }
+  }
+});
+
+test("a 2 MiB stream with no blank, in 8 KiB pieces: no piece redacts more than STREAM_MAX, a piece and two tails", { timeout: 300_000 }, () => {
+  const { redact, held } = redactorOf([S1]);
+  let widest = 0;
+  const screen = streamScreen((text) => ((widest = Math.max(widest, text.length)), redact(text)), held);
+  const text = randOf(2 << 20, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+  for (const one of chunks(text, 8192)) screen(delta(one, "c1", OUT));
+  assert.ok(widest <= STREAM_MAX + 8192 + 2 * (9 * S1.length + 16), `a piece redacted ${widest} characters`);
 });
