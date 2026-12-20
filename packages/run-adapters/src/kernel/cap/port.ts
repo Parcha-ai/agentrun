@@ -8,7 +8,7 @@ import { modelMeter, paidMeter, type RateMeter, type Reservation, type Refusal, 
 import { CapRefused } from "./errors.js";
 import { FIT_TOLERANCE, inputBound, mostOutput, pricingOf } from "./price.js";
 import { capRule, isFigure, priced } from "./rule.js";
-import { money, raiseFigure, roomLeftUsd, roomRefusal, SPEND_CAP_REACHED, unmeasured } from "./words.js";
+import { allowanceRefusal, CAP_REFUSAL_CODE, leastMoney, money, raiseFigure, roomLeftUsd, roomRefusal, SPEND_CAP_REACHED, unmeasured } from "./words.js";
 import type { OutputShare } from "../../types.js";
 import type { AllowanceRoom, CapModel, ModelCapRequest } from "./types.js";
 
@@ -80,10 +80,11 @@ export interface BeforeRequestOptions {
   /** Whether a raise of the run's cap by its host grows its model key too (a run with a ceiling above its cap: its host
    *  raises the key and the cap together), read at each refusal: a request the key cannot hold, with nothing else out, is
    *  then refused for room with the run's figures, and the run parks for that raise. Undefined or false: refused for good,
-   *  as no raise adds to the key. Read at each admission too: true, a request the cap or the key would send with less
-   *  output than it asks is refused for room with its whole ask's figures, so the run parks for the raise rather than end
-   *  on an answer its cap cut; undefined or false, it is sent with that less output, as ever. */
-  keyGrows?(): boolean;
+   *  as no raise adds to the key. Read at each admission too, with `leastCapUsd`, the least cap that sends a request the
+   *  cap or the key would send with less output than it asks whole: true, its host raises the cap that far (its ceiling
+   *  is at or above it), and the request is refused for room with that least cap, so the run parks for the raise rather
+   *  than end on an answer its cap cut; undefined or false, it is sent with that less output, as ever. */
+  keyGrows?(leastCapUsd?: number): boolean;
   /** How the run's model requests are priced: "expected", the input its provider is expected to read from its cache
    *  (BeforeRequest's inputTokensCached) at the cache-read rate, so a step fits what it is expected to cost and a cache
    *  miss can book past the cap, by what it missed (the host bills no more than the cap and absorbs that). Absent: the
@@ -322,21 +323,32 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         const judged = keyRate && limited !== capped && limited.outputTokensMax !== undefined
           ? { ...capRule.judge({ ...sized, outputAsked: limited.outputTokensMax }, { capUsd, spentUsd, heldUsd, ...within }), uncutUsd: capped.uncutUsd }
           : limited;
+        const keepBack = isFigure(keepUsd) && keepUsd > 0 ? keepUsd + 2 * FIT_TOLERANCE : 0;
         // A run whose host raises its cap up to a higher ceiling (keyGrows) is never sent a step cut short: a request its
-        // cap or its key would send with less output than it asks is refused for room instead, with what the whole ask
-        // needs, and the run parks for the raise rather than end on an answer the cap cut. At its ceiling, the cap clamps
-        // the output as before.
-        const whole = priced(sized);
-        if (options.keyGrows?.() === true && whole?.asked !== undefined && judged.outputTokensMax !== undefined && judged.outputTokensMax < whole.asked && spentUsd !== null && heldUsd !== null) {
-          const { text, figures } = roomRefusal(capUsd, spentUsd, heldUsd, whole.cost(whole.asked));
-          throw new CapRefused(text, { forGood: false, spentUsd, figures });
+        // cap or its key would send with less output than it asks is refused for room instead, with the least cap that
+        // sends it whole, and the run parks for that one raise rather than end on an answer the cap cut. That cap holds
+        // the whole ask and the host's keep-back beside what the run spent and holds (on a run with allowances, beside all
+        // of the cap but what its allowance and the pool leave it), and gives the key what it lacks for the whole ask,
+        // said in the key's words when that is the larger. A host whose ceiling is below that cap answers false: the cap
+        // clamps the output as before, as it does at the ceiling.
+        const whole = options.keyGrows ? priced(sized) : undefined;
+        if (whole?.asked !== undefined && judged.outputTokensMax !== undefined && judged.outputTokensMax < whole.asked && spentUsd !== null && heldUsd !== null) {
+          const needsUsd = whole.cost(whole.asked) + keepBack;
+          const atCap = room ? allowanceRefusal(capUsd, spentUsd, heldUsd, room, needsUsd) : roomRefusal(capUsd, spentUsd, heldUsd, needsUsd);
+          const keyWhole = key ? priced(keyRequest) : undefined;
+          const keyNeeds = key && keyWhole?.asked !== undefined ? keyWhole.cost(keyWhole.asked) : undefined;
+          const keyLeft = key ? key.capUsd - key.spentUsd - key.heldUsd : 0;
+          const keyLeast = key && keyNeeds !== undefined && keyNeeds > keyLeft + FIT_TOLERANCE ? keyRaise(capUsd, key, keyNeeds, toTurn) : undefined;
+          const refusal = key && keyNeeds !== undefined && keyLeast !== undefined && keyLeast > atCap.figures.leastCapUsd
+            ? { text: `${CAP_REFUSAL_CODE}Not sent: the run's budget for model requests (${money(key.capUsd)}) has ${money(Math.max(0, keyLeft))} left, and the next step needs ${leastMoney(keyNeeds)} of it to be sent whole. Raise the cap to at least $${keyLeast.toFixed(2)} to continue.`, figures: { ...atCap.figures, needsUsd: keyNeeds * toTurn, leastCapUsd: keyLeast } }
+            : atCap;
+          if (options.keyGrows!(refusal.figures.leastCapUsd)) throw new CapRefused(refusal.text, { forGood: false, spentUsd, figures: refusal.figures });
         }
         // Sent with less output than it asks: a cut at that limit is the cap's, said with the cap and the least cap that
         // sends it whole once the cut answer is billed (beside what the run had spent and held as it was admitted, on a run
         // with allowances all of the cap but what its allowance and the pool left it, and this request's own hold: the most
         // its cut answer bills before the request is asked again).
         const taken = room ? capUsd - roomLeftUsd(room) : spentUsd !== null && heldUsd !== null ? spentUsd + heldUsd : undefined;
-        const keepBack = isFigure(keepUsd) && keepUsd > 0 ? keepUsd + 2 * FIT_TOLERANCE : 0;
         const shareRaise = shareCut ? shareRaiseUsd(asked, request.outputShare!, share!, judged.outputTokensMax ?? share!.outputAsked!) : undefined;
         const raiseFrom = shareCut
           ? besideShare !== undefined && shareRaise !== undefined ? besideShare + inFlight + besideUsd + judged.heldUsd + shareRaise + keepBack : undefined
@@ -418,6 +430,13 @@ function noUsageOf(sized: ModelCapRequest, sent: number | undefined, base: numbe
   return p.cost(output === undefined ? base : Math.min(output, base));
 }
 
+/** The least cap that gives a run's model key (`key`, its budget, spend and holds), grown with each raise of the cap by
+ *  what the raise adds, what it lacks for `needsUsd` of its dollars: `capUsd` and that lack, at `toTurn` (the cap's
+ *  dollars one of the key's counts at). What it lacks counts what it is over by too (a cache miss priced expected can
+ *  book it past its budget): the signed balance, never the one its words show. */
+const keyRaise = (capUsd: number, key: { capUsd: number; spentUsd: number; heldUsd: number }, needsUsd: number, toTurn = 1): number =>
+  raiseFigure(capUsd, capUsd + (needsUsd - (key.capUsd - key.spentUsd - key.heldUsd)) * toTurn);
+
 /** `sized`, admitted by the cap as `capped`, judged against the run's model key (`key`: what it holds, what its model
  *  requests spent and hold): the cap's verdict when the key holds it, else the key's lower output and its hold. When the
  *  key cannot hold its least, refused in words that name the key's budget: for room while other requests hold part of
@@ -440,10 +459,7 @@ function keyJudged(sized: ModelCapRequest, capped: ReturnType<typeof capRule.jud
     const p = grows ? priced(capped.outputTokensMax === undefined ? sized : { ...sized, outputAsked: capped.outputTokensMax }) : undefined;
     const needsUsd = error.figures?.needsUsd ?? (p ? p.cost(p.least) : undefined);
     if (grows && needsUsd !== undefined && Number.isFinite(needsUsd)) {
-      // What the key lacks counts what it is over by too (a cache miss priced expected can book it past its budget):
-      // the signed balance, never the one its words show.
-      const lacks = needsUsd - (key.capUsd - key.spentUsd - key.heldUsd);
-      throw new CapRefused(`${words}. It goes on once its host raises the run's budgets.`, { forGood: false, spentUsd: grows.spentUsd, figures: { spentUsd: grows.spentUsd, heldUsd: grows.heldUsd, needsUsd, leastCapUsd: raiseFigure(grows.capUsd, grows.capUsd + lacks) } });
+      throw new CapRefused(`${words}. It goes on once its host raises the run's budgets.`, { forGood: false, spentUsd: grows.spentUsd, figures: { spentUsd: grows.spentUsd, heldUsd: grows.heldUsd, needsUsd, leastCapUsd: keyRaise(grows.capUsd, key, needsUsd) } });
     }
     throw new CapRefused(`${words}, and raising the run's cap does not add to it.`, { forGood: true, spentUsd: key.spentUsd });
   }

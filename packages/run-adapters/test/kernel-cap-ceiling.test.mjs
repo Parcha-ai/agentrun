@@ -115,3 +115,76 @@ test("on the run's cap, a host that raises it parks the run at once rather than 
   const sent = await run(false).before({ ...asked, key: "chat", label: "chat", spentUsd: 0 });
   assert.ok(sent && !("refuse" in sent) && sent.outputTokensMax < asked.outputTokensAsked, JSON.stringify(sent));
 });
+
+/** Under `options(capUsd)` at `capUsd`, `request` parks the run once, and a host that raises the cap to the park's least
+ *  cap (and nothing more) has it sent whole: never parked a second time a cent higher. The park, for its figures. */
+async function parksOnce(options, capUsd, request) {
+  const room = await beforeRequestOf(options(capUsd))(request);
+  assert.equal(room.forGood, false, `parked for room: ${JSON.stringify(room)}`);
+  const park = parkOf({ message: room.refuse, forGood: room.forGood, figures: room.figures }, capUsd);
+  assert.equal(park.outcome, "parked", JSON.stringify(park));
+  const raised = await beforeRequestOf(options(park.pending.least_cap_usd))(request);
+  assert.ok(!("refuse" in raised), `raised to its least cap $${park.pending.least_cap_usd}, it is sent, never parked again: ${JSON.stringify(raised)}`);
+  assert.equal(raised.outputTokensMax, request.outputTokensAsked, `and sent whole at $${park.pending.least_cap_usd}`);
+  return park;
+}
+
+test("a plain cut parks once: raised to its least cap, the step is sent whole", async () => {
+  // $1 cap, $0.60 spent: the whole ask ($0.594) needs a $1.20 cap.
+  const park = await parksOnce((cap) => ({ capUsd: () => cap, modelOf: () => NEON, keyGrows: () => true }), 1, { ...asked, spentUsd: 0.6 });
+  assert.equal(park.pending.least_cap_usd, 1.2);
+});
+
+test("a cut by its host's keep-back parks once: the least cap holds the keep-back beside the whole ask", async () => {
+  // $1.30 cap, $0.60 spent: $0.70 left holds the whole ask ($0.594) but not it and the $0.15 its host keeps back, so the
+  // rule cuts it to keep that free. The least cap that sends it whole keeps the $0.15 free too: $1.35, never $1.31.
+  const options = (cap) => ({ capUsd: () => cap, modelOf: () => NEON, keyGrows: () => true, keepBackUsd: () => 0.15 });
+  const park = await parksOnce(options, 1.3, { ...asked, spentUsd: 0.6 });
+  assert.equal(park.pending.least_cap_usd, 1.35);
+  assert.match(park.words, /Raise the cap to at least \$1\.35 to continue/);
+});
+
+test("a cut on a run with allowances parks once: its least cap and words are the pool's, its pending carries its allowance", async () => {
+  // $1 cap, $0.30 of it the computer's allowance, $0.60 spent by model requests: the pool has $0.10 left. The whole ask
+  // ($0.594) needs the pool raised by $0.494: a $1.50 cap, never the $1.20 the cap less what was spent would say.
+  const options = (cap) => ({ capUsd: () => cap, modelOf: () => NEON, keyGrows: () => true, allowances: () => [{ provider: "computer", usd: 0.3 }] });
+  const park = await parksOnce(options, 1, { ...asked, spentUsd: 0.6 });
+  assert.equal(park.pending.least_cap_usd, 1.5);
+  assert.ok(Math.abs(park.pending.needs_usd - 0.594) < 1e-6, JSON.stringify(park.pending));
+  assert.deepEqual(park.pending.allowance, { provider: null, allowance_left_usd: null, pool_left_usd: 0.1 });
+  assert.match(park.words, /the run's remaining budget can't cover this request: it has \$0\.10 left, and the next step needs at least \$0\.60\. Raise the cap to at least \$1\.50/);
+});
+
+test("a cut by the model key alone parks once: the least cap grows the key by what the whole ask lacks, said in the key's words", async () => {
+  // $3 cap, $1 spent: the cap has $2 left. The key ($1.30, grown with each raise by what the raise adds) has $0.30 left,
+  // less than the whole ask ($0.594): the least cap gives the key the $0.294 it lacks, $3.30, never $3.01.
+  const options = (cap) => ({ capUsd: () => cap, modelOf: () => NEON, modelKeyUsd: () => 1.3 + (cap - 3), keyGrows: () => true });
+  const park = await parksOnce(options, 3, { ...asked, spentUsd: 1 });
+  assert.equal(park.pending.least_cap_usd, 3.3);
+  assert.match(park.words, /budget for model requests \(\$1\.30\) has \$0\.30 left/);
+  assert.match(park.words, /Raise the cap to at least \$3\.30 to continue/);
+  assert.doesNotMatch(park.words, /of its \$3 cap/, "the cap has room: its words never blame it");
+});
+
+test("a request only its model key cuts, with room left on the cap, parks for the raise; without a host that grows it, sent at the key's output", async () => {
+  // $3 cap, $1 spent, the key $1.30: the cap would send the whole ask, the key alone cuts it.
+  const judge = (grows) => beforeRequestOf({ capUsd: () => 3, modelOf: () => NEON, modelKeyUsd: () => 1.3, keyGrows: () => grows })({ ...asked, spentUsd: 1 });
+  const capped = await beforeRequestOf({ capUsd: () => 3, modelOf: () => NEON, keyGrows: () => true })({ ...asked, spentUsd: 1 });
+  assert.equal(capped.outputTokensMax, asked.outputTokensAsked, "the cap alone sends it whole");
+  const sent = await judge(false);
+  assert.ok(!("refuse" in sent) && sent.outputTokensMax < asked.outputTokensAsked, `the key cuts it: ${JSON.stringify(sent)}`);
+  const room = await judge(true);
+  assert.equal(room.forGood, false, `the key's cut parks it: ${JSON.stringify(room)}`);
+  assert.match(room.refuse, /budget for model requests/, room.refuse);
+});
+
+test("a cut whose least cap is past the host's ceiling is sent cut as before: no park the host could not answer", async () => {
+  // $1 cap, $0.90 spent: the whole ask needs a $1.50 cap. A host whose ceiling is $1.20 could never raise to it.
+  const judge = (ceiling) => beforeRequestOf({ capUsd: () => 1, modelOf: () => NEON, keyGrows: (least) => least === undefined || least <= ceiling })({ ...asked, spentUsd: 0.9 });
+  const sent = await judge(1.2);
+  assert.ok(!("refuse" in sent), `sent: ${JSON.stringify(sent)}`);
+  assert.ok(sent.outputTokensMax < asked.outputTokensAsked && sent.capCut, `cut at the cap, as before: ${JSON.stringify(sent)}`);
+  const room = await judge(2);
+  assert.equal(room.forGood, false, `under a $2 ceiling, parked: ${JSON.stringify(room)}`);
+  assert.equal(room.figures.leastCapUsd, 1.5);
+});

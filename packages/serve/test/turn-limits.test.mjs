@@ -359,7 +359,7 @@ test("a turn reload keeps keyed holds separate from priced and ordinary steps ac
   await last.over().settle("sent", 0.01);
   await last.releaseUnusedTool("sent");
   assert.equal(await last.spentUsd(), 0.42);
-  assert.deepEqual(Object.keys(read()?.open ?? {}), [], "no reservation left open");
+  assert.deepEqual(read().open, {});
   assert.equal(read().settled, 420_000);
   assert.equal(read().turn.settled, 420_000);
   assert.deepEqual(read().charges, {

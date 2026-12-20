@@ -1570,10 +1570,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             return key !== undefined && cap !== undefined && learnsPastCap() ? key + learningOverCapOf(cap) : key;
           };
           const keyed = launchedKey ? { modelKeyUsd: keyNow } : {};
-          const keyGrows = (): boolean => {
+          // With `leastCapUsd` (a request the cap or the key would cut, and the least cap that sends it whole), only while
+          // the ceiling reaches that cap: past it, no raise the host makes sends the request whole, and it is cut as before.
+          const keyGrows = (leastCapUsd?: number): boolean => {
             const cap = capNow();
             const ceiling = ceilingNow();
-            return cap !== undefined && ceiling !== undefined && ceiling > cap + CAP_TOLERANCE;
+            return cap !== undefined && ceiling !== undefined && ceiling > cap + CAP_TOLERANCE && (leastCapUsd === undefined || leastCapUsd <= ceiling + CAP_TOLERANCE);
           };
           return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...(drainReports && { reportSignal: reports.signal }), ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, compiling: learnsPastCap, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
         };
