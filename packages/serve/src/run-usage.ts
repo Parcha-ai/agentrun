@@ -1686,7 +1686,9 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
     if (boundaries.length > 1 && !(source as RunUsageLine & { turnId?: string }).turnId) return;
     if (!line.billable || line.providerMicros !== null) continue;
     const admitted = steps && !steps.decisions.has(source) ? absorbedRequests(line, steps.admitted.get(source), absorbed) : undefined;
-    if (admitted) {
+    // Every unknown the line's cost counts must be one of these: a request the scan saw a priced answer for while the
+    // line still counts it unknown (a duplicate answer the cost read ignores) is never bridged away with its siblings.
+    if (admitted && admitted.length === source.unpriced) {
       const known = actualMicros(source.so_far_usd ?? 0);
       if (known === null) return;
       projected[index] = { ...line, providerMicros: known };

@@ -278,3 +278,18 @@ for (const pane of [false, true]) {
     assert.equal(await searchOf(store, claim, sessions, 4), "admitted");
   });
 }
+
+// Every unknown the line counts must be one the scan found to bridge: a non-absorbed request whose first answer has no
+// figure and whose duplicate answer does is still unknown to the line's cost (its first answer counts), though the scan
+// sees a priced answer for it. With an absorbed timed-out sibling in the same line, nothing is bridged.
+test("a line whose unknowns include a non-absorbed request answered twice (no figure, then one) is not bridged", async (t) => {
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "openai" });
+  const { store, claim, harness } = await started(t, { pane: false });
+  const { book, sessions } = await shaped(harness, store, false);
+  await book([request(1, MODEL, 0.5, "anthropic"), answer(1, null), answer(1, 0.3), request(2, MODEL, 0.5, "openai"), answer(2, null)]);
+  const s = await sample(store);
+  const unpriced = s.lines.filter((line) => line.meter === "tokens" && line.providerMicros === null);
+  assert.equal(unpriced.length, 1, `one line: ${JSON.stringify(s.lines)}`);
+  assert.equal(s.admissionJournal, undefined, "not bridged");
+  assert.equal(await searchOf(store, claim, sessions), "unavailable");
+});
