@@ -48,13 +48,15 @@ import { isMcpName } from "./tool-names.js";
 import type { Complete } from "./llm.js";
 import type { SearchOn } from "./web-search.js";
 import type { Workspace } from "./workspace/workspace.js";
-import { type DecisionProvider, placeholdersOf } from "@parcha/agentrun-dsl";
+import { type DecisionExchange, type DecisionProvider, type DecisionReceipt, placeholdersOf } from "@parcha/agentrun-dsl";
 import type { JsonValue, NestedCalls, Refusal } from "@parcha/agentrun-kernel";
 import type { RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { workflowNodes } from "./model.js";
 import { type ReplayCalls, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "./learn/replay-calls.js";
 import { builtInEffect } from "./read-tools.js";
 import { WORKFLOW_FIRST_CALL, workflowDigest } from "./runner/workflow-first.js";
+import { rowOf } from "./workflow/decision-recovery.js";
+import type { DecisionRow } from "./workflow/decisions.js";
 
 /** What a learned_workflow call's approval card says of its MCP actions' arguments: a `{name}` in one is filled in as
  *  the workflow runs. */
@@ -291,6 +293,10 @@ export type LearnedWorkflowRun = {
     readonly providers: { readonly providers: Readonly<Record<string, DecisionProvider>>; readonly default: string };
     readonly book: RunDecisions;
     readonly pause?: (refusal: Refusal) => Promise<void>;
+    /** Keeps each decision's row (workflow/decisions.ts appendLearnedDecision), once its answers are in, so the run's
+     *  served usage names the model and provider of its `tokens` line. A row it fails to keep fails nothing: the line
+     *  then names none. None: no row is kept. */
+    readonly record?: (row: DecisionRow) => Promise<void>;
   };
   /** The run's MCP tools: each catalog name (`mcp:<server>/<tool>`) the claim's pin holds, which its revision grants, to
    *  the name the session's tools hold it by. A call node may name one of these; it runs as a call nested in the
@@ -687,7 +693,11 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     nodes.push({ label: String(event.label), kind: String(detail.kind ?? ""), status: String(detail.status ?? ""), duration_ms: typeof detail.duration_ms === "number" ? detail.duration_ms : 0, ...ran });
   };
   try {
-    const judging = runJudge && run.decisions ? { runJudge, decisionProviders: run.decisions.providers } : {};
+    const record = run.decisions?.record;
+    const recordDecision = record && (async (receipt: DecisionReceipt, exchange: DecisionExchange) => {
+      await record(rowOf(receipt, exchange, `learned:${flow.name}`)).catch(() => undefined);
+    });
+    const judging = runJudge && run.decisions ? { runJudge, decisionProviders: run.decisions.providers, ...(recordDecision ? { recordDecision } : {}) } : {};
     // A call node that only reads is abandoned when cut, never an effect of unknown outcome (toolClassOf): a built-in by
     // READ_TOOLS, an MCP tool only when its listing says readOnlyHint and not destructiveHint; unmarked is a write. The
     // trust is the operator's: the listing of the server they connected, as the run's own pin holds it, never a later

@@ -1671,9 +1671,11 @@ export async function learnedWorkflowHostTool(opts: {
   };
   // Its decision nodes (LS-07) on the decision providers the run's keys give (decisions.ts decisionProvidersIn over `env`,
   // the claim's own), each booked on the run's one cap (ledger.decisions) and a refusal of it pausing the run
-  // (ledger.pause). A run whose keys give none runs no decision node: the check refuses it before any node runs.
+  // (ledger.pause). A run whose keys give none runs no decision node: the check refuses it before any node runs. Each
+  // decision's row is kept in the run's journal (ledger.learnedDecision), so its usage line names who answered it.
   const providers = await decisionProvidersIn(opts.env);
-  const decisions = providers ? { decisions: { providers, book: opts.run.ledger.decisions, pause: (refusal: Refusal) => opts.run.ledger.pause(refusal) } } : {};
+  const learnedDecision = opts.run.ledger.learnedDecision;
+  const decisions = providers ? { decisions: { providers, book: opts.run.ledger.decisions, pause: (refusal: Refusal) => opts.run.ledger.pause(refusal), ...(learnedDecision ? { record: learnedDecision } : {}) } } : {};
   // A call node's native web_search goes through the session's port too, labelled web_search, as the run's own does.
   const tool = learnedWorkflowTool({ workflows: flows, operatorSystem: opts.operatorSystem, redact: opts.run.redact, granted: opts.granted, ...(opts.plane ? { plane: opts.plane } : {}), env: opts.env, work: opts.work, models: tieredModels(byProvider) as never, modelOf, search: () => opts.run.ledger.models(WEB_SEARCH_TOOL), policy: opts.permissions.policy, denyFrom: opts.permissions.denyFrom, refresh: opts.permissions.refresh, filed: opts.permissions.filed, quota: opts.permissions.quota, mcpTools, ...(opts.mcp?.annotationsOf ? { mcpAnnotations: (name: string) => opts.mcp!.annotationsOf!(name) } : {}), nestedOf: (callId) => nestedBy.get(callId), ...decisions, ...(opts.workspace ? { workspace: opts.workspace } : {}), ...(opts.modelName ? { modelName: opts.modelName } : {}), ...(opts.replay ? { replay: opts.replay } : {}) });
   const host = hostToolOf(LEARNED_WORKFLOW_TOOL, tool as never, opts.ctx);

@@ -61,7 +61,7 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { pendingToolSteps } from "./paid-calls.js";
 import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, sessionConversations, usageParts } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
-import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
+import { booksDecisions, chargedByParallel, decisionsOverStore, learnedDecisionNamesOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
 import { routedGeminiId } from "./provider.js";
 import { modelChargedBy } from "./model-charger.js";
@@ -413,7 +413,7 @@ function priceRanks(entries: EntryLike[], pending: Set<string>, attempts: readon
 }
 
 export type OperatorOverlap = { rankTags: Map<number, Set<string>>; pending: Set<RunUsageLine> };
-type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; pendingReport?: true; absorbed?: Absorbed; onModelKey?: true };
+type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; pendingReport?: true; absorbed?: Absorbed; onModelKey?: true; learned?: true };
 
 /** A workflow decision's receipt as the lines read it (store-reads/decisions.ts): by its `decision_id`, which its
  *  request's booking names (`decision:<id>`), the model and provider that answered it, and how its cost was reached. */
@@ -468,7 +468,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number; readonly bookedOnly?: boolean } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly pendingRedirects?: ReceiptReports["pendingRedirects"]; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; overlap?: OperatorOverlap; absorbedTurns?: Set<string>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number; readonly bookedOnly?: boolean } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly pendingRedirects?: ReceiptReports["pendingRedirects"]; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; overlap?: OperatorOverlap; absorbedTurns?: Set<string>; operator?: Awaited<ReturnType<typeof operatorDecisions>>; learnedNames?: ReadonlyMap<string, { model: string | null; provider: string | null }> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -574,8 +574,12 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
         groups.set(turnOf(e), { meter: "tools", name: PARALLEL_CHARGER, at: at(e) });
         continue;
       }
-      // A receipt that names no model leaves `model` null: its provider is said as the provider, never as a model.
-      groups.set(turnOf(e), receipt ? { meter: "tokens", name: named(receipt.model), provider: named(receipt.provider), at: at(e) } : { meter: "tokens", name: null, provider: null, at: at(e) });
+      // A receipt that names no model leaves `model` null: its provider is said as the provider, never as a model. With no
+      // receipt, a decision a learned workflow asked is named from the row it kept (`learnedNames`, a served read's only):
+      // its name and provider alone, so nothing of what it costs or who bills it moves (`learned`).
+      const learned = receipt ? undefined : options.learnedNames?.get(String(d.model).slice("decision:".length));
+      groups.set(turnOf(e), receipt ? { meter: "tokens", name: named(receipt.model), provider: named(receipt.provider), at: at(e) }
+        : learned ? { meter: "tokens", name: learned.model, provider: learned.provider, at: at(e), learned: true } : { meter: "tokens", name: null, provider: null, at: at(e) });
       if (receipt?.cost_basis === "reported") reported.add(turnOf(e));
       else if (receipt?.cost_basis === "estimate") estimated.add(turnOf(e));
       const usage = (receipt?.usage ?? undefined) as { input_tokens?: unknown; output_tokens?: unknown } | undefined;
@@ -600,7 +604,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       options.overlap.rankTags.set(epoch, tags.add(d.tag));
     }
     if (operator && group && !group.absorbed && ((group.meter === "tools" && group.name === "typesafe") ||
-        (group.provider === "jev" && named(d.model)?.startsWith("decision:")))) {
+        (group.provider === "jev" && !group.learned && named(d.model)?.startsWith("decision:")))) {
       group.at = { ...group.at, billable: group.at.billable && operator.billable };
       if (!group.at.billable) options.absorbedTurns?.add(turnOf(e));
       if (group.meter === "tokens") {
@@ -1100,10 +1104,11 @@ export function infraUsdOf(lines: readonly RunUsageLine[]): number | null {
  *  learning run a follow-up opened again reads every round's job and follow-up turns, each round's end-of-run turn left
  *  out (reflectRanges), so each end's lines hold the last end's and what the follow-up added. Its state, launch, learning rounds and journal are read in one snapshot
  *  of the store (one moment): a follow-up that reopens the run between two reads can't put its requests under its end. */
-export async function runUsageOverStore(store: Store, runId: string): Promise<RunUsage | undefined> {
+export async function runUsageOverStore(store: Store, runId: string, names: { readonly learned?: boolean } = { learned: true }): Promise<RunUsage | undefined> {
   // Read in one snapshot, built after it commits (read-ahead.ts outsideSnapshot): a long run's lines are priced with no
-  // transaction open.
-  return outsideSnapshot(store, (snapshot) => usageReadsAhead(snapshot, runId), (snapshot) => usageIn(snapshot, runId), readAheadSaid("usage", runId));
+  // transaction open. `names.learned`: a decision a learned workflow asked is named from the row it kept (usageLinesOf
+  // learnedNames), on this read only; the live usage cut (usageJournalSample) never names one.
+  return outsideSnapshot(store, (snapshot) => usageReadsAhead(snapshot, runId), (snapshot) => usageIn(snapshot, runId, undefined, undefined, undefined, undefined, undefined, names.learned === true), readAheadSaid("usage", runId));
 }
 
 /** Only reduce a priced receipt that still carries its ceiling. A delivered
@@ -1221,6 +1226,7 @@ async function usageReadsAhead(store: Store, runId: string): Promise<void> {
   await operatorDecisions(store, runId);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
+  await learnedDecisionNamesOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
   if (store.computerIntervals) await store.computerIntervals.forRun(runId);
   if (store.runAttempts) await store.runAttempts.forRun(runId);
 }
@@ -1390,8 +1396,14 @@ export function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf>
   return charges;
 }
 
+/** Whether `entries` book a decision (`decision:<id>`) that `receipts` hold no receipt of. */
+const unreceipted = (entries: readonly EntryLike[], receipts: ReadonlyMap<string, unknown>): boolean => entries.some((e) => {
+  const model = e.kind === RUNNER_RECORDS.request ? (e.data as { model?: unknown } | undefined)?.model : undefined;
+  return typeof model === "string" && model.startsWith("decision:") && !receipts.has(model.slice("decision:".length));
+});
+
 /** Run `runId`'s usage over `snapshot`'s reads (runUsageOverStore). */
-async function usageIn(snapshot: Store, runId: string, boundaries?: readonly UsageTurnBoundary[], ledgerCharges?: LedgerCharge[], pending?: string[], journalThrough?: JournalThrough, unknowns?: Map<RunUsageLine, string[]>): Promise<RunUsage | undefined> {
+async function usageIn(snapshot: Store, runId: string, boundaries?: readonly UsageTurnBoundary[], ledgerCharges?: LedgerCharge[], pending?: string[], journalThrough?: JournalThrough, unknowns?: Map<RunUsageLine, string[]>, learned = false): Promise<RunUsage | undefined> {
   const run = await snapshot.runs.get(runId);
   if (!run) return undefined;
   const ended = FINAL_STATES.includes(run.state) && run.endedAt !== null ? new Date(run.endedAt).toISOString() : null;
@@ -1415,6 +1427,8 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   }
   // A workflow's decision receipts, read only when it made a decision: the model and provider each was answered on.
   const receipts = booksDecisions(entries) ? new Map((await decisionsOverStore(snapshot, runId, BACKGROUND_CONTEXT)).map((receipt) => [receiptIdOf(receipt), receipt])) : undefined;
+  // The names of the decisions a learned workflow asked (no workflow receipt of theirs), read only for a served read.
+  const learnedNames = learned && receipts && unreceipted(entries, receipts) ? await learnedDecisionNamesOverStore(snapshot, runId, BACKGROUND_CONTEXT) : undefined;
   // Its computers in the same snapshot, an open one's time counted up to now; a store that keeps none (a test's) reads
   // as none made.
   const rows = snapshot.computerIntervals ? await snapshot.computerIntervals.forRun(runId) : [];
@@ -1425,7 +1439,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const prefixes = journalThrough && new JournalPrefixes(launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits),
     prefixSessions(entries, !!launch?.pane));
   const overlap: OperatorOverlap = { rankTags: new Map(), pending: new Set() };
-  const booked = { ...overlap, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, pendingRedirects: reports?.pendingRedirects, boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, overlap }) };
+  const booked = { ...overlap, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, pendingRedirects: reports?.pendingRedirects, boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, overlap, ...(learnedNames?.size && { learnedNames }) }) };
   if (prefixes) {
     // Every entry of the run, its compile rounds' too, numbers each session's requests (JournalPrefixes.write).
     const all = records.entries as unknown as readonly EntryLike[];

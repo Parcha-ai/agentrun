@@ -5,7 +5,7 @@
 // run's file.
 import type { Context } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { decisionKey } from "../workflow/decisions.js";
+import { decisionKey, LEARNED_DECISIONS_COUNT_DOC, LEARNED_DECISIONS_DOC } from "../workflow/decisions.js";
 import type { JournalReadOptions, JournalReads, Store } from "../store/store.js";
 
 type Address = Parameters<JournalReads["findDocument"]>[0];
@@ -74,6 +74,28 @@ export async function decisionsAfterOverStore(store: Store, runId: string, known
       else whole = false;
     }
     return { countId: record.id, next: count, from, rows, whole };
+  } finally {
+    await reads.close(context);
+  }
+}
+
+/** The model and provider each decision a learned workflow asked inside the run was answered on, by its decision id, from
+ *  the rows it kept (workflow/decisions.ts LEARNED_DECISIONS_DOC): what a served usage read names a decision's `tokens`
+ *  line by when the run kept no workflow receipt of it. A decision kept twice (its workflow run again after a park) names
+ *  the same. Read through the one store's journal; a run that kept none reads as none. */
+export async function learnedDecisionNamesOverStore(store: Store, runId: string, context: Context): Promise<Map<string, { model: string | null; provider: string | null }>> {
+  const names = new Map<string, { model: string | null; provider: string | null }>();
+  const reads = store.readJournal(runId);
+  try {
+    const record = await reads.findDocument({ kind: LEARNED_DECISIONS_COUNT_DOC, scope: { kind: "session" } } as Address, "current", context);
+    const count = record ? ((await reads.document(record.id, "current", context))?.value as { count?: unknown } | undefined)?.count : undefined;
+    if (!record || typeof count !== "number") return names;
+    const text = (value: unknown) => (typeof value === "string" && value ? value : null);
+    for (let place = 0; place < count; place += 1) {
+      const row = await sessionDocValue(reads, LEARNED_DECISIONS_DOC, decisionKey(place), context);
+      if (row && typeof row.decision_id === "string") names.set(row.decision_id, { model: text(row.model), provider: text(row.provider) });
+    }
+    return names;
   } finally {
     await reads.close(context);
   }

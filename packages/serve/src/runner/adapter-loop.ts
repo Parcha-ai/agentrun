@@ -141,6 +141,7 @@ import { type FeedbackData, feedbackOf, pendingFeedbackOf } from "./feedback-rou
 import { servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
 import type { Withheld } from "./learning-served.js";
 import { unsentWhile } from "./unsent-models.js";
+import { appendLearnedDecision, type DecisionRow } from "../workflow/decisions.js";
 
 /** The end of a harness's own call (Claude Code's WebSearch) the gate held and then let run: the host ran nothing of it,
  *  and the harness's next call runs it. */
@@ -529,6 +530,10 @@ export interface RunLedger {
    *  (the runner's computer meter for a run's own process, run-child-deps.ts) learns it, where `judges` can't be asked at
    *  once. Absent: it always can. */
   judged?(): Promise<void>;
+  /** Keeps the row of a decision a learned workflow asked (workflow/decisions.ts appendLearnedDecision) in the run's
+   *  journal, so a served usage read names the model and provider of its `tokens` line. Nothing that counts money reads
+   *  it. Absent where no loop gave one: the line names none. */
+  learnedDecision?(row: DecisionRow): Promise<void>;
 }
 
 /** pi's retry of a model request that failed in a way it retries (a provider's 429, overload or 5xx, a dropped connection,
@@ -1656,6 +1661,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (amount !== undefined) absorbedSettled.paid = await sessions.read(TOOL_SESSION).then(absorbedIn, () => absorbedPaid());
           return amount;
         };
+        // This claim's harness: a learned decision's row is kept in its journal, beside the decision's booking.
+        const journalHarness = harness, journalContext = context;
         const ledger: RunLedger = {
           decisions: {
             admit: async (request) => {
@@ -1709,6 +1716,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           flush: () => deps.flush(),
           judges: () => capJudges,
           judged: () => specSet,
+          learnedDecision: (row) => appendLearnedDecision(journalHarness, row, journalContext),
         };
         // In a run's own process, its runner's learning room reads what this ledger's paid steps hold open (held.ts).
         if (heldSeam()) setProcessHolds(() => ({ heldUsd: ledger.paid.capHeldUsd() }));

@@ -36,7 +36,7 @@ const kept = (from: Pick<DecisionReceipt, "provider" | "evidence" | "refused" | 
 });
 
 /** A receipt as the row the run `key` stores: the receipt's own fields, its identity, and the request's size. */
-function rowOf(receipt: DecisionReceipt, exchange: DecisionExchange, key: string): DecisionRow {
+export function rowOf(receipt: DecisionReceipt, exchange: DecisionExchange, key: string): DecisionRow {
   return {
     v: DECISION_ROW_VERSION, at: receipt.at, node: receipt.node, kind: receipt.kind, item: receipt.item, execution_path: receipt.execution_path,
     request_sha256: receipt.request_sha256,

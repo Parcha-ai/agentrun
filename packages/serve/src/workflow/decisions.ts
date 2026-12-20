@@ -121,3 +121,23 @@ export async function readDecisionsFrom(read: Pick<DocumentReader, "snapshot">, 
   }
   return { rows, next: total };
 }
+
+/** The session documents that hold the rows of the decisions a learned workflow asked inside an agentic run (the
+ *  `learned_workflow` tool): the same rows, keyed the same way, under kinds of their own. A run's workflow rows' readers
+ *  (its timeline, trace, graph, a cap's meter, a decision Parallel charged) never read these: only a served usage read
+ *  does, to name the model and provider of a decision's `tokens` line. */
+export const LEARNED_DECISIONS_DOC = "agentrun.learned_decisions";
+export const LEARNED_DECISIONS_COUNT_DOC = "agentrun.learned_decisions.count";
+const LearnedRowDoc = defineDocFamily<JsonObject, null>({ kind: LEARNED_DECISIONS_DOC, version: 1, scope: "session", family: true, initial: () => ({}), checkpointWhen: () => false });
+const LearnedCountDoc = defineDoc<{ count: number }>({ kind: LEARNED_DECISIONS_COUNT_DOC, version: 1, scope: "session", initial: () => ({ count: 0 }), checkpointWhen: () => false });
+
+/** Commit one learned workflow's row, appended after every learned row committed before it. */
+export async function appendLearnedDecision(harness: Pick<Harness, "commit">, row: DecisionRow, context: Context = BACKGROUND_CONTEXT): Promise<void> {
+  const stored = JSON.parse(JSON.stringify(row)) as JsonObject;
+  await harness.commit(async (tx) => {
+    const count = await tx.doc(LearnedCountDoc);
+    const place = count.count;
+    count.count = place + 1;
+    Object.assign(await tx.doc(LearnedRowDoc, decisionKey(place), null), stored);
+  }, context);
+}

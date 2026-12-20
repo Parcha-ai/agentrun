@@ -7515,7 +7515,7 @@
                               "string",
                               "null"
                             ],
-                            "description": "On `tokens`: the provider the requests went to, named only when this server sent them there itself (the run's own model on a provider's key). Null behind a model gateway, whose upstream this server does not know, and for a model it did not route (a workflow decision's). On `tools`: the vendor that charged for the calls, the same name as `charged_by` (the vendor that charges for a call is its provider). On `browser_time`: the browser provider. On `compute_time`: the computer provider, as this server's registry names it. Null where the record names none."
+                            "description": "On `tokens`: the provider the requests went to, named only when this server sent them there itself (the run's own model on a provider's key). Null behind a model gateway, whose upstream this server does not know, and for a model it did not route (a workflow decision's). A decision a learned workflow asked inside an agentic run names, on this read alone, the model and provider the run's own row of it says answered it (never on the live usage cut, `GET /runs/{run_id}/usage/live`); its figures, `charged_by` and `billable` are what they are unnamed. On `tools`: the vendor that charged for the calls, the same name as `charged_by` (the vendor that charges for a call is its provider). On `browser_time`: the browser provider. On `compute_time`: the computer provider, as this server's registry names it. Null where the record names none."
                           },
                           "charged_by": {
                             "type": [
@@ -7816,7 +7816,7 @@
                               "string",
                               "null"
                             ],
-                            "description": "On `tokens`: the provider the requests went to, named only when this server sent them there itself (the run's own model on a provider's key). Null behind a model gateway, whose upstream this server does not know, and for a model it did not route (a workflow decision's). On `tools`: the vendor that charged for the calls, the same name as `charged_by` (the vendor that charges for a call is its provider). On `browser_time`: the browser provider. On `compute_time`: the computer provider, as this server's registry names it. Null where the record names none."
+                            "description": "On `tokens`: the provider the requests went to, named only when this server sent them there itself (the run's own model on a provider's key). Null behind a model gateway, whose upstream this server does not know, and for a model it did not route (a workflow decision's). A decision a learned workflow asked inside an agentic run names, on this read alone, the model and provider the run's own row of it says answered it (never on the live usage cut, `GET /runs/{run_id}/usage/live`); its figures, `charged_by` and `billable` are what they are unnamed. On `tools`: the vendor that charged for the calls, the same name as `charged_by` (the vendor that charges for a call is its provider). On `browser_time`: the browser provider. On `compute_time`: the computer provider, as this server's registry names it. Null where the record names none."
                           },
                           "charged_by": {
                             "type": [
