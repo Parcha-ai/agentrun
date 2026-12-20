@@ -527,6 +527,32 @@ test("the session's folder on the runner reaches no client: its thread, its item
   assert.ok(!JSON.stringify(asked).includes("/workspace"), "nothing of the client's view is sent to the session");
 });
 
+test("the folder's rewrite takes a whole path only: a sibling that begins with its path, or a path that holds it further in, is left alone", async () => {
+  const { asRunFolder } = await import("../dist/runner/codex-run-front.js");
+  const S = "/tmp/agentrun-runner/scratch/a-1/run-9";
+  const kept = { a: `${S}2/x`, b: `${S}-old`, c: `${S}.bak`, d: `${S}0`, e: `/var${S}/x`, f: `x${S}`, g: `.${S}/y` };
+  assert.deepEqual(asRunFolder(structuredClone(kept), S), kept);
+  assert.deepEqual(asRunFolder({ a: `${S}/x`, b: S, c: `cat ${S}/notes.md`, d: `(${S}/y)` }, S), { a: "/workspace/x", b: "/workspace", c: "cat /workspace/notes.md", d: "(/workspace/y)" });
+});
+
+test("a client's frame that names the runner's folder reaches the session as the client sent it: the rewrite is the client's view alone", async (t) => {
+  const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
+  const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
+  const hub = new CodexAttachHub();
+  hub.link({ init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" }, threadId: "th-1", request: async (method) => (method === "thread/resume" || method === "thread/read" ? { thread } : { data: [] }) });
+  const submitted = [];
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async (text) => void submitted.push(text), interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const frames = [];
+  ws.on("message", (raw) => frames.push(JSON.parse(String(raw))));
+  ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "any" } }));
+  await until(() => frames.some((f) => f.id === 1), "the resume answered", 5_000);
+  ws.send(JSON.stringify({ id: 2, method: "turn/start", params: { threadId: "th-1", input: [{ type: "text", text: `look in ${real}/notes.md` }] } }));
+  await until(() => submitted.length === 1, "the turn taken", 5_000);
+  assert.deepEqual(submitted, [`look in ${real}/notes.md`]);
+});
+
 test("a request whose id is not a string or a number is refused, so no answer goes out unscreened under it", async (t) => {
   const { ws, replies } = await screenedFront(t);
   const methods = ["initialize", "config/read", "account/read", "mcpServerStatus/list", "skills/list"];

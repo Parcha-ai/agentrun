@@ -338,14 +338,17 @@ export function sessionFolderOf(message: RpcMessage): string | undefined {
 }
 
 /** `message` as a client is shown it: the session's folder on the runner (`folder`), and every path under it, named as
- *  the run's folder (RUN_FOLDER), wherever it is said. The session's own folder is unchanged: this is the client's view. */
+ *  the run's folder (RUN_FOLDER) where it is written as a whole path in a string: the folder alone, or followed by a
+ *  `/`, a closing quote or an escape. A path split, encoded, or counted (a text element's byte range) is left as it is:
+ *  this is the client's view, cosmetic only, and the session's own folder is unchanged. */
 export function asRunFolder(message: RpcMessage, folder: string | undefined): RpcMessage {
   if (!folder) return message;
   const text = JSON.stringify(message);
   const said = JSON.stringify(folder).slice(1, -1);
   if (!text.includes(said)) return message;
-  // At a path's end only: the folder itself, or a path under it, never a longer name it begins.
-  const shown = text.replace(new RegExp(`${said.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=/|"|\\\\|$)`, "g"), RUN_FOLDER);
+  // As a whole path only: never inside a longer one (`/var<folder>/x`: a path character before it), and at its end only
+  // (the folder itself, or a path under it, never a longer name it begins).
+  const shown = text.replace(new RegExp(`(?<![A-Za-z0-9._~/-])${said.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=/|"|\\\\|$)`, "g"), RUN_FOLDER);
   return JSON.parse(shown) as RpcMessage;
 }
 

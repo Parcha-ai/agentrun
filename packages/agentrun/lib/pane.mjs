@@ -501,6 +501,8 @@ export async function sayCapKept({ cli, target, io, say, runId, cap }) {
 export async function cancelUnattached({ cli, target, io, say, runId }) {
   const done = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/cancel`).catch((error) => ({ refused: { message: error instanceof Error ? error.message : String(error) } }));
   if (!done?.refused) return void io.stderr.write(`${say}: run ${runId} cancelled: its terminal was refused, so nothing more runs or bills.\n`);
+  // A run that ended already (409, 410) has nothing to cancel, and nothing more to say.
+  if (done.refused.status === 409 || done.refused.status === 410) return;
   io.stderr.write(`${say}: run ${runId} was not cancelled (${printable(done.refused.message ?? "no answer").slice(0, 200)}): cancel it with agentrun runs cancel ${runId}\n`);
 }
 
@@ -598,6 +600,8 @@ function probe(base, path, token, signal) {
     // A refusal whose body the socket lost (a reset, a stall) is still the refusal: its status kept, no words of its own.
     socket.setTimeout(15_000, () => done(refused));
     socket.once("error", () => done(refused));
+    // A connection closed before any answer is none (0), at once: never left for the 15 s timeout.
+    socket.once("close", () => (refused ? words() : done(0)));
     socket.once(ready, () => {
       socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
     });

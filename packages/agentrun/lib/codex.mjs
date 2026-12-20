@@ -200,16 +200,18 @@ const RUN_ENDED = { code: 1000, reason: "the run ended" };
 const REFUSED_CLOSES = new Set([1008, 4401, 4403]);
 
 /** A reader of the server's side of a connection (from its 101 on) that calls `onEnd()` at a close frame for the run's
- *  end (RUN_ENDED), and `onRefused(reason)` at one refusing the attach (REFUSED_CLOSES), its reason as the server gave
- *  it. Bytes that are not WebSocket end the reading, and nothing is said. */
+ *  end (RUN_ENDED), and `onRefused(reason, unattached)` at one refusing the attach (REFUSED_CLOSES), its reason as the
+ *  server gave it, `unattached` when the close came before any message of the session's on that connection. Bytes that
+ *  are not WebSocket end the reading, and nothing is said. */
 export function runEndTap(onEnd, onRefused = () => {}) {
+  let heard = false;
   return textMessages(() => {}, {
     handshake: true,
-    wanted: () => false,
+    wanted: () => ((heard = true), false),
     lost: () => {},
     onClose: (code, reason) => {
       if (code === RUN_ENDED.code && reason === RUN_ENDED.reason) onEnd();
-      else if (REFUSED_CLOSES.has(code)) onRefused(reason);
+      else if (REFUSED_CLOSES.has(code)) onRefused(reason, !heard);
     },
   });
 }
@@ -383,6 +385,8 @@ export const CODEX = {
     if (values.run !== undefined && values.task !== undefined) io.stderr.write("agentrun codex: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n");
     // The agent the start resolved.
     let agent;
+    // Whether this command made the run: a run it joined (one the server answered with as existing) is not its own.
+    let made = false;
     if (runId === undefined) {
       // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default codex agent. On AgentRun
       // cloud, which binds no repo and scopes ids to the workspace: AGENTRUN_CODEX_AGENT, else the caller's own.
@@ -404,6 +408,7 @@ export const CODEX = {
       const body = { input: { content: values.task ?? "" }, ...(repoChecked ? { repo } : {}), ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       const started = await startPane({ cli, target, io, say: "agentrun codex", agent, body, missing });
       runId = started.runId;
+      made = !started.existing;
       io.stderr.write(`agentrun codex: run ${runId}\n`);
     }
     // A run this command did not start keeps the cap it has: a --max-cost-usd given is said not applied.
@@ -418,7 +423,7 @@ export const CODEX = {
     let over;
     // A refused attach leaves no run of this command's going, billed with nobody there: one it started is cancelled. A run
     // named with --run is the person's own, never cancelled here.
-    const ownRun = values.run === undefined ? () => cancelUnattached({ cli, target, io, say: "agentrun codex", runId }) : undefined;
+    const ownRun = made ? () => cancelUnattached({ cli, target, io, say: "agentrun codex", runId }) : undefined;
     await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", ...(ownRun ? { refused: ownRun } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values) });
 
@@ -434,8 +439,12 @@ export const CODEX = {
     // A refusal the server closes the TUI's socket with (its reason): the TUI is closed, never left to attach again, and
     // the refusal is said once it is gone, ahead of anything else (a run that ends meanwhile among them).
     let refusedWith;
+    // Refused before the session sent the TUI anything (never attached): only then is the run this command made cancelled.
+    // A close later in a session (its access lost, a recheck the server could not answer) leaves the run as it is.
+    let refusedUnattached = false;
     let refuse = () => {};
-    const server = await relay(sock, base, path, target.token, () => end(), (reason) => {
+    const server = await relay(sock, base, path, target.token, () => end(), (reason, unattached) => {
+      if (refusedWith === undefined) refusedUnattached = unattached;
       refusedWith ??= reason;
       refuse();
     });
@@ -481,7 +490,7 @@ export const CODEX = {
     rmSync(dir, { recursive: true, force: true });
     if (signal) terminal?.restore();
     if (refusedWith !== undefined) {
-      await ownRun?.();
+      if (refusedUnattached) await ownRun?.();
       if (capLine) io.stderr.write(`${capLine}\n`);
       io.stderr.write(`agentrun codex: ${printable(refusedWith).slice(0, 300) || "Attaching a terminal to this run was refused."}\n`);
       return 1;
