@@ -59,8 +59,8 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { billAtBound, billedEntries, computeCovered, includeOperatorDecisions, infraUsdOf, paidForCost, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed, type OperatorOverlap } from "./run-usage.js";
-import type { ReceiptReports as LedgerReports } from "./runner/runner-ledger.js";
+import { billAtBound, billedEntries, computeCovered, includeOperatorDecisions, infraUsdOf, paidForCost, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed, type OperatorOverlap, displayReceipts, mayHaveRedelivered, redirectPricesGap, reportedEntries } from "./run-usage.js";
+import type { ReceiptReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { operatorDecisions } from "./runner/jev-allowance.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
@@ -302,8 +302,6 @@ const factsOf = (run: StoreRun): RunFacts => ({ budgetWaiting: () => run.budget 
 
 /** The run read from the store: the row, its launch, its timeline, its agent's revision count for the version, its
  *  learning end, and the sign-in cut it serves through. Undefined for an unknown run. */
-type ReceiptReports = LedgerReports & { readonly pendingRedirects?: readonly unknown[] };
-
 // Shared only within one GET. A follow-up claim must read its own reports.
 export type CheckedReceipts = { readonly epoch: number; readonly reports: ReceiptReports | null; readonly storedCeiling: boolean };
 
@@ -1004,12 +1002,16 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const parallel = parallelChargedDecisions(decisions);
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
-  // A fully priced journal's gross cost applies committed ceiling reductions only.
-  // Check redirects for the bound above, but keep this split on the same basis as gross.
-  const tools = !rawGap && reports && hasRedirect(reports) ? receiptProjection(entries)?.(reports) ?? entries : paid;
+  // The tools split reads the same corrected receipts as the bill (billedEntries): a confirmed redirect prices its
+  // source at the runner's amount and undoes only its copy, so unrelated acknowledgements keep their journaled prices.
+  const tools = paid;
   // The host's ranked prices and its payer rule apply to the split; a pending report leaves it unknown.
   // The raw journal owns the non-billable sum: a call whose source price only a redirect report holds stays unknown there.
-  const cost = await paidForCost(store, runId, exactBill && fullGap ? job : tools, launch, { raw: entries, attempts });
+  // A confirmed redirect from a call the raw journal has no price for prices that call: count non-billable time on the
+  // corrected lines so the original gap cannot hide a known bill. Otherwise (no redirect, a refused or pending one, or
+  // one from another receipt) the raw journal owns that sum.
+  const raw = rawGap && reports && redirectPricesGap(entries, reports) ? paid : entries;
+  const cost = await paidForCost(store, runId, exactBill && fullGap ? job : tools, launch, { raw, attempts });
   const absorbed_usd = booked ? infraUsdOf(booked.lines) : cost.absorbed_usd;
   const billable = cost.billable;
   if (!billable) return { tools_usd: null, absorbed_usd };
@@ -1041,14 +1043,19 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   if (runRow.importedFrom || launch?.native || launch?.sdk) return undefined;
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
-  if (unpricedPaidCalls(entries).size === 0) return undefined;
   // Its calls as /usage bills them (billedEntries): a source whose redirect was refused at the runner's recorded amount,
   // never left out as a call with no figure, so these lines are never below what /usage bills.
   const checkedReports = reportsFor(runRow, checked);
   const reports = checkedReports === undefined ? await usageReports(store, runId, entries) : checkedReports;
   // The tools line retains an unchecked receipt, but its ceiling cannot establish a bill.
   if (reports === null) return undefined;
-  const billed = await billedEntries(store, runId, entries, reports);
+  // As on the tools line, a redirect alone must leave unrelated
+  // acknowledgements at their journaled prices.
+  const rawGap = unpricedPaidCalls(entries).size > 0;
+  const billed = reportedEntries(entries, reports, rawGap);
+  // A missing acknowledgement withholds the destination from the display
+  // only. The known lines still include its durable charge.
+  if (!reports.pendingRedirects?.length && !rawGap && !unpricedPaidCalls(billed).size) return undefined;
   const { billable, absorbed_usd: absorbed, lines, priced } = await paidForCost(store, runId, billed, launch, { leaving: "cut_unpriced" });
   if (!billable) return undefined;
   // A CLI run whose model worked with nothing booked (its requests went past its proxy) has no known model cost, as its
@@ -1063,6 +1070,10 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   if (gross.usd === null || gross.atMost > 0 || restored === null || absorbed === null) return undefined;
   const usd = Math.round((gross.usd + restored) * 1e12) / 1e12;
   const billable_usd = billableUsdOf(usd, absorbed);
+  // Removing a copied charge or overriding a stored figure can leave
+  // nothing priced. A newly partial total cannot establish a zero bill.
+  // An existing journal gap with no stored figure keeps its known lines.
+  if (billable_usd === 0 && hasRedirect(reports) && (!rawGap || runRow.costUsd !== null)) return undefined;
   return billable_usd === null ? undefined : { usd, billable_usd };
 }
 
@@ -1098,8 +1109,9 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
     const known_lines = unpriced && (parts.absorbed_usd === null || parts.tools_usd !== null)
       ? await knownLinesOverStore(snapshot, runId, checked) : undefined;
     // An ended run's ledger falls back to its stored cost for a null view.
-    // Keep an unchecked ceiling out of that fallback in the same epoch.
-    const unchecked = checked?.storedCeiling && checked.reports === null && (await snapshot.runs.get(runId))?.epoch === checked.epoch;
+    // A failed ceiling check or a partial redirect supersedes that amount.
+    const unchecked = checked && (checked.reports === null ? checked.storedCeiling : unpriced && hasRedirect(checked.reports))
+      && (await snapshot.runs.get(runId))?.epoch === checked.epoch;
     return { mine, unchecked, ...parts, ...(known_lines ? { known_lines } : {}) };
   }, readAheadSaid("cost", runId));
   const { mine, unchecked, ...parts } = read;
@@ -1182,11 +1194,18 @@ function reportCheck(cost: RunCost | undefined, row: RunRow, entries: readonly E
   // ceiling. In that case the checked projection supersedes both figures.
   const storedCeiling = cost.usd !== null && row.costUsd === cost.usd;
   const project = receiptProjection(entries);
-  if (!project) return;
+  if (!project && !mayHaveRedelivered(entries)) return;
   return async store => {
-    const reports = await readReceiptReports(store.settings, row.id, RELEASE_MARGIN_MS).catch(() => null);
-    const endCost = reports?.committed.length === 0 ? cost : bookingTotal(project(reports));
-    return { endCost, checked: { epoch: row.epoch, reports, storedCeiling } };
+    const reports = await readReceiptReports(store.settings, row.id, RELEASE_MARGIN_MS).catch(error => {
+      // Without an outstanding ceiling, a failed ledger read still rejects.
+      if (!project) throw error;
+      return null;
+    });
+    const redirects = reports !== null && hasRedirect(reports);
+    const endCost = reports === null ? bookingTotal(project!(null))
+      : !reports.committed.length && !redirects ? cost
+      : bookingTotal(displayReceipts(reportedEntries(entries.slice(), reports, false), reports.pendingRedirects));
+    return { endCost, checked: { epoch: row.epoch, reports, storedCeiling: storedCeiling || redirects } };
   };
 }
 

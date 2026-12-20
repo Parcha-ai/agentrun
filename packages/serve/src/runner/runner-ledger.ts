@@ -76,7 +76,10 @@ export { digest as receiptDigest };
 export const reportDigest = (observed: string, usd: number) => digest(JSON.stringify([observed, usd]));
 // A refused redirect's record (`refused`) names no copy: the child wrote nothing on the other receipt, so usage sets
 // nothing aside there, whatever that receipt's own reports are.
-type Mismatch = { intended: string; observed: string; usd: number; report?: string; refused?: true };
+// Delivery names both receipts before the child can write a charge. Only its
+// acknowledgement tells us which charge on the destination to set aside.
+type Redirect = { intended: string; observed: string; usd: number };
+type Mismatch = Redirect & { report?: string; refused?: true };
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
  *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
@@ -104,7 +107,7 @@ function sampled(booked: Metered, through: number) {
   return { pending, micros };
 }
 // `booked`: the host booking ids of ordinary steps (no turn) closed, at any charge. A turn's keep theirs in `charges`.
-export type Row = { readonly booked?: readonly string[]; readonly by?: Record<string, number>; readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+export type Row = { readonly booked?: readonly string[]; readonly by?: Record<string, number>; readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly pendingRedirects?: readonly Redirect[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
 
 /** The host booking ids this ledger answers for: its open steps', its turns' positive charges' and its ordinary closed
  *  steps' (`booked`), whatever they closed at. A step closed at 0 is the host's still: its child's hold under that id
@@ -233,7 +236,7 @@ function turnSpendOf(at: Row, turn: Budget | undefined, explicit: number | undef
 export async function receiptReports(settings: Store["settings"] | undefined, runId: string) {
   const row = await settings?.get(runnerLedgerKey(runId)) as Row | undefined;
   const committed = Object.entries(row?.awaiting ?? {}).flatMap(([key, step]) => step.reported === undefined ? [] : [{ key, usd: step.reported }]);
-  return { committed, mismatches: row?.mismatches ?? [] };
+  return { committed, mismatches: row?.mismatches ?? [], ...(row?.pendingRedirects && { pendingRedirects: row.pendingRedirects }) };
 }
 
 export type ReceiptReports = Awaited<ReturnType<typeof receiptReports>>;
@@ -532,7 +535,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       if (receipt) awaiting[receipt.key] ??= { ...amount, ...(turn && { turnId: turn.id }), step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...ceiling, ...evidenceFields(receipt) };
     }
     const fresh = await replayMeters({ ...(Object.keys(by).length && { by }), ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(booked && { booked }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
-      ...(was?.mismatches ? { mismatches: was.mismatches } : {}) });
+      ...(was?.mismatches ? { mismatches: was.mismatches } : {}),
+      ...(was?.pendingRedirects && { pendingRedirects: was.pendingRedirects }) });
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     // A claim can be lost before the send. Count candidates only after the transition lands.
     if (missing && was && was.epoch < claim.epoch) {
@@ -938,7 +942,23 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               }
               // Commit before delivery. If the acknowledgement is lost, the
               // next claim can deliver this same amount without another delta.
-              if (held.reported !== undefined) return (usd = held.reported);
+              const intended = digest(key);
+              const observed = digest(matched);
+              const recordDelivery = (value: Row, amount: number): Row => {
+                if (matched === key || value.pendingRedirects?.some(m => m.intended === intended && m.observed === observed)) return value;
+                return { ...value, pendingRedirects: [...(value.pendingRedirects ?? []), { intended, observed, usd: amount }] };
+              };
+              if (held.reported !== undefined) {
+                // A retry can name a new destination. Record it before delivery,
+                // without moving the committed amount a second time.
+                const next = recordDelivery(at, held.reported);
+                if (next !== at) {
+                  writing = persist(next).then(() => { row = next; });
+                  await writing;
+                }
+                if (live) return (usd = held.reported);
+                return;
+              }
               // A source refused on a redirect keeps the amount its record holds, which usage reads: its own report later
               // commits that same figure, never a second price.
               const redirected = (row ?? at).mismatches?.find((m) => m.intended === digest(key) && m.observed !== digest(key))?.usd;
@@ -949,12 +969,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
               // A sponsored price or a floor cannot be reconstructed from a multiplier.
               const delta = held.fixedRating ? 0 : reservationMicros(amount, held.rate) - held.usd;
-              const next = { ...at, awaiting, settled: at.settled + delta,
+              const next = recordDelivery({ ...at, awaiting, settled: at.settled + delta,
                 ...(held.by && { by: { ...at.by, [held.by]: (at.by?.[held.by] ?? 0) + delta } }),
                 ...(held.ledgerId && held.turnId && {
                   charges: { ...at.charges, [held.ledgerId]: { turnId: held.turnId, micros: held.usd + delta } },
                 }),
-                ...(at.turn && at.turn.id === held.turnId && { turn: { ...at.turn, settled: at.turn.settled + delta } }) };
+                ...(at.turn && at.turn.id === held.turnId && { turn: { ...at.turn, settled: at.turn.settled + delta } }) }, amount);
               writing = persist(next).then(() => { row = next; });
               await writing;
               if (held.fixedRating) log(`event=kept_rating step=${held.step} receipt=${digest(key)}`);
@@ -1017,7 +1037,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
                 ...(matched !== key && usd !== accepted ? { report: reportDigest(observed, accepted) } : {}) }
               : undefined;
             const { [key]: _done, ...awaiting } = row.awaiting;
-            const next = { ...row, awaiting, ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
+            // Confirm just this delivery. A later acknowledgement on another
+            // receipt cannot identify a charge left by a lost response.
+            const { pendingRedirects, ...rest } = row;
+            const remaining = pendingRedirects?.filter(m => m.intended !== digest(key) || m.observed !== observed);
+            const next = { ...rest, awaiting, ...(remaining?.length && { pendingRedirects: remaining }),
+              ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
             await persist(next);
             row = next;
             if (mismatch) log(`level=error event=charge_mismatch step=${held.step} receipt=${mismatch.intended} child_receipt=${mismatch.observed} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
