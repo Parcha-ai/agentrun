@@ -63,10 +63,10 @@ async function shimOf(t, hub = standIn(), options = {}) {
       req.end();
     });
   /** An HTTPS request to `host` through the proxy, checked against the CA: `{ status, body, json, res }`. */
-  const call = async (method, path, body, { host = "api.anthropic.com", stream = false, raw } = {}) => {
+  const call = async (method, path, body, { host = "api.anthropic.com", stream = false, raw, headers = {} } = {}) => {
     const { socket } = await tunnel(`${host}:443`);
     return new Promise((resolve, reject) => {
-      const req = httpsRequest({ host, path, method, headers: { authorization: "Bearer header-secret", "content-type": "application/json" }, createConnection: () => connect({ socket, servername: host, ca }) }, (res) => {
+      const req = httpsRequest({ host, path, method, headers: { authorization: "Bearer header-secret", "content-type": "application/json", ...headers }, createConnection: () => connect({ socket, servername: host, ca }) }, (res) => {
         if (stream) return resolve({ status: res.statusCode, res });
         let text = "";
         res.on("data", (chunk) => (text += chunk));
@@ -283,6 +283,13 @@ test("the stream: from_sequence_num or Last-Event-ID, then live messages as they
   await until(() => resumed.includes("session_update"));
   assert.match(resumed, /^id: 7$/m);
   again.destroy();
+  // Opened again on its first URL, with the last event it had: from there, never again from the URL's.
+  const { res: back } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=4`, undefined, { stream: true, headers: { "last-event-id": "6" } });
+  let resent = "";
+  back.on("data", (chunk) => (resent += chunk));
+  await until(() => resent.includes("session_update"));
+  assert.deepEqual([...resent.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1])), [7]);
+  back.destroy();
 });
 
 test("a lost connection: the shim dials again, says so, and serves only what it had not served (dedupe by uuid)", async (t) => {
@@ -297,6 +304,32 @@ test("a lost connection: the shim dials again, says so, and serves only what it 
   assert.deepEqual(after.map(([type]) => type), ["system", "assistant", "result"]);
   assert.match(after[0][1], /reconnecting/);
   assert.equal(after[1][1], "u-after");
+});
+
+test("a turn whose answer the lost connection took is not called refused: the run may have it", async (t) => {
+  const hub = standIn();
+  const { post } = await shimOf(t, hub);
+  const answered = post({ type: "user", uuid: "u-lost", message: { role: "user", content: "in flight" } });
+  await until(() => hub.got.length === 1);
+  hub.drop(1006);
+  const answer = await answered;
+  assert.equal(answer.status, 422);
+  assert.match(answer.json.error.message, /may still have taken this message/);
+});
+
+test("closed while it dials again: the socket that comes after is closed too", async (t) => {
+  const hub = standIn();
+  let gate;
+  const { shim } = await shimOf(t, hub, { attach: () => (gate ? gate.then(() => hub.attach()) : hub.attach()) });
+  let open;
+  gate = new Promise((resolve) => (open = resolve));
+  hub.drop(1006);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  shim.close();
+  open();
+  await until(() => hub.sockets.length === 2);
+  await until(() => hub.sockets[1].readyState === 3);
+  assert.deepEqual(await shim.closed, { code: 1000, reason: "closed here" });
 });
 
 test("a close for the run's end or a refusal is final: no redial, `closed` says why", async (t) => {

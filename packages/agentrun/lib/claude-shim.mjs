@@ -266,12 +266,14 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
         settleFirst.reject(error);
         return endWith({ error });
       }
+      // Closed here while it dialed: the new socket goes too, and nothing holds the CLI open.
+      if (shut) return void ws.close(1000);
       socket = ws;
       ws.addEventListener("message", (event) => typeof event.data === "string" && onFrame(event.data));
       ws.addEventListener("error", () => {});
       const { code, reason } = await new Promise((resolve) => ws.addEventListener("close", (event) => resolve({ code: event.code, reason: event.reason })));
       socket = undefined;
-      for (const settle of acks.values()) settle({ error: { message: "agentrun: the connection to the run was lost before it answered: send it again" } });
+      for (const settle of acks.values()) settle({ error: { message: "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again" } });
       if (shut) return;
       if (!started || !REDIAL.has(code)) {
         settleFirst.reject(new Error(reason || `agentrun: the run's attach closed (${code})`));
@@ -323,7 +325,8 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
     return { data, has_more: more, next_cursor: more ? String(data.at(-1).sequence_num) : null, first_id: data[0] ? String(data[0].sequence_num) : null, last_id: data.at(-1) ? String(data.at(-1).sequence_num) : null };
   };
   const stream = (req, res, url) => {
-    const from = Number(url.searchParams.get("from_sequence_num") ?? req.headers["last-event-id"] ?? 0) || 0;
+    // A stream opened again on its first URL names in Last-Event-ID the last event it had: the later of the two is where it is.
+    const from = Math.max(Number(url.searchParams.get("from_sequence_num")) || 0, Number(req.headers["last-event-id"]) || 0);
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
     for (const event of events) if (event.sequence_num > from) res.write(`event: client_event\nid: ${event.sequence_num}\ndata: ${JSON.stringify(event)}\n\n`);
     res.write(`event: session_update\ndata: ${JSON.stringify({ connection_status: "connected" })}\n\n`);
