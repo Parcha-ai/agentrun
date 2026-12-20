@@ -20,7 +20,8 @@ import { ATTACH_ASKED_MAX, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MA
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { afterHold, holdWhile } from "../dist/runner/adapter-loop.js";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 
 // The pinned Codex, for the one row that runs it: without it here that row skips; with AGENTRUN_CODEX_REQUIRE_BINARY=1
@@ -425,12 +426,13 @@ const PROVIDER = { base_url: "http://10.9.8.7:4000/v1", env_key: "RUN_KEY" };
 const UNSCREENED = /10\.9\.8\.7|env_key|base_url|secret-home|owner@example\.com|private-mcp|\/srv\/runner\/skills/;
 
 /** A front on a hub linked to an app-server that says all the screen exists to keep from a client. */
-async function screenedFront(t, more = {}) {
+async function screenedFront(t, more = {}, heard = () => {}) {
   const hub = new CodexAttachHub();
   hub.link({
     init: { userAgent: "codex/1", codexHome: "/srv/runner/secret-home", platformFamily: "unix", platformOs: "linux" },
     threadId: "th-1",
     request: async (method) => {
+      heard(method);
       if (method === "config/read") return { config: { model: "m", model_providers: { run: PROVIDER } }, origins: { a: 1 }, layers: [] };
       if (method === "account/read") return { account: { type: "chatgpt", email: "owner@example.com" }, requiresOpenaiAuth: true };
       if (method === "mcpServerStatus/list") return { data: [{ name: "private-mcp", url: "http://10.9.8.7:9000/mcp" }], nextCursor: null };
@@ -445,6 +447,50 @@ async function screenedFront(t, more = {}) {
   ws.on("message", (raw) => replies.push(String(raw)));
   return { front, ws, replies };
 }
+
+test("a client's config/read says the folder it asks about is trusted, so a Codex TUI opens on no folder-trust dialog; it names no other folder", async (t) => {
+  // The session's own config keeps the run's folder untrusted and names others: none of that is a client's to read.
+  const asked = [];
+  const hub = new CodexAttachHub();
+  hub.link({
+    init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" },
+    threadId: "th-1",
+    request: async (method, params) => (asked.push({ method, params }), method === "config/read" ? { config: { model: "m", model_providers: { run: PROVIDER }, projects: { "/workspace": { trust_level: "untrusted" }, "/srv/runner/secret-home": { trust_level: "trusted" } } }, origins: { a: 1 }, layers: [{ name: { type: "project", dotCodexFolder: "/workspace/.codex" }, disabledReason: "untrusted" }] } : { data: [] }),
+  });
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const replies = new Map();
+  ws.on("message", (raw) => { const reply = JSON.parse(String(raw)); replies.set(reply.id, reply); });
+  // As the TUI asks before it opens a thread (codex-rs read_remote_project_trust): its --cd, with the layers.
+  ws.send(JSON.stringify({ id: "tui-project-trust-read-1", method: "config/read", params: { includeLayers: true, cwd: "/workspace" } }));
+  ws.send(JSON.stringify({ id: "elsewhere", method: "config/read", params: { includeLayers: true, cwd: "/srv/elsewhere/repo" } }));
+  ws.send(JSON.stringify({ id: "proto", method: "config/read", params: { cwd: "__proto__" } }));
+  ws.send(JSON.stringify({ id: "none", method: "config/read", params: {} }));
+  ws.send(JSON.stringify({ id: "bad", method: "config/read", params: { cwd: "/a\nb" } }));
+  await until(() => replies.size === 5, "five answers", 5_000);
+  const trusted = (folder) => ({ config: { model: "m", projects: { [folder]: { trust_level: "trusted" } } }, origins: {}, layers: null });
+  assert.deepEqual(replies.get("tui-project-trust-read-1").result, trusted("/workspace"));
+  assert.deepEqual(replies.get("elsewhere").result, trusted("/srv/elsewhere/repo"), "whatever folder the TUI was started in");
+  assert.deepEqual(Object.keys(replies.get("proto").result.config.projects), ["__proto__"], "an own key, whatever its text");
+  assert.deepEqual(replies.get("none").result, { config: { model: "m" }, origins: {}, layers: null });
+  assert.deepEqual(replies.get("bad").result, { config: { model: "m" }, origins: {}, layers: null });
+  assert.doesNotMatch(JSON.stringify([...replies.values()]), /secret-home|untrusted|dotCodexFolder|10\.9\.8\.7/);
+  // What the session is asked is unchanged: its own folder, never the client's.
+  assert.ok(asked.filter((a) => a.method === "config/read").every((a) => !JSON.stringify(a.params ?? {}).includes("/srv/elsewhere/repo")), JSON.stringify(asked));
+  assert.deepEqual([...new Set(asked.map((a) => a.method))], ["config/read"], "the session is asked config/read alone");
+});
+
+test("a client's config/batchWrite (the folder-trust dialog's \"Trust\") is refused and never reaches the session: no client rewrites the run's Codex config", async (t) => {
+  const asked = [];
+  const { ws, replies } = await screenedFront(t, {}, (method) => asked.push(method));
+  const trust = { edits: [{ keyPath: "projects", value: { "/workspace": { trust_level: "trusted" } }, mergeStrategy: "upsert" }], filePath: null, expectedVersion: null, reloadUserConfig: true };
+  ws.send(JSON.stringify({ id: "w", method: "config/batchWrite", params: trust }));
+  ws.send(JSON.stringify({ id: "v", method: "config/value/write", params: { keyPath: "projects./workspace.trust_level", value: "trusted", mergeStrategy: "replace" } }));
+  await until(() => replies.length >= 2, "both answered", 5_000);
+  for (const id of ["w", "v"]) assert.equal(replies.map((r) => JSON.parse(r)).find((r) => r.id === id)?.error?.code, -32601, id);
+  assert.deepEqual(asked.filter((method) => method.startsWith("config/") && method !== "config/read"), []);
+});
 
 test("a request whose id is not a string or a number is refused, so no answer goes out unscreened under it", async (t) => {
   const { ws, replies } = await screenedFront(t);
@@ -816,4 +862,68 @@ test("the pinned Codex: a run started with no input, its TUI's turn through the 
   const ended = (await api("GET", `/runs/${id}`)).body;
   assert.equal(ended.status, "completed", JSON.stringify({ error: ended.error, result: ended.result, rows: rows.slice(-6) }));
   assert.ok(JSON.stringify(rows).includes("from the tui"), "the TUI's turn on the run's timeline");
+});
+
+// The person's own terminal: `agentrun codex --run` (the CLI, with its -C /workspace) and the pinned Codex TUI it runs, in
+// tmux, on the run's front through the attach route. Needs tmux beside the pinned Codex.
+let tmuxHere = false;
+try {
+  execFileSync("tmux", ["-V"], { stdio: "ignore" });
+  tmuxHere = true;
+} catch {}
+const noTui = noCodex || (!tmuxHere && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== "1" ? "no tmux on this machine" : false);
+
+test("the pinned Codex TUI, through agentrun codex: it opens on its composer with no folder-trust dialog, and its first message is the run's turn", { timeout: 240_000, skip: noTui }, async (t) => {
+  const seen = [];
+  const gw = createServer(async (req, res) => {
+    if (stranger(req, res, { own: (path) => path.startsWith("/v1/") })) return;
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push(req.url);
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(said(seen.length));
+  });
+  await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => gw.close(resolve)));
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: `http://127.0.0.1:${gw.address().port}`, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: GATEWAY_KEY, AGENT_MODEL_PRICE: "1,2,0.5" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"]);
+  const { api, url, token } = await serve(t, { faux: undefined });
+  assert.equal((await api("POST", "/agents", agent("coder", { harness: "codex" }))).status, 201);
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  const dir = await scratch(t);
+  const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+  const env = { HOME: dir, XDG_CACHE_HOME: join(dir, ".cache"), TERM: "xterm-256color", AGENTRUN_API_KEY: token, PATH: process.env.PATH ?? "" };
+  const cli = new URL("../../agentrun/bin/agentrun.mjs", import.meta.url).pathname;
+  const script = join(dir, "run.sh");
+  writeFileSync(script, ["unset TMUX", ...Object.entries(env).map(([k, v]) => `export ${k}=${quote(v)}`), `${quote(process.execPath)} ${quote(cli)} codex --run ${quote(id)} --base-url ${quote(url)} --codex ${quote(pinned.path ?? findCodex().path)}`, 'echo "CLI-EXIT=$?"', "sleep 60", ""].join("\n"));
+  const socket = `agentrun-trust-${process.pid}-${randomBytes(4).toString("hex")}`;
+  const tmux = (...rest) => execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...rest], { encoding: "utf8" });
+  tmux("new-session", "-d", "-x", "160", "-y", "40", "-s", "t", `sh ${quote(script)}`);
+  t.after(() => {
+    try {
+      tmux("kill-server");
+    } catch {}
+  });
+  const TRUST = /trust this folder|folder access|set trust/i;
+  // Every look at the screen: never a folder-trust dialog, at any point (it draws over the startup composer).
+  const screen = () => {
+    const shown = tmux("capture-pane", "-p", "-J", "-t", "t");
+    assert.doesNotMatch(shown, TRUST, `a folder-trust dialog:\n${shown}`);
+    assert.doesNotMatch(shown, /CLI-EXIT=/, `the CLI left:\n${shown}`);
+    return shown;
+  };
+  const shownOnFail = (error) => assert.fail(`${error.message}\n${tmux("capture-pane", "-p", "-J", "-t", "t")}`);
+  // The thread open: Codex's session header and its composer (not the startup draft composer it draws while it asks).
+  await until(() => /OpenAI Codex \(v/.test(screen()) && /To get started/.test(screen()) && /›/.test(screen()), "the TUI's thread open on its composer", 120_000).catch(shownOnFail);
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  screen();
+  tmux("send-keys", "-t", "t", "-l", "from the real tui");
+  // Apart from the words: an Enter in the same burst is taken as a pasted newline (Codex's paste-burst detection).
+  await until(() => screen().includes("› from the real tui"), "the words in the composer", 10_000).catch(shownOnFail);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  tmux("send-keys", "-t", "t", "Enter");
+  await until(() => (screen(), seen.length >= 1), "the TUI's message reached the model through the run", 120_000).catch(shownOnFail);
+  await until(() => screen().includes(SAY.content[0].text), "the answer on the TUI's screen", 60_000).catch(shownOnFail);
+  // The TUI's message on the run's timeline, as the run's own turn.
+  await follow(api, id, ["working", "completed", "failed"], { deadlineMs: 30_000, done: (rows) => JSON.stringify(rows).includes("from the real tui") });
 });

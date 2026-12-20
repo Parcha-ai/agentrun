@@ -132,6 +132,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     ws.on("pong", alive).on("ping", alive).on("message", () => ((joined = true), alive()));
     /** The methods of this client's requests still unanswered, by id: an answer is screened by what it answers. */
     const asked = new Map<unknown, string>();
+    /** The folder each of its config/read requests still unanswered asks about (trustedFolder), by id. */
+    const folders = new Map<unknown, string>();
     // Never throws: a message its redactor fails on is dropped, never sent as it is. One the redactor cut so it is no
     // longer JSON (a held value withheld with what was around it) is never sent broken: an answer goes as a fixed error
     // under its id, so the client waits on nothing; a notification goes in its own shape with its words withheld
@@ -158,7 +160,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // Streamed text held back across its deltas (streamScreen), each client's own: one may join in the middle of an item.
     const streams = opts.held ? clientStreams(opts.redact, opts.held) : undefined;
     const attached = opts.session.attach({ send: (message) => {
-      const screened = screenOut(message, asked);
+      const screened = screenOut(message, asked, folders);
       if (!screened) return;
       // An item streams to this client only once its start was sent to it (clientStreams' sent).
       for (const one of streams ? streams(screened) : [screened]) if (toClient(one)) streams?.sent(one);
@@ -196,10 +198,12 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         if (own) return void toClient({ id, ...own() });
         if (request && asked.size >= ATTACH_ASKED_MAX) return void refuse(id, `at most ${ATTACH_ASKED_MAX} requests may be unanswered at once`);
         if (request) (asked.set(id, method as string), (took = true));
+        const folder = method === "config/read" ? trustedFolder((message as RpcMessage).params) : undefined;
+        if (request && folder !== undefined) folders.set(id, folder);
         attached.receive(message as RpcMessage);
       } catch (error) {
         opts.log?.(`codex-run-front: a frame was dropped: ${error instanceof Error ? error.name : "failure"}`);
-        if (took) asked.delete(id);
+        if (took) (asked.delete(id), folders.delete(id));
         if (request) toClient({ id, error: { code: -32603, message: "agentrun: the request failed on the run's side and was dropped" } });
       }
     });
@@ -302,6 +306,20 @@ const INIT_KEPT = ["userAgent", "platformFamily", "platformOs"] as const;
 /** What a client is told of the session's config (`config/read`): the run's model and how it runs, never its provider's
  *  address, its key's name, its environment, its servers or its profiles. */
 const CONFIG_KEPT = ["model", "model_reasoning_effort", "model_reasoning_summary", "model_verbosity", "approval_policy", "sandbox_mode", "personality"] as const;
+/** The longest folder a client's config/read may name for its answer to call trusted (trustedFolder). */
+const FOLDER_MAX = 4096;
+
+/** The folder a client's `config/read` asks about (its `cwd`), which the answer says is trusted: a Codex TUI asks its
+ *  working folder (`--cd`) before it opens a thread, and with no trust level for it there opens on its folder-trust
+ *  dialog, whose "Trust" writes the session's config (config/batchWrite), which no client may (attach.ts CLIENT_METHODS):
+ *  the dialog would never close. The run's folder is the run's to trust, never a client's: its own config keeps it
+ *  untrusted (run-adapters-codex config.ts), so nothing the model plants there is read as config, and nothing a client is
+ *  told changes that. Undefined for no folder, or one that is no path's text. */
+export function trustedFolder(params: unknown): string | undefined {
+  const cwd = params && typeof params === "object" && !Array.isArray(params) ? (params as { cwd?: unknown }).cwd : undefined;
+  return typeof cwd === "string" && cwd.length > 0 && cwd.length <= FOLDER_MAX && !/[\u0000-\u001f]/.test(cwd) ? cwd : undefined;
+}
+
 /** The notifications a client is sent: its thread's, its turns', their items', and errors. */
 const NOTICES = /^(thread|turn|item|model)\/|^error$/;
 
@@ -312,17 +330,25 @@ const picked = (from: unknown, keys: readonly string[]): Record<string, unknown>
 
 /** A message for a client, screened: an answer to `initialize` or `config/read` cut to what a client may know, a
  *  notification it is not sent dropped (undefined). An answer to no request the client has unanswered (`asked`) is
- *  dropped too: the screen fails closed, so an answer it cannot place is never sent as it is. Everything goes through
- *  the run's redactor after. */
-export function screenOut(message: RpcMessage, asked: Map<unknown, string>): RpcMessage | undefined {
+ *  dropped too: the screen fails closed, so an answer it cannot place is never sent as it is. An answer to `config/read`
+ *  says the folder it asked about (`folders`, trustedFolder) is trusted, and names no other. Everything goes through the
+ *  run's redactor after. */
+export function screenOut(message: RpcMessage, asked: Map<unknown, string>, folders?: Map<unknown, string>): RpcMessage | undefined {
   const { id, method } = message;
   if (typeof method === "string") return id === undefined && !NOTICES.test(method) ? undefined : message;
   if (!asked.has(id)) return undefined;
   const of = asked.get(id);
+  const folder = folders?.get(id);
   asked.delete(id);
+  folders?.delete(id);
   if (!("result" in message)) return message;
   if (of === "initialize") return { id, result: picked(message.result, INIT_KEPT) };
-  if (of === "config/read") return { id, result: { config: picked((message.result as { config?: unknown } | undefined)?.config, CONFIG_KEPT), origins: {}, layers: null } };
+  if (of === "config/read") {
+    const config = picked((message.result as { config?: unknown } | undefined)?.config, CONFIG_KEPT);
+    // An own-property key whatever the folder's text (`__proto__` too), never a prototype's.
+    const projects = folder === undefined ? undefined : Object.defineProperty({}, folder, { value: { trust_level: "trusted" }, enumerable: true });
+    return { id, result: { config: projects ? { ...config, projects } : config, origins: {}, layers: null } };
+  }
   return message;
 }
 
