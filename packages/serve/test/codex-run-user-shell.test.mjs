@@ -547,6 +547,14 @@ for (const [name, body, said] of [
   });
 }
 
+test("bash asks first on a server whose people can approve (accounts on): a !command's ask is never taken as an allow; it is refused as one no one can approve", { timeout: 240_000 }, async (t) => {
+  const { folder, shell } = await servedShell(t, { body: { tools: ["bash"], toolSettings: { bash: { permission: "ask" } } }, more: { accounts: true, openSetup: true } });
+  const item = await shell("touch ask-ran && echo wrote");
+  assert.equal(item.status, "failed", JSON.stringify(item));
+  assert.match(item.aggregatedOutput, /can't be approved/);
+  assert.equal(existsSync(join(folder, "ask-ran")), false, "never ran in the computer");
+});
+
 test("bash granted with no setting: a person's !command runs in the computer", { timeout: 240_000 }, async (t) => {
   const { folder, shell } = await servedShell(t);
   const item = await shell("touch gate-ran && echo wrote");
