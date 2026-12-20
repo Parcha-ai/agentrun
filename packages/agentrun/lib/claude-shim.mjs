@@ -3,17 +3,17 @@
 // answers on this machine. Nothing it serves comes from Anthropic, and nothing is sent there.
 //
 // The TUI reaches its service through HTTPS_PROXY. That proxy listens on 127.0.0.1 only, behind a password made at each
-// start. It ends TLS for the Anthropic hosts the TUI calls, with a certificate from a CA of this install's own (made
-// once, name-constrained to those domains, given to the TUI alone through NODE_EXTRA_CA_CERTS), and refuses every other
-// host. It never forwards a byte upstream. Behind it, this file answers the session routes from one WebSocket to the
+// start. It ends TLS for the Anthropic hosts the TUI calls, with a certificate from a CA made for this start alone (its
+// key never leaves this process; name-constrained to those domains; given to the TUI alone through
+// NODE_EXTRA_CA_CERTS), and refuses every other host. It never forwards a byte upstream. Behind it, this file answers the session routes from one WebSocket to the
 // run (the attach frames: history, live messages, acks) and the TUI's startup calls with fixed stubs.
 //
 // `agentrun claude` (claude.mjs) starts the run, opens the socket and launches the TUI with claudeLaunch's env and args.
-import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, timingSafeEqual, X509Certificate, createPrivateKey } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttp } from "node:http";
 import { createServer as createHttps } from "node:https";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSecureContext } from "node:tls";
 
@@ -65,7 +65,7 @@ export const QUIET_ENV = {
  *  character becomes `_`. One shim serves one run, so the id is never read back. */
 export const sessionIdOf = (runId) => `session_${runId.replace(/[^A-Za-z0-9_]/g, "_")}`;
 
-// --- The per-install CA: X.509 written with node:crypto alone (DER by hand), so nothing outside Node is needed. ---
+// --- The CA of one start: X.509 written with node:crypto alone (DER by hand), so nothing outside Node is needed. ---
 
 const der = (tag, ...parts) => {
   const body = Buffer.concat(parts.map((part) => (typeof part === "string" ? Buffer.from(part) : part)));
@@ -102,50 +102,29 @@ function certificate({ subject, issuer, publicKey, signer, days, extensions }) {
   return `-----BEGIN CERTIFICATE-----\n${body.toString("base64").match(/.{1,64}/g).join("\n")}\n-----END CERTIFICATE-----\n`;
 }
 
-/** How long the CA lasts, and how close to its end a start makes a new one. */
-const CA_DAYS = 365;
-const CA_RENEW_MS = 7 * DAY;
+/** How long the CA lasts: one start's, which a session never outlives. */
+const CA_DAYS = 30;
 /** How long a leaf lasts: the shim makes a new one before then. */
 const LEAF_MS = DAY;
+const CA_NAME = "AgentRun local CA for Claude Code";
 
-/** The folder the CA lives in: this CLI's config folder (login.mjs configFileOf's). */
-export const caDirOf = (env) => join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "agentrun", "claude-ca");
-
-/** This install's CA, made once in `dir` (0700; its key 0600, written whole or not at all): `{ certPath, keyPath, key,
- *  id }`. Its basic constraints allow no CA under it, and its name constraints permit CA_DOMAINS alone. Made again when it
- *  is unreadable, near its end, or its key file is open to anyone else. */
-export function perInstallCa(dir) {
-  const certPath = join(dir, "ca.pem");
-  const keyPath = join(dir, "ca.key");
-  try {
-    const cert = new X509Certificate(readFileSync(certPath));
-    const key = createPrivateKey(readFileSync(keyPath));
-    const open = process.platform !== "win32" && (statSync(keyPath).mode & 0o077) !== 0;
-    if (!open && cert.checkPrivateKey(key) && Date.parse(cert.validTo) - Date.now() > CA_RENEW_MS) return { certPath, keyPath, key, id: keyId(cert.publicKey) };
-  } catch {
-    // None yet, or one that can't be read: a new one.
-  }
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") chmodSync(dir, 0o700);
+/** A CA for one start, in memory: `{ key, pem, id }`. Its key is never written anywhere; its certificate reaches the TUI
+ *  through the launch's throwaway folder (claudeLaunch). Its basic constraints allow no CA under it, and its name
+ *  constraints permit CA_DOMAINS alone and exclude every IPv4 and IPv6 address. */
+export function localCa() {
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const id = keyId(publicKey);
-  const permitted = seq(der(0xa0, ...CA_DOMAINS.map((domain) => seq(der(0x82, domain)))));
+  const permitted = der(0xa0, ...CA_DOMAINS.map((domain) => seq(der(0x82, domain))));
+  const excluded = der(0xa1, seq(der(0x87, Buffer.alloc(8))), seq(der(0x87, Buffer.alloc(32))));
   const pem = certificate({
-    subject: "AgentRun local CA for Claude Code",
-    issuer: "AgentRun local CA for Claude Code",
+    subject: CA_NAME,
+    issuer: CA_NAME,
     publicKey,
     signer: privateKey,
     days: CA_DAYS,
-    extensions: [ext("2.5.29.19", true, seq(TRUE, der(0x02, Buffer.from([0])))), ext("2.5.29.15", true, der(0x03, Buffer.from([1, 0x06]))), ext("2.5.29.30", true, permitted), ext("2.5.29.14", false, der(0x04, id))],
+    extensions: [ext("2.5.29.19", true, seq(TRUE, der(0x02, Buffer.from([0])))), ext("2.5.29.15", true, der(0x03, Buffer.from([1, 0x06]))), ext("2.5.29.30", true, seq(permitted, excluded)), ext("2.5.29.14", false, der(0x04, id))],
   });
-  const write = (path, text) => {
-    const temp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
-    writeFileSync(temp, text, { mode: 0o600 });
-    renameSync(temp, path);
-  };
-  write(keyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
-  write(certPath, pem);
-  return { certPath, keyPath, key: privateKey, id };
+  return { key: privateKey, pem, id };
 }
 
 /** A leaf for `host` alone, signed by `ca`, valid for LEAF_MS: `{ key, cert }`, PEM. */
@@ -153,7 +132,7 @@ export function leafFor(ca, host) {
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const cert = certificate({
     subject: host,
-    issuer: "AgentRun local CA for Claude Code",
+    issuer: CA_NAME,
     publicKey,
     signer: ca.key,
     days: LEAF_MS / DAY,
@@ -210,16 +189,16 @@ const ACK_ID = () => randomBytes(12).toString("base64url");
 const MAX_BODY = 16 * 1024 * 1024;
 
 /**
- * Starts the shim for run `runId`: the proxy on 127.0.0.1 and the session behind it. `attach()` opens the run's attach
+ * Starts the shim for run `runId`: the proxy on 127.0.0.1, its CA, and the session behind it. `attach()` opens the run's attach
  * WebSocket (anything with send, close, readyState and addEventListener), called again after a lost connection; it retries
  * a passing failure itself, since a throw is final. Resolves
- * once the run's first `history` frame is in: `{ sessionId, proxyUrl, caPath, port, close(), closed }`, `closed` a promise
+ * once the run's first `history` frame is in: `{ sessionId, proxyUrl, caPem, port, close(), closed }`, `closed` a promise
  * of the final close `{ code, reason }` (or `{ error }` when a redial fails). Rejects when that first frame says the
  * conversation could not be read, or the socket closes first: no TUI should open on an empty conversation.
  */
-export async function startClaudeShim({ runId, attach, env = process.env, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000 }) {
+export async function startClaudeShim({ runId, attach, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000 }) {
   const sessionId = sessionIdOf(runId);
-  const ca = perInstallCa(caDirOf(env));
+  const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
   const proxyAuth = createHash("sha256").update(`Basic ${Buffer.from(`agentrun:${secret}`).toString("base64")}`).digest();
   // The session's events, as the TUI reads them: sequence numbers are this process's own.
@@ -462,18 +441,21 @@ export async function startClaudeShim({ runId, attach, env = process.env, log = 
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPath: ca.certPath, close, closed };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, close, closed };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS
  *  the TUI reads a file's login from the Keychain instead. */
 const DUMMY_TOKEN = "sk-ant-oat01-agentrun-local-shim";
-/** What the TUI never inherits: another Claude or Anthropic setting, a proxy or CA of the person's, or this CLI's key. */
-const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|(HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy)$/;
+/** What the TUI never inherits: another Claude or Anthropic setting, a proxy or CA of the person's, this CLI's key, code
+ *  loaded into its runtime (it is a Bun program: BUN_OPTIONS as NODE_OPTIONS), or DISABLE_TELEMETRY (it turns `--cloud`
+ *  off, as QUIET_ENV says). */
+const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|BUN_OPTIONS|DISABLE_TELEMETRY|(HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy)$/;
 
-/** How to launch the TUI on `shim`: `{ args, env, cwd, dir, cleanup() }`. A throwaway config folder (onboarding done, its
- *  empty working folder trusted, so the person's own login, settings and hooks are never read), the dummy login, the
- *  proxy (every request goes through it), the CA, and the quiet list. Inherited ANTHROPIC_* and CLAUDE_* go. */
+/** How to launch the TUI on `shim`: `{ args, env, cwd, dir, cleanup() }`. A throwaway folder (0700) with its config
+ *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read) and
+ *  the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
+ *  ANTHROPIC_* and CLAUDE_* go. Its files are written new ("wx"), never over one already there. */
 export function claudeLaunch(shim, { env = process.env } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-claude-"));
   const config = join(dir, "config");
@@ -483,15 +465,18 @@ export function claudeLaunch(shim, { env = process.env } = {}) {
   // The account is PROFILE's: with a token from the env, `--cloud` reads its organization from here alone.
   const oauthAccount = { accountUuid: PROFILE.account.uuid, emailAddress: PROFILE.account.email, organizationUuid: PROFILE.organization.uuid, organizationName: PROFILE.organization.name };
   const state = { hasCompletedOnboarding: true, theme: "dark", autoUpdates: false, hasSeenTasksHint: true, hasIdeOnboardingBeenShown: { vscode: true }, hasIdeAutoConnectDialogBeenShown: true, oauthAccount, projects: { [work]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, allowedTools: [] } } };
-  writeFileSync(join(config, ".claude.json"), JSON.stringify(state, null, 2), { mode: 0o600 });
+  const own = { mode: 0o600, flag: "wx" };
+  writeFileSync(join(config, ".claude.json"), JSON.stringify(state, null, 2), own);
   // Without this the TUI registers itself as this machine's claude-cli:// handler (a .desktop file and xdg-mime on Linux,
   // an app in ~/Applications on macOS, a registry key on Windows), taking it from the person's own Claude Code.
-  writeFileSync(join(config, "settings.json"), JSON.stringify({ disableDeepLinkRegistration: "disable", autoUpdates: false }, null, 2), { mode: 0o600 });
+  writeFileSync(join(config, "settings.json"), JSON.stringify({ disableDeepLinkRegistration: "disable", autoUpdates: false }, null, 2), own);
+  const caPath = join(dir, "ca.pem");
+  writeFileSync(caPath, shim.caPem, own);
   const kept = Object.fromEntries(Object.entries(env).filter(([key]) => !STRIPPED.test(key)));
   const proxy = { HTTPS_PROXY: shim.proxyUrl, https_proxy: shim.proxyUrl, HTTP_PROXY: shim.proxyUrl, http_proxy: shim.proxyUrl, NO_PROXY: "", no_proxy: "" };
   return {
     args: ["--cloud", shim.sessionId],
-    env: { ...kept, ...QUIET_ENV, ...proxy, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: shim.caPath },
+    env: { ...kept, ...QUIET_ENV, ...proxy, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath },
     cwd: work,
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),

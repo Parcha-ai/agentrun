@@ -3,15 +3,16 @@
 // and their refusals, resume and dedupe. Then the pinned TUI itself through the shim, in a loopback-only netns.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { X509Certificate } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest, createServer as createHttps } from "node:https";
-import { tmpdir } from "node:os";
+import { connect as tcpConnect } from "node:net";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { connect } from "node:tls";
-import { CA_DOMAINS, CLEAR_REFUSAL, claudeLaunch, leafFor, perInstallCa, sessionIdOf, shownAs, startClaudeShim } from "../lib/claude-shim.mjs";
+import { CA_DOMAINS, CLEAR_REFUSAL, claudeLaunch, leafFor, localCa, sessionIdOf, shownAs, startClaudeShim } from "../lib/claude-shim.mjs";
 
 const RUN = "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d";
 const SESSION = "session_0193f3a1_7c2e_7d4b_9a10_5e6f7a8b9c0d";
@@ -47,13 +48,12 @@ function standIn(history = { history: fixture("history.jsonl"), open: false }) {
 }
 
 async function shimOf(t, hub = standIn(), options = {}) {
-  const env = { XDG_CONFIG_HOME: scratch() };
   const log = [];
-  const shim = await startClaudeShim({ runId: RUN, attach: hub.attach, env, log: (line) => log.push(line), redialMs: 10, ...options });
+  const shim = await startClaudeShim({ runId: RUN, attach: hub.attach, log: (line) => log.push(line), redialMs: 10, ...options });
   t.after(() => shim.close());
   const proxy = new URL(shim.proxyUrl);
   const auth = `Basic ${Buffer.from(`${proxy.username}:${proxy.password}`).toString("base64")}`;
-  const ca = readFileSync(shim.caPath);
+  const ca = shim.caPem;
   /** A CONNECT through the proxy: `{ status, socket }`. */
   const tunnel = (target, headers = { "proxy-authorization": auth }) =>
     new Promise((resolve, reject) => {
@@ -63,7 +63,7 @@ async function shimOf(t, hub = standIn(), options = {}) {
       req.end();
     });
   /** An HTTPS request to `host` through the proxy, checked against the CA: `{ status, body, json, res }`. */
-  const call = async (method, path, body, { host = "api.anthropic.com", stream = false } = {}) => {
+  const call = async (method, path, body, { host = "api.anthropic.com", stream = false, raw } = {}) => {
     const { socket } = await tunnel(`${host}:443`);
     return new Promise((resolve, reject) => {
       const req = httpsRequest({ host, path, method, headers: { authorization: "Bearer header-secret", "content-type": "application/json" }, createConnection: () => connect({ socket, servername: host, ca }) }, (res) => {
@@ -73,7 +73,7 @@ async function shimOf(t, hub = standIn(), options = {}) {
         res.on("end", () => resolve({ status: res.statusCode, body: text, json: text ? JSON.parse(text) : undefined }));
       });
       req.on("error", reject);
-      req.end(body === undefined ? undefined : JSON.stringify(body));
+      req.end(raw ?? (body === undefined ? undefined : JSON.stringify(body)));
     });
   };
   const events = async (query = "limit=500&sort_order=desc") => (await call("GET", `/v1/code/sessions/${SESSION}/events?${query}`)).json;
@@ -81,42 +81,74 @@ async function shimOf(t, hub = standIn(), options = {}) {
   return { shim, hub, log, ca, auth, tunnel, call, events, post };
 }
 
-test("the CA: made once with its key 0600, limited to the Anthropic domains by name constraints, and made again when its key is open to others", () => {
-  const dir = join(scratch(), "claude-ca");
-  const ca = perInstallCa(dir);
-  const cert = new X509Certificate(readFileSync(ca.certPath));
+test("the CA: one per start, in memory, a CA for leaves alone (no CA under it), limited to the Anthropic domains and to no IP address by name constraints", () => {
+  const ca = localCa();
+  const cert = new X509Certificate(ca.pem);
   assert.equal(cert.ca, true);
-  if (process.platform !== "win32") {
-    assert.equal(statSync(ca.keyPath).mode & 0o777, 0o600);
-    assert.equal(statSync(dir).mode & 0o777, 0o700);
-  }
-  // NameConstraints (2.5.29.30), critical, each domain a permitted dNSName subtree.
+  assert.notEqual(new X509Certificate(localCa().pem).fingerprint256, cert.fingerprint256, "a new one each time");
+  // BasicConstraints: CA, path length 0.
+  assert.ok(cert.raw.includes(Buffer.from([0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x00])));
+  // NameConstraints (2.5.29.30), critical: each domain a permitted dNSName subtree; all of IPv4 and IPv6 excluded.
   assert.ok(cert.raw.includes(Buffer.from([0x06, 0x03, 0x55, 0x1d, 0x1e, 0x01, 0x01, 0xff])));
   for (const domain of CA_DOMAINS) assert.ok(cert.raw.includes(Buffer.concat([Buffer.from([0x82, domain.length]), Buffer.from(domain)])), domain);
-  assert.equal(new X509Certificate(readFileSync(perInstallCa(dir).certPath)).fingerprint256, cert.fingerprint256, "kept");
-  if (process.platform === "win32") return;
-  chmodSync(ca.keyPath, 0o644);
-  const again = perInstallCa(dir);
-  assert.notEqual(new X509Certificate(readFileSync(again.certPath)).fingerprint256, cert.fingerprint256);
-  assert.equal(statSync(again.keyPath).mode & 0o777, 0o600);
+  assert.ok(cert.raw.includes(Buffer.concat([Buffer.from([0xa1, 0x30, 0x30, 0x0a, 0x87, 0x08]), Buffer.alloc(8), Buffer.from([0x30, 0x22, 0x87, 0x20]), Buffer.alloc(32)])), "IPs excluded");
 });
 
-test("a leaf the CA signs for a host outside its domains is refused by TLS itself; one inside is taken", async (t) => {
-  const ca = perInstallCa(join(scratch(), "claude-ca"));
-  const pem = readFileSync(ca.certPath);
-  const handshake = async (host) => {
-    const server = createHttps(leafFor(ca, host), (req, res) => res.end("ok"));
+test("a leaf the CA signs for a host outside its domains, or for an IP address, is refused by TLS itself; one inside is taken", async (t) => {
+  const ca = localCa();
+  /** A handshake from a client trusting the CA alone to a server holding `leaf` (and `chain` after it): "ok" or why not. */
+  const handshake = async (leaf, servername, chain = "") => {
+    const server = createHttps({ ...leaf, cert: leaf.cert + chain }, (req, res) => res.end("ok"));
+    server.on("tlsClientError", () => {});
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     t.after(() => server.close());
     return new Promise((resolve) => {
-      const socket = connect({ host: "127.0.0.1", port: server.address().port, servername: host, ca: pem }, () => (socket.end(), resolve("ok")));
-      socket.on("error", (error) => resolve(error.message));
+      const socket = connect({ host: "127.0.0.1", port: server.address().port, ca: ca.pem, ...(servername ? { servername } : {}) }, () => (socket.end(), resolve("ok")));
+      socket.on("error", (error) => resolve(`${error.code}: ${error.message}`));
     });
   };
-  assert.equal(await handshake("api.anthropic.com"), "ok");
-  assert.equal(await handshake("platform.claude.com"), "ok");
-  assert.match(String(await handshake("example.org")), /permitted subtree violation/);
+  assert.equal(await handshake(leafFor(ca, "api.anthropic.com"), "api.anthropic.com"), "ok");
+  assert.equal(await handshake(leafFor(ca, "platform.claude.com"), "platform.claude.com"), "ok");
+  for (const host of ["example.org", "xanthropic.com", "anthropic.com.example.org"]) assert.match(String(await handshake(leafFor(ca, host), host)), /permitted subtree violation|NAME_CONSTRAINTS/i, host);
+  // Certificates the shim never makes, signed with the CA's key: a leaf for an IP address (dialed with no name), and a CA
+  // under it with a leaf of its own.
+  const ip = made(ca, "an IP", [ext("2.5.29.17", seq(der(0x87, Buffer.from([127, 0, 0, 1]))))]);
+  assert.notEqual(await handshake(ip, undefined), "ok", "an IP address");
+  const mid = made(ca, "a CA under it", [ext("2.5.29.19", seq(der(0x01, Buffer.from([0xff]))))]);
+  const under = made({ key: mid.privateKey, name: "a CA under it" }, "api.anthropic.com", [ext("2.5.29.17", seq(der(0x82, "api.anthropic.com")))]);
+  assert.notEqual(await handshake(under, "api.anthropic.com", mid.cert), "ok", "a CA under it");
 });
+
+// A certificate builder of the test's own (DER by hand), for certificates the shim never makes.
+const der = (tag, ...parts) => {
+  const body = Buffer.concat(parts.map((part) => (typeof part === "string" ? Buffer.from(part) : part)));
+  const size = [];
+  for (let n = body.length; n > 0; n >>= 8) size.unshift(n & 0xff);
+  return Buffer.concat([Buffer.from([tag]), Buffer.from(body.length < 0x80 ? [body.length] : [0x80 | size.length, ...size]), body]);
+};
+const seq = (...parts) => der(0x30, ...parts);
+const oid = (dotted) => {
+  const [first, second, ...rest] = dotted.split(".").map(Number);
+  const bytes = [40 * first + second];
+  for (const n of rest) {
+    const part = [n & 0x7f];
+    for (let v = n >> 7; v > 0; v >>= 7) part.unshift((v & 0x7f) | 0x80);
+    bytes.push(...part);
+  }
+  return der(0x06, Buffer.from(bytes));
+};
+const ECDSA_SHA256 = seq(oid("1.2.840.10045.4.3.2"));
+const ext = (id, value) => seq(oid(id), der(0x04, value));
+const named = (text) => seq(der(0x31, seq(oid("2.5.4.3"), der(0x0c, text))));
+/** `subject`'s certificate with `extensions`, signed by `issuer` ({ key, name }, the shim's CA by default): `{ key, cert, privateKey }`, PEM. */
+function made(issuer, subject, extensions) {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const utc = (ms) => der(0x17, new Date(ms).toISOString().replace(/[-:T]/g, "").slice(2, 14) + "Z");
+  const tbs = seq(der(0xa0, der(0x02, Buffer.from([2]))), der(0x02, Buffer.from([0x40, ...randomBytes(15)])), ECDSA_SHA256, named(issuer.name ?? "AgentRun local CA for Claude Code"), seq(utc(Date.now() - 3_600_000), utc(Date.now() + 86_400_000)), named(subject), publicKey.export({ type: "spki", format: "der" }), der(0xa3, seq(...extensions)));
+  const body = seq(tbs, ECDSA_SHA256, der(0x03, Buffer.from([0]), sign("sha256", tbs, { key: issuer.key, dsaEncoding: "der" })));
+  const cert = `-----BEGIN CERTIFICATE-----\n${body.toString("base64").match(/.{1,64}/g).join("\n")}\n-----END CERTIFICATE-----\n`;
+  return { key: privateKey.export({ type: "pkcs8", format: "pem" }), cert, privateKey };
+}
 
 test("the proxy: loopback only, its password required (407), other hosts and plain requests refused (403)", async (t) => {
   const { shim, tunnel, log } = await shimOf(t);
@@ -132,6 +164,32 @@ test("the proxy: loopback only, its password required (407), other hosts and pla
   const plain = await new Promise((resolve) => httpRequest({ host: "127.0.0.1", port: shim.port, path: "http://api.anthropic.com/", headers: { "proxy-authorization": "x" } }, (res) => resolve(res.statusCode)).end());
   assert.equal(plain, 403);
   assert.ok(!log.some((line) => line.includes("example.org")), "a refused host is not logged");
+  // Bound to 127.0.0.1 alone: another address of this machine gets no answer.
+  const other = Object.values(networkInterfaces()).flat().find((address) => address && !address.internal && address.family === "IPv4");
+  if (other) {
+    const reached = await new Promise((resolve) => {
+      const socket = tcpConnect({ host: other.address, port: shim.port }, () => (socket.destroy(), resolve(true)));
+      socket.on("error", () => resolve(false));
+    });
+    assert.equal(reached, false, other.address);
+  }
+});
+
+test("inside the tunnel: a TLS name outside the domains, or none, gets no certificate, even from a client that trusts any", async (t) => {
+  const { tunnel } = await shimOf(t);
+  const shake = async (servername) => {
+    const { socket } = await tunnel("api.anthropic.com:443");
+    return new Promise((resolve) => {
+      const tls = connect({ socket, rejectUnauthorized: false, ...(servername === undefined ? {} : { servername }) }, () => {
+        const subject = tls.getPeerCertificate()?.subject?.CN;
+        tls.end();
+        resolve(`ok:${subject}`);
+      });
+      tls.on("error", (error) => resolve(error.code ?? error.message));
+    });
+  };
+  assert.equal(await shake("api.anthropic.com"), "ok:api.anthropic.com");
+  for (const name of ["example.org", "", undefined]) assert.ok(!(await shake(name)).startsWith("ok:"), `name ${name}`);
 });
 
 test("startup stubs: the attach flag on, remote settings none, the quota probe answered, any other model call or path a short 404; nothing that could hold a token is logged", async (t) => {
@@ -144,7 +202,8 @@ test("startup stubs: the attach flag on, remote settings none, the quota probe a
   assert.ok((await call("GET", "/api/oauth/profile")).json.organization.uuid);
   assert.equal((await call("POST", "/v1/messages?beta=true", { model: "claude-haiku-4-5", max_tokens: 1, messages: [{ role: "user", content: "quota" }] })).json.type, "message");
   const turn = await call("POST", "/v1/messages", { model: "claude-opus-5-5", max_tokens: 1000, messages: [] });
-  assert.deepEqual([turn.status, turn.json.error.message], [404, "agentrun: not served here"]);
+  assert.equal(turn.status, 404);
+  assert.equal(turn.json?.error?.message, "agentrun: not served here");
   assert.equal((await call("GET", "/api/anything/else?token=query-secret")).status, 404);
   assert.ok(!log.join("\n").match(/header-secret|query-secret|Bearer|token=/), log.join("\n"));
 });
@@ -178,8 +237,8 @@ test("history: user and assistant messages as the TUI pages them, newest first, 
 });
 
 test("a history the run could not read: the shim never starts on an empty conversation; a truncated one says so", async (t) => {
-  await assert.rejects(startClaudeShim({ runId: RUN, attach: standIn({ history: [], open: false, error: "agentrun: this run's conversation could not be read" }).attach, env: { XDG_CONFIG_HOME: scratch() } }), /could not be read/);
-  await assert.rejects(startClaudeShim({ runId: RUN, attach: async () => Promise.reject(new Error("agentrun: attach refused")), env: { XDG_CONFIG_HOME: scratch() } }), /attach refused/);
+  await assert.rejects(startClaudeShim({ runId: RUN, attach: standIn({ history: [], open: false, error: "agentrun: this run's conversation could not be read" }).attach }), /could not be read/);
+  await assert.rejects(startClaudeShim({ runId: RUN, attach: async () => Promise.reject(new Error("agentrun: attach refused")) }), /attach refused/);
   const { events } = await shimOf(t, standIn({ history: fixture("history.jsonl").slice(-2), open: true, truncated: true }));
   const page = await events("sort_order=asc");
   assert.deepEqual(page.data.map((event) => event.payload.type), ["system", "user", "assistant"], "no idle result while a turn is open");
@@ -282,6 +341,13 @@ test("a refused turn shows the run's words (422, which the TUI prints); `/clear`
   assert.match((await post(turn("offline"))).json.error.message, /not connected/);
 });
 
+test("a body over 16 MiB: 413, and nothing of it reaches the run", async (t) => {
+  const { call, hub } = await shimOf(t);
+  const big = JSON.stringify({ events: [{ payload: { type: "user", uuid: "u-big", message: { role: "user", content: "x".repeat(16 << 20) } } }] });
+  assert.equal((await call("POST", `/v1/code/sessions/${SESSION}/events`, undefined, { raw: big })).status, 413);
+  assert.equal(hub.got.length, 0);
+});
+
 test("Esc: the interrupt goes to the run as is, and its answer reaches the TUI from the worker", async (t) => {
   const { hub, post, events } = await shimOf(t);
   const interrupt = { type: "control_request", request_id: "r-1", request: { subtype: "interrupt" }, uuid: "u-int" };
@@ -294,17 +360,21 @@ test("Esc: the interrupt goes to the run as is, and its answer reaches the TUI f
 
 test("the launch: a throwaway config with onboarding done and its folder trusted, the dummy login in the env (no credentials file), the proxy and CA, nothing inherited of Claude's or Anthropic's", async (t) => {
   const { shim } = await shimOf(t);
-  const launch = claudeLaunch(shim, { env: { PATH: "/usr/bin", HOME: "/home/user", ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: "https://elsewhere", CLAUDE_CONFIG_DIR: "/home/user/.claude", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1", https_proxy: "http://corp:3128", NO_PROXY: "anthropic.com", NODE_EXTRA_CA_CERTS: "/corp.pem", AGENTRUN_API_KEY: "ar-key" } });
+  const given = { PATH: "/usr/bin", HOME: "/home/user", ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: "https://elsewhere", CLAUDE_CONFIG_DIR: "/home/user/.claude", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1", https_proxy: "http://corp:3128", ALL_PROXY: "socks5://corp", NO_PROXY: "anthropic.com", NODE_EXTRA_CA_CERTS: "/corp.pem", NODE_OPTIONS: "--require /x.js", BUN_OPTIONS: "--preload /x.ts", DISABLE_TELEMETRY: "1", AGENTRUN_API_KEY: "ar-key", AGENTRUN_TOKEN: "ar-token" };
+  const launch = claudeLaunch(shim, { env: given });
   t.after(launch.cleanup);
   assert.deepEqual(launch.args, ["--cloud", SESSION]);
   const env = launch.env;
-  assert.deepEqual([env.PATH, env.HOME, env.ANTHROPIC_API_KEY, env.ANTHROPIC_BASE_URL, env.CLAUDECODE, env.CLAUDE_CODE_USE_BEDROCK, env.AGENTRUN_API_KEY], ["/usr/bin", "/home/user", undefined, undefined, undefined, undefined, undefined]);
+  assert.deepEqual([env.PATH, env.HOME], ["/usr/bin", "/home/user"]);
+  for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE", "CLAUDE_CODE_USE_BEDROCK", "ALL_PROXY", "NODE_OPTIONS", "BUN_OPTIONS", "DISABLE_TELEMETRY", "AGENTRUN_API_KEY", "AGENTRUN_TOKEN"]) assert.equal(env[key], undefined, key);
   for (const key of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) assert.equal(env[key], shim.proxyUrl, key);
-  assert.deepEqual([env.NO_PROXY, env.no_proxy, env.NODE_EXTRA_CA_CERTS], ["", "", shim.caPath]);
+  assert.deepEqual([env.NO_PROXY, env.no_proxy, env.NODE_EXTRA_CA_CERTS], ["", "", join(launch.dir, "ca.pem")]);
+  assert.equal(readFileSync(env.NODE_EXTRA_CA_CERTS, "utf8"), shim.caPem);
+  assert.ok(!readFileSync(env.NODE_EXTRA_CA_CERTS, "utf8").includes("PRIVATE KEY"));
+  if (process.platform !== "win32") for (const path of [launch.dir, env.CLAUDE_CONFIG_DIR, env.NODE_EXTRA_CA_CERTS, join(env.CLAUDE_CONFIG_DIR, ".claude.json"), join(env.CLAUDE_CONFIG_DIR, "settings.json")]) assert.equal(statSync(path).mode & 0o777, path.endsWith("json") || path.endsWith("pem") ? 0o600 : 0o700, path);
   assert.match(env.CLAUDE_CODE_OAUTH_TOKEN, /^sk-ant-oat01-/);
   assert.equal(env.DISABLE_AUTOUPDATER, "1");
   assert.equal(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined, "it stops --cloud");
-  assert.equal(env.DISABLE_TELEMETRY, undefined, "it stops --cloud");
   assert.notEqual(env.CLAUDE_CONFIG_DIR, "/home/user/.claude");
   const state = JSON.parse(readFileSync(join(env.CLAUDE_CONFIG_DIR, ".claude.json"), "utf8"));
   assert.equal(state.hasCompletedOnboarding, true);

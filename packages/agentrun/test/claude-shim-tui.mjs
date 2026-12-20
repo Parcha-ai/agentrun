@@ -14,7 +14,6 @@ import { claudeLaunch, startClaudeShim } from "../lib/claude-shim.mjs";
 
 const [, , bin, dir, stepsJson] = process.argv;
 execFileSync("ip", ["link", "set", "lo", "up"]);
-process.env.XDG_CONFIG_HOME = join(dir, "config");
 const fixture = (name) => readFileSync(new URL(`./fixtures/claude-shim/${name}`, import.meta.url), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const history = fixture("history.jsonl");
 const live = fixture("live.jsonl");
