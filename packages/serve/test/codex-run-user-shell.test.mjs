@@ -431,6 +431,35 @@ test("a command is held to the checks a turn of the person's is before it runs (
   assert.equal(await row(), before, "nothing written: a command is no message");
 });
 
+test("a !command's frames take the client's rules: redacted, and the session's folder named /workspace in whole frames only, never in its streamed piece", async (t) => {
+  const FOLDER = "/srv/runner/sessions/s-1";
+  const opened = await startRunFront({
+    session: {
+      attach: (client) => ({ receive: (m) => client.send(m.method === "thread/start" ? { id: m.id, result: { thread: { id: "th-1", cwd: FOLDER } } } : { id: m.id, result: {} }), close: () => {} }),
+      record: async () => {},
+    },
+    door: { submit: async () => {}, interrupt: async () => {}, check: async (text) => text },
+    listen: { bind: "127.0.0.1" },
+    redact,
+    shell: { cwd: "/workspace", maxMs: 600_000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 0, output: `${FOLDER}/notes.txt ${SECRET}\n`, timedOut: false }) },
+  });
+  t.after(() => opened.close());
+  const ws = new WebSocket(`ws://127.0.0.1:${opened.port}`, { headers: { authorization: `Bearer ${opened.token}` } });
+  t.after(() => ws.terminate());
+  await new Promise((resolve, reject) => (ws.once("open", resolve), ws.once("error", reject)));
+  const got = [];
+  ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+  ws.send(JSON.stringify({ id: "c1", method: "thread/start", params: {} }));
+  await until(() => got.some((m) => m.id === "c1"), "the thread's answer");
+  assert.equal(got.find((m) => m.id === "c1").result.thread.cwd, "/workspace", "the session's folder learned and shown as the run's");
+  ws.send(JSON.stringify({ id: "c2", method: "thread/shellCommand", params: { threadId: "th-1", command: "ls" } }));
+  await until(() => got.some((m) => m.method === "turn/completed"), "the command's turn ends");
+  const delta = got.find((m) => m.method === "item/commandExecution/outputDelta").params.delta;
+  assert.equal(delta, `${FOLDER}/notes.txt [redacted]\n`, "the streamed piece: redacted, never rewritten");
+  assert.equal(commandTurn(got).completed.aggregatedOutput, "/workspace/notes.txt [redacted]\n", "the item's end: redacted and rewritten as one frame");
+  assert.ok(!JSON.stringify(got).includes(SECRET));
+});
+
 test("an archived run, or a run of an archived agent, runs no !command, as it takes no message; unarchived, one runs again", async (t) => {
   const { openSqliteStore } = await import("../dist/store/index.js");
   const root = await scratch(t);

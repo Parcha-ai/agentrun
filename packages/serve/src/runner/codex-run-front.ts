@@ -154,8 +154,6 @@ export function keptOutput(raw: string, cap: number, carry: number, redact: (tex
 
 /** A person's `!command` the run's cut changed (it named a value the run holds, or text that looks like one): not run. */
 export const ALTERED = "agentrun: the command was not run: it holds a value the run holds or looks like a secret, and is never run with that cut out";
-/** The folder a person's command is shown in when the run has no computer to name one. */
-const RUN_CWD = "/workspace";
 const wordsOf = (error: unknown): string => String((error as Error)?.message ?? error).replace(/^agentrun: /, "").slice(0, 500);
 /** What a client is told in place of an answer the run's redactor withheld so much of that it was no longer JSON. */
 export const WITHHELD_ANSWER = "agentrun: the answer was withheld: it carried a value the run holds";
@@ -331,7 +329,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       const over = active.size >= USER_SHELLS_MAX;
       if (!over) active.add(turnId);
       const startedAt = Date.now();
-      const item = { type: "commandExecution", id: itemId, pluginId: null, scriptPath: null, command: `/bin/bash -lc ${quoted(command)}`, cwd: shell?.cwd ?? RUN_CWD, processId: null, source: "userShell", commandActions: [{ type: "unknown", command }] };
+      const item = { type: "commandExecution", id: itemId, pluginId: null, scriptPath: null, command: `/bin/bash -lc ${quoted(command)}`, cwd: shell?.cwd ?? RUN_FOLDER, processId: null, source: "userShell", commandActions: [{ type: "unknown", command }] };
       const turn = (status: string, completedAt: number | null) => ({ id: turnId, rootTurnId: turnId, items: [], itemsView: "notLoaded", status, error: null, startedAt: Math.floor(startedAt / 1000), completedAt: completedAt === null ? null : Math.floor(completedAt / 1000), durationMs: completedAt === null ? null : completedAt - startedAt });
       toClient({ id, result: {} });
       toClient({ method: "thread/status/changed", params: { threadId, status: { type: "active", activeFlags: [] } }, emittedAtMs: Date.now() });
