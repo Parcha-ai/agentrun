@@ -6,8 +6,9 @@
 // links to its packs alone, checks out the commit GitHub just sent, and takes it through git's own transport into a
 // repository of its own; a copy whose bytes were changed is not used, and is made again. The token is in the fetches from
 // GitHub alone, in the exec's own private folder: never in the copy, never in any run's .git. With a folder of bare
-// repositories, or git's own HTTP server on loopback, standing in for GitHub, in Mode 1 (this machine) and Mode 2 (the
-// Archil fake, the copy a mounted folder of the disk).
+// repositories, or git's own HTTP server on loopback, standing in for GitHub. The server keeps a copy on Archil alone
+// (Mode 2, the Archil fake's rows, the copy a mounted folder of the disk); most rows run the same scripts on this
+// machine through a copy at a path of the test's (WarmCopy's `path`), where files, links and FIFOs can be planted.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -294,26 +295,129 @@ test("a repository whose history does not fit the checkout's time (a heavy histo
   let at = Date.now();
   const one = await checkout(dir, "r1", { web, warm, timeoutMs: tight });
   const oneMs = Date.now() - at;
+  assert.ok(existsSync(join(one.repo, ".git")), `the checkout landed: ${one.made.note}`);
   assert.equal(git(one.repo, "rev-parse", "HEAD"), head, one.made.note);
   assert.equal(one.made.warm, "none");
   assert.ok(["slow", "no-time"].includes(one.made.copy), `the copy's build ran out of its time: ${one.made.copy}`);
   assert.ok(oneMs < tight, `the run's checkout stayed within its time: ${oneMs} ms`);
   const two = await checkout(dir, "r2", { web, warm, timeoutMs: tight });
+  assert.ok(existsSync(join(two.repo, ".git")), `the checkout landed: ${two.made.note}`);
   assert.equal(git(two.repo, "rev-parse", "HEAD"), head);
-  // A build that ran out of time is not tried again by a run with no more time (skipped); one that never started
-  // (no-time) left no mark, so the next tries and runs out too (slow).
+  // Skipped where its time is no more than the one that ran out; a run whose own fetch was quicker has a little more
+  // time and tries again (slow). The skip itself is pinned by its own row (agentrun-slow), with no clock in it.
   assert.ok(["skipped", "no-time", "slow"].includes(two.made.copy), `a run with no more time never builds it: ${two.made.copy}`);
-  if (one.made.copy === "slow") assert.equal(two.made.copy, "skipped", "a build that ran out of time is not tried again at once");
   // A run with time to spare builds it, after its own checkout.
   const roomy = await checkout(dir, "r3", { web, warm, timeoutMs: 280_000 });
+  assert.ok(existsSync(join(roomy.repo, ".git")), roomy.made.note);
   assert.equal(git(roomy.repo, "rev-parse", "HEAD"), head);
   assert.equal(roomy.made.copy, "built", roomy.made.note);
   // And a tight run after it borrows.
   at = Date.now();
   const four = await checkout(dir, "r4", { web, warm, timeoutMs: tight });
+  assert.ok(existsSync(join(four.repo, ".git")), four.made.note);
   assert.equal(git(four.repo, "rev-parse", "HEAD"), head);
   assert.deepEqual([four.made.warm, four.made.fetched], ["borrowed", 0], four.made.note);
   assert.ok(Date.now() - at < tight);
+});
+
+test("a build that ran out of time is skipped by a run with no more time, tried by one with more, and the mark goes with a built copy", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const { base } = pullRepo(gh, "acme/widgets");
+  const web = `file://${gh}`;
+  const warm = join(dir, "warm");
+  mkdirSync(warm, { recursive: true });
+  const now = Math.floor(Date.now() / 1000);
+  writeFileSync(join(warm, "agentrun-slow"), `9999 ${now}\n`);
+  const skipped = await checkout(dir, "r1", { web, warm });
+  assert.equal(git(skipped.repo, "rev-parse", "HEAD"), base);
+  assert.equal(skipped.made.copy, "skipped");
+  writeFileSync(join(warm, "agentrun-slow"), `1 ${now}\n`);
+  const tried = await checkout(dir, "r2", { web, warm });
+  assert.equal(tried.made.copy, "built");
+  assert.equal(existsSync(join(warm, "agentrun-slow")), false, "a built copy drops the mark");
+  writeFileSync(join(warm, "agentrun-slow"), `9999 ${now - 8 * 24 * 3600}\n`);
+  writeFileSync(join(warm, "agentrun-tip"), "not a commit\n");
+  const stale = await checkout(dir, "r3", { web, warm });
+  assert.equal(stale.made.copy, "built", "a mark older than a week is not kept to");
+});
+
+test("the copy swapped for a link to another repository's .git once its lock is taken moves nothing there: the copy step works inside the folder it entered", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const { base } = pullRepo(gh, "acme/widgets", { shared: 40, ahead: 1, behind: 40 });
+  const web = `file://${gh}`;
+  const victim = join(dir, "victim");
+  mkdirSync(victim, { recursive: true });
+  git(victim, "init", "-q", "-b", "main");
+  writeFileSync(join(victim, "v.txt"), "victim\n");
+  git(victim, "add", "v.txt");
+  git(victim, "commit", "-q", "-m", "victim");
+  git(victim, "gc", "-q");
+  const victimHead = git(victim, "rev-parse", "HEAD");
+  const before = readdirSync(join(victim, ".git")).sort();
+  const repos = join(dir, "data", "disk", "repos", "acme");
+  mkdirSync(repos, { recursive: true });
+  const warm = join(repos, "widgets.warm");
+  // As soon as the lock is there, the copy moved aside and a link to the victim's .git put at its path.
+  const flip = "import os,sys,time\nw=sys.argv[1]\nend=time.time()+60\nwhile time.time()<end:\n  if os.path.isdir(os.path.join(w,'.lock')) and not os.path.islink(w):\n    os.rename(w,w+'.real'); os.symlink(sys.argv[2],w); break\n  time.sleep(0.0005)\n";
+  const { spawn } = await import("node:child_process");
+  const watcher = spawn("python3", ["-c", flip, warm, join(victim, ".git")], { stdio: "ignore" });
+  t.after(() => watcher.kill("SIGKILL"));
+  const run = await checkout(dir, "r1", { web, warm });
+  await new Promise((resolve) => (watcher.exitCode !== null ? resolve() : watcher.once("exit", resolve)));
+  assert.equal(git(run.repo, "rev-parse", "HEAD"), base, run.made.note);
+  assert.ok(existsSync(`${warm}.real`), "the watcher swapped the copy for the link");
+  assert.doesNotThrow(() => git(victim, "cat-file", "-t", victimHead), "the victim's objects are where they were");
+  assert.deepEqual(readdirSync(join(victim, ".git")).sort(), before, "nothing was written in the victim's .git");
+});
+
+test("a FIFO at the copy's tip or its slow mark never holds a run: its checkout lands at once", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const { base } = pullRepo(gh, "acme/widgets");
+  const web = `file://${gh}`;
+  for (const name of ["agentrun-tip", "agentrun-slow"]) {
+    const warm = join(dir, `warm-${name}`);
+    await checkout(dir, `${name}-1`, { web, warm });
+    if (existsSync(join(warm, name))) unlinkSync(join(warm, name));
+    if (name === "agentrun-slow") writeFileSync(join(warm, "agentrun-tip"), "not a commit\n");
+    execFileSync("mkfifo", [join(warm, name)]);
+    const at = Date.now();
+    const run = await checkout(dir, `${name}-2`, { web, warm, timeoutMs: 20_000 });
+    assert.ok(existsSync(join(run.repo, ".git")), `${name}: ${run.made.note}`);
+    assert.equal(git(run.repo, "rev-parse", "HEAD"), base, name);
+    assert.ok(Date.now() - at < 10_000, `${name}: not held by the FIFO (${Date.now() - at} ms)`);
+  }
+});
+
+test("a stop during the copy step ends every process of it: nothing keeps fetching or writing the copy after", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const upstream = await gitHttp(t, gh);
+  const folder = join(dir, "runs", "r1");
+  await mkdir(folder, { recursive: true });
+  // A GitHub that answers the run's own checkout at once, and the copy step's fetch (once the checkout is whole) never.
+  const { createServer, request } = await import("node:http");
+  const stalled = [];
+  const proxy = createServer((req, res) => {
+    if (req.method === "POST" && existsSync(join(folder, CHECKOUT_DIR, ".git", "agentrun-complete"))) { stalled.push(req.url); return; }
+    const out = request(`${upstream.url}${req.url}`, { method: req.method, headers: req.headers }, (back) => { res.writeHead(back.statusCode, back.headers); back.pipe(res); });
+    req.pipe(out);
+  });
+  await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => { proxy.closeAllConnections(); proxy.close(resolve); }));
+  const web = `http://127.0.0.1:${proxy.address().port}`;
+  const stop = new AbortController();
+  const watch = setInterval(() => { if (stalled.length > 0) stop.abort(new Error("stopped")); }, 20);
+  t.after(() => clearInterval(watch));
+  const made = await repoCheckout({ workspace: localWorkspace(folder), repo: "acme/widgets", input: { content: "x" }, web, branch: "agentrun/r1", warm: () => ({ path: join(dir, "warm") }), signal: stop.signal }).then((value) => ({ value }), (error) => ({ error }));
+  assert.ok(stalled.length > 0, "the copy step reached its fetch");
+  assert.ok(made.error, "the stop ends the call");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const left = execFileSync("ps", ["-eo", "comm=,args="], { encoding: "utf8" }).split("\n").filter((line) => /^(git|git-remote-http|sh|sleep)\b/.test(line) && line.includes(web));
+  assert.deepEqual(left, [], "no process of the copy step is left");
 });
 
 test("past WARM_PACKS packs the copy is not borrowed and is made again from a full fetch, never repacked in place", { timeout: 120_000 }, async (t) => {
@@ -362,7 +466,7 @@ test("Mode 2: the warm copy is a folder of the run's disk beside the agents' (re
   const made = [];
   for (const run of ["r1", "r2"]) {
     const workspace = archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${run}/work`);
-    const warm = warmCopyOf(workspace, "/nonexistent-data", "acme/widgets");
+    const warm = warmCopyOf(workspace, "acme/widgets");
     assert.deepEqual(warm, { key: "repos/acme/widgets.warm" });
     const one = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: `file://${gh}`, branch: `agentrun/${run}`, warm: () => warm });
     made.push([one.warm, one.copy]);
@@ -379,8 +483,31 @@ test("Mode 2: the warm copy is a folder of the run's disk beside the agents' (re
   }
 });
 
-test("warmCopyOf: a folder of this machine under the data directory's disk for a run folder here, never in a run's folder; none for a name the server never builds a path from", () => {
-  const local = localWorkspace("/srv/data/disk/agents/a-0123456789abcdef/runs/r1/work");
-  assert.deepEqual(warmCopyOf(local, "/srv/data", "acme/widgets"), { path: "/srv/data/disk/repos/acme/widgets.warm" });
-  for (const repo of ["acme/..", "acme", "acme/a/b", "-x/y"]) assert.equal(warmCopyOf(local, "/srv/data", repo), undefined, repo);
+test("warmCopyOf: a folder of the run's Archil disk; none for a run folder of this machine (Mode 1), nor for a name the server never builds a path from", () => {
+  const disk = new FakeArchilDisk();
+  const archil = archilWorkspace(disk, "agents/a-0123456789abcdef/runs/r1/work");
+  assert.deepEqual(warmCopyOf(archil, "acme/widgets"), { key: "repos/acme/widgets.warm" });
+  for (const repo of ["acme/..", "acme", "acme/a/b", "-x/y"]) assert.equal(warmCopyOf(archil, repo), undefined, repo);
+  assert.equal(warmCopyOf(localWorkspace("/srv/data/disk/agents/a-0123456789abcdef/runs/r1/work"), "acme/widgets"), undefined);
+});
+
+test("Mode 1: a run's repository checkout through the claim is as it always was: one commit deep on the run's own branch, no copy step, nothing made under repos/", { timeout: 120_000 }, async (t) => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { prCheckoutForClaim } = await import("../dist/runner/pr-checkout.js");
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "local", name: "local" }, { id: "rev-local", kind: "agentic", body: { instructions: "Answer." } });
+  await store.runs.create({ id: "run-local", agentId: "local", revisionId: "rev-local" });
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const { base } = pullRepo(gh, "acme/widgets", { shared: 20, ahead: 1, behind: 5 });
+  const server = await gitHttp(t, gh);
+  const data = join(dir, "data");
+  const folder = join(data, "disk", "agents", "local-0123456789abcdef", "runs", "run-local", "work");
+  await mkdir(folder, { recursive: true });
+  const made = await prCheckoutForClaim({ store, sealKey: Buffer.alloc(32, 7), githubApi: "http://127.0.0.1:1", githubWeb: server.url, data }, "run-local", localWorkspace(folder), { input: { content: "x" }, repo: "acme/widgets" }, { hold: () => {} }, undefined, undefined, "repository");
+  assert.equal(git(join(folder, CHECKOUT_DIR), "rev-parse", "HEAD"), base, made.note);
+  assert.equal(git(join(folder, CHECKOUT_DIR), "symbolic-ref", "HEAD"), "refs/heads/agentrun/run-local");
+  assert.equal(git(join(folder, CHECKOUT_DIR), "rev-list", "--count", "HEAD"), "1");
+  assert.deepEqual([made.warm, made.copy], ["none", undefined], "no copy borrowed and no copy step");
+  assert.equal(existsSync(join(data, "disk", "repos")), false, "nothing under repos/");
 });
