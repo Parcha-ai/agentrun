@@ -558,7 +558,7 @@ test("the pinned Codex TUI: a !command runs in the run's computer, its output on
 
 // A served Codex run (the stand-in app-server, a sandbox computer whose commands run for real in the run's folder, the
 // message check on and allowing), its TUI attached: what a person's `!command` does under the agent's tool settings.
-async function servedShell(t, { body = { tools: ["bash"] }, computer = true, more = {}, envWith, host = () => ({ verdict: "allow" }), bound = 2_000 } = {}) {
+async function servedShell(t, { body = { tools: ["bash"] }, runBody = {}, computer = true, more = {}, envWith, host = () => ({ verdict: "allow" }), bound = 2_000 } = {}) {
   const { mintSecret } = await import("../dist/standard-webhooks.js");
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
@@ -584,7 +584,7 @@ async function servedShell(t, { body = { tools: ["bash"] }, computer = true, mor
   // server has none of): on the runner's place, its claim handed the test's sandbox, so bash runs in that computer.
   await server.store.agents.create({ id: "coder", name: "coder" }, { id: "rev-ushell", kind: "agentic", body: { instructions: "Answer.", harness: "codex", ...body } });
   const id = `run-ushell-${randomBytes(4).toString("hex")}`;
-  await server.store.runs.create({ id, agentId: "coder", revisionId: "rev-ushell" }, { body: { input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "agent-model", modelId: "gpt-test" }, caller: "token:default" } });
+  await server.store.runs.create({ id, agentId: "coder", revisionId: "rev-ushell" }, { body: { input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "agent-model", modelId: "gpt-test" }, caller: "token:default", ...runBody } });
   const folder = runFolder(data, "coder", id);
   await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000).catch(async (error) => assert.fail(`${error.message}: ${JSON.stringify((await server.api("GET", `/runs/${id}`)).body).slice(0, 1500)}`));
   // A runner of a build before the check's floor is live (a test's runner says a dev build): every attach is refused 503,
@@ -618,7 +618,7 @@ async function servedShell(t, { body = { tools: ["bash"] }, computer = true, mor
     await until(() => got.some((m) => m.method === "turn/completed"), `${command}'s turn ends`, 30_000);
     return got.find((m) => m.method === "item/completed").params.item;
   };
-  return { id, folder, dir, hook, shell, got };
+  return { id, folder, dir, hook, shell, got, ask };
 }
 
 for (const [name, body, said] of [
@@ -682,4 +682,155 @@ test("a long blankless token the cut takes with its punctuation never runs as a 
   assert.equal(item.status, "failed", JSON.stringify(item).slice(0, 300));
   assert.equal(item.aggregatedOutput, `${ALTERED}\n`);
   assert.equal(existsSync(join(folder, "PWNED")), false);
+});
+
+// The real gate's give-back, on a run whose tool quota lets bash run once (`most: 1`).
+test("a quota of one bash call: a !command whose exec throws gives its slot back to the real gate; a completed one keeps it", { timeout: 240_000 }, async (t) => {
+  const { folder, shell } = await servedShell(t, { runBody: { tool_quotas: [{ tools: ["bash"], most: 1 }] } });
+  // An exec that throws: the sandbox's spawn refuses a NUL in its argv.
+  const thrown = await shell("touch nul-ran \u0000");
+  assert.equal(thrown.status, "failed", JSON.stringify(thrown));
+  const after = await shell("touch a-ran");
+  const refused = await shell("touch b-ran");
+  assert.equal(after.status, "completed", "the thrown command's slot came back");
+  assert.equal(existsSync(join(folder, "a-ran")), true);
+  assert.equal(refused.status, "failed");
+  assert.equal(existsSync(join(folder, "b-ran")), false, "the completed one kept its slot");
+});
+
+test("a quota of one bash call: an interrupted !command (stopped twice) gives its slot back to the real gate once; the next runs, the one after is refused", { timeout: 240_000 }, async (t) => {
+  const pgrep = (pattern) => {
+    try {
+      return execFileSync("pgrep", ["-f", pattern], { encoding: "utf8" }).trim();
+    } catch {
+      return "";
+    }
+  };
+  const { folder, shell, got, ask } = await servedShell(t, { runBody: { tool_quotas: [{ tools: ["bash"], most: 1 }] } });
+  got.length = 0;
+  ask("thread/shellCommand", { threadId: "any", command: "sleep 41.913" });
+  await until(() => got.some((m) => m.method === "turn/started"), "the turn");
+  await until(() => pgrep("^sleep 41[.]913$") !== "", "the process up");
+  const turnId = got.find((m) => m.method === "turn/started").params.turn.id;
+  ask("turn/interrupt", { threadId: "any", turnId });
+  ask("turn/interrupt", { threadId: "any", turnId });
+  await until(() => got.some((m) => m.method === "turn/completed"), "stopped");
+  await until(() => pgrep("^sleep 41[.]913$") === "", "the process gone", 5_000);
+  const next = await shell("touch c-ran");
+  const after = await shell("touch d-ran");
+  assert.equal(next.status, "completed");
+  assert.equal(existsSync(join(folder, "c-ran")), true, "the interrupted command's slot came back");
+  assert.equal([after.status, existsSync(join(folder, "d-ran"))].join(" "), "failed false", "given back once, not twice");
+});
+
+// keptOutput and computerShell against the run's real redactor composition (run.redact over cut).
+const realRedact = async (values) => {
+  const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
+  const cutR = heldRedactor(secretRedactor([]));
+  const runR = heldRedactor(secretRedactor([]));
+  cutR.hold(values);
+  runR.hold(values);
+  return (text) => runR(cutR(text));
+};
+const LOREM = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua ";
+const filler = (n) => LOREM.repeat(Math.ceil(n / LOREM.length) + 1).slice(0, n);
+/** A piece of `form` 8 or more long that `text` holds (none of LOREM's). */
+const pieceOf = (text, form) => {
+  for (let n = Math.min(form.length, 40); n >= 8; n--) for (let i = 0; i + n <= form.length; i++) {
+    const one = form.slice(i, i + n);
+    if (text.includes(one) && !LOREM.includes(one)) return one;
+  }
+  return undefined;
+};
+
+test("keptOutput drops what came from past the cut: text just past the cap never appears", async () => {
+  const { keptOutput } = await import("../dist/runner/codex-run-front.js");
+  const { widestForm } = await import("../dist/held-form.js");
+  const held = ["zq8Xv4Lr7Np2Wd9Ks5Hb3Tc6Jf"];
+  const carry = widestForm(held);
+  const raw = filler(2_000) + "MARKERPASTCUT" + filler(carry + 100);
+  const { text, cut } = keptOutput(raw.slice(0, 2_000 + carry), 2_000, carry, await realRedact(held));
+  assert.equal(cut, true);
+  assert.ok(!text.includes("MARKERPASTCUT"), "text from past the cut was kept");
+  assert.ok(text.length <= 2_000);
+});
+
+test("the real computerShell at 1 MiB: a held value straddling the cap, in chunks, raw, base64 and hex: no piece of it is kept", async () => {
+  const { computerShell } = await import("../dist/runner/cli-run-spec.js");
+  const { widestForm } = await import("../dist/held-form.js");
+  const value = "ghs_" + "Q7mZ2pLk9VtR4xNc8BwY1hJd6FsA3eGu0TiO";
+  const held = [value];
+  const redactNow = await realRedact(held);
+  const carry = widestForm(held);
+  const CAP = 1 << 20;
+  const forms = { raw: (v) => v, b64: (v) => Buffer.from(`X${v}`).toString("base64"), hex: (v) => Buffer.from(v).toString("hex") };
+  const left = [];
+  for (const [name, spell] of Object.entries(forms)) for (const shift of [-20, -7, -1, 0, 3]) {
+    const form = spell(value);
+    const out = filler(CAP - Math.floor(form.length / 2) + shift) + form + " " + filler(carry + 5_000);
+    const hands = { maxExecS: 600, exec: async (_c, o) => { for (let i = 0; i < out.length; i += 7_777) o.onOutput({ stream: "stdout", data: out.slice(i, i + 7_777) }); return { exitCode: 0, signal: null, timedOut: false }; } };
+    const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), redactNow, () => held);
+    const done = await shell.run("x", { timeoutMs: 1_000, signal: new AbortController().signal });
+    const found = pieceOf(done.output, form);
+    if (found) left.push(`${name} ${shift}: ${found}`);
+  }
+  assert.deepEqual(left, []);
+});
+
+test("each command's exec runs in a call's own booking, user-shell-<uuid>, one per command, with no paid booking", async () => {
+  const { computerShell } = await import("../dist/runner/cli-run-spec.js");
+  const { carriedLedger, inToolCall } = await import("../dist/paid-calls.js");
+  const seen = [];
+  const hands = { maxExecS: 600, exec: async () => { const ledger = carriedLedger(); seen.push({ in: inToolCall(), call: ledger?.call, paid: ledger?.paid !== undefined }); return { exitCode: 0, signal: null, timedOut: false }; } };
+  const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), (text) => text, () => []);
+  for (let i = 0; i < 3; i++) await shell.run(`echo ${i}`, { timeoutMs: 1_000, signal: new AbortController().signal });
+  assert.ok(seen.every((one) => one.in && /^user-shell-[0-9a-f-]{36}$/.test(one.call) && !one.paid), JSON.stringify(seen));
+  assert.equal(new Set(seen.map((one) => one.call)).size, 3, "a booking of its own per command");
+});
+
+test("a client's place is taken before its checks: six at once with a slow check, four run and two are refused in words, never checked or admitted", async (t) => {
+  const checked = [];
+  const admitted = [];
+  const ends = [];
+  const shell = {
+    cwd: "/workspace",
+    maxMs: 600_000,
+    admit: async (command) => (admitted.push(command), { release: () => {} }),
+    run: (command, { signal }) => new Promise((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("aborted")));
+      ends.push(() => resolve({ exitCode: 0, output: "", timedOut: false }));
+    }),
+  };
+  const { got, send } = await front(t, { shell, check: async (text) => (checked.push(text), await new Promise((resolve) => setTimeout(resolve, 200)), text) });
+  const ids = [1, 2, 3, 4, 5, 6].map((n) => send("thread/shellCommand", { threadId: "th", command: `cmd${n}` }));
+  const ended = () => got.filter((m) => m.method === "item/completed").map((m) => m.params.item);
+  await until(() => ended().length === 2 && admitted.length === 4, "two refused, four admitted");
+  assert.ok(ended().every((item) => /at most 4 ! commands run at once/.test(item.aggregatedOutput)), JSON.stringify(ended()));
+  assert.equal(checked.length, 4, "the refused ones were never checked");
+  for (const id of ids) assert.ok(got.some((m) => m.id === id && m.result), "every request answered, none with an error");
+  for (const end of ends) end();
+});
+
+test("a client's place frees on a throw and on an interrupt: with four held by throws, then by interrupts, a fifth still runs", async (t) => {
+  const admitted = [];
+  const shell = {
+    cwd: "/workspace",
+    maxMs: 600_000,
+    admit: async (command) => (admitted.push(command), { release: () => {} }),
+    run: (command, { signal }) => new Promise((resolve, reject) => {
+      if (command.startsWith("throw")) return setTimeout(() => reject(new Error("gone")), 20);
+      signal.addEventListener("abort", () => reject(new Error("aborted")));
+    }),
+  };
+  const { got, send } = await front(t, { shell, check: async (text) => text });
+  const ended = () => got.filter((m) => m.method === "item/completed").length;
+  for (const n of [1, 2, 3, 4]) send("thread/shellCommand", { threadId: "th", command: `throw${n}` });
+  await until(() => ended() === 4, "four throws ended");
+  for (const n of [1, 2, 3, 4]) send("thread/shellCommand", { threadId: "th", command: `hang${n}` });
+  await until(() => got.filter((m) => m.method === "turn/started").length === 8, "four hangs started");
+  const turns = got.filter((m) => m.method === "turn/started").map((m) => m.params.turn.id).slice(4);
+  for (const turnId of turns) send("turn/interrupt", { threadId: "th", turnId });
+  await until(() => ended() === 8, "four interrupted");
+  send("thread/shellCommand", { threadId: "th", command: "fifth" });
+  await until(() => admitted.includes("fifth"), "the fifth ran");
 });
