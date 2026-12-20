@@ -133,6 +133,34 @@ export function messageCheckOf(settings: AskStore, sealKey: Buffer | undefined, 
   };
 }
 
+/** The mark a cut leaves where it withheld (handed-values.ts cutHanded). */
+const CUT_MARK = "[redacted]";
+
+/** Whether `written` is `checked` cut further: each piece `written` shows between its cut marks is in `checked`, in
+ *  order, the first at its start and the last at its end, so it shows nothing the host was not sent. A cut that withheld
+ *  the host's text whole and spares part of it at the write (a value held meanwhile in the spelling that made it whole)
+ *  is not. */
+export function furtherCut(written: string, checked: string): boolean {
+  if (written === checked) return true;
+  const pieces = written.split(CUT_MARK);
+  if (pieces.length === 1) return false;
+  const first = pieces[0]!;
+  const last = pieces[pieces.length - 1]!;
+  if (checked.length < first.length + last.length || !checked.startsWith(first) || !checked.endsWith(last)) return false;
+  const end = checked.length - last.length;
+  let at = first.length;
+  for (const piece of pieces.slice(1, -1)) {
+    const found = checked.indexOf(piece, at);
+    if (found < 0 || found + piece.length > end) return false;
+    at = found + piece.length;
+  }
+  return true;
+}
+
+/** The refusal of a message whose text to write is not the host's text cut further (furtherCut): unanswered, as an
+ *  unchecked one is, nothing written. */
+export const UNCHECKED_TEXT: HostVerdict = { unjudged: "what this message would write changed from what the host checked" };
+
 /** `question` put to `check` and refused as the host said (messageRefusal): nothing to throw where the server checks
  *  none or the host allowed it. */
 export async function refuseUnlessAllowed(check: MessageCheck, question: () => Promise<MessageQuestion>): Promise<void> {

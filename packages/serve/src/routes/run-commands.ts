@@ -4,6 +4,7 @@ import type { RunOrigin } from "../agent-rows.js";
 import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
+import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
 import { DEFAULT_HARNESS } from "../harness.js";
 import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
@@ -194,8 +195,15 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // of these, and what is written (its content and its said, which the run's learning keeps) of these and of what the
       // run holds when it is written, both. An end that erases the run's values while the host answers, or a message that
       // hands the run another meanwhile, leaves neither in it.
-      const atCheck = [...handedSecretValues(secrets), ...(await heldValues(run.id))];
-      const checked = await checkMessage(req, run, async () => cutHanded(given, atCheck));
+      // The host's text is cut as it is made, of these and of what the run holds then (`cutFor`, read again: another
+      // message may hand the run one while the check reads the run); what is written is cut of `cutFor` too, and shows
+      // nothing the host's text did not (furtherCut).
+      let cutFor = [...handedSecretValues(secrets), ...(await heldValues(run.id))];
+      let hostText: string | undefined;
+      const checked = await checkMessage(req, run, async () => {
+        cutFor = [...cutFor, ...(await heldValues(run.id))];
+        return (hostText = cutHanded(given, cutFor));
+      });
       // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
       // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
       // Its text is cut of what it hands and of what the run holds, read in that turn (cutHeld).
@@ -221,8 +229,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const why = now.ambiguousQuestion ? "the question timestamp is ambiguous" : now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
           throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });
         }
-        const content = await cutHeld(run.id, given, atCheck);
-        const said = typeof words === "string" ? await cutHeld(run.id, words, atCheck) : undefined;
+        const content = await cutHeld(run.id, given, cutFor);
+        if (hostText !== undefined && !furtherCut(content, hostText)) throw messageRefusal(UNCHECKED_TEXT)!;
+        const said = typeof words === "string" ? await cutHeld(run.id, words, cutFor) : undefined;
         return message(store, now, content, {
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),

@@ -952,3 +952,79 @@ test("a client's turn whose run's seal stops opening while the host answers is r
   assert.equal(checks(server.hook).length, 1, "the host answered first");
   assert.ok(!JSON.stringify(await server.store.commands(runId, 0)).includes("a turn after the seal broke"), "nothing written");
 });
+
+test("a console key's message is cut, for the host and for the write, of a key handed after the route's first read and before the host's text is made: the run's values erased while the host answers, the key is stored nowhere", { timeout: 240_000 }, async (t) => {
+  const { openStore } = await import("../dist/store/index.js");
+  const KEY = `not-a-secret-${"before-question"}-${randomBytes(12).toString("hex")}`;
+  let runId;
+  let opened;
+  const server = await checkedServe(t, { more: { accounts: true, openSetup: true, openStore: async (options) => (opened = await openStore(options)) }, host: async () => {
+    await write(server.data, "UPDATE run_launch SET sealed = NULL WHERE run_id = ?", runId);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  runId = run.body.run_id;
+  const key = await consoleKey(server);
+  // The server's own store: the check's read of the run's workspace, as it makes its question (after the route read what
+  // the run holds, before the host's text is cut), hands the run the key first.
+  const { runs } = opened;
+  const workspace = runs.workspace.bind(runs);
+  let state = "off";
+  runs.workspace = async (id) => {
+    if (id === runId && state === "armed" && new Error().stack.includes("readQuestion")) {
+      state = "handed";
+      await write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HANDED: KEY } }), runId);
+    }
+    return workspace(id);
+  };
+  t.after(() => { runs.workspace = workspace; });
+  state = "armed";
+  const sent = await call(server.port, { method: "POST", path: `/v2/runs/${runId}/messages`, headers: { authorization: `Bearer ${key}`, ...json }, body: { content: `the key is ${KEY} here` } });
+  assert.equal(sent.status, 202, sent.text);
+  assert.equal(state, "handed", "the key was handed between the two reads");
+  const asked = checks(server.hook);
+  assert.equal(asked.length, 1);
+  assert.ok(!asked[0].body.toString("utf8").includes(KEY), "the host's text was cut of it");
+  const written = JSON.stringify(await server.store.commands(runId, 0));
+  assert.ok(written.includes("the key is") && !written.includes(KEY), "and so was the stored message");
+});
+
+test("furtherCut: what is written shows only pieces of the host's text, in order, anchored at both ends", async () => {
+  const { furtherCut } = await import("../dist/message-check.js");
+  assert.equal(furtherCut("a [redacted] c", "a b c"), true);
+  assert.equal(furtherCut("[redacted]", "anything at all"), true);
+  assert.equal(furtherCut("a [redacted] c", "a [redacted] c"), true);
+  assert.equal(furtherCut("a [redacted]", "a [redacted] b [redacted]"), true);
+  assert.equal(furtherCut("deploy the thing, token [redacted] please", "[redacted]"), false, "spared where the host was sent nothing");
+  assert.equal(furtherCut("a b c", "a [redacted] c"), false, "shows what the host's text withheld");
+  assert.equal(furtherCut("c [redacted] a", "a b c"), false, "out of order");
+  assert.equal(furtherCut("a [redacted] cd", "a b c"), false, "past the end");
+});
+
+test("a message whose cut withheld the host's text whole is not written spared at the write: a value held meanwhile in the spelling that withheld it, the message (a console key's or a client's turn) is 503 unanswered and nothing is written", { timeout: 240_000 }, async (t) => {
+  const value = `sk-live-${randomBytes(12).toString("hex")}xyzw`;
+  const odd = `%73${value.slice(1)}`;
+  let runId;
+  const server = await checkedServe(t, { more: { accounts: true, openSetup: true }, host: async () => {
+    await write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HELD: value, SPELLED: odd } }), runId);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  runId = run.body.run_id;
+  const hold = () => write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(server.sealKey, runId, { keys: { HELD: value } }), runId);
+  const words = `deploy the thing, token ${odd} please`;
+  await hold();
+  const key = await consoleKey(server);
+  const sent = await call(server.port, { method: "POST", path: `/v2/runs/${runId}/messages`, headers: { authorization: `Bearer ${key}`, ...json }, body: { content: words } });
+  assert.equal(sent.status, 503, sent.text);
+  assert.equal(sent.json.error.details?.reason, "message_check_unanswered");
+  await hold();
+  await assert.rejects(attachMessage(server.store, server.sealKey, runId, words, "tui-s1", async () => {}, undefined, server.data), (error) => {
+    assert.equal(error?.envelope?.error?.details?.reason, "message_check_unanswered", JSON.stringify(error?.envelope));
+    return true;
+  });
+  assert.deepEqual(checks(server.hook).map(({ sent: one }) => one.text), ["[redacted]", "[redacted]"], "the host was sent nothing of either");
+  assert.ok(!JSON.stringify(await server.store.commands(runId, 0)).includes("deploy the thing"), "neither was written");
+});
