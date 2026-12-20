@@ -3399,3 +3399,26 @@ test("Mode 2, a computer a lost claim left is taken back by the same runner only
     await again.release();
   }
 });
+
+test("admission takes the claim's shared-disk rule: a start naming its workspace's own disk is refused bash with no computer, in words, where the same agent's start on its own disk is admitted with bash on Archil's exec", { timeout: 60_000 }, async t => {
+  const { agent, serve, withEnv } = await import("./support.mjs");
+  const region = "aws-us-east-1", key = "fake-admission-east";
+  const env = { AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: key, AGENTRUN_ARCHIL_PLACEMENT: `workspace=${region},agent=${region}`, ARCHIL_API_KEY_AWS_US_EAST_1: key };
+  withEnv(t, env, ["AGENTRUN_ARCHIL_S3_URL"]);
+  const control = archilControlFetch({ region });
+  const disk = new FakeArchilDisk();
+  const makeDisk = options => Object.assign(disk, { id: options.disk });
+  const { api } = await serve(t, { archilControl: { fetch: control.fetch, makeDisk }, archil: { control: { fetch: control.fetch }, makeDisk } });
+  const placed = await api("POST", "/workspace/disk");
+  assert.equal(placed.status, 200, JSON.stringify(placed.body));
+  const diskId = placed.body.workspace_disk.disk_id;
+  const created = await api("POST", "/agents", agent("shell", { tools: ["bash"] }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const own = await api("POST", "/agents/shell/runs", { input: { content: "List the folder." } });
+  assert.equal(own.status, 202, `on its own disk, bash on Archil's exec: ${JSON.stringify(own.body)}`);
+  const named = await api("POST", "/agents/shell/runs", { input: { content: "List the folder." }, archil_disk: { disk_id: diskId } });
+  assert.equal(named.status, 409, JSON.stringify(named.body));
+  assert.equal(named.body.error?.code, "agent_not_runnable", JSON.stringify(named.body));
+  assert.match(named.body.error.message, /Agents without a computer have no shell on this server\. Give the agent a sandbox computer to use bash/);
+  assert.deepEqual(named.body.error.details?.unbound, ["bash"]);
+});

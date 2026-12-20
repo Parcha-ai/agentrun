@@ -334,6 +334,7 @@ test("exec false on a desktop whose provider mounts: the run's folder is mounted
     const run = await runTools(localWorkspace(root), { kind: "desktop", computer, hello: helloOf("desktop", DESKTOP_GROUPS), check: { readBackOf }, exec: false }, { mode, context: ctx });
     assert.deepEqual(names(run), [...(mode === 2 ? DISK : FILES), ...TOOLS], `mode ${mode}: the file tools on the run's folder and the computer's tools, no bash`);
     assert.equal(run.shell, "none", `mode ${mode}`);
+    assert.equal(run.mounted, true, `mode ${mode}: the folder is mounted all the same (run-view.ts viewMounted reads it, so a view is said as there)`);
     assert.equal(run.hands.processes, undefined, `mode ${mode}: no background processes`);
     assert.ok(computer.methods().includes("readBack"), `mode ${mode}: the folder is attached`);
     computer.clear();

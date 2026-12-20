@@ -78,15 +78,14 @@ test("layer 5: a run's folder with the view mounts as itself, plus the whole dis
 
 test("what the run is told: where /ws is when its computer mounts the folder; that it is not there on a synced box or with no computer; nothing without the view (Mode 1 included)", () => {
   assert.equal(RUN_VIEW, "/ws");
-  assert.equal(viewMounted("computer", {}), true, "an Archil mount");
-  assert.equal(viewMounted("computer", { finalSync: { provider: "daytona" } }), false, "a synced folder holds no Archil client");
-  assert.equal(viewMounted("local", {}), false, "no computer: Archil's serverless exec");
-  assert.equal(viewMounted("none", {}), false);
+  assert.equal(viewMounted(true, {}), true, "an Archil mount");
+  assert.equal(viewMounted(true, { finalSync: { provider: "daytona" } }), false, "a synced folder holds no Archil client");
+  assert.equal(viewMounted(false, {}), false, "no computer mounts the folder (Archil's serverless exec, or none)");
   const line = "Today is Sunday. You are running on AgentRun.";
   assert.equal(withViewLine(line, false, true), line, "no view: the line as before");
   assert.equal(withViewLine(line, true, true), `${line} ${runViewLine(true)}`);
   assert.match(runViewLine(true), /readable at \/ws, read-only: every run's folder is \/ws\/agents\/<agent>\/runs\/<run>\/work/);
-  assert.match(runViewLine(true), /Nothing under \/ws can be written/);
+  assert.match(runViewLine(true), /The read tool opens a file there; nothing under \/ws can be written/);
   assert.match(withViewLine(line, true, false), /not mounted at \/ws in this run/);
 });
 
@@ -140,4 +139,12 @@ test("a run's own process is told by its runner whether its disk is shared (and 
     setHeld(undefined);
   }
   assert.equal(heldSharedDisk({}), undefined, "a runner's own claim reads it itself");
+});
+
+test("a computer that mounts the folder with exec off (no shell for the agent) still has the view mounted: the run is told /ws is there and read opens it", () => {
+  // run-tools.ts gives `mounted` apart from `shell` (workspace-computer-tools.test.mjs: an exec-off desktop is mounted with
+  // shell "none"); the line follows `mounted`, never the shell.
+  const line = "Today is Sunday. You are running on AgentRun.";
+  assert.match(withViewLine(line, true, viewMounted(true, {})), /readable at \/ws, read-only/);
+  assert.doesNotMatch(withViewLine(line, true, viewMounted(true, {})), /not mounted/);
 });

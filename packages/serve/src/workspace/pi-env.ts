@@ -33,21 +33,60 @@ export const FOLDER_ENTRIES = 200;
 export const OUTPUT_DIR = ".agentrun/output";
 /** How much of a spill is held before it is appended to its file. */
 const SPILL_FLUSH_BYTES = 1024 * 1024;
-/** The most of a spill an append before the last holds back for the next (spillCut): what follows the last blank in it,
- *  so a held value split across two appends is sent whole in the second and cut there, never left as a prefix in the
- *  first (the Workspace's cut refuses an append that completes one, which can't take back what the first sent). */
+/** The most of a spill an append before the last holds back for the next (spillCut). */
 export const SPILL_CARRY_BYTES = 64 * 1024;
 
-/** Where an append of `data` before the last ends (the rest carried to the next, SPILL_CARRY_BYTES): just after its last
- *  blank (a space, tab, carriage return or line break) within the carry, as no token holds one; with none there, the
- *  carry's length from the end. */
-export function spillCut(data: Uint8Array): number {
-  const floor = Math.max(0, data.length - SPILL_CARRY_BYTES);
-  for (let at = data.length - 1; at >= floor; at--) {
-    const byte = data[at];
-    if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) return at + 1;
+const isBlank = (byte: number | undefined): boolean => byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
+
+/** The spellings of each held value a spill's cut looks for the start of, blanks taken out (the redactor finds a value
+ *  split by blanks too, and a value may hold blanks itself): as written, JSON-escaped, percent-encoded, hex in either
+ *  case, base64 and base64url. */
+export function spillForms(values: readonly string[]): Uint8Array[] {
+  const forms: Uint8Array[] = [];
+  for (const value of values) {
+    if (typeof value !== "string" || value === "") continue;
+    const bytes = Buffer.from(value, "utf8");
+    for (const form of [value, JSON.stringify(value).slice(1, -1), encodeURIComponent(value), bytes.toString("hex"), bytes.toString("hex").toUpperCase(), bytes.toString("base64").replace(/=+$/, ""), bytes.toString("base64url")]) {
+      const stripped = Buffer.from(form.replace(/[ \t\r\n]/g, ""), "utf8");
+      if (stripped.length > 0) forms.push(stripped);
+    }
   }
-  return floor;
+  return forms;
+}
+
+/** Whether `data` from `at` to its end, blanks skipped, is a proper start of `form` (blanks already out of it). */
+function startsForm(data: Uint8Array, at: number, form: Uint8Array): boolean {
+  let k = 0;
+  for (let j = at; j < data.length; j++) {
+    if (isBlank(data[j])) continue;
+    if (k >= form.length || data[j] !== form[k]) return false;
+    k++;
+  }
+  return k > 0 && k < form.length;
+}
+
+/** `at` moved back to the start of the UTF-8 character it falls in, so neither append holds part of one. */
+function utf8Start(data: Uint8Array, at: number): number {
+  let cut = at;
+  while (cut > 0 && cut < data.length && ((data[cut] ?? 0) & 0xc0) === 0x80) cut--;
+  return cut;
+}
+
+/** Where an append of `data` before the last ends, the rest carried to the next (at most SPILL_CARRY_BYTES):
+ *  - at the earliest place within the carry from which what follows is the start of a held value, in any of its
+ *    spellings (spillForms; blanks skipped), so a value split across the flush goes whole in the next append, which the
+ *    Workspace cuts, and never leaves its start on the disk;
+ *  - else just after the last blank within the carry; else the carry's length from the end;
+ *  - always at the start of a UTF-8 character: an append that ends inside one would read as binary, which the Workspace
+ *    refuses where it holds a held value instead of cutting it. */
+export function spillCut(data: Uint8Array, forms: readonly Uint8Array[] = []): number {
+  const floor = Math.max(0, data.length - SPILL_CARRY_BYTES);
+  for (let at = floor; at < data.length; at++) {
+    if (isBlank(data[at])) continue;
+    for (const form of forms) if (data[at] === form[0] && startsForm(data, at, form)) return utf8Start(data, at);
+  }
+  for (let at = data.length - 1; at >= floor; at--) if (isBlank(data[at])) return at + 1;
+  return utf8Start(data, floor);
 }
 /** How much one step of a line scan reads. */
 const SCAN_CHUNK = 1024 * 1024;
@@ -87,6 +126,9 @@ export type PiEnvOptions = {
   /** Each command's environment from `env`, asked as the command starts (a run's GitHub token from its operator:
    *  runner/operator-github.ts). None: `env` as it is. */
   readonly commandEnv?: CommandEnv;
+  /** The values the run's redactor holds, read at each spill append (spillCut): where a split one starts, the append
+   *  stops, so the next carries it whole. None: the cut falls at a blank. */
+  readonly held?: () => readonly string[];
 };
 
 const CODES: Partial<Record<WorkspaceError["code"], FileErrorCode>> = { NOT_FOUND: "not_found", REFUSED: "permission_denied", ESCAPE: "permission_denied", TOO_LARGE: "invalid", EXISTS: "invalid" };
@@ -260,7 +302,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     const flush = (last = true): void => {
       if (spillRel === undefined || heldBytes === 0) return;
       const whole = Buffer.concat(held);
-      const end = last ? whole.length : spillCut(whole);
+      const end = last ? whole.length : spillCut(whole, spillForms(options.held?.() ?? []));
       const data = whole.subarray(0, end);
       held = end < whole.length ? [whole.subarray(end)] : [];
       heldBytes = whole.length - end;
@@ -480,7 +522,9 @@ export function readViewInComputer(read: ToolRegistration, workspace: Workspace,
       if (ran.code === 8) throw new Error(`EISDIR: illegal operation on a directory, read '${abs}'. It is a folder; read opens a file in it by its path. Its entries:\n${Buffer.from(ran.stdout).toString("utf8").trimEnd()}`);
       if (ran.code !== 0) throw new Error(`ENOENT: no such file or directory, open '${abs}' (under ${root}, the workspace's disk, read-only)`);
       const bytes = ran.stdout;
+      // The computer kept less than it was sent (its output ring dropped bytes): never its tail as the whole file.
       if (bytes.byteLength > READ_VIEW_MAX_BYTES) throw new Error(`${abs} is over read's ${READ_VIEW_MAX_BYTES} bytes under ${root}: read part of it with bash (head, tail or sed -n).`);
+      if (ran.truncated) throw new Error(`${abs} could not be read whole in the box (its output was cut short), so none of it is shown: read part of it with bash (head, tail or sed -n).`);
       const info: FileInfo = { name: posix.basename(abs), path: abs, kind: "file", size: bytes.byteLength, mtimeMs: 0 };
       const at = (offset: number, length: number) => bytes.subarray(Math.min(offset, bytes.length), Math.min(offset + length, bytes.length));
       const reader: BinaryReader = {

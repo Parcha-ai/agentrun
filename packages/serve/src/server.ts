@@ -135,6 +135,7 @@ import { liveViewRoutes } from "./routes/live-view.js";
 import { runComputerRoutes } from "./routes/run-computer.js";
 import { type ComputerOf, computerView, type JournalEntry, lapsedOf, offeredViewer, sessionIn } from "./computer-view.js";
 import { readKept } from "./workspace/computer-kept.js";
+import { noExecOf, sharedDiskOf } from "./workspace/run-view.js";
 import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine } from "./print.js";
@@ -2210,8 +2211,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  folder mode of now, over the registry the claim reads): what runnable.ts lets a sandbox-only tool on the runner by,
    *  and capabilities show bash by. In Mode 2 a run with no computer has bash on Archil's serverless exec, where the
    *  server's Archil region has it (noExecNow). */
-  const shellOf = async (setting: { kind: string; provider?: string; image?: CallerImage }, disk?: { region: string }) =>
-    runShellOf(setting, await modeNow(), await registryHere(setting.provider === undefined ? claimRegistry() : withPaired(claimRegistry(), await store.pairedComputers.list()), runnerKeys()), disk ? noExecRegionOf(disk) : await noExecNow());
+  const shellOf = async (setting: { kind: string; provider?: string; image?: CallerImage }, disk?: { region: string }, noExec?: string) =>
+    runShellOf(setting, await modeNow(), await registryHere(setting.provider === undefined ? claimRegistry() : withPaired(claimRegistry(), await store.pairedComputers.list()), runnerKeys()), noExec ?? (disk ? noExecRegionOf(disk) : await noExecNow()));
   /** Where a revision that names no place has a shell now, besides a box (place.ts RunnerShell): on the runner where a
    *  run with no computer has one here (shellOf); else, in Mode 2 on a region with no exec, nowhere (Docker's box can't
    *  mount Archil), naming the region; else (Mode 1) in Docker's box. */
@@ -3588,7 +3589,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     const disk = diskRegion ? { region: diskRegion } : defaults;
     const checkComputer = (setting: RevisionComputer) => computerReady(setting, { noFolder, disk, reading, workspace: workspaceNow() ?? workspace ?? null });
-    const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: checkComputer, shellOf: (setting) => shellOf(setting, disk), noExec: noExecRegionOf(disk), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
+    // A start that names a workspace's own disk (run-view.ts sharedDiskOf) runs no command through Archil's serverless
+    // exec, as its claim will not (noExecOf): admitted by that same rule, so a tool it will not have is refused here, in
+    // words, never given at the start and gone at the claim.
+    const sharedNamed = defaults !== undefined && agent !== undefined && !noFolder && namedDisk !== undefined && (await sharedDiskOf(store, { disk: { id: namedDisk }, diskKind: "launch" }));
+    const noExecHere = noExecOf(noExecRegionOf(disk), sharedNamed, disk?.region);
+    const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: checkComputer, shellOf: (setting) => shellOf(setting, disk, noExecHere), noExec: noExecHere, offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     // A tool the run starts without is no refusal: its launch says why (tools_left_out), each tool once.
     const leftOut = found.flatMap((b) => (b.leftOut ? [b.leftOut] : [])).filter((one, index, all) => all.findIndex((other) => other.tool === one.tool) === index);
     // A pane may have no agent disk yet or a legacy disk with no region. Keep the

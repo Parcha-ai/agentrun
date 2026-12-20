@@ -444,3 +444,68 @@ test("a folder read under the view lists the folder the open landed in: a folder
   assert.equal(seen.leaked, 0, JSON.stringify(seen));
   assert.ok(seen.inside > 0 && seen.refused > 0, `the swap raced the listings both ways: ${JSON.stringify(seen)}`);
 });
+
+test("a held value that holds blanks, split across the 1 MiB flush at any point, leaves no prefix on the disk: the append stops where its start begins, by the values the redactor holds", async () => {
+  const { heldFilesWorkspace } = await import("../dist/workspace/held-files.js");
+  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+  const phrase = "correct horse battery staple unicorn";
+  for (const split of [1, 8, 14, 22, 30, 35]) {
+    const root = scratch();
+    const redact = heldRedactor(keepText);
+    redact.carry("run-1", [phrase]);
+    const line = `${"a".repeat(99)}\n`;
+    const head = Buffer.from(line.repeat(Math.ceil((1024 * 1024) / line.length)) + "pass=" + phrase.slice(0, split));
+    const tail = Buffer.from(`${phrase.slice(split)}\n${line.repeat(3)}`);
+    const local = localWorkspace(root);
+    const base = new Proxy(local, { get: (target, key) => key === "exec"
+      ? async (_argv, options) => { options.onOutput({ stream: "stdout", data: head }); options.onOutput({ stream: "stdout", data: tail }); return { stdout: Buffer.alloc(0), stderr: "", code: 0, signal: null, timedOut: false, truncated: false }; }
+      : (typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+    const env = piEnv(heldFilesWorkspace(base, redact), { cwd: "/workspace", env: {}, defaultTimeoutS: 120, held: () => redact.heldValues() });
+    const ran = await env.exec("true", { timeout: 60, spill: { afterBytes: 1000, afterLines: 10 } }, ctx);
+    assert.ok(ran.ok, `split at ${split}: ${ran.error?.message}`);
+    const onDisk = readFileSync(join(root, ran.value.spillPath.slice("/workspace/".length)), "utf8");
+    assert.ok(!onDisk.includes(`pass=${phrase.slice(0, split)}`), `split at ${split}: no prefix of the phrase on the disk`);
+    assert.ok(onDisk.includes("pass=[redacted]\n"), `split at ${split}: cut whole`);
+  }
+});
+
+test("a spill's cut falls at the start of a UTF-8 character: output with no blank and a multibyte character at the carry's edge is appended as text, its held value cut, never refused as binary", async () => {
+  const { heldFilesWorkspace } = await import("../dist/workspace/held-files.js");
+  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+  const { spillCut, SPILL_CARRY_BYTES } = await import("../dist/workspace/pi-env.js");
+  // The unit: a three-byte character over the carry's edge moves the cut to its first byte.
+  const euro = Buffer.from("€");
+  const edge = Buffer.concat([Buffer.alloc(SPILL_CARRY_BYTES, 0x61), euro, Buffer.alloc(SPILL_CARRY_BYTES - 1, 0x62)]);
+  const cut = spillCut(edge);
+  assert.equal(edge.subarray(0, cut).toString("utf8").includes("�"), false, "the first part is whole UTF-8");
+  assert.equal(edge.subarray(cut).toString("utf8").includes("�"), false, "and so is the rest");
+  // End to end: one long line of multibyte text, a held value early in it, no blank anywhere.
+  const root = scratch();
+  const token = "fake-utf8-token-value-0123456789abcdefgh";
+  const redact = heldRedactor(keepText);
+  redact.carry("run-1", [token]);
+  const body = Buffer.from(`${token}${"é€".repeat(400_000)}`);
+  const local = localWorkspace(root);
+  const base = new Proxy(local, { get: (target, key) => key === "exec"
+    ? async (_argv, options) => { for (let at = 0; at < body.length; at += 300_001) options.onOutput({ stream: "stdout", data: body.subarray(at, at + 300_001) }); return { stdout: Buffer.alloc(0), stderr: "", code: 0, signal: null, timedOut: false, truncated: false }; }
+    : (typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  const env = piEnv(heldFilesWorkspace(base, redact), { cwd: "/workspace", env: {}, defaultTimeoutS: 120, held: () => redact.heldValues() });
+  const ran = await env.exec("true", { timeout: 60, spill: { afterBytes: 1000, afterLines: 10 } }, ctx);
+  assert.ok(ran.ok, ran.error?.message);
+  const onDisk = readFileSync(join(root, ran.value.spillPath.slice("/workspace/".length)), "utf8");
+  assert.ok(onDisk.startsWith("[redacted]é€"));
+  assert.equal(onDisk.length, "[redacted]".length + 800_000);
+});
+
+test("a read under the view whose output the computer cut short is refused: never the tail it kept, shown as the whole file", async () => {
+  const { readViewInComputer } = await import("../dist/workspace/pi-env.js");
+  const root = scratch();
+  const env = piEnv(localWorkspace(root), { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const cutShort = { exec: async () => ({ stdout: Buffer.from("only the tail\n"), stderr: "", code: 0, signal: null, timedOut: false, truncated: true }) };
+  const read = readViewInComputer(fileTools().find((tool) => tool.name === "read"), cutShort, {}, "/ws");
+  const [tool] = hostToolsOf({ env: async () => env }, ["read"], ctx, new Map(), [read]);
+  const answer = await call([tool], "read", { path: "/ws/agents/a/runs/r/work/log.txt" });
+  assert.equal(answer.isError, true);
+  assert.match(answer.text, /could not be read whole in the box/);
+  assert.doesNotMatch(answer.text, /only the tail/);
+});

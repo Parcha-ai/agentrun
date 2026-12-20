@@ -76,7 +76,7 @@ async function workspacesOfDisk(store: { readonly settings: Pick<Settings, "all"
 
 /** Whether the claim's disk is one a view may show: pinned as a workspace's (diskKind "workspace"), or some workspace's
  *  own disk by its row (a disk a start named may be one). A read that fails counts as shared: it fails closed. */
-export async function sharedDiskOf(store: { readonly settings: Pick<Settings, "all"> }, archil: Pick<ArchilClaim, "disk" | "diskKind"> | undefined): Promise<boolean> {
+export async function sharedDiskOf(store: { readonly settings: Pick<Settings, "all"> }, archil: { readonly disk: { readonly id: string }; readonly diskKind: ArchilClaim["diskKind"] } | undefined): Promise<boolean> {
   if (archil === undefined) return false;
   if (archil.diskKind === "workspace") return true;
   try {
@@ -96,13 +96,14 @@ export const noExecOf = (regionNoExec: string | undefined, shared: boolean, regi
  *  folder, or no computer: no Archil client in the box). */
 export function runViewLine(mounted: boolean): string {
   return mounted
-    ? `Your workspace's disk is readable at ${RUN_VIEW}, read-only: every run's folder is ${RUN_VIEW}/agents/<agent>/runs/<run>/work, and yours is your working directory. Nothing under ${RUN_VIEW} can be written.`
+    ? `Your workspace's disk is readable at ${RUN_VIEW}, read-only: every run's folder is ${RUN_VIEW}/agents/<agent>/runs/<run>/work, and yours is your working directory. The read tool opens a file there; nothing under ${RUN_VIEW} can be written.`
     : `Your workspace's disk is not mounted at ${RUN_VIEW} in this run: its computer holds no Archil mount, so the other runs' folders can't be read here.`;
 }
 
-/** Whether the run's computer mounts its folder with the view: its shell is the computer's (the folder mounted at
- *  /workspace), and the folder is an Archil mount, not a synced folder (a synced box holds no Archil client, so no /ws). */
-export const viewMounted = (shell: string, computer: { readonly finalSync?: unknown }): boolean => shell === "computer" && computer.finalSync === undefined;
+/** Whether the run's computer mounts its folder with the view: a computer mounts the folder (`mounted`, run-tools.ts,
+ *  with or without a shell the agent may use: read opens /ws without one), and it is an Archil mount, not a synced folder
+ *  (a synced box holds no Archil client, so no /ws). */
+export const viewMounted = (mounted: boolean, computer: { readonly finalSync?: unknown }): boolean => mounted && computer.finalSync === undefined;
 
 /** The run's environment line with what it is told of the view (runViewLine) where it has one; as it was otherwise. */
 export const withViewLine = (environment: string, view: boolean, mounted: boolean): string => (view ? `${environment} ${runViewLine(mounted)}` : environment);
