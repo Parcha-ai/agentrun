@@ -359,7 +359,7 @@ test("a turn reload keeps keyed holds separate from priced and ordinary steps ac
   await last.over().settle("sent", 0.01);
   await last.releaseUnusedTool("sent");
   assert.equal(await last.spentUsd(), 0.42);
-  assert.deepEqual(read().open, {});
+  assert.deepEqual(Object.keys(read()?.open ?? {}), [], "no reservation left open");
   assert.equal(read().settled, 420_000);
   assert.equal(read().turn.settled, 420_000);
   assert.deepEqual(read().charges, {
@@ -1178,15 +1178,27 @@ for (const outstanding of [false, true]) test("the key checks previous spend and
   assert.equal(outstanding ? Object.values(read().open)[0].usd : read().settled, 5_000);
 });
 
-for (const capUsd of [1, 0.18]) test("a model key that shortens the output leaves a provider-priced hold and a turn-priced reservation, cap " + capUsd, async () => {
-  const { claim, read } = sharedRoom(capUsd, { "*": 2 });
-  const cap = runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => capUsd,
-    modelKeyUsd: () => 0.075, keyGrows: () => capUsd === 0.18, modelOf: () => model });
+test("a model key that shortens the output leaves a provider-priced hold and a turn-priced reservation", async () => {
+  const { claim, read } = sharedRoom(1, { "*": 2 });
+  const cap = runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => 1,
+    modelKeyUsd: () => 0.075, keyGrows: () => false, modelOf: () => model });
   const result = await cap.before({ ...askModel, outputTokensLeast: 1 });
   assert.equal(result.outputTokensMax, 500);
   assert.equal(result.holdUsd, 0.075);
   assert.equal(read().open[result.reservation.id].usd, 150_000);
-  assert.equal(result.capCut?.raiseToUsd, capUsd === 0.18 ? 0.35 : undefined);
+  assert.equal(result.capCut?.raiseToUsd, undefined);
+});
+
+test("a model key its host grows with the cap never sends a shortened request: the run parks for the raise", async () => {
+  // The same key, on a run whose host raises the key and the cap together: what the key would cut is not sent, and no
+  // reservation is left open.
+  const { claim, read } = sharedRoom(0.18, { "*": 2 });
+  const cap = runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => 0.18,
+    modelKeyUsd: () => 0.075, keyGrows: () => true, modelOf: () => model });
+  const result = await cap.before({ ...askModel, outputTokensLeast: 1 });
+  assert.equal(result.forGood, false, JSON.stringify(result));
+  assert.ok(result.refuse && result.figures, JSON.stringify(result));
+  assert.deepEqual(Object.keys(read()?.open ?? {}), [], "no reservation left open");
 });
 
 test("gateway requests reserve the most expensive possible serving deployment until settlement", async () => {

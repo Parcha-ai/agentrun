@@ -8,7 +8,7 @@ import { modelMeter, paidMeter, type RateMeter, type Reservation, type Refusal, 
 import { CapRefused } from "./errors.js";
 import { FIT_TOLERANCE, inputBound, mostOutput, pricingOf } from "./price.js";
 import { capRule, isFigure, priced } from "./rule.js";
-import { money, raiseFigure, roomLeftUsd, SPEND_CAP_REACHED, unmeasured } from "./words.js";
+import { money, raiseFigure, roomLeftUsd, roomRefusal, SPEND_CAP_REACHED, unmeasured } from "./words.js";
 import type { OutputShare } from "../../types.js";
 import type { AllowanceRoom, CapModel, ModelCapRequest } from "./types.js";
 
@@ -80,7 +80,9 @@ export interface BeforeRequestOptions {
   /** Whether a raise of the run's cap by its host grows its model key too (a run with a ceiling above its cap: its host
    *  raises the key and the cap together), read at each refusal: a request the key cannot hold, with nothing else out, is
    *  then refused for room with the run's figures, and the run parks for that raise. Undefined or false: refused for good,
-   *  as no raise adds to the key. */
+   *  as no raise adds to the key. Read at each admission too: true, a request the cap or the key would send with less
+   *  output than it asks is refused for room with its whole ask's figures, so the run parks for the raise rather than end
+   *  on an answer its cap cut; undefined or false, it is sent with that less output, as ever. */
   keyGrows?(): boolean;
   /** How the run's model requests are priced: "expected", the input its provider is expected to read from its cache
    *  (BeforeRequest's inputTokensCached) at the cache-read rate, so a step fits what it is expected to cost and a cache
@@ -320,6 +322,15 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         const judged = keyRate && limited !== capped && limited.outputTokensMax !== undefined
           ? { ...capRule.judge({ ...sized, outputAsked: limited.outputTokensMax }, { capUsd, spentUsd, heldUsd, ...within }), uncutUsd: capped.uncutUsd }
           : limited;
+        // A run whose host raises its cap up to a higher ceiling (keyGrows) is never sent a step cut short: a request its
+        // cap or its key would send with less output than it asks is refused for room instead, with what the whole ask
+        // needs, and the run parks for the raise rather than end on an answer the cap cut. At its ceiling, the cap clamps
+        // the output as before.
+        const whole = priced(sized);
+        if (options.keyGrows?.() === true && whole?.asked !== undefined && judged.outputTokensMax !== undefined && judged.outputTokensMax < whole.asked && spentUsd !== null && heldUsd !== null) {
+          const { text, figures } = roomRefusal(capUsd, spentUsd, heldUsd, whole.cost(whole.asked));
+          throw new CapRefused(text, { forGood: false, spentUsd, figures });
+        }
         // Sent with less output than it asks: a cut at that limit is the cap's, said with the cap and the least cap that
         // sends it whole once the cut answer is billed (beside what the run had spent and held as it was admitted, on a run
         // with allowances all of the cap but what its allowance and the pool left it, and this request's own hold: the most

@@ -80,3 +80,38 @@ test("on the run's cap, a key its host grows parks the run at once with nothing 
   assert.equal(verdict.forGood, false, JSON.stringify(verdict));
   assert.equal(parkOf({ message: verdict.refuse, forGood: verdict.forGood, figures: verdict.figures }, 3).outcome, "parked");
 });
+
+test("a host that raises the cap up to a higher ceiling never has a step sent cut: it parks for the raise instead", async () => {
+  // $1 cap, $0.60 spent: $0.40 left, more than the request's least ($0.083) and less than its whole ask ($0.594). Sent
+  // with less output, its answer could end the run cut at the cap; with a host that raises the cap, it waits for that.
+  const judge = (grows) => beforeRequestOf({ capUsd: () => 1, modelOf: () => NEON, ...(grows === undefined ? {} : { keyGrows: () => grows }) })({ ...asked, spentUsd: 0.6 });
+  const clamped = await judge(undefined);
+  assert.ok(!("refuse" in clamped), JSON.stringify(clamped));
+  assert.ok(clamped.outputTokensMax < asked.outputTokensAsked, `with no ceiling, sent cut as before: ${JSON.stringify(clamped)}`);
+  assert.ok(clamped.capCut, "and its cut is the cap's");
+  assert.ok(!("refuse" in (await judge(false))), "a host that will not raise it now: sent cut as before");
+  const room = await judge(true);
+  assert.equal(room.forGood, false, JSON.stringify(room));
+  assert.ok(Math.abs(room.figures.needsUsd - 0.594) < 1e-6, `it needs its whole ask: ${room.figures.needsUsd}`);
+  const park = parkOf({ message: room.refuse, forGood: room.forGood, figures: room.figures }, 1);
+  assert.equal(park.outcome, "parked", JSON.stringify(park));
+  assert.ok(park.pending.least_cap_usd >= 1.19, `the least cap sends the whole ask: ${park.pending.least_cap_usd}`);
+});
+
+test("a step whose whole ask fits is sent whole either way, and one under its least is refused as before", async () => {
+  const judge = (spentUsd) => beforeRequestOf({ capUsd: () => 1, modelOf: () => NEON, keyGrows: () => true })({ ...asked, spentUsd });
+  const whole = await judge(0.3);
+  assert.ok(!("refuse" in whole), JSON.stringify(whole));
+  assert.equal(whole.outputTokensMax, asked.outputTokensAsked, "fits whole: sent whole");
+  const short = await judge(0.95);
+  assert.equal(short.forGood, false, "under its least: refused for room, as before");
+});
+
+test("on the run's cap, a host that raises it parks the run at once rather than send a cut step", async () => {
+  const store = memorySessionStore();
+  const run = (grows) => runCap({ sessions: store, capUsd: () => 0.4, modelOf: (id) => (id === NEON.id ? NEON : undefined), keyGrows: () => grows, waitStallMs: 60_000 });
+  const parked = await run(true).before({ ...asked, key: "chat", label: "chat", spentUsd: 0 });
+  assert.ok(parked && "refuse" in parked && parked.forGood === false, JSON.stringify(parked));
+  const sent = await run(false).before({ ...asked, key: "chat", label: "chat", spentUsd: 0 });
+  assert.ok(sent && !("refuse" in sent) && sent.outputTokensMax < asked.outputTokensAsked, JSON.stringify(sent));
+});

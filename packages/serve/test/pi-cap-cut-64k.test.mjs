@@ -69,6 +69,16 @@ test("pi on Particle: an answer cut at the output its cap left it fails the run 
   assert.deepEqual(run.error.details, { reason: "cap_cut" }, `the cap's cut, read from the answer's stop: ${JSON.stringify(run.error)}`);
 });
 
+test("pi on Particle under a ceiling above its cap: the step the cap would cut is never sent, and the run parks for a raise", async (t) => {
+  const { api, endpoint } = await cutGateway(t);
+  // A host that grows the cap in steps (ceiling_usd above max_cost_usd): the same $0.016 cap, a $1 ceiling.
+  const run = await ended(api, "cap-park-64k", { max_cost_usd: 0.016, ceiling_usd: 1 });
+  assert.equal(endpoint.bodies.length, 0, `nothing was sent cut: ${JSON.stringify(endpoint.bodies.map((body) => body.max_output_tokens))}`);
+  assert.equal(run.status, "input_required", JSON.stringify({ status: run.status, error: run.error, pending: run.pending }));
+  assert.equal(run.pending?.kind, "budget", JSON.stringify(run.pending));
+  assert.ok(run.pending.least_cap_usd > 0.016, `the raise it asks sends the whole step: ${JSON.stringify(run.pending)}`);
+});
+
 test("a 48k spend clamp on the raised model ends the run without a continuation", async (t) => {
   const { api, endpoint } = await cutGateway(t);
   const run = await ended(api, "limit-cut-48k", { max_cost_usd: 0.048 });
