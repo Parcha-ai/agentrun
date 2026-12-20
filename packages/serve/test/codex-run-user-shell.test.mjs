@@ -894,6 +894,47 @@ test("the real computerShell at 1 MiB: a held value straddling the cap, in chunk
   assert.deepEqual(left, []);
 });
 
+test("the real computerShell: a value first held while the command runs, longer than the read-ahead at its start and across the cap, leaves no piece of it", async () => {
+  const { computerShell } = await import("../dist/runner/cli-run-spec.js");
+  const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
+  const CAP = 1 << 20;
+  const valueOf = (n) => Array.from({ length: n }, (_, i) => "Q7mZ2pLk9VtR4xNc8BwY1hJd6FsA3eGu0TiO"[(i * 7 + (i >> 5)) % 36]).join("");
+  // Wrapped: base64 in lines of 76, a form whose part the redactor does not find, as it does a long part of the others.
+  const forms = { b64: (v) => Buffer.from(`X${v}`).toString("base64"), hex: (v) => Buffer.from(v).toString("hex"), wrapped: (v) => Buffer.from(`X${v}`).toString("base64").replace(/.{76}/g, "$&\n") };
+  const left = [];
+  // Held before its output comes (the read-ahead grows), and held only once all of it came, its form running past what
+  // was read (the cut moves back).
+  for (const [when, length, at] of [["before its output", 3_000, (form) => CAP - Math.floor(form.length / 2)], ["after its output", 60_000, () => CAP - 1_000]]) {
+    for (const [name, spell] of Object.entries(forms)) {
+      const value = valueOf(length);
+      const held = ["short-value-0123456789ab"];
+      const cutR = heldRedactor(secretRedactor([]));
+      const runR = heldRedactor(secretRedactor([]));
+      cutR.hold(held);
+      runR.hold(held);
+      const hold = () => (held.push(value), cutR.hold([value]), runR.hold([value]));
+      const form = spell(value);
+      const out = filler(at(form)) + form + " " + filler(200_000);
+      const hands = {
+        maxExecS: 600,
+        exec: async (_c, o) => {
+          if (when === "before its output") hold();
+          for (let i = 0; i < out.length; i += 7_777) o.onOutput({ stream: "stdout", data: out.slice(i, i + 7_777) });
+          if (when === "after its output") hold();
+          return { exitCode: 0, signal: null, timedOut: false };
+        },
+      };
+      const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), (text) => runR(cutR(text)), () => held);
+      const done = await shell.run("x", { timeoutMs: 1_000, signal: new AbortController().signal });
+      // What a cut would leave is the form's start: any 16 of its first 4,000 characters.
+      const found = Array.from({ length: Math.min(form.length, 4_000) - 15 }, (_, i) => form.slice(i, i + 16)).find((piece) => done.output.includes(piece));
+      if (found) left.push(`${when} ${name}: ${found}`);
+      assert.match(done.output, /more characters of output not kept\]\n$/, `${when} ${name}`);
+    }
+  }
+  assert.deepEqual(left, []);
+});
+
 test("each command's exec runs in a call's own booking, user-shell-<uuid>, one per command, with no paid booking", async () => {
   const { computerShell } = await import("../dist/runner/cli-run-spec.js");
   const { carriedLedger, inToolCall } = await import("../dist/paid-calls.js");

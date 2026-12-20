@@ -1419,6 +1419,9 @@ function gateWords(answer: unknown): string | undefined {
 
 /** The most of a person's `!command`'s output kept: what is past it is said dropped, never held. */
 const SHELL_OUTPUT_MAX = 1 << 20;
+/** The least read past SHELL_OUTPUT_MAX, whatever the run holds when its read begins: room for a value first held while
+ *  the command runs (a token minted meanwhile), which the read-ahead then grows to as well. */
+const SHELL_READ_AHEAD_MIN = 64 << 10;
 
 /** The run's shell in its computer, for a person's `!command` (codex-run-front.ts RunShell): the run's own exec (`hands`,
  *  in the run's folder there, with the environment the model's commands get), its time cut at what one exec may run. Each
@@ -1431,20 +1434,28 @@ export function computerShell(hands: Hands, cwd: string, admit: RunShell["admit"
     maxMs: hands.maxExecS * 1000,
     admit,
     run: async (command, { timeoutMs, signal }) => {
-      const carry = widestForm(held());
+      // The read-ahead: one held value's widest form, of the values held as each piece comes and once more at the cut,
+      // never less than SHELL_READ_AHEAD_MIN.
+      const carryNow = () => Math.max(SHELL_READ_AHEAD_MIN, widestForm(held()));
+      let carry = carryNow();
       let raw = "";
       let more = 0;
       const ran = await bookedIn({ call: `user-shell-${randomUUID()}` }, () => hands.exec(command, {
         timeoutS: Math.max(1, Math.min(Math.ceil(timeoutMs / 1000), hands.maxExecS)),
         onOutput: ({ data }) => {
           // Read to the cap and one held value's widest form past it: whatever begins before the cut is cut whole.
+          carry = Math.max(carry, carryNow());
           const room = SHELL_OUTPUT_MAX + carry - raw.length;
           raw += data.slice(0, Math.max(room, 0));
           more += Math.max(data.length - Math.max(room, 0), 0);
         },
       }, signal));
-      const kept = keptOutput(raw, SHELL_OUTPUT_MAX, carry, redact);
-      const dropped = more + Math.max(raw.length - SHELL_OUTPUT_MAX, 0);
+      // A value held only once the read had stopped short of its widest form: what came past the read is gone, so the cut
+      // moves back to one such form before the read's end, where whatever begins before it was read whole.
+      carry = Math.max(carry, carryNow());
+      const cap = more > 0 ? Math.max(0, Math.min(SHELL_OUTPUT_MAX, raw.length - carry)) : SHELL_OUTPUT_MAX;
+      const kept = keptOutput(raw, cap, carry, redact);
+      const dropped = more + Math.max(raw.length - cap, 0);
       const output = kept.cut ? `${kept.text}${kept.text.endsWith("\n") ? "" : "\n"}[${dropped} more characters of output not kept]\n` : kept.text;
       return { exitCode: exitCodeOf(ran) ?? null, output, timedOut: ran.timedOut };
     },
