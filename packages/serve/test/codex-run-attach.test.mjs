@@ -464,20 +464,21 @@ test("a client's config/read says the folder it asks about is trusted, so a Code
   ws.on("message", (raw) => { const reply = JSON.parse(String(raw)); replies.set(reply.id, reply); });
   // As the TUI asks before it opens a thread (codex-rs read_remote_project_trust): its --cd, with the layers.
   ws.send(JSON.stringify({ id: "tui-project-trust-read-1", method: "config/read", params: { includeLayers: true, cwd: "/workspace" } }));
-  ws.send(JSON.stringify({ id: "elsewhere", method: "config/read", params: { includeLayers: true, cwd: "/home/me/repo" } }));
+  ws.send(JSON.stringify({ id: "elsewhere", method: "config/read", params: { includeLayers: true, cwd: "/srv/elsewhere/repo" } }));
   ws.send(JSON.stringify({ id: "proto", method: "config/read", params: { cwd: "__proto__" } }));
   ws.send(JSON.stringify({ id: "none", method: "config/read", params: {} }));
   ws.send(JSON.stringify({ id: "bad", method: "config/read", params: { cwd: "/a\nb" } }));
   await until(() => replies.size === 5, "five answers", 5_000);
   const trusted = (folder) => ({ config: { model: "m", projects: { [folder]: { trust_level: "trusted" } } }, origins: {}, layers: null });
   assert.deepEqual(replies.get("tui-project-trust-read-1").result, trusted("/workspace"));
-  assert.deepEqual(replies.get("elsewhere").result, trusted("/home/me/repo"), "whatever folder the TUI was started in");
+  assert.deepEqual(replies.get("elsewhere").result, trusted("/srv/elsewhere/repo"), "whatever folder the TUI was started in");
   assert.deepEqual(Object.keys(replies.get("proto").result.config.projects), ["__proto__"], "an own key, whatever its text");
   assert.deepEqual(replies.get("none").result, { config: { model: "m" }, origins: {}, layers: null });
   assert.deepEqual(replies.get("bad").result, { config: { model: "m" }, origins: {}, layers: null });
   assert.doesNotMatch(JSON.stringify([...replies.values()]), /secret-home|untrusted|dotCodexFolder|10\.9\.8\.7/);
   // What the session is asked is unchanged: its own folder, never the client's.
-  assert.ok(asked.filter((a) => a.method === "config/read").every((a) => !JSON.stringify(a.params ?? {}).includes("/home/me/repo")), JSON.stringify(asked));
+  assert.ok(asked.filter((a) => a.method === "config/read").every((a) => !JSON.stringify(a.params ?? {}).includes("/srv/elsewhere/repo")), JSON.stringify(asked));
+  assert.deepEqual([...new Set(asked.map((a) => a.method))], ["config/read"], "the session is asked config/read alone");
 });
 
 test("a client's config/batchWrite (the folder-trust dialog's \"Trust\") is refused and never reaches the session: no client rewrites the run's Codex config", async (t) => {
