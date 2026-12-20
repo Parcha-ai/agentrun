@@ -431,6 +431,35 @@ test("a command is held to the checks a turn of the person's is before it runs (
   assert.equal(await row(), before, "nothing written: a command is no message");
 });
 
+test("an archived run, or a run of an archived agent, runs no !command, as it takes no message; unarchived, one runs again", async (t) => {
+  const { openSqliteStore } = await import("../dist/store/index.js");
+  const root = await scratch(t);
+  const store = await openSqliteStore({ dataDir: root, role: "server" });
+  t.after(() => store.close());
+  await store.agents.create({ id: "coder", name: "Coder" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "codex" } });
+  await store.runs.create({ id: "run-1", agentId: "coder", revisionId: "rev-1" }, { body: { input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex" } });
+  const sealKey = Buffer.alloc(32, 5);
+  const offered = async () => {};
+  assert.equal(await attachCheck(store, sealKey, "run-1", "touch x", offered), "touch x");
+  await store.runs.archive("run-1", true);
+  await assert.rejects(attachCheck(store, sealKey, "run-1", "touch x", offered), /This run is archived/);
+  await store.runs.archive("run-1", false);
+  await store.agents.archive("coder", true);
+  await assert.rejects(attachCheck(store, sealKey, "run-1", "touch x", offered), /This run's agent is archived/);
+  await store.agents.archive("coder", false);
+  assert.equal(await attachCheck(store, sealKey, "run-1", "touch x", offered), "touch x");
+  // Through a front: the refusal is the command's output, and nothing runs or is recorded.
+  await store.runs.archive("run-1", true);
+  const ran = [];
+  const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => ({ release: () => {} }), run: async (command) => (ran.push(command), { exitCode: 0, output: "", timedOut: false }) };
+  const { send, got, records } = await front(t, { shell, check: (text) => attachCheck(store, sealKey, "run-1", text, offered) });
+  send("thread/shellCommand", { threadId: "th-1", command: "touch x" });
+  await until(() => got.some((m) => m.method === "turn/completed"), "the command's turn ends");
+  assert.match(commandTurn(got).completed.aggregatedOutput, /not run: This run is archived/);
+  assert.deepEqual(ran, []);
+  assert.deepEqual(records, []);
+});
+
 // The pinned Codex TUI on a served run whose claim has a sandbox computer (fixtures/streaming-sandbox.mjs: its commands
 // run for real in the run's folder), attached through the attach route by a relay of the test's own on a unix socket (as
 // the CLI's: a bearer put on the route's socket). No --cd: a remote TUI checks folder trust only with one. Needs tmux and

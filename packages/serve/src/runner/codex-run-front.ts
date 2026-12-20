@@ -720,17 +720,20 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
 
 /** A person's `!command` held to the checks a turn of theirs is (attachMessage) before it runs (the runner's, with the
  *  store and its seal key): some text, no longer than a message, the person (`said`, with the server's proof for this
- *  run: provenCaller) proven, the run still there, its harness offered, and the message check's host asked about its
+ *  run: provenCaller) proven, the run still there and neither it nor its agent archived (refuseArchived), its harness
+ *  offered, and the message check's host asked about its
  *  text as an attach turn's is (message-check.ts). Resolves with the text to run and record: the text cut once of what
  *  the run holds, the text the host read, never cut afresh after. Refused, unanswered, or naming a person the server did
  *  not name, it rejects in words, and the command never runs. Nothing is written: the command is no message. */
 export async function attachCheck(store: Store, sealKey: Buffer, runId: string, text: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string): Promise<string> {
-  const [{ MAX_MESSAGE }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { messageCheckOf, refuseUnlessAllowed }] = await Promise.all([import("../routes/run-commands.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js")]);
+  const [{ MAX_MESSAGE }, { refuseArchived }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { messageCheckOf, refuseUnlessAllowed }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js")]);
   if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a command needs some text");
   if (text.length > MAX_MESSAGE) throw new Error(`agentrun: a command is at most ${MAX_MESSAGE} characters`);
   const caller = provenCaller(sealKey, runId, said);
   const moment = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
   if (!moment) throw new Error("agentrun: the run is gone");
+  // An archived run, or one of an archived agent, takes no message, and so runs no command (as message() refuses it).
+  await refuseArchived(store, moment);
   const guards = runnerMessageGuards(store, sealKey, refuseHarness);
   await guards.refuseHarness(moment.harness ?? DEFAULT_HARNESS);
   const checked = await guards.cutHeld(runId, text);
