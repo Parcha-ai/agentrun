@@ -93,6 +93,8 @@ export type ExecJob = {
   readonly network?: ArchilExecNetwork;
   /** More folders of the disk, at /mnt/archil/<name> (ExecOptions.mounts, checked by archil.ts). */
   readonly mounts?: Readonly<Record<string, string>>;
+  /** A mount's own wait for another client's hold, by its name (ExecOptions.mountsQueueMs), in place of queueMs. */
+  readonly queues?: Readonly<Record<string, number>>;
   /** Where Archil's own words go when the exec call fails (provider-error-words.ts): the caller reads serve's. */
   readonly tell: ProviderTell;
 };
@@ -232,7 +234,7 @@ export async function archilExec(disk: ArchilDisk, job: ExecJob): Promise<ExecRe
   const started = Date.now();
   try {
     const request = {
-      mounts: { ...job.mounts, [EXEC_MOUNT]: job.root, [SPILL_MOUNT]: job.spill }, queueMs: job.queueMs, command: execLine(job, mark),
+      mounts: { ...job.mounts, [EXEC_MOUNT]: job.root, [SPILL_MOUNT]: job.spill }, queueMs: job.queueMs, ...(job.queues === undefined ? {} : { queues: job.queues }), command: execLine(job, mark),
       ...(job.image === undefined ? {} : { image: job.image }),
       ...(job.network === undefined ? {} : { network: job.network }),
     };

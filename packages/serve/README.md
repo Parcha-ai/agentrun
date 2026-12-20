@@ -5304,7 +5304,10 @@ names the repository, the branch, the commit and the list, or why there is no ch
 folders on Archil, once the run's checkout is in its folder, the server builds or refreshes a warm copy of the repository's
 objects on the run's disk (`repos/<owner>/<name>.warm`, in no run's folder), bounded by half the checkout's time left, so a
 later run on the same repository fetches only what is new; with runs' folders on this machine there is no copy. The copy is never trusted: a run borrows its packs alone and checks out the commit GitHub just sent, taken into a
-repository of its own.
+repository of its own. An Archil exec holds the folders it mounts, so another run's checkout or copy step can hold the
+copy: a run's checkout waits a few seconds for it at most (5 s, inside the checkout's time) and then checks out with no
+copy, and a copy step waits 2 s and leaves the copy as it is. The token is revoked once the checkout ends, whichever way
+it ends (a stop included).
 
 ### Suggested agents
 

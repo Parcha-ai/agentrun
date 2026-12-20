@@ -180,6 +180,9 @@ export class FakeArchilDisk {
   /** When set, the disk's region has no serverless exec (gcp-us-central1): every exec is recorded and refused, nothing
    *  run, as Archil there answers "Exec is not enabled". */
   noExec = false;
+  /** When set, an exec whose mount another exec holds waits for it, up to that mount's queueMs (its own in `queues`,
+   *  else the request's), as the service queues a mount; unset, it is refused at once. */
+  queueMounts = false;
   /** The paths each running exec holds. */
   #held = new Set();
   /** Each mount's write delegation (delegate): { path }, one per mount. */
@@ -530,7 +533,7 @@ export class FakeArchilDisk {
   }
 
   async exec(request) {
-    this.#record({ op: "exec", mounts: { ...request.mounts }, checkoutPaths: request.checkoutPaths, queueMs: request.queueMs, image: request.image, network: request.network, command: request.command });
+    this.#record({ op: "exec", mounts: { ...request.mounts }, checkoutPaths: request.checkoutPaths, queueMs: request.queueMs, ...(request.queues === undefined ? {} : { queues: { ...request.queues } }), image: request.image, network: request.network, command: request.command });
     if (this.noExec) throw new FakeDiskError(400, "BadRequest", "Exec is not enabled");
     if (request.network !== undefined && this.refuseNetwork !== undefined) {
       const { status, code, message, answered } = this.refuseNetwork;
@@ -539,9 +542,11 @@ export class FakeArchilDisk {
     }
     const mounts = Object.entries(request.mounts ?? {});
     if (mounts.length === 0) throw new FakeDiskError(400, "ValidationError", "an exec mounts at least one folder");
-    for (const [, sub] of mounts) {
+    for (const [name, sub] of mounts) {
       if (typeof sub !== "string" || sub === "") throw new FakeDiskError(400, "ValidationError", "this fake mounts a subdirectory only");
       if (!this.dirs.has(sub)) throw new FakeDiskError(400, "ValidationError", `mount of ${sub}: no such directory`);
+      const until = Date.now() + (this.queueMounts ? (request.queues?.[name] ?? request.queueMs ?? 0) : 0);
+      while (this.#isHeld(sub) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 50));
       if (this.#isHeld(sub)) throw new FakeDiskError(400, "ValidationError", `mount of ${sub}: delegation queue expired`);
     }
     for (const [, sub] of mounts) this.#held.add(sub);

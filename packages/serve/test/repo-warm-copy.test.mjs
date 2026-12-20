@@ -19,7 +19,7 @@ import { deflateSync } from "node:zlib";
 import { test } from "node:test";
 import { git, gitHttp, pullRepo } from "./fixtures/git-http.mjs";
 
-const { repoCheckout, warmCopyOf, CHECKOUT_DIR, WARM_PACKS } = await import("../dist/runner/pr-checkout.js");
+const { repoCheckout, warmCopyOf, checkoutEnv, CHECKOUT_DIR, COPY_SCRIPT, BORROW_WAIT_MS, COPY_WAIT_MS, WARM_PACKS } = await import("../dist/runner/pr-checkout.js");
 const { localWorkspace } = await import("../dist/workspace/local.js");
 const { archilWorkspace } = await import("../dist/workspace/index.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
@@ -65,6 +65,37 @@ function pushUpstream(gh, text) {
 }
 
 const tipOf = (warm) => readFileSync(join(warm, "agentrun-tip"), "utf8").trim();
+
+const TOKEN = `ghs_${"W".repeat(36)}`;
+const AUTHORIZATION = `Basic ${Buffer.from(`x-access-token:${TOKEN}`).toString("base64")}`;
+const MINT = async () => ({ ok: true, token: TOKEN, expires_at: Date.now() + 3600_000 });
+
+/** The copy step's private folders (COPY_SCRIPT's /tmp/agentrun-warm-<claim>) on this machine now. */
+const privateFolders = () => readdirSync("/tmp").filter((name) => name.startsWith("agentrun-warm-"));
+
+/** Processes whose command line names `text`. */
+const procsNaming = (text) => execFileSync("ps", ["-eo", "args="], { encoding: "utf8" }).split("\n").filter((line) => line.includes(text) && !line.includes("ps -eo"));
+
+/** A proxy over `upstream` that holds each request `stall(req, body)` picks unanswered until `release()`. */
+async function stallingProxy(t, upstream, stall) {
+  const { createServer, request } = await import("node:http");
+  const stalled = [];
+  const held = [];
+  const proxy = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      if (stall(req, body)) { stalled.push(req.url); held.push(res); return; }
+      const out = request(`${upstream}${req.url}`, { method: req.method, headers: req.headers }, (back) => { res.writeHead(back.statusCode, back.headers); back.pipe(res); });
+      out.end(body);
+    });
+  });
+  await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const release = () => { for (const res of held.splice(0)) res.destroy(); };
+  t.after(() => new Promise((resolve) => { release(); proxy.closeAllConnections(); proxy.close(resolve); }));
+  return { url: `http://127.0.0.1:${proxy.address().port}`, stalled, release };
+}
 
 test("the first run checks out one commit deep and then builds the copy; a second run borrows it and fetches nothing; after an upstream commit a third fetches only that, and refreshes the copy", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
@@ -412,12 +443,180 @@ test("a stop during the copy step ends every process of it: nothing keeps fetchi
   const stop = new AbortController();
   const watch = setInterval(() => { if (stalled.length > 0) stop.abort(new Error("stopped")); }, 20);
   t.after(() => clearInterval(watch));
-  const made = await repoCheckout({ workspace: localWorkspace(folder), repo: "acme/widgets", input: { content: "x" }, web, branch: "agentrun/r1", warm: () => ({ path: join(dir, "warm") }), signal: stop.signal }).then((value) => ({ value }), (error) => ({ error }));
+  const revoked = [];
+  const before = new Set(privateFolders());
+  const made = await repoCheckout({ workspace: localWorkspace(folder), repo: "acme/widgets", input: { content: "x" }, web, branch: "agentrun/r1", warm: () => ({ path: join(dir, "warm") }), mint: MINT, revoke: async (token) => { revoked.push(token); }, signal: stop.signal }).then((value) => ({ value }), (error) => ({ error }));
   assert.ok(stalled.length > 0, "the copy step reached its fetch");
   assert.ok(made.error, "the stop ends the call");
+  assert.deepEqual(revoked, [TOKEN], "the token is revoked once, at the stop");
   await new Promise((resolve) => setTimeout(resolve, 1500));
   const left = execFileSync("ps", ["-eo", "comm=,args="], { encoding: "utf8" }).split("\n").filter((line) => /^(git|git-remote-http|sh|sleep)\b/.test(line) && line.includes(web));
   assert.deepEqual(left, [], "no process of the copy step is left");
+  assert.deepEqual(privateFolders().filter((name) => !before.has(name)), [], "the copy step's private folder is gone");
+});
+
+test("the token is revoked exactly once on every way out: a stop during the checkout's exec (Mode 1), an exec Archil refuses, a stop during the copy step on Archil (at once, while that exec runs on), and a run that lands", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const upstream = await gitHttp(t, gh, { authorization: AUTHORIZATION });
+  const once = () => {
+    const revoked = [];
+    return { revoked, mint: MINT, revoke: async (token) => { revoked.push(token); } };
+  };
+  // Mode 1, no copy: GitHub never answers the checkout's fetch, and the run is stopped in it.
+  {
+    const proxy = await stallingProxy(t, upstream.url, (req) => req.method === "POST");
+    const folder = join(dir, "runs", "m1");
+    await mkdir(folder, { recursive: true });
+    const stop = new AbortController();
+    const watch = setInterval(() => { if (proxy.stalled.length > 0) stop.abort(new Error("stopped")); }, 20);
+    t.after(() => clearInterval(watch));
+    const { revoked, ...keys } = once();
+    await assert.rejects(repoCheckout({ workspace: localWorkspace(folder), repo: "acme/widgets", input: { content: "x" }, web: proxy.url, branch: "agentrun/m1", ...keys, signal: stop.signal }), /stopped/);
+    assert.deepEqual(revoked, [TOKEN], "a stop during the checkout's exec");
+  }
+  // Mode 2, Archil refuses every exec (no exec in the disk's region): the checkout with the copy, then without it.
+  {
+    const disk = new FakeArchilDisk();
+    disk.noExec = true;
+    const workspace = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/x1/work");
+    const { revoked, ...keys } = once();
+    const made = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: upstream.url, branch: "agentrun/x1", warm: () => warmCopyOf(workspace, "acme/widgets"), ...keys });
+    assert.match(made.note, /could not be checked out/);
+    assert.deepEqual(disk.calls.filter((call) => call.op === "exec").map((call) => call.mounts.warm ?? "-").slice(0, 2), ["repos/acme/widgets.warm", "-"], "tried with the copy, then with none");
+    assert.deepEqual(revoked, [TOKEN], "an exec that throws");
+  }
+  // Mode 2, the run stopped while its copy step's fetch hangs: revoked at the stop, while Archil's exec runs on.
+  {
+    const proxy = await stallingProxy(t, upstream.url, (req, body) => req.method === "POST" && body.includes("command=fetch") && !body.includes("deepen"));
+    const disk = new FakeArchilDisk();
+    const workspace = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/s1/work");
+    const stop = new AbortController();
+    const watch = setInterval(() => { if (proxy.stalled.length > 0) stop.abort(new Error("stopped")); }, 20);
+    t.after(() => clearInterval(watch));
+    const { revoked, ...keys } = once();
+    await assert.rejects(repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: proxy.url, branch: "agentrun/s1", warm: () => warmCopyOf(workspace, "acme/widgets"), timeoutMs: 12_000, ...keys, signal: stop.signal }), /stopped/);
+    assert.deepEqual(revoked, [TOKEN], "a stop during the copy step");
+    assert.ok(procsNaming(proxy.url).length > 0, "the copy step's exec is still running (an Archil exec is not stopped)");
+    proxy.release();
+    const until = Date.now() + 20_000;
+    while (procsNaming(proxy.url).length > 0 && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  // A run that lands, the copy built: once.
+  {
+    const disk = new FakeArchilDisk();
+    const workspace = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/ok/work");
+    const { revoked, ...keys } = once();
+    const made = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: upstream.url, branch: "agentrun/ok", warm: () => warmCopyOf(workspace, "acme/widgets"), ...keys });
+    assert.deepEqual([made.warm, made.copy], ["none", "built"], made.note);
+    assert.deepEqual(revoked, [TOKEN], "a run that lands");
+  }
+});
+
+test("Mode 2: a run whose checkout starts while another run's copy step holds the copy's folder (its fetch stalled) still gets its checkout at once, with no copy; a copy step that finds the folder held is busy in a short wait", { timeout: 180_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const upstream = await gitHttp(t, gh);
+  const proxy = await stallingProxy(t, upstream.url, (req, body) => req.method === "POST" && body.includes("command=fetch") && !body.includes("deepen"));
+  const disk = new FakeArchilDisk();
+  // Archil queues a held mount for queueMs (the workspace's 60 s unless the exec says less) before refusing it.
+  disk.queueMounts = true;
+  const run = (name, web, more = {}) => {
+    const workspace = more.workspace ?? archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${name}/work`);
+    return repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web, branch: `agentrun/${name}`, warm: () => ({ key: "repos/acme/widgets.warm" }), ...more });
+  };
+  // Run A: its checkout lands, then its copy step's fetch hangs for the copy step's whole time (18 s here; 120 s at most).
+  let aDone = false;
+  const a = run("a", proxy.url, { timeoutMs: 40_000 }).finally(() => { aDone = true; });
+  const t0 = Date.now();
+  while (proxy.stalled.length === 0 && Date.now() - t0 < 30_000) await new Promise((resolve) => setTimeout(resolve, 20));
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  // Run B starts 1 s into A's copy step.
+  const at = Date.now();
+  const calls = disk.calls.length;
+  const b = await run("b", upstream.url);
+  const took = Date.now() - at;
+  assert.equal(aDone, false, "A's copy step still holds the copy's folder");
+  assert.deepEqual([b.warm, b.copy], ["none", "busy"], b.note);
+  assert.ok(took < BORROW_WAIT_MS + 5_000, `B's checkout waited ${took} ms`);
+  const bWorkspace = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/b/work");
+  assert.equal(Buffer.from(await bWorkspace.read(`${CHECKOUT_DIR}/.git/HEAD`)).toString(), "ref: refs/heads/agentrun/b\n");
+  assert.equal(Buffer.from(await bWorkspace.read(`${CHECKOUT_DIR}/main.txt`)).toString(), "base 1\n");
+  const bExecs = disk.calls.slice(calls).filter((call) => call.op === "exec").map((call) => [call.mounts.warm ?? "-", call.queues?.warm ?? "-"]);
+  assert.deepEqual(bExecs, [["repos/acme/widgets.warm", BORROW_WAIT_MS], ["-", "-"]], "B tried the copy for BORROW_WAIT_MS, then checked out with none, and ran no copy step");
+  const aMade = await a;
+  assert.deepEqual([aMade.warm, aMade.copy], ["none", "slow"], aMade.note);
+  proxy.release();
+  // Run C borrows the copy (built by a run in between), and its copy step finds the folder held by another client: busy,
+  // in COPY_WAIT_MS, never waiting out the hold.
+  assert.deepEqual([(await run("d", upstream.url)).copy], ["built"]);
+  const holder = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/h/work");
+  let holding;
+  const base = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/c/work");
+  const c = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "exec") {
+        return async (argv, options) => {
+          if (argv[2] === COPY_SCRIPT) {
+            holding = holder.exec(["sleep", "8"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 20_000, mounts: { warm: "repos/acme/widgets.warm" } });
+            const seen = disk.calls.length;
+            while (!disk.calls.slice(seen).some((call) => call.op === "exec")) await new Promise((resolve) => setTimeout(resolve, 20));
+            await new Promise((resolve) => setTimeout(resolve, 300));
+          }
+          return target.exec(argv, options);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const started = Date.now();
+  const from = disk.calls.length;
+  const made = await run("c", upstream.url, { workspace: c });
+  assert.deepEqual([made.warm, made.copy], ["borrowed", "busy"], made.note);
+  assert.ok(Date.now() - started < COPY_WAIT_MS + 5_000, "the copy step did not wait out the hold");
+  const waits = disk.calls.slice(from).filter((call) => call.op === "exec" && call.mounts.warm !== undefined).map((call) => call.queues?.warm ?? "-");
+  assert.deepEqual(waits, [BORROW_WAIT_MS, "-", COPY_WAIT_MS], "C's checkout, the holder, C's copy step");
+  await holding;
+});
+
+test("the copy step enters the copy's real folder once (cd -P) and checks where it landed; a link at objects or objects/pack refuses a refresh: nothing is written through a link", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const web = `file://${gh}`;
+  // A path whose lexical form ends in repos/acme/widgets.warm but whose real one, through a link and "..", does not.
+  const root = join(dir, "data");
+  mkdirSync(join(root, "repos", "acme", "sub"), { recursive: true });
+  mkdirSync(join(root, "repos", "acme", "widgets.warm"));
+  mkdirSync(join(dir, "elsewhere", "a", "b"), { recursive: true });
+  symlinkSync(join(dir, "elsewhere", "a", "b"), join(root, "repos", "acme", "sub", "link"));
+  const dotted = `${root}/repos/acme/sub/link/../../widgets.warm`;
+  const one = await checkout(dir, "r1", { web, warm: dotted });
+  assert.equal(git(one.repo, "rev-parse", "--abbrev-ref", "HEAD"), "agentrun/r1", "the run's checkout lands");
+  assert.equal(one.made.copy, "refused", one.made.note);
+  assert.deepEqual(readdirSync(join(root, "repos", "acme", "widgets.warm")), [], "nothing in the folder the path names lexically");
+  assert.deepEqual(existsSync(join(dir, "elsewhere", "widgets.warm")) ? readdirSync(join(dir, "elsewhere", "widgets.warm")) : [], [], "nothing in the folder it really is");
+  // A copy with real packs, then GitHub one commit ahead: a refresh would add a pack.
+  const good = join(dir, "good", "repos", "acme", "widgets.warm");
+  await checkout(dir, "r2", { web, warm: good });
+  pushUpstream(gh, "after");
+  const packs = readdirSync(join(good, "objects", "pack"));
+  for (const [name, link] of [["objects", "objects"], ["pack", "objects/pack"]]) {
+    const victim = join(dir, `victim-${name}`);
+    const warm = join(dir, `linked-${name}`, "repos", "acme", "widgets.warm");
+    mkdirSync(join(victim, "pack"), { recursive: true });
+    for (const pack of packs) writeFileSync(join(victim, "pack", pack), readFileSync(join(good, "objects", "pack", pack)));
+    mkdirSync(warm, { recursive: true });
+    writeFileSync(join(warm, "agentrun-tip"), readFileSync(join(good, "agentrun-tip")));
+    if (link === "objects") symlinkSync(victim, join(warm, "objects"));
+    else { mkdirSync(join(warm, "objects")); symlinkSync(join(victim, "pack"), join(warm, "objects", "pack")); }
+    const said = execFileSync("sh", ["-c", COPY_SCRIPT, "sh", `${web}/acme/widgets.git`, `${web}/`, warm, "refresh", "20", "repos/acme/widgets.warm", `pin-${name}`], { input: "\n", env: checkoutEnv(), encoding: "utf8" }).trim();
+    assert.equal(said, "copy refused", `a link at ${link}`);
+    assert.deepEqual(readdirSync(join(victim, "pack")).sort(), [...packs].sort(), `nothing written through the link at ${link}`);
+  }
 });
 
 test("past WARM_PACKS packs the copy is not borrowed and is made again from a full fetch, never repacked in place", { timeout: 120_000 }, async (t) => {

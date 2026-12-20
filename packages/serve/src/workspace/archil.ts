@@ -304,15 +304,15 @@ class ArchilWorkspace implements Workspace {
   /** `call`, again while another client holds the path checked out (409), for up to queueMs; a hold that outlasts it
    *  fails FolderHeld. A 409 because a file is on the way to `rel` is no hold, and neither is one for a put (`put`) to a
    *  link an exec made at `rel`: each is thrown at once. A delete of a link is allowed, so its 409 is a hold. */
-  async #settle<T>(rel: string, call: () => Promise<T>, put = false): Promise<T> {
-    const deadline = Date.now() + this.#queueMs;
+  async #settle<T>(rel: string, call: () => Promise<T>, put = false, wait = this.#queueMs): Promise<T> {
+    const deadline = Date.now() + wait;
     for (let first = true; ; first = false) {
       try {
         return await call();
       } catch (error) {
         if (statusOf(error) !== 409) throw error;
         if (first && ((await this.#fileOnTheWay(rel).catch(() => undefined)) !== undefined || (put && (await this.#isLink(rel))))) throw error;
-        if (Date.now() >= deadline) throw new FolderHeld(this.#queueMs, error);
+        if (Date.now() >= deadline) throw new FolderHeld(wait, error);
         await pause(200);
       }
     }
@@ -341,8 +341,8 @@ class ArchilWorkspace implements Workspace {
    *  from inside the exec queue, so not after it). Archil may make no folder above a put (staging's answered 404 for an
    *  expert run's `.agents/skills/` on a fresh run folder), so on a 404 each folder above `key` that is not there is
    *  made, from the highest down, and `put` is made once more. A folder already there is left as it is. */
-  async #put<T>(key: string, put: () => Promise<T>, inExec = false): Promise<T> {
-    const call = <U>(rel: string, fn: () => Promise<U>): Promise<U> => (inExec ? this.#settle(rel, fn, true) : this.#write(rel, fn, true));
+  async #put<T>(key: string, put: () => Promise<T>, inExec = false, wait?: number): Promise<T> {
+    const call = <U>(rel: string, fn: () => Promise<U>): Promise<U> => (inExec ? this.#settle(rel, fn, true, wait) : this.#write(rel, fn, true));
     try {
       return await call(this.#relOf(key), put);
     } catch (error) {
@@ -900,9 +900,11 @@ class ArchilWorkspace implements Workspace {
         if (options.mounts !== undefined) {
           const mounts = extraMounts(options.mounts);
           // A folder an exec mounts has to be there: one the server keeps beside the run's (a warm repository copy,
-          // pr-checkout.ts) is made at its first use, as the root and its spill folder are.
-          for (const folder of Object.values(mounts)) await this.#makeFolder(folder);
-          job = { ...job, mounts };
+          // pr-checkout.ts) is made at its first use, as the root and its spill folder are. One already there is only
+          // read (a read waits on no hold), and one being made waits no longer than the exec's own mounts do.
+          const wait = options.mountsQueueMs ?? this.#queueMs;
+          for (const folder of Object.values(mounts)) if (!(await this.#folderThere(folder).catch(() => false))) await this.#makeFolder(folder, wait);
+          job = { ...job, mounts, ...(options.mountsQueueMs === undefined ? {} : { queues: Object.fromEntries(Object.keys(mounts).map((name) => [name, wait])) }) };
         }
         const deny = options.network === "deny";
         let read: ExecResult | undefined;
@@ -954,8 +956,8 @@ class ArchilWorkspace implements Workspace {
   }
 
   /** `folder`, a key from the disk's root, made on the disk (its marker put) when it is not there yet. */
-  async #makeFolder(folder: string): Promise<void> {
-    await this.#put(`${folder}/`, () => this.#disk.putObject(`${folder}/`, new Uint8Array(0)), true).catch((error: unknown) => { throw this.#failed(error, "", "mkdir"); });
+  async #makeFolder(folder: string, wait?: number): Promise<void> {
+    await this.#put(`${folder}/`, () => this.#disk.putObject(`${folder}/`, new Uint8Array(0)), true, wait).catch((error: unknown) => { throw this.#failed(error, "", "mkdir"); });
   }
 
   /** One exec's spill files deleted, failed deletes tried once more. Whatever still stays is reported (onCleanupFailed)
