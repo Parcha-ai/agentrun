@@ -133,7 +133,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     const asked = new Map<unknown, string>();
     // Never throws: a message its redactor fails on is dropped, never sent as it is. One the redactor cut so it is no
     // longer JSON (a held value withheld with what was around it) is never sent broken: an answer goes as a fixed error
-    // under its id, so the client waits on nothing; a notification or a request of the session's is dropped.
+    // under its id, so the client waits on nothing; a notification goes in its own shape with its words withheld
+    // (withheldShape), so an item's or a turn's end still reaches the client with its status; a request of the
+    // session's, or a notification whose shape would carry a held value, is dropped.
     const toClient = (message: RpcMessage) => {
       if (ws.readyState !== WebSocket.OPEN) return;
       let text: string;
@@ -143,8 +145,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       } catch (error) {
         opts.log?.(`codex-run-front: a message to a client was dropped: ${error instanceof Error ? error.name : "failure"}`);
         const answer = message.method === undefined && (typeof message.id === "string" || typeof message.id === "number");
-        if (!answer) return;
-        text = JSON.stringify({ id: message.id, error: { code: -32603, message: WITHHELD_ANSWER } });
+        const shaped = !answer && message.id === undefined ? withheldShape(message, opts.redact) : undefined;
+        if (!answer && !shaped) return;
+        text = shaped ?? JSON.stringify({ id: message.id, error: { code: -32603, message: WITHHELD_ANSWER } });
       }
       ws.send(text);
       if (backedUp(ws)) drop(ws, `that left over ${sendMax} bytes unread`);
@@ -255,6 +258,29 @@ function handedServer(fd: number): Promise<Server> {
     handedServers.set(fd, made);
   }
   return made;
+}
+
+/** The fields a notification keeps in its withheld shape: what names and places it, never words of the run's. */
+const SHAPE_KEPT = new Set(["id", "itemId", "threadId", "turnId", "type", "kind", "status"]);
+
+/** A notification the redactor withheld whole, as its own JSON shape with every string of its params "[redacted]" but its
+ *  ids, type or kind and status (SHAPE_KEPT), so a client still hears an item's or a turn's end. Undefined (it is dropped)
+ *  when what the shape keeps would carry a held value: its method, the kept strings, every key and every number, joined
+ *  and redacted as one text, so a value split across two of them is found too. */
+export function withheldShape(message: RpcMessage, redact: (text: string) => string): string | undefined {
+  const kept: string[] = [String(message.method)];
+  const blanked = (value: unknown, key?: string): unknown => {
+    if (typeof value === "string") return key !== undefined && SHAPE_KEPT.has(key) ? (kept.push(value), value) : "[redacted]";
+    if (typeof value === "number") return kept.push(String(value)), value;
+    if (Array.isArray(value)) return value.map((one) => blanked(one));
+    if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([name, one]) => (kept.push(name), [name, blanked(one, name)])));
+    return value;
+  };
+  const shape = { method: message.method, params: blanked(message.params) };
+  const said = kept.join("\n");
+  if (redact(said) !== said) return undefined;
+  const text = JSON.stringify(shape);
+  return redact(text) === text ? text : undefined;
 }
 
 /** Requests the front answers itself, never asking the session: what they would return is the session's own (its account,

@@ -64,7 +64,7 @@ const checkoutStarts = (computer) => computer.calls.filter(([method, params]) =>
 
 for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch]]) {
   for (const kind of Object.keys(KINDS)) {
-    test(`${name}, Mode 2 on ${GCP}, a sandbox that mounts the run's folder, checkout ${kind}: the checkout is made in the computer after its mount, through its own exec, never asked of the disk's exec; the run is told it is there; the release removes it`, { timeout: 120_000 }, async (t) => {
+    test(`${name}, Mode 2 on ${GCP}, a sandbox that mounts the run's folder, checkout ${kind}: the checkout is made in the computer after its mount, through its own exec, never asked of the disk's exec; the run is told it is there; the release removes a pull request's and keeps a repository's`, { timeout: 120_000 }, async (t) => {
       const gh = join(await scratch(t), "gh");
       const { at, launch, note } = KINDS[kind](pullRepo(gh, "acme/widgets"));
       const disk = new FakeArchilDisk();
@@ -83,7 +83,8 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
       assert.equal(started.stdin, true, "its stdin open for the header (empty here: no App, an anonymous fetch)");
       assert.deepEqual(disk.refusedByDelegation, [], "nothing written over the disk's file API while the mount holds it");
       await spec.release();
-      assert.ok(!(await readdir(run.scratch)).includes(CHECKOUT_DIR), "the release removed the checkout, through the computer");
+      // A pull request's checkout goes with the claim; a repository's is the run's work and stays (repoCheckout).
+      assert.equal((await readdir(run.scratch)).includes(CHECKOUT_DIR), kind === "repository", kind === "repository" ? "the release kept the repository" : "the release removed the checkout, through the computer");
     });
   }
 

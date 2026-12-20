@@ -123,7 +123,7 @@ const until = async (check, what, ms = 5_000) => {
   assert.fail(`timed out: ${what}`);
 };
 
-test("a frame the redactor withholds whole is never sent broken: an answer becomes a fixed error under its id, a notification is dropped", async (t) => {
+test("a frame the redactor withholds whole is never sent broken: an answer becomes a fixed error under its id, a notification goes in its own shape, its words withheld", async (t) => {
   const { redact, held } = redactorOf([S1]);
   const split = `${S1.slice(0, 10)} ${S1.slice(10)}`;
   assert.equal(redact(JSON.stringify({ id: 1, result: { text: split } })), "[redacted]", "withheld whole: no longer JSON");
@@ -157,7 +157,37 @@ test("a frame the redactor withholds whole is never sent broken: an answer becom
     }
   };
   for (const frame of raw) assert.ok(json(frame), `a frame that is no JSON reached the client: ${frame}`);
-  assert.deepEqual(raw.map((frame) => JSON.parse(frame)), [{ id: 4, error: { code: -32603, message: WITHHELD_ANSWER } }], "the answer's id answered, the notification dropped, nothing broken");
+  assert.deepEqual(raw.map((frame) => JSON.parse(frame)), [{ method: "item/completed", params: { item: { id: "i9", type: "agentMessage", text: "[redacted]" } } }, { id: 4, error: { code: -32603, message: WITHHELD_ANSWER } }], "the notification in its shape, the answer's id answered, nothing broken");
+});
+
+test("an item's and a turn's end withheld whole still reach a client that joined mid-item, as JSON with their status; one whose key holds a held value, or whose kept fields hold one split between them, is dropped", async (t) => {
+  const { redact, held } = redactorOf([S1]);
+  const split = `${S1.slice(0, 10)} ${S1.slice(10)}`;
+  const clients = [];
+  const front = await startRunFront({ session: { attach: (client) => (clients.push(client), { receive: () => {}, close: () => {} }) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact, held });
+  t.after(() => front.close());
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+  t.after(() => ws.terminate());
+  const raw = [];
+  ws.on("message", (data) => raw.push(String(data)));
+  await new Promise((resolve, reject) => ws.once("open", resolve).once("error", reject));
+  await until(() => clients.length === 1, "joined");
+  // Joined mid-item: no item/started seen, so the item's end is its first word of it.
+  clients[0].send(delta(`x ${split}`, "i1"));
+  clients[0].send({ method: "item/completed", params: { threadId: "th", turnId: "tu", item: { id: "i1", type: "agentMessage", status: "completed", text: `said ${split}` } } });
+  clients[0].send({ method: "turn/completed", params: { threadId: "th", turn: { id: "tu", status: "interrupted", error: { message: `failed on ${split}` } } } });
+  // A held value as a key, and one split between two kept fields: their shapes would carry it.
+  clients[0].send({ method: "item/updated", params: { threadId: "th", item: { id: "i2", [S1]: `x ${split}` } } });
+  clients[0].send({ method: "item/completed", params: { threadId: S1.slice(0, 10), turnId: S1.slice(10), item: { id: "i3", type: "agentMessage", text: split } } });
+  clients[0].send({ method: "turn/started", params: { threadId: "th", turn: { id: "tu2", status: "inProgress" } } });
+  await until(() => raw.some((frame) => frame.includes("tu2")), "the marker");
+  const frames = raw.map((frame) => JSON.parse(frame));
+  assert.deepEqual(frames.slice(0, 2), [
+    { method: "item/completed", params: { threadId: "th", turnId: "tu", item: { id: "i1", type: "agentMessage", status: "completed", text: "[redacted]" } } },
+    { method: "turn/completed", params: { threadId: "th", turn: { id: "tu", status: "interrupted", error: { message: "[redacted]" } } } },
+  ]);
+  assert.equal(frames.length, 3, `the key and the split shapes dropped: ${JSON.stringify(frames)}`);
+  for (const piece of [S1, S1.slice(0, 10), S1.slice(10)]) assert.ok(!raw.join("").includes(piece), `${piece} reached the client`);
 });
 
 test("two clients from an item's start: each is sent exactly its own text redacted, from a buffer of its own", async (t) => {

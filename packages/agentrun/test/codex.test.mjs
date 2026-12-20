@@ -614,7 +614,7 @@ test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes
   const definition = { id: "Widget.js-3", name: "acme/Widget.js", instructions: "You work on the GitHub repository acme/Widget.js, checked out in /workspace/repo.", harness: "codex", computer: { kind: "sandbox", provider: "daytona", needs: ["rg"] }, model: "openai/gpt-6.1-sol", repo: "acme/Widget.js", checkout: "repository" };
   assert.deepEqual(seen.agents, [{ definition: { ...definition, id: "Widget.js-2" } }, { definition }], "the default codex agent's computer and model, which the run needs");
   assert.match(out.err, /agentrun codex: made agent Widget\.js-3 for acme\/Widget\.js\n/);
-  assert.deepEqual(seen.runs, [{ agent: "Widget.js-3", body: { input: { content: "" } } }]);
+  assert.deepEqual(seen.runs, [{ agent: "Widget.js-3", body: { input: { content: "" }, repo: "acme/Widget.js" } }]);
 
   // With no default codex agent to take them from: an E2B sandbox, and the server's model.
   const { dir: dir2, env: env2 } = scratch("codex-make-bare");
@@ -626,6 +626,16 @@ test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes
   assert.deepEqual(bare.seen.agents, [{ definition: { id: "gadget", name: "acme/gadget", instructions: "You work on the GitHub repository acme/gadget, checked out in /workspace/repo.", harness: "codex", computer: { kind: "sandbox", provider: "e2b" }, repo: "acme/gadget", checkout: "repository" } }]);
 });
 
+test("in a GitHub checkout, a task that names another repository still starts the run on the checkout's: the start names it", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-task-other-repo");
+  const cwd = checkout(dir, "https://github.com/acme/widget", base0);
+  const { seen, base } = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", harness: "codex", computer: { kind: "sandbox" }, repo: "acme/widget", checkout: "repository" } }] });
+  const { codex, env } = codexIn(dir, base0);
+  const out = await cli(env, ["codex", "--base-url", base, "--codex", codex, "--task", "Port the fix from https://github.com/acme/other to here."], { cwd });
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(seen.runs, [{ agent: "widget", body: { input: { content: "Port the fix from https://github.com/acme/other to here." }, repo: "acme/widget" } }]);
+});
+
 test("each start is a new run: two starts of the same agent make two runs, neither with a pane, each attached through its own run's route", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-two");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
@@ -635,7 +645,7 @@ test("each start is a new run: two starts of the same agent make two runs, neith
   assert.equal(one.code, 0, one.err);
   const two = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd });
   assert.equal(two.code, 0, two.err);
-  assert.deepEqual(seen.runs, [{ agent: "widget", body: { input: { content: "" } } }, { agent: "widget", body: { input: { content: "" } } }], "two creates, no pane, no pane name");
+  assert.deepEqual(seen.runs, [{ agent: "widget", body: { input: { content: "" }, repo: "acme/widget" } }, { agent: "widget", body: { input: { content: "" }, repo: "acme/widget" } }], "two creates, no pane, no pane name, the checkout's repository named");
   assert.deepEqual([...new Set(seen.attaches)], ["/v2/runs/run-7/attach/codex", "/v2/runs/run-8/attach/codex"], "the check that its session is up and the TUI, each start on its own run");
   assert.match(one.err, /agentrun codex: run run-7\n/);
   assert.match(two.err, /agentrun codex: run run-8\n/);

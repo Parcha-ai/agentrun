@@ -38,7 +38,9 @@
 // found in /usr/bin and /bin first (checkoutEnv).
 //
 // What the run is told: one line in its system prompt, the checkout's facts, or why there is none and that the GitHub
-// tools can read the change instead. The checkout is removed when the claim lets go (spec-holds.ts), and made again by
+// tools can read the change instead. A repository's checkout (`checkout: repository`) is the run's work and stays in its
+// folder from claim to claim, edits and local commits with it (repoCheckout). A pull request's is removed when the claim
+// lets go (spec-holds.ts), and made again by
 // the next claim of the same run where that claim may make one: on a region with no exec, a claim that takes back a
 // kept sandbox gets none, and a repo/ an earlier claim's removal left there is named as not its checkout.
 import { randomUUID } from "node:crypto";
@@ -519,6 +521,12 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   if (!named || !owner || !name || extra !== undefined || !REPO_OWNER.test(owner) || !REPO_NAME_PART.test(name) || name === "." || name === "..") return noCheckout("No checkout was made: this run names no GitHub repository (https://github.com/<owner>/<repo> in its first message), so there is no repo/ folder.");
   const repo = `${owner}/${name}`;
   const web = (options.web ?? GITHUB_WEB).replace(/\/+$/, "");
+  // A repository's checkout is the run's work, not the claim's: one an earlier claim of this run made is in the run's own
+  // folder (its agent's, in its workspace) as that claim left it, edits and local commits with it, and is kept: nothing
+  // is fetched over it, and no token is minted.
+  const earlier = await kept(workspace);
+  if (earlier === undefined) return noCheckout(`No checkout was made: the run's folder could not be read to find the one an earlier claim of this run left in ${CHECKOUT_DIR}/, so nothing was fetched over it. Try again later.`);
+  if (earlier) return { note: `The repository ${repo} is in ${CHECKOUT_DIR}/ as an earlier claim of this run checked it out and left it, with its edits and local commits: the server fetched nothing over it. No credential is kept in it.`, end: async () => {} };
 
   let token: string | undefined;
   let anonymous = "";
@@ -571,7 +579,14 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   const at = /^[0-9a-f]{40}$/.test(sha) ? sha : "its head";
   const named_ = /^[A-Za-z0-9._\/-]{1,255}$/.test(branch) ? ` ${branch}` : "";
   const files = /^\d{1,9}$/.test(count) ? `Its ${count} ${count === "1" ? "file is" : "files are"} listed in ${CHECKOUT_DIR}/.git/${FILE_LIST}, one path a line. ` : "";
-  return { note: `The repository ${repo} is checked out in ${CHECKOUT_DIR}/ at the head of its default branch${named_}, commit ${at} (ref repo/head), by the server before this run began. ${files}It is a shallow clone (that one commit, no history), and no credential is kept in it.`, end: removal };
+  // Kept at the claim's end (no removal): the run's next claim finds it as this one leaves it (kept above).
+  return { note: `The repository ${repo} is checked out in ${CHECKOUT_DIR}/ at the head of its default branch${named_}, commit ${at} (ref repo/head), by the server before this run began. ${files}It is a shallow clone (that one commit, no history), and no credential is kept in it. It stays in the run's folder from one claim of the run to the next, with your edits.`, end: async () => {} };
+}
+
+/** Whether the run's folder holds a checkout a claim of the server's made (its owner file in .git), read through the
+ *  folder's Workspace; undefined when the folder could not be read (unavailable, timed out): nothing is fetched over it. */
+async function kept(workspace: Workspace): Promise<boolean | undefined> {
+  return workspace.read(`${CHECKOUT_DIR}/.git/${OWNER_FILE}`).then(() => true, (error: unknown) => (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT" ? false : undefined));
 }
 
 const REPO_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;

@@ -26,7 +26,7 @@ async function runFolder(dir) {
   return { folder, workspace: localWorkspace(folder) };
 }
 
-test("the checkout lands in repo/ at the head of the default branch the run's words name, one commit deep, detached; the run is told the branch and the commit; the end removes it", { timeout: 120_000 }, async (t) => {
+test("the checkout lands in repo/ at the head of the default branch the run's words name, one commit deep, detached; the run is told the branch and the commit; the end keeps it for the run's next claim", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   // main is the default branch: its head is the pull fixture's base, and a feature branch beside it is not fetched.
@@ -40,10 +40,10 @@ test("the checkout lands in repo/ at the head of the default branch the run's wo
   assert.equal(git(repo, "rev-list", "--count", "HEAD"), "1", "one commit deep");
   assert.throws(() => git(repo, "cat-file", "-e", head), "the feature branch's head was never fetched");
   assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "base 1\n");
-  assert.equal(made.note, `The repository acme/widgets is checked out in repo/ at the head of its default branch main, commit ${base} (ref repo/head), by the server before this run began. Its 1 file is listed in repo/.git/agentrun-files, one path a line. It is a shallow clone (that one commit, no history), and no credential is kept in it.`);
+  assert.equal(made.note, `The repository acme/widgets is checked out in repo/ at the head of its default branch main, commit ${base} (ref repo/head), by the server before this run began. Its 1 file is listed in repo/.git/agentrun-files, one path a line. It is a shallow clone (that one commit, no history), and no credential is kept in it. It stays in the run's folder from one claim of the run to the next, with your edits.`);
   assert.equal(await readFile(join(repo, ".git", "agentrun-files"), "utf8"), "main.txt\n", "the file list, for an agent with read and no shell");
   await made.end();
-  assert.deepEqual(await readdir(folder), [], "the end removed the checkout");
+  assert.deepEqual(await readdir(folder), [CHECKOUT_DIR], "the end keeps the checkout: it is the run's work");
 });
 
 test("the start's repo comes before the words; a run that names no repository, or a name GitHub would never give, gets a note and no checkout", { timeout: 60_000 }, async (t) => {
@@ -55,6 +55,7 @@ test("the start's repo comes before the words; a run that names no repository, o
   const named = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "Look at https://github.com/acme/other too." }, web: `file://${gh}` });
   assert.equal(git(join(folder, CHECKOUT_DIR), "rev-parse", "HEAD"), base, "the start's repo, not the URL in the words");
   await named.end();
+  await rm(join(folder, CHECKOUT_DIR), { recursive: true, force: true });
   const none = await repoCheckout({ workspace, input: { content: "Scan my app." }, web: `file://${gh}` });
   assert.match(none.note, /^No checkout was made: this run names no GitHub repository/);
   assert.deepEqual(await readdir(folder), []);
@@ -86,7 +87,8 @@ test("with the GitHub App, the fetch carries a token minted for the one reposito
   const config = await readFile(join(folder, CHECKOUT_DIR, ".git", "config"), "utf8");
   assert.ok(!/extraheader|x-access-token|credential/i.test(config), config);
   await made.end();
-  assert.deepEqual(await readdir(folder), []);
+  assert.deepEqual(await readdir(folder), [CHECKOUT_DIR], "kept for the run's next claim");
+  await rm(join(folder, CHECKOUT_DIR), { recursive: true, force: true });
 
   // Not installed there: anonymous, which a private repository refuses, and the run is told why.
   const refused = await repoCheckout({ workspace, input: { content: "Scan https://github.com/acme/private." }, mint: async () => ({ ok: false, reason: "not_installed", message: "x" }), web: server.url });
@@ -107,4 +109,46 @@ test("an agent's definition and a template's manifest take checkout repository, 
   const p = readPackage(dir);
   assert.equal(packageView(p).checkout, "repository");
   assert.equal(compiled(p, { owner: "acme", repo: "widgets" }, { mcp: [], defaultTools: [], grants: [] }).agent.definition.checkout, "repository");
+});
+
+test("a repository's checkout outlives its claim: edits and a local commit survive the claim's release through the real removal path, the next claim keeps them and fetches nothing, and no token is kept in the clone", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const { base } = pullRepo(gh, "acme/private");
+  const token = `ghs_${"K".repeat(36)}`;
+  const authorization = `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
+  const server = await gitHttp(t, gh, { authorization });
+  const mints = [];
+  const mint = async (target) => (mints.push(target), { ok: true, token, expires_at: Date.now() + 3600_000 });
+  const { folder, workspace } = await runFolder(dir);
+  // The first claim: its checkout, its removal held as the spec holds it (spec-holds.ts SpecHolds), released for real.
+  const { SpecHolds } = await import("../dist/runner/spec-holds.js");
+  const holds = new SpecHolds();
+  const first = await repoCheckout({ workspace, repo: "acme/private", input: { content: "x" }, mint, revoke: async () => {}, held: (part) => holds.hold({ checkout: part }), web: server.url });
+  holds.hold({ checkout: first });
+  const repo = join(folder, CHECKOUT_DIR);
+  assert.equal(git(repo, "rev-parse", "HEAD"), base, first.note);
+  for (const file of ["config", "FETCH_HEAD"]) {
+    const text = await readFile(join(repo, ".git", file), "utf8").catch(() => "");
+    assert.ok(!text.includes(token) && !/extraheader|x-access-token/i.test(text), `.git/${file} holds no token: ${text}`);
+  }
+  assert.doesNotMatch(git(repo, "remote", "-v"), new RegExp(token), "the remote's URL holds no token");
+  // The agent's work: an edit, and a local commit.
+  writeFileSync(join(repo, "main.txt"), "edited\n");
+  writeFileSync(join(repo, "notes.txt"), "mine\n");
+  git(repo, "add", "notes.txt");
+  git(repo, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "-q", "-m", "local work");
+  const local = git(repo, "rev-parse", "HEAD");
+  await holds.endCheckout();
+  await holds.release();
+  assert.equal(await readFile(join(repo, "main.txt"), "utf8").catch(() => "(gone)"), "edited\n", "the edit survived the release");
+  assert.equal(git(repo, "rev-parse", "HEAD"), local, "the local commit survived the release");
+  // The next claim of the same run: it finds the checkout as it was left, and fetches nothing over it.
+  const next = await repoCheckout({ workspace, repo: "acme/private", input: { content: "x" }, mint, web: server.url });
+  assert.match(next.note, /as an earlier claim of this run checked it out and left it, with its edits and local commits/);
+  assert.equal(mints.length, 1, "no token minted for the next claim");
+  assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "edited\n");
+  assert.equal(git(repo, "rev-parse", "HEAD"), local);
+  await next.end();
+  assert.equal(git(repo, "rev-parse", "HEAD"), local, "and kept past that claim too");
 });

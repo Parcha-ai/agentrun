@@ -393,7 +393,8 @@ export const CODEX = {
       if (!repoChecked) await checkCodexAgent({ cli, target, io, say: "agentrun codex", agent, missing });
       // A regular run, a new one at each start: its input the task, else none (its first turn the TUI's first message, which
       // the run waits for). A run with a task may answer and end before the TUI attaches: said below, never an error.
-      const body = { input: { content: values.task ?? "" }, ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
+      // The repo's agent's run names the checkout's repository (launch.repo): a GitHub URL in the task never picks another.
+      const body = { input: { content: values.task ?? "" }, ...(repoChecked ? { repo } : {}), ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       const started = await startPane({ cli, target, io, say: "agentrun codex", agent, body, missing });
       runId = started.runId;
       io.stderr.write(`agentrun codex: run ${runId}\n`);
