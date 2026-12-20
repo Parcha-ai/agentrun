@@ -1963,19 +1963,24 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         pauseFor = async (refusal) => {
           if (pendingPause?.forGood) return;
           pendingPause = refusal;
-          await keepPending(refusal);
+          // A stop for good that the journal refuses to keep fails the caller: answered as if kept, a later claim could
+          // reuse that answer past a stop it never finds. One the sealed journal can't take (the claim lost) stays
+          // this claim's own, as before.
+          if (!(await keepPending(refusal)) && refusal.forGood) throw new Error("The run's stop could not be kept in its journal, so the step it refused fails here.");
         };
         /** The pending pause kept on the root (KINDS.pausePending): a refusal, or null once it is dropped for good (the call
          *  would now fit, or the turn ended on a question), which pendingPauseOf reads as none. */
-        async function keepPending(refusal: Refusal | null): Promise<void> {
-          if (!harness || !gate || gate.sealed) return;
+        async function keepPending(refusal: Refusal | null): Promise<boolean> {
+          if (!harness || !gate || gate.sealed) return true;
           const on = harness;
           try {
             const conversation = root ?? (await on.root(context));
             await on.commit(async (tx) => void (await tx.appendEntry(conversation.id, { kind: KINDS.pausePending, data: refusal as unknown as JsonValue })), context);
+            return true;
           } catch {
             // Not kept (the journal sealed: the claim lost or the run parking): a refusal still parks this claim's own
             // request; a drop leaves the next claim to judge the old refusal again when it lands (landing).
+            return false;
           }
         }
         async function pauseAt(answer: Refusal): Promise<void> {

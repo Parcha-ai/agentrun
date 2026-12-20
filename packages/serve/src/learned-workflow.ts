@@ -756,8 +756,9 @@ async function learnedJudge(run: LearnedWorkflowRun, decisions: NonNullable<Lear
   const capped = decisionJudge<Judge>(inner, {
     getCap: () => decisions.book,
     providers: decisions.providers as never,
-    park: (refusal) => {
-      void decisions.pause?.({ refuse: refusal.message, forGood: refusal.forGood, code: "spend_cap_reached", ...(refusal.figures ? { figures: refusal.figures as never } : {}) });
+    // Awaited, so a stop the run can't keep (its journal refused the write) fails the call rather than answer as if kept.
+    park: async (refusal) => {
+      await decisions.pause?.({ refuse: refusal.message, forGood: refusal.forGood, code: "spend_cap_reached", ...(refusal.figures ? { figures: refusal.figures as never } : {}) });
     },
     ...(decisions.turnBound ? { turnBound: { workflow } } : {}),
   });

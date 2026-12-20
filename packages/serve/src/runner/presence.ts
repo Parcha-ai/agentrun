@@ -304,8 +304,10 @@ export function knowsRunToolDenies(version: string | null, server: string = RUNN
  *  EXPECT_MODE_FLOOR's rule, the floor is set past the newest release tag when that change was written
  *  (v0.1.0-beta.1033), with room for the releases tagged before it lands. If a release at or past this floor is tagged
  *  without it, the floor moves past that release. A later change to what a runner holds a turn to moves the floor to
- *  the release that carries it. */
-export const TURN_BUDGET_FLOOR = "0.1.0-beta.1040";
+ *  the release that carries it: a decision on a model with no price, refused where it would spend
+ *  (runner/workflow-spec.ts decisionJudging), moved it two past the newest release tag when that change was written
+ *  (v0.1.0-beta.1093). */
+export const TURN_BUDGET_FLOOR = "0.1.0-beta.1095";
 
 /** Whether a runner whose row says `version` holds a run to its turn budget (TURN_BUDGET_FLOOR), by knowsLearn's rule. */
 export function knowsTurnBudget(version: string | null, server: string = RUNNER_VERSION): boolean {

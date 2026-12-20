@@ -1274,7 +1274,7 @@ function decisionWorkflowCap(getCap: () => RunDecisions | undefined, providers: 
  *     price ends the admitted request failed, unsent, in the driver's commit (asked again by the next claim), and then parks
  *     the run, or fails it, through the loop's hook, as a model node's refusal does. A price the catalog still could not
  *     read fails the decision node as an unsent connection error, never the cap's stop. */
-function decisionJudging(deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void; pause?: Pick<RunPause, "due" | "atStep">; turnBound?: TurnBoundDecisions }) {
+function decisionJudging(deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void | Promise<void>; pause?: Pick<RunPause, "due" | "atStep">; turnBound?: TurnBoundDecisions }) {
   /** Each request `before` priced, by the params object the driver hands on to `admitted`; and the cap's refusal of one. */
   const priced = new WeakMap<object, DecisionCapRequest>();
   const refused = new WeakMap<object, CapRefused>();
@@ -1302,7 +1302,8 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
           // parks, so the next claim asks it again rather than finding it asked and never answered. A commit the store
           // refused is thrown, never a park: parked with the request still asked, the next claim would refuse to ask it.
           await driver?.flush();
-          deps.park({ message: refusal.message, forGood: refusal.forGood, ...(refusal.figures ? { figures: refusal.figures } : {}) });
+          // Awaited: a stop for good that can't be kept fails the call here, never left answering as if the run stopped.
+          await deps.park({ message: refusal.message, forGood: refusal.forGood, ...(refusal.figures ? { figures: refusal.figures } : {}) });
           throw refusal;
         } finally {
           priced.delete(params);
@@ -1365,7 +1366,7 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
  *  the hook, one for no price fails it, and a price the catalog could not read fails the decision node unsent.
  *  learned-workflow.ts wraps a learned workflow's decisions in it (LS-07), over the agent run's ledger.decisions: a
  *  learned_workflow call is never run again. */
-export function decisionJudge<F>(inner: F, deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void; pause?: Pick<RunPause, "due" | "atStep">; turnBound?: TurnBoundDecisions }): F {
+export function decisionJudge<F>(inner: F, deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void | Promise<void>; pause?: Pick<RunPause, "due" | "atStep">; turnBound?: TurnBoundDecisions }): F {
   const judging = decisionJudging(deps);
   return judging.before(judging.admitted(inner));
 }
