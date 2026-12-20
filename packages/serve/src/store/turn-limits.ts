@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { channel, turnRate } from "../turn-rates.js";
 // All reads use the caller's transaction and run lock. Recheck these limits
 // when consuming a decision. A stop can arrive without a new usage revision.
-import { absorbedProviders } from "../absorbed.js";
+import { absorbedProviders, ownMcpChargers, platformAbsorbed } from "../absorbed.js";
 import { ratedTurn, TURN_GUARD_MICROS } from "../turn-budget.js";
 import { runLimitsOf } from "../run-limits.js";
 import { hasActiveBalanceStop } from "./balance-stop.js";
@@ -50,13 +50,29 @@ export async function readTurnLimits(tx: Tx, runId: string) {
 }
 
 /** The runner receives only the amounts, never a scope or a reusable permission. */
+/** The providers run `runId`'s claim budget leaves out (platformAbsorbed): the server's absorbed ones, less every name its
+ *  own MCP servers can book under, read in the caller's transaction: each saved server, each its revision grants or pins,
+ *  and each its pane pinned at its start. */
+async function absorbedFor(tx: Tx, runId: string): Promise<ReadonlySet<string>> {
+  if (absorbedProviders(process.env).size === 0) return new Set();
+  const saved = await tx.all<{ name: string }>("SELECT name FROM mcp_servers");
+  const row = await tx.get<{ body: string; mcp_pin: string | null; launch: string | null }>(
+    `SELECT v.body, v.mcp_pin, l.body AS launch FROM runs r JOIN revisions v ON v.id = r.revision_id
+       LEFT JOIN run_launch l ON l.run_id = r.id WHERE r.id = ?`, runId);
+  if (!row) throw new UsageCutUnavailable(runId);
+  const parse = (text: string | null) => (text === null ? undefined : JSON.parse(text));
+  const own = ownMcpChargers(saved.map((one) => one.name), parse(row.body)?.tools, parse(row.mcp_pin), parse(row.launch)?.pane_mcp_pin);
+  return platformAbsorbed(process.env, own);
+}
+
 export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoch">, now: () => number) {
   await tx.dialect.lockRow(tx, "runs", "id", claim.runId, "update");
   const journal: UsageCutLine[] = [];
   // A provider this server pays itself (AGENTRUN_ABSORBED_PROVIDERS) is not the run's to cap: its sampled spend leaves
-  // the runner's room alone, as its booked spend does (the kernel's runCap `absorbs`). The cut, the live usage feed and
-  // the public turn limits (readTurnLimits) still count it.
-  const { head, cut, stopped, rated, limits } = await current(tx, claim.runId, journal, absorbedProviders(process.env));
+  // the runner's room alone, as its booked spend does (the kernel's runCap `absorbs`). Never a name the run's own MCP
+  // servers book under (absorbedFor). The cut, the live usage feed and the public turn limits (readTurnLimits) still
+  // count it.
+  const { head, cut, stopped, rated, limits } = await current(tx, claim.runId, journal, await absorbedFor(tx, claim.runId));
   const clock = storeNow(tx.dialect, now);
   const fence = claimFence(claim, clock);
   const row = await tx.get<{ at: number | string }>(`SELECT ${clock.sql} AS at FROM runs WHERE ${fence.where}`, ...clock.params, ...fence.params);

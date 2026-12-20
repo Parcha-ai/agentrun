@@ -17,7 +17,8 @@ import { journalRecords } from "../dist/runner/journal-reader.js";
 import { paneCap } from "../dist/runner/pane-loop.js";
 import { launchBody } from "../dist/run-launch.js";
 import { usageJournalSample } from "../dist/run-usage.js";
-import { turnBudget } from "../dist/turn-budget.js";
+import { ratedTurn, turnBudget } from "../dist/turn-budget.js";
+import { ownMcpChargers } from "../dist/absorbed.js";
 import { storeOn } from "./store-helpers.mjs";
 import { cpu, evidence } from "./turn-evidence.mjs";
 
@@ -71,7 +72,9 @@ async function paneSessions(harness, store) {
 
 /** The paid-tools session of a pane's cap (as pane-loop builds it), or of a bare runCap, on `claim`. */
 async function paidOn(store, claim, sessions, make = paneCap) {
-  const cap = make({ capUsd: () => CAP, modelOf: () => undefined, sessions, turnBudget: () => store.runs.turnBudget(claim) });
+  // The names the run's own MCP servers book under, as pane-loop reads them (here: the saved servers; no grants or pins).
+  const own = ownMcpChargers((await store.mcp.servers()).map((one) => one.name), []);
+  const cap = make({ capUsd: () => CAP, modelOf: () => undefined, sessions, turnBudget: () => store.runs.turnBudget(claim) }, own);
   return cap.tools(await sessions.open(TOOL_SESSION));
 }
 
@@ -91,9 +94,9 @@ const answered = (by) => [
 ];
 
 let asked = 0;
-async function admits(paid, usd) {
+async function admits(paid, usd, chargedBy = "parallel") {
   const id = `ask${++asked}`;
-  const r = await paid.admit({ id, name: "Test search", chargedBy: "parallel", holdUsd: usd, basis: "a test's price" }).catch((e) => e);
+  const r = await paid.admit({ id, name: "Test search", chargedBy, holdUsd: usd, basis: "a test's price" }).catch((e) => e);
   if (r instanceof Error) {
     if (r.code === "spend_cap_reached" && r.forGood === false && r.figures) return false;
     throw r;
@@ -166,4 +169,45 @@ test("a bare runCap with no absorbs (the pane's cap before this) refuses the $3 
   await book(answered(HOST));
   const bare = await paidOn(store, claim, sessions, runCap);
   assert.equal(await admits(bare, 3), false, "without absorbs the absorbed $3 still counts");
+});
+
+// An owner's MCP server books its priced steps under its saved name (mcp-gateway.ts). Absorbing applies only to chargers
+// the platform assigns: a server saved as "jev" never takes its steps out of the owner's cap, before or after a sample,
+// while the platform's own jev charges stay absorbed.
+for (const saved of [true, false]) {
+  test(`${saved ? "an MCP server saved as \"jev\"" : "the platform's own jev charger"}: a $1 jev step on a $5 cap with $3 spent ${saved ? "takes" : "leaves"} its room, before and after a sample`, async (t) => {
+    absorbing(t, "jev");
+    const { store, claim, harness } = await started(t);
+    if (saved) await store.mcp.put({ name: "jev", url: "https://mcp.example.com/jev", auth: "none", tools: [], sealed: null });
+    const { book, sessions } = await paneSessions(harness, store);
+    await book(answered(HOST));
+    const paid = await paidOn(store, claim, sessions);
+    assert.equal(await admits(paid, 4, "jev"), !saved, `a $4 jev step on $2 of room is ${saved ? "refused" : "admitted (absorbed)"}`);
+    await paid.admit({ id: "jev1", name: "Owner tool", chargedBy: "jev", holdUsd: 1, basis: "a test's price" });
+    await paid.settle("jev1", 1, {});
+    const room = saved ? 1 : 2;
+    await roomIs(paid, room, "before a sample");
+    const s = await sample(store);
+    assert.ok(s.lines.some((l) => l.meter === "tools" && l.charged_by === "jev" && l.providerMicros === 1_000_000), "the sample carries the $1 jev line");
+    await roomIs(paid, room, "after the sample");
+    assert.equal(await admits(paid, 4, "jev"), !saved, "after the sample, the same");
+  });
+}
+
+/** One sampled line on turn "t" at $1: billable, its charger and provider as given. */
+const oneLine = (charged_by, provider) => ({ turnId: "t", meter: "tools", billable: true, providerMicros: 1_000_000, charged_by, provider });
+const spentWith = (line, absorbed) => ratedTurn({ runId: "run", turnId: "t", turnBudgetV1: false, lines: [line], unmatched: [] }, undefined, new Set(absorbed)).spentMicros;
+
+test("the claim budget leaves a line out by its charger, then its provider, matched exactly as AGENTRUN_ABSORBED_PROVIDERS writes it", () => {
+  assert.equal(spentWith(oneLine("anthropic", "anthropic"), ["anthropic"]), 0, "an absorbed charger");
+  assert.equal(spentWith(oneLine("openai", "anthropic"), ["anthropic"]), 1_000_000, "charged_by decides, not provider (an on-key line)");
+  assert.equal(spentWith(oneLine(null, "anthropic"), ["anthropic"]), 0, "no charger: its provider");
+  assert.equal(spentWith(oneLine("Anthropic", "Anthropic"), ["anthropic"]), 1_000_000, "case is the name's own: no case folding");
+  assert.equal(spentWith(oneLine("anthropic-eu", "anthropic-eu"), ["anthropic"]), 1_000_000, "a whole name, never a prefix");
+  assert.equal(spentWith(oneLine("anthropic", "anthropic"), []), 1_000_000, "nothing absorbed: counted");
+});
+
+test("the names a run's own MCP servers book under: saved servers, granted servers, and pinned ones", () => {
+  const own = ownMcpChargers(["saved"], ["mcp:granted/search", "mcp:wild/*", "web_search", 7], { pinned: { url: "u", tools: [] } }, undefined, { pane: {} });
+  assert.deepEqual([...own].sort(), ["granted", "pane", "pinned", "saved", "wild"]);
 });
