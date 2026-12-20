@@ -9,10 +9,10 @@
 //
 // Without the pinned CLI this skips; with AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY=1 (CI) a missing or different one fails.
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { claudeAgentAdapter, verifyClaudeAgent } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic } from '@parcha/agentrun-harness-claude/testing';
@@ -23,6 +23,7 @@ try { verifyClaudeAgent({}); } catch (error) { problem = `${error.name}: ${error
 const skip = problem && !required ? problem : false;
 const MODEL = 'claude-sonnet-5-5';
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-turns-'));
+after(() => rmSync(ROOT, { recursive: true, force: true }));
 const NOTE = 'About $0.07 left of this run\'s budget: finish now with your answer.';
 /** Each message's role and its content's block types: what a failure shows. */
 const shapeOf = (body) => (body?.messages ?? []).map((m) => `${m.role}:${typeof m.content === 'string' ? 'str' : (m.content ?? []).map((b) => b.type).join('+')}`);
