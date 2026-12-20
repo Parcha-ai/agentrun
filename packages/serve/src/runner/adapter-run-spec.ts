@@ -1652,6 +1652,9 @@ export async function learnedWorkflowHostTool(opts: {
   readonly modelName?: (tier: string | undefined) => string | undefined;
   /** A replay run's call nodes (runner/promotion.ts replayCallsFor): never a write run, reads cached. Absent: live. */
   readonly replay?: ReplayCalls;
+  /** The run's launch features: held to a turn budget (turn_budget_v1), a decision whose model has no price fails its node,
+   *  never sent (learned-workflow.ts decisions.turnBound). */
+  readonly features?: RunLaunch["features"];
 }): Promise<HostTool | undefined> {
   if (!learnsWorkflows(opts.kind, opts.workflows)) return undefined;
   const flows = opts.workflows;
@@ -1674,7 +1677,7 @@ export async function learnedWorkflowHostTool(opts: {
   // the claim's own), each booked on the run's one cap (ledger.decisions) and a refusal of it pausing the run
   // (ledger.pause). A run whose keys give none runs no decision node: the check refuses it before any node runs.
   const providers = await decisionProvidersIn(opts.env);
-  const decisions = providers ? { decisions: { providers, book: opts.run.ledger.decisions, pause: (refusal: Refusal) => opts.run.ledger.pause(refusal) } } : {};
+  const decisions = providers ? { decisions: { providers, book: opts.run.ledger.decisions, pause: (refusal: Refusal) => opts.run.ledger.pause(refusal), ...(opts.features?.turn_budget_v1 ? { turnBound: true } : {}) } } : {};
   // A call node's native web_search goes through the session's port too, labelled web_search, as the run's own does.
   const tool = learnedWorkflowTool({ workflows: flows, operatorSystem: opts.operatorSystem, redact: opts.run.redact, granted: opts.granted, ...(opts.plane ? { plane: opts.plane } : {}), env: opts.env, work: opts.work, models: tieredModels(byProvider) as never, modelOf, search: () => opts.run.ledger.models(WEB_SEARCH_TOOL), policy: opts.permissions.policy, denyFrom: opts.permissions.denyFrom, refresh: opts.permissions.refresh, filed: opts.permissions.filed, quota: opts.permissions.quota, mcpTools, ...(opts.mcp?.annotationsOf ? { mcpAnnotations: (name: string) => opts.mcp!.annotationsOf!(name) } : {}), nestedOf: (callId) => nestedBy.get(callId), ...decisions, ...(opts.workspace ? { workspace: opts.workspace } : {}), ...(opts.modelName ? { modelName: opts.modelName } : {}), ...(opts.replay ? { replay: opts.replay } : {}) });
   const host = hostToolOf(LEARNED_WORKFLOW_TOOL, tool as never, opts.ctx);
@@ -1916,7 +1919,7 @@ export async function browserHostTools(host: ToolHost, granted: readonly string[
   return { tools: binding.tools.flatMap((registration) => hostToolOf(BROWSER_TOOL, registration, ctx, RUNS_ONCE) ?? []), section: binding.section ?? (() => undefined) };
 }
 
-async function bindNonHandTools(host: ToolHost, kind: string, granted: readonly string[], run: AdapterRun, context: Context, results: ToolResults, root: string, { plane, operatorSystem }: Pick<RunLaunch, "plane" | "operatorSystem">, workflows: readonly LearnedWorkflow[], native: Extension[], permissions: RunPermissions, tiers: ReadonlyMap<string, LearnedTier>, mcp?: ClaimMcp, modelName?: (tier: string | undefined) => string | undefined, replay?: ReplayCalls): Promise<AdapterRunSpec["session"]["tools"]> {
+async function bindNonHandTools(host: ToolHost, kind: string, granted: readonly string[], run: AdapterRun, context: Context, results: ToolResults, root: string, { plane, operatorSystem, features }: Pick<RunLaunch, "plane" | "operatorSystem" | "features">, workflows: readonly LearnedWorkflow[], native: Extension[], permissions: RunPermissions, tiers: ReadonlyMap<string, LearnedTier>, mcp?: ClaimMcp, modelName?: (tier: string | undefined) => string | undefined, replay?: ReplayCalls): Promise<AdapterRunSpec["session"]["tools"]> {
   // Fail closed (browserListed): the browser binds only on the native route (BROWSER_ON_RUNNER) and with the claim's
   // one-ledger booking on its ToolHost (host.ledger.paid); otherwise its extension is not installed. learned_workflow
   // binds below with no web tool, so a learned run with no web tool still lists it.
@@ -1930,7 +1933,7 @@ async function bindNonHandTools(host: ToolHost, kind: string, granted: readonly 
   // the session's tools the harness is told of: its model nodes run on the session's proxied models (run.ledger.models),
   // each a request on the run's one route labelled learned_workflow. The agent's scoped keys (host.env) are its call
   // nodes'.
-  const learned = await learnedWorkflowHostTool({ run, kind, granted, plane, operatorSystem, env: host.env, work: root, workflows, permissions, ctx, tiers, ...(mcp ? { mcp } : {}), ...(host.workspace ? { workspace: host.workspace } : {}), ...(modelName ? { modelName } : {}), ...(replay ? { replay } : {}) });
+  const learned = await learnedWorkflowHostTool({ run, kind, granted, plane, operatorSystem, env: host.env, work: root, workflows, permissions, ctx, tiers, ...(features ? { features } : {}), ...(mcp ? { mcp } : {}), ...(host.workspace ? { workspace: host.workspace } : {}), ...(modelName ? { modelName } : {}), ...(replay ? { replay } : {}) });
   if (learned) tools.push(learned);
 
   // The browser (tl-browser), on pi's native route: tools.ts's own binding on this run's ToolHost (its store, claim and seal

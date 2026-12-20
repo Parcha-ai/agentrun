@@ -872,9 +872,11 @@ export async function learningStartFor(deps: StartDeps, entry: AgentEntry, revis
 
 /** Refuses a start held to a turn budget whose learned workflows (`flows`, as its seed lays them) ask an OpenRouter
  *  decision model its catalog does not price (`price`, server.ts decisionPrice): under a turn's read the cap's rule takes
- *  a model with no price while room is left (kernel/cap/port.ts), so that decision's spend would be kept to no budget.
- *  As a capped workflow's start is refused for one (runnable.ts blockersOf), in its words. A catalog that can't be read is
- *  no price. A workflow that does not parse is skipped: its call refuses it and nothing runs. */
+ *  a model with no price while room is left (run-adapters/src/kernel/cap/port.ts), so that decision's spend would be
+ *  kept to no budget. As a capped workflow's start is refused for one (runnable.ts blockersOf), in its words. A catalog
+ *  that can't be read is no price. A workflow that does not parse is skipped: its call refuses it and nothing runs. A
+ *  workflow laid after the start (a newer save, a champion served from an older one) is refused where its decision would
+ *  spend (runner/workflow-spec.ts decisionJudging). */
 export async function refuseUnpricedLearnedDecisions(flows: readonly LearnedWorkflow[], price: (model: string) => Promise<unknown>): Promise<void> {
   for (const flow of flows) {
     let nodes: Record<string, unknown>[];
