@@ -14,9 +14,9 @@
 //
 // Daytona's API (daytonaio/daytona@b5a5d9e7 apps/api): GET /snapshots/{idOrName}, GET /snapshots?name&page&limit
 // (name is a substring filter, so the prefix is held client-side), POST /snapshots (409 for a name it holds),
-// POST /snapshots/{id}/activate, DELETE /snapshots/{id}, GET /object-storage/push-access; GET and POST /warm-pools,
-// PATCH and DELETE /warm-pools/{id} (the API's api.json, read 12-03: CreateWarmPool {snapshot, pool, target},
-// UpdateWarmPool {pool}).
+// POST /snapshots/{id}/activate, DELETE /snapshots/{id}, GET /object-storage/push-access; GET /sandbox (the sweep's
+// in-use read: each sandbox's snapshot); GET and POST /warm-pools, PATCH and DELETE /warm-pools/{id} (the API's
+// api.json, read 12-03: CreateWarmPool {snapshot, pool, target}, UpdateWarmPool {pool}).
 import { createHash } from "node:crypto";
 import { type BakeBuild, type BakedImage, type HostCall, HostError, type ListedBake, type MachineBake, type MachineHost } from "./host.js";
 import { type ImageSpec, imageSpecDockerfile } from "./image-spec.js";
@@ -91,6 +91,28 @@ export function bakeDockerfile(from: string, sha256: string, scriptSha256: strin
 		`ENTRYPOINT ["sh", "${entrypoint}"]`,
 		"",
 	].join("\n");
+}
+
+/**
+ * The snapshots the organization's sandboxes run from now (GET /sandbox, every page, any label: another server's
+ * sandboxes share the organization's snapshots), by the name or id each sandbox gives; one destroyed is not counted.
+ * A listing that fails, is not a page of sandboxes, or runs past MAX_PAGES throws, so a sweep deletes nothing on it.
+ */
+async function snapshotsInUse(rest: Rest, signal?: AbortSignal): Promise<Set<string>> {
+	const running = new Set<string>();
+	let cursor: string | undefined;
+	for (let page = 1; page <= MAX_PAGES; page++) {
+		const query = new URLSearchParams({ limit: "100" });
+		if (cursor !== undefined) query.set("cursor", cursor);
+		const value = orThrow(await rest.json("GET", `${rest.url("/sandbox")}?${query}`, { retry: true }, signal)) as { items?: unknown; nextCursor?: unknown } | unknown[] | null;
+		const items = Array.isArray(value) ? value : Array.isArray(value?.items) ? value.items : undefined;
+		if (items === undefined) throw new HostError("vendor", "GET /sandbox: the listing is not a page of sandboxes, so no baked image is swept");
+		for (const sb of items as { state?: unknown; snapshot?: unknown }[]) if (typeof sb?.snapshot === "string" && sb.state !== "destroyed") running.add(sb.snapshot);
+		const next = Array.isArray(value) ? undefined : value?.nextCursor;
+		if (typeof next !== "string" || next === "") return running;
+		cursor = next;
+	}
+	throw new HostError("vendor", `the listing of the sandboxes ran past ${MAX_PAGES} pages, so no baked image is swept`);
 }
 
 /**
@@ -292,6 +314,7 @@ export function daytonaBake({ rest, fetch, scope, target, pause, warmPool = 0, o
 			if (found?.state === "active" && typeof found.id === "string") await keepPool({ id: found.id, name: image }, ctx.signal);
 		},
 		async images(prefix: string, ctx: HostCall): Promise<ListedBake[]> {
+			const running = await snapshotsInUse(rest, ctx.signal);
 			const listed: ListedBake[] = [];
 			for (let page = 1; page <= MAX_PAGES; page++) {
 				const query = new URLSearchParams({ name: prefix, page: String(page), limit: "100" });
@@ -299,7 +322,7 @@ export function daytonaBake({ rest, fetch, scope, target, pause, warmPool = 0, o
 				for (const one of got?.items ?? []) {
 					if (typeof one.id !== "string" || typeof one.name !== "string" || !one.name.startsWith(prefix)) continue;
 					const used = dateOf(one.lastUsedAt ?? one.createdAt);
-					listed.push({ image: one.id, name: one.name, ...(used === undefined ? {} : { lastUsedAt: used }) });
+					listed.push({ image: one.id, name: one.name, ...(used === undefined ? {} : { lastUsedAt: used }), inUse: running.has(one.name) || running.has(one.id) });
 				}
 				if (typeof got?.totalPages !== "number" || page >= got.totalPages) return listed;
 			}

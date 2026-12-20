@@ -1644,15 +1644,16 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * Where the host lists its images (MachineBake.images, a vendor that keeps them until they are deleted): this bake's
-	 * group's images of other daemon builds last used more than sweepAfterMs ago (staleBakes), each deleted by the id the
-	 * listing answered; never the current one. Best effort: a failure is said on onNote and the bake stands.
+	 * Where the host lists its images (MachineBake.images, a vendor that keeps them until they are deleted): every image
+	 * of the bakes' prefix is listed, and those last used more than sweepAfterMs ago that staleBakes takes (this group's
+	 * other daemon builds, and other groups' no machine runs from) are each deleted by the id the listing answered;
+	 * never the current one. Best effort: a failure is said on onNote and the bake stands.
 	 */
 	async #sweepBakes(image: string, name: string, current: string): Promise<void> {
 		const bake = this.host.bake;
 		if (bake?.images === undefined) return;
 		const images = bake.images.bind(bake);
-		const group = `${name.slice(0, name.lastIndexOf("-"))}-`;
+		const group = `${name.slice(0, name.slice(0, name.lastIndexOf("-")).lastIndexOf("-"))}-`;
 		const note = (words: string) => this.#onNote?.({ computer: image, note: `the old baked images ${group}* were not swept: ${words}` });
 		const listed = await this.#call(`the listing of the baked images ${group}*`, (ctx) => images(group, ctx), this.#timeouts.listMs);
 		if (!listed.ok) return note(listed.error.message);

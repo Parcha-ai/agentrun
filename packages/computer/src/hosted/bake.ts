@@ -112,17 +112,31 @@ export const refused = (key: string, { image, build }: BakedImage): boolean => R
  */
 export const BAKE_KEEP_MS = 7 * 86_400_000;
 
+/** The most images of other groups one sweep deletes (staleBakes): the oldest first, the rest left to the next bake's. */
+export const OTHER_GROUPS_PER_SWEEP = 20;
+
 /**
- * The images of a listing (MachineBake.images) the adapter deletes: those of this bake's group alone (its prefix and
- * its account, host and image's 8 hex, then another daemon build's 12 hex, nothing else), never the current name or
- * image, and last used more than keepMs before now. One with no last use is kept. Answers their listed ids.
+ * The images of a listing (MachineBake.images, the whole prefix's) the adapter deletes, never the current name or image,
+ * and only one last used more than keepMs before now (one with no last use is kept):
+ * - of this bake's group (its prefix and its account, host and image's 8 hex, then another daemon build's 12 hex,
+ *   nothing else), unless the listing says a machine runs from it;
+ * - of another group of the same prefix (another account, host or image, whose own bakes may never come again, so
+ *   nothing else would ever delete them), only where the listing read that no machine runs from it (inUse false), and
+ *   at most OTHER_GROUPS_PER_SWEEP of them, the longest unused first.
+ * Answers their listed ids, this group's first.
  */
 export function staleBakes(listed: readonly ListedBake[], current: { name: string; image: string }, now = Date.now(), keepMs = BAKE_KEEP_MS): string[] {
+	const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	const group = current.name.slice(0, current.name.lastIndexOf("-"));
-	const ours = new RegExp(`^${group.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-[0-9a-f]{12}$`);
-	return listed
-		.filter(({ image, name, lastUsedAt }) => ours.test(name) && name !== current.name && image !== current.image && lastUsedAt !== undefined && now - lastUsedAt.getTime() > keepMs)
-		.map(({ image }) => image);
+	const prefix = group.slice(0, group.lastIndexOf("-"));
+	const ours = new RegExp(`^${escape(group)}-[0-9a-f]{12}$`);
+	const any = new RegExp(`^${escape(prefix)}-[0-9a-f]{8}-[0-9a-f]{12}$`);
+	const old = listed.filter(({ image, name, lastUsedAt, inUse }) => name !== current.name && image !== current.image && inUse !== true && lastUsedAt !== undefined && now - lastUsedAt.getTime() > keepMs);
+	const others = old
+		.filter(({ name, inUse }) => !ours.test(name) && any.test(name) && inUse === false)
+		.sort((a, b) => (a.lastUsedAt as Date).getTime() - (b.lastUsedAt as Date).getTime())
+		.slice(0, OTHER_GROUPS_PER_SWEEP);
+	return [...old.filter(({ name }) => ours.test(name)), ...others].map(({ image }) => image);
 }
 
 /** A step of a bake that failed with a Result's error: thrown by make, kept as it is. */

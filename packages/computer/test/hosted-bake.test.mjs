@@ -511,14 +511,15 @@ test("a bake sweeps its group's old builds: an image of another daemon build las
 		["no-use", { name: `${group}-cccccccccccc` }],
 		["longer-name", { name: `${group}-aaaaaaaaaaaa-1`, lastUsedAt: new Date(now - 30 * DAY) }],
 		["other-group", { name: `${prefix}-0000000f-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 30 * DAY) }],
+		["ours-in-use", { name: `${group}-eeeeeeeeeeee`, lastUsedAt: new Date(now - 30 * DAY), inUse: true }],
 		["current-found", { name: current, lastUsedAt: new Date(now - 30 * DAY), daemon: { sha256: SHA256_2, path: "/opt/agentrun/computerd" } }],
 	];
 	const fake = fakeHost({ bake: "ok", bakeScope: "sweep-a", find: true, listImages: true, images: held });
 	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_2, timeouts: TIMEOUTS, bake: { prefix } });
 	assert.equal(made(await provider.bakeImage("img")), "current-found", "the current build's image, found");
-	assert.deepEqual(fake.listings, [`${group}-`], "one listing, of the group's prefix");
+	assert.deepEqual(fake.listings, [`${prefix}-`], "one listing, of the bakes' whole prefix");
 	assert.deepEqual(fake.forgotten, ["old-8d"], "the 8-day-old build alone, by its listed id");
-	assert.deepEqual([...fake.images.keys()].sort(), ["current-found", "longer-name", "no-use", "other-group", "young-6d"]);
+	assert.deepEqual([...fake.images.keys()].sort(), ["current-found", "longer-name", "no-use", "other-group", "ours-in-use", "young-6d"], "another group's, where the listing did not read its use, and one a machine runs from, kept");
 	// A bake that makes its image sweeps too, and never its own new one.
 	const prefix2 = "agentrun-probe-sw2";
 	const group2 = await groupOf("sweep-b", prefix2);
@@ -528,6 +529,26 @@ test("a bake sweeps its group's old builds: an image of another daemon build las
 	assert.equal(fresh.bakes.length, 1, "none found: baked");
 	assert.deepEqual(fresh.forgotten, ["old-9d"]);
 	assert.equal(fresh.images.has(image), true, "its own new image kept");
+});
+
+test("a bake sweeps other groups' seeds of its prefix too, where the listing read their use: one no machine runs from, unused past 7 days, is deleted; one in use, one younger, one whose use was not read and one with no last use are kept", async () => {
+	const prefix = "agentrun-probe-sw6";
+	const group = await groupOf("sweep-h", prefix);
+	const now = Date.now();
+	const held = [
+		["gone-8d", { name: `${prefix}-0000000a-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 8 * DAY), inUse: false }],
+		["young-6d", { name: `${prefix}-0000000b-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 6 * DAY), inUse: false }],
+		["running-30d", { name: `${prefix}-0000000c-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 30 * DAY), inUse: true }],
+		["unread-30d", { name: `${prefix}-0000000d-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 30 * DAY) }],
+		["no-last-use", { name: `${prefix}-0000000e-aaaaaaaaaaaa`, inUse: false }],
+		["not-a-seed", { name: `${prefix}-box-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 30 * DAY), inUse: false }],
+		["ours-old", { name: `${group}-bbbbbbbbbbbb`, lastUsedAt: new Date(now - 9 * DAY), inUse: false }],
+	];
+	const fake = fakeHost({ bake: "ok", bakeScope: "sweep-h", find: true, listImages: true, images: held });
+	made(await new HostedProvider(fake.host, { daemonPath: DAEMON_2, timeouts: TIMEOUTS, bake: { prefix } }).bakeImage("img"));
+	assert.deepEqual(fake.listings, [`${prefix}-`]);
+	assert.deepEqual(fake.forgotten, ["ours-old", "gone-8d"], "its own group's first, then the other group's unused one");
+	assert.deepEqual([...fake.images.keys()].filter((k) => held.some(([ref]) => ref === k)).sort(), ["no-last-use", "not-a-seed", "running-30d", "unread-30d", "young-6d"]);
 });
 
 test("staleBakes: the group's other builds alone, past 7 days of no use, never the current name or image, one with no last use kept", async () => {
@@ -559,6 +580,32 @@ test("staleBakes: the group's other builds alone, past 7 days of no use, never t
 	assert.deepEqual(staleBakes(minutes, current, now), [], "none given: 7 days");
 });
 
+test("staleBakes: another group's seeds of the same prefix only where the listing read no machine runs from them, past the age, at most OTHER_GROUPS_PER_SWEEP a sweep, the longest unused first", async () => {
+	const { staleBakes, OTHER_GROUPS_PER_SWEEP } = await import("../dist/hosted/bake.js");
+	assert.equal(OTHER_GROUPS_PER_SWEEP, 20);
+	const now = Date.parse("2026-12-20T05:00:00Z");
+	const current = { name: "agentrun-seed-0123abcd-111111111111", image: "snap-current" };
+	const at = (days) => new Date(now - days * DAY);
+	const listed = [
+		{ image: "o1", name: "agentrun-seed-9999abcd-222222222222", lastUsedAt: at(8), inUse: false },
+		{ image: "o2", name: "agentrun-seed-9999abcd-333333333333", lastUsedAt: at(8), inUse: true },
+		{ image: "o3", name: "agentrun-seed-9999abcd-444444444444", lastUsedAt: at(8) },
+		{ image: "o4", name: "agentrun-seed-9999abcd-555555555555", inUse: false },
+		{ image: "o5", name: "agentrun-seed-9999abcd-666666666666", lastUsedAt: at(6), inUse: false },
+		{ image: "o6", name: "agentrun-seedx-9999abcd-777777777777", lastUsedAt: at(40), inUse: false },
+		{ image: "o7", name: "agentrun-seed-9999abcd-88888888888", lastUsedAt: at(40), inUse: false },
+		{ image: "o8", name: "agentrun-box-9999abcd-999999999999", lastUsedAt: at(40), inUse: false },
+		{ image: "u1", name: "agentrun-seed-0123abcd-aaaaaaaaaaaa", lastUsedAt: at(8), inUse: true },
+	];
+	assert.deepEqual(staleBakes(listed, current, now), ["o1"], "unused, read as not in use, past 7 days, of the prefix and shaped as a seed");
+	const many = Array.from({ length: 25 }, (_, i) => ({ image: `m${i}`, name: `agentrun-seed-${String(i).padStart(8, "0")}-aaaaaaaaaaaa`, lastUsedAt: at(10 + i), inUse: false }));
+	const swept = staleBakes(many, current, now);
+	assert.equal(swept.length, OTHER_GROUPS_PER_SWEEP);
+	assert.deepEqual(swept.slice(0, 3), ["m24", "m23", "m22"], "the longest unused first");
+	assert.equal(swept.includes("m0"), false, "the youngest past the cap waits for the next sweep");
+	assert.deepEqual(staleBakes([{ image: "own", name: "agentrun-seed-0123abcd-bbbbbbbbbbbb", lastUsedAt: at(8) }, ...many], current, now)[0], "own", "its own group's first, and outside the cap");
+});
+
 test("bake.sweepAfterMs: the age past which the sweep deletes a group's old build, 7 days when none is given; a whole number of ms above 0 or the provider refuses it", async () => {
 	const now = Date.now();
 	const held = (group) => [
@@ -587,9 +634,9 @@ test("a sweep that fails leaves the bake standing: a listing that fails, or a de
 	const group = await groupOf("sweep-c", prefix);
 	const { fake, provider, notes } = setup({ bakeScope: "sweep-c", find: true, listImages: "fail" }, { bake: { prefix }, daemonPath: DAEMON_2 });
 	const image = made(await provider.bakeImage("img"));
-	assert.deepEqual(fake.listings, [`${group}-`]);
+	assert.deepEqual(fake.listings, [`${prefix}-`]);
 	assert.equal(fake.forgotten.length, 0);
-	assert.ok(notes.some(({ note }) => note.startsWith(`the old baked images ${group}-* were not swept: `) && note.includes("503: the listing is down")), JSON.stringify(notes));
+	assert.ok(notes.some(({ note }) => note.startsWith(`the old baked images ${prefix}-* were not swept: `) && note.includes("503: the listing is down")), JSON.stringify(notes));
 	const ref = made(await create(provider, SPEC));
 	assert.equal(fake.machines.get(ref.id).request.image, image, "the bake stands");
 	await provider.release(ref, "delete");
@@ -599,7 +646,7 @@ test("a sweep that fails leaves the bake standing: a listing that fails, or a de
 	const refusing = setup({ bakeScope: "sweep-d", listImages: true, images: [old], onStep: (step) => { if (step === "forget") throw new Error("500: the delete failed"); } }, { bake: { prefix: prefix2 }, daemonPath: DAEMON_2 });
 	made(await refusing.provider.bakeImage("img"));
 	assert.equal(refusing.fake.images.has("old-10d"), true, "the delete failed");
-	assert.ok(refusing.notes.some(({ note }) => note.startsWith(`the old baked images ${group2}-* were not swept: `) && note.includes("500: the delete failed")), JSON.stringify(refusing.notes));
+	assert.ok(refusing.notes.some(({ note }) => note.startsWith(`the old baked images ${prefix2}-* were not swept: `) && note.includes("500: the delete failed")), JSON.stringify(refusing.notes));
 });
 
 // --- the scripts themselves, run by sh: stand-ins only for what needs root ---

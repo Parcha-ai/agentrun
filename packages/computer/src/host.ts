@@ -250,12 +250,14 @@ export interface MachineBake {
 /**
  * One image in a vendor's listing (MachineBake.images): its id as the listing answered it, which forget takes; its name
  * without the vendor's team or tag; and its last use as the vendor keeps it (its last start, else its creation), or none
- * when the vendor gave none.
+ * when the vendor gave none. inUse: whether a machine the vendor lists runs from it now, where the adapter read that
+ * (true or false); none where it did not, and then only the bake's own group is ever swept (./hosted/bake.ts staleBakes).
  */
 export interface ListedBake {
 	image: string;
 	name: string;
 	lastUsedAt?: Date;
+	inUse?: boolean;
 }
 
 /**

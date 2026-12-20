@@ -279,19 +279,47 @@ test("images: every page of /snapshots by the prefix, held to names that start w
 		{ items: [snapshot({ id: "s1", name: "agentrun-seed-0123abcd-111111111111", lastUsedAt: "2026-11-01T00:00:00.000Z" }), snapshot({ id: "s2", name: "x-agentrun-seed-0123abcd-222222222222" })], total: 3, page: 1, totalPages: 2 },
 		{ items: [snapshot({ id: "s3", name: "agentrun-seed-0123abcd-333333333333", lastUsedAt: null, createdAt: "2026-10-01T00:00:00.000Z" })], total: 3, page: 2, totalPages: 2 },
 	];
-	const { requests, fetch } = recorder({ "GET /api/snapshots": (request) => ({ body: pages[Number(request.query.get("page")) - 1] }) });
+	const { requests, fetch } = recorder({ "GET /api/snapshots": (request) => ({ body: pages[Number(request.query.get("page")) - 1] }), "GET /api/sandbox": { body: { items: [] } } });
 	const listed = await provider(fetch).host.bake.images("agentrun-seed-0123abcd-", CALL);
 	assert.deepEqual(listed, [
-		{ image: "s1", name: "agentrun-seed-0123abcd-111111111111", lastUsedAt: new Date("2026-11-01T00:00:00.000Z") },
-		{ image: "s3", name: "agentrun-seed-0123abcd-333333333333", lastUsedAt: new Date("2026-10-01T00:00:00.000Z") },
+		{ image: "s1", name: "agentrun-seed-0123abcd-111111111111", lastUsedAt: new Date("2026-11-01T00:00:00.000Z"), inUse: false },
+		{ image: "s3", name: "agentrun-seed-0123abcd-333333333333", lastUsedAt: new Date("2026-10-01T00:00:00.000Z"), inUse: false },
 	]);
 	assert.deepEqual(
-		requests.map(({ query }) => [query.get("name"), query.get("page")]),
+		requests.filter(({ path }) => path === "/api/snapshots").map(({ query }) => [query.get("name"), query.get("page")]),
 		[
 			["agentrun-seed-0123abcd-", "1"],
 			["agentrun-seed-0123abcd-", "2"],
 		],
 	);
+});
+
+test("images: each listed snapshot is in use where a sandbox of the organization's, any label, every page (GET /sandbox), runs from it by name or id; a destroyed one does not count; a listing that fails, is not a page, or runs past 50 pages throws, so nothing is swept", async () => {
+	const snaps = { items: [snapshot({ id: "s1", name: "agentrun-seed-0123abcd-111111111111", lastUsedAt: "2026-11-01T00:00:00.000Z" }), snapshot({ id: "s2", name: "agentrun-seed-0123abcd-222222222222", lastUsedAt: "2026-11-01T00:00:00.000Z" }), snapshot({ id: "s3", name: "agentrun-seed-9999abcd-333333333333", lastUsedAt: "2026-11-01T00:00:00.000Z" }), snapshot({ id: "s4", name: "agentrun-seed-9999abcd-444444444444", lastUsedAt: "2026-11-01T00:00:00.000Z" })], totalPages: 1 };
+	const sandboxPages = { "": { items: [{ id: "a", state: "started", snapshot: "agentrun-seed-0123abcd-111111111111" }, { id: "b", state: "destroyed", snapshot: "agentrun-seed-0123abcd-222222222222" }], nextCursor: "c2" }, c2: { items: [{ id: "c", state: "stopped", snapshot: "s3" }], nextCursor: "" } };
+	const { requests, fetch } = recorder({ "GET /api/snapshots": { body: snaps }, "GET /api/sandbox": (request) => ({ body: sandboxPages[request.query.get("cursor") ?? ""] }) });
+	const listed = await provider(fetch).host.bake.images("agentrun-seed-", CALL);
+	assert.deepEqual(
+		listed.map(({ image, inUse }) => [image, inUse]),
+		[
+			["s1", true],
+			["s2", false],
+			["s3", true],
+			["s4", false],
+		],
+		"a running and a stopped sandbox hold theirs (by name, by id); a destroyed one holds none",
+	);
+	const sandboxQueries = requests.filter(({ path }) => path === "/api/sandbox").map(({ query }) => [query.get("labels"), query.get("cursor")]);
+	assert.deepEqual(sandboxQueries, [[null, null], [null, "c2"]], "no label filter: every server's sandboxes, every page");
+	for (const [what, answer, error] of [
+		["a failed listing", { status: 503, body: { message: "down" } }, /503|down/],
+		["not a page", { body: { nope: true } }, /not a page of sandboxes/],
+	]) {
+		const failing = recorder({ "GET /api/snapshots": { body: snaps }, "GET /api/sandbox": answer });
+		await assert.rejects(provider(failing.fetch).host.bake.images("agentrun-seed-", CALL), error, what);
+	}
+	const endless = recorder({ "GET /api/snapshots": { body: snaps }, "GET /api/sandbox": { body: { items: [], nextCursor: "more" } } });
+	await assert.rejects(provider(endless.fetch).host.bake.images("agentrun-seed-", CALL), /past 50 pages/);
 });
 
 test("forget deletes a bake's snapshot by its id, and refuses any name not shaped as a bake's: never agentrun-box-*, a documents or GPU snapshot", async () => {
