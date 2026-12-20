@@ -160,8 +160,8 @@ for (const pane of [false, true]) {
     assert.notEqual(got[1.01], "admitted"); assert.notEqual(got[4.5], "admitted");
   });
 
-  // Turn 1 openai $4 (absorbed both); turn 2 charged openai, served anthropic $4. Kernel
-  // (servedBy set) counts $4 as anthropic; true $4: $0.90 should fit. Logged, not asserted (the fix refuses it).
+  // Turn 1 openai $4 (absorbed by both); turn 2 charged openai, served by anthropic, $4. Both sides read turn 2 as
+  // anthropic (the cap's servedBy), so $4 is spent on a $5 cap: $0.90 and $1 fit, $1.01 does not.
   test(`a re-served answer both sides read as the serving provider keeps its room, pane=${pane}`, async (t) => {
     withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "openai" });
     const { store, claim, harness } = await started(t, { pane });
@@ -169,6 +169,7 @@ for (const pane of [false, true]) {
     await book([request(1, MODEL, 0.5, "openai"), answer(1, 4), request(2, MODEL, 0.5, "openai"), answer(2, 4, { servedHost: "api.anthropic.com" })]);
     const s = await sample(store);
     const got = await sizes(store, claim, sessions, [0.9, 1, 1.01]);
+    assert.equal(got[0.9], "admitted"); assert.equal(got[1], "admitted");
     assert.notEqual(got[1.01], "admitted", "never past the cap");
   });
 

@@ -1,6 +1,8 @@
 // At the adapter loop: a server that absorbs `fal`, and an owner's MCP server saved as `fal` that the
 // run's agent is granted. claimAbsorbed leaves `fal` out of the run cap's absorbed set, so a $0.50 job on a $0.01 cap is
-// refused unsent (the run pauses for a raise). Raw AGENTRUN_ABSORBED_PROVIDERS would take the job out of the cap and send it.
+// refused unsent (the run pauses for a raise). These rows run the job in a child runner and hold it even where the cap's
+// absorbed set is wrong, so they show the end to end refusal only; the in-process rows (absorbed-prefix-charger.test.mjs,
+// absorbed-providers.test.mjs) are what checks claimAbsorbed itself.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { NO_WEB, agent, follow, serve, withEnv } from "./support.mjs";

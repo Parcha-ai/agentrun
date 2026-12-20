@@ -103,7 +103,7 @@ export type LedgerProof = { count: number; hostCount?: number; hash: string; aft
 export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
 
 // Only admission may use kept reservations for missing evidence. Live reads and follow-ups still require the cut.
-export type AdmissionJournal = Pick<UsageSourceSample, "ledgerCharges" | "ledgerProof" | "journalThrough"> & {
+export type AdmissionJournal = Pick<UsageSourceSample, "ledgerCharges" | "ledgerProof" | "journalThrough" | "absorbed"> & {
   readonly lines: readonly UsageCutLine[];
   readonly reserved: number;
   readonly overlap: Readonly<Record<string, number>>;
@@ -285,8 +285,7 @@ function pinned(value: Saved, admissionLines?: UsageCutLine[]): PinnedUsageCut {
     const { reserved, overlap, ...current } = fallback;
     // Use the current observation, never the retained earlier subtotal.
     const replacement: Evidence = { revision: journal.revision, digest: journal.digest,
-      observedThrough: journal.observedThrough, validUntil: journal.validUntil, ...current, unmatched: [], complete: true,
-      ...(journal.absorbed && { absorbed: journal.absorbed }) };
+      observedThrough: journal.observedThrough, validUntil: journal.validUntil, ...current, unmatched: [], complete: true };
     const view = pinned({ ...value, evidence: { ...value.evidence, journal: replacement } }, admissionLines);
     if (view.complete) admission = { ...view, reservations: { reserved, overlap } };
   }
@@ -343,6 +342,8 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
         ...sample.admissionJournal, ...(sample.ledgerProof && { ledgerProof: sample.ledgerProof }),
         ...(sample.ledgerCharges && { ledgerCharges: sample.ledgerCharges }),
         ...(!sample.admissionJournal.journalThrough && sample.journalThrough && { journalThrough: sample.journalThrough }),
+        // The projection's prefixes were figured with this sample's set, never the one an incomplete re-sample keeps.
+        ...(sample.absorbed && { absorbed: sample.absorbed }),
       } }),
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
