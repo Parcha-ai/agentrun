@@ -41,9 +41,9 @@ async function pinnedRun(store, runId, servers) {
 
 /** The run's MCP for its claim, granted `server`'s add, and a call of it by id. `redact.hold`: the run's redactor's hold, which
  *  every credential value is handed to. */
-async function claimed(t, { store, dir }, server, redact) {
-  await pinnedRun(store, "run-1", [server]);
-  const claim = await store.claim("run-1", "runner-a", { leaseMs: 10 * HOUR });
+async function claimed(t, { store, dir }, server, redact, runId = "run-1") {
+  await pinnedRun(store, runId, [server]);
+  const claim = await store.claim(runId, `runner-${runId}`, { leaseMs: 10 * HOUR });
   // A runner beside a local install, as the CLI's is: the fake MCP server is on loopback.
   const mcp = await mcpForClaim({ loopback: true, claim, store, sealKey: KEY, grants: [`mcp:${server}/add`], harness: { commit: async () => undefined }, work: () => dir, redact: heldRedactor(keepText), ...(redact ? { hold: redact.hold } : {}) });
   t.after(() => mcp.release());
@@ -138,6 +138,15 @@ test("a server whose name a provider the server absorbs takes: its refresh is ne
   assert.match(refused.text, /its name is the provider Docs's/);
   assert.equal(refreshes(), 0, "no refresh was sent: the refresh token is unspent");
   assert.equal(mcp.log.length, heard, "the server heard nothing");
+  // Two claims due to refresh it at once, the lease's holder and one that would wait on it: both refused in the same
+  // words, and still no refresh.
+  const [second, third] = [await claimed(t, on, "docs", undefined, "run-2"), await claimed(t, on, "docs", undefined, "run-3")];
+  const both = await Promise.all([second("call-3"), third("call-4")]);
+  for (const answer of both) {
+    assert.equal(answer.isError, true);
+    assert.match(answer.text, /its name is the provider Docs's/, "never \"the sign-in server didn't answer\"");
+  }
+  assert.equal(refreshes(), 0);
 });
 
 test("an OAuth refresh that failed mid-run is not sent again by the next call, and the owner's new sign-in is read by the call after it", async (t) => {
