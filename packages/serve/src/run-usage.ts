@@ -64,7 +64,8 @@ import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
 import { routedGeminiId } from "./provider.js";
-import { modelChargedBy } from "./model-charger.js";
+import { modelChargedBy, servedProviderOfHost } from "./model-charger.js";
+import { absorbedProviders, ownMcpChargers, platformAbsorbed } from "./absorbed.js";
 import type { RunLaunch } from "./run-launch.js";
 import { ApiError } from "./errors.js";
 import { redacted } from "./key-refusal.js";
@@ -1439,7 +1440,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   buildsOutside.seen?.("usage");
   const operator = await operatorDecisions(snapshot, runId);
   const prefixes = journalThrough && new JournalPrefixes(launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits),
-    prefixSessions(entries, !!launch?.pane));
+    prefixSessions(entries, !!launch?.pane), await runAbsorbed(snapshot, runId));
   const overlap: OperatorOverlap = { rankTags: new Map(), pending: new Set() };
   const booked = { ...overlap, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, pendingRedirects: reports?.pendingRedirects, boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, overlap }) };
   if (prefixes) {
@@ -1573,25 +1574,42 @@ function prefixSessions(entries: readonly EntryLike[], pane: boolean): ReadonlyM
   return own;
 }
 
+/** Whether any reading of a place's charger names a provider in `absorbed`: the line's label (the server's room leaves
+ *  it out, store/turn-limits.ts), the request's charged_by, or the provider of the host that served it (the kernel's
+ *  servedBy ?? charged_by, run-cap.ts). */
+function anyAbsorbed(absorbed: ReadonlySet<string>, ...chargers: unknown[]): boolean {
+  return absorbed.size > 0 && chargers.some((charger) => typeof charger === "string" && charger !== "" && absorbed.has(charger));
+}
+
 class JournalPrefixes {
   private readonly figures = new Map<number, Map<number, number>>();
-  constructor(private readonly rateOf: Rate | undefined, private readonly sessions: ReadonlyMap<string, number>) {}
+  /** `absorbed`: the run's platform-absorbed providers (runAbsorbed). A place any side calls absorbed counts $0 in a
+   *  prefix's amount: the room the server gives the runner leaves an absorbed line out by its label, while the cap's own
+   *  prefix sum leaves out the places it books to an absorbed charger. A figure one side left out and the other kept
+   *  would be credited against a charge it never counted, so the amount keeps only places neither side absorbs. Only
+   *  ever lowers the amount: a lower amount credits less, so the cap counts more of what it booked. */
+  constructor(private readonly rateOf: Rate | undefined, private readonly sessions: ReadonlyMap<string, number>,
+    private readonly absorbed: ReadonlySet<string> = new Set()) {}
 
   include(records: readonly EntryLike[], provider: string | undefined, billed: number | null, meter: "tokens" | "tools") {
     // A line is rounded once. Never grant more overlap than the line proves.
     const rate = this.rateOf?.(provider, meter) ?? 1;
     let remaining = Math.floor((billed === null ? 0 : actualMicros(billed) ?? 0) * rate);
-    const requests = new Set<string>();
+    const requests = new Map<string, unknown>();
     for (const record of records) {
-      const data = record.data as { turn?: number; usd?: number; givenBack?: boolean; unsent?: boolean };
+      const data = record.data as { turn?: number; usd?: number; givenBack?: boolean; unsent?: boolean; charged_by?: unknown; servedHost?: unknown };
       const id = record.conversationId, n = data?.turn;
       if (id === undefined || !n || !Number.isSafeInteger(n) || n < 1) continue;
       const key = id + ":" + n;
-      if (record.kind === RUNNER_RECORDS.request) requests.add(key);
-      if (record.kind !== RUNNER_RECORDS.turn || !requests.delete(key)) continue;
+      if (record.kind === RUNNER_RECORDS.request) requests.set(key, data.charged_by);
+      if (record.kind !== RUNNER_RECORDS.turn || !requests.has(key)) continue;
+      const chargedBy = requests.get(key);
+      requests.delete(key);
       const cost = data.givenBack || data.unsent ? { usd: 0, atMost: false } : turnCostOf(data);
       if (cost.usd === null || cost.atMost || (billed === null && cost.usd !== 0)) continue;
-      const rated = Math.min(remaining, Math.floor(cost.usd * 1e6 * rate));
+      const served = typeof data.servedHost === "string" ? servedProviderOfHost(data.servedHost) : undefined;
+      const absorbedHere = anyAbsorbed(this.absorbed, provider, chargedBy, served);
+      const rated = absorbedHere ? 0 : Math.min(remaining, Math.floor(cost.usd * 1e6 * rate));
       if (!Number.isSafeInteger(rated) || rated < 0) continue;
       const figures = this.figures.get(id) ?? new Map<number, number>();
       if (figures.has(n)) continue;
@@ -1618,10 +1636,12 @@ class JournalPrefixes {
       const { turn, ledgerId } = e.data as { turn?: number; ledgerId?: string };
       const n = turn ?? NaN;
       numbers.push(n);
-      // Only a reservation proved here can bridge a gap. The ordinary prefix stops at the first unknown.
+      // Only a reservation proved here can bridge a gap. The ordinary prefix stops at the first unknown. A reservation the
+      // request's charger absorbs bridges at $0 (anyAbsorbed).
       if (overlap && turn && ledgerId && Object.hasOwn(overlap, ledgerId)) {
         const figures = this.figures.get(e.conversationId) ?? new Map<number, number>();
-        if (!figures.has(turn)) figures.set(turn, overlap[ledgerId]!);
+        const chargedBy = (e.data as { charged_by?: unknown }).charged_by;
+        if (!figures.has(turn)) figures.set(turn, anyAbsorbed(this.absorbed, chargedBy) ? 0 : overlap[ledgerId]!);
         this.figures.set(e.conversationId, figures);
       }
       requests.set(e.conversationId, numbers);
@@ -1639,6 +1659,20 @@ class JournalPrefixes {
     }
     return result;
   }
+}
+
+/** The providers run `runId`'s prefixes count at $0 (JournalPrefixes): this server's absorbed ones (absorbed.ts
+ *  platformAbsorbed), less every name the run's own MCP servers book under (each saved server, each its revision grants
+ *  or pins, each its pane pinned at its start), the same set the runner's claim budget leaves out (store/turn-limits.ts
+ *  absorbedFor). */
+async function runAbsorbed(store: Store, runId: string): Promise<ReadonlySet<string>> {
+  if (absorbedProviders(process.env).size === 0) return new Set();
+  const run = await store.runs.get(runId);
+  const revision = run ? await store.agents.revision(run.revisionId) : undefined;
+  const launch = await launchOf(store, runId);
+  const saved = (await store.mcp.servers()).map((one) => one.name);
+  const own = ownMcpChargers(saved, (revision?.body as { tools?: unknown } | undefined)?.tools, revision?.mcpPin, launch?.paneMcpPin);
+  return platformAbsorbed(process.env, own);
 }
 
 /** A matched hold bounds admission only. Missing answers stay unknown for billing. */

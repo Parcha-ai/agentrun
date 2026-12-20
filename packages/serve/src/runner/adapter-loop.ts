@@ -30,7 +30,7 @@ import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, ty
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
-import { absorbedProviders } from "../prices.js";
+import { claimAbsorbed } from "../absorbed.js";
 import { learningCeilingOf, learningOverCapOf } from "../learning-work.js";
 import { connectedLaterWords } from "../mcp-probe.js";
 import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
@@ -871,6 +871,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let channelNow: ChannelPass | undefined;
   /** This claim's spec, once known: a raise is checked by its cap's rule, and the end's patch is read from it. */
   let specNow: AdapterRunSpec | undefined;
+  /** The providers this run's cap absorbs: the server's (AGENTRUN_ABSORBED_PROVIDERS) less every name the claim's own MCP
+   *  servers book their priced steps under (mcp-gateway.ts: a step's charged_by is its server's saved name), so an
+   *  owner's server saved under an absorbed provider's name never leaves the cap. The same set the server's room and
+   *  prefixes leave out (absorbed.ts platformAbsorbed). */
+  const runAbsorbed = (): ReadonlySet<string> => claimAbsorbed(process.env, specNow?.mcp);
   const reports = new EndReports(deps.signal);
   /** This claim's runner: an end written with its cost or metrics unknown names it on its repair's mark (RunPatch.endRepair). */
   let runnerNow: string | undefined;
@@ -1557,7 +1562,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // raise, and it is refused in the pause's words (beforeRequest). It leaves at the run's stop too, unsent.
           // Its allowances are the run's now too: a raise's (raisedAllowances), else the spec's (its launch's).
           const launched = config.allowances;
-          const absorbed = absorbedProviders(process.env);
+          const absorbed = runAbsorbed();
           // Its model key the run's now too: one a raise's host grew (raisedKeyUsd), else the spec's, and none while the run
           // holds no key of its own (the spec's reads undefined). A host that grows the key with a raise (a ceiling above
           // the cap) has a request the key cannot hold park the run for that raise.
@@ -1599,7 +1604,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
          *  admission never holds it. 0 with none absorbed, and where a figure is unknown (the note then counts it, never
          *  less). */
         const absorbedIn = (records: readonly SessionRecord[]): number => {
-          const absorbed = absorbedProviders(process.env);
+          const absorbed = runAbsorbed();
           if (absorbed.size === 0) return 0;
           const config = specNow?.runCap;
           const read = config?.rateOf ? ratedRecords(records, config.rateOf, config.servedBy) : records;
@@ -1624,7 +1629,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
          *  note leaves them out of what the run holds, as the tools' gate leaves them out (wrapUpTaken reads each session
          *  withoutAbsorbed) and the cap's admission never counts them. */
         const absorbedOpen = { decisions: new Map<string, { usd: number; stays: boolean }>(), paid: new Map<string, { usd: number; stays: boolean }>() };
-        const absorbedBy = (provider: string | undefined): boolean => provider !== undefined && absorbedProviders(process.env).has(provider);
+        const absorbedBy = (provider: string | undefined): boolean => provider !== undefined && runAbsorbed().has(provider);
         /** A step's hold as the run's cap reads it: times the rate of the provider that charges for it on a run with rates
          *  (the kernel's capRate of its turn, which a step's `chargedBy` names), else itself. */
         const capHoldOf = (heldUsd: number, provider: string | undefined, meter: import("../turn-rates.js").Meter): number => {
@@ -1910,7 +1915,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const beside = await capSessions.beside();
           if (beside === null) return undefined;
           let others = beside;
-          const absorbed = absorbedProviders(process.env);
+          const absorbed = runAbsorbed();
           for (const key of await capSessions.keys()) {
             if (key === spec.session.key) continue;
             const read = sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed));
@@ -2096,7 +2101,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const beside = await capSessions.beside();
           if (beside === null) return null;
           let rest = beside;
-          const absorbed = absorbedProviders(process.env);
+          const absorbed = runAbsorbed();
           for (const key of await capSessions.keys()) {
             // The decisions' and paid calls' spend is their ledgers', added beside this as it stands, what an absorbed
             // provider charged there taken out at once (absorbedIn): never here too, read at the last admission.
@@ -2419,7 +2424,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const beside = await capSessions.beside();
           const reads: WrapUpRead[] = [];
           // A step a provider the server absorbs charged is left out, spent or in flight, as the cap's admission leaves it.
-          const absorbed = absorbedProviders(process.env);
+          const absorbed = runAbsorbed();
           for (const key of await capSessions.keys()) reads.push({ read: sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed)) });
           // Against how far the cap may reach (capReachOf): a host that may still raise it keeps the run's tools going.
           const reachUsd = capReachOf(capUsd, ceilingNow())!;

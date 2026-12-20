@@ -12,3 +12,14 @@ test("AGENTRUN_ABSORBED_PROVIDERS names the providers; empty absorbs none", () =
   assert.deepEqual([...absorbedProviders({ AGENTRUN_ABSORBED_PROVIDERS: " jev , exa" })], ["jev", "exa"]);
   assert.equal(absorbedProviders({ AGENTRUN_ABSORBED_PROVIDERS: "" }).size, 0);
 });
+
+test("a claim's cap absorbs no provider its own MCP servers book under", async () => {
+  const { claimAbsorbed } = await import("../dist/absorbed.js");
+  const env = { AGENTRUN_ABSORBED_PROVIDERS: "typesafe,jev" };
+  assert.deepEqual([...claimAbsorbed(env, undefined)].sort(), ["jev", "typesafe"]);
+  assert.deepEqual([...claimAbsorbed(env, { tools: [{ name: "mcp:typesafe/search" }] })], ["jev"],
+    "an owner's server saved as typesafe books its priced steps under typesafe, so they stay under the cap");
+  assert.deepEqual([...claimAbsorbed(env, { tools: [], unconnected: ["jev"], leftOut: ["typesafe"] })], [],
+    "a pinned server left unconnected or out is still the run's own");
+  assert.deepEqual([...claimAbsorbed({}, { tools: [{ name: "mcp:typesafe/search" }] })], []);
+});
