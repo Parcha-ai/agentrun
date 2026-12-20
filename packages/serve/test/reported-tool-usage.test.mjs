@@ -8,6 +8,7 @@ import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
 import { readAheadFallbacks } from "../dist/read-ahead.js";
+import { paidPartsOverStore } from "../dist/store-view.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const digest = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
@@ -54,8 +55,8 @@ test("a replayed acknowledgement cannot append a second mismatch, even on a fres
 // ledgers and the served journal fold, then reopen the store for another read.
 for (const [scenario, childUsd, expected] of [
   ["agree", 1.5, 1.5],
-  ["higher", 3, 1.5],
-  ["lower", 0.2, 1.5],
+  ["higher", 3, 3],
+  ["lower", 0.2, 0.2],
   ["model key", 0.2, 0.2],
   ["other receipt", 1.5, null],
   ["other receipt on model key", 1.5, null],
@@ -134,6 +135,8 @@ for (const [scenario, childUsd, expected] of [
     if (onModelKey) assert.equal(lines.find((line) => line.charged_by === "other").on_model_key, true);
     if (redirected) assert.equal(lines.find((line) => line.charged_by === "other").usd, independent ? 0.4 : null);
     assert.equal(total.usd, expected);
+    // A same-receipt amount disagreement bills the acknowledged booking on /usage, as on the run read.
+    if (!redirected && scenario !== "model key") assert.equal((await db.snapshot(s => paidPartsOverStore(s, runId))).tools_usd, total.usd);
     if (expected === null) {
       const unmatched = lines.find((line) => line.charged_by === "other");
       if (!onModelKey) assert.deepEqual([unmatched.absorbed, unmatched.billable, unmatched.held_usd], ["cut_unpriced", false, 2]);
