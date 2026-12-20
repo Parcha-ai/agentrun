@@ -414,7 +414,7 @@ function priceRanks(entries: EntryLike[], pending: Set<string>, attempts: readon
 }
 
 export type OperatorOverlap = { rankTags: Map<number, Set<string>>; pending: Set<RunUsageLine> };
-type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; pendingReport?: true; absorbed?: Absorbed; onModelKey?: true };
+type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; pendingReport?: true; absorbed?: Absorbed; onModelKey?: true; decision?: true };
 
 /** A workflow decision's receipt as the lines read it (store-reads/decisions.ts): by its `decision_id`, which its
  *  request's booking names (`decision:<id>`), the model and provider that answered it, and how its cost was reached. */
@@ -576,7 +576,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
         continue;
       }
       // A receipt that names no model leaves `model` null: its provider is said as the provider, never as a model.
-      groups.set(turnOf(e), receipt ? { meter: "tokens", name: named(receipt.model), provider: named(receipt.provider), at: at(e) } : { meter: "tokens", name: null, provider: null, at: at(e) });
+      groups.set(turnOf(e), receipt ? { meter: "tokens", name: named(receipt.model), provider: named(receipt.provider), at: at(e), decision: true } : { meter: "tokens", name: null, provider: null, at: at(e), decision: true });
       if (receipt?.cost_basis === "reported") reported.add(turnOf(e));
       else if (receipt?.cost_basis === "estimate") estimated.add(turnOf(e));
       const usage = (receipt?.usage ?? undefined) as { input_tokens?: unknown; output_tokens?: unknown } | undefined;
@@ -738,7 +738,10 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const unmetered = Math.max(0, booked.unmetered - told.filter((turn) => noUsage.has(turn)).length);
       // A decision's booking keeps no price table's mark: its receipt says how its cost was reached.
       const priced = { reported: booked.priced.reported + turns.filter((turn) => reported.has(turn)).length, estimated: booked.priced.estimated + turns.filter((turn) => estimated.has(turn)).length };
-      lines.push({ meter: "tokens", model: group.name, provider: group.provider ?? null, charged_by: group.chargedBy?.provider ?? null, ...(group.chargedBy?.fallback ? { charged_by_fallback: true as const } : {}), quantity: input + output + cacheRead + cacheWrite, unit: "token", basis: costBasisOf({ priced }), ...group.at, ...costWordsOf(booked.parts), requests: booked.requests, tokens: { input, output, cache_read: cacheRead, cache_write: cacheWrite }, unmetered_requests: unmetered, ...(booked.stopped.requests > 0 ? { stopped_requests: booked.stopped.requests, stopped_usd: Math.round(booked.stopped.usd * 1e12) / 1e12 } : {}) });
+      const line: RunUsageLine = { meter: "tokens", model: group.name, provider: group.provider ?? null, charged_by: group.chargedBy?.provider ?? null, ...(group.chargedBy?.fallback ? { charged_by_fallback: true as const } : {}), quantity: input + output + cacheRead + cacheWrite, unit: "token", basis: costBasisOf({ priced }), ...group.at, ...costWordsOf(booked.parts), requests: booked.requests, tokens: { input, output, cache_read: cacheRead, cache_write: cacheWrite }, unmetered_requests: unmetered, ...(booked.stopped.requests > 0 ? { stopped_requests: booked.stopped.requests, stopped_usd: Math.round(booked.stopped.usd * 1e12) / 1e12 } : {}) };
+      // The admission projection never bridges a decision's line as absorbed (boundedJournal): kept apart, off the line.
+      if (group.decision && options.unknowns instanceof AdmissionSteps) options.unknowns.decisions.add(line);
+      lines.push(line);
     } else if (group.meter === "tools") {
       // `reported` when every charge with a figure was settled at its provider's own (monid's answer says what it
       // charged); `estimate` when any was settled at a price this server holds (an MCP tool's owner's, Parallel's, a
@@ -1555,6 +1558,9 @@ function actualMicros(usd: number): number | null {
  * hole, in which case later bookings stay unproven until it closes. */
 class AdmissionSteps extends Map<RunUsageLine, string[]> {
   through?: (overlap: Record<string, number>) => JournalThrough;
+  /** The `tokens` lines that book decisions: their charger is a decision provider's id, not the one the kernel's
+   *  absorbs read, so boundedJournal never bridges them as absorbed. */
+  readonly decisions = new Set<RunUsageLine>();
 }
 
 /** The conversation each session's prefix is proven from: the session keys, and on a pane (only its stored launch
@@ -1644,7 +1650,7 @@ class JournalPrefixes {
 
 /** A matched hold bounds admission only. Missing answers stay unknown for billing. A model request of a provider this
  *  server absorbs (absorbed.ts) holds no reservation, and none is needed: the run's cap never counts it, so one with no
- *  figure counts as nothing for room here (`absorbedModel`). */
+ *  figure counts as nothing for room here (`absorbedModel`). A decision never counts so (AdmissionSteps.decisions). */
 export async function boundedJournal(store: Store, runId: string, turnId: string, boundaries: readonly UsageTurnBoundary[],
   lines: UsageCutLine[], originals: RunUsageLine[], unknowns: Map<RunUsageLine, string[]>) {
   const charges = await keptCharges(store, runId, turnId);
@@ -1657,7 +1663,7 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
     const source = originals[index]!;
     if (boundaries.length > 1 && !(source as RunUsageLine & { turnId?: string }).turnId) return;
     if (!line.billable || line.providerMicros !== null) continue;
-    if (absorbedModel(line, absorbed)) {
+    if (!(unknowns instanceof AdmissionSteps && unknowns.decisions.has(source)) && absorbedModel(line, absorbed)) {
       const known = actualMicros(source.so_far_usd ?? 0);
       if (known === null) return;
       projected[index] = { ...line, providerMicros: known };
@@ -1690,13 +1696,13 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
   return (reserved > 0 || bridged) && Number.isSafeInteger(reserved) ? { lines: projected, reserved, overlap } : undefined;
 }
 
-/** Whether `line` is model requests of a provider this server absorbs: a `tokens` line, whose charger the server
- *  assigns from the request's route (chargedByOf, or a decision's provider). Never a `tools` line: a paid step of the
- *  run's own MCP server is booked under the server's saved name (mcp-gateway.ts), whatever that name is. */
-const absorbedModel = (line: UsageCutLine, absorbed: ReadonlySet<string>): boolean => {
-  const charger = line.charged_by ?? line.provider;
-  return line.meter === "tokens" && !!charger && absorbed.has(charger);
-};
+/** Whether `line` is the run's own model requests of a provider this server absorbs: a `tokens` line whose
+ *  `charged_by` (the charger the server assigns from the request's route, chargedByOf, as the kernel's absorbs reads
+ *  it) is absorbed. Its `provider` never decides: a line with no charger, a decision's included, is not absorbed. Never
+ *  a `tools` line: a paid step of the run's own MCP server is booked under the server's saved name (mcp-gateway.ts),
+ *  whatever that name is. The caller leaves decisions' lines out besides. */
+const absorbedModel = (line: UsageCutLine, absorbed: ReadonlySet<string>): boolean =>
+  line.meter === "tokens" && !!line.charged_by && absorbed.has(line.charged_by);
 
 // Match the entire decision epoch including retries. A missing reply still has no price.
 async function decisionRoom(store: Store, runId: string, turnId: string, boundaries: readonly UsageTurnBoundary[],

@@ -28,13 +28,13 @@ const CAP = 5;
 const LEASE = 180_000;
 const MODEL = "openai/gpt-5";
 
-async function started(t, { pane }) {
+async function started(t, { pane, model }) {
   const clock = { now: Date.parse("2026-01-01T00:00:00Z") };
   const { store } = await storeOn(t, { clock });
   await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read." } });
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
     body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", maxCostUsd: CAP, turnRates: { "*": 1 },
-      features: { turn_budget_v1: true, live_usage_v1: true }, initialTurnId: "one", ...(pane ? { pane: "codex" } : {}),
+      features: { turn_budget_v1: true, live_usage_v1: true }, initialTurnId: "one", ...(pane ? { pane: "codex" } : {}), ...(model ? { model } : {}),
       hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }),
   });
   const claim = await store.claim("run", "runner-a", { leaseMs: LEASE });
@@ -78,7 +78,7 @@ async function sample(store) {
 }
 
 const request = (turn, model, heldUsd) => ({ kind: "runner.request", data: { turn, model, heldUsd } });
-const answer = (turn, usd) => ({ kind: "runner.turn", data: { turn, usd } });
+const answer = (turn, usd, more = {}) => ({ kind: "runner.turn", data: { turn, usd, ...more } });
 
 let asked = 0;
 /** A $1 paid search now: "admitted" (then given back), "refused" (the cap's refusal for room) or "unavailable" (no
@@ -154,4 +154,42 @@ test("the cut, the live usage feed and GET /runs/{id}/usage read the same whethe
   const absorbed = await read("openai");
   const not = await read("anthropic");
   assert.deepEqual(absorbed, not);
+});
+
+
+// Which charger decides: a line's `charged_by` (chargedByOf: the deployment its gateway said served it), the charger
+// the kernel's absorbs reads; never its `provider`. The run's model is pinned on anthropic and sent there directly
+// (provider "anthropic"), while the deployment that served its timed-out request was OpenAI's (charged_by "openai").
+for (const [absorbed, bridged] of [["openai", true], ["anthropic", false]]) {
+  test(`a timed-out request charged to openai on an anthropic route ${bridged ? "is bridged with openai absorbed" : "is not bridged with only anthropic absorbed"}`, async (t) => {
+    withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: absorbed });
+    const { store, claim, harness } = await started(t, { pane: false, model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } });
+    const { book, sessions } = await shaped(harness, store, false);
+    await book([request(1, "claude-sonnet-5-5", 1), answer(1, 1), request(2, "claude-sonnet-5-5", 0.5), answer(2, null, { servedHost: "api.openai.com" })]);
+    const s = await sample(store);
+    const unpriced = s.lines.filter((line) => line.meter === "tokens" && line.providerMicros === null);
+    assert.deepEqual(unpriced.map(({ provider, charged_by }) => ({ provider, charged_by })), [{ provider: "anthropic", charged_by: "openai" }], JSON.stringify(s.lines));
+    assert.equal(!!s.admissionJournal, bridged, JSON.stringify(s.admissionJournal));
+    assert.equal(await searchOf(store, claim, sessions), bridged ? "admitted" : "unavailable");
+  });
+}
+
+// A decision's line names the decision provider's id, not the charger the kernel's absorbs read, so it is never
+// bridged as absorbed: here a Jev decision on a host whose operator bills decisions to TypeSafe (its line charged to
+// "typesafe"), with both absorbed, still holds the cut incomplete when it times out.
+test("a decision's line whose charger and provider are both absorbed, with no figure, still holds the cut incomplete", async (t) => {
+  const { appendDecision } = await import("../dist/workflow/decisions.js");
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "jev,typesafe" });
+  const { store, claim, harness } = await started(t, { pane: false });
+  const { book, sessions } = await shaped(harness, store, false);
+  await book([request(1, MODEL, 1), answer(1, 1), request(2, "decision:d1", 0.5), answer(2, null)]);
+  await appendDecision(harness, { v: 1, at: new Date(0).toISOString(), node: "check", kind: "judge", item: null, execution_path: "check", request_sha256: null, request_bytes: 2,
+    model: "jev-1.16.0", questions: {}, answers: {}, rule: null, action: null, usage: null, cost_usd: null, latency_ms: 0, status: "failed", provider: "jev", decision_id: "d1" }, ctx);
+  await store.settings.putIfAbsent(`runner-jev.run`, { decisions: { [claim.epoch]: { billable: true, calls: 1, usd: null, unpriced: 1, so_far_usd: 0 } } });
+  const s = await sample(store);
+  const decision = s.lines.filter((line) => line.meter === "tokens" && line.provider === "jev");
+  assert.equal(decision.length, 1, JSON.stringify(s.lines));
+  assert.equal(decision[0].providerMicros, null);
+  assert.equal(s.admissionJournal, undefined, "a decision is never bridged as absorbed");
+  assert.equal(await searchOf(store, claim, sessions), "unavailable");
 });
