@@ -13,6 +13,7 @@ import { join, relative } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { cli, scratch as scratchOf } from "./support.mjs";
+import { startingSignals } from "../lib/codex.mjs";
 
 /** A scratch HOME whose Codex config and cache are its own: none of this machine's (CODEX_HOME, XDG_CACHE_HOME). */
 function scratch(name, codexConfig) {
@@ -1928,4 +1929,19 @@ test("a stop while it starts that waits on a cancel the server never answers: no
   second.child.kill("SIGTERM");
   await second.closed;
   assert.equal(refusing.seen.cancels.length, 1, "one cancel");
+});
+
+test("startingSignals: handed on, its handlers stay, taking no signal, till off(), so no signal meets none before the TUI's own are in place", () => {
+  const count = () => ["SIGINT", "SIGTERM", "SIGHUP"].map((signal) => process.listenerCount(signal));
+  const before = count();
+  let undone = 0;
+  const starting = startingSignals(async () => void (undone += 1));
+  assert.deepEqual(count(), before.map((n) => n + 1));
+  assert.equal(starting.go(), true);
+  assert.deepEqual(count(), before.map((n) => n + 1), "kept after go()");
+  // Handed on: taken by none of its handlers (each would cancel and exit this process).
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.emit(signal, signal);
+  assert.equal(undone, 0);
+  starting.off();
+  assert.deepEqual(count(), before);
 });

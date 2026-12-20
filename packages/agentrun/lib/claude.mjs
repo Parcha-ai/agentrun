@@ -14,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
-import { childSignals, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
+import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, attachPath, attachRefusal, call, cancelUnattached, endOf, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
@@ -185,7 +185,7 @@ export const CLAUDE = {
     }
 
     // Stopped while it started (a cancel still out): no TUI, and no launch folder. From here to the TUI's start nothing
-    // waits, so no signal comes between.
+    // waits, so no signal comes between; one that lands meanwhile goes to the TUI (startingSignals' handlers stay till off).
     if (starting && !starting.go()) return await starting.stopping;
     // Every file the TUI writes is in the launch folder (claudeLaunch), removed once the TUI has exited.
     const launch = claudeLaunch(shim, { env });
@@ -194,11 +194,12 @@ export const CLAUDE = {
     const tui = spawn(program, launch.args, { stdio: "inherit", cwd: launch.cwd, env: launch.env });
     // Ctrl-C is the TUI's; a SIGTERM or SIGHUP is passed on to it, and its folder is removed once it has exited.
     const signals = childSignals(tui);
+    starting?.off();
     // Why the TUI was closed here: the run's end (`{ status }`, from a read), or the socket's final close (closedWords).
     let ended;
     let closed;
     let exited = false;
-    const close = () => void tui.kill("SIGTERM");
+    const close = () => endChild(tui);
     shim.closed.then((how) => !exited && !ended && ((closed = how), close()));
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     // Each watching read has WATCH_MS, and any still out when the TUI exits is dropped: a server gone quiet never holds

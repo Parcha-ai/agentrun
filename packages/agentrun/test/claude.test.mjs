@@ -40,7 +40,9 @@ if (args[0] === "--version") {
 mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true });
 writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/telemetry", "x");
 writeFileSync(process.env.SAW, JSON.stringify({ args, self: process.argv[1], cwd: process.cwd(), env: process.env, pid: process.pid }));
-for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => setTimeout(() => (mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true }), writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/at-exit", "x"), process.exit(0)), 300));
+// FAKE_HANG: it takes no SIGTERM (a TUI that hangs).
+if (process.env.FAKE_HANG) process.on("SIGTERM", () => {});
+else for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => setTimeout(() => (mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true }), writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/at-exit", "x"), process.exit(0)), 300));
 setTimeout(() => process.exit(0), Number(process.env.FAKE_STAY_MS || 0));
 `;
 
@@ -266,6 +268,15 @@ test("the run's end closes the TUI and says so; a message too large for the run'
   const tooBig = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--run", "run-7", "--base-url", big.base, "--claude", claude], { cwd: dir });
   assert.equal(tooBig.code, 1, tooBig.err);
   assert.ok(tooBig.err.includes(`agentrun claude: a message was too large for the run's connection, so the server closed it. The run goes on.\n  To attach again: agentrun claude --run run-7 --base-url ${big.base}\n`), tooBig.err);
+
+  // A TUI that takes no SIGTERM is made to end (a SIGKILL after 5 s): the run's end never leaves the command waiting.
+  const hung = await standIn(t, { closeWith: { code: 1000, reason: "the run ended", afterMs: 300 }, endsWith: "cancelled" });
+  const hungAt = Date.now();
+  const hangs = await cli({ ...env, FAKE_STAY_MS: "60000", FAKE_HANG: "1" }, ["claude", "--run", "run-7", "--base-url", hung.base, "--claude", claude], { cwd: dir });
+  assert.equal(hangs.code, 0, hangs.err);
+  assert.ok(Date.now() - hungAt < 20_000, `ended ${Date.now() - hungAt} ms in, its TUI killed`);
+  assert.match(hangs.err, /run run-7 ended \(cancelled\)/);
+  assert.deepEqual(readdirSync(join(dir, "tmp")), [], "its launch folder removed");
 });
 
 /** A platform package as npm publishes the SDK's (package/claude), its binary FAKE_CLAUDE; and a registry serving it. */

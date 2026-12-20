@@ -187,8 +187,15 @@ export function keptTerminal(out, stdin = process.stdin, run = spawnSync) {
   };
 }
 
-/** How long a TUI has to end after a SIGTERM or SIGHUP passed on to it, before a SIGKILL. */
+/** How long a TUI has to end after a SIGTERM or SIGHUP passed on to it, or one of this command's own, before a SIGKILL. */
 const KILL_MS = 5_000;
+
+/** `child` asked to end (`signal`), then made to after `killMs`: a TUI that hangs, or takes no SIGTERM, never holds this
+ *  command and its folder. */
+export function endChild(child, signal = "SIGTERM", killMs = KILL_MS) {
+  child.kill(signal);
+  setTimeout(() => child.kill("SIGKILL"), killMs).unref();
+}
 
 /** While `child`, a TUI on this terminal, runs. Ctrl-C is its own: the terminal sends SIGINT to the whole group, and this
  *  process waits. A SIGTERM or SIGHUP to this process, or to its group (a closed terminal, a dropped connection), is
@@ -199,8 +206,7 @@ export function childSignals(child, killMs = KILL_MS) {
   const signals = { by: undefined };
   const pass = (signal) => {
     signals.by ??= signal;
-    child.kill(signal);
-    setTimeout(() => child.kill("SIGKILL"), killMs).unref();
+    endChild(child, signal, killMs);
   };
   process.on("SIGINT", ignore);
   process.on("SIGTERM", pass);
@@ -215,11 +221,15 @@ export const QUIET = Object.freeze({ stdout: { write: () => true }, stderr: { wr
 /** While a command starts, before its TUI: a Ctrl-C, SIGTERM or SIGHUP calls `undo(signal)` (a run it started, cancelled),
  *  then each cleanup given to `also` (a folder made meanwhile), and exits as signalled says; a second signal meanwhile
  *  ends it at once. `go()`, just before the TUI is started, hands signals on to it (true), or says a stop is under way
- *  (false): then no TUI is started, and the stop ends the command (`stopping`, which never settles, is awaited). */
+ *  (false): then no TUI is started, and the stop ends the command (`stopping`, which never settles, is awaited). Handed
+ *  on, its handlers stay, taking no signal, until `off()` once the TUI's own are in place (childSignals): a signal that
+ *  met no handler between would end this process where it lands. */
 export function startingSignals(undo) {
   const cleanups = [];
   let stopping = false;
+  let handed = false;
   const stop = async (signal) => {
+    if (handed) return;
     stopping = true;
     off();
     try {
@@ -237,7 +247,7 @@ export function startingSignals(undo) {
   };
   const off = () => ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.off(signal, stop));
   ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.on(signal, stop));
-  return { also: (cleanup) => void cleanups.push(cleanup), go: () => !stopping && (off(), true), stopping: new Promise(() => {}) };
+  return { also: (cleanup) => void cleanups.push(cleanup), go: () => !stopping && (handed = true), off, stopping: new Promise(() => {}) };
 }
 
 /** A command's exit status when a signal passed on to its TUI ended it: 128 and the signal's number, as a shell's. */
@@ -509,12 +519,13 @@ export const CODEX = {
     if (starting && !starting.go()) return await starting.stopping;
     const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(comeBack(args))], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
     const signals = childSignals(codex);
+    starting?.off();
     end = (status) => {
       if (ended) return;
       ended = { status };
-      codex.kill("SIGTERM");
+      endChild(codex);
     };
-    refuse = () => void codex.kill("SIGTERM");
+    refuse = () => endChild(codex);
     // Refused before Codex was started: it is closed at once.
     if (refusedWith !== undefined) refuse();
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
