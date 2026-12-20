@@ -57,3 +57,46 @@ for (const gateway of [502, 504]) {
     assert.match(said.join(""), new RegExp(`GET /runs/run-9: unavailable: The server's gateway answered ${gateway}`));
   });
 }
+
+// The attach route's answers, raw, one per connection in turn (the last again): what paneUp's probe reads and how long.
+async function attachAnswers(t, answers) {
+  const { createServer: createNet } = await import("node:net");
+  let i = 0;
+  const server = createNet((socket) => {
+    socket.on("error", () => {});
+    socket.once("data", () => answers[Math.min(i++, answers.length - 1)](socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}/v2`;
+}
+const switched = (socket) => socket.end("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+const answered = (status) => (socket) => socket.end(`HTTP/1.1 ${status} X\r\nContent-Length: 0\r\n\r\n`);
+const dropped = (socket) => socket.destroy();
+const bare = { fail: (code, text) => Object.assign(new Error(text), { code }) };
+const quiet = { stderr: { write() {} } };
+
+test("an answer on the upgrade that is no refusal (none at all, 429, 502, 503, a 404 before the session is up) never runs the refusal's undoing: the wait goes on to 101", { timeout: 30_000 }, async (t) => {
+  const base = await attachAnswers(t, [dropped, answered(429), answered(502), answered(503), answered(404), switched]);
+  let undone = 0;
+  await paneUp({ cli: bare, target: { base, token: TOKEN }, io: quiet, runId: "r", path: "/v2/runs/r/attach/codex", name: "codex", label: "Codex session", patient: true, refused: async () => void (undone += 1) });
+  assert.equal(undone, 0);
+});
+
+test("a keep-alive 403 with Content-Length is read at its length, never waited out", { timeout: 30_000 }, async (t) => {
+  const body = JSON.stringify({ error: { message: "Said at its length." } });
+  const base = await attachAnswers(t, [(socket) => socket.write(`HTTP/1.1 403 Forbidden\r\nContent-Length: ${body.length}\r\nConnection: keep-alive\r\n\r\n${body}`)]);
+  let undone = 0;
+  const started = Date.now();
+  await assert.rejects(paneUp({ cli: bare, target: { base, token: TOKEN }, io: quiet, runId: "r", path: "/p", name: "codex", label: "Codex session", refused: async () => void (undone += 1) }), /Said at its length\./);
+  // Below the 2 s the probe waits a refusal's body out: read at its length, not at the wait's end.
+  assert.ok(Date.now() - started < 1_900, `took ${Date.now() - started} ms`);
+  assert.equal(undone, 1);
+});
+
+test("a refusal past 16 KiB is cut at the bound, never waited out, and says the plain line", { timeout: 30_000 }, async (t) => {
+  const base = await attachAnswers(t, [(socket) => socket.write(`HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\nea60\r\n${"y".repeat(60_000)}`)]);
+  const started = Date.now();
+  await assert.rejects(paneUp({ cli: bare, target: { base, token: TOKEN }, io: quiet, runId: "r", path: "/p", name: "codex", label: "Codex session" }), /refused \(403\)/);
+  assert.ok(Date.now() - started < 1_900, `took ${Date.now() - started} ms`);
+});

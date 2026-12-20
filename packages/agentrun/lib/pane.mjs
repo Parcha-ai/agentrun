@@ -496,6 +496,75 @@ export async function sayCapKept({ cli, target, io, say, runId, cap }) {
   return line;
 }
 
+/** How long a refused attach's cancel (cancelUnattached) has, its read of the run and its cancel together: past it, the
+ *  cancel is unconfirmed and the refusal is said. */
+export const CANCEL_MS = 5_000;
+
+/** The most timeline pages a refused attach's cancel reads to count a run's messages: past them, the run has work. */
+const COUNT_PAGES = 20;
+
+/** A person's message on a run's timeline: a `user_message` with words, never a grade's (an id ending `:feedback`). */
+const personMessage = (row) => row?.kind === "user_message" && typeof row.text === "string" && row.text.trim() !== "" && !String(row.id ?? "").endsWith(":feedback");
+
+/** Cancels run `runId`, one this command started and never attached a terminal to (a refused attach), while it has no
+ *  work but what this command gave it: read first (GET /runs/{run_id}), then its messages counted on its timeline (GET
+ *  /runs/{run_id}/timeline: the run read names no count of turns or messages), it is cancelled only while it holds at
+ *  most `ownMessages` (1 for a run started with a task, its own first message; 0 for one started with none). A message
+ *  more is another client's work, never cancelled here: the run is left, said in one line. The cancel route answers once
+ *  the cancel is queued (202): said as requested, or nothing for a run that had ended (`already_terminal`, or 409 and
+ *  410). A read or a cancel that fails, or that `deadlineMs` (CANCEL_MS) passes, is said in one line with how to cancel
+ *  it. Never throws, and never takes past `deadlineMs`: the refusal is still what is said after it. */
+export async function cancelUnattached({ cli, target, io, say, runId, ownMessages = 0, deadlineMs = CANCEL_MS }) {
+  const signal = AbortSignal.timeout(deadlineMs);
+  let timer;
+  const expired = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ late: true }), deadlineMs);
+    timer.unref?.();
+  });
+  const within = (method, path) => Promise.race([call(cli, target, io, method, path, undefined, { signal }).then((done) => (Object.keys(done).length ? done : { late: true }), (error) => ({ refused: { message: error instanceof Error ? error.message : String(error) } })), expired]);
+  const unconfirmed = (why) => io.stderr.write(`${say}: run ${runId} was not cancelled (${printable(why).slice(0, 200)}): cancel it with agentrun runs cancel ${runId}\n`);
+  const late = `no answer within ${Math.round(deadlineMs / 1000)} s`;
+  const run = `/runs/${encodeURIComponent(runId)}`;
+  try {
+    const read = await within("GET", run);
+    if (read.late) return unconfirmed(late);
+    if (!read.answer) return unconfirmed(read.refused?.message ?? "its state could not be read");
+    // Ended already: nothing to cancel, and nothing more to say.
+    if (endOf(read.answer)) return;
+    // Its person's messages, page by page: more than its own is work another client gave it.
+    let messages = 0;
+    let after = 0;
+    let whole = false;
+    for (let page = 0; page < COUNT_PAGES && messages <= ownMessages; page++) {
+      const listed = await within("GET", `${run}/timeline?after=${after}&wait_ms=0`);
+      if (listed.late) return unconfirmed(late);
+      if (!listed.answer) return unconfirmed(listed.refused?.message ?? "its messages could not be read");
+      const rows = Array.isArray(listed.answer.rows) ? listed.answer.rows : [];
+      messages += rows.filter(personMessage).length;
+      if (listed.answer.has_more !== true) {
+        whole = true;
+        break;
+      }
+      // More said, and a cursor that cannot read on to it (none, or one that does not move): the timeline is not read
+      // whole, so the run is left running.
+      if (typeof listed.answer.next_after !== "number" || listed.answer.next_after <= after) break;
+      after = listed.answer.next_after;
+    }
+    if (messages > ownMessages || !whole) return void io.stderr.write(`${say}: run ${runId} was left running: another client has sent it work. Cancel it with agentrun runs cancel ${runId} if it is not wanted.\n`);
+    const done = await within("POST", `${run}/cancel`);
+    if (done.late) return unconfirmed(late);
+    if (done.answer) {
+      if (done.answer.already_terminal === true) return;
+      return void io.stderr.write(`${say}: run ${runId}: cancellation requested, as its terminal was refused, so nothing more runs or bills.\n`);
+    }
+    // A run that ended already (409, 410) has nothing to cancel, and nothing more to say.
+    if (done.refused?.status === 409 || done.refused?.status === 410) return;
+    unconfirmed(done.refused?.message ?? "no answer");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The server's socket for `base` (http or https). */
 export function dial(base, connectors = { tcp, tls }) {
   const secure = base.protocol === "https:";
@@ -513,14 +582,45 @@ const REFUSAL_READ_MS = 2_000;
 /** The most of a server's refusal message printed. */
 const REFUSAL_CHARS = 300;
 
-/** The server's words in a refused handshake's answer `raw` (its head and as much of its body as came): the `message` of
- *  a JSON `{"error": {"code", "message"}}` body, alone, made safe for a terminal and bounded; else undefined. */
-export function refusalMessage(raw) {
+/** A refused handshake's answer `raw` (its bytes as latin1 text: one character a byte) read as HTTP reads it: its body,
+ *  de-chunked when it came `Transfer-Encoding: chunked` (as an edge re-frames an origin's answer, keeping the connection
+ *  alive), else to its `Content-Length` or as far as it came. `whole`: the body is all in (the last chunk, or its length
+ *  reached); `body`: what of it came, undefined for an answer that is no HTTP response or a chunk that is no chunk. */
+export function refusalBody(raw) {
   const end = raw.indexOf("\r\n\r\n");
-  if (end < 0) return undefined;
+  if (end < 0) return { whole: false };
+  const head = raw.slice(0, end);
+  let rest = raw.slice(end + 4);
+  if (!/^transfer-encoding:[^\r\n]*\bchunked\b/im.test(head)) {
+    const length = /^content-length:\s*(\d+)\s*$/im.exec(head);
+    if (!length) return { whole: false, body: rest };
+    const size = Number(length[1]);
+    return { whole: rest.length >= size, body: rest.slice(0, size) };
+  }
+  let body = "";
+  for (;;) {
+    const line = rest.indexOf("\r\n");
+    if (line < 0) return { whole: false, body };
+    const size = rest.slice(0, line).split(";")[0].trim();
+    if (!/^[0-9a-fA-F]{1,8}$/.test(size)) return { whole: true };
+    const n = Number.parseInt(size, 16);
+    if (n === 0) return { whole: true, body };
+    if (rest.length < line + 2 + n + 2) return { whole: false, body };
+    if (rest.slice(line + 2 + n, line + 4 + n) !== "\r\n") return { whole: true };
+    body += rest.slice(line + 2, line + 2 + n);
+    rest = rest.slice(line + 4 + n);
+  }
+}
+
+/** The server's words in a refused handshake's answer `raw` (refusalBody's bytes): the `message` of a JSON
+ *  `{"error": {"code", "message"}}` body, alone, made safe for a terminal and bounded; else undefined (no body, a body
+ *  that is no JSON, a chunk that is no chunk). */
+export function refusalMessage(raw) {
+  const { body } = refusalBody(raw);
+  if (body === undefined) return undefined;
   let said;
   try {
-    said = JSON.parse(raw.slice(end + 4))?.error?.message;
+    said = JSON.parse(Buffer.from(body, "latin1").toString("utf8"))?.error?.message;
   } catch {
     return undefined;
   }
@@ -559,6 +659,8 @@ function probe(base, path, token, signal) {
     // A refusal whose body the socket lost (a reset, a stall) is still the refusal: its status kept, no words of its own.
     socket.setTimeout(15_000, () => done(refused));
     socket.once("error", () => done(refused));
+    // A connection closed before any answer is none (0), at once: never left for the 15 s timeout.
+    socket.once("close", () => (refused ? words() : done(0)));
     socket.once(ready, () => {
       socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
     });
@@ -566,13 +668,13 @@ function probe(base, path, token, signal) {
     /** A refusal's status once its head is in (401, 403); 0 before. */
     let refused = 0;
     // The words of a refusal: its body read whole (Content-Length), or to the socket's end, within its bounds.
-    const words = () => done(refused, refusalMessage(Buffer.from(head, "latin1").toString("utf8")));
+    const words = () => done(refused, refusalMessage(head));
     socket.on("data", (chunk) => {
       head += chunk.toString("latin1");
       if (refused) {
-        const end = head.indexOf("\r\n\r\n");
-        const length = /^content-length:\s*(\d+)/im.exec(head.slice(0, end < 0 ? head.length : end));
-        if (head.length >= REFUSAL_MAX || (end >= 0 && length && head.length - end - 4 >= Number(length[1]))) words();
+        // Its body whole (its length reached, or its last chunk in: a chunked answer may keep the connection open), or
+        // as much as the bounds read.
+        if (head.length >= REFUSAL_MAX || refusalBody(head).whole) words();
         return;
       }
       const line = /^HTTP\/1\.1 (\d{3})/.exec(head);
@@ -596,7 +698,7 @@ export const attachPath = (target, runId, cli) => `${new URL(target.base).pathna
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
  *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
  *  returns), as an attached TUI ends with the run, instead of a failure. */
-export async function paneUp({ cli, target, io, runId, path, name, label, say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended }) {
+export async function paneUp({ cli, target, io, runId, path, name, label, say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended, refused }) {
   const base = new URL(target.base);
   const until = Date.now() + READY_MS;
   let said = "";
@@ -607,7 +709,11 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
     if (signal?.aborted) return;
     if (status === 101) return;
     // Refused, the person is told so in the server's words, never left to wait out a run that then ends unattached.
-    if (status === 401 || status === 403) throw cli.fail(1, attachRefusal(status, message));
+    if (status === 401 || status === 403) {
+      // What a refusal leaves to undo (`refused`: a run this command started, cancelled), before it is said.
+      await refused?.();
+      throw cli.fail(1, attachRefusal(status, message));
+    }
     if (Date.now() - readAt < READ_MS) {
       await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
       continue;
