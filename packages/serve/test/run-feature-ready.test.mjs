@@ -226,6 +226,22 @@ test("R13: a start held to a turn budget whose learned workflow asks a decision 
   assert.deepEqual(launch.features, ON);
 });
 
+test("R6d: a held start whose model is refused starts though its learned workflow asks a model with no price: its agent never runs, so the catalog is never read for it", async () => {
+  const refused = { message: "No key for this model here.", fields: [], details: {} };
+  let reads = 0;
+  const price = async () => (reads++, null);
+  const learned = [learnedFlow("unpriced/two")];
+  const started = await prepare({ host_scope: scope, hold: true, learning: "use" }, { scoped: async () => ON, ownModelKey: false, refused, learned, price }).launched.then((made) => made, (error) => ({ error }));
+  assert.equal(started.error, undefined, `started, not refused: ${started.error?.message}`);
+  const { launch } = started;
+  assert.equal(launch.hold.refused.message, refused.message, "held, its model refused: its agent never starts");
+  assert.deepEqual(launch.features, ON);
+  assert.equal(reads, 0, "nothing asked of OpenRouter's catalog for a start that can run no learned workflow");
+  // With its model and its key, the same start runs its agent, so the workflow is priced and refused.
+  await assert.rejects(prepare({ host_scope: scope, hold: true, learning: "use" }, { scoped: async () => ON, learned, price }).launched, (error) => error.code === "agent_not_runnable");
+  assert.equal(reads, 1);
+});
+
 test("R13 (flags off): with no turn budget pinned the same learned workflow starts as on main, its price never read", async () => {
   let reads = 0;
   const price = async () => (reads++, null);
