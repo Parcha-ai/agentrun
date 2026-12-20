@@ -283,13 +283,13 @@ function githubAnswerOf(body: unknown): HostVerdict {
 
 /** The key a message check's verdicts are sealed with, from the server's seal key: never the seal key itself. */
 const verdictKey = (sealKey: Buffer): Buffer => createHmac("sha256", sealKey).update("agentrun message_check verdict/1").digest();
-/** What a `message_check` ask says, in one order: its id, run, agent, workspace, person, labels, source, text and whether
- *  it is a probe, as a SHA-256 digest. A verdict's seal covers it, so an ask rewritten in the store between its ask and
+/** What a `message_check` ask says, in one order: its id, run, agent, workspace, person, labels, source, text and its
+ *  probe flag as stored (any value a host could read as a probe changes it), as a SHA-256 digest. A verdict's seal covers it, so an ask rewritten in the store between its ask and
  *  its answer is judged as what it became, and its verdict opens for no other. */
 const askDigest = (ask: HostAsk): string => {
   const one = ask as MessageCheckQuestion & { readonly event_id: string };
   const labels = Object.entries(one.labels ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return createHash("sha256").update(JSON.stringify([one.event_id, one.run_id, one.agent_id, one.workspace, one.caller, labels, one.source, one.text, one.probe === true])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([one.event_id, one.run_id, one.agent_id, one.workspace, one.caller, labels, one.source, one.text, one.probe ?? null])).digest("hex");
 };
 /** A verdict's fields in one order, its seal aside, after its ask's id and digest: what its seal is over. */
 const verdictText = (ask: HostAsk, verdict: HostVerdict): string => {

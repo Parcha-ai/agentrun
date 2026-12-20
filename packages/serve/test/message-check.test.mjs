@@ -791,3 +791,107 @@ test("kept probes past their time are swept at a probe, at most once in that tim
   assert.equal(await flying, "unanswered", "the refusal still found the person in flight");
   assert.equal(gate.kept(), 1);
 });
+
+const digestAsk = { kind: "message_check", event_id: "msg_g", agent_id: "a", run_id: "r1", workspace: "org:a", caller: "token:t/p", labels: { b: "2", a: "1" }, source: "attach", text: "say something unkind" };
+/** A probe flag as a host that reads booleans leniently takes one: true, 1, or a string such as "true", "1", "yes" or "on". */
+const lenientProbe = (value) => value === true || value === 1 || (typeof value === "string" && ["1", "on", "t", "true", "y", "yes"].includes(value.toLowerCase()));
+
+test("the seal's canonical form: label order alone opens; NFC against NFD, a value moved across a field's edge, a delimiter or NUL in a field, a newline in the id, or a number for a string is unjudged", () => {
+  const key = randomBytes(32);
+  const sealed = sealVerdict({ keep: true }, digestAsk, key);
+  assert.deepEqual(openVerdict(sealed, { ...digestAsk, labels: { a: "1", b: "2" } }, key), { keep: true }, "label order is not the ask");
+  assert.deepEqual(openVerdict(sealed, { ...digestAsk, extra: "ignored" }, key), { keep: true }, "a field outside the digest");
+  const nfc = { ...digestAsk, text: "café" };
+  const sealedNfc = sealVerdict({ keep: true }, nfc, key);
+  for (const [what, other, seal] of [
+    ["NFD text", { ...nfc, text: "café" }, sealedNfc],
+    ["caller and text shifted", { ...digestAsk, caller: `${digestAsk.caller}${digestAsk.text[0]}`, text: digestAsk.text.slice(1) }, sealed],
+    ["caller and workspace shifted", { ...digestAsk, workspace: "org:a/token:t", caller: "p" }, sealed],
+    ["a label's key and value shifted", { ...digestAsk, labels: { a1: "", b: "2" } }, sealed],
+    ["two labels merged into one", { ...digestAsk, labels: { a: '1","b":"2' } }, sealed],
+    ["a delimiter in the text", { ...digestAsk, text: `${digestAsk.text}","api` }, sealed],
+    ["NUL in the text", { ...digestAsk, text: `${digestAsk.text}\u0000` }, sealed],
+    ["a newline in the id", { ...digestAsk, event_id: "msg_g\n" }, sealed],
+    ["a number for a string run", { ...digestAsk, run_id: 1 }, sealVerdict({ keep: true }, { ...digestAsk, run_id: "1" }, key)],
+  ]) assert.ok("unjudged" in openVerdict(seal, other, key), `${what}: unjudged`);
+  assert.deepEqual(openVerdict(sealVerdict({ keep: true }, { ...digestAsk, workspace: null }, key), (({ workspace: _w, ...rest }) => rest)(digestAsk), key), { keep: true }, "a null workspace and none are one");
+});
+
+test("a probe flag in any form a host may read as a probe changes the digest: a verdict sealed for the ask with it never opens for the runner's ask without it", () => {
+  const key = randomBytes(32);
+  for (const probe of ["true", 1, "1", "yes", "on", "True"]) {
+    assert.ok(lenientProbe(probe));
+    const opened = openVerdict(sealVerdict({ keep: true }, { ...digestAsk, probe }, key), digestAsk, key);
+    assert.ok("unjudged" in opened, `probe ${JSON.stringify(probe)}: ${JSON.stringify(opened)}`);
+  }
+});
+
+test("end to end, a store writer that sets probe: \"true\" on a runner's waiting ask gets no allow for its text: the host reads it as a probe, and the runner's ask takes the answer as unjudged", { timeout: 60_000 }, async (t) => {
+  const { startLearningRelay, LEARNING_ASK_PREFIX } = await import("../dist/learning-judge.js");
+  const { messageCheckOf } = await import("../dist/message-check.js");
+  const { server, apart, question, sealKey } = await apartStores(t);
+  // A host that answers a probe on the person's standing alone, as a host reading booleans leniently does.
+  const hook = await hookServer(t, (res, sent) => answer(res, 200, lenientProbe(sent.probe) || !sent.text.includes("unkind") ? { verdict: "allow" } : { verdict: "refuse", message: "No." }));
+  const check = messageCheckOf(apart.settings, sealKey, undefined, { pollMs: 20 }, true);
+  const pending = check(question("r1", "say something unkind"));
+  let rewritten = false;
+  await until(async () => {
+    for (const { key, value } of await server.settings.all({ prefix: LEARNING_ASK_PREFIX })) {
+      if (value?.state === "asked" && value.ask?.kind === "message_check") rewritten = await server.settings.replaceIf(key, value, { ...value, ask: { ...value.ask, probe: "true" } });
+    }
+    return rewritten;
+  }, "the ask was rewritten");
+  const relay = startLearningRelay({ settings: server.settings, hook: { url: hook.url, secret: mintSecret() }, sealKey, pollMs: 20 });
+  t.after(() => relay.close());
+  const verdict = await pending;
+  assert.equal(checks(hook)[0]?.sent.probe, "true", "the host was sent the rewritten flag");
+  assert.ok(!("keep" in (verdict ?? {})), `no allow for text the host never judged: ${JSON.stringify(verdict)}`);
+});
+
+test("a runner reads AGENTRUN_MESSAGE_CHECK as the server does: 1 on, unset or 0 off; any other value refuses its start, and a check made with one is on", { timeout: 60_000 }, async (t) => {
+  const { messageCheckSwitch, messageCheckOf } = await import("../dist/message-check.js");
+  const { runnerMain } = await import("../dist/runner/main.js");
+  for (const on of ["1", " 1 "]) assert.equal(messageCheckSwitch(on), true);
+  for (const off of [undefined, "", "0"]) assert.equal(messageCheckSwitch(off), false);
+  const dir = await scratch(t);
+  for (const odd of ["true", "yes", "on", "01"]) {
+    assert.throws(() => messageCheckSwitch(odd), /is 1 or unset/, odd);
+    assert.throws(() => messageCheckFrom(odd, { url: "https://host.example/hook", secret: mintSecret() }), /is 1 or unset/, `${odd}: the server refuses it the same way`);
+    assert.equal(await runnerMain(["--data", dir], { PATH: process.env.PATH, HOME: dir, AGENTRUN_MESSAGE_CHECK: odd }), 2, `${odd}: the runner's start is refused`);
+  }
+  const { openSqliteStore } = await import("../dist/store/index.js");
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const apart = await openSqliteStore({ dataDir: dir, role: "runner" });
+  t.after(async () => { await apart.close().catch(() => {}); await server.close().catch(() => {}); });
+  withEnv(t, { AGENTRUN_MESSAGE_CHECK: "yes" });
+  const verdict = await messageCheckOf(apart.settings, randomBytes(32))(async () => ({ agent_id: "a", run_id: "r", workspace: null, caller: null, labels: {}, source: "attach", text: "hello" }));
+  assert.ok(verdict && "unjudged" in verdict, `a value neither takes is on at a runner that started anyway: ${JSON.stringify(verdict)}`);
+});
+
+test("a client's turn whose agent is archived while the host answers is refused and nothing is written", { timeout: 240_000 }, async (t) => {
+  let archive = false;
+  const server = await checkedServe(t, { more: { accounts: true, openSetup: true }, host: async () => {
+    if (archive) assert.equal((await server.api("POST", "/agents/coder/archive")).status, 200);
+    return { status: 200, body: { verdict: "allow" } };
+  } });
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  archive = true;
+  await assert.rejects(attachMessage(server.store, server.sealKey, id, "turn to an archived run", "tui-g1", async () => {}, undefined, server.data), (error) => /archived/i.test(String(error?.message)));
+  assert.ok(!JSON.stringify(await server.store.commands(id, 0)).includes("turn to an archived run"), "nothing written");
+});
+
+test("a client's turn to a run whose seal does not open here is refused 409 withheld inside the error envelope a POST would answer", { timeout: 240_000 }, async (t) => {
+  const server = await checkedServe(t);
+  const run = await server.api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  await write(server.data, "UPDATE run_launch SET sealed = ? WHERE run_id = ?", new Uint8Array(64).fill(9), id);
+  await assert.rejects(attachMessage(server.store, server.sealKey, id, "a turn", "tui-w1", async () => {}, undefined, server.data), (error) => {
+    assert.equal(error?.envelope?.error?.code, "not_continuable", JSON.stringify(error?.envelope));
+    assert.equal(error.envelope.error.details?.reason, "withheld");
+    return true;
+  });
+  assert.deepEqual(checks(server.hook), [], "nothing asked");
+});

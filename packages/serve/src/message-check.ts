@@ -54,12 +54,28 @@ export const MESSAGE_REFUSED = "This message was not sent: the server's host ref
 /** A message as the check asks it, less its kind. */
 export type MessageQuestion = Omit<MessageCheckQuestion, "kind">;
 
-/** Whether the server checks each person's message: AGENTRUN_MESSAGE_CHECK=1 with a launch hook. Unset, or 0, it does not.
- *  Throws, in words, for any other value, and for 1 without a launch hook (there is no host to ask). */
-export function messageCheckFrom(value: string | undefined, hook: LaunchHook | undefined): boolean {
+/** AGENTRUN_MESSAGE_CHECK as the server and a runner both read it: 1 on; unset, empty or 0 off. Throws, in words, for any
+ *  other value: each refuses to start on one, so a misspelling never leaves one of them off. */
+export function messageCheckSwitch(value: string | undefined): boolean {
   const given = value?.trim() ?? "";
   if (given === "" || given === "0") return false;
   if (given !== "1") throw new Error(`${MESSAGE_CHECK_ENV} is 1 or unset, not ${JSON.stringify(given.slice(0, 20))}.`);
+  return true;
+}
+
+/** A runner's reading of the switch (messageCheckSwitch) where its start did not refuse a value it does not take: on. */
+const switchedOn = (value: string | undefined): boolean => {
+  try {
+    return messageCheckSwitch(value);
+  } catch {
+    return true;
+  }
+};
+
+/** Whether the server checks each person's message: AGENTRUN_MESSAGE_CHECK=1 with a launch hook. Unset, or 0, it does not.
+ *  Throws, in words, for any other value (messageCheckSwitch), and for 1 without a launch hook (there is no host to ask). */
+export function messageCheckFrom(value: string | undefined, hook: LaunchHook | undefined): boolean {
+  if (!messageCheckSwitch(value)) return false;
   if (!hook) throw new Error(`${MESSAGE_CHECK_ENV}=1 asks the launch hook's host about each message, and this server has no launch hook (AGENTRUN_LAUNCH_HOOK_URL and AGENTRUN_LAUNCH_HOOK_SECRET). Set the hook, or unset ${MESSAGE_CHECK_ENV}.`);
   return true;
 }
@@ -94,12 +110,13 @@ const readQuestion = async (question: () => Promise<MessageQuestion>): Promise<M
  *  message_check): none where the server checks none; the server's host in this process when the runner is beside it on
  *  `data`, else through the store. A row that can't be read is unjudged: a message that may be the host's to check is
  *  never written unasked. So is every message while the runner's own deployment says the check is on (`expected`:
- *  AGENTRUN_MESSAGE_CHECK=1 in its environment, which the server takes only with a launch hook) and the row is missing
+ *  AGENTRUN_MESSAGE_CHECK in its environment, read as the server reads it, messageCheckSwitch; a value neither takes is
+ *  on here, and refuses the runner's start) and the row is missing
  *  or says it is off: a store writer that drops the row never turns the check off. The verdict is taken only when it is
  *  sealed by the server for this ask, as the runner made it, under `sealKey` (the runner's, the server's own:
  *  learning-judge.ts sealVerdict); one that is not (written into the store by anything but the server's relay) is
  *  unjudged. */
-export function messageCheckOf(settings: AskStore, sealKey: Buffer | undefined, data?: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}, expected: boolean = process.env[MESSAGE_CHECK_ENV]?.trim() === "1"): MessageCheck {
+export function messageCheckOf(settings: AskStore, sealKey: Buffer | undefined, data?: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}, expected: boolean = switchedOn(process.env[MESSAGE_CHECK_ENV])): MessageCheck {
   const now = clock.now ?? Date.now;
   return async (question) => {
     const row = await readLearningJudge(settings);

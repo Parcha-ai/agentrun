@@ -502,11 +502,14 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
   // Its refusal reaches the client with the error envelope a POST would answer (its JSON-RPC error's data).
   // What the run holds before the check waits on the host: the host's text is cut of it, and the written one of it and of
   // what the run holds when it is written, both, so an end that erases the run's values meanwhile leaves none in it.
-  const atCheck = await guards.heldValues(runId);
-  let checked = false;
-  await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ((checked = true), { agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: await guards.cutHeld(runId, text, atCheck) })).catch((error: unknown) => {
+  // A refusal (a seal that does not open: 409 withheld; the check's own) reaches the client with the error envelope a POST
+  // would answer, as its JSON-RPC error's data.
+  const enveloped = (error: unknown): never => {
     throw error instanceof ApiError ? Object.assign(new Error(error.message), { envelope: error.body(String(id)) }) : error;
-  });
+  };
+  const atCheck = await guards.heldValues(runId).catch(enveloped);
+  let checked = false;
+  await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ((checked = true), { agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: await guards.cutHeld(runId, text, atCheck) })).catch(enveloped);
   // Written to the run as it is once the host answered (it may have ended, or begun to wait, meanwhile), in its delete turn.
   const sent = await guards.runWrite(moment.agentId, runId, async () => {
     const now = checked ? await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey }) : moment;
