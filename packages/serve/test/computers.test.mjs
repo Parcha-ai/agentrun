@@ -79,7 +79,7 @@ test("Mode 1 (run folders on this machine): a sandbox is Docker's alone; a deskt
     assert.deepEqual(kindOf(view, kind).providers.map((one) => one.id), PROVIDERS.filter((one) => one.kinds.includes(kind)).map((one) => one.id), `${kind}: the providers whose capabilities serve the kind, in the registry's order`);
   }
   assert.ok(kindOf(view, "sandbox").providers.some((one) => one.id === "docker"), "Docker serves the sandbox kind");
-  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, folder: "bind", own_images: DOCKER_OWN_IMAGES, shell: "computer", host_tools: hostToolsOf("computer") });
+  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, folder: "bind", shell: "computer", host_tools: hostToolsOf("computer") });
   assert.equal(providerOf(view, "sandbox", "daytona").metered, true, "metered as the kind registry says");
   assert.equal(providerOf(view, "sandbox", "daytona").ready, false);
   // Archil's provider keeps an agent's sandbox, but this server keeps no sandbox for an agent (computer-setting.ts
@@ -445,11 +445,20 @@ test("no Docker daemon here: Docker is not ready, in words that name the vendors
   assert.equal(providerOf(inDisk, "desktop", "docker").why, NO_DOCKER_DESKTOP);
 });
 
+// The Image field (the console's, for a served own_images) is there only where an image can be named: with no image in
+// AGENTRUN_DOCKER_IMAGES every one would be refused at the run's start, so none is served.
+test("a Docker sandbox takes an agent's own image only where AGENTRUN_DOCKER_IMAGES lists one", async (t) => {
+  for (const [value, served] of [[undefined, undefined], ["", undefined], [" , ", undefined], ["ghcr.io/acme/box:1 cpus=2", DOCKER_OWN_IMAGES]]) {
+    const { routes } = await setup(t, value === undefined ? {} : { env: { AGENTRUN_DOCKER_IMAGES: value } });
+    assert.deepEqual(providerOf(await routes.view(), "sandbox", "docker").own_images, served, JSON.stringify(value));
+  }
+});
+
 test("a Docker daemon that answers: Docker is ready", async (t) => {
   const { store } = await storeOn(t);
   const routes = createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories: fakeFactories().factories, tools, mode: "local", answers: async () => ({ up: true }) });
   const view = await routes.view();
-  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, folder: "bind", own_images: DOCKER_OWN_IMAGES, shell: "computer", host_tools: hostToolsOf("computer") });
+  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, folder: "bind", shell: "computer", host_tools: hostToolsOf("computer") });
   assert.equal(providerOf(view, "desktop", "docker").ready, true);
 });
 

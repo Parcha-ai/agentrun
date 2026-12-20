@@ -26,6 +26,7 @@ import type { PairedView } from "./computer-attach.js";
 import { dialApartWords, RUNNER_APART_WORDS, withPaired } from "./workspace/attached-computers.js";
 import { aLabel, type ComputerSettingKind, entryHere, folderKindOf, type KindRegistry, type ShellPlace, needsNetwork, runFolderOf, shellChoiceOf, unmountedWhy } from "./workspace/resolve-computer.js";
 import { restartWith } from "./start-switches.js";
+import { dockerImagesOf } from "./workspace/computer-deps.js";
 
 // Every request to a computer's keys is a secret write (secret-writes.ts), whatever its body (a value, a null, an empty
 // body or none), as saveToolKey's is: the server's one dispatch check keeps it to the owner's session before any provider
@@ -263,6 +264,9 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const saved = new Set(slots.filter((slot) => metas.get(slot.secret)!.set).map((slot) => slot.env));
     // Each provider as this server has it: the mounts its saved keys turn on, whether this server names its image, and no
     // Archil mount where its settings make its machines dial this server.
+    // The images an agent may name for a sandbox on this machine's container engine (AGENTRUN_DOCKER_IMAGES), checked at
+    // the server's start, so a value here reads.
+    const dockerImages = dockerImagesOf(env);
     const kinds = { ...listed, PROVIDERS: listed.PROVIDERS.map((provider) => entryHere(provider, (name) => saved.has(name) || envValue(env, name) !== undefined, settingOptions(provider.id, settings, keyTable))) };
     const noExec = mode === "disk" ? await options.noExec?.() : undefined;
     const choice = (setting: ComputerSetting): ShellChoice => shellChoiceOf(setting, mode === "disk" ? 2 : 1, kinds, noExec);
@@ -291,8 +295,10 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
           const serving = provider.capabilities.filter((one) => kinds.servingRefusals(one, kind).length === 0);
           const images = imagesOf(serving, provider.defaultImage?.[kind]);
           // A sandbox's image of the agent's own, where its provider takes one (descriptor.ts images; kinds.ts imageChoice):
-          // what a name is there, and whether it builds one from a spec. None where this server refuses them (dialImages).
-          const own = kind === "sandbox" && provider.images !== undefined && provider.images.refused === undefined ? provider.images : undefined;
+          // what a name is there, and whether it builds one from a spec. None where this server refuses them (dialImages),
+          // nor on this machine's container engine while its operator lists no image an agent may name (computerSpecOf
+          // would refuse every one at the run's start), so the console offers no Image field to fill in for nothing.
+          const own = kind === "sandbox" && provider.images !== undefined && provider.images.refused === undefined && (provider.local !== true || dockerImages.length > 0) ? provider.images : undefined;
           const network = refusedOpen(provider) ? NETWORK_REFUSED_WORDS : networkWords(provider.network, kind);
           // A sandbox's GPUs: only a sandbox takes them (computer-setting.ts computerIssues).
           const gpu = kind === "sandbox" ? sandboxGpu(kinds, provider) : undefined;

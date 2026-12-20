@@ -1530,7 +1530,7 @@ AGENTRUN_DOCKER_IMAGE=python:3.12-bookworm AGENTRUN_BOXES=docker node packages/s
 
 **An agent's own image.** `AGENTRUN_DOCKER_IMAGE` is every Docker box's image. To let one agent start from another,
 list it in `AGENTRUN_DOCKER_IMAGES`, and name it in that agent's computer setting (`computer.image`, or the Image field
-under Settings → Computers in the agent's editor). An image not on the list is refused when the run's computer starts,
+under Settings → Computers in the agent's editor, shown only while the list names an image). An image not on the list is refused when the run's computer starts,
 in words that name the list. Each entry may carry its own size, which replaces `AGENTRUN_BOX_CPUS`, `_MEMORY` and `_PIDS`
 for that image, field by field, so one agent can have a large box while every other keeps the default:
 
