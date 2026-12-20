@@ -22,9 +22,13 @@ const ready = (rows, extra = {}) => ({ coverage: true, switches: ON, runners: ru
 const notReady = { code: "unavailable" };
 
 test("the floor is the first release whose runners hold a turn budget, by the release rule", () => {
-  assert.equal(TURN_BUDGET_FLOOR, "0.1.0-beta.1040");
-  assert.equal(knowsTurnBudget("0.1.0-beta.1040", SERVER), true);
-  assert.equal(knowsTurnBudget("0.1.0-beta.1039", SERVER), false);
+  assert.equal(TURN_BUDGET_FLOOR, "0.1.0-beta.1095");
+  assert.equal(knowsTurnBudget("0.1.0-beta.1095", SERVER), true);
+  assert.equal(knowsTurnBudget("0.1.0-beta.1094", SERVER), false);
+  // The newest release when this change landed, and the floor before it: neither refuses a decision on a model with no
+  // price where it would spend.
+  assert.equal(knowsTurnBudget("0.1.0-beta.1093", SERVER), false);
+  assert.equal(knowsTurnBudget("0.1.0-beta.1040", SERVER), false);
   // A release with the live time sampler but without spend-bound metering of an uncapped protected run.
   assert.equal(knowsTurnBudget("0.1.0-beta.1033", SERVER), false);
   assert.equal(knowsTurnBudget("0.1.0-beta.1012", SERVER), false);
@@ -64,14 +68,17 @@ test("R4: a live runner of an earlier release is not ready, and is named", async
 });
 
 test("R4b: two runners on different builds, both past the floor, are ready", async () => {
-  assert.equal(await turnBudgetUnready(ready([row("a", TURN_BUDGET_FLOOR), row("b", "0.1.0-beta.1041")])), undefined);
+  assert.equal(await turnBudgetUnready(ready([row("a", TURN_BUDGET_FLOOR), row("b", "0.1.0-beta.1096")])), undefined);
 });
 
 test("R4c: a runner of the newest release before this change's runner holds is not ready, though it samples time", async () => {
-  // 0.1.0-beta.1033 has the live time sampler but meters an uncapped protected run's unpriced calls as uncapped.
-  const why = await turnBudgetUnready(ready([row("sampler", "0.1.0-beta.1033")]));
-  assert.match(why, /sampler at 0\.1\.0-beta\.1033/);
-  await assert.rejects(scopedRunFeatures(ready([row("sampler", "0.1.0-beta.1033")]))(), notReady);
+  // 0.1.0-beta.1093 samples time and meters an uncapped protected run, but sends a learned decision on a model with no
+  // price; 0.1.0-beta.1033 has the sampler but meters an uncapped protected run's unpriced calls as uncapped.
+  for (const version of ["0.1.0-beta.1093", "0.1.0-beta.1033"]) {
+    const why = await turnBudgetUnready(ready([row("sampler", version)]));
+    assert.match(why ?? "", new RegExp(`sampler at ${version.replaceAll(".", "\\.")}`), version);
+    await assert.rejects(scopedRunFeatures(ready([row("sampler", version)]))(), notReady);
+  }
 });
 
 test("the runner beside the server, at the server's own build, holds what its server knows", async () => {

@@ -169,3 +169,19 @@ test("held to a turn budget, a decision whose model's price can't be read from t
   assert.deepEqual(out.paused, [], "no stop for good: the catalog is read again next time");
   assert.match(out.text, /price could not be read from the catalog/, out.text);
 });
+
+test("held to a turn budget, a refused decision's stop that can't be kept fails the call rather than answering as if the run were stopped", async () => {
+  // The run's pause writes its stop to the run's journal; a write that fails must not leave the call answering as though
+  // the run had stopped, which a later claim could reuse past a stop it never finds.
+  globalThis.__fauxDecisionsSent = 0;
+  const work = scratchDir();
+  const book = booking();
+  const run = runOn(book, []);
+  run.ledger.pause = async () => { throw new Error("the run's journal refused the write"); };
+  const tool = await learnedWorkflowHostTool({ run, kind: "agentic", granted: ["read"], plane: undefined, env: ENV, work, workflows: [{ name: "coi-check", description: "", workflow: flowOf("coi-check", "unpriced/two") }], permissions: ALLOW_ALL, ctx: hostToolCtxOf(run, ctx, new Map(), work), features: PROTECTED.features });
+  const answer = await tool.call({ name: "coi-check", input: { doc: "Certificate of Incorporation of Example, Inc." } }, { callId: "call-1", signal: new AbortController().signal, attempt: 0 }).then((value) => ({ value }), (error) => ({ error }));
+  const said = answer.error?.message ?? (typeof answer.value?.text === "string" ? answer.value.text : JSON.stringify(answer.value));
+  assert.match(said, /journal refused the write/, `the call fails on the stop that wasn't kept: ${said}`);
+  assert.equal(globalThis.__fauxDecisionsSent, 0, "and the decision was never sent");
+  assert.deepEqual(book.admitted, []);
+});
