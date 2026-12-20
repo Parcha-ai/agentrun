@@ -253,7 +253,7 @@ test("R7: a ready host-scoped media program with a run key and no cap starts und
   await assert.rejects(prepare({ host_scope: scope }, { scoped: unready, media: true }).launched, notReady);
 });
 
-test("R11: a protected start with no cap is checked as a capped start, and its claim holds its metered jobs as a capped run's", async () => {
+test("R-11: a protected start with no cap is checked as a capped start, and its claim holds its metered jobs as a capped run's", async () => {
   const { launched, calls } = prepare({ host_scope: scope }, { scoped: async () => ON });
   const { launch } = await launched;
   assert.equal(launch.maxCostUsd, undefined);
@@ -363,11 +363,11 @@ test("R12 (server): a protected pane start never joins a live pane of its host s
   await answered(api("POST", "/agents", agent("summary", { model: "agent-model/claude-sonnet-5-5", computer: { kind: "sandbox", provider: "docker" } })), 201);
   await runnerSays(store, TURN_BUDGET_FLOOR);
   const { revision } = await store.agents.get("summary").then((got) => ({ revision: got.currentRevision }));
-  /** A live pi pane of this host scope, as a start made it: `features`, what that start pinned (none: before the switch). */
+  /** A live Codex pane of this host scope, as a start made it: `features`, what that start pinned (none: before the switch). */
   const livePane = async (id, features) => {
-    await store.runs.create({ id, agentId: "summary", revisionId: revision, pane: { max: 1 } }, { body: { input: { content: "" }, title: "pane", place: { mode: "runner" }, pane: "pi", host_scope: hostScope, turn_rates: { "*": 1 }, ...(features ? { turn_id: "turn-0", features } : {}) } });
+    await store.runs.create({ id, agentId: "summary", revisionId: revision, pane: { max: 1 } }, { body: { input: { content: "" }, title: "pane", place: { mode: "runner" }, pane: "codex", host_scope: hostScope, turn_rates: { "*": 1 }, ...(features ? { turn_id: "turn-0", features } : {}) } });
   };
-  const start = (key) => api("POST", "/agents/summary/runs", { input: { content: "" }, pane: "pi", host_scope: hostScope, turn_rates: { "*": 1 }, model_key: "not-a-secret-run" }, { "idempotency-key": key });
+  const start = (key) => api("POST", "/agents/summary/runs", { input: { content: "" }, pane: "codex", host_scope: hostScope, turn_rates: { "*": 1 }, model_key: "not-a-secret-run" }, { "idempotency-key": key });
   await livePane("pane-unprotected");
   const refused = await start("join-unprotected");
   assert.deepEqual([refused.status, refused.body.error?.code], [409, "agent_not_runnable"], JSON.stringify(refused.body));

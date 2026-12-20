@@ -540,7 +540,7 @@ test("held to its turn's guard with no cap, a call priced by usage whose charge 
   monidDown(t);
   t.mock.method(console, "error", () => {});
   // A host-scoped start held to its turn's guard, as the start pins it (a RunLaunch, as the spec builder takes it).
-  const guarded = { hostScope: { source: "sample", kind: "session", id: "one", version: "1" }, initialTurnId: "turn-1", features: { live_usage_v1: true, turn_budget_v1: true } };
+  const guarded = { hostScope: { source: "sample", kind: "session", id: "one", version: "1" }, initialTurnId: "turn-1", turnRates: { "*": 1 }, features: { live_usage_v1: true, turn_budget_v1: true } };
   const specs = {
     pi: {},
     "claude-agent": { before: async (_server, _seal, dir) => linkHarnesses(dir), build: cliRunSpecFromLaunch, body: { harness: "claude-agent" }, launch: { harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-opus-5-5" } }, env: { ANTHROPIC_API_KEY: "not-a-secret", ANTHROPIC_BASE_URL: "http://127.0.0.1:9" } },
