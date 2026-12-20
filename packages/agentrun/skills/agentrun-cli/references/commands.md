@@ -243,6 +243,20 @@ Whether this server's process is up and its event loop turns.
 
 Route: `GET /live`.
 
+## claude
+
+### `agentrun claude`
+
+The Claude Code TUI, pinned and unmodified, as a client of a new run on the claude-agent harness (its loop and tools run in AgentRun).
+
+Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/claude`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the claude-agent harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude; on AgentRun cloud, AGENTRUN_CLAUDE_AGENT, else the claude agent made for you in the workspace, made when there is none)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on the claude-agent harness that is still going, at its conversation
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap
+- `--claude PATH` (string, this CLI's own): the Claude Code CLI to run (default: CLAUDE_BIN, else claude on PATH when it is the harness's version, 2.1.286, else that version's npm package, fetched once into ~/.cache/agentrun/claude/ and checked against its pinned integrity)
+
 ## cli-learning
 
 ### `agentrun cli-learning complete RUN_ID`

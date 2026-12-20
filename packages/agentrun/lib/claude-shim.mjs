@@ -224,6 +224,14 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
     for (const stream of streams) stream.write(`event: client_event\nid: ${event.sequence_num}\ndata: ${JSON.stringify(event)}\n\n`);
   };
   const note = (content) => push({ type: "system", subtype: "informational", level: "warning", content, uuid: randomUUID() });
+  // The TUI's header (its model and folder) is read from a `system/init` that comes on its live stream; one in a history
+  // page is passed over. The shim's own, from the run alone: the box's folder, and the run's model as its assistant
+  // messages name it, once one has. Served on the TUI's first stream, and again at the first model seen when it named none.
+  let header; // the init last served; undefined before the TUI's first stream
+  const init = () => {
+    header = { model };
+    push({ type: "system", subtype: "init", cwd: "/workspace", ...(model ? { model } : {}), uuid: randomUUID() });
+  };
   const idle = () => push({ type: "result", subtype: "success", is_error: false, duration_ms: 0, duration_api_ms: 0, num_turns: 0, result: "", total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, uuid: randomUUID() });
   // One of the run's messages, once: a uuid already served is dropped (a reconnect's history repeats them).
   const serve = (message) => {
@@ -233,7 +241,10 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
       uuids.add(message.uuid);
     }
     const shown = shownAs(message, tools);
-    if (shown.type === "assistant" && typeof shown.message?.model === "string") model = shown.message.model;
+    if (shown.type === "assistant" && typeof shown.message?.model === "string") {
+      model = shown.message.model;
+      if (header && !header.model) init();
+    }
     push(shown, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
   };
 
@@ -331,6 +342,7 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
     for (const event of events) if (event.sequence_num > from) res.write(`event: client_event\nid: ${event.sequence_num}\ndata: ${JSON.stringify(event)}\n\n`);
     res.write(`event: session_update\ndata: ${JSON.stringify({ connection_status: "connected" })}\n\n`);
     streams.add(res);
+    if (!header) init();
     const beat = setInterval(() => res.write(": keepalive\n\n"), keepaliveMs);
     res.on("close", () => (streams.delete(res), clearInterval(beat)));
   };

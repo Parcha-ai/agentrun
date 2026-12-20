@@ -1,0 +1,270 @@
+// `agentrun claude`: one regular run on the claude-agent harness, and a stand-in for the pinned Claude Code TUI launched
+// as claude-shim.mjs's claudeLaunch says, the shim attached to the run's socket on this CLI's token. Against a stand-in
+// server (the agent's read, the run's create, read and cancel, and the attach route's WebSocket). Then the pin: the
+// platform package fetched from a stand-in registry and checked, the cache, the PATH rule, and the harness's own pin.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { test } from "node:test";
+import { attachOf, CLAUDE_INTEGRITY, CLAUDE_SDK_VERSION, CLAUDE_VERSION, claudeToRun, pinnedClaude } from "../lib/claude.mjs";
+import { PinError } from "../lib/pin.mjs";
+import { cli, refusedPort, scratch } from "./support.mjs";
+
+const TOKEN = "cli-test-token-0123456789";
+const quiet = { stderr: { write: () => true } };
+
+/** A claude that says its version, or writes what it was launched with (SAW), writes in its temp folder as the TUI does
+ *  ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS, and on SIGTERM writes there again a moment before it exits. */
+const FAKE_CLAUDE = `#!/usr/bin/env node
+import { mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  if (process.env.RAN) writeFileSync(process.env.RAN, "ran");
+  console.log((process.env.FAKE_CLAUDE_VERSION || "2.1.286") + " (Claude Code)");
+  process.exit(0);
+}
+mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true });
+writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/telemetry", "x");
+writeFileSync(process.env.SAW, JSON.stringify({ args, self: process.argv[1], cwd: process.cwd(), env: process.env }));
+process.on("SIGTERM", () => setTimeout(() => (mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true }), writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/at-exit", "x"), process.exit(0)), 300));
+setTimeout(() => process.exit(0), Number(process.env.FAKE_STAY_MS || 0));
+`;
+
+const fakeClaude = (dir, name = "claude") => {
+  writeFileSync(join(dir, name), FAKE_CLAUDE);
+  chmodSync(join(dir, name), 0o755);
+  return join(dir, name);
+};
+
+/** A server's WebSocket frame, unmasked. */
+const frame = (op, payload) => {
+  const body = Buffer.from(payload);
+  const head = body.length < 126 ? Buffer.from([0x80 | op, body.length]) : Buffer.from([0x80 | op, 126, body.length >> 8, body.length & 0xff]);
+  return Buffer.concat([head, body]);
+};
+const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user", content: "hello" } }], open: false };
+
+/** The server. Agents by id (`agents`, each a definition); the run run-7, `status`; the attach route answers 101 and the
+ *  history, or `refused` ({ status, body }), or `answers` in turn (a status each, then 101); `closeWith` ({ code, reason,
+ *  afterMs }) closes each socket, `endsWith` the status the run reads once it did. */
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith } = {}) {
+  const seen = { requests: [], creates: [], upgrades: [], cancels: 0 };
+  let status = "queued";
+  const sockets = new Set();
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.requests.push(`${req.method} ${req.url}`);
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
+    const json = (code, value) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(value));
+    const agent = /^\/v2\/agents\/([^/]+)(\/runs)?$/.exec(req.url);
+    if (agent && !Object.hasOwn(agents, agent[1])) return json(404, { error: { code: "not_found", message: `no agent ${agent[1]}` } });
+    if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]] });
+    if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, { run_id: "run-7", status });
+    if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
+    if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), json(202, { already_terminal: false });
+    res.writeHead(404).end();
+  });
+  server.on("upgrade", (req, socket) => {
+    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization });
+    sockets.add(socket);
+    socket.on("error", () => {}).on("data", () => {});
+    const refusal = refused ?? (answers.length ? { status: answers.shift() } : undefined);
+    if (refusal) return socket.end(`HTTP/1.1 ${refusal.status} No\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(refusal.body ?? "")}\r\n\r\n${refusal.body ?? ""}`);
+    const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.write(frame(1, JSON.stringify(HISTORY)));
+    if (closeWith) setTimeout(() => {
+      if (endsWith) status = endsWith;
+      if (socket.writable) socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)])));
+    }, closeWith.afterMs);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => (sockets.forEach((socket) => socket.destroy()), server.close()));
+  return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
+}
+
+/** A scratch HOME with a temp folder of its own (TMPDIR), the stand-in claude, and what it saw once it ran. */
+function setUp(name) {
+  const { dir, env } = scratch(name);
+  for (const key of ["CLAUDE_BIN", "AGENTRUN_CLAUDE_AGENT"]) delete env[key];
+  mkdirSync(join(dir, "tmp"));
+  return { dir, claude: fakeClaude(dir), env: { ...env, TMPDIR: join(dir, "tmp"), AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, saw: () => JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")) };
+}
+
+test("agentrun claude --agent: a regular run, its socket opened on the CLI's token, the TUI launched as claudeLaunch says with no AgentRun token or Anthropic key, and its folders gone after", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env, saw } = setUp("claude");
+  const { seen, base } = await standIn(t);
+  const out = await cli({ ...env, ANTHROPIC_API_KEY: "fake", CLAUDE_CODE_OAUTH_TOKEN: "fake" }, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude, "--max-cost-usd", "2"], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(seen.creates, [{ agent: "coder", body: { input: { content: "" }, max_cost_usd: 2 } }], "a regular run: no pane, its first turn the TUI's first message");
+  assert.ok(seen.upgrades.length >= 2, "the wait for the session, then the shim's socket");
+  for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/claude", authorization: `Bearer ${TOKEN}` });
+  const tui = saw();
+  assert.deepEqual(tui.args, ["--cloud", "session_run_7"]);
+  assert.deepEqual([tui.env.AGENTRUN_API_KEY, tui.env.ANTHROPIC_API_KEY], [undefined, undefined]);
+  assert.match(tui.env.CLAUDE_CODE_OAUTH_TOKEN, /^sk-ant-oat01-agentrun-/, "the dummy login, never the person's");
+  assert.ok(!Object.values(tui.env).some((value) => value.includes(TOKEN) || value === "fake"), "no AgentRun token or Anthropic key anywhere in its env");
+  assert.equal(new URL(tui.env.HTTPS_PROXY).hostname, "127.0.0.1");
+  assert.equal(tui.env.NODE_EXTRA_CA_CERTS, `${tui.cwd.slice(0, -"/work".length)}/ca.pem`, "the shim's CA, in claudeLaunch's folder");
+  assert.equal(existsSync(join(dir, ".config", "agentrun")), false, "nothing under the person's config folder");
+  assert.ok(tui.cwd.startsWith(join(dir, "tmp", "agentrun-claude-")) && tui.cwd.endsWith("/work"), tui.cwd);
+  assert.ok(tui.env.TMPDIR.startsWith(join(dir, "tmp", "agentrun-claude-")), "the TUI's own files in the launch folder");
+  assert.deepEqual(readdirSync(join(dir, "tmp")), [], "the launch folder removed, the TUI's files with it");
+  assert.match(out.err, /^agentrun claude: run run-7$/m);
+  assert.ok(out.err.includes(`agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun claude --run run-7 --base-url ${base}\n  To continue it later: agentrun runs message run-7 --content TEXT, or the console\n`), out.err);
+  assert.ok(!`${out.out}${out.err}`.includes(TOKEN));
+
+  const again = await cli(env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+  assert.equal(again.code, 0, again.err);
+  assert.equal(seen.creates.length, 1, "--run starts nothing");
+});
+
+test("agentrun claude refuses flags before any request, and an agent on another harness before any run; one on claude-agent needs no sandbox", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env, saw } = setUp("claude-flags");
+  const { seen, base } = await standIn(t, { agents: { coder: { harness: "codex", computer: { kind: "sandbox" } }, plain: { harness: "claude-agent", computer: { kind: "none" } }, claude: { harness: "claude-agent" }, mine: { harness: "claude-agent" } } });
+  const run = (args, extra = {}) => cli({ ...env, ...extra }, ["claude", ...args, "--base-url", base, "--claude", claude], { cwd: dir });
+  for (const args of [["--agent", "a", "--run", "b"], ["--run", "bad id"], ["--agent", ".x"], ["--agent", "coder", "--max-cost-usd", "0"], ["--agent", "coder", "--effort", "high"], ["--agent", "coder", "--pane", "x"]]) {
+    const refused = await run(args);
+    assert.equal(refused.code, 2, `${args.join(" ")}: ${refused.err}`);
+  }
+  assert.deepEqual(seen.requests, [], "a refused flag asks nothing");
+  const other = await run(["--agent", "coder"]);
+  assert.equal(other.code, 2, other.err);
+  assert.match(other.err, /agentrun claude: agent coder runs the codex harness, and a Claude Code TUI attaches only to a run on the claude-agent harness, so no run was started\. Name an agent on the claude-agent harness with --agent AGENT_ID\./);
+  assert.deepEqual(seen.creates, []);
+  assert.equal((await run(["--agent", "plain"])).code, 0);
+  // No --agent outside a checkout: the agent claude, else AGENTRUN_CLAUDE_AGENT's.
+  assert.equal((await run([])).code, 0);
+  assert.equal((await run([], { AGENTRUN_CLAUDE_AGENT: "mine" })).code, 0);
+  assert.deepEqual(seen.creates.map((create) => create.agent), ["plain", "claude", "mine"]);
+  assert.deepEqual(saw().args, ["--cloud", "session_run_7"]);
+});
+
+test("a refused attach says the server's words: the run this command started is cancelled, a --run one never is", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-refused");
+  const refused = { status: 403, body: JSON.stringify({ error: { code: "forbidden", message: "This run's terminal belongs to someone else." } }) };
+  const { seen, base } = await standIn(t, { refused });
+  const made = await cli(env, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude], { cwd: dir });
+  assert.equal(made.code, 1, made.err);
+  assert.match(made.err, /This run's terminal belongs to someone else\./);
+  assert.match(made.err, /run run-7: cancellation requested, as its terminal was refused/);
+  assert.equal(seen.cancels, 1);
+  const named = await cli(env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+  assert.equal(named.code, 1, named.err);
+  assert.match(named.err, /This run's terminal belongs to someone else\./);
+  assert.equal(seen.cancels, 1, "a run named with --run is the person's own");
+  assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
+});
+
+test("the shim's attach: passing failures (a 5xx, no server) are tried again with a wait between; a 4xx throws at once in the server's words", { timeout: 60_000 }, async (t) => {
+  const passing = await standIn(t, { answers: [503, 502] });
+  const target = (base) => ({ base, token: TOKEN });
+  const ws = await attachOf(target(passing.base), "/v2/runs/run-7/attach/claude", { backoffMs: 50 })();
+  assert.equal(ws.readyState, 1);
+  ws.close();
+  assert.equal(passing.seen.upgrades.length, 3, "two passing failures, then the socket");
+
+  const gone = await standIn(t, { refused: { status: 404, body: JSON.stringify({ error: { code: "not_found", message: "Run run-7 has ended: start a new one." } }) } });
+  await assert.rejects(attachOf(target(gone.base), "/v2/runs/run-7/attach/claude", { backoffMs: 50 })(), /^Error: Run run-7 has ended: start a new one\.$/);
+  assert.equal(gone.seen.upgrades.length, 1, "one try");
+
+  const port = await refusedPort(t);
+  const started = Date.now();
+  await assert.rejects(attachOf(target(`http://127.0.0.1:${port}/v2`), "/v2/runs/run-7/attach/claude", { tries: 3, backoffMs: 100 })(), /did not take the run's connection after 3 tries/);
+  assert.ok(Date.now() - started >= 300, "waited 100 ms, then 200 ms");
+});
+
+test("the run's end closes the TUI and says so; a message too large for the run's socket (1009) is said in plain words, exit 1", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-end");
+  const ended = await standIn(t, { closeWith: { code: 1000, reason: "the run ended", afterMs: 300 }, endsWith: "cancelled" });
+  const started = Date.now();
+  const out = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--agent", "coder", "--base-url", ended.base, "--claude", claude], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  assert.ok(Date.now() - started < 20_000, "closed at the run's end, not left");
+  assert.match(out.err, /agentrun claude: run run-7 ended \(cancelled\): its Claude Code session with it\n$/);
+  assert.deepEqual(readdirSync(join(dir, "tmp")), [], "the launch folder removed once the TUI exited, after its last write");
+
+  const big = await standIn(t, { closeWith: { code: 1009, reason: "", afterMs: 300 } });
+  const tooBig = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--run", "run-7", "--base-url", big.base, "--claude", claude], { cwd: dir });
+  assert.equal(tooBig.code, 1, tooBig.err);
+  assert.ok(tooBig.err.includes(`agentrun claude: a message was too large for the run's connection, so the server closed it. The run goes on.\n  To attach again: agentrun claude --run run-7 --base-url ${big.base}\n`), tooBig.err);
+});
+
+/** A platform package as npm publishes the SDK's (package/claude), its binary FAKE_CLAUDE; and a registry serving it. */
+async function registry(t, bytes) {
+  const asked = [];
+  const server = createServer((req, res) => (asked.push(req.url), res.writeHead(200).end(bytes)));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  return { asked, url: `http://127.0.0.1:${server.address().port}` };
+}
+function packageOf(dir) {
+  mkdirSync(join(dir, "pkg", "package"), { recursive: true });
+  fakeClaude(join(dir, "pkg", "package"));
+  execFileSync("tar", ["-czf", join(dir, "claude.tgz"), "-C", join(dir, "pkg"), "package"]);
+  const bytes = readFileSync(join(dir, "claude.tgz"));
+  return { bytes, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}` };
+}
+
+test("the pinned Claude Code: fetched once from the SDK's platform package, held to its integrity before it is unpacked, and run from the cache after; another package is refused and nothing of it kept", async (t) => {
+  const { dir, env } = scratch("claude-pin");
+  const made = packageOf(dir);
+  const { asked, url } = await registry(t, made.bytes);
+  const pinEnv = { ...env, npm_config_registry: url };
+  const first = await pinnedClaude({ env: pinEnv, io: quiet, platform: "linux-x64", integrity: { "linux-x64": made.integrity } });
+  assert.equal(first, join(dir, ".cache", "agentrun", "claude", `${CLAUDE_VERSION}-linux-x64`, "package", "claude"));
+  assert.match(execFileSync(first, ["--version"], { encoding: "utf8" }), /^2\.1\.286 \(Claude Code\)/);
+  assert.deepEqual(asked, [`/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-${CLAUDE_SDK_VERSION}.tgz`]);
+  assert.equal(await pinnedClaude({ env: pinEnv, io: quiet, platform: "linux-x64", integrity: { "linux-x64": made.integrity } }), first);
+  assert.equal(asked.length, 1, "kept: asked once");
+
+  const other = scratch("claude-pin-bad");
+  const otherEnv = { ...other.env, npm_config_registry: url };
+  await assert.rejects(pinnedClaude({ env: otherEnv, io: quiet, platform: "linux-x64" }), (error) => error instanceof PinError && /the Claude Code 2\.1\.286 package fetched for linux-x64 is not the pinned one/.test(error.message));
+  assert.deepEqual(readdirSync(join(other.dir, ".cache", "agentrun", "claude")), [], "no folder, no tarball, nothing unpacked");
+  await assert.rejects(pinnedClaude({ env: otherEnv, io: quiet, platform: "sunos-sparc" }), /no pinned Claude Code 2\.1\.286 for this machine \(sunos-sparc\)/);
+});
+
+test("the Claude Code to run: --claude, then CLAUDE_BIN, then the cached pinned one, then claude on PATH only when it says the pinned version, else the pinned package", async (t) => {
+  const { dir, env: base0 } = scratch("claude-which");
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const own = fakeClaude(bin);
+  const { asked, url } = await registry(t, "not the pinned package");
+  const ran = join(dir, "ran");
+  const env = { ...base0, PATH: `${bin}:${base0.PATH}`, npm_config_registry: url, RAN: ran };
+  const said = [];
+  const io = { stderr: { write: (text) => said.push(text) } };
+  assert.equal(await claudeToRun({ given: "/opt/claude", env, io, platform: "linux-x64" }), "/opt/claude");
+  assert.equal(await claudeToRun({ env: { ...env, CLAUDE_BIN: "/opt/own" }, io, platform: "linux-x64" }), "/opt/own");
+  assert.equal(await claudeToRun({ env, io, platform: "linux-x64" }), own, "the pinned version on PATH, run by its path");
+  assert.deepEqual(asked, []);
+  await assert.rejects(claudeToRun({ env: { ...env, FAKE_CLAUDE_VERSION: "2.1.337" }, io, platform: "linux-x64" }), /is not the pinned one/);
+  assert.match(said.join(""), /agentrun claude: your claude is 2\.1\.337 and the run's harness runs 2\.1\.286: running the pinned one \(yours is left as it is\)/);
+  assert.equal(asked.length, 1);
+  const cached = join(dir, ".cache", "agentrun", "claude", `${CLAUDE_VERSION}-linux-x64`, "package");
+  mkdirSync(cached, { recursive: true });
+  fakeClaude(cached);
+  writeFileSync(ran, "");
+  assert.equal(await claudeToRun({ env, io, platform: "linux-x64" }), join(cached, "claude"));
+  assert.equal(readFileSync(ran, "utf8"), "", "the claude on PATH never run, not even for its version");
+});
+
+test("the laptop's pinned Claude Code is the harness's: its SDK and CLI versions, and each platform package's integrity as the lockfile holds it", async () => {
+  const { CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION } = await import("../../run-adapters-claude-agent/dist/versions.js");
+  assert.deepEqual([CLAUDE_SDK_VERSION, CLAUDE_VERSION], [CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION]);
+  const lock = readFileSync(new URL("../../../pnpm-lock.yaml", import.meta.url), "utf8");
+  for (const [platform, pin] of Object.entries(CLAUDE_INTEGRITY)) {
+    const locked = new RegExp(`'@anthropic-ai/claude-agent-sdk-${platform}@${CLAUDE_SDK_VERSION.replace(/\./g, "\\.")}':\\n\\s+resolution: \\{integrity: (sha512-[^}]+)\\}`).exec(lock)?.[1];
+    assert.equal(pin, locked, platform);
+  }
+});

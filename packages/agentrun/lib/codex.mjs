@@ -23,9 +23,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.mjs";
+import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, call, cancelUnattached, checkCodexAgent, dial, endOf, githubRepo, hostedCapabilities, ID, noAgentHint, originOf, ownAgent, paneUp, REFUSED, repoAgent, sayCapKept, startPane, targetFlags, WATCH_MS } from "./pane.mjs";
+import { PinError, cacheOf } from "./pin.mjs";
+import { AGENT_ID, againCommand, attachPath, call, cancelUnattached, dial, endOf, ID, paneUp, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
  *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard. */
@@ -37,10 +38,10 @@ const terminalSafe = (text) =>
     .replace(/\x1b[\s\S]?/g, "")
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 
-/** Run `runId`, started with a task, ended (`status`) before its Codex session came up (a fast first turn): its answer on
+/** Run `runId`, started with a task, ended (`status`) before its session came up (a fast first turn): its answer on
  *  stdout, its status and console link, and how to go on with it: a message opens it again (an ended run has no session
  *  for `--run` to attach to). 0: the command did what it was asked, whatever the run's own end. */
-async function endedFirst({ cli, target, io, runId, status, flags }) {
+export async function endedFirst({ cli, target, io, runId, status, flags, say = "agentrun codex" }) {
   const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`);
   const run = read.answer ?? {};
   const answer = run.result?.final_answer ?? (typeof run.result?.output === "string" ? run.result.output : undefined);
@@ -48,12 +49,9 @@ async function endedFirst({ cli, target, io, runId, status, flags }) {
   if (shown) io.stdout.write(shown.endsWith("\n") ? shown : `${shown}\n`);
   const why = typeof run.error?.message === "string" && run.error.message ? `: ${printable(run.error.message)}` : "";
   const link = typeof run.console_url === "string" ? ` ${printable(run.console_url)}` : "";
-  io.stderr.write(`agentrun codex: run ${runId} ${printable(run.status ?? status)} before the TUI attached${why}.${link}\n  To continue it: agentrun runs message ${runId} --content TEXT${flags}, or the console\n`);
+  io.stderr.write(`${say}: run ${runId} ${printable(run.status ?? status)} before the TUI attached${why}.${link}\n  To continue it: agentrun runs message ${runId} --content TEXT${flags}, or the console\n`);
   return 0;
 }
-
-/** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
-const DEFAULT_AGENT = "codex";
 
 /** Of the person's own Codex config, what the TUI shows and sends the way they set it: how hard and in what voice the
  *  model works, and the TUI's own look and features. Never a sign-in, provider, MCP server, hook, project or permission:
@@ -220,11 +218,11 @@ export function runEndTap(onEnd, onRefused = () => {}, onHeard = () => {}) {
 const TAP_MAX = 32 * 1024 * 1024;
 
 /** The text messages of one direction of a WebSocket, however its bytes are cut: `onText` for each whole one that
- *  `wanted()` asked for as it began, and `onClose(code, reason)` for a close frame. After an HTTP handshake first when
- *  `handshake` (the server's side, from its 101).
+ *  `wanted()` asked for as it began, `onClose(code, reason)` for a close frame, and `onPing(payload)` for a ping. After an
+ *  HTTP handshake first when `handshake` (the server's side, from its 101).
  *  Binary, control and unwanted frames are passed over without being kept. A wanted message past TAP_MAX, or bytes that
  *  are not WebSocket, end the reading and call `lost()`. Never throws. */
-function textMessages(onText, { handshake = false, wanted = () => true, lost, onClose }) {
+export function textMessages(onText, { handshake = false, wanted = () => true, lost, onClose, onPing }) {
   let list = [];
   let have = 0;
   let need = 0;
@@ -296,6 +294,7 @@ function textMessages(onText, { handshake = false, wanted = () => true, lost, on
         buf = buf.subarray(at + length);
         if (key && op <= 8) payload = Buffer.from(payload.map((byte, i) => byte ^ key[i & 3]));
         if (op === 8 && onClose) onClose(payload.length >= 2 ? payload.readUInt16BE(0) : 1005, payload.subarray(2).toString("utf8"));
+        if (op === 9) onPing?.(payload);
         if (op >= 8) continue;
         parts.push(payload);
         size += payload.length;
@@ -377,7 +376,7 @@ export const CODEX = {
     try {
       program = await codexToRun({ given: values.codex, env, io });
     } catch (error) {
-      if (error instanceof CodexPinError) throw cli.fail(1, `agentrun codex: ${error.message}`);
+      if (error instanceof PinError) throw cli.fail(1, `agentrun codex: ${error.message}`);
       throw error;
     }
     let runId = values.run;
@@ -387,30 +386,7 @@ export const CODEX = {
     let agent;
     // Whether this command made the run: a run it joined (one the server answered with as existing) is not its own.
     let made = false;
-    if (runId === undefined) {
-      // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default codex agent. On AgentRun
-      // cloud, which binds no repo and scopes ids to the workspace: AGENTRUN_CODEX_AGENT, else the caller's own.
-      const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
-      const fallback = env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT;
-      const hosted = values.agent === undefined && (repo || !env.AGENTRUN_CODEX_AGENT) ? await hostedCapabilities({ cli, target, io }) : undefined;
-      agent = values.agent ?? (hosted ? env.AGENTRUN_CODEX_AGENT || (await ownAgent({ cli, target, io, name: "codex", harness: "codex", label: "Codex", capabilities: hosted, flags: targetFlags(values) })) : repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback }) : fallback);
-      if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CODEX_AGENT ${agent}: not an id.`);
-      // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
-      const missing = values.agent === undefined && !repo && !hosted ? noAgentHint("codex", "AGENTRUN_CODEX_AGENT") : undefined;
-      // Every agent but the repo's (which repoAgent checked from the list it read) is read before any run, the caller's own
-      // on AgentRun cloud too, and refused in words unless it runs Codex's harness in a sandbox, where the TUI's commands
-      // run. A read that fails refuses: no run starts unchecked.
-      const repoChecked = values.agent === undefined && !hosted && Boolean(repo);
-      if (!repoChecked) await checkCodexAgent({ cli, target, io, say: "agentrun codex", agent, missing });
-      // A regular run, a new one at each start: its input the task, else none (its first turn the TUI's first message, which
-      // the run waits for). A run with a task may answer and end before the TUI attaches: said below, never an error.
-      // The repo's agent's run names the checkout's repository (launch.repo): a GitHub URL in the task never picks another.
-      const body = { input: { content: values.task ?? "" }, ...(repoChecked ? { repo } : {}), ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
-      const started = await startPane({ cli, target, io, say: "agentrun codex", agent, body, missing });
-      runId = started.runId;
-      made = !started.existing;
-      io.stderr.write(`agentrun codex: run ${runId}\n`);
-    }
+    if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "codex", harness: "codex", label: "Codex", variable: "AGENTRUN_CODEX_AGENT", extra: effort ? { effort } : {} }));
     // A run this command did not start keeps the cap it has: a --max-cost-usd given is said not applied.
     const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say: "agentrun codex", runId, cap }) : undefined;
     const base = new URL(target.base);

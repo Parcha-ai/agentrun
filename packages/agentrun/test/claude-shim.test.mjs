@@ -270,8 +270,8 @@ test("the stream: from_sequence_num or Last-Event-ID, then live messages as they
   assert.equal(status, 200);
   let text = "";
   res.on("data", (chunk) => (text += chunk));
-  await until(() => text.includes("session_update"));
-  assert.deepEqual([...text.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1])), [5, 6]);
+  await until(() => text.includes('"subtype":"init"'));
+  assert.deepEqual([...text.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1])), [5, 6, 7], "the history after 4, then the shim's init");
   hub.send({ message: { type: "assistant", uuid: "u-live-1", message: { id: "msg_live", role: "assistant", content: [{ type: "text", text: "live words" }] } } });
   hub.send({ message: { type: "stream_event", uuid: "u-delta", event: {} } });
   hub.send({ message: { type: "system", subtype: "init", uuid: "u-init", cwd: "/runner/path" } });
@@ -282,15 +282,41 @@ test("the stream: from_sequence_num or Last-Event-ID, then live messages as they
   let resumed = "";
   again.on("data", (chunk) => (resumed += chunk));
   await until(() => resumed.includes("session_update"));
-  assert.match(resumed, /^id: 7$/m);
+  assert.match(resumed, /^id: 8$/m);
+  assert.equal(resumed.match(/"subtype":"init"/g).length, 1, "one init, never made again for a later stream");
   again.destroy();
   // Opened again on its first URL, with the last event it had: from there, never again from the URL's.
   const { res: back } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=4`, undefined, { stream: true, headers: { "last-event-id": "6" } });
   let resent = "";
   back.on("data", (chunk) => (resent += chunk));
   await until(() => resent.includes("session_update"));
-  assert.deepEqual([...resent.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1])), [7]);
+  assert.deepEqual([...resent.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1])), [7, 8], "the init and the live message, all after 6");
   back.destroy();
+});
+
+test("the TUI's header: a system/init of the shim's own on its first stream, with the box's folder and the run's model; a run with no reply yet names its model at the first", async (t) => {
+  const inits = (text) => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((payload) => payload?.type === "system" && payload.subtype === "init");
+  const streamOf = async (call) => {
+    const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream`, undefined, { stream: true });
+    t.after(() => res.destroy());
+    let text = "";
+    res.on("data", (chunk) => (text += chunk));
+    return () => text;
+  };
+  const { call, events } = await shimOf(t);
+  assert.deepEqual((await events()).data.filter((event) => event.payload.subtype === "init"), [], "none in a history page, which the TUI passes over");
+  const text = await streamOf(call);
+  await until(() => inits(text()).length === 1);
+  assert.deepEqual(inits(text())[0], { type: "system", subtype: "init", cwd: "/workspace", model: "claude-opus-5-5", uuid: inits(text())[0].uuid, session_id: SESSION });
+  const hub = standIn({ history: [], open: false });
+  const fresh = await shimOf(t, hub);
+  const freshText = await streamOf(fresh.call);
+  await until(() => inits(freshText()).length === 1);
+  assert.equal(inits(freshText())[0].model, undefined, "no reply yet: no model of this machine's in its place");
+  hub.send({ message: { type: "assistant", uuid: "u-first", message: { id: "msg_first", role: "assistant", model: "claude-sonnet-5-5", content: [{ type: "text", text: "hi" }] } } });
+  await until(() => inits(freshText()).length === 2);
+  assert.equal(inits(freshText())[1].model, "claude-sonnet-5-5");
+  assert.ok(freshText().indexOf('"subtype":"init","cwd":"/workspace","model"') < freshText().indexOf("u-first"), "named before the reply is drawn");
 });
 
 test("a lost connection: the shim dials again, says so, and serves only what it had not served (dedupe by uuid)", async (t) => {
@@ -469,6 +495,10 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
   assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
   assert.match(out.caps.history, /❯ please run the tests/);
+  // The header: the run's model and the box's folder (the shim's init), never the TUI's default or this machine's folder.
+  assert.match(out.caps.history, /Opus 5\.5 · /);
+  assert.match(out.caps.history, /^[^\n]* \/workspace *$/m);
+  assert.doesNotMatch(out.caps.history, /agentrun-claude-/);
   assert.match(out.caps.history, /● Bash\(npm test\)\s*\n\s*⎿\s+PASS 12 tests/);
   assert.match(out.caps.turn, /❯ hello from the tui/);
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
