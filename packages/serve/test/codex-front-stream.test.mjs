@@ -92,7 +92,8 @@ test("a client that joins in the middle of an item is sent none of its pieces, o
   const sent = [...late(delta(`${head}key: ${S1.slice(0, 6)}`)), ...late(delta(`${S1.slice(6)} and more ${"q ".repeat(150)}`)), ...late({ method: "item/completed", params: { item: { id: "i1", type: "agentMessage", text: `${head}key: ${S1} and more` } } })];
   assert.deepEqual(sent.map((m) => m.method), ["item/completed"], "no piece of an item it never saw start");
   const from = clientStreams(redact, held);
-  const whole = [started(), delta(`${head}key: ${S1.slice(0, 6)}`), delta(`${S1.slice(6)} and more`), completed()].flatMap((m) => from(m));
+  // Each frame it is given counts as sent to it, as the front tells it once a frame went (clientStreams' sent).
+  const whole = [started(), delta(`${head}key: ${S1.slice(0, 6)}`), delta(`${S1.slice(6)} and more`), completed()].flatMap((m) => from(m).map((one) => (from.sent(one), one)));
   assert.equal(whole.filter((m) => m.method === "item/agentMessage/delta").map((m) => m.params.delta).join(""), `${head}key: [redacted] and more`, "one that saw it start is sent its pieces");
 });
 
@@ -319,4 +320,39 @@ test("a 2 MiB stream with no blank, in 8 KiB pieces: no piece redacts more than 
   const text = randOf(2 << 20, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
   for (const one of chunks(text, 8192)) screen(delta(one, "c1", OUT));
   assert.ok(widest <= STREAM_MAX + 8192 + 2 * (9 * S1.length + 16), `a piece redacted ${widest} characters`);
+});
+
+test("a client streams an item only once it was sent the item's start: a start withheld and dropped leaves its pieces unsent, the item's end its first word", async (t) => {
+  const { redact, held } = redactorOf([S1]);
+  const split = `${S1.slice(0, 10)} ${S1.slice(10)}`;
+  const clients = [];
+  const front = await startRunFront({ session: { attach: (client) => (clients.push(client), { receive: () => {}, close: () => {} }) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact, held });
+  t.after(() => front.close());
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+  t.after(() => ws.terminate());
+  const raw = [];
+  ws.on("message", (data) => raw.push(String(data)));
+  await new Promise((resolve, reject) => ws.once("open", resolve).once("error", reject));
+  await until(() => clients.length === 1, "joined");
+  // A start whose whole frame is withheld, and whose shape would carry a held value in a key: it is never sent.
+  clients[0].send({ method: "item/started", params: { threadId: "th", turnId: "tu", item: { id: "i1", type: "agentMessage", [S1]: split } } });
+  for (const piece of ["x ".repeat(200), "visible text ", "x ".repeat(200)]) clients[0].send(delta(piece, "i1"));
+  clients[0].send({ method: "item/completed", params: { threadId: "th", turnId: "tu", item: { id: "i1", type: "agentMessage", text: "done" } } });
+  await until(() => raw.some((frame) => frame.includes("item/completed")), "the item's end");
+  const methods = raw.map((frame) => JSON.parse(frame).method);
+  assert.deepEqual(methods, ["item/completed"], `no start reached the client, so no piece: ${JSON.stringify(methods)}`);
+});
+
+test("a stream of tiny pieces is redacted a window at a time, not once a piece: 256 KiB in 4-character pieces stays bounded", { timeout: 120_000 }, () => {
+  const { redact, held } = redactorOf([S1]);
+  let calls = 0;
+  const screen = streamScreen((text) => (calls++, redact(text)), held);
+  const text = "lorem ipsum dolor sit amet ".repeat(Math.ceil((256 << 10) / 27)).slice(0, 256 << 10);
+  const started = Date.now();
+  let out = "";
+  for (let i = 0; i < text.length; i += 4) for (const m of screen(delta(text.slice(i, i + 4), "c1", "item/commandExecution/outputDelta"))) out += m.params.delta;
+  for (const m of screen(completed("c1"))) if (m.params?.delta) out += m.params.delta;
+  assert.equal(out, text, "the stream whole");
+  assert.ok(calls < text.length / 4 / 32, `${calls} redactions for ${text.length / 4} pieces`);
+  assert.ok(Date.now() - started < 20_000, `${Date.now() - started} ms`);
 });
