@@ -63,6 +63,7 @@ import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpC
 import { PORT_PROVIDER, tieredModels, tierProvider } from "../port-models.js";
 import { promptOf, readsSkills } from "../skills.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
+import { runViewOf, viewMounted, withViewLine } from "../workspace/run-view.js";
 import { withFalVoice } from "../workspace/fal-voices.js";
 import { BROWSER_SKILL, withDeviceSkill, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
@@ -102,7 +103,7 @@ import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import { type SpecHolds, specBuilt } from "./spec-holds.js";
 import { type ModelRoute, type RouteCost, watchedRoute } from "./model-route.js";
 import type { KeyHeard } from "../key-refusals.js";
-import { archilClaim, archilWhereHeld, type ArchilClaimOptions, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { archilClaim, archilWhereHeld, type ArchilClaimOptions, archilMount, heldRunView, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDiskIdOf, claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import { type claimComputer, type ComputerDeps, computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
@@ -887,9 +888,12 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   at = stepNow();
   // The run's Workspace at the claim: Mode 1 the run's local folder (made here, the server's start made it before); Mode 2
   // the run's folder on the disk.
+  // EXPERIMENTAL. The view of its workspace's disk (run-view.ts), decided at every claim by the runner that holds its reads
+  // (in a run's own process, as its runner decided it), as the CLI spec does.
+  const view = archil !== undefined && (heldRunView(archil) ?? (await runViewOf({ store: deps.store, runId: claim.runId, agentId: runRow.agentId, archil })));
   const ws = archil === undefined
     ? await openRunWorkspace({ mode: 1, agentId: runRow.agentId, runId: claim.runId, data: deps.data, log })
-    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, redact: cut, log });
+    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, redact: cut, log, ...(view ? { view: true } : {}) });
   holds.hold({ ws });
   mark("child.workspace", at, { mode });
   at = stepNow();
@@ -1361,7 +1365,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const folder = tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined;
   // With the browser bound (its durable extension among the run's native ones), pi renders its section itself: the prompt
   // takes none of it, only the # Web line that points at it.
-  const system = systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, web: webOn, ...(browsing ? { browser: { section: undefined } } : {}), outputSchema: body.outputSchema, learned: seeded, guidance });
+  const system = systemPrompt({ operatorSystem: launch.operatorSystem, environment: withViewLine(environmentLine(now, zone, folder), view, viewMounted(tools.shell, computer)), note: checkout?.note, instructions, web: webOn, ...(browsing ? { browser: { section: undefined } } : {}), outputSchema: body.outputSchema, learned: seeded, guidance });
 
   // The subagent tool, one of the session's own tools (no extension of its own): a child's tools are a subset of the
   // revision's grants (each by its session name: an MCP tool's wire name, the browser's registrations), its model the
@@ -1388,7 +1392,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
         if (at.unpriced && !at.provider.plan && launch.maxCostUsd !== undefined) return { why: `${at.model} has no known price here, so this run's cost cap cannot hold its requests.` };
         return { ref: { provider: tierProvider(subagentRoute(tier)), modelId: at.model } };
       },
-      preamble: [launch.operatorSystem, environmentLine(now, zone, folder)].filter(Boolean).join("\n\n"),
+      preamble: [launch.operatorSystem, withViewLine(environmentLine(now, zone, folder), view, viewMounted(tools.shell, computer))].filter(Boolean).join("\n\n"),
     }));
   }
 

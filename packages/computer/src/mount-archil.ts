@@ -18,8 +18,8 @@ import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js"
 import type { ComputerRef, ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
 
-/** EXPERIMENTAL. Where an Archil mount with `view` (an agent's workspace on its workspace's disk) also has the whole
- *  disk, read-only: every other agent's workspace, read live, never written. */
+/** EXPERIMENTAL. Where an Archil mount with `view` (an agent's workspace, or a run's own folder, on its workspace's disk)
+ *  also has the whole disk, read-only: every other folder on it, read live, never written. */
 export const WORKSPACE_VIEW = "/ws";
 /** Where the image has the root helper, root:root 0755. */
 export const ARCHIL_HELPER = "/usr/local/sbin/agentrun-archil";
@@ -77,14 +77,20 @@ const REGION = new RegExp(`^${ARCHIL_REGION}$`);
  * The folders an Archil mount may name: a run's work folder, agents/<agent>/runs/<run>/work (its run is group 2), or,
  * EXPERIMENTAL (a Codex pane), its agent's workspace, agents/<agent>/workspace, which every pane of the agent mounts in
  * place of its run's (group 2 undefined: it carries no run). The helper's `matches` (box/agentrun-archil) reads the same.
- * An agent's workspace on its workspace's disk (serve's workspace-disk.ts) is the same folder, with `view`: the whole
- * disk read-only at /ws beside it.
+ * Either folder on its workspace's disk (serve's workspace-disk.ts, run-view.ts) may carry `view`: the whole disk
+ * read-only at /ws beside it.
  */
 const FOLDER = /^agents\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/(?:runs\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/work|workspace)$/;
 /** A recorded mount's place (MOUNT_LABEL's `place`): its run's work folder, or its agent's workspace. */
 type Place = "run" | "workspace";
 const folderAt = (agent: string, run: string, place: Place) => (place === "workspace" ? `agents/${agent}/workspace` : `agents/${agent}/runs/${run}/work`);
 const TOKEN = /^[A-Za-z0-9._~+/=-]{16,4096}$/;
+/** Whether `folder` is an agent's workspace (agents/<agent>/workspace), which carries no run: a pane's, mounted by the
+ *  server's takeover alone. */
+const isWorkspaceFolder = (folder: string): boolean => {
+	const found = FOLDER.exec(folder);
+	return found !== null && found[2] === undefined;
+};
 
 /**
  * The Archil rule every provider's check() adds to checkMount's, with no vendor call: the run's agentrun.run and
@@ -113,8 +119,8 @@ export function archilRefusals(spec: ComputerSpec): Refusal[] {
 	else if (runWrong === undefined && folder[2] !== undefined && folder[2] !== run) refuse("mount", `mount.folder is run ${folder[2]}'s folder, not the run this computer is labelled for (${RUN_LABEL})`);
 	if (!TOKEN.test(text(mount.token))) refuse("mount", "mount.token is not a disk token: 16 to 4096 of letters, digits and ._~+/=-");
 	if (mount.view === true && !TOKEN.test(text(mount.viewToken))) refuse("mount", "mount.viewToken is not a disk token: 16 to 4096 of letters, digits and ._~+/=-");
-	// The whole disk, read-only at /ws, is a workspace disk's: only beside an agent's workspace on it, never a run's folder.
-	if (mount.view === true && folder !== null && folder[2] !== undefined) refuse("mount", `mount.view (the whole disk read-only at ${WORKSPACE_VIEW}) goes only with an agent's workspace, agents/<agent>/workspace`);
+	// The whole disk, read-only at /ws, goes beside either folder: serve asks for it only where the disk is the run's own
+	// workspace's (run-view.ts), and the view mounts with a read-only disk user of its own whatever folder it is beside.
 	return found;
 }
 
@@ -203,7 +209,8 @@ const ARCHIL_CLIENT = "/usr/bin/archil";
 const VIEW_AT = "/mnt/agentrun-view/disk";
 
 /**
- * EXPERIMENTAL. The whole workspace disk read-only at /ws, beside the agent's workspace the helper mounted at /workspace:
+ * EXPERIMENTAL. The whole workspace disk read-only at /ws, beside the folder the helper mounted at /workspace (an agent's
+ * workspace, or a run's own folder):
  * a fixed script of this package run as root through the provider's own exec, the way PREFLIGHT is, never through
  * computerd and never as the tool user. It moves into the helper (box/agentrun-archil) at the next box bump; until then
  * the published box image's helper is unchanged. Its arguments are the disk and region (archilRefusals checked their
@@ -374,8 +381,9 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		return ok(undefined);
 	};
 	// An agent's workspace on a workspace disk (view) is never forced: only the server's takeover (a dead box's orphaned
-	// hold, the box confirmed gone) lets a hold go.
-	if (mount.view === true) {
+	// hold, the box confirmed gone) lets a hold go. A run's own folder keeps the run's own path below (its lower epochs
+	// released, then mount or revoke) with or without the view: the view is a second, read-only client, never the folder's.
+	if (mount.view === true && isWorkspaceFolder(mount.folder)) {
 		const took = await paneMount();
 		if (!took.ok) return took;
 		return viewAndServe();
@@ -552,7 +560,7 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 export function archilLabels(mount: ArchilMount): Record<string, string> {
 	const folder = FOLDER.exec(mount.folder);
 	const place = folder !== null && folder[2] === undefined ? { place: "workspace" } : {};
-	// `view`: the whole disk at /ws too (an agent's workspace on its workspace's disk).
+	// `view`: the whole disk at /ws too (either folder on its workspace's disk).
 	return { [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: mount.disk, region: mount.region, agent: folder?.[1] ?? "", ...place, ...(mount.view === true ? { view: true } : {}) }) };
 }
 
@@ -571,8 +579,8 @@ export function recordedMount(labels: Record<string, string> | undefined): Recor
 		const place = "place" in parsed ? written : "run";
 		const run = labels?.[RUN_LABEL];
 		if (place !== "run" && place !== "workspace") return undefined;
-		// A view is an agent's workspace's alone, and is written only as true.
-		if (view !== undefined && (view !== true || place !== "workspace")) return undefined;
+		// A view goes beside either folder, and is written only as true.
+		if (view !== undefined && view !== true) return undefined;
 		const folder = folderAt(String(agent), String(run), place);
 		if (kind !== "archil" || typeof disk !== "string" || typeof region !== "string" || typeof agent !== "string" || typeof run !== "string" || Object.keys(rest).length > 0 || !FOLDER.test(folder)) return undefined;
 		return { kind, disk, region, folder, ...(view === true ? { view: true } : {}) };

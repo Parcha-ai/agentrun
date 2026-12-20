@@ -58,12 +58,13 @@ import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchAsideFolder, scratchFolder } from "../workspace/paths.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
+import { runViewOf, viewMounted, withViewLine } from "../workspace/run-view.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { withFalVoice } from "../workspace/fal-voices.js";
 import { BROWSER_SKILL, withDeviceSkill, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
 import { runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
-import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { archilWhereHeld, archilMount, heldRunView, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import { computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
@@ -692,9 +693,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   holds.hold({ archil, keys: archil });
   // The run's Workspace at the claim, its uploaded files copied into work/inputs/ once and its opening message saved
   // there as inputs/message.md (uploads.ts placeRunInputs).
+  // EXPERIMENTAL. The view of its workspace's disk (run-view.ts): the whole disk read-only at /ws beside the run's folder,
+  // decided at every claim by the runner that holds its reads (in a run's own process, as its runner decided it).
+  const view = archil !== undefined && (heldRunView(archil) ?? (await runViewOf({ store: deps.store, runId: claim.runId, agentId: runRow.agentId, archil })));
   const ws = archil === undefined
     ? await openRunWorkspace({ mode: 1, agentId: runRow.agentId, runId: claim.runId, data: deps.data, log })
-    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, redact: run.redact, log });
+    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, redact: run.redact, log, ...(view ? { view: true } : {}) });
   holds.hold({ ws });
   // The run's MCP for this claim (mcp-run.ts mcpForClaim): its pin, the one its revision's save made, read, its
   // credentials opened under the runner's seal key (deps.sealKey) into this claim's memory, one gateway for the claim.
@@ -1244,7 +1248,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
-    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
+    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: withViewLine(environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), view, viewMounted(tools.shell, computer)), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
     tools: sessionTools,
     context: "fresh",
     // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.

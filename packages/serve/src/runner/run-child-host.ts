@@ -72,6 +72,7 @@ import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { runViewOf } from "../workspace/run-view.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
@@ -1276,14 +1277,18 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let opened: ReturnType<typeof openedAtUse> | undefined;
   /** The open made the run's folder (RunWorkspace.rootMade): the inputs look for nothing in it. */
   let rootMade = false;
+  /** EXPERIMENTAL. The open gave the folder the view of its workspace's disk (run-view.ts), decided here at every claim,
+   *  where the claim's reads are: the process is told it (the archil answer), and never decides it. */
+  let viewed = false;
   const runWorkspace = async (): Promise<Workspace> => {
     const made = await archilOf();
     if (!opened) {
       const at = opened = openedAtUse(async () => {
         const began = stepNow();
+        viewed = await runViewOf({ store, runId: claim.runId, agentId: run.agentId, archil: made });
         const ws = await (made === undefined
           ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log }));
+          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, ...(viewed ? { view: true } : {}) }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
         rootMade = ws.rootMade === true;
         return ws;
@@ -1754,7 +1759,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // reaches the whole disk. The computer answer above mints the run's credential here, in the runner.
       const ws = mountRefused(await runWorkspace());
       // A write bigger than the channel's frame is pulled in pieces and written here, on this Workspace (big-writes.ts).
-      return { ...(made.providerKey ? { region: made.region } : {}), workspace: projectGate ? projectGate.capability(ws) : ws, pieces: projectGate ? projectGate.capability(bigs.pieces(ws)) : bigs.pieces(ws),
+      return { ...(made.providerKey ? { region: made.region } : {}), ...(viewed ? { view: true as const } : {}), workspace: projectGate ? projectGate.capability(ws) : ws, pieces: projectGate ? projectGate.capability(bigs.pieces(ws)) : bigs.pieces(ws),
         revoke: () => cleanProject(() => made.revoke()), inherit: () => projectCall(async () => made.inherit()), release: async () => {} };
     }),
     endOfRun: async (input) => {

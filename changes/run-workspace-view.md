@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-computer
+kind: feature
+---
+EXPERIMENTAL: a run whose folder is on its own workspace's Archil disk gets the whole disk read-only at `/ws` beside its folder at `/workspace`, as a pane on that disk already did, and its instructions say where it is. The runner decides at every claim, and gives the view only where the run's launch pinned the workspace's disk (never the agent's own disk, never a disk the start named), the run and its agent are both in that one workspace (never none), the disk is that workspace's own disk as its row says now, and no agent keeps the disk as its own. The view is a second Archil client with a read-only disk user of its own, bound read-only, so nothing under `/ws` can be written. A run's folder keeps its own mount path with or without the view (its lower epochs released, then a mount or a revoke), never a pane's takeover. A run on its workspace's disk whose computer holds no Archil mount (a synced folder, or no computer) gets no `/ws`, and its instructions say so; Mode 1 has none. No run's launch pins a workspace's disk yet outside a pane, so nothing changes until a start does.

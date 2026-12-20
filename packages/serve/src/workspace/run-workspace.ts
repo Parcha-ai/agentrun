@@ -14,6 +14,8 @@
 // Mode 1: the run's local folder (runFolder). Its end does nothing here; the tools' end clears what they keep in it.
 // A pane's claim (runner/pane-loop.ts, EXPERIMENTAL) opens its agent's workspace instead (`folder: "agent"`:
 // agentWorkspaceKey, agentWorkspaceFolder): the same steps on that folder, its spill folder beside it.
+// EXPERIMENTAL: either folder on its workspace's disk may carry the view (`view`): a computer's mount of it has the whole
+// disk read-only at /ws beside it. Its runner decides for a run's folder (run-view.ts runViewOf), at every claim.
 import { mkdir } from "node:fs/promises";
 import { type ArchilClaim, HELD_ARCHIL } from "./archil-claim.js";
 import { archilWorkspace } from "./archil.js";
@@ -53,8 +55,8 @@ export type RunWorkspaceOptions = {
   /** Which folder the Workspace is over: the run's own (`run`, the default), or its agent's workspace (`agent`), which
    *  a pane mounts. */
   readonly folder?: "run" | "agent";
-  /** EXPERIMENTAL. The agent's workspace is on its workspace's disk (pane-folder.ts): a computer's mount has the whole
-   *  disk read-only at /ws beside it. Mode 2 and `agent` alone. */
+  /** EXPERIMENTAL. The folder is on its workspace's disk (pane-folder.ts for an agent's workspace, run-view.ts for a run's
+   *  folder): a computer's mount has the whole disk read-only at /ws beside it. Mode 2 alone. */
   readonly view?: boolean;
 } & (
   | { readonly mode: 1; /** The data directory. */ readonly data: string }
@@ -131,7 +133,6 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   const say = (message: string): void => {
     try { log(message); } catch { /* the caller's log */ }
   };
-  if (options.view && options.folder !== "agent") throw new TypeError("a workspace disk's view goes with an agent's workspace alone");
   const workspace = archilWorkspace(claim.disk, options.folder === "agent" ? agentWorkspaceKey(agentId) : runKey(agentId, runId), {
     ...(options.view ? { view: true } : {}),
     ...(claim.image === undefined ? {} : { image: claim.image }),

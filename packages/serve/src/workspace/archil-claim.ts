@@ -130,6 +130,12 @@ const LOST_MINT_REREAD_MS = 2_000;
 /** The run's folder on its disk where its runner opened it (held.ts archil), by the claim that stands for it in a run's own
  *  process: openRunWorkspace opens this Workspace for it. */
 export const HELD_ARCHIL = new WeakMap<object, Workspace>();
+/** EXPERIMENTAL. Whether the Workspace its runner opened for a run's own process has the view of its workspace's disk
+ *  (run-view.ts): decided by the runner, which holds the claim's reads, and only told to the process. */
+const HELD_VIEW = new WeakMap<object, boolean>();
+/** The view its runner decided for the claim of a run's own process (HELD_VIEW); undefined for a runner's own claim,
+ *  which decides it itself (run-view.ts runViewOf). */
+export const heldRunView = (claim: object): boolean | undefined => HELD_VIEW.get(claim);
 
 /** archilClaim where the run is: with the runner's seal key, its own; in a run's own process, its runner's (held.ts), as
  *  a claim that holds no key, whose revoke, inherit and release its runner makes. */
@@ -158,6 +164,7 @@ export async function archilWhereHeld(options: ArchilClaimOptions): Promise<Arch
   // A write bigger than a piece crosses in pieces its runner pulls, and is written there once (runner/big-writes.ts): one
   // call would not fit the channel's frame.
   HELD_ARCHIL.set(claim, piecedWorkspace(given.workspace, given.pieces, options.signal));
+  HELD_VIEW.set(claim, given.view === true);
   return claim;
 }
 

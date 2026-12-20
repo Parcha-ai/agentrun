@@ -646,6 +646,8 @@ test("helperSha256 is the shipped helper's", () => {
 
 // EXPERIMENTAL: an agent's workspace on its workspace's disk, with the whole disk read-only at /ws (`view`).
 const PANE_MOUNT = { ...MOUNT, folder: "agents/a1/workspace", view: true, viewToken: VIEW_TOKEN };
+// EXPERIMENTAL: a run's own folder on its workspace's disk, with the same view beside it.
+const RUN_VIEW_MOUNT = { ...MOUNT, view: true, viewToken: VIEW_TOKEN };
 const HELD_PANE = { exitCode: 1, output: `mount failed: ${MOUNT.disk}:/${PANE_MOUNT.folder} has an outstanding delegation` };
 const isView = (call) => call.argv[0] === "sh" && call.argv[2] === computer.ARCHIL_VIEW;
 /** fakeRoot's verbs, with the view script named "view". */
@@ -665,11 +667,13 @@ const paneRoot = (answers = {}) => {
 	return root;
 };
 
-test("archilRefusals: an agent's workspace takes view; a run's folder never does; view is true or false", () => {
+test("archilRefusals: an agent's workspace and a run's own folder both take view (serve decides which run may ask); view is true or false", () => {
 	assert.deepEqual(archilRefusals({ ...SPEC, mount: PANE_MOUNT }), []);
 	const { viewToken: _viewToken, ...noView } = PANE_MOUNT;
 	assert.deepEqual(archilRefusals({ ...SPEC, mount: { ...noView, view: false } }), []);
-	assert.ok(archilRefusals({ ...SPEC, mount: { ...MOUNT, view: true, viewToken: VIEW_TOKEN } }).some(({ message }) => /mount\.view .*agents\/<agent>\/workspace/.test(message)), "a run folder takes no view");
+	assert.deepEqual(archilRefusals({ ...SPEC, mount: RUN_VIEW_MOUNT }), [], "a run's own folder takes the view");
+	assert.ok(archilRefusals({ ...SPEC, mount: { ...RUN_VIEW_MOUNT, folder: "agents/a1/runs/r2/work" } }).some(({ message }) => /run r2.*agentrun\.run/.test(message)), "another run's folder is still refused, view or not");
+	assert.ok(archilRefusals({ ...SPEC, mount: { ...RUN_VIEW_MOUNT, viewToken: undefined } }).some(({ message }) => /mount\.viewToken is not a disk token/.test(message)), "a run's view needs its own token too");
 	assert.deepEqual(computer.checkMount(PANE_MOUNT, ["archil"]), [], "the generic rule takes view");
 	assert.ok(computer.checkMount({ ...PANE_MOUNT, view: "yes" }, ["archil"]).some(({ message }) => /mount\.view is true or false/.test(message)));
 });
@@ -697,7 +701,11 @@ test("archilLabels and recordedMount round-trip an agent's workspace with its vi
 	assert.deepEqual(recorded, { kind: "archil", disk: MOUNT.disk, region: MOUNT.region, folder: PANE_MOUNT.folder, view: true });
 	assert.equal(archilLabels({ ...PANE_MOUNT, view: false, viewToken: undefined })[MOUNT_LABEL], archilLabels(WORKSPACE_MOUNT)[MOUNT_LABEL], "no view: the label as before");
 	for (const view of [false, "true", 1, null]) assert.equal(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", place: "workspace", view }) }), undefined, `view ${JSON.stringify(view)} is never written`);
-	assert.equal(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", view: true }) }), undefined, "a view goes with an agent's workspace alone");
+	// A run's own folder with its view: its label as before plus view, read back with the run's label.
+	assert.equal(archilLabels(RUN_VIEW_MOUNT)[MOUNT_LABEL], JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", view: true }));
+	noToken(archilLabels(RUN_VIEW_MOUNT), "a run's label");
+	assert.deepEqual(recordedMount({ ...LABELS, ...archilLabels(RUN_VIEW_MOUNT) }), { kind: "archil", disk: MOUNT.disk, region: MOUNT.region, folder: MOUNT.folder, view: true });
+	for (const view of [false, "true", 1, null]) assert.equal(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", view }) }), undefined, `a run folder's view ${JSON.stringify(view)} is never written`);
 
 	const own = `${MOUNT.disk}:/${PANE_MOUNT.folder}[${MOUNT.region}] /workspace fuse.archil rw,nosuid,nodev 0 0`;
 	const viewAt = (source, options = "ro,relatime") => `${source} /mnt/agentrun-view/disk fuse.archil rw 0 0\n${source} /ws fuse.archil ${options} 0 0`;
@@ -786,4 +794,45 @@ test("archilMount with view, its folder held: the server's takeover runs with bo
 	const twin = await archilMount({ root: paneRoot({ mount: HELD_PANE }), mount: PANE_MOUNT, self, releaseOlder: async () => ok({ released: [], kept: [self, { id: "twin", name: "twin" }], unproven: [] }), timeoutMs: 1000, holders, takeOver: async () => ((tookOver = true), ok(undefined)) });
 	assert.match(twin.error.message, /held, and the run has twin at this claim's same epoch/);
 	assert.equal(tookOver, false);
+});
+
+test("archilMount, a run's own folder with view: the run's own path (lower epochs released, then mount or revoke) and never a pane's takeover; then the read-only view, then serve", async () => {
+	const self = { id: "c", name: "c" };
+	let tookOver = false;
+	const takeOver = async () => ((tookOver = true), ok(undefined));
+	// Nothing released: a plain mount, the view, serve.
+	const plain = paneRoot();
+	assert.deepEqual(await archilMount({ root: plain, mount: RUN_VIEW_MOUNT, self, releaseOlder: released(), timeoutMs: 1000, takeOver }), ok(undefined));
+	assert.deepEqual(verbsOf(plain), ["preflight", "mount", "view", "serve"]);
+	assert.deepEqual(plain.calls[2].argv, ["sh", "-c", computer.ARCHIL_VIEW, "sh", MOUNT.disk, MOUNT.region, "/ws", "/mnt/agentrun-view/disk", "/usr/bin/archil"]);
+	assert.equal(plain.calls[2].stdin, `${VIEW_TOKEN}\n`, "the view's own read-only token, never the run's");
+	assert.equal(plain.calls[1].stdin, `${TOKEN}\n`, "the run's folder: the run's token");
+	for (const call of plain.calls) noToken(call.argv, "an argv");
+	// A lower epoch released: the run's folder is revoked (forced), as a run's folder is with no view; a pane's never is.
+	const released_ = paneRoot();
+	assert.deepEqual(await archilMount({ root: released_, mount: RUN_VIEW_MOUNT, self, releaseOlder: released([{ id: "old", name: "old" }]), timeoutMs: 1000, takeOver }), ok(undefined));
+	assert.deepEqual(verbsOf(released_), ["preflight", "revoke", "view", "serve"]);
+	// The folder held by a client no listing shows: revoked, never handed to the pane's takeover.
+	const HELD_RUN = { exitCode: 1, output: `mount failed: ${MOUNT.disk}:/${MOUNT.folder} has an outstanding delegation` };
+	const held = paneRoot({ mount: HELD_RUN });
+	assert.deepEqual(await archilMount({ root: held, mount: RUN_VIEW_MOUNT, self, releaseOlder: released(), timeoutMs: 1000, takeOver }), ok(undefined));
+	assert.deepEqual(verbsOf(held), ["preflight", "mount", "revoke", "view", "serve"]);
+	assert.equal(tookOver, false, "a run's folder never goes through the pane's takeover");
+	// A twin at the claim's own epoch holding it: refused in the run's words, never forced, no view.
+	const twin = paneRoot({ mount: HELD_RUN });
+	const refused = await archilMount({ root: twin, mount: RUN_VIEW_MOUNT, self, releaseOlder: async () => ok({ released: [], kept: [self, { id: "twin", name: "twin" }], unproven: [] }), timeoutMs: 1000, takeOver });
+	assert.match(refused.error.message, /the run's folder is held, and the run has twin at this claim's same epoch/);
+	assert.deepEqual(verbsOf(twin), ["preflight", "mount"]);
+});
+
+test("a run's view is read-only: a second client mounted --read-only with the view's own token, bound at /ws and remounted ro, read back as a view only when /ws is ro", () => {
+	assert.match(computer.ARCHIL_VIEW, /"\$archil" mount --read-only "\$disk" "\$at"/);
+	assert.match(computer.ARCHIL_VIEW, /mount -o remount,bind,ro "\$view"/);
+	assert.deepEqual(computer.checkMount({ ...RUN_VIEW_MOUNT, viewToken: TOKEN }, ["archil"]).map(({ message }) => message).filter((message) => /mount\.viewToken is mount\.token/.test(message)).length, 1, "the run's own token is never the view's");
+	const own = `${MOUNT.disk}:/${MOUNT.folder}[${MOUNT.region}] /workspace fuse.archil rw,nosuid,nodev 0 0`;
+	const recorded = recordedMount({ ...LABELS, ...archilLabels(RUN_VIEW_MOUNT) });
+	const read = (options) => archilReadBack({ mounts: `${own}\n${MOUNT.disk}[${MOUNT.region}] /ws fuse.archil ${options} 0 0\n`, epoch: 3, served: true, recorded });
+	assert.deepEqual(read("ro,relatime"), computer.readBackOf(RUN_VIEW_MOUNT, 3));
+	assert.equal(read("rw,relatime").view, undefined, "a writable /ws is no view");
+	assert.deepEqual(computer.mountDrift(computer.readBackOf(RUN_VIEW_MOUNT, 3), read("rw,relatime")).length, 1, "a run asked a view and got a writable /ws: drift, refused");
 });
