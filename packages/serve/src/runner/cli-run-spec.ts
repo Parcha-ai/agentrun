@@ -1445,6 +1445,9 @@ export function computerShell(hands: Hands, cwd: string, admit: RunShell["admit"
         onOutput: ({ data }) => {
           // Read to the cap and one held value's widest form past it: whatever begins before the cut is cut whole.
           carry = Math.max(carry, carryNow());
+          // Once anything was dropped, nothing more is read, however the read-ahead grows: what is read stays one run of
+          // the output, with no gap a value could span. A wider read-ahead then moves the cut back instead (below).
+          if (more > 0) return void (more += data.length);
           const room = SHELL_OUTPUT_MAX + carry - raw.length;
           raw += data.slice(0, Math.max(room, 0));
           more += Math.max(data.length - Math.max(room, 0), 0);

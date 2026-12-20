@@ -935,6 +935,43 @@ test("the real computerShell: a value first held while the command runs, longer 
   assert.deepEqual(left, []);
 });
 
+test("the real computerShell: once output was dropped nothing more is read, even when a longer value held then widens the read-ahead; no piece of it is kept", async () => {
+  const { computerShell } = await import("../dist/runner/cli-run-spec.js");
+  const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
+  const CAP = 1 << 20;
+  const READ_MIN = 64 << 10;
+  const value = Array.from({ length: 60_000 }, (_, i) => "Q7mZ2pLk9VtR4xNc8BwY1hJd6FsA3eGu0TiO"[(i * 7 + (i >> 5)) % 36]).join("");
+  const held = ["short-value-0123456789ab"];
+  const cutR = heldRedactor(secretRedactor([]));
+  const runR = heldRedactor(secretRedactor([]));
+  cutR.hold(held);
+  runR.hold(held);
+  // Base64 in lines of 76 (a form whose part the redactor does not find), from just before the cap to past the first read.
+  const form = Buffer.from(`X${value}`).toString("base64").replace(/.{76}/g, "$&\n");
+  const out = filler(CAP - 1_000) + form + " " + filler(600_000);
+  let heldAt;
+  const hands = {
+    maxExecS: 600,
+    exec: async (_c, o) => {
+      for (let i = 0; i < out.length; i += 7_777) {
+        o.onOutput({ stream: "stdout", data: out.slice(i, i + 7_777) });
+        // Held once the output has passed the first read-ahead (some of it dropped), and the chunks keep coming.
+        if (heldAt === undefined && i + 7_777 > CAP + READ_MIN) (heldAt = i), held.push(value), cutR.hold([value]), runR.hold([value]);
+      }
+      return { exitCode: 0, signal: null, timedOut: false };
+    },
+  };
+  const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), (text) => runR(cutR(text)), () => held);
+  const done = await shell.run("x", { timeoutMs: 1_000, signal: new AbortController().signal });
+  assert.ok(heldAt !== undefined && heldAt + 7_777 < out.length, "chunks kept coming after the value was held");
+  const found = Array.from({ length: 4_000 - 15 }, (_, i) => form.slice(i, i + 16)).find((piece) => done.output.includes(piece));
+  assert.equal(found, undefined, "a piece of the value's form was kept");
+  // Read: the cap and the first read-ahead, nothing after. Cut: one widest form of the value back from that read's end.
+  const carry = Math.max(READ_MIN, 9 * value.length + 16);
+  const cut = Math.max(0, Math.min(CAP, CAP + READ_MIN - carry));
+  assert.ok(done.output.endsWith(`[${out.length - cut} more characters of output not kept]\n`), done.output.slice(-80));
+});
+
 test("each command's exec runs in a call's own booking, user-shell-<uuid>, one per command, with no paid booking", async () => {
   const { computerShell } = await import("../dist/runner/cli-run-spec.js");
   const { carriedLedger, inToolCall } = await import("../dist/paid-calls.js");
