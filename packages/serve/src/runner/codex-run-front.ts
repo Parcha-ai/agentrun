@@ -167,8 +167,11 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         text = shaped ?? JSON.stringify({ id: message.id, error: { code: -32603, message: WITHHELD_ANSWER } });
       }
       // The rewrite can make a held value that was in no text the redactor saw (one that names /workspace): its text is
-      // sent only when the redactor leaves it as it is, else the redacted text goes unrewritten.
-      const shown = asRunFolderText(text, sessionFolder);
+      // sent only when the redactor leaves it as it is, else the redacted text goes unrewritten. A streamed piece is never
+      // rewritten: checked one piece at a time, a value cut across pieces would pass each check and join whole in the
+      // client. Its item's end carries the whole text, rewritten as one frame.
+      const streamed = typeof message.method === "string" && STREAMED.some(([kind]) => kind.test(message.method as string));
+      const shown = streamed ? text : asRunFolderText(text, sessionFolder);
       try {
         if (shown !== text && opts.redact(shown) === shown) text = shown;
       } catch {}

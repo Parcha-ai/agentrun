@@ -538,7 +538,7 @@ test("the folder's rewrite takes a whole path only: a sibling that begins with i
 test("the session's folder is learned from its thread answers alone: a hooks/list answer first (the client's own folders) never sets it, and a later thread answer corrects it", async (t) => {
   const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
   const moved = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9b";
-  const mine = "/home/person/project";
+  const mine = "/srv/elsewhere/project";
   const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
   const hub = new CodexAttachHub();
   hub.link({ init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" }, threadId: "th-1", request: async (method) => (method === "thread/resume" || method === "thread/read" ? { thread } : { data: [] }) });
@@ -609,6 +609,34 @@ test("a held value the folder's rewrite would make (one that names /workspace) n
   assert.equal(JSON.parse(started).params.item.command, `cat ${real}/creds/token-4f9a2c`, "sent as redacted, unrewritten");
   assert.equal(JSON.parse(completed).params.item.text, "[redacted]", "the fallback's shape, its words withheld");
 });
+
+for (const held of [false, true]) {
+  test(`a streamed piece is never rewritten: a held value naming /workspace cut across pieces never joins in the client (${held ? "streams held back" : "no stream screen"})`, async (t) => {
+    const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
+    const secret = "/workspace/creds/token-4f9a2c";
+    const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: null, turns: [] };
+    const hub = new CodexAttachHub();
+    hub.link({ init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" }, threadId: "th-1", request: async (method) => (method === "thread/resume" || method === "thread/read" ? { thread } : { data: [] }) });
+    const redact = (text) => text.split(secret).join("[REDACTED]");
+    const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door) }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact, ...(held ? { held: () => [secret] } : {}) });
+    t.after(() => front.close());
+    const { ws } = await dialFront(t, front, front.token);
+    const frames = [];
+    ws.on("message", (raw) => frames.push(JSON.parse(String(raw))));
+    ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "any" } }));
+    await until(() => frames.some((f) => f.id === 1), "the resume answered", 5_000);
+    const item = { type: "agentMessage", id: "i-1", text: "" };
+    hub.notify({ method: "item/started", params: { threadId: "th-1", turnId: "tu-1", item } });
+    // The runner's folder and the rest of the value's path cut across two pieces.
+    for (const delta of [`see ${real}/cre`, "ds/token-4f9a2c now"]) hub.notify({ method: "item/agentMessage/delta", params: { threadId: "th-1", turnId: "tu-1", itemId: "i-1", delta } });
+    hub.notify({ method: "item/completed", params: { threadId: "th-1", turnId: "tu-1", item: { ...item, text: `see ${real}/creds/token-4f9a2c now` } } });
+    await until(() => frames.some((f) => f.method === "item/completed"), "the item's end", 5_000);
+    const streamed = frames.filter((f) => f.method === "item/agentMessage/delta").map((f) => f.params.delta).join("");
+    assert.ok(!streamed.includes(secret), `the pieces joined into the held value: ${streamed}`);
+    const completed = frames.find((f) => f.method === "item/completed");
+    assert.ok(!JSON.stringify(completed).includes(secret), `the item's end carried the held value: ${JSON.stringify(completed)}`);
+  });
+}
 
 test("a client's frame that names the runner's folder reaches the session as the client sent it: the rewrite is the client's view alone", async (t) => {
   const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
