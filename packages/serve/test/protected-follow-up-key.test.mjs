@@ -3,14 +3,17 @@
 // a message that brings none to a run that holds none is refused from inside the message write (routes/run-launch-secrets.ts
 // messageSeal), 422 model_key_required, nothing written, whatever key the server holds. A message that brings its own key
 // is taken on it; a run that still holds its key keeps it; a key the server can't take is refused, never swapped for the
-// server's; a run with no turn budget is unchanged.
+// server's; a run with no turn budget is unchanged. A grade's words, which hand no key, open no feedback round on such a
+// run (runner/feedback-round.ts openFeedbackRound).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 
 const { runLaunchSecrets } = await import("../dist/routes/run-launch-secrets.js");
 const { launchBody } = await import("../dist/run-launch.js");
 const { openRunLaunch, sealRunLaunch } = await import("../dist/store/seal.js");
 const { MODEL_PROVIDER } = await import("../dist/model.js");
+const { openFeedbackRound } = await import("../dist/runner/feedback-round.js");
 
 const SEAL_KEY = Buffer.alloc(32, 9);
 const RUN_KEY = `not-a-secret-${"run-key"}`;
@@ -74,4 +77,19 @@ test("with no turn budget, a follow-up with no model_key is written as before: t
   assert.deepEqual(await written(secretsFor({}), {}, null), { unsealed: true });
   // A host scope with no turn budget pinned is no turn budget.
   assert.deepEqual(await written(secretsFor({ hostScope: PROTECTED.hostScope }), {}, null), { unsealed: true });
+});
+
+test("held to a turn budget, a grade's words open no feedback round on an ended learning run: a grade hands no key, and the run holds none", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  const launch = { input: { content: "Start." }, title: "t", place: { mode: "runner" }, model: { provider: MODEL_PROVIDER, modelId: "claude-sonnet-5-5" }, maxCostUsd: 8, ...PROTECTED, learning: { seed: null, section: "" } };
+  const sealed = sealRunLaunch(SEAL_KEY, run.id, { model: { key: RUN_KEY, origin: ORIGIN } });
+  await store.runs.create({ id: run.id, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody(launch), sealed });
+  const claim = await store.claim(run.id, "runner", { leaseMs: 30_000 });
+  await store.runs.update(claim, { state: "ended", summary: "First answer." });
+  assert.equal((await store.runs.launch(run.id)).sealed, null, "its end erased its key");
+  const opened = await openFeedbackRound(store, { run: run.id, correct: false, path: "agent" }, "The reference answer is 42.", () => true);
+  assert.equal(opened, null, "no round: it would reopen the run on the server's key");
+  assert.equal((await store.runs.get(run.id)).state, "ended", "the run stays ended");
+  assert.equal((await store.runs.launch(run.id)).sealed, null, "and holds no key");
 });

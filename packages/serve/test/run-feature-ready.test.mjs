@@ -247,9 +247,10 @@ test("R13 (flags off): with no turn budget pinned the same learned workflow star
   const price = async () => (reads++, null);
   const learned = [learnedFlow("unpriced/two")];
   for (const [body, options] of [[{ host_scope: scope, learning: "use", max_cost_usd: 5 }, {}], [{ learning: "use", max_cost_usd: 5 }, { scoped: async () => ON }], [{ learning: "use" }, {}]]) {
-    const { launch } = await prepare(body, { ...options, learned, price }).launched;
-    assert.deepEqual(launch.learning.workflows, ["coi-check"]);
-    assert.equal(Object.hasOwn(launch, "features"), false);
+    const started = await prepare(body, { ...options, learned, price }).launched.then((made) => made, (error) => ({ error }));
+    assert.equal(started.error, undefined, `started as on main: ${started.error?.message}`);
+    assert.deepEqual(started.launch.learning.workflows, ["coi-check"]);
+    assert.equal(Object.hasOwn(started.launch, "features"), false);
   }
   assert.equal(reads, 0);
 });

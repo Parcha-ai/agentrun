@@ -151,7 +151,9 @@ test("eval and default feedback replace the record and preserve the response key
   assert.deepEqual(await grades(), [{ run: "answer", correct: false, source: "feedback", at: stamp, path: "agent", feedback: null, seq: 2 }]);
 });
 
-test("managed correction keeps the protected turn, its spend and its baseline", async (t) => {
+test("a protected run's grade opens no managed correction: its grade is kept, its turn untouched, and the host continues with a follow-up that brings model_key", async (t) => {
+  // A run held to a turn budget spends its own model key alone. A correction round hands none, and its end erased the
+  // run's, so a round would spend the server's key, its learning compile outside the turn's usage (runner/feedback-round.ts).
   const { store, seed, grade, grades, gateway } = await fixture(t);
   await gateway(key);
   await seed("managed", { protectedTurn: true });
@@ -166,16 +168,25 @@ test("managed correction keeps the protected turn, its spend and its baseline", 
   await assert.rejects(store.runs.reopen("managed", steer, { endedAt, feedbackEpoch: epoch - 1 }),
     error => error.constructor.name === "RunFinal");
   const saved = JSON.parse(await grade("managed", { correct: false, label: "Check the sum." }));
-  assert.equal(saved.feedback, "correction");
-  const commands = await store.commands("managed", 0);
-  assert.equal(commands.length, 1);
-  assert.equal(commands[0].body.feedback.round, "correction");
-  assert.equal((await grades())[0].feedbackCommand, commands[0].id);
-  assert.equal((await store.runs.get("managed")).state, "running");
+  assert.equal(saved.feedback, null, "no round");
+  assert.equal((await grades()).length, 1, "the grade is kept");
+  assert.deepEqual(await store.commands("managed", 0), [], "nothing written");
+  assert.equal((await store.runs.get("managed")).state, "ended", "the run stays ended");
   assert.deepEqual(await store.usageSnapshots.head("managed"), before);
   assert.deepEqual(await store.usageSnapshots.cut("managed", before.sequence), cut);
-  await assert.rejects(store.runs.reopen("managed", steer, { endedAt, feedbackEpoch: epoch }),
-    error => error.constructor.name === "RunFinal");
+});
+
+test("a grade whose label is empty or only whitespace opens no correction round; one with words does", async (t) => {
+  const { store, seed, grade, gateway } = await fixture(t);
+  await gateway(key);
+  for (const [n, label] of ["", "   ", "\t\n "].entries()) {
+    const id = `blank-${n}`;
+    await seed(id);
+    assert.equal(JSON.parse(await grade(id, { correct: false, label })).feedback, null, JSON.stringify(label));
+    assert.deepEqual(await store.commands(id, 0), [], `${JSON.stringify(label)}: nothing written`);
+  }
+  await seed("worded");
+  assert.equal(JSON.parse(await grade("worded", { correct: false, label: "Check the sum." })).feedback, "correction");
 });
 
 test("a live gateway change permits exactly one correction and its pending end refuses another grade", async (t) => {
