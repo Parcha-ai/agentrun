@@ -33,6 +33,22 @@ export const FOLDER_ENTRIES = 200;
 export const OUTPUT_DIR = ".agentrun/output";
 /** How much of a spill is held before it is appended to its file. */
 const SPILL_FLUSH_BYTES = 1024 * 1024;
+/** The most of a spill an append before the last holds back for the next (spillCut): what follows the last blank in it,
+ *  so a held value split across two appends is sent whole in the second and cut there, never left as a prefix in the
+ *  first (the Workspace's cut refuses an append that completes one, which can't take back what the first sent). */
+export const SPILL_CARRY_BYTES = 64 * 1024;
+
+/** Where an append of `data` before the last ends (the rest carried to the next, SPILL_CARRY_BYTES): just after its last
+ *  blank (a space, tab, carriage return or line break) within the carry, as no token holds one; with none there, the
+ *  carry's length from the end. */
+export function spillCut(data: Uint8Array): number {
+  const floor = Math.max(0, data.length - SPILL_CARRY_BYTES);
+  for (let at = data.length - 1; at >= floor; at--) {
+    const byte = data[at];
+    if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) return at + 1;
+  }
+  return floor;
+}
 /** How much one step of a line scan reads. */
 const SCAN_CHUNK = 1024 * 1024;
 /** The largest file a reader reads whole at its first read (BinaryReader in piEnv): a text file pi shows, or an image
@@ -240,11 +256,15 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     let spillRel: string | undefined;
     let flushing: Promise<void> = Promise.resolve();
     let spillError: unknown;
-    const flush = (): void => {
+    /** The held output appended to the spill: all of it at the end (`last`), else up to spillCut, the rest held. */
+    const flush = (last = true): void => {
       if (spillRel === undefined || heldBytes === 0) return;
-      const data = Buffer.concat(held);
-      held = [];
-      heldBytes = 0;
+      const whole = Buffer.concat(held);
+      const end = last ? whole.length : spillCut(whole);
+      const data = whole.subarray(0, end);
+      held = end < whole.length ? [whole.subarray(end)] : [];
+      heldBytes = whole.length - end;
+      if (data.length === 0) return;
       const to = spillRel;
       flushing = flushing.then(() => workspace.append(to, data)).catch((error: unknown) => { spillError ??= error; });
     };
@@ -259,7 +279,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
         if (seenBytes <= spill.afterBytes && lines <= spill.afterLines) return;
         spillRel = `${OUTPUT_DIR}/${randomBytes(8).toString("hex")}.log`;
       }
-      if (heldBytes >= SPILL_FLUSH_BYTES) flush();
+      if (heldBytes >= SPILL_FLUSH_BYTES) flush(false);
     };
     // The command's environment, asked once as it starts (a fallback to sh runs with the same).
     const fixed = { ...options.env, ...(given?.env ?? {}) };
@@ -417,11 +437,14 @@ export const READ_VIEW_MAX_BYTES = 8 * 1024 * 1024;
  *  landed read back from the open itself (/proc/self/fd/3), and only an open that landed under `$3` (the view, its real
  *  path) is read, from that same descriptor: a link out of it is refused (7), so is a folder or a link swapped in
  *  between a check and the read, which can't happen here, since nothing is resolved twice. Anything not a readable
- *  regular file is refused (6); a folder lists its entries, through the descriptor too (8). At most `$2` bytes. Only
+ *  regular file is refused (6), a FIFO before it is opened (an open of one would wait for a writer) and again after; a
+ *  folder lists its entries, through the descriptor too (8). At most `$2` bytes. Only
  *  reads: the view is mounted read-only, and nothing here writes. */
 const READ_VIEW_SCRIPT = [
   'r=$(realpath -e -- "$3" 2>/dev/null) || exit 6',
+  '[ -p "$1" ] && exit 6',
   '{ exec 3<"$1"; } 2>/dev/null || exit 6',
+  '[ -p /proc/self/fd/3 ] && exit 6',
   'p=$(readlink /proc/self/fd/3) || exit 6',
   'case "$p" in "$r"|"$r"/*) ;; *) exit 7;; esac',
   'if [ -d /proc/self/fd/3 ]; then ls -1Ap -- /proc/self/fd/3/ | head -n 200; exit 8; fi',

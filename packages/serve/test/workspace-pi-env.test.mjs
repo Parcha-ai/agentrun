@@ -360,3 +360,87 @@ test("a read under the view is capped at READ_VIEW_MAX_BYTES: a bigger file is r
   assert.ok(big.text.length < 1000, "none of the file in the answer");
   assert.deepEqual(await call([tool], "read", { path: join(view, "edge.txt") }), { text: "b".repeat(16), isError: false });
 });
+
+test("bash's spill appends hold back what follows their last blank, so a held value split across the 1 MiB flush is cut whole in the next append: never its prefix on the disk, at any split point", async () => {
+  const { heldFilesWorkspace } = await import("../dist/workspace/held-files.js");
+  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+  const { spillCut, SPILL_CARRY_BYTES } = await import("../dist/workspace/pi-env.js");
+  const token = "fake-split-token-value-0123456789abcdefgh";
+  assert.equal(token.length, 41);
+  for (const split of [1, 8, 20, 39]) {
+    const root = scratch();
+    const redact = heldRedactor(keepText);
+    redact.carry("run-1", [token]);
+    // The output in two pieces as the command gives them: a MiB of lines, then "token=" and the token's first `split`
+    // characters closing the first piece, the rest of it opening the second. The first piece passes the flush bound.
+    const line = `${"a".repeat(99)}\n`;
+    const head = Buffer.from(line.repeat(Math.ceil((1024 * 1024) / line.length)) + "token=" + token.slice(0, split));
+    const tail = Buffer.from(`${token.slice(split)}\n${line.repeat(3)}`);
+    const local = localWorkspace(root);
+    const base = new Proxy(local, { get: (target, key) => key === "exec"
+      ? async (_argv, options) => { options.onOutput({ stream: "stdout", data: head }); options.onOutput({ stream: "stdout", data: tail }); return { stdout: Buffer.alloc(0), stderr: "", code: 0, signal: null, timedOut: false, truncated: false }; }
+      : (typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+    const env = piEnv(heldFilesWorkspace(base, redact), { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+    const ran = await env.exec("true", { timeout: 60, spill: { afterBytes: 1000, afterLines: 10 } }, ctx);
+    assert.ok(ran.ok, `split at ${split}: ${ran.error?.message}`);
+    const onDisk = readFileSync(join(root, ran.value.spillPath.slice("/workspace/".length)), "utf8");
+    assert.ok(!onDisk.includes(`token=${token.slice(0, split)}`), `split at ${split}: no prefix of the token on the disk`);
+    assert.ok(onDisk.includes("token=[redacted]\n"), `split at ${split}: cut whole`);
+    assert.equal(onDisk.length, head.length + tail.length - token.length - "token=".length + "token=[redacted]".length, `split at ${split}: the rest as it came`);
+  }
+  // Where the cut falls: just after the last blank within the carry, else the carry's length from the end.
+  assert.equal(spillCut(Buffer.from("abc def")), 4);
+  assert.equal(spillCut(Buffer.alloc(SPILL_CARRY_BYTES * 2, 0x61)), SPILL_CARRY_BYTES);
+});
+
+test("a FIFO under the view, or a link to one, is refused at once: read never waits on it for a writer", { timeout: 30_000 }, async () => {
+  const { readViewInComputer } = await import("../dist/workspace/pi-env.js");
+  const { execFileSync } = await import("node:child_process");
+  const root = scratch();
+  const view = scratch();
+  execFileSync("mkfifo", [join(view, "pipe")]);
+  symlinkSync(join(view, "pipe"), join(view, "to-pipe"));
+  const computer = realProcesses(fakeComputer(root), root);
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const read = readViewInComputer(fileTools().find((tool) => tool.name === "read"), attached, { PATH: "/usr/bin:/bin" }, view);
+  const [tool] = hostToolsOf({ env: async () => env }, ["read"], ctx, new Map(), [read]);
+  for (const name of ["pipe", "to-pipe"]) {
+    const began = Date.now();
+    const answer = await call([tool], "read", { path: join(view, name) });
+    assert.equal(answer.isError, true, name);
+    assert.match(answer.text, /ENOENT/, name);
+    assert.ok(Date.now() - began < 10_000, `${name}: refused at once, not after the exec's timeout`);
+  }
+});
+
+test("a folder read under the view lists the folder the open landed in: a folder swapped for a link out of the view while listings run never lists what is outside", { timeout: 120_000 }, async () => {
+  const { readViewInComputer } = await import("../dist/workspace/pi-env.js");
+  const { spawn } = await import("node:child_process");
+  const root = scratch();
+  const view = scratch();
+  const outside = scratch();
+  writeFileSync(join(outside, "secret-entry"), "x");
+  mkdirSync(join(view, "d"));
+  writeFileSync(join(view, "d", "inside-entry"), "x");
+  const computer = realProcesses(fakeComputer(root), root);
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const read = readViewInComputer(fileTools().find((tool) => tool.name === "read"), attached, { PATH: "/usr/bin:/bin" }, view);
+  const [tool] = hostToolsOf({ env: async () => env }, ["read"], ctx, new Map(), [read]);
+  const flip = "import os,sys\nos.chdir(sys.argv[1])\nwhile True:\n  os.rename('d', 'd.real'); os.symlink(sys.argv[2], 'd')\n  os.unlink('d'); os.rename('d.real', 'd')\n";
+  const swap = spawn("python3", ["-c", flip, view, outside], { stdio: "ignore" });
+  const seen = { inside: 0, refused: 0, leaked: 0 };
+  try {
+    for (let i = 0; i < 800; i++) {
+      const answer = await call([tool], "read", { path: join(view, "d") });
+      if (answer.text.includes("secret-entry")) seen.leaked++;
+      else if (answer.text.includes("inside-entry")) seen.inside++;
+      else seen.refused++;
+    }
+  } finally {
+    swap.kill("SIGKILL");
+  }
+  assert.equal(seen.leaked, 0, JSON.stringify(seen));
+  assert.ok(seen.inside > 0 && seen.refused > 0, `the swap raced the listings both ways: ${JSON.stringify(seen)}`);
+});
