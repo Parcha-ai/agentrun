@@ -166,13 +166,14 @@ test("a cut by the model key alone parks once: the least cap grows the key by wh
   assert.doesNotMatch(park.words, /of its \$3 cap/, "the cap has room: its words never blame it");
 });
 
-test("a cut by the model key on a run with rates parks once: what the key lacks counts at the cap's dollars per key dollar", async () => {
-  // $3 cap; a provider dollar counts $2 against the cap and $1 against the key. The key ($0.30, grown with each raise by
-  // what the raise adds, in key dollars: half of it) has $0.10 left after $0.20 spent, less than the whole ask ($0.594):
-  // it lacks $0.494, which is $0.988 of the cap's dollars, so $3.99, never the $3.50 that adds key dollars to the cap.
-  const options = (cap) => ({ capUsd: () => cap, modelOf: () => NEON, rateOf: () => 2, keyRateOf: () => 1, modelKeyUsd: () => 0.3 + (cap - 3) / 2, keyGrows: () => true });
+for (const rate of [2, 0.5]) test(`a cut by the model key on a run with rates parks once: a raise grows the key by what it adds, whatever the rates (cap rate ${rate}, key rate 1)`, async () => {
+  // $3 cap; a provider dollar counts $${rate} against the cap and $1 against the key. A raise of the run's budgets grows the
+  // key by the same dollars (serve's run limits: the key is their other_usd and the allowances billed on it). The key
+  // ($0.30) has $0.10 left after $0.20 spent, less than the whole ask ($0.594): it lacks $0.494, so the least cap is
+  // $3.50 at either rate, never $3.99 (more than it needs at 2) or $3.25 (parked again at 0.5).
+  const options = (cap) => ({ capUsd: () => cap, modelOf: () => NEON, rateOf: () => rate, keyRateOf: () => 1, modelKeyUsd: () => 0.3 + (cap - 3), keyGrows: () => true });
   const park = await parksOnce(options, 3, { ...asked, spentUsd: 0.2 });
-  assert.equal(park.pending.least_cap_usd, 3.99);
+  assert.equal(park.pending.least_cap_usd, 3.5);
   assert.match(park.words, /budget for model requests \(\$0\.30\) has \$0\.10 left/);
 });
 
@@ -197,4 +198,31 @@ test("a cut whose least cap is past the host's ceiling is sent cut as before: no
   const room = await judge(2);
   assert.equal(room.forGood, false, `under a $2 ceiling, parked: ${JSON.stringify(room)}`);
   assert.equal(room.figures.leastCapUsd, 1.5);
+});
+
+test("a request sized to its harness's output share is sent cut under a ceiling as before: a raise grows its share too, so a park would repeat", async () => {
+  // One request in flight at a time, a side request's 4,096 tokens and a $0.25 keep-back beside it: the share's whole ask
+  // grows with each raise, so the least cap of one park ($1.19) would only park it again ($1.38).
+  const share = { inFlight: 1, least: 1_024, most: 65_535, beside: 4_096 };
+  const sent = await beforeRequestOf({ capUsd: () => 1, modelOf: () => NEON, keyGrows: () => true, keepBackUsd: () => 0.25 })({ ...asked, spentUsd: 0, outputTokensAsked: 65_536, outputShare: share });
+  assert.ok(!("refuse" in sent), `sent, never parked: ${JSON.stringify(sent)}`);
+  assert.ok(sent.outputTokensMax < 65_535, `cut, as with no ceiling: ${sent.outputTokensMax}`);
+});
+
+test("a keep-back that cannot fit beside even the least output is not added to the least cap: the rule sends the whole ask without it", async () => {
+  // $1 cap, $0.60 spent, a $0.60 keep-back: at a $1.20 cap, $0.60 is left, less than the least output and the keep-back,
+  // so the rule spends what is left without it and sends the whole ask ($0.594): $1.20, never $1.80 (past the ceiling).
+  const options = (cap) => ({ capUsd: () => cap, modelOf: () => NEON, keyGrows: (least) => least === undefined || least <= 1.2, keepBackUsd: () => 0.6 });
+  const park = await parksOnce(options, 1, { ...asked, spentUsd: 0.6 });
+  assert.equal(park.pending.least_cap_usd, 1.2);
+});
+
+test("a request its client asks again with more input parks for the cap that sends the larger ask whole, and past the ceiling is sent cut", async () => {
+  // $1 cap, $0.60 spent: the request alone needs $1.20; asked again with 20,000 more input tokens ($0.66 whole), $1.26.
+  const judge = (ceiling) => beforeRequestOf({ capUsd: () => 1, modelOf: () => NEON, keyGrows: (least) => least === undefined || least <= ceiling })({ ...asked, spentUsd: 0.6, inputTokensAgain: 20_000 });
+  const room = await judge(2);
+  assert.equal(room.figures?.leastCapUsd, 1.26, `the larger ask's least cap: ${JSON.stringify(room)}`);
+  const sent = await judge(1.25);
+  assert.ok(!("refuse" in sent), `under a $1.25 ceiling the larger ask is never sent whole: sent cut, never parked at $1.20: ${JSON.stringify(sent)}`);
+  assert.ok(sent.outputTokensMax < asked.outputTokensAsked && sent.capCut, JSON.stringify(sent));
 });
