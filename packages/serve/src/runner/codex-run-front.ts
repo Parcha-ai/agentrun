@@ -761,7 +761,9 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
 /** What a client is told of a turn (or a `!command`'s check, CHECK_FAILED) that failed: a refusal written for it as it is
  *  (the server's own, in the words a POST answers with; a harness's; an `agentrun:` one), any other failure (a store's, a
  *  network's) as `line`, the failure its cause, never sent: a client is told nothing of the server's insides. */
-export const DOOR_FAILED = "agentrun: the server failed on the message, and it was not sent: send it again";
+// Never "it was not sent": a failure can come after the runner wrote the turn (its channel closing before the answer), and
+// a client told to send it again would send a second turn.
+export const DOOR_FAILED = "agentrun: the server failed on the message, which may still have reached the run: check the conversation before you send it again";
 export const CHECK_FAILED = "agentrun: the server failed on its check: send it again";
 async function toldClient(error: unknown, line: string): Promise<unknown> {
   const [{ ApiError }, { ClaimRefused }] = await Promise.all([import("../errors.js"), import("./loop-contract.js")]);
