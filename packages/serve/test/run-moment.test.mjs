@@ -74,3 +74,21 @@ test("an agentic run on claude-agent steers mid-turn; one on codex or opencode d
 test("the cap as it stands shows on the moment", () => {
   assert.equal(momentOf(run({ meta: { max_cost_usd: 5 } }), facts(), false).maxCostUsd, 5);
 });
+
+test("a run held live between turns takes a steer; one no runner holds now (its claim released), a pane or a workflow does not, and a steer to it is 412 mode_not_expected as a follow-up", async () => {
+  const { takesAs, modeOf, modeNotExpected } = await import("../dist/runs-over-store.js");
+  // Every turn over, nothing waited on: working and idle.
+  const between = run({ harness: "codex", rows: [user("0:3")] });
+  const held = momentOf(between, facts(), true);
+  assert.equal(held.heldIdle, true);
+  assert.equal(held.working, false);
+  assert.equal(takesAs(held, "steer"), true, "held: its next turn");
+  for (const [what, moment] of [["released", momentOf(between, facts(), false)], ["a pane", momentOf(run({ harness: "codex", rows: [user("0:3")], pane: "live" }), facts(), true)]]) {
+    assert.equal(moment.heldIdle, false, what);
+    assert.equal(takesAs(moment, "steer"), false, `${what}: no steer`);
+    const refused = modeNotExpected(modeOf(moment));
+    assert.equal(refused.status, 412, what);
+    assert.deepEqual(refused.extra.details, { reason: "mode_not_expected", mode: "follow_up" }, what);
+  }
+  assert.equal(momentOf(run({ kind: "workflow", rows: [user("0:3")] }), facts(), true).heldIdle, false, "a workflow");
+});
