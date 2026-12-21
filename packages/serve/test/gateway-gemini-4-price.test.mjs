@@ -13,8 +13,10 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { freePort } from "./fixtures/ports.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 
-/** Vertex bills a write on these rows from 2027-01-12 (local-models.ts VERTEX_GEMINI_WRITES): the catalog carries it from then. */
-const WRITES_ON = Date.now() >= VERTEX_GEMINI_WRITES_FROM;
+// Vertex bills a cache write on Gemini Helium, 4 Hydrogen and 4 Neon from VERTEX_GEMINI_WRITES_FROM, and a hold
+// prices fresh input at that rate from then. These rows pin the prices before that date (node:test mocks Date);
+// vertex-gemini-cache-writes.test.mjs checks both sides of it.
+const BEFORE_WRITES = VERTEX_GEMINI_WRITES_FROM - 86_400_000;
 
 const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" };
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY"];
@@ -25,15 +27,16 @@ const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
  *  endpoint's (https://aistudio.google.com/docs/pricing); `vertex` is Vertex's on any other endpoint, 10% over it
  *  (https://cloud.google.com/vertex-ai/generative-ai/pricing, "Non-global"). Argon and Carbon from 2026-12-01. */
 const PRICES = {
-  "gemini-4-neon": { list: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 }, vertex: { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: WRITES_ON ? 4.125 : 0 } },
+  "gemini-4-neon": { list: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 }, vertex: { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: 0 } },
   "gemini-4-argon": { list: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 }, vertex: { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 0 } },
   "gemini-4-carbon": { list: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 }, vertex: { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 0 } },
-  "gemini-4-hydrogen": { list: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 }, vertex: { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: WRITES_ON ? 2.0625 : 0 } },
+  "gemini-4-hydrogen": { list: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 }, vertex: { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 } },
 };
 /** Each id as a run names it: bare (the host's AGENT_MODEL), and under the gateway's prefix (a revision's model). */
 const FORMS = Object.keys(PRICES).flatMap((id) => [{ id, env: { AGENT_MODEL: id }, ref: undefined }, { id, env: {}, ref: `${MODEL_PROVIDER}/${id}` }]);
 
-test("every Gemini 4 model through the gateway, bare and under agent-model/, is priced at Vertex's non-global price, the higher of its two, and nothing calls it unpriced", async () => {
+test("every Gemini 4 model through the gateway, bare and under agent-model/, is priced at Vertex's non-global price, the higher of its two, and nothing calls it unpriced", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   for (const { id, env, ref } of FORMS) {
     const what = ref ?? id;
     const { models, model, unpriced } = await runModels({ ...GATEWAY, ...env }, ref);
@@ -45,7 +48,8 @@ test("every Gemini 4 model through the gateway, bare and under agent-model/, is 
   }
 });
 
-test("on Google's providers each Gemini 4 model has Google's price (google the list price, google-vertex the non-global one) at Google's 1M context and 64K output or less, and OpenRouter's Google's list price", () => {
+test("on Google's providers each Gemini 4 model has Google's price (google the list price, google-vertex the non-global one) at Google's 1M context and 64K output or less, and OpenRouter's Google's list price", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const models = withLocalModels(builtinModels());
   for (const [provider, price] of [["google", "list"], ["google-vertex", "vertex"]]) {
     for (const id of Object.keys(PRICES)) {
