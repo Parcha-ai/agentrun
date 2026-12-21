@@ -40,8 +40,8 @@
     "-c",
     "<supervisor script>",
     "grok-agent-host-supervisor",
-    "/tmp/grok-1000/daemon-cd0e9f11a465c91a-4100.sock",
-    "/srv/run/s1/grok-home/.grok/agent-host/daemon-cd0e9f11a465c91a-4100-c8ef8e4659801e50-4100.remote-settings.json",
+    "/tmp/agentrun-grok-0bab44f4dbbfbf73/daemon.sock",
+    "/srv/run/s1/grok-home/.grok/agent-host/daemon-d990a9e1fa7fe07b-4100.remote-settings.json",
     "99",
     "1",
     "/opt/agentrun/grok/runtime/c465c84182e387a6ca04504d7a5237662061210e6299c51edd224312ea5bfd7d/node/bin/node",
@@ -53,7 +53,7 @@
     "--disable-sigusr1",
     "/opt/agentrun/grok/runtime/c465c84182e387a6ca04504d7a5237662061210e6299c51edd224312ea5bfd7d/host-dist/bin/xai-grok-agent-host.cjs",
     "--listen",
-    "unix:///tmp/grok-1000/daemon-cd0e9f11a465c91a-4100.sock",
+    "unix:///tmp/agentrun-grok-0bab44f4dbbfbf73/daemon.sock",
     "--blobs-dir",
     "/srv/run/s1/grok-home/.grok/agent-host",
     "--stop-on-stdin-close",
@@ -70,7 +70,7 @@
     "/opt/agentrun/grok/runtime/c465c84182e387a6ca04504d7a5237662061210e6299c51edd224312ea5bfd7d/grok-host-server.node",
     "--grok-client-hooks"
    ],
-   "helper": "supervisor-tmp"
+   "helper": "supervisor"
   },
   {
    "pid": 4104,
@@ -86,7 +86,7 @@
     "--disable-sigusr1",
     "/opt/agentrun/grok/runtime/c465c84182e387a6ca04504d7a5237662061210e6299c51edd224312ea5bfd7d/host-dist/bin/xai-grok-agent-host.cjs",
     "--listen",
-    "unix:///tmp/grok-1000/daemon-cd0e9f11a465c91a-4100.sock",
+    "unix:///tmp/agentrun-grok-0bab44f4dbbfbf73/daemon.sock",
     "--blobs-dir",
     "/srv/run/s1/grok-home/.grok/agent-host",
     "--stop-on-stdin-close",
@@ -103,7 +103,7 @@
     "/opt/agentrun/grok/runtime/c465c84182e387a6ca04504d7a5237662061210e6299c51edd224312ea5bfd7d/grok-host-server.node",
     "--grok-client-hooks"
    ],
-   "helper": "agent-host-tmp"
+   "helper": "agent-host"
   },
   {
    "pid": 4105,
@@ -114,7 +114,7 @@
     "-c",
     "<watchdog script>"
    ],
-   "helper": "watchdog-tmp"
+   "helper": "watchdog"
   },
   {
    "pid": 4106,
@@ -123,7 +123,7 @@
    "argv": [
     "cat"
    ],
-   "helper": "watchdog-wait-tmp"
+   "helper": "watchdog-wait"
   },
   {
    "pid": 4107,
@@ -160,7 +160,7 @@
     "rev-parse",
     "--show-toplevel"
    ],
-   "helper": "git-top-tmp"
+   "helper": "git-top"
   }
  ]
 }

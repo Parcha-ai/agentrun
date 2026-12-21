@@ -3,16 +3,20 @@
 // booking: what reaches the provider, what is answered here, what is refused, what an answer may ask Grok to run, and how
 // each paid request is booked and capped. No binary, no model: the provider is the fake origin.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { startModelProxy } from '@parcha/agentrun-kernel/host';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { applyGrok, checkGrokCalls, goosePolicy, GROK_BUILTINS, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
+import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_BUILTINS, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
+import { fakeEvents, fakeRecipe, openSession, scratch, tool, until } from './helpers.mjs';
 
 // Every request here but the peer case's comes from this test's own process, never Grok's: the peer check is off for
 // them, and enforced for that case alone.
@@ -59,7 +63,7 @@ async function started(t, { cap, usage, step, caller, raw, stallMs } = {}) {
   });
   const halted = [];
   const logged = [];
-  const factory = grokProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, log: (message, fields) => logged.push([message, fields]), ...(caller ? { caller } : {}) });
+  const factory = grokProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, log: (message, fields) => logged.push([message, fields]), caller: caller ?? (async () => undefined) });
   // `raw`: the same policy on the kernel's proxy with no stream check, which reads the provider's stream as it came.
   // `stallMs`: the kernel's proxy with that stall bound, the check on it as the factory puts it (unless `raw`).
   const proxy = raw || stallMs ? await rawProxy(origin, booking, { check: !raw, stallMs }) : await factory({ models: booking.models, tools: ['echo'], halt: (reason) => halted.push(reason) });
@@ -117,9 +121,9 @@ function callsIn(text) {
   return [...calls.values()].map((c) => ({ name: c.name, input: c.json ? JSON.parse(c.json) : {} }));
 }
 
-test('each Grok process is pointed at its proxy by the two variables its model table reads: plain http on loopback, and the session\'s own key', async (t) => {
+test('each Grok process is pointed at its proxy by the two variables its model table reads, plain http on loopback and the session\'s own key, and given its agent host\'s socket', async (t) => {
   const { proxy, key } = await started(t);
-  assert.deepEqual(Object.keys(proxy.env).sort(), [GROK_PROXY_ENV.url, GROK_PROXY_ENV.key].sort());
+  assert.deepEqual(Object.keys(proxy.env).sort(), Object.values(GROK_PROXY_ENV).sort());
   assert.match(proxy.env[GROK_PROXY_ENV.url], /^http:\/\/127\.0\.0\.1:\d+\/v1$/);
   assert.notEqual(key, PROVIDER_KEY);
   assert.ok(key.length >= 32);
@@ -923,4 +927,121 @@ test("with the peer check on, the proxy admits the process `caller` names from t
   assert.equal(await agent.go(), '403', "the agent's own process sends none of Grok's requests");
   assert.equal(await host.go(), '200');
   assert.equal(origin.messages().length, 1);
+});
+
+/** A session of the factory's own, as acpAdapter hands it one. */
+const bare = { models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, tools: ['echo'], halt: () => {} };
+const factoryOf = (provider = {}) => grokProxy({ model: MODEL, provider: { origin: 'http://127.0.0.1:9', credential: () => PROVIDER_KEY, ...provider }, caller: async () => undefined });
+/** The folder of the socket a started proxy names. */
+const folderOf = (proxy) => dirname(proxy.env[GROK_PROXY_ENV.socket]);
+
+/** `run()` with the eight random bytes a start names its folder by fixed, so the test knows the folder beforehand. */
+async function atFolder(byte, run) {
+  const own = crypto.randomBytes;
+  crypto.randomBytes = (size, ...rest) => (size === 8 ? Buffer.alloc(8, byte) : own(size, ...rest));
+  syncBuiltinESMExports();
+  try {
+    return await run(`${GROK_SOCKETS}${Buffer.alloc(8, byte).toString('hex')}`);
+  } finally {
+    crypto.randomBytes = own;
+    syncBuiltinESMExports();
+  }
+}
+
+test("each start's agent host listens in a folder made for it, its user's alone, gone once the proxy closes", async (t) => {
+  // No umask of the host's narrows the folder's mode: it is the one the proxy gives it.
+  const umask = process.umask(0);
+  t.after(() => process.umask(umask));
+  const factory = factoryOf();
+  const start = async () => {
+    const proxy = await factory(bare);
+    t.after(() => proxy.close().catch(() => {}));
+    return proxy;
+  };
+  const [first, second] = [await start(), await start()];
+  for (const proxy of [first, second]) {
+    assert.match(proxy.env[GROK_PROXY_ENV.socket], /^\/tmp\/agentrun-grok-[0-9a-f]{16}\/daemon\.sock$/);
+    assert.ok(Buffer.byteLength(proxy.env[GROK_PROXY_ENV.socket]) < 100, 'short enough for a socket path');
+    const made = statSync(folderOf(proxy));
+    assert.ok(made.isDirectory());
+    assert.equal(made.mode & 0o777, 0o700);
+  }
+  assert.notEqual(folderOf(first), folderOf(second), 'new at each start');
+  writeFileSync(first.env[GROK_PROXY_ENV.socket], 'left by its agent host');
+  await first.close();
+  assert.equal(existsSync(folderOf(first)), false, 'gone with what it held');
+  assert.ok(existsSync(folderOf(second)), "another start's folder stays");
+  await second.close();
+  assert.equal(existsSync(folderOf(second)), false);
+});
+
+test('a folder that is already there is never taken for a start, nor removed', async (t) => {
+  await atFolder(0xa1, async (folder) => {
+    mkdirSync(folder, { mode: 0o700 });
+    t.after(() => rmSync(folder, { recursive: true, force: true }));
+    writeFileSync(join(folder, 'theirs'), 'x');
+    // A start that did take it is closed, so the failure is the assertion's and nothing stays listening.
+    await assert.rejects(factoryOf()(bare).then((proxy) => proxy.close()), { code: 'EEXIST' });
+    assert.ok(existsSync(join(folder, 'theirs')));
+  });
+});
+
+test('a proxy that does not start leaves no folder', async (t) => {
+  await atFolder(0xb2, async (folder) => {
+    t.after(() => rmSync(folder, { recursive: true, force: true }));
+    // A header that is the proxy's own refuses its start.
+    await assert.rejects(factoryOf({ headers: { authorization: 'x' } })(bare).then((proxy) => proxy.close()), /the proxy's own/);
+    assert.equal(existsSync(folder), false);
+  });
+});
+
+// A stop ends the drive, and its proxy, at once. An agent that dies leaves its drive until the next turn or the close.
+for (const [how, kill, closed] of [['its run is stopped', ({ stop }) => stop(new Error('stopped')), false], ["the session of a killed agent closes", ({ pid }) => process.kill(pid, 'SIGKILL'), true]]) {
+  test(`a start's folder is gone once ${how}, mid-turn`, { timeout: 60_000 }, async (t) => {
+    const recipe = fakeRecipe(scratch(), { script: [{ call: 'wait', args: {} }] }, { billing: { kind: 'proxy' } });
+    const factory = factoryOf();
+    const folders = [];
+    let pid;
+    const proxy = async (session) => {
+      const made = await factory(session);
+      folders.push(folderOf(made));
+      return { ...made, admit: (agent) => (pid = agent) };
+    };
+    let waiting = false;
+    const wait = tool('wait', (_args, context) => new Promise((_, reject) => {
+      waiting = true;
+      context?.signal?.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+    }));
+    const { session, stop } = await openSession(t, recipe, { tools: [wait], options: { proxy } });
+    await session.send('go');
+    const ended = session.turnEnd().catch(() => undefined);
+    await until(() => waiting, `the turn to be in its call: ${JSON.stringify(fakeEvents(recipe))}`);
+    assert.ok(existsSync(folders[0]), 'there while the turn runs');
+    kill({ stop, pid });
+    await ended;
+    if (closed) await session.close();
+    await until(() => !existsSync(folders[0]), "the start's folder gone", 15_000);
+  });
+}
+
+test('a caller that settles with no process admits none', { skip: peerSkip, timeout: 60_000 }, async (t) => {
+  process.env[PEER_CHECK_ENV] = 'enforce';
+  t.after(() => { process.env[PEER_CHECK_ENV] = 'off'; });
+  const { proxy, key, origin } = await started(t, { caller: async () => undefined });
+  const child = spawn(process.execPath, [CALLER, `${proxy.env[GROK_PROXY_ENV.url]}/messages`, JSON.stringify(headersOf('turn', key)), JSON.stringify(recorded('turn')), '0'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let out = '';
+  child.stdout.on('data', (chunk) => (out += chunk));
+  const done = new Promise((resolve) => child.once('exit', () => resolve(out.trim())));
+  proxy.admit(child.pid);
+  child.stdin.end('go\n');
+  assert.equal(await done, '403', 'not even the agent itself');
+  assert.equal(origin.messages().length, 0);
+});
+
+test("grokProxy's types refuse a proxy with no caller", { timeout: 120_000 }, () => {
+  execFileSync(process.execPath, [
+    fileURLToPath(new URL('../../../node_modules/typescript/bin/tsc', import.meta.url)),
+    '--noEmit', '--strict', '--skipLibCheck', '--target', 'ES2023', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', '--types', 'node',
+    fileURLToPath(new URL('./grok-proxy-types.ts', import.meta.url)),
+  ], { encoding: 'utf8' });
 });

@@ -24,6 +24,7 @@
 // The proxy asks the session's booking before each paid request and books it once it answers, priced by the host's
 // `price`, as Goose's does (goosePolicy, whose reading of usage, limits and notes this policy keeps).
 import { randomBytes } from "node:crypto";
+import { mkdir, rm } from "node:fs/promises";
 import { outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
@@ -46,9 +47,13 @@ export const GROK_SIDE_CALLS: readonly { readonly name: string; readonly tools: 
 /** The name a refused tool call reaches Grok under: no tool of Grok's. */
 export const GROK_REFUSED_TOOL = "agentrun_refused_call";
 
-/** The variables Grok's model table reads (`base_url = "${AGENTRUN_PROXY_URL}"`, `env_key = "AGENTRUN_PROXY_KEY"`): the
- *  proxy's base, with the API's `/v1`, and the session's key. Grok expands a variable in its config. */
-export const GROK_PROXY_ENV = Object.freeze({ url: "AGENTRUN_PROXY_URL", key: "AGENTRUN_PROXY_KEY" });
+/** The variables each Grok start gets from its proxy: the two its model table reads (`base_url = "${AGENTRUN_PROXY_URL}"`,
+ *  `env_key = "AGENTRUN_PROXY_KEY"`), the proxy's base, with the API's `/v1`, and the session's key (Grok expands a
+ *  variable in its config); and the socket its agent host listens on, which Grok takes as written. */
+export const GROK_PROXY_ENV = Object.freeze({ url: "AGENTRUN_PROXY_URL", key: "AGENTRUN_PROXY_KEY", socket: "GROK_AGENT_HOST_SOCKET" });
+
+/** The folder of a Grok start's agent host socket is this and 16 hex digits, the socket `daemon.sock` in it. */
+export const GROK_SOCKETS = "/tmp/agentrun-grok-";
 
 /** The keys a request may carry: exactly those Grok 2.0.25 was recorded sending. */
 const KEYS: ReadonlySet<string> = new Set(["model", "messages", "system", "max_tokens", "stream", "tools", "tool_choice"]);
@@ -546,18 +551,28 @@ export interface GrokProxyOptions {
   /** The fetch the proxy forwards with (a test's recorder); absent, the network. */
   fetch?: typeof fetch;
   /** The process that sends Grok's model requests, from the agent's pid: its agent host, which Grok starts below itself.
-   *  Settles once it is found, or with undefined. Absent, the agent's own process. */
-  caller?: (agent: number) => Promise<number | undefined>;
+   *  Settles once it is found, or with undefined, which admits none. Required: the agent's own process sends none of
+   *  Grok's requests, so a proxy that admitted it would refuse every one. */
+  caller: (agent: number) => Promise<number | undefined>;
 }
 
 /** The proxy option for a Grok adapter (`acpAdapter`'s `proxy`): each Grok process gets a model proxy of its own, on the
  *  session's booking, and is pointed at it with GROK_PROXY_ENV (plain http on loopback), its key the proxy's own for the
- *  session, never the provider's. A provider stop on its content filter ends the drive. */
+ *  session, never the provider's. A provider stop on its content filter ends the drive.
+ *
+ *  Each process also gets the socket its agent host listens on, in a folder made for that start (GROK_SOCKETS, 0700, never
+ *  one that was there) and removed when the proxy closes: short whatever the session's HOME is. Left to itself, Grok puts
+ *  the socket in HOME, or, where that path is too long for a socket, in `/run/user/<uid>` or `/tmp/grok-<uid>`, as the
+ *  host has them; the helper list names this place alone (grokHelpers). */
 export function grokProxy(options: GrokProxyOptions): AcpProxy {
   return async (session) => {
     const server = session.server ?? MCP_SERVER;
     const refused = (call: GrokRefusedCall) => options.log?.("model proxy (grok-anthropic): the model's answer held a call or a block this session does not have; Grok never gets it as written", { ...call });
-    const proxy = await startModelProxy({
+    const sockets = `${GROK_SOCKETS}${randomBytes(8).toString("hex")}`;
+    await mkdir(sockets, { mode: 0o700 });
+    const unmade = () => rm(sockets, { recursive: true, force: true });
+    // A proxy that does not start takes its folder with it, whether it throws at once or once listening.
+    const start = async () => startModelProxy({
       policy: grokPolicy({ model: options.model, tools: session.tools, server, ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) }),
       hooks: session.models,
       ...(session.turn ? { turn: session.turn } : {}),
@@ -576,10 +591,14 @@ export function grokProxy(options: GrokProxyOptions): AcpProxy {
       // for log only or off (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
     }, randomBytes(32).toString("base64url"));
+    const proxy = await start().catch(async (error: unknown) => {
+      await unmade();
+      throw error;
+    });
     return {
-      env: { [GROK_PROXY_ENV.url]: `${proxy.url}/v1`, [GROK_PROXY_ENV.key]: proxy.key },
-      close: () => proxy.close(),
-      admit: (pid) => proxy.admitProcess(options.caller ? options.caller(pid) : pid),
+      env: { [GROK_PROXY_ENV.url]: `${proxy.url}/v1`, [GROK_PROXY_ENV.key]: proxy.key, [GROK_PROXY_ENV.socket]: `${sockets}/daemon.sock` },
+      close: () => proxy.close().finally(unmade),
+      admit: (pid) => proxy.admitProcess(options.caller(pid)),
     };
   };
 }

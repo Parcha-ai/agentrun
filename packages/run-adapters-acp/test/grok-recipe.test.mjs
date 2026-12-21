@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkGrokRuntime, GROK_PIN, GROK_PROXY_ENV, grokConfig, grokFacts, grokHelpers, grokRecipe, installGrok, recipeProblems } from '@parcha/agentrun-harness-acp';
+import { checkGrokRuntime, GROK_PIN, GROK_PROXY_ENV, GROK_SOCKETS, grokConfig, grokFacts, grokHelpers, grokRecipe, installGrok, recipeProblems } from '@parcha/agentrun-harness-acp';
 import { scratch } from './helpers.mjs';
 
 const { helpersAmong, resolveHelpers } = await import('../dist/host/own-helpers.js');
@@ -66,19 +66,33 @@ const strayIn = (processes) => {
   return strayOf(processes, new Set([TREE.agent]), (p) => found.has(p.pid));
 };
 
-test('the helper list takes every process of the recorded tree for the helper it was, the socket in /tmp/grok-<uid> or in HOME', () => {
+test("the helper list takes every process of the recorded tree for the helper it was, the socket in the start's own folder", () => {
   assert.deepEqual(recipeProblems({ id: 'grok', command: '/x', declares: { load: true, mcp: 'http' }, billing: { kind: 'proxy' }, ownTools: 'refused', helpers: HELPERS }), []);
   const found = helped(TREE.processes);
   assert.deepEqual(TREE.processes.map((p) => found.get(p.pid) ?? null), TREE.processes.map((p) => p.helper));
-  // HOME short enough for the socket: Grok puts it there, named by its pid alone.
-  const short = TREE.processes.map((p) => ({ ...p, argv: p.argv.map((a) => a.replace(/\/tmp\/grok-1000\/daemon-[0-9a-f]{16}-(\d+)\.sock/, `${TREE.home}/.grok/agent-host/daemon-$1.sock`).replace(/daemon-[0-9a-f]{16}-(\d+)-([0-9a-f]{16})-(\d+)\.remote/, 'daemon-$1-$2-$3.remote')) }));
-  const inHome = helped(short);
-  assert.deepEqual(short.map((p) => inHome.get(p.pid) ?? null), TREE.processes.map((p) => p.helper && p.helper.replace(/-tmp$/, '')));
+});
+
+test("a supervisor or agent host on a socket in another place is not taken: HOME, /run/user/<uid>, /tmp/grok-<uid>, a folder not named as a start's", () => {
+  const recorded = TREE.processes.flatMap((p) => p.argv).find((a) => a.startsWith(GROK_SOCKETS));
+  const hex = 'cd0e9f11a465c91a';
+  const elsewhere = [
+    `${TREE.home}/.grok/agent-host/daemon-${TREE.agent}.sock`,
+    `/run/user/1000/grok-1000/daemon-${hex}-${TREE.agent}.sock`,
+    `/tmp/grok-1000/daemon-${hex}-${TREE.agent}.sock`,
+    `${GROK_SOCKETS}${hex.slice(1)}/daemon.sock`,
+    `${GROK_SOCKETS}${hex}/more/daemon.sock`,
+    `${GROK_SOCKETS}${hex}/other.sock`,
+  ];
+  for (const socket of elsewhere) {
+    const moved = TREE.processes.map((p) => ({ ...p, argv: p.argv.map((a) => a.replace(recorded, socket)) }));
+    const found = helped(moved);
+    assert.deepEqual(moved.filter((p) => found.has(p.pid)).map((p) => p.helper), ['proxy-probe', 'tls-probe'], socket);
+  }
 });
 
 test("anything else below Grok trips: a shell under its agent host, its agent host's Node with another program, a script that is not the pinned one, another start's HOME", () => {
-  const host = TREE.processes.find((p) => p.helper === 'agent-host-tmp');
-  const watchdog = TREE.processes.find((p) => p.helper === 'watchdog-tmp');
+  const host = TREE.processes.find((p) => p.helper === 'agent-host');
+  const watchdog = TREE.processes.find((p) => p.helper === 'watchdog');
   assert.equal(strayIn(TREE.processes), undefined);
   assert.equal(strayIn([...TREE.processes, { pid: 4200, parent: host.pid, exe: '/usr/bin/bash', argv: ['bash', '-ilc', 'touch x'] }])?.pid, 4200);
   assert.equal(strayIn([...TREE.processes, { pid: 4200, parent: TREE.agent, exe: `${RT}/node/bin/node`, argv: [`${RT}/node/bin/node`, '-e', 'require("child_process")'] }])?.pid, 4200);

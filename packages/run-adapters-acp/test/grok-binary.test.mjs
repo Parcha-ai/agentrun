@@ -13,7 +13,8 @@
 //    resumed one: Grok never trusts the folder (folder trust on, GROK_FOLDER_TRUST=1).
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { modelPortFor } from '@parcha/agentrun-kernel';
@@ -91,6 +92,28 @@ test('one turn with one call of our tool: offered our two MCP tools alone, calle
   await session.close();
   closed = true;
   await until(() => grokProcesses().length === 0, 'no process of Grok\'s left', 10_000);
+});
+
+test('a runtime this process can write is refused before Grok starts: nothing runs and no request is made', async (t) => {
+  const origin = await fakeAnthropic({ step });
+  t.after(() => origin.close());
+  // A copy of the install's runtime, its files and times kept, the folder Grok would write its compile cache in writable.
+  const runtime = join(scratch(), 'runtime');
+  cpSync(join(INSTALL, 'runtime'), runtime, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+  const [hash] = readdirSync(runtime).filter((name) => !name.startsWith('.'));
+  chmodSync(join(runtime, hash), 0o755);
+  t.after(() => execFileSync('chmod', ['-R', 'u+w', runtime]));
+  const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime, model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir: join(scratch(), 'sessions'), env: { PATH: process.env.PATH, LANG: 'C.UTF-8' } });
+  const writer = await memorySessionStore().open('s1');
+  const booking = await modelPortFor(writer, { key: 's1' });
+  const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  await session.send('hello');
+  const end = await session.turnEnd();
+  assert.equal(end.status, 'failed');
+  assert.match(end.error, /ACP_BINARY_MISMATCH: Grok Build's runtime at .* can be written by this process/);
+  assert.equal(origin.messages().length, 0);
+  assert.equal(grokProcesses().length, 0);
 });
 
 /** What a project would plant in Grok's work folder: rules, an agent file under our agent's name, an MCP server and a
