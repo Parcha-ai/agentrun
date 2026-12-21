@@ -18,6 +18,7 @@ const { heldRedactor } = await import("../dist/runner/redact.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { runUsageOverStore } = await import("../dist/run-usage.js");
+const { runViewOverStore } = await import("../dist/store-view.js");
 after(closeOpenSessions);
 
 /** The faux model as the cap prices it, in this test only: free input, output at $100 a million (adapter-pi-cap-stop's). */
@@ -118,6 +119,12 @@ async function piRun(t, { attached, failing = false, during }) {
   return { row: await server.runs.get("run-1"), end, sent, turnEnds, billed, commands: await server.commands("run-1", 0) };
 }
 
+/** What the run reads as now, through its served view: its status and state. */
+const reads = async (server) => {
+  const { view } = await runViewOverStore(server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined });
+  return [view.status, view.state];
+};
+
 /** The newest person message's text in a request the provider got. */
 const lastPerson = (body) => {
   const message = [...(body.messages ?? [])].reverse().find((one) => one.role === "user");
@@ -135,8 +142,11 @@ test("a client's stop of an attached pi run ends its turn, not the run: it holds
       await session.interrupt();
       await until(() => seen.holds === 1, "the run holds for its clients", 10_000);
       assert.equal((await server.runs.get("run-1")).state, "running", "held, not ended");
+      // Held, it reads between turns, as a Codex run its client holds does: never waiting on a person after the stop.
+      assert.deepEqual(await reads(server), ["working", "idle"], "held after the client's stop: between turns");
       await sendCommand(server, "run-1", { kind: "steer", body: { text: "Now say this.", message_id: CLIENT_ID } });
       await until(() => seen.holds === 2, "the run holds again after the client's turn", 10_000);
+      assert.deepEqual(await reads(server), ["working", "idle"], "held after the client's turn: between turns");
       // The client leaves: the hold is over, and with nothing more to send, so is the run.
       seen.here = false;
     },
@@ -149,6 +159,17 @@ test("a client's stop of an attached pi run ends its turn, not the run: it holds
   assert.deepEqual(ran.commands.map((command) => [command.kind, command.takenAt !== null, command.refused]), [["steer", true, null]], "the client's row taken as its turn was placed");
   assert.equal(ran.row.epoch, 2, "claimed once and released: never opened again on the client's message");
   assert.deepEqual(ran.billed, { requests: 2, stopped: 1, stoppedUsd: STOPPED_USD, usd: eight(STOPPED_USD + ANSWER_USD) }, "the stopped request billed at what it streamed and the stop's allowance, beside the client's turn");
+});
+
+test("a pi run's hold for its clients lasts until its next turn: pi's next person or client message ends it, as a CLI's turn start does", async () => {
+  const { heldForClients } = await import("../dist/store-view.js");
+  const { HELD_FOR_CLIENTS } = await import("../dist/runner/journal-kinds.js");
+  const user = { kind: "pi.user", data: {} };
+  const hold = { kind: "agentrun.phase", data: { summary: HELD_FOR_CLIENTS } };
+  const turn = { kind: "runner.turn", data: {} };
+  assert.equal(heldForClients([user, hold, turn]), true, "said after the stopped turn: held from it on");
+  assert.equal(heldForClients([user, hold, turn, user]), false, "the client's next turn: that hold is over");
+  assert.equal(heldForClients([user, turn]), false, "an interrupted turn with no hold said: none");
 });
 
 for (const [kind, summary, outcome] of [["stop", "stopped by a person", "stopped"], ["cancel", "cancelled", "cancelled"]]) {
