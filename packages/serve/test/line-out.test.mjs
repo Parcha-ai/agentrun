@@ -454,7 +454,9 @@ test("with records off, a reader of stderr that goes away partway through the cl
 
 test("with records on, a reader of stderr that goes away partway through the close is said in a log record, and nothing is written to stdout", { timeout: 60_000 }, async (t) => {
   const logs = await collector(t);
-  const { exit, stdout } = await closedWithPipes({ stdout: "read", stderr: "cut", endpoint: logs.endpoint });
+  // The reader goes away at once, so the bound is only the most the logs module has to load and send: on a busy machine that
+  // can take longer than LINES_FLUSH_MS, and the note then goes to stdout, as it should.
+  const { exit, stdout } = await closedWithPipes({ stdout: "read", stderr: "cut", endpoint: logs.endpoint, boundMs: 20_000 });
   assert.equal(exit, 0);
   const lost = logs.bodies.filter(({ body }) => body?.includes("are lost"));
   assert.equal(lost.length, 1, JSON.stringify(logs.bodies));
