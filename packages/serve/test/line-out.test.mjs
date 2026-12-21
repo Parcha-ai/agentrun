@@ -2,7 +2,7 @@
 // that does not fit dropped and counted, the count said once there is room, a close's flush bounded, and what is still
 // queued written as the process exits, a fatal exit's last line included.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,6 +12,20 @@ import { Writable } from "node:stream";
 import { test } from "node:test";
 
 const { errRoom, LINE_QUEUE_BYTES, LINES_FLUSH_MS, OUTPUT_ROOM_BYTES, lineWriter, runnerLine, streamWritten } = await import("../dist/line-out.js");
+
+test("line-out loads without importing print, which itself uses line-out", () => {
+  const script = `
+    import assert from "node:assert/strict";
+    import { registerHooks } from "node:module";
+    const print = import.meta.resolve("./print.js");
+    registerHooks({ load(url, context, nextLoad) {
+      assert.notEqual(url, print);
+      return nextLoad(url, context);
+    } });
+    await import("./line-out.js");
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd: new URL("../dist/", import.meta.url) });
+});
 
 /** Writes a test answers itself: each write waits in `pending` until answered; writeSync lands at once. */
 function heldWrites() {
