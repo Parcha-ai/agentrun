@@ -16,7 +16,7 @@ import { spawn as spawnChild, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
-import { parentWatched, peerModeOf, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { AcquireMachine, CacheDir, KillSignal, MachineSpawn, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
 import { anthropicPolicy, type AnthropicPolicyOptions, withWebSearches } from "./policy.js";
@@ -71,6 +71,7 @@ export interface LocalMachineOptions {
     auth?: AnthropicPolicyOptions["auth"];
     /** Headers the host adds to every forwarded request (a gateway's spend tags). */
     headers?: ModelProxyOptions["headers"];
+    gateway?: ModelProxyOptions["gateway"];
     log?: ModelProxyOptions["log"];
     fetch?: typeof fetch;
     /** How long the provider may send nothing on a request before the proxy stops it (ModelProxyOptions.stallMs). */
@@ -119,7 +120,7 @@ export function startChild(options: MachineSpawn, from: Readonly<Record<string, 
   const run = launchCommand({ command: options.command, args: options.args ?? [] }, confine, watch);
   const child = spawnChild(run.command, run.args, {
     cwd: options.cwd ?? cwd,
-    env: { ...childEnv(from, options.env), ...(ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {}) },
+    env: watchedEnv({ ...childEnv(from, options.env), ...(ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {}) }, watch),
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -215,6 +216,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       credential: async () => (await route.credential()) ?? "",
       ...(po.price ? { price: withWebSearches(po.price) } : {}),
       ...(po.headers ? { headers: po.headers } : {}),
+      ...(po.gateway ? { gateway: po.gateway } : {}),
       ...(po.log ? { log: po.log } : {}),
       ...(po.stallMs !== undefined ? { stallMs: po.stallMs } : {}),
       // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.

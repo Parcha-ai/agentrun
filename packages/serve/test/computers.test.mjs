@@ -64,18 +64,25 @@ const providerOf = (view, kind, id) => kindOf(view, kind).providers.find((one) =
 test("Mode 1 (run folders on this machine): a sandbox is Docker's alone; a desktop, phone or browser is any provider's, ready once its keys are saved", async (t) => {
   const { routes } = await setup(t);
   const view = await routes.view();
-  assert.deepEqual(view.kinds.map((kind) => kind.kind), ["none", "sandbox", "desktop", "phone", "browser"]);
+  assert.deepEqual(view.kinds.map((kind) => kind.kind), ["none", "sandbox", "desktop", "phone", "browser", "embedded"]);
+  assert.equal(kindOf(view, "embedded").offered, false);
+  assert.deepEqual(kindOf(view, "embedded").groups, ["wasm"]);
   assert.deepEqual([kindOf(view, "none").offered, kindOf(view, "none").providers], [true, []]);
   assert.deepEqual(kindOf(view, "sandbox").groups, ["exec", "files", "processes"]);
   assert.deepEqual(kindOf(view, "desktop").groups, ["screen", "input.pointer", "input.keys", "exec", "files", "processes", "apps", "ui", "stream"], "required, then optional");
   assert.deepEqual(kindOf(view, "desktop").tools, ["computer_observe", "computer_act"], "the kind's tools, from the kernel registry");
-  for (const kind of ["sandbox", "desktop", "phone", "browser"]) {
+  for (const kind of ["sandbox", "desktop", "phone", "browser", "embedded"]) {
     assert.deepEqual(kindOf(view, kind).providers.map((one) => one.id), PROVIDERS.filter((one) => one.kinds.includes(kind)).map((one) => one.id), `${kind}: the providers whose capabilities serve the kind, in the registry's order`);
   }
   assert.ok(kindOf(view, "sandbox").providers.some((one) => one.id === "docker"), "Docker serves the sandbox kind");
   assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, folder: "bind", shell: "computer", host_tools: hostToolsOf("computer") });
   assert.equal(providerOf(view, "sandbox", "daytona").metered, true, "metered as the kind registry says");
   assert.equal(providerOf(view, "sandbox", "daytona").ready, false);
+  // Archil's provider keeps an agent's sandbox, but this server keeps no sandbox for an agent (computer-setting.ts
+  // keptHere): the view offers no persistent option that the save would refuse. Orgo's desktop still offers one.
+  assert.ok(PROVIDERS.find((one) => one.id === "archil").capabilities.some((one) => one.persistence !== undefined), "Archil's descriptor declares persistence");
+  assert.equal("persistent" in providerOf(view, "sandbox", "archil"), false, "no kept Archil sandbox offered");
+  assert.deepEqual(providerOf(view, "desktop", "orgo").persistent, { images: ["linux"] }, "Orgo's desktop is still offered as kept");
   assert.match(providerOf(view, "sandbox", "daytona").why, /Daytona can't mount this server's run folders/);
   assert.deepEqual(providerOf(view, "phone", "phone-harness"), { id: "phone-harness", name: "Phone harness", metered: true, secrets: [{ name: "computer:phone-harness:PHONE_HARNESS_API_KEY", set: false, source: null, changed_at: null }], required: ["computer:phone-harness:PHONE_HARNESS_API_KEY"], ready: false, why: "Phone harness needs PHONE_HARNESS_API_KEY saved: save it in Settings → Computers", last_start: null, runs_refused: null, folder: null, network: "the vendor's own network; this server's allow-list doesn't apply", shell: "none", host_tools: ["read", "write", "edit"], shell_note: APART_NONE });
   assert.equal(kindOf(view, "sandbox").offered, true);
@@ -191,7 +198,7 @@ test("each kind says whether its runs can record their screen here: a desktop, p
   const bin = await mkdtemp(join(tmpdir(), "record-path-"));
   t.after(() => rm(bin, { recursive: true, force: true }));
   const noFfmpeg = "ffmpeg isn't installed on this server (no ffmpeg command on PATH)";
-  const never = { none: { available: false, why: "with no computer, there is no screen to record" }, sandbox: { available: false, why: "a sandbox has no screen to record (a desktop, a phone or a browser does)" } };
+  const never = { embedded: { available: false, why: "an embedded computer has no screen to record (a desktop, a phone or a browser does)" }, none: { available: false, why: "with no computer, there is no screen to record" }, sandbox: { available: false, why: "a sandbox has no screen to record (a desktop, a phone or a browser does)" } };
   assert.deepEqual(records(await viewOn(bin)), { ...never, desktop: { available: false, why: noFfmpeg }, phone: { available: false, why: noFfmpeg }, browser: { available: false, why: noFfmpeg } });
   await writeFile(join(bin, "ffmpeg"), "#!/bin/sh\n");
   await chmod(join(bin, "ffmpeg"), 0o755);
@@ -322,7 +329,7 @@ test("the folder mode reads the Archil settings in the server's environment too:
 });
 
 test("each choice says where its runs have their shell, the host tools that gives (the kernel registry's own list) and what it leaves out: no computer in each mode, a sandbox, and a desktop whose provider does not mount", async (t) => {
-  const names = (shell) => hostToolDefs({ maxExecS: 600, shell }).map((def) => def.name);
+  const names = (shell, grep = false) => hostToolDefs({ maxExecS: 600, shell, grep }).map((def) => def.name);
   assert.deepEqual([names("none"), names("local"), names("computer")], [["read", "write", "edit"], ["read", "write", "edit", "bash"], ["read", "write", "edit", "bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"]]);
   const choice = (one) => ({ shell: one.shell, host_tools: one.host_tools, shell_note: one.shell_note });
   // Mode 1: the run folders are this server's own.
@@ -333,13 +340,13 @@ test("each choice says where its runs have their shell, the host tools that give
   assert.deepEqual(choice(providerOf(local, "desktop", "docker")), { shell: "computer", host_tools: names("computer"), shell_note: undefined }, "Docker's desktop binds it");
   // Mode 2: the run folders are on the owner's disk.
   const disk = await (await setup(t, { mode: "disk", kinds: KINDS })).routes.view();
-  assert.deepEqual(choice(kindOf(disk, "none")), { shell: "local", host_tools: names("local"), shell_note: "No computer: bash runs in a fresh container on the folder's own storage; background commands need a computer." });
-  assert.deepEqual(choice(providerOf(disk, "sandbox", "e2b")), { shell: "computer", host_tools: names("computer"), shell_note: undefined });
-  assert.deepEqual(choice(providerOf(disk, "desktop", "orgo")), { shell: "local", host_tools: names("local"), shell_note: APART_LOCAL }, "Orgo's desktop does not mount the disk: a computer all the same, never \"no computer\"");
-  assert.deepEqual(choice(providerOf(disk, "desktop", "e2b")), { shell: "computer", host_tools: names("computer"), shell_note: undefined }, "E2B's desktop mounts it");
+  assert.deepEqual(choice(kindOf(disk, "none")), { shell: "local", host_tools: names("local", true), shell_note: "No computer: bash runs in a fresh container on the folder's own storage; background commands need a computer." });
+  assert.deepEqual(choice(providerOf(disk, "sandbox", "e2b")), { shell: "computer", host_tools: names("computer", true), shell_note: undefined });
+  assert.deepEqual(choice(providerOf(disk, "desktop", "orgo")), { shell: "local", host_tools: names("local", true), shell_note: APART_LOCAL }, "Orgo's desktop does not mount the disk: a computer all the same, never \"no computer\"");
+  assert.deepEqual(choice(providerOf(disk, "desktop", "e2b")), { shell: "computer", host_tools: names("computer", true), shell_note: undefined }, "E2B's desktop mounts it");
   for (const view of [local, disk]) {
     for (const kind of view.kinds) {
-      for (const one of kind.kind === "none" ? [kind] : kind.providers) assert.deepEqual(one.host_tools, names(one.shell), `${kind.kind} ${one.id ?? ""}`);
+      for (const one of kind.kind === "none" ? [kind] : kind.providers) assert.deepEqual(one.host_tools, names(one.shell, view === disk), `${kind.kind} ${one.id ?? ""}`);
     }
   }
 });

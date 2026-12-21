@@ -27,7 +27,7 @@ const VERSION = "1.0.0";
 const PINS = { version: VERSION, platform: "linux-x64" };
 const CLAIM = { runId: "run-look", epoch: 3 };
 const SEALED = "its files are not the ones its seal names";
-const NOT_HELD = "something in it can be written by someone other than root or this server's user, or links out of it";
+const MODE_CHANGED = "Permissions changed after the image build sealed the install. The group or others can now write to 1 file or directory. A volume permission rewrite may have followed a link into the image.";
 /** The fixture file's times, a whole second: utimes takes a time as a double, which puts a whole second back to the
  *  nanosecond (a time read with nanoseconds it rounds), so a test can put a file's modification time back exactly. */
 const WHOLE = 1_700_000_000;
@@ -184,7 +184,7 @@ test("a file made group-writable since the runner's look is refused in the run's
   const fx = await fixture(t);
   const { look } = await runnerLook(fx);
   chmodSync(fx.file, 0o664);
-  assert.deepEqual(processCheck(fx, look).found, { why: NOT_HELD });
+  assert.deepEqual(processCheck(fx, look).found, { why: MODE_CHANGED });
 });
 
 test("a write between two claims on one runner: the second claim's look is refused at the runner, reading only the file that changed", { skip }, async (t) => {

@@ -44,6 +44,10 @@ test("on this repository, every importer pnpm-lock.yaml names has its package.js
   for (const importer of importers) assert.ok(existsSync(join(out, "workspace", importer, "package.json")), `${importer}/package.json is an install input`);
   for (const path of ["pnpm-lock.yaml", "pnpm-workspace.yaml", "packages/serve/launcher/agentrun-serve", "packages/agentrun/bin/agentrun.mjs"])
     assert.ok(existsSync(join(out, "workspace", path)), `${path} is an install input`);
+  // The frozen install refuses a lockfile whose patch hash it cannot check, so each patch the workspace names comes along.
+  const patches = [...(await readFile(join(ROOT, "pnpm-workspace.yaml"), "utf8")).matchAll(/^ {2}'[^']+': (\S+\.patch)$/gm)].map(([, path]) => path);
+  assert.ok(patches.length > 0, "the workspace patches a dependency");
+  for (const path of patches) assert.equal(await readFile(join(out, "workspace", path), "utf8"), await readFile(join(ROOT, path), "utf8"), `${path} is an install input`);
   // The launcher is the bin edited most. pnpm's install takes its mode and, for a shim, its interpreter line; nothing
   // below that line reaches what it lays, so nothing below it is an install input, and an edit there installs nothing
   // again. (Checked by installing on whole bins and on these, at mode 0755 and at 0700: one listing of .bin each time.)
@@ -71,7 +75,10 @@ test("a planted workspace: each package a pattern names, the first line and mode
     "package.json": ROOT_MANIFEST,
     "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
     // The list ends at the next top-level key; a comment or a blank line inside it does not end it.
-    "pnpm-workspace.yaml": "# the workspace\npackages:\n  - 'libs/*'\n\n  # tools too\n  - \"tools\" # one folder\n\nnodeLinker: hoisted\nallowBuilds:\n  - not-a-package\n",
+    "pnpm-workspace.yaml": "# the workspace\npackages:\n  - 'libs/*'\n\n  # tools too\n  - \"tools\" # one folder\n\nnodeLinker: hoisted\nallowBuilds:\n  - not-a-package\npatchedDependencies:\n  # one patch\n  'left-pad@1.3.0': patches/left-pad@1.3.0.patch\n  \"@scope/b@2.0.0\": \"patches/@scope__b@2.0.0.patch\"\n",
+    "patches/left-pad@1.3.0.patch": "diff --git a/index.js b/index.js\n",
+    "patches/@scope__b@2.0.0.patch": "diff --git a/b.js b/b.js\n",
+    "patches/unused.patch": "not named, so not an input",
     "libs/a/package.json": JSON.stringify({ bin: "./bin/a.mjs" }),
     "libs/a/bin/a.mjs": "#!/usr/bin/env node\nconsole.log('a');\n",
     "libs/a/src/index.ts": "x",
@@ -91,7 +98,8 @@ test("a planted workspace: each package a pattern names, the first line and mode
     "console/apps/console/package.json", "console/apps/console/pnpm-lock.yaml", "console/apps/console/pnpm-workspace.yaml",
     "pnpm-version",
     "workspace/libs/a/bin/a.mjs", "workspace/libs/a/package.json", "workspace/libs/b/launcher/bee", "workspace/libs/b/package.json",
-    "workspace/package.json", "workspace/pnpm-lock.yaml", "workspace/pnpm-workspace.yaml", "workspace/tools/package.json",
+    "workspace/package.json", "workspace/patches/@scope__b@2.0.0.patch", "workspace/patches/left-pad@1.3.0.patch",
+    "workspace/pnpm-lock.yaml", "workspace/pnpm-workspace.yaml", "workspace/tools/package.json",
   ]);
   assert.equal(await readFile(join(out, "pnpm-version"), "utf8"), "1.2.3\n");
   // The daemon's and phoned's builds stamp the version and read nothing else of the manifest: an edit to its scripts or
@@ -141,6 +149,10 @@ test("a pattern or a list line it does not read, a missing input, a bin outside 
     [{ "package.json": JSON.stringify({ packageManager: "npm@11.21.3" }) }, /^build-inputs: package\.json's packageManager is "npm@11\.21\.3", not pnpm@<version>, and the image installs the pnpm it pins\n$/],
     [{ "package.json": "{}" }, /^build-inputs: package\.json's packageManager is undefined, not pnpm@<version>/],
     [{ "packages/computer/package.json": JSON.stringify({ name: "@planted/computer" }) }, /^build-inputs: packages\/computer\/package\.json has no version, and the daemon's and phoned's builds stamp it\n$/],
+    // A patch it cannot read, or one outside the checkout, is never left out of the install in silence.
+    [{ "pnpm-workspace.yaml": "packages:\n  - packages/*\npatchedDependencies:\n  left-pad@1.3.0: [patches/a.patch]\n" }, /^build-inputs: pnpm-workspace\.yaml's patchedDependencies holds a line this script does not read \(left-pad@1\.3\.0: \[patches\/a\.patch\]\)/],
+    [{ "pnpm-workspace.yaml": "packages:\n  - packages/*\npatchedDependencies:\n  left-pad@1.3.0: ../outside.patch\n" }, /^build-inputs: pnpm-workspace\.yaml patches with \.\.\/outside\.patch, outside the checkout\n$/],
+    [{ "pnpm-workspace.yaml": "packages:\n  - packages/*\npatchedDependencies:\n  left-pad@1.3.0: patches/gone.patch\n" }, /^build-inputs: patches\/gone\.patch is not in the build context, and pnpm install reads it\n$/],
   ];
   for (const [index, [change, words]] of cases.entries()) {
     const checkout = join(dir, `checkout-${index}`);

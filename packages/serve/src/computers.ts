@@ -10,7 +10,7 @@
 import { type ComputerProvider, connectOf, type GpuCapability, type HostCommand, imagesOf, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
 import { BOX_ALLOW_ENV, boxAllowOf } from "./box-settings.js";
 import { KEY_TABLE, type KeyChoice, keyChoices, type KeyTable, type ProviderFactories, type ProviderSettings, providerOptions, settingOptions, testConnection, unsetSettingsWhy } from "./computer-keys.js";
-import { COMPUTER_KINDS, type ComputerKind, type ComputerSetting, kindSettings, recordOf, type RecordView } from "./computer-setting.js";
+import { COMPUTER_KINDS, type ComputerKind, type ComputerSetting, keptHere, kindSettings, recordOf, type RecordView } from "./computer-setting.js";
 import { inArchilMode } from "./archil-settings.js";
 import { daemonUp, type DockerDaemon, noDockerWords } from "./docker-daemon.js";
 import { ApiError, invalid } from "./errors.js";
@@ -293,8 +293,9 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
           const network = refusedOpen(provider) ? NETWORK_REFUSED_WORDS : networkWords(provider.network, kind);
           // A sandbox's GPUs: only a sandbox takes them (computer-setting.ts computerIssues).
           const gpu = kind === "sandbox" ? sandboxGpu(kinds, provider) : undefined;
-          // The configurations of this kind that keep an agent's own computer (computer-setting.ts persistenceIssues).
-          const keeping = serving.filter((one) => one.persistence !== undefined);
+          // The configurations of this kind that keep an agent's own computer here (computer-setting.ts keptHere, the rule
+          // persistenceIssues saves by).
+          const keeping = kind === "none" ? [] : serving.filter((one) => keptHere(kind, one));
           const keptImages = images.filter((image) => keeping.some((one) => (one.image ?? provider.defaultImage?.[kind]) === image));
           const persistent = keeping.length === 0 ? undefined : images.length > 0 ? { images: keptImages } : {};
           const picked = provider.keys.filter((key) => key.picked).map((key) => secretName("computer", provider.id, key.name));
@@ -303,7 +304,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
         const offered = kind === "none" || serving.some((provider) => unusable(kind, provider) === undefined);
         const why = offered ? undefined
           : serving.length && serving.every(refusedOpen) ? `every provider of a ${kind} computer needs a network, and this server's ${BOX_ALLOW_ENV} is none (no network)`
-          : serving.length ? `no provider of a ${kind} computer can reach this server's run folders` : `no provider serves a ${kind} computer`;
+          : serving.length ? `no provider of a ${kind} computer can reach this server's run folders` : kind === "embedded" ? "no embedded computer is paired" : `no provider serves a ${kind} computer`;
         return { kind, offered, ...(why ? { why } : {}), groups: [...spec.required, ...spec.optional], tools: [...tools(kind)], settings: kindSettings(kind), record: recordOf(kind, options.env?.PATH), providers, ...(kind === "none" ? choice({ kind: "none" }) : {}) };
       }),
       paired,
@@ -402,7 +403,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
   /** The provider an agent's own computer lives on (workspace/agent-computer.ts reconcileAgentComputer deletes it
    *  through it), or a named volume (computers-held.ts deleteVolumeAnswer, through its deleteVolume): made from its saved keys and the server's settings, with the create() options of the configuration
    *  `image` selects, and the store's ledger (the factories'). Throws, in words, when it cannot be made here. */
-  async function providerFor(providerId: string, image: string | undefined): Promise<Pick<ComputerProvider, "release" | "deleteVolume">> {
+  async function providerFor(providerId: string, image: string | undefined): Promise<Pick<ComputerProvider, "release" | "deleteVolume" | "available">> {
     const entry = providerOf(providerId);
     if (!entry) throw new Error(`this server has no computer provider ${JSON.stringify(providerId)}`);
     const options = providerOptions(providerId, await keysOf(entry), await settingsNow(), keyTable);
@@ -410,9 +411,9 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const make = Object.hasOwn(factories, providerId) ? factories[providerId] : undefined;
     if (typeof make !== "function") throw new Error(`this server cannot make ${aLabel(entry.label)} provider`);
     const configuration = image === undefined ? undefined : entry.capabilities.find((one) => one.image === image);
-    const made = (await make({ ...options.options, ...((configuration?.options ?? {}) as Record<string, string>) })) as unknown as Partial<Pick<ComputerProvider, "release" | "deleteVolume">>;
+    const made = (await make({ ...options.options, ...((configuration?.options ?? {}) as Record<string, string>) })) as unknown as Partial<Pick<ComputerProvider, "release" | "deleteVolume" | "available">>;
     if (typeof made.release !== "function") throw new Error(`this server's ${entry.label} provider cannot release a computer`);
-    return made as Pick<ComputerProvider, "release" | "deleteVolume">;
+    return made as Pick<ComputerProvider, "release" | "deleteVolume" | "available">;
   }
 
   return { view, saveKeys, test, choices, providerFor };

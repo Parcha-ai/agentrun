@@ -8,6 +8,21 @@ tokens with every run. Start it on your machine with one command:
 npx @parcha/agentrun
 ```
 
+To report existing coding-agent sessions (Claude Code, Codex, pi, OpenCode, Goose, Grok Build (Cursor), Antigravity, or Copilot) to a workspace, run `agentrun connect`.
+On your first interactive connection, a server that offers device sign-in gives you a code to approve in your browser.
+Choose the workspace and the sessions or future projects and harnesses to observe. The CLI
+starts its bundled observer and sends newly reported input and output tokens when the server
+supports them. Use `--origin URL` for another server and `agentrun connect status` to check
+delivery. To include the selected sessions’ conversation, tool arguments and tool results for workspace
+members, use `agentrun connect --share-session-details` with a destination that supports it.
+The first connection prepares a private Python runtime on macOS or Linux (including WSL).
+
+To inspect connection options without pairing or starting a server:
+
+```sh
+npx @parcha/agentrun connect --help
+```
+
 It starts [AgentRun Server](https://github.com/Parcha-ai/agentrun/tree/main/packages/serve) on the first free port from
 7340 on this machine's loopback, keeps its data in `~/.agentrun`, prints the address the server says to open and opens
 it in your browser (`--no-open`, a CI run or a machine with no display skips that). The server,
@@ -194,6 +209,17 @@ reached, 4 for a missing or refused token and 5 when the server does not offer t
 `unsupported_here`, its error saying why). The token is never a flag and never printed. A list command (`agents list`,
 `runs list` and every other that takes `--cursor`) prints one page; `--all` follows `next_cursor` and prints every page
 as one list.
+
+`agentrun codex` starts a new run of the agent bound to the checkout's GitHub repo, on Codex's harness, and puts your
+own Codex TUI on its session; each start is a new run, and `--run RUN_ID` attaches to one still going. The run holds
+while the TUI is attached and ends a short while after it leaves; a message (`agentrun runs message`, the console)
+continues it. A repo whose bound agents are all on another harness is refused before any run starts: name a Codex
+agent with `--agent`.
+
+A pane is an earlier kind of Codex run, a live session of its own. `agentrun panes ls` lists the agent's panes (name,
+run, CLI, state, folder), and `agentrun panes rm NAME` removes an ended pane and its folder. The server refuses that
+while the pane is live, for `main`, and for a name it doesn't have. Both commands take `--agent AGENT_ID` to name
+another agent.
 
 Any other word runs `agentrun-NAME` from an absolute folder of your `PATH`, as git does, when it comes first:
 `agentrun NAME [args]` passes the rest as given, with no shell, on this terminal, and exits with its code. A tool adds a

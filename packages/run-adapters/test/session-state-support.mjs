@@ -199,3 +199,6 @@ export function sessionCases(test, make) {
     });
   });
 }
+
+// ACP shares the placement gate and public states but has no host port.
+export { observe, phases };

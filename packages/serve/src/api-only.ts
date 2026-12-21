@@ -11,7 +11,7 @@ import { TOKEN_SAVED_MCP_AUTHS } from "./mcp-api-only-origins.js";
 import type { InputIssue } from "./errors.js";
 import { FILE_CONTENT } from "./file-content.js";
 import { NOT_SET_UP } from "./runnable.js";
-import type { Route } from "./server.js";
+import type { Route } from "./http-routes.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV } from "./trigger-launch-hook.js";
 import { WORKSPACE_NAME } from "./workspace-scope.js";
 
@@ -94,19 +94,21 @@ export const SCRIPT_ROUTES = ["startScript", "answerScript", "stopScript"] as co
  *    user's own request and answers. This server answers none of them and holds nothing of the backend's; in a workspace
  *    a script is that workspace's own (WORKSPACE_ROUTES). */
 export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
+  "receiveEmbeddedEvent", // A reserved device may report an event to this installation only with a launch hook.
+  "pairEmbeddedDevice", // The code is the credential, accepted only with an embedded grant.
   ...HELD_COMPUTER_ROUTES,
   ...SCRIPT_ROUTES,
-  "createRun", "createInlineRun", "getComputerDaemon",
+  "createRun", "createInlineRun", "createMediaRun", "getComputerDaemon",
   "getRunComputer", "takeOverRunComputer", "handBackRunComputer", "createRunComputerViewer",
-  "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile",
+  "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "importWorkspaceDiskFolder",
   "getAgentArchil", "deleteAgentArchil", "deleteAgent", "deleteAgentLearning", "deleteRun",
   "getLearningLoop", "listLearningPromotions", "listLearningAudits", "getLearningCost", "getRunLearning",
-  "getRun", "getRunUsage", "getRunTrace", "listRollouts", "listRunRollouts", "listRuns", "listAllRuns", "getTimeline",
+  "getRun", "getRunUsage", "getLiveRunUsage", "getRunTrace", "listRollouts", "listRunRollouts", "listRuns", "listAllRuns", "getTimeline",
   "sendMessage", "stopRun", "cancelRun", "raiseRunCap", "gradeRun",
   "listRunFiles", "readRunFile", "getRunExport",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "getCapabilities", "getCaller", "revokeCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getMcpServerComposioId", "getPrices",
-  "importTemplate", "applyTemplate", "getAgent", "listRevisions", "setCurrent", "archiveAgent", "unarchiveAgent",
+  "importTemplate", "applyTemplate", "getAgent", "listRevisions", "listAgentPanes", "setCurrent", "archiveAgent", "unarchiveAgent",
   "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring",
   "listComposioToolkits", "listComposioTools", "quoteFalJob", "listFalModels",
   "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "updateTrigger",
@@ -146,11 +148,11 @@ export function apiOnlyTriggerSkipped(packageName: string, trigger: { name?: unk
 }
 
 /** Whether an API-only server turns on a trigger whose source is `kind` and whose target is `target` (its PATCH, its
- *  agent's unarchive): only a source of API_ONLY_HOOKED_KINDS aimed at an agent (start_run),
+ *  agent's unarchive): a hooked source (including a device for its granted backend) aimed at an agent,
  *  with the launch hook `hooked`, so each firing goes to the backend. A message_run firing never goes to the hook
  *  (triggers.ts): on, it would open its run on this server's keys. */
-export function apiOnlyTurnsOn(kind: string, target: string, hooked: boolean): boolean {
-  return hooked && API_ONLY_HOOKED_KINDS.has(kind) && target === "start_run";
+export function apiOnlyTurnsOn(kind: string, target: string, hooked: boolean, embedded = false): boolean {
+  return hooked && target === "start_run" && (API_ONLY_HOOKED_KINDS.has(kind) || (embedded && kind === "device"));
 }
 
 /** A trigger body's `source` or `target` kind, when it names one as a string. */
@@ -164,9 +166,9 @@ const kindOf = (value: unknown): string | undefined => {
  *  schedule, a feed or a webhook that starts an agent's runs, with the launch hook `hooked`. These words reach a
  *  workspace's own people through the backend in front of this server, so they name no server setting: the operator's
  *  side is in the README (#api-only). */
-function notMadeHere(source: string | undefined, target: string | undefined, hooked: boolean, verb: "made" | "changed"): InputIssue[] {
+function notMadeHere(source: string | undefined, target: string | undefined, hooked: boolean, verb: "made" | "changed", embedded: boolean): InputIssue[] {
   const issues: InputIssue[] = [];
-  if (source !== undefined && !API_ONLY_HOOKED_KINDS.has(source)) {
+  if (source !== undefined && !API_ONLY_HOOKED_KINDS.has(source) && !(embedded && source === "device")) {
     issues.push({ field: "source.kind", reason: "not_an_option", message: `Triggers here are schedules, feeds and webhooks that start an agent's runs, so a ${source} trigger is not ${verb} here. Use a schedule, a feed or a webhook, or start its runs through the API.` });
   } else if (source !== undefined && !hooked) {
     issues.push({ field: "source.kind", reason: NOT_SET_UP, message: `Triggers are not set up on this server yet (it has no launch hook), so this ${source} trigger's firings would have nowhere to go and it is not ${verb} here. Start its runs through the API until its operator sets the launch hook.` });
@@ -191,15 +193,19 @@ function notMadeHere(source: string | undefined, target: string | undefined, hoo
  *  Turned on: only where a make would take it (apiOnlyTurnsOn), so its firings go to the backend; any other would start
  *  or open runs on this server's keys, or wait on a hook or setting this profile refuses. Its words name no server
  *  setting (notMadeHere). */
-export function apiOnlyTriggerEdit(body: unknown, kind: string, hooked: boolean, target: string, scoped = false): InputIssue[] {
+export function apiOnlyTriggerEdit(body: unknown, kind: string, hooked: boolean, target: string, scoped = false, embedded = false): InputIssue[] {
   if (body === null || typeof body !== "object" || Array.isArray(body)) return [];
   const sent = body as { source?: unknown; target?: unknown; enabled?: unknown };
   // A new source or target: the trigger it would be, checked as a make; one that passes may be on (apiOnlyTurnsOn).
   if (scoped && (sent.source !== undefined || sent.target !== undefined)) {
-    return notMadeHere(kindOf(sent.source) ?? kind, kindOf(sent.target) ?? target, hooked, "changed");
+    return notMadeHere(kindOf(sent.source) ?? kind, kindOf(sent.target) ?? target, hooked, "changed", scoped && embedded);
+  }
+  // Device subscriptions also require the workspace backend for changes to their run limits.
+  if (kind === "device" && scoped && !embedded && sent.enabled !== true && Object.keys(sent).some((key) => key !== "enabled")) {
+    return [{ field: "source", reason: "not_allowed", message: "Only the workspace backend may change a device subscription." }];
   }
   const issues: InputIssue[] = scoped ? [] : Object.keys(body).filter((key) => key !== "enabled").map((field) => ({ field, reason: "not_allowed", message: `This server's own token turns a trigger on or off alone: send {"enabled": true} or {"enabled": false}, without ${field}. A request in a workspace (${WORKSPACE_NAME}) changes its other fields.` }));
-  if (sent.enabled !== true || apiOnlyTurnsOn(kind, target, hooked)) return issues;
+  if (sent.enabled !== true || apiOnlyTurnsOn(kind, target, hooked, scoped && embedded)) return issues;
   if (target !== "start_run") {
     issues.push({ field: "enabled", reason: "not_an_option", message: "This trigger messages a run, and triggers here only start an agent's runs, so it is not turned on here. Send the run its messages through the API instead." });
     return issues;
@@ -213,11 +219,12 @@ export function apiOnlyTriggerEdit(body: unknown, kind: string, hooked: boolean,
 /** Why an API-only server refuses `body`, a scoped request's new trigger, each an issue (none: it goes on to the trigger's
  *  own checks, a body with no source or target among them). It makes, on or off, a schedule, a feed or a webhook that
  *  starts its own workspace's agent's runs (apiOnlyTurnsOn), each firing handed to the backend by the launch hook; a
- *  webhook's first answer shows its signing secret once. Any other source needs a route or setting this profile
+ *  webhook's first answer shows its signing secret once. A granted workspace also takes its own reserved board as
+ *  a source, checked against the target revision by Triggers. Its events are never manual or template firings. Any other source needs a route or setting this profile
  *  refuses, and a message_run would open a run on this server's keys. */
-export function apiOnlyTriggerMade(body: unknown, hooked: boolean): InputIssue[] {
+export function apiOnlyTriggerMade(body: unknown, hooked: boolean, embedded = false): InputIssue[] {
   if (body === null || typeof body !== "object" || Array.isArray(body)) return [];
-  return notMadeHere(kindOf((body as { source?: unknown }).source), kindOf((body as { target?: unknown }).target), hooked, "made");
+  return notMadeHere(kindOf((body as { source?: unknown }).source), kindOf((body as { target?: unknown }).target), hooked, "made", embedded);
 }
 
 /** Whether an API-only server saves `body` through the generic save (saveMcpServer) over the name its path gives, or
@@ -336,6 +343,9 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  servers' names and the shared ones'. A preview is of its own server by name, or of an address at the operator's MCP
  *  origins (apiOnlyMcpPreview).
  *
+ *  An inline start (createInlineRun) names its agent by its external reference. The first run makes both rows in
+ *  the workspace. A reference already held outside it reads as a missing agent (routes/run-create.ts).
+ *
  *  A workspace's held computers (HELD_COMPUTER_ROUTES) are its own: each is a run it started (computers-held.ts, called
  *  in process under its workspace), so a computer's routes read another workspace's as one no computer has, its list
  *  holds its own alone, and its named volumes are keyed and mounted as its own (volume-owner.ts; the claim's
@@ -348,14 +358,15 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   ...HELD_COMPUTER_ROUTES,
   ...SCRIPT_ROUTES,
   "getCaller", "listAllRuns", "listRuns", "getRun", "getTimeline", "listRunFiles", "readRunFile", "getRunExport",
-  "listAgents", "getAgent", "listRevisions", "createAgent", "updateDefinition", "setCurrent",
+  "listAgents", "getAgent", "listRevisions", "listAgentPanes", "createAgent", "updateDefinition", "setCurrent",
   "archiveAgent", "unarchiveAgent", "deleteAgent",
-  "getAgentArchil", "deleteAgentArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "listComputers", "listRunningComputers",
+  "createEmbeddedPairing", "deleteEmbeddedDevice", "getEmbeddedDevice", "listEmbeddedReservations",
+  "getAgentArchil", "deleteAgentArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "importWorkspaceDiskFolder", "listComputers", "listRunningComputers",
   "getAgentPackage", "getRevisionSkills", "validateWorkflow", "listHomeFiles", "readHomeFile", "deleteHomeFile",
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
   "importTemplate", "applyTemplate", "getTemplate", "getTemplateSample", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
-  "createRun", "sendMessage", "stopRun", "cancelRun",
-  "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "listRollouts", "listRunRollouts", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
+  "createRun", "createInlineRun", "createMediaRun", "sendMessage", "stopRun", "cancelRun",
+  "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "listRollouts", "listRunRollouts", "getRunUsage", "getLiveRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "listMcpServerNames", "listMcpServers", "getMcpServer", "getMcpServerComposioId", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer",
   "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "createTrigger", "updateTrigger", "deleteTrigger", "fireTrigger",

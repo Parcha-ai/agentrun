@@ -208,7 +208,7 @@ node packages/serve/dist/cli.js
 
 Its log says `event=boxes available=docker`, and its banner's last line reads `Boxes: docker (on by default; set
 AGENTRUN_BOXES to change). docker boxes reach only pypi.org, files.pythonhosted.org, registry.npmjs.org, registry.yarnpkg.com,
-github.com, and codeload.github.com.` on Linux; elsewhere it says why the box has no
+github.com, codeload.github.com, and api.github.com.` on Linux; elsewhere it says why the box has no
 network ([Sandbox](#sandbox)). The first sandbox run builds [the box's image](#the-boxs-image) (python 3.12, git, curl, node, npm and rg,
 about 300 MB, a minute or two, the build alone on the network), with a row on its timeline saying so; a later run finds
 it built. In a second shell, export the two `AGENTRUN_` lines it printed (a later start prints
@@ -301,10 +301,18 @@ was answered 500, `level=warn` when one was retried later, degraded or dropped s
 unreadable, an outside service unavailable or refusing, messages dropped) or a request was answered 502, 503 or 504. A
 run or request that fails for its own reasons (a run's error, a 4xx or 501, a refused credential) says no level and
 stays INFO, as does a race the next read repairs. The runner's gauge
-line (`runner_gauge`, once a minute) is not sent, and `AGENTRUN_LOG=quiet` leaves the request lines out of the records
-as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line
+line (`runner_gauge`) is a record at INFO, one a minute per runner, and `AGENTRUN_LOG=quiet` leaves the request lines out
+of the records as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line
 on stdout stays as written. Records are sent in the background, so no line waits on the collector; a server or runner
 that stops waits at most 2 s to send what is left, and a process that exits at once (a fatal error) loses what it held.
+A runner's close also waits up to 1.5 s for its stdout and stderr when they are pipes or terminals; bytes their reader
+has not taken by then, or held when the reader went away, are said in one record at WARN (`agentrun-serve runner: up to
+<n> bytes of stderr unwritten at the close are let go: ...`, or `about <n> bytes ... are lost: its reader went away ...`). With logs
+off (or when no collector took its record within the bound: not sent in time, dropped by a full queue, or refused) that note is written once to the other stream instead, when that
+stream is a file with nothing still being written, a pipe or a socket. When both hold bytes, the other is a terminal (a
+write to a paused one waits) or a file with a write that has not returned, it is said nowhere: there is no channel left,
+and the exit code is the same either way. A file's note is waited for at least 100 ms, past the bound if a record that
+was not sent took the rest of it. The template eval's runner never writes it to stdout, which is the eval's report.
 The first log line says that logs are on and where they go (`[otel] logs are on: records export to
 https://collector.example:4318`, the origin alone). A collector that is down costs the dropped records and the same
 lines as a trace export's (`[otel] a log export to ... failed at ...; its records were dropped: ...`, then at most one a
@@ -337,6 +345,7 @@ own) and an `execute_tool {tool}` span per tool call. Every span says which agen
 | --- | --- |
 | `gen_ai.agent.name` | The agent's name as you gave it (`billing-helper`). An agent with no name has none, never the harness in its place, and its span is `invoke_agent` alone. |
 | `gen_ai.agent.id` | The agent's id, the one its API routes take. |
+| `agentrun.caller` | Who the run was started for, as its launch keeps it ([Workspaces](#workspaces)): `token:<id>` for a server token, `token:<id>/<name>` for the person a backend names in `AgentRun-Caller` on one (`token:default/user:1234`), `key:<id>` for a key made in the console, `trigger:<id>` for a trigger's run. Ids alone, never a credential; it goes through the runner's redactor all the same. A run with no caller (one started before callers were kept, or by the server itself) has none. The conventions have no attribute for it. |
 | `agentrun.harness` | The harness that ran it (`pi`, `claude-agent`, `codex`); `workflow` for a workflow's run; a backend SDK run's runtime (`claude-agent-sdk`, `codex-sdk`, `eve`, `external`, `claude-code-cli`, `codex-cli`) and a native job's (`claude-code`, `codex`), as the stats file them. The conventions have no attribute for it. |
 | `gen_ai.conversation.id`, `agentrun.run.id`, `session.id` | The run's id. |
 | `gen_ai.operation.name` | `invoke_agent`, `chat` or `execute_tool`. |
@@ -473,7 +482,7 @@ job carry no content yet: their spans are as they are with capture off.
 | `invoke_agent` | `gen_ai.system_instructions` | The session's system prompt, a text part per piece. |
 | `invoke_agent` | `gen_ai.input.messages` | Each message the run's model was given in the claim (its input, a follow-up, a steer), role `user`, once its session placed it: one placed again under the same request id is one message. |
 | `invoke_agent` | `gen_ai.output.messages` | Each message of the model's text in the claim, role `assistant`. |
-| `execute_tool` | `gen_ai.tool.call.arguments` | The call's arguments, as JSON. A call the harness refused has none. |
+| `execute_tool` | `gen_ai.tool.call.arguments` | The call's arguments, as JSON, with the text each fill, type, press or select action types into a page replaced by `[typed text, N chars]` (the action and its selector stay), a script that types into a page or sets a value (in any tool's arguments) by `[script with typed text, N chars]`, and arguments that never became whole JSON by `[unparsed arguments, N chars]`. A call the harness refused has none. |
 | `execute_tool` | `gen_ai.tool.call.result` | Its result, for a call that succeeded: the conventions keep none for a failed one. |
 
 A `chat` span holds none: a request's body is its harness's wire, which the runner passes on unread. Each value is the
@@ -849,6 +858,33 @@ entry (`max_concurrent_runs`, beside `run_memory_mib`).
 A data directory serves one AgentRun Server at a time: a second server on the same data root is refused at start
 (`server.lock`).
 
+### Handing over during a rolling deploy (Postgres)
+
+A Postgres store is served by one server at a time (its owner lock). By default a new server started beside the old one
+waits for the lock and answers 503 `warming` meanwhile, and the old one closes every connection when it stops, so
+callers see errors between the two. With `AGENTRUN_HANDOFF=1` on every server of the store, a platform that starts the
+new instance first and stops the old one once the new one reads ready (a rolling deploy: one extra instance, none
+unavailable) hands over with no failed request:
+
+1. The new server loads and waits for the lock as a standby. `GET /v2/health` answers 200 `{"status": "standby"}`, and
+   every other request it gets is held, unanswered, for up to `AGENTRUN_HANDOFF_HOLD` (default `15s`), then answered 503
+   `unavailable` with `Retry-After: 1`. With `AGENTRUN_MIGRATE=off` it first checks that its schema is migrated and
+   within the runner floor, and exits otherwise, so the old server keeps the store.
+2. The old server, sent SIGTERM, answers health 503 `{"status": "draining"}` and keeps serving for
+   `AGENTRUN_HANDOFF_LINGER` (default `2s`), each answer closing its connection, so callers reconnect to the new server.
+   Once a standby waits (or `AGENTRUN_HANDOFF_STANDBY_WAIT`, default `10s`, later) it stops accepting connections,
+   answers a further request on an open connection 503 with `Retry-After: 1` without starting it, ends its event
+   streams, waits up to `AGENTRUN_HANDOFF_DRAIN` (default `10s`) for the requests it accepted, and stops.
+3. The new server takes the lock as it is let go, finishes its start, and answers the held requests in the order they
+   came, before any new one: four at a time, or `AGENTRUN_SHED_CALLER_READS` when lower, each read keeping its place
+   until its answer ends (an event stream, a long poll, a write or an upgrade lets the next one go at once).
+
+A standby that still finds the old server holding the lock `AGENTRUN_HANDOFF_TAKEOVER` (default `30s`, longer than a
+whole drain) after it said it drains ends the old server's lock session and takes over; the old server's store then
+refuses every call and its process exits. Set the platform's grace period above that. `GET /v2/live` answers 200
+throughout. The switch is refused on SQLite. What is checked only once the new server holds the store (a seal key that
+is not the store's, a migration `AGENTRUN_MIGRATE=auto` applies) can still fail after the old server has gone.
+
 A runs list reads each run's listing from the run's row. The server rebuilds a working run's listing at most once per
 `AGENTRUN_LISTING_MIN_MS` (default 2000 ms), and each pass of that rebuild stops once its builds took
 `AGENTRUN_LISTER_PASS_MS` (default 50 ms), so it never takes the server's CPU by itself, however many runs work at once.
@@ -876,9 +912,11 @@ It names no run, agent or address. Each runner also prints metric lines in the s
 metric counts: `runner_claimed` (`took_over=1` when it took over a run whose lease ran out), `runner_hand_back` with its
 `cause` (`drain`, `interrupted`, `end_retry`, `give_back`, or `claim_lost` with its `why`, and `late_ms` when its renew
 deadline passed: how late that deadline fired), `runner_claim_revived` (`late_ms`) when a deadline that fired late because
-the runner's process was held was followed by one renew that kept the claim, `runner_drained` once per close that held a
+the runner's process was held was followed by one renew that kept the claim, `runner_renew_keeper` (`state=kept`,
+with `claims`, `renewed`, `fenced`, `busy` and `held_ms`) each time the renew keeper renewed the claims while the
+runner's event loop was held (Postgres; `state=ready` at its start, `state=error` when it failed), `runner_drained` once per close that held a
 run (`ms`, `held`, `left`), and `runner_gauge` every minute (`active`, `slots`, `rss_mib`, and `loop_delay_ms`, the
-longest its event loop was held that minute).
+longest its event loop was held that minute), a log record too where logs are sent.
 
 Each run's way from its create to its first model answer is said step by step, one line per awaited step as it ends:
 `event=step run=<run id> step=<dotted name> ms=<its length>`, so the step began `ms` before `at` (a point is `ms=0`). The
@@ -941,6 +979,10 @@ loop is held for 500 ms a worker thread profiles the server's thread for 10 s, a
 gives the three busiest functions with their callers. It opens no port, and holds function names and line numbers, never a
 value. One long native call is over before the profiler starts, so only another within the 10 s is seen.
 `AGENTRUN_STALL_PROFILE=0` turns it off. A `server_stall_profile_off` line says the profiler itself failed; the server goes on.
+A runner says the same in `runner_stall_profile`, with the steps its runs had open before the hold. When the hold is
+still going after the profile, the worker thread writes the line itself, marked `still_held=1` with `held_ms` so far. A
+supervisor that kills a runner over a stale heartbeat still gets the line. A hold in one native call, which the profiler
+can't sample, is written as `profile=unanswered`. That's one line per hold, at most 2 KiB.
 
 A server that falls behind refuses reads before it starts them, so a run's start, message, stop and cancel, and the
 health, liveness and capabilities checks, still answer while clients poll more than it can serve. Only a read (a GET or
@@ -967,6 +1009,17 @@ loop's lag still refuses them before they start. `AGENTRUN_SHED=0` turns sheddin
 reads as its default; each is read at start. The `server_gauge` line, every minute, says `reads_in_flight` and how many
 reads were refused that minute for each reason (`shed_loop_behind`, `shed_server_busy`, `shed_caller_busy`), beside the
 loop's `loop_p99_ms`.
+
+Each refused read is also logged, as a `read_shed` warn line naming whose lane it was: `reason`, the lane's source
+(`lane`), `lane_id`, the lane's bound and reads in flight (`lane_cap`, `lane_in_flight`) and the server's
+(`reads_in_flight`, `reads_cap`). `lane` is `workspace`, `person` or `key` for a caller's lane
+(`AGENTRUN_SHED_CALLER_READS` each); `host` for the host lane, the reads a server token sends for no one, with no
+`AgentRun-Workspace` or `AgentRun-Caller` (`AGENTRUN_SHED_HOST_READS`); `session` for the console's session (its own lane,
+`AGENTRUN_SHED_HOST_READS` too); or `sweep`. So a `caller_busy` refusal says whether a caller's lane or the host lane filled.
+`lane_id` is 8 hex of an HMAC of the lane under a salt drawn at each start: one lane's lines share it, no line names a
+workspace, person, key or token, and after a restart the same lane has another. A lane gets at most one line every 5 s,
+and the server at most 50 lines in those 5 s whatever the lanes; `refused` counts a lane's refusals since its last line,
+this one included, and a `read_shed_suppressed` line says how many lines a window held back.
 
 Every read of a run (a request, the run lister, a webhook's follower) serves its words with held values cut out, and
 the server keeps what it cut so each text is cut once, not on every read. `AGENTRUN_CUT_CACHE_MB` (default 128, read at
@@ -1015,6 +1068,42 @@ heartbeat: it exits 0 when both hold, 1 when either does not, and 2 when no name
 environment alone, and `--check --heartbeat` the heartbeat alone ([deploy/README.md](../../deploy/README.md#the-runners-environment-runner---check)). Name a runner you start yourself with
 `agentrun-serve runner --data DIR --name N`.
 
+## Host references on runs
+
+A host can attach an opaque reference to one run, including an inline or media run. For example,
+
+```json
+{ "host_scope": { "source": "example", "kind": "session", "id": "session-42", "version": "01" } }
+```
+
+Send it alongside the usual start fields with a server token and no `AgentRun-Caller`. Use names like the
+inline agent's external source and kind. The id is 1–255 characters and the version is text of 1–128 characters.
+Keep credentials out of the reference. Retries use the same reference. A follow-up, a resume and a runner
+change keep it automatically. Runs sharing one agent can have different references.
+
+Three independent startup settings default to off. Setting any one to `1` allows the server to store references.
+When all are off, a start that supplies `host_scope` returns 422. A delegated caller supplying it gets 403.
+
+| Setting | Field under `GET /v2/capabilities` → `features` |
+| --- | --- |
+| `AGENTRUN_TOOL_ADMISSION_V1` | `tool_admission_v1` |
+| `AGENTRUN_LIVE_USAGE_V1` | `live_usage_v1` |
+| `AGENTRUN_TURN_BUDGET_V1` | `turn_budget_v1` |
+
+Clients should send a reference only when each feature they need is `true`. An absent feature is off.
+This version stores the reference and leaves all three features absent even with the settings enabled.
+
+### Reading an ended run with an unmeasured fal call
+
+For a host using `turn_budget_v1`, an ended run remains readable if fal ran on the model key and its cost
+is still unknown. The host's `GET /v2/runs/{run_id}` returns `turn_budget_unavailable` with
+`reason: "fal_cost_unknown"`, `turn_id` and `usage_sequence`. It omits `turn_budget`. The missing amount
+does not grant any room to spend.
+
+A follow-up returns HTTP 409 (`not_continuable`, `details.reason` of `fal_cost_unknown`). Start a new run
+if work must continue. If a receipt later confirms the cost, read the run again. The usual budget and
+follow-up checks apply once usage is complete.
+
 ## Start-time switches
 
 Some of what the server reaches is set only by its operator, in its environment when it starts. No route and no console
@@ -1049,12 +1138,12 @@ runner, and restart them to change it.
 A sandbox agent's `bash` runs in a box, a machine apart from this server. Docker is the default box and the only one offered
 with no setup: a Docker container made for each run, which binds the run's `work/` and nothing else. Every other provider
 whose sandbox can hold the run's folder is a box too: `daytona`, `modal`, `e2b`, `agent37`, `morph`, `cloudflare`, `fly`,
-`render`, `boxd`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime`, `freestyle` and `archil`. Such a box runs on a sandbox computer from that provider, offered once `AGENTRUN_BOXES` lists it
+`render`, `boxd`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime`, `freestyle`, `archil` and `tensorlake`. Such a box runs on a sandbox computer from that provider, offered once `AGENTRUN_BOXES` lists it
 and the keys its computer provider needs are set (the environment, or Settings → Computers): `AGENTRUN_BOXES=docker,e2b`
-with `E2B_API_KEY` set offers both. Archil's box takes no key of its own: listed there, it runs on the Archil key and
-region a server with Archil on (Mode 2) already holds, in an AWS region only (Archil's GCP region has no sandboxes),
-mounts the run's folder from the agent's Archil disk, and is paused while the run waits for a person, then resumed with
-its processes as they were. A box is a provider that serves a sandbox, takes the run's folder (a bind, an Archil
+with `E2B_API_KEY` set offers both. In Mode 2 the runner starts an Archil box in the region of the disk it mounts,
+using that region's account. Only AWS disks support an Archil box. The box mounts the run's folder with a temporary
+credential. It pauses while the run waits for a person and resumes with its processes as they were.
+A box is a provider that serves a sandbox, takes the run's folder (a bind, an Archil
 mount or a synced folder), starts with no image named and keeps to the allow-list or has no network; Orgo (desktops), the
 phone, the hosted browsers and smol cloud (whose disk sits where the folder would) are not. No box holds a key. A Docker
 box on Linux reaches the package registries and GitHub through a proxy, and nothing else; so does a vendor's box, through
@@ -1179,9 +1268,9 @@ vendor's key never enters the box), and the agent's own tools in the box see wha
   refused: the tool call fails, and no container is made. The data directory is resolved to its real path once, at start.
 - It has no network of Docker's (`--network none`). On Linux, with a Docker daemon of this machine's own, it reaches a
   list of hosts alone, on ports 80 and 443, through the run's egress proxy. The list, by default: `pypi.org`,
-  `files.pythonhosted.org`, `registry.npmjs.org`, `registry.yarnpkg.com`, `github.com` and `codeload.github.com`.
+  `files.pythonhosted.org`, `registry.npmjs.org`, `registry.yarnpkg.com`, `github.com`, `codeload.github.com` and `api.github.com`.
   `AGENTRUN_BOX_ALLOW` replaces it with a comma list of host names, such as
-  `pypi.org,files.pythonhosted.org,registry.npmjs.org,registry.yarnpkg.com,github.com,codeload.github.com,deb.debian.org`
+  `pypi.org,files.pythonhosted.org,registry.npmjs.org,registry.yarnpkg.com,github.com,codeload.github.com,api.github.com,deb.debian.org`
   to add one (`*.example.com` names the hosts below `example.com`); `AGENTRUN_BOX_ALLOW=none` is the box offline, as it
   was: no proxy, no network at all ([start-time switches](#start-time-switches)). `*`, an address or a CIDR refuses the start.
   - How: the run's process starts the proxy with the list on a Unix socket in a directory of its own under
@@ -1358,19 +1447,31 @@ bridge and its MCP server on the server's loopback (each behind a key of its own
 the environment its driver names and none of the server's, and can signal its own processes alone. Its commands run in
 the run's sandbox, never in the jail.
 
-That last rule needs the kernel's help: either the CLI runs as a uid of its own (the image's run helper), or Linux 6.12's
-Landlock signal scope (Landlock ABI 6) confines it. Before each pane the server asks the jail which holds. Where one
-does, the CLI runs in the jail. Where neither does (an older kernel, no uid of the pane's own, or no jail installed),
-the CLI runs without it, as the server's own user (a server running as root, or root's group, too). The server's log then says
-`pane_isolation: none` with the jail's words, and `pane_isolation: A` or `B` where the jail holds. Any other failure of
-the jail fails the pane. What holds without the jail: the CLI's environment is still only the names its driver gives
-it, with none of the server's keys in it, its stdio is three pipes, and every method a client sends is screened before
-the CLI sees it. Its file reads are not confined then. As the server's user, the CLI can read the server's keys (the
-server's files, and the server process's environment under /proc unless the network-only jail below holds it), so on
-such a host a pane is for a server whose users all trust each other.
+On runners with `run_isolation: "uid"`, each Codex, Claude Code or agy pane reserves one runner account. The
+version check and CLI run under that account. Codex clients share an app-server. Claude Code and agy can open
+several terminals on the same account. Closing one terminal leaves the others running. Parking or stopping
+the pane returns the account after the final journal update and cleanup. Waking it restores the conversation
+in a fresh folder on the next available account. If you install `agentrun-jail` separately, update it with
+the runner. A jail that rejects terminal sessions fails the startup check before the first attach.
+Before opening a Codex, Claude Code or agy pane, the runner checks whether the jail can
+confine that CLI's files. A shared server requires a working jail, even with a reserved account.
+This also applies when the runner cannot verify who the server serves, including standalone runners.
+If the check fails, use a runner with a compatible kernel and the matching `agentrun-jail` binary.
 
-Its network is held anyway wherever the host allows: a CLI that runs without the jail, for any reason, runs in the
-network-only jail (`agentrun-jail pane --network-only`).
+The runner logs `pane_isolation: A` for a dedicated uid, `B` for Linux 6.12's Landlock signal scope
+(Landlock ABI 6), or `A+B` for both. Both tiers enforce file rules. The CLI may need a specific tier
+as described below.
+
+Only a server private to its owner can fall back when the host lacks support. The CLI then keeps
+its assigned account if any, otherwise it runs as the server's user. The runner logs
+`pane_isolation: none` with the reason. Its file reads are unconfined. The runner checks the
+server's current callers again before starting each new terminal. Other jail errors fail the pane.
+
+Where a pane has a dedicated account (tier A or A+B), the runner records its uid at startup. The jail checks the
+same uid each time it starts a CLI for that pane. If you install the runner and `agentrun-jail` separately on such a
+host, update both together. The container image already pairs them.
+
+Where supported, the owner-only fallback uses the network-only jail (`agentrun-jail pane --network-only`).
 - Its TCP sockets are held to loopback, and Landlock's TCP rule allows connects only to its own ports. So it reaches its
   model proxy, bridge and MCP server, and nothing else: no metadata service, no other host, no other server port.
 - It reads no other process's `/proc/<pid>/environ` (Landlock's process rule).
@@ -1380,22 +1481,27 @@ That needs Linux 6.7 (Landlock ABI 4) and a seccomp listener. The log line says 
 `pane_isolation: none (<why>; network: TCP to its own ports on loopback alone)`, or `network: open: <why>`. A failure
 of the network-only jail other than the host's facts fails the pane, as the jail's does.
 
-A Claude Code pane (`pane: "claude"`) is for a single-user server, or one whose users trust each other, wherever the
-jail does not hold it. Claude Code reads its own `/proc/self` at its start, and a pane is given `/proc` only with a uid
-of its own, so the jail holds Claude Code only where the host gives tier A. Under tier B alone, the server's log says
-`pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, its network is held
-by the network-only jail (above), but an `@path` in a prompt reads that file on the server.
+A Claude Code pane (`pane: "claude"`) needs its own uid (tier A or A+B) on a shared server.
+Claude Code reads `/proc/self` at startup, and the jail grants access to `/proc` only with a dedicated uid.
+On a host with tier B alone, only the owner-only fallback is available.
 
-An agy pane (`pane: "agy"`) is for a single-user server, or one whose users trust each other, on every host: agy runs
-unconfined everywhere. It starts no terminal UI without its language server, which listens on a loopback port, and the
-jail takes no listening socket, so the server's log says `pane_isolation: none` with that reason wherever the jail would
-otherwise hold, and `network: open`: the network-only jail takes no listening socket either. agy runs as the server's user. Its environment is still only its setup's names, its home and settings
-are written fresh for the pane, and its commands run in the sandbox, but its file reads are not confined: its `@` file
-picker lists the server's folders to the person at the keyboard. On a server that serves others (a public URL, an
+An agy pane (`pane: "agy"`) keeps the jail's file and signal rules when the host supports its two private loopback
+listeners. The jail supplies both sockets for the language server. agy reads `/etc/hosts` to resolve localhost and
+runs interactive `!` commands through the sandbox shell. Look for `pane_isolation: A`, `B` or `A+B` in the runner log.
+
+The listeners need a seccomp listener and a kernel with TCP-MD5 (`CONFIG_TCP_MD5SIG`). If those listeners are
+unavailable, agy requires another runner on a shared server. An owner-only server can use the fallback above.
+
+On a server that serves others (a public URL, an
 address that is not loopback, more than one caller), agy is off with OpenCode, Goose and Cursor unless
 `AGENTRUN_SERVE_HARNESSES` names it; a list, once set, is the whole offer, so it names every harness the server offers.
 The start's `harness_offers` log line names the harnesses off for serving others and that setting, which the API's
 `harness_not_allowed` refusal never names.
+
+Cursor is for a server its owner alone uses. Cursor's CLI takes the key itself, not a short-lived stand-in, so every run
+of Cursor holds the owner's `CURSOR_API_KEY`, and anyone who can start or message a run could have it read. Name `cursor`
+in `AGENTRUN_SERVE_HARNESSES` on a server that serves others only when everyone who reaches it may hold that key. Make a
+separate key for the server, so it can be revoked in Cursor without touching the owner's other uses.
 
 The network rule leaves one reach even inside the jail: the CLI can connect to any address on its allowed ports, and to
 nothing below 1024. A cloud's metadata service on port 80 is out of reach, but a service of the host's own on one of
@@ -1521,7 +1627,7 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | Kind | What the agent gets | Providers |
 |---|---|---|
 | `none` | The run's folder alone: no computer, and no provider (`{"kind": "none"}`) | |
-| `sandbox` | A Linux shell, with files and processes | `docker`, `daytona`, `modal`, `e2b`, `boxd`, `smolcloud`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime` (on a server with a public https address, which its machines dial), `freestyle` (from the box snapshot it builds in the account), `cloudflare` (through a relay Worker you deploy), `archil` (with Archil on, in an AWS region) |
+| `sandbox` | A Linux shell, with files and processes | `docker`, `daytona`, `modal`, `e2b`, `boxd`, `smolcloud`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime` (on a server with a public https address, which its machines dial), `freestyle` (from the box snapshot it builds in the account), `tensorlake`, `cloudflare` (through a relay Worker you deploy), `archil` (with Archil on, in an AWS region) |
 | `desktop` | The computer's tools (`computer_observe`, `computer_act`, `computer_screenshot`), the computer as `codemode`'s `computer`, and a shell where its provider mounts the run's folder | `docker` (with an image that has an X server), `e2b`, `orgo`, `boxd`, `groundbox`, or [a paired computer](#a-persons-own-computer) by its id |
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
@@ -1608,7 +1714,7 @@ key each restart, the old one left on the workspace), `MORPH_API_KEY`, `ORGO_API
 `packages/computer/relays/cloudflare`), `FLY_API_TOKEN` and `FLY_APP`, `RENDER_API_KEY` and `RENDER_WORKSPACE_ID`, `VERCEL_TOKEN` with `VERCEL_TEAM_ID`
 and `VERCEL_PROJECT_ID`, `SPRITES_TOKEN`, `INSTABOX_API_KEY`, `NORTHFLANK_API_TOKEN` with
 `NORTHFLANK_COMPUTER_PROJECT_ID` (and `NORTHFLANK_COMPUTER_TEAM_ID` for an organisation token), `MARITIME_API_KEY`,
-`FREESTYLE_API_KEY` and `ARCHIL_API_KEY` (unset, the Archil account key saved with `PUT /v2/workspace/archil`); Docker
+`FREESTYLE_API_KEY`, `TENSORLAKE_API_KEY` and `ARCHIL_API_KEY` (unset, the Archil account key saved with `PUT /v2/workspace/archil`); Docker
 takes none.
 `GET /v2/computers/running` lists every run still going (queued, working, paused or waiting on its person) whose agent
 has a computer, newest first, each as `GET /v2/runs/{run_id}` answers it: its `computer` says the kind and provider,
@@ -1686,6 +1792,12 @@ the provider (the build is this server's: the provider's code `no_daemon` says s
 or reinstall it; a daemon whose sha256 is not this release's is code `daemon_mismatch`, said as no retry helps until
 the parts run one release, its log line with both sha256s); the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
 nothing. A desktop, a phone, a paired computer and an agent's own computer are never started again this way.
+
+**A one-phone plan.** Set `PHONE_HARNESS_SESSION_LIMIT=1` on the server if the account can run one phone at a time.
+While the server's ledger has a live or pending session, `computers_providers` skips that provider and
+`computers_start` explains that the phone is in use. Leave the setting unset for larger plans. The provider
+decides concurrent starts and sessions outside this server. Its one-session refusal gives the same explanation.
+The router shows the phone's list price even without a speed measurement. This does not change run metering.
 
 **A phone's apps.** A phone has its stock apps. To give every phone more, the operator names APK files on the machine
 that drives the phones (the server's, or its runner's) in that machine's environment, each pinned by its sha256:
@@ -1782,19 +1894,38 @@ agentrun computers release "$ID"
   other one is skipped: a key not saved, a need it does not give, no conformance pass in 14 days. Say what the computer
   needs, never a vendor: `image`, `gpu_type` with `gpu_count`, and `isolation` (container < gvisor < microvm = vm <
   machine) pick only among the providers whose declared configuration gives them. With no keys saved there are no
-  picks, and each skipped provider says the key to save.
+  picks. An owner sees the missing key. A workspace caller sees which providers are available.
 - **Size.** A sandbox or a desktop takes a size: `size` (one of a provider's sizes by name) or `cpus` and `memory_gb`
   (at least that much, with `gpu_type` too). Each pick lists its catalog (`sizes`: the `range` it sizes each computer
   in, its named `types`, its `gpus` with what comes with one GPU, or why it takes no size) and the `size` it gives. A
   range gives exactly what is asked, named sizes the smallest that holds it, and a provider that can't is skipped saying
   why. `GET /v2/computers/providers?kind=sandbox&cpus=8&memory_gb=16` lists the providers that give 8 CPUs and 16 GB.
+- **Live capacity.** Try `GET /v2/computers/providers?kind=sandbox&live=true&gpu_type=H100&gpu_count=1`
+  or `computers_providers` with `live: true`. Ordinary discovery reads no vendor capacity.
+  Eligible picks and skips include `availability` with a source, evidence, read time and rows.
+  A row with `startable: false` describes a vendor shape this adapter cannot launch. Ordered
+  starts skip it. An omitted flag means the shape is supported.
+  Only `vendor` observations with `capacity` evidence describe current supply. A declared shape,
+  catalog or quota supplies no stock information. Empty regions mean none observed, null means
+  unknown. Reads run in parallel with 2.5 seconds per vendor and 3 seconds overall. A failed or
+  expired check leaves other results intact. A successful check reserves nothing.
+- **GPU preferences.** Pass one GPU request or an ordered list to `needs.gpu` on a held start
+  (the `gpu` argument of `computers_start`). For example, `[{"type":"H100","count":8},{"type":"H100","count":1}]`
+  tries eight first. A list checks capacity again for this start, skipping failed checks and
+  shapes with no capacity. Providers without live checks stay eligible from their declarations.
+  Within each choice the usual provider ranking applies with any observed prices. Unsupported choices and
+  duplicates make no extra run. A named provider stays fixed, as does the home of a volume.
+  Retry the same list in the same order with the same key. The order and matching providers must fit
+  the saved run labels (256 characters each). Each attempted run requests just one
+  shape. A refusal includes the capacity details the providers returned. The overall start deadline
+  and the computer's lifetime cap still apply across all choices.
 - **Start.** `POST /v2/computers/held` with `{kind, needs?: {gpu, image, isolation, size, cpus, memory_gb}, provider?, prefer?, region?,
-  hold_minutes?, wait?, name?, limits?: {max_seconds}}` tries the picks in order, up to 3: a provider at capacity, or whose computer is
+  hold_minutes?, wait?, name?, limits?: {max_seconds}}` tries up to three providers per GPU choice in order. A provider at capacity, or whose computer is
   not up in 90 s, has its run let go and the next is tried, and `tried` says what came of each. A let-go run whose end
   is not seen stops the start there (409 `computer_cleanup_unconfirmed`, with its id to `DELETE`). No provider left is
   409 `computer_unavailable`, with what it skipped or tried, and so is a start whose computer is not up 375 s after it
   began: no other provider is tried after that. The answer is 201 once the computer is up: its `id`, the
-  provider, `until` (when it is let go if no call comes), its image and GPUs as its run reads them, and why it was
+  provider, `until` (when it is let go if no call comes), its starting image (including a provider default), its GPUs, and why it was
   picked. With `wait: false` it is 202 at once, and each `GET /v2/computers/held/{id}` moves the start on, 202 while
   it starts and 200 once it is up. An `Idempotency-Key` makes a retry answer the same computer and start none, two
   sent at once too; a retry that asks another computer is 409 `idempotency_mismatch`, and once that computer is let go
@@ -1804,14 +1935,18 @@ agentrun computers release "$ID"
 - **Use.** `POST /v2/computers/held/{id}/call` sends one [computer protocol](../../spec/computer) call, answered as
   `POST /v2/runs/{id}/computer/call` answers it; each call holds the computer for its minutes again.
   `GET /v2/computers/held` lists the ones still held and the ones let go in the last day (`state: "ended"`, with
-  `ended_by`: `release`, `cancel` for a `POST /v2/runs/{id}/cancel` of its run, `cap`, `idle` or `lost`), so a client
+  `ended_by`: `release`, `cancel` for a `POST /v2/runs/{id}/cancel` of its run, `expired`, `idle` or `lost`), so a client
   that lost its ids finds what ran; `?name=` lists one name's.
 - **Name and bound it.** `name` (64 characters at most) labels the computer on every answer and in the list.
-  `limits.max_seconds` is its whole lifetime from its start: then it is let go whatever runs on it, each command still
-  running killed and its end kept (`ended_by: "cap"`), and a call or `/exec` past it is 409 `computer_not_live`. No
-  computer is made past it, and a start not up by then is let go and refused (409 `computer_unavailable`, its details
-  `ended_by: "cap"`), so a slow start bills no longer than the cap. It bounds time, and so what a GPU computer costs;
-  no money cap applies to a held computer. Every answer, `GET` and the
+  The server sets a maximum lifetime of 24 hours by default. Operators can set `AGENTRUN_HELD_MAX_SECONDS` to a
+  whole number from 1 to 604800 before starting the server. A caller can shorten the lifetime with
+  `limits.max_seconds` (`max_seconds` on `computers_start`). A longer request returns 422.
+  The start, read and list answers show the effective `limits.max_seconds` and the fixed deadline `expires_at`.
+  Time starts with the first attempt. Retries, calls and running processes never move that deadline.
+  The idle deadline `until` can come sooner. At expiry the runner releases the computer (`ended_by: "expired"`),
+  kills running commands and keeps their ends (`ended_by: "cap"`). A late call or `/exec` returns 409
+  `computer_not_live`. A start still pending at expiry returns 409 `computer_unavailable` with
+  `ended_by: "expired"` in its details. No money cap applies to a held computer. Every answer, `GET` and the
   list say its `age_s` and `gpu_seconds` (seconds from its provider's create to its delete, or to now while held,
   times its GPUs): live while it is held, final once it is gone.
 - **Run long.** `POST /v2/computers/held/{id}/exec` with `{argv, cwd?, env?}` starts a command in the background
@@ -1840,8 +1975,9 @@ agentrun computers release "$ID"
   volumes. At the provider each is named `ar-<owner tag>-<name>`, the tag a hash of the owner (never a workspace's name),
   the name whole: so a name is 47 characters at most (a longer one is 422 `input_invalid`), and no two share a volume.
 - **Let go.** `DELETE /v2/computers/held/{id}` lets it go and answers once its run ended (`run_status: "cancelled"`).
-  Before it does, it reads each command `/exec` started and keeps its end (killing one still running), listed under
-  `processes` (`ended_by`: `itself` or `release`); `GET /v2/computers/held/{id}/exec/{process_id}` reads that end for a
+  It keeps the end of each command started through `/exec` or `process.start`, killing any still running.
+  Each entry in `processes` includes `argv`, `started_at` in milliseconds since the epoch and the exit details
+  (`ended_by` is `itself` or `release`). `GET /v2/computers/held/{id}/exec/{process_id}` reads that end for a
   day after the computer is gone. An `/exec` that starts as the release begins is refused (409 `computer_not_live`) and
   its process killed, so every command an `/exec` answered is one the release read, across servers sharing a store.
   The id of a start still coming up (the one a 202 answered) lets the whole start go: the provider's run it is on now
@@ -1862,6 +1998,30 @@ and out through its calls alone, and `GET /v2/runs/{id}/files` lists none. So an
 (and daemon) are ready here serves one: a Modal, Daytona or E2B sandbox, GPUs too, on a server whose run folders are on
 its own disk, and on one with Archil without an Archil mount. An agent's run, `POST /v2/runs` with `hold: true`
 included, keeps the folder rule, which Settings → Computers' `ready` describes.
+
+#### Operator accounts for workspace computers
+
+The operator sets `AGENTRUN_WORKSPACE_HELD_PROVIDERS` on the API server. The list is read once at startup.
+With the setting absent or empty, workspace requests have no cloud providers. For example, replace the placeholders
+in `sandbox:provider-a,provider-b;desktop:provider-b` with registered provider IDs. Use one group per kind with no
+spaces. Unknown providers, local machines, unsupported kinds and duplicate entries prevent startup. Enabling
+a provider for one kind grants no access to another kind. Unscoped requests keep their usual choices.
+
+Supply the operator's credentials on the server and runner. Workspace callers cannot save or test their own keys.
+Check `GET /v2/computers/providers` for the current offers and the effects of size, image, GPU and isolation requests.
+A provider named explicitly on a start goes through the same workspace readiness check. Each account needs a
+dedicated project where applicable, and its templates and snapshots must match the advertised resources.
+
+For a region-specific account without disk mode, set `AGENTRUN_COMPUTER_ARCHIL_REGION` on the server and runner to
+the account key's region, for example `aws-us-east-1`. A configured disk region takes precedence. A region without
+serverless exec offers no sandbox.
+
+The stored run owns the computer. Each workspace's requests see only its own holds, calls, port opens and named
+volumes. The runner attaches the workspace's opaque tag as `agentrun.workspace` alongside the run, server, start
+and epoch labels at the provider boundary. Some providers retain only a hash or a subset of labels. Authorization
+always comes from the run row. A named volume also has that owner's tag in its provider name.
+The `region` query is a routing preference. Verify placement and usage units with each operator account before
+offering a placement guarantee or enabling paid access.
 
 #### A person's own computer
 
@@ -1952,8 +2112,82 @@ passes the binding's conformance cases (below) needs no change here.
   Unset, the saved settings, if any, hold again. A runner started on its own (`agentrun-serve runner`) reads them from its
   own environment, as it reads `ARCHIL_API_KEY`, so give it the same values.
 
+**Additional Archil accounts.** The settings above select the default account. To give the server and its runners
+another account, set `ARCHIL_API_KEY_<REGION>` on each of them. Use a region listed by `GET /v2/workspace/archil`,
+in uppercase with dashes changed to underscores. For example, a server with `AGENTRUN_ARCHIL_REGION=gcp-us-central1`
+uses `ARCHIL_API_KEY` there and `ARCHIL_API_KEY_AWS_US_EAST_1` in `aws-us-east-1`. Each additional account uses its
+region's control plane and S3 endpoint and the server's pinned exec image. Additional accounts require their own
+environment keys. A missing regional key stops the operation. The default key is used only in the default region.
+Additional keys alone keep Mode 1 folders local. With placement or a regional key configured, parked boxes
+and pending mount revocations record their region. In both modes, the janitor checks every configured
+account that supports boxes, including a previous stand-alone region where a runner stopped before
+parking its box. With neither setting, these records and their keys keep the single-account format.
+The workspace Archil settings API still manages the default account.
+
+**Disk placement.** Set `AGENTRUN_ARCHIL_PLACEMENT` on the server and its runners to choose a region for new disks.
+For example, `workspace=aws-us-east-1` puts new workspace disks in that region. New agent disks use the default
+region unless you add an `agent=` rule, as in `workspace=aws-us-east-1,agent=aws-us-west-2`.
+Each kind may appear once. Unknown kinds or regions and malformed rules stop startup. The parser also accepts
+`user` and `team` for future use. Serve currently creates only workspace and agent disks under these rules.
+
+Placement is off by default. With neither a rule nor a regional key, new disk rows and run pins keep their
+original format, the janitor skips unused disk cleanup, and deleting a run that names a disk also removes
+its agent's legacy learning files there. With a rule or a regional key, deleting a run on a workspace disk
+removes only that run's folder. Use the same configuration on all servers and runners sharing a store.
+
+Removing a rule changes where new disks are created. Serve still uses the recorded region of each existing
+disk. Keep its regional key available for access and for the janitor to finish outstanding disk deletions.
+
+With placement enabled, the first creation records the disk's region and scope. A retry uses that region even if the rule changes.
+Existing disks stay in place. Older records without a region use the default region, with no migration.
+With a placement rule configured, `GET /v2/workspace/disk` and `POST /v2/workspace/disk` return that
+region in `workspace_disk.region`. Without a placement rule, the field is absent.
+If two accounts race to create the first disk, the losing caller removes its disk only when the IDs differ.
+This includes a disk found by name on retry after an interrupted creation.
+If the IDs match but the regions disagree, Serve reports a conflict and keeps the disk. If Archil doesn't
+confirm removal, Serve records the disk's scope at `archil.unused-disk.<region>.<disk-id>`. The janitor retries
+in that region only while the scope names a different disk. It clears the record when Archil confirms the disk
+is gone or the scope now names that disk. A workspace launch binding or a run that named the disk
+(even a purged run) cancels both immediate cleanup and janitor retries.
+If the owner row is missing, the janitor warns once per record and leaves the disk in place. When the
+cleanup record is seven days old and the owner row is missing, the janitor logs that it dropped the record.
+If the owner row names the disk when deletion finishes, Serve logs `archil_published_disk_deleted` at
+error level with the disk ID and region. If Serve cannot read the row after deletion it logs
+`archil_disk_delete_check_failed` with the same fields.
+Keep the key for each region with disks in use. Uploads always use the default account and files copied into a run
+use the destination disk's account. A caller-supplied disk id that Serve does not manage uses the default account.
+
+Placement leaves Mode 1 panes unchanged. In Mode 2 with a `workspace` placement rule, call
+`POST /v2/workspace/disk` and wait for `workspace_disk.pending` to be
+`false` before starting a pane. A missing or pending workspace disk blocks the pane at launch and again at claim.
+Without that rule, a pane can still use its agent's disk if the workspace has no ready disk.
+With placement and panes enabled, `GET /v2/agents/{agent_id}` checks whether the agent's Archil
+sandbox can run in the workspace disk's region when it cannot run on the agent's disk. It uses the
+recorded region even while the disk is pending, or the placement rule before the disk exists.
+If the sandbox can run there, `run_blockers` omits that computer refusal. The `warnings` returned
+when creating or editing an agent or applying a template use the same check. A pane still needs the
+required disk to be ready. A run without a pane or an explicit disk still checks the agent's disk.
+When a placement rule or regional key is set, Serve records the region checked for the pane's computer
+at launch, even if its agent has no disk or only an older disk ID. If the workspace disk becomes ready
+later, the runner can use it in that region even if the default has since changed. For a different region
+or an older launch with no recorded region, start a new pane so Serve can check the computer there.
+An expired claim cannot change the run's disk pin.
+
+The disk's region determines where the runner reads files, mints the mount credential and runs Archil commands.
+An AWS workspace disk supports an Archil box and the pane's repository mirror even when the server defaults to
+GCP. A GCP disk has neither serverless exec nor an Archil box, even when the server defaults to AWS.
+
+Keep the regional key available until all boxes and mount credentials there have been cleaned up. A parked
+computer records its region. The janitor can end it and revoke its mount even after its disk record is removed.
+If a run resumes in a different region, it starts a fresh box and releases the old one in the original account.
+If the old box is still parked when the run ends, Serve checks both accounts. For a stand-alone box or a disk
+without a recorded region, Serve checks the current default as well as the old box's region. It can remove
+the new box even when the old account's key is missing.
+Keep the original region's key in its regional environment variable when changing the default or stand-alone
+box region. If that key is missing, cleanup stays pending for a later sweep. A credential also expires at its own TTL.
+
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
-it, never when the agent is made, in the account key's region, named `agentrun-<server id>-i-<agent id>` (an id with
+it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with
 characters Archil doesn't take, or past 46 of them, is `h-` with its first 21 safe characters and 24 hex digits of its
 SHA-256, so no agent's disk name is another's); making it is
 idempotent by that name, and `GET /v2/agents/{agent_id}/archil` says which disk it is. A run's mount credential is minted
@@ -2110,6 +2344,29 @@ refuses private, link-local and metadata addresses. A phone and a hosted browser
 whatever the list says. Under
 `AGENTRUN_BOX_ALLOW=none`, each of these is refused at the run's start, in words that name the setting.
 
+**One run's open egress.** A run started with `egress: "open"` reaches the public internet in place of the list, where
+its computer's provider makes an open network through its egress proxy; a provider that makes none keeps the list, and
+`AGENTRUN_BOX_ALLOW=none` still means no network. Only a server token sends it: the host decides which runs get it, and any other
+credential is refused 403 (`details.reason: "server_token_only"`). The proxy still refuses private, CGNAT, link-local and
+metadata addresses and the machine's own, and refuses mail's ports 25, 465, 587 and 2525 under any network. An open
+computer's proxy allows 100,000 connections over its life, where a list's allows 20,000. A trigger's run is open only when the
+launch hook's host sends the field on the firing's start. A pane start that asks for open joins only a live pane whose
+launch recorded open (409 otherwise), and a pane that is open is joined, attached to (`/v2/runs/{id}/attach/{cli}`, every
+CLI) and replayed under an idempotency key (a replay-only read too) by a server token alone: a console key or session gets 409, and nothing is
+made or joined. So is every route that drives such a run: a follow-up message, a resume, start or raise, a take-over
+or viewer (and the live view's socket), and a call into its computer. Answering its approvals, reading, stopping and
+releasing it are not. An approval's answer with a note on such a run is refused 409 (`not_continuable`, reason `open_egress`) and
+nothing is written: notes aren't passed to its agent, so answer again without one, and a deny then reaches the model as
+the default refusal. While its launch can't be read, an answer with a note is a retryable 503, nothing written. A grade with a label
+(whose feedback round would reopen the run for a turn on it) is the server token's alone on such a run: any other
+caller gets 409 (`not_continuable`, reason `open_egress`) and nothing is written, or a retryable 503 while the launch
+can't be read; a grade without one goes through. A learning replay of such a run that the server starts (a claim's check) carries its egress, on its own
+run's list; one the owner asks for runs on that list without it. A replay reserved before this version runs without open egress. A pane with open egress is told the workspace disk's `desk/AGENTS.md` and agent `AGENTS.md` as its start read them at every later claim (a wake, a move), so a file written there after its start doesn't reach it. Its first claim keeps them whole or not at all: when one can't be read in time, the claim starts no CLI and a later claim reads them again, up to four claims, after which the run fails saying its instruction layers could not be read. The same goes when a key granted to the agent in 1Password can't be read in time to cut it from them, and the run then fails saying the keys could not be read. A folder with no AGENTS.md is no layer, and a pane that starts on no workspace disk keeps none, so a disk made later isn't read for it. It is told them as kept, cut of what the run carries, as a wake is. An open Codex pane reads no project doc (AGENTS.md, AGENTS.override.md or a nested or fallback one) and loads no `.codex/config.toml` from its working folder, at its start or after a wake: its folder is untrusted and `project_doc_max_bytes` is 0, as Claude Code, pi and agy panes read none there. A listed Codex pane is unchanged. A `message_run` trigger, whose firings are its own, targets no such run. A launch that does not read just now, or does not read as one, is a
+retryable 503 for such a caller, never taken for a launch without egress. A run whose computer resolves to none (and a native job or workflow run) is refused the field,
+422. `capabilities.features.egress_open` is true only where the list is not `none` and a provider set up here, with no
+run refused it, makes an open network through its proxy for a computer the list would not leave open already (a sandbox
+under any list; a desktop or Local Chrome only under a list the operator set).
+
 **Docker.** A Docker computer runs where this server's Docker answers. With `AGENTRUN_BOXES` not set at all (a plain
 `npx @parcha/agentrun`), the server probes `docker` at its start (within 5 s) and offers it when Docker answers
 (`ready`); `AGENTRUN_BOXES`,
@@ -2167,7 +2424,11 @@ model with no price set that the catalog does not list in any form; null while `
   answer's uncached input as cache writes on OpenAI's Responses API, as a LiteLLM proxy whose deployments set
   `cache_creation_input_token_cost` does while the usage it streams back reports no writes: such an answer's uncached input
   is then priced at the model's cache-write price where that is above its input price (gpt-6-sol: $2.50 against $2). Unset,
-  an answer is priced as its usage reports it. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
+  an answer is priced as its usage reports it. `AGENT_MODEL_GATEWAY_KIND=litellm` says the gateway is LiteLLM, which writes no
+  record of a stream its client stopped: a stopped request on it then counts the tokens seen of it, not the stop's
+  allowance, a stop before the first token included (its input counted by the provider through the gateway where the wire
+  can, else its byte bound). Unset, only a response's own LiteLLM call id says so, and a stop before the first token keeps
+  its bound. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
   takes the catalog's list price; one it lists only with its version's separators written the other way (a gateway's
   `gpt-6-1-terra` for the catalog's `gpt-6.1-terra`, `claude-haiku-5.5` for `claude-haiku-5-5`) takes that entry's price,
   only when every entry of that form lists one price (else none), and the id sent to the gateway stays as named; any
@@ -2215,7 +2476,7 @@ it starts:
 - What no setting of this host fixes refuses the save, `422 input_invalid` by field, and nothing is written: a tool
   this host does not bind (`definition.tools[i]`), `bash` on an agent whose place is not a sandbox (in Mode 1), a model pi-ai does
   not know when no gateway is set (`definition.model`, saying why), empty instructions (`definition.instructions`), and a workflow that needs a tool
-  call this host does not run, code, or a node tool other than `read`, `write` and `edit` (`definition.workflow`, one
+  call this host does not run, code, or a model node tool outside `workflows.node_tools` in `GET /capabilities` (`definition.workflow`, one
   field per need).
 - What a setting of this host fixes saves, and the `201` or `200` carries it in `warnings` (`[{field, reason:
   "not_set_up_here", message}]`, empty when there is none): no key for the model's provider, no default model for a
@@ -2326,9 +2587,48 @@ with too little left they are dropped and spend nothing. GET `/v2/runs/{run_id}`
 | An owner's replay, an SDK run's compile turn | Tied to no run's key | 409 or skipped, in words |
 | A trigger's firing | Starts a run with no key | 422 `model_key_required` for the firing |
 
-Jev and the other decision providers run on their own keys (`TYPESAFE_API_KEY`, `PARALLEL_API_KEY`,
-`OPENROUTER_API_KEY`), which are not model keys and which a run's key does not replace. On a run that brings its own
-key, no model key is on the env its decision nodes run under, so Jev's route on an openrouter.ai gateway's key is off.
+### Jev on a model gateway
+
+For LiteLLM with a TypeSafe pass-through, set `AGENT_MODEL_BASE_URL` to the gateway at startup on the server
+and every runner. Use HTTPS or a trusted loopback forwarder. Serve drops a trailing `/v1` and sends Jev requests
+to `/typesafe/v1/systemone`. Supply a separate virtual key restricted to this route as
+`AGENTRUN_JEV_OPERATOR_KEY`. The runner keeps the key and admits each run's request before sending it.
+For page checks the run sends only bounded text. The runner supplies the questions and returns the verdict.
+
+| AGENTRUN_JEV_ROUTE | Workflow decisions and web ranking | Page, browser and MCP result checks |
+| --- | --- | --- |
+| `operator_gateway` | Operator account, including runs without a model key | Operator account |
+| `run_gateway` | Workflow decisions require the run's own model key. Protected direct-web runs skip ranking even with a key. | Operator account |
+
+With `run_gateway` and direct web admission (`tool_admission_v1`), a ranking request is refused before
+dispatch with “Web admission unavailable for this route.” The run's key incurs no ranking charge.
+
+On `operator_gateway`, workflow decisions default to `jev-1.16.0`. A node may explicitly name `jev-1.16.0` or
+`jev-1.14.0`. Serve rejects other models before sending a request. Ranking and guard checks always use
+`jev-1.16.0`. On `run_gateway`, the run may choose its decision model.
+
+Both selections keep decision and ranking receipts and spend limits. On the operator route, decisions and
+ranking draw the run's `typesafe` allowance and pool unless `AGENTRUN_ABSORBED_PROVIDERS` includes `typesafe`.
+Guard checks never draw on the run's budget.
+
+`AGENTRUN_JEV_OPERATOR_RUN_USD` sets the operator spend safety ceiling per run, including runs in the runner process. It defaults to
+USD 0.50 when unset. Set it to a non-negative decimal amount in USD.
+`0` turns off operator Jev calls. In gate mode a missing check withholds the page. Set the guard mode to off to skip checks.
+An empty or malformed value prevents the server and runner from starting. Both routes count operator
+guard calls against it. The operator route also counts decisions and ranking, including absorbed calls.
+The runner reserves the input bound before sending, rounds spend up to a microdollar and retains the hold
+for an unknown outcome across restarts. Raising the run budget cannot raise the operator ceiling.
+When a check cannot fit, gate withholds the content. Shadow and warn record the check as unjudged with
+reason `operator_jev_ceiling`. Off skips the check. A refused decision or ranking fails its step.
+Runs in the runner process use the same ceiling for operator decisions and checks. A page held by a
+positive ceiling there can be retried. Operator ranking requires an isolated run with a ranking handle.
+
+A missing operator key makes operator checks unavailable. A bad route or gateway makes Jev unavailable.
+Neither selection uses a saved gateway, direct TypeSafe key or OpenRouter as a fallback. Capabilities report
+configuration. To verify access, make a test decision and check the account on the gateway.
+
+Leave the selector unset to use the automatic routes, including a direct `TYPESAFE_API_KEY` or OpenRouter.
+Parallel and OpenRouter retain their own provider keys.
 
 ### Per-run tool keys
 
@@ -2745,9 +3045,9 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 
 | Tool | What it does | Needs | A workflow's model node may name it, a call node run it |
 | --- | --- | --- | --- |
-| `read` | Read a file in the run's `work/`; in a box, also an image (png, jpg, gif, webp, by its bytes) at any absolute path in the box, such as one rendered to `/tmp`, read through the box and never from the host | nothing | yes, no |
-| `write` | Write a file in the run's `work/` | nothing | yes, no |
-| `edit` | Edit a file in the run's `work/` | nothing | yes, no |
+| `read` | Read UTF-8 text in the run's `work/` on a workflow model node (see below). An agentic run can read a file in `work/` and, in a box, also an image (png, jpg, gif, webp, by its bytes) at any absolute path in the box, such as one rendered to `/tmp`, read through the box and never from the host | nothing | yes, no |
+| `write` | Write a file in the run's `work/` | nothing | no, no |
+| `edit` | Edit a file in the run's `work/` | nothing | no, no |
 | `bash` | Run a shell command in the run's box, from its `work/`: pi's `{command, timeout?}`, 120 s when the call names no timeout and at most 600 s (a longer one runs at 600 s and says so; longer work is `bash_background`) | an agentic definition whose place is a sandbox ([Sandbox](#sandbox)), or one on the runner in Mode 2 (Archil's serverless exec, at most 295 s) | no, no |
 | `bash_background` | Start a shell command in the background in the run's box, from its `work/`, and answer its id at once: `{command, tty?}` in, `tty: true` for a terminal. Its stdout and stderr go to `work/background/<id>/output.log`, the first 16 MiB; at most 8 run at once ([background processes](#background-processes)) | an agentic definition whose place is a sandbox | no, no |
 | `bash_output` | Read a background process's output from a byte offset: `{id, offset?, max_bytes?}` in (at most 48 KiB a call), its state, exit code, the log's size and the next offset out | an agentic definition whose place is a sandbox | no, no |
@@ -2756,10 +3056,10 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `bash_list` | List the run's background processes: id, state or exit code, output size, start time and command | an agentic definition whose place is a sandbox | no, no |
 | `ask_person` | Ask the person who started the run; the turn ends until a message answers | nothing | no, no |
 | `web_fetch` | The built-in web fetch: one web page from a public host. Its engine is Firecrawl's scrape where the server holds a Firecrawl key (the default, `auto`), else Parallel's extract where it holds a Parallel key, else keyless Firecrawl, with the guarded direct fetch behind each, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, links_truncated?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
-| `web_search` | The built-in web search. Its engine is Firecrawl where the server holds its key (the default, `auto`), else Parallel where it holds that key, else keyless through Firecrawl (keyless Exa behind it), or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query), `{provider, objective, queries, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`FIRECRAWL_API_KEY` for Firecrawl, `PARALLEL_API_KEY` for Parallel) | yes, yes |
+| `web_search` | The built-in web search. Its engine is Firecrawl where the server holds its key (the default, `auto`), else Parallel where it holds that key, else keyless through Firecrawl (keyless Exa behind it), or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?, after?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query; `after`, `YYYY-MM-DD` in UTC, keeps only results published on or after that day, a result with no known date kept), `{provider, objective, queries, after?, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`FIRECRAWL_API_KEY` for Firecrawl, `PARALLEL_API_KEY` for Parallel) | yes, yes |
 | `web_save` | Download one file from a public URL into the run's `work/` and keep it there, for a link that expires (a generated image, audio or video): `{url, path}` in, `path` relative to `work/` and a bare name under `media/`; `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, refused \| error}` out, `duration_s` its length in seconds when it is audio or video whose bytes give it (below). Never overwrites | nothing | no, no |
-| `fal` | Make one fal job (an image, a video, audio) through the model gateway at `AGENT_MODEL_BASE_URL` on the run's own model key, or, on a server that names no gateway, on fal with the server's own `FAL_KEY`, on one of the agent's models (`tool_settings.fal.models`, ids alone), at the operator's price for it on the gateway (`AGENT_FAL_PRICES`) or fal's list price for its input on `FAL_KEY`: `{model, input}` or `{model, request_id}` in; `{ok: true, request_id, usd, files: [{path, bytes, content_type, duration_s?, url}], result}`, `{ok: false, pending: true, request_id}` or `{ok: false, refused \| error}` out, each output saved under `media/` as `web_save` saves ([fal on the model gateway](#fal-on-the-model-gateway)) | `AGENT_MODEL_BASE_URL` or `FAL_KEY` | no, no |
-| `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | yes, no |
+| `fal` | Make one fal job (an image, a video, audio) through the model gateway at `AGENT_MODEL_BASE_URL` on the run's own model key, or, on a server that names no gateway, on fal with the server's own `FAL_KEY`, on one of the agent's models (`tool_settings.fal.models`, ids alone), at the operator's price for it on the gateway (`AGENT_FAL_PRICES`) or fal's list price for its input on `FAL_KEY`: `{model, input}` or `{model, request_id}` in; `{ok: true, request_id, usd, files: [{path, bytes, content_type, duration_s?, url}], result}` (`usd`: the price this server booked for the job, the gateway's stated charge or else the price it held it at, 0 for a job whose price could not be worked out and whose charge the gateway did not state; the run's bill for it can be higher where a margin is added), `{ok: false, pending: true, request_id}` or `{ok: false, refused \| error}` out, each output saved under `media/` as `web_save` saves ([fal on the model gateway](#fal-on-the-model-gateway)) | `AGENT_MODEL_BASE_URL` or `FAL_KEY` | no, no |
+| `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | no, no |
 | `monid:<provider>/<endpoint>`, `monid:<provider>/*` | One monid endpoint, or every endpoint monid lists for a provider (at most 50), each pinned at the save and run as a tool of its own, paid per call from the monid wallet: `{body?, queryParams?, pathParams?}` in, the run's `output`, `price` and `cost` out ([monid](#monid)) | `MONID_API_KEY` | no, no |
 | `pdf_pages` | A workflow call only: `{path, maxPages?, dpi?}` in, `{name, pageCount, dpi, pages: [{page, image}], text}` out. Draws a document's first pages (3 by default, at 110 dpi) as PNGs under the run's `work/pages/<stem>/<dpi>/` (`<stem>`: the document's path below its directory made one name, with a short hash, so two documents of one file name never share pages), the dpi lowered so a page's long side is at most 1568 px, with its text (`pdftotext`, cut at 20,000 characters). A PNG or JPEG passes through as one page, scaled down to 1568 px. `path` is under `--documents` or the run's `work/`, never outside | `pdftoppm`, `pdftotext` | no, yes |
 | `llm` | A workflow call only: `{prompt, system?, maxTokens?, tier?}` in, `{text, model, usage, cost_usd}` out. One completion on the run's model of the tier (`default`; a tier the state fills in, such as `"{requestedTier}"`, may be any of the three, and a tier with no model fails the call), no tools and no loop; `cost_usd` is null when the model has no price, never 0 | a model | no, yes |
@@ -2768,9 +3068,28 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 `bash` and the background tools run only in a box: a runner agent, and a workflow, get no shell on this machine (see [Safety](#safety)). In a
 sandbox place `read`, `write` and `edit` run in the box too.
 
-**The browser is on by default.** Every agentic run gets `browser` whether its definition names it or not, existing
-agents included, at their next run: nothing is written into a saved definition. `GET /capabilities` marks it
-`by_default: true`. The run's start decides it once and keeps it in the run's launch: the run gets the browser where an
+**Reading an attachment in a workflow.** Add `"tools": ["read"]` to the model node that needs the file.
+Attach it with `file_ids` when starting the run and pass its path in the node's state. For example, the model
+calls `read` with `{"path":"inputs/notes.txt"}`. A grant on another node or the definition alone gives it no access.
+The tool can read any UTF-8 text file up to 65,536 bytes in this run's local or remote work folder. It cannot
+write, follow symlinks or read from the server's documents folder. Absolute paths, `..`, missing files, binary data
+and larger files return errors without partial text. The read's timeline and trace show the path and byte count.
+The model receives the text and can quote it in its answer.
+
+**The web and the browser are on by default.** Every agentic run gets `web_search`, `web_fetch` and `browser` whether
+its definition names them or not, on every harness (pi, codex, claude-agent), existing agents included, at their next
+run: nothing is written into a saved definition. `GET /capabilities` marks each `by_default: true`. They are the
+server's own web tools, on the providers Settings → Tools picks for them, never a catalog's. A paid search or page read
+books on the run's ledger and is held to its cap as a named grant's is, and a run that never reads the web spends
+nothing on it. Each is decided as the browser is, below, and turned off the same way, with its own name
+(`"tool_settings": {"web_search": {"permission": "deny"}}`); one the run can't be given (a provider picked `off`, or
+picked with no key) is left out, its run's launch keeping why. An agent that grants a Monid endpoint doing one's
+work (a Monid search or research endpoint, or a page read) keeps that endpoint, and its run gets no default built-in
+tool for it (the launch says which grant does its work); naming `web_search` or `web_fetch` still runs the built-in
+tool in that endpoint's place. An agent moved here from a source (source sync's Move) gets a deny for each default
+tool its source did not allow, so the move never widens what it could do.
+
+The browser, like them, is decided once at the run's start and kept in its launch: the run gets the browser where an
 agent that named it would run it here (the server holds a browser key, the agent's place takes it, its harness binds it),
 and starts without it otherwise, its record saying why (`GET /runs/{run_id}/browser` answers `off` with that `reason`),
 never refused for a tool its agent did not ask for. A session opens at the browser's first call, so a run that never
@@ -2805,9 +3124,12 @@ length, and no `original_chars`, its text is the start of the page, and the last
 plain text, its conversion to markdown having run out of time. A page is read to its first 1,000,000 characters: an
 `offset` at or past them is refused, and the last part a read reaches of a longer page has `beyond_read`. A page
 fetched directly whose body is over 5 MiB is read to its first 5 MiB, never refused for its size: every part gives
-`cut_bytes`, its text is the start of the page, and the last part's line says the rest wasn't read. Of a page some of
-which web_fetch can't reach (its body or HTML cut, its text past 1,000,000 characters), each part that shows it says
-so, and on a run granted `web_save` the line says to save the whole page as a file with it and read that file. The links,
+`cut_bytes`, its text is the start of the page, and the last part's line says the rest wasn't read. A page fetched
+directly whose host reset the connection before closing it gives `cut_reset` on every part, and the last part's line
+says the page may end early; no line points at `web_save` for it, whose file would read the same reply the same way. Of
+a page some of which web_fetch can't reach (its body or HTML cut, its text past 1,000,000 characters), each part that
+shows it says so,
+and on a run granted `web_save` the line says to save the whole page as a file with it and read that file. The links,
 absolute http(s) only, each once without its fragment, are the page's link targets and the URLs written out in its
 text (a JSON body's: those of its string values, so an API's `url` or `shortlink` field is one; an XML body's, an Atom
 or RSS feed's, read with its entities undone, so an entry's `<link href>` is one); an HTML page fetched
@@ -2826,10 +3148,27 @@ shape). A call node naming a tool the table cannot run that way is refused befor
 loop), at most 200 MiB in at most 10 minutes, into the run's Workspace (a bare name goes under `media/`), so `..`, an
 absolute path and a link are refused, and a path already in use is refused, never overwritten. The file is written once,
 after the whole download, so a failed one leaves nothing. An image, audio or video is saved only when its bytes, the
-declared type and the path's extension agree (`media/card.png`, never `media/card`); any other type only to a path whose
+declared type and the path's extension agree (`media/card.png`, never `media/card`); audio is mp3, wav, Ogg (Opus
+among it, saved to an `.ogg` or an `.opus`), m4a, FLAC or AAC in ADTS frames. Any other type is saved only to a path whose
 extension names the declared type. A saved mp3, wav, mp4 or m4a answers its length in seconds, `duration_s`, read from
 its bytes (`media-duration.ts`); other files answer none. It makes no paid request and is never run again after a crash.
 Only an agent that names `web_save` has it; no workflow node or call node may name it.
+
+#### A workspace media program
+
+A backend can start a media program for a workspace without first creating an agent. On an API-only
+server check `features.inline_media_program` in `GET /v2/capabilities`. Send `POST /v2/runs/media`
+with the server token, `AgentRun-Workspace`, an `Idempotency-Key` and these JSON fields:
+
+- `run_id` (a reserved UUIDv7), `input` (an object), `model_key` (the gateway key for this run)
+  and `max_cost_usd` (the run's spending cap).
+- `media_program` with `version: 1`, `language` (`javascript` or `python`) and `code`. The program
+  runs in the script jail. It can send selected files to fal.
+
+The server builds a fixed definition granting fal. Its internal reference and revision never appear in
+the workspace's agent list. The program runs under the supplied cap. Follow the returned run ID as
+for any other run, including `GET /v2/runs/{id}/usage`. If the answer is lost, send the same request
+with `AgentRun-Replay-Only: true` and an empty object to look up the run without starting it again.
 
 #### fal on the model gateway
 
@@ -2841,7 +3180,7 @@ is used in its place.
 
 - **The agent's models.** An agent lists its models in its own tool settings,
   `definition.tool_settings.fal.models`, as ids (`["fal-ai/flux/schnell"]`). On the gateway, a model not listed makes a
-  job when fal's catalog has it as one this server can price; anything else is refused unsent. An agent that sets
+  job when fal's catalog has it, even if the job has no quote. An agent that sets
   `definition.tool_settings.fal.only_listed: true` holds its fal tool to the listed models alone, on the gateway too: a
   model it does not list is refused unsent and fal's catalog is never asked. A save keeps it, and an export writes it
   as the package's `tool_policy.fal.only_listed`. On a server's own `FAL_KEY` the listed models are the only ones either
@@ -2849,22 +3188,27 @@ is used in its place.
   trailing slash is refused.
 - **fal's prices.** An agent never prices a job. On the gateway, each job is held at fal's list price for its own input,
   as on a server's own `FAL_KEY` (below): the unit price read at `GET <gateway>/fal-pricing?endpoint_id=<model>` on the
-  run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input. A job whose price can't be
-  read is refused unsent. A job whose units can't be worked out from its input is held and booked at its worst case:
+  run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input.
+  When estimates are enabled, a job whose input leaves its units unknown can use a worst-case price.
+  The bound is
   fal's unit price for the model times the most its own input schema (fal's OpenAPI for it) lets one job make. Billed by
   a length of output (seconds, minutes, hours, "5 seconds"), the longest its `duration` takes (its enum's largest, or its
   maximum; with shots, as Kling v3's `multi_prompt`, their sum where it is longer), in whole units; per image, video,
   audio, generation or request, the most outputs its count fields allow (`num_images`, `num_samples`, `max_images`, ...,
   multiplied; 1 where it has none); per megapixel, that many images at the largest `image_size` it takes. Each times
-  the most outputs. Its words start `estimated:` and name that worst case. Never one unit or a fixed length: a job is
-  still refused unsent where fal bills it in a unit no schema bounds ("units", tokens, compute or input seconds,
-  characters), where its schema states no most for what it is billed by (a lip-sync's length is its input video's),
-  where a setting such as audio or resolution may change its rate and no rate here names it, and with
-  `AGENT_FAL_ESTIMATE=off`. A model fal bills by its token usage (its pricing API
+  the most outputs. Its words start `estimated:` and name that worst case.
+  `AGENT_FAL_ESTIMATE=off` skips this bound. If no quote is available, the job still goes through the usual
+  budget check. It holds up to $3 while running and needs at least $0.01 of room under a cap. The gateway can
+  still state a charge. With no quoted or reported price, usage shows an unknown cost and the cap counts
+  the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`.
+  Session endpoints and the two OpenRouter
+  video routers remain excluded from unpriced submission. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
   from the per-token rates fal publishes on its page: per image, its resolution's image tokens, a cap on its thinking
-  for its thinking level and its input, times its images. That quote is its hold and its charge; a job that turns on
-  web or image search is refused unsent, as its searches can't be counted first. For one more release the operator may still set
+  for its thinking level and its input, times its images. Where search or extra generations leave the
+  exact price unknown, the admission estimate is twice the list estimate. An unlisted tier uses the highest
+  known rate and an unreadable duration uses the model's maximum when available. These estimates reserve
+  room only. A reported charge stands in full. For one more release the operator may still set
   `AGENT_FAL_PRICES`, a JSON object of fal model id to the USD of one job (`{"fal-ai/flux/schnell": 0.003}`), each above
   0 and at most 100: a model it names is held at that price, and a list that does not read refuses every job.
 - **The price of a job, for a backend.** `POST /v2/fal/quote` (`{endpoint, input, price: {unit, unit_price}}`) answers
@@ -2880,7 +3224,10 @@ is used in its place.
   alone, read-only, and takes no price. On the gateway and on a server's own `FAL_KEY` alike it is a short featured order, then fal's public catalog of image, video and audio models
   (read with no key, searched with `q`, narrowed by `category`, paged by `cursor`), of models serve can price: each
   marked `priced_by` `length` (the input that sets the length fal bills is known) or `count` (priced only where fal bills
-  it per image, megapixel, audio or 1000 characters). A video model with no known length input is not listed. Each job
+  it per image, megapixel, audio or 1000 characters). A video model with no known length input is not listed.
+  On a server's own fal key, the listing checks up to six uncached video schemas per page for a duration field.
+  If a check fails or more models await a check, the response includes a `note`. Repeat the same query and cursor
+  to retry that page, even if it was empty. The `next_cursor` continues to the next catalog page. Each job
   is priced at fal's list price for its input when it is made, so no price is shown. On the gateway, while the operator
   sets `AGENT_FAL_PRICES`, a model it names carries its price of one job and its other models follow on a first page; a
   list that does not read offers none and says why, and a catalog fal does not answer leaves the operator's models alone.
@@ -2892,10 +3239,23 @@ is used in its place.
   Every request carries the run's key, and a redirect is an error, never followed. Each image, audio or video file the
   result names (at most 16) is saved under `media/` through `web_save`'s guard, and the key never goes to fal's file
   host. Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for `web_save` to save.
+- **Failed results.** When fal returns an error for a submitted job, use `request_id` to identify it and check the run's
+  settled usage for the final charge. A host can credit the submission after the error. The tool reports
+  `billable_units` when fal supplies a count, including zero. An unknown count is `null`.
+- **Playing a generated voice.** When the run already has the fal tool, its own gateway key and a paired
+  K151 with voice playback enabled, Code Mode can use a requested WAV without a second upload. For a fresh
+  `audio` or `audio_file` result on fal storage, pass the matching `job.files[i].path.split("/").pop()` as
+  `voice_file` to `computer_wasm_run`. Use mono PCM16 at 8 or 16 kHz, at most two seconds and 66,000 bytes.
+  The compiled module with the voice must still fit in 16 KiB.
+  The runner remembers the last eight gateway submissions and up to eight WAVs during this claim.
+  It checks a private copy against its SHA-256 digest and never opens a media path for playback.
+  Kept files, direct fal jobs, unrelated request IDs and previous claims cannot supply voices.
+  An upload with the same basename makes the selection ambiguous. If unavailable, ask for a compatible
+  upload. Do not resubmit a paid job to recover a voice.
 - **Long jobs.** A job still running after 10 minutes answers `{ok: false, pending: true, request_id}`. A call with
   `{model, request_id}` collects it with no new submit and no new charge.
 - **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the job's price before it is sent
-  and refuses it unsent in the cap's words when it does not fit. It settles, when the gateway takes the job, at what the
+  and refuses it unsent in the cap's words when it does not fit. For a priced job it settles, when the gateway takes the job, at what the
   gateway's answer says it charged the key (`x-litellm-response-cost`), else at the hold; at nothing when the gateway or fal refuses it (a 4xx, such as a spent key budget, which also ends the call in
   words), and at its hold when its answer is lost, in which case it is never sent again. A submit waits up to 190 s,
   past the gateway's own wait on fal. A gateway that sent the job but lost fal's answer says so (202, error type
@@ -2934,10 +3294,13 @@ would find tools the model already has, at about 640 tokens on every request. Cl
 ToolSearch), so it is offered neither of the two; Codex has them. The server makes one
 decision for every harness (`SessionSpec.deferCatalog`: past 20, with both `tools_search` and `tools_call` allowed), and
 Claude Code's adapter turns its ToolSearch on exactly then (`ENABLE_TOOL_SEARCH`, `claudeToolSearch`). `codemode` is
-offered on every run but a Codex run on a model Codex runs its own code mode for: one its pinned catalog marks
-code-mode only (gpt-6-luna, gpt-6.1-sol, ...), whose model calls every tool from a script of Codex's own. A Codex run on
-any other model (gpt-6.1-terra, gpt-6.2-sol, a route's model) has no code mode of Codex's, and gets `codemode` as every
-other harness does (the adapter's `ownCodemode`). Each of the three has a tool-settings key of its own, allow by default: set to `deny`,
+offered on every run, in JavaScript and Python. A Codex run on a model Codex runs its own code mode for (one its pinned
+catalog marks code-mode only: gpt-6-luna, gpt-6.1-sol, ...) calls every tool from a JavaScript script of Codex's own,
+which has no Python, so its `codemode` takes Python alone (`language: "python"`, a script in any other language refused
+with nothing run): a script of Codex's calls it as it calls any other tool. A Codex run on any other model (gpt-6.1-terra,
+gpt-6.2-sol, a route's model) has no code mode of Codex's, and gets `codemode` in both languages as every other harness
+does (the adapter's `ownCodemode`). A run with the web or the browser is told in its system prompt (# Running code) to
+run code only with its own tools, never by pasting it into a website or an online compiler. Each of the three has a tool-settings key of its own, allow by default: set to `deny`,
 it is not offered at all, and a call to it is refused. A deny of `tools_search` or `tools_call` therefore lists every
 tool in full, on Claude Code too, where its ToolSearch is off. Settings → Tools lists the three (in
 `capabilities.tools` with `meta: true`), each allow or deny; no agent grants them, so the agent editor does not offer
@@ -3068,23 +3431,91 @@ A workflow's model nodes may each run on another tier's model, so a workflow's `
 it is Parallel on the server's key, else keyless Firecrawl, or the provider picked, and a pick of `native` alone is
 unavailable for a workflow.
 
-Where the server holds a TypeSafe key (`TYPESAFE_API_KEY`, set or saved), Jev runs on the web tools by default, and
+**Page guard.** Set `AGENTRUN_PAGE_GUARD` on the server and on any separate runners. The default `shadow`
+and `warn` log positive checks and warn the model on fetches, browser reads and snapshots.
+The run redacts the URL and page content before a guard request or its log. In `shadow` and `warn`,
+`web_fetch` sends the URL and first 16,000 characters of body text to TypeSafe when the direct route is
+available. In `gate`, it checks the title even for an empty body, plus the returned text and links or ranked
+chunks, in successive windows of up to 16,000 characters. A clean verdict covers only the checked selection.
+A new offset or selection gets its own check. A positive score withholds the entire cached page.
+
+For `browser_read`, the judge sees the redacted title and requested representation, including
+comments in raw HTML. For `snapshot`, it sees the redacted snapshot. Each browser check sends up to four
+successive windows of at most 16,000 characters each. A positive or missing score ends the check. The run
+shares the verdict for the same URL and checked prefix within a tool.
+
+**Web result moderation.** With a launch hook configured, the runner sends a signed `connector_result`
+question for each checked window. It includes the run and agent IDs, labels, tool, URL host and path, and
+the redacted window text. The path is shortened to keep the location within 4,000 JSON characters.
+For pages the location omits the URL query and fragment. For `web_search`, the question has no location.
+It covers the selected titles, URLs, snippets and any provider answer after ranking and size limits.
+The caller's objective and search queries are excluded as separate fields. A refusal covers the entire
+set. `AGENTRUN_WEB_JEV_OFF` controls ranking independently.
+
+All windows of one read go to the host together under
+one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
+decision per checked read, without content. Its fields include `surface` (`agentrun_web` or `agentrun_mcp`),
+`mode`, `action`, `reason_class`, `latency_ms`, `judged_chars`, `route` and `run_id`. With no host configured,
+web reads pass through with `judge=none`. MCP result moderation stays off without a launch hook.
+An invalid `AGENTRUN_WEB_RESULT_GUARD` or `AGENTRUN_RESULT_GUARD` value selects shadow and produces
+one warning per setting per process.
+
+Set `AGENTRUN_WEB_RESULT_GUARD` on the server and any separate runners. The default `shadow` delivers
+the read while the host answers and logs a late refusal as `would_withhold`. In `gate`, a host refusal
+replaces the read with the host's line. A failed host check withholds the read and allows a retry.
+With `off` or no launch hook, the runner skips web result moderation. Fetches check the selected range
+or ranked chunks and share the result check across identical reads.
+
+`AGENTRUN_PAGE_GUARD` controls page checks independently. A page refusal in gate skips the host check.
+A missing page score still allows the host to answer. A definitive host refusal takes precedence over
+a retryable page failure.
+
+For `run` with `code`, only the page guard's `gate` mode scores the redacted string or serialized JSON.
+In `shadow` and `warn`, the page guard logs only `form=run`, `delivered_chars` and `count=1`.
+Web result moderation also covers these results whenever enabled. Numbers, booleans, null, empty
+strings, absent results and structured actions skip both checks. The checks happen after the script
+runs. Check its effects before repeating any action.
+
+With either gate active, an allowed browser read longer than the checked prefix files and shows only
+that prefix with a truncation notice. The inline result can be shorter than the file. Otherwise the full
+body stays available. In page shadow mode, each `browser_read` or `snapshot` logs `page_guard_read` with the form, window count, characters scored
+and delivered before inline clipping, whether gate would truncate, cache status, the check's failure code as `guard_error` (`none` when the check ran) and latency.
+A cache hit reports the shared verdict's coverage and this read's wait time.
+
+The operator pays for page checks. See [Jev on a model gateway](#jev-on-a-model-gateway).
+Page checks never use a run's gateway key or enter its ledger. The startup log `page_guard_config` and
+`GET /capabilities` field `page_guard` report the mode and configured route without a probe.
+The route is `operator_gateway` on either configured gateway selection, `direct` with a set or saved
+`TYPESAFE_API_KEY` on automatic routing, or `unavailable` without the required credentials or with web Jev off.
+Each guard request writes a `page_guard_usage` server log record with the operator's usage and cost when known.
+A server without an operator judge logs each unavailable decision.
+
+With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
+the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
+`gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
+The `page_guard` log records `would_withhold` or `withhold` with `url_host`, `url_path`, score and character count
+for a positive verdict. Failed checks, and checks with no page judge, log their reason as `guard_error`
+(`unavailable` with no judge). In `shadow` or `warn`, fetches and browser reads
+log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
+All modes delimit the model's page text as untrusted content, including when Jev is disabled.
+
+On automatic routing, where the server holds a TypeSafe key (`TYPESAFE_API_KEY`, set or saved), Jev runs on the web tools by default, and
 run content goes to TypeSafe. Each `web_search` sends TypeSafe its objective and each result's URL, title, snippet and
 published date (when the provider gives one).
 Each `web_fetch` given an objective sends TypeSafe the page's text (up to 1,000,000 characters, in chunks) and the
-objective; a fetch with no objective sends nothing. TypeSafe bills every request to the server's TypeSafe key. To
-keep the old behaviour on a server that holds the key, set `AGENTRUN_WEB_JEV_OFF=1`. Jev (`jev-1.14.0`) scores each
+objective. The page guard also runs on reads without an objective. TypeSafe bills every request to the server's TypeSafe key. To
+keep the old behaviour on a server that holds the key, set `AGENTRUN_WEB_JEV_OFF=1`. Jev (`jev-1.16.0`) scores each
 search's results against its objective and reorders them by that score, keeping every one,
 each with its `relevance` (0 to 1), and a `sift` line saying how they were ranked, or why not (a Jev failure leaves them
 as the provider gave them). It applies wherever the run's own `web_search` runs (Parallel, keyless Firecrawl or Exa,
-pi's hosted search), never to a harness's own search inside its CLI. Each Jev request is held on the run's spend cap at
+pi's hosted search), never to a harness's own search inside its CLI. Each Jev ranking request is held on the run's spend cap at
 Jev's published price and booked at the cost Jev reported, never above that hold. A `web_fetch` given an objective has
 Jev pick the chunks of the page most likely to hold it, in page order (`found`, each with its `relevance`), its requests
-held and booked the same way; a fetch with no objective asks Jev nothing and its page is whole. A server with only an
+held and booked the same way. A fetch with no objective keeps the requested part unless the page guard withholds it. A server with only an
 OpenRouter key runs no ranking; `AGENTRUN_WEB_JEV_OFF=1` on the server turns Jev off for every run created while it is
 set, on whatever runner host claims it (the run's plane carries the switch, and keeps it at every later launch); a
 runner's own switch can add off for the runs that host claims, never turn it back on. `GET /capabilities`' `why` for
-each tool says what it sends TypeSafe, or that Jev is off: for `web_search` `…; Jev (jev-1.14.0) ranks results …; each
+each tool says what it sends TypeSafe, or that Jev is off: for `web_search` `…; Jev (jev-1.16.0) ranks results …; each
 search sends that and each result's URL, title, snippet and published date to TypeSafe …`, for `web_fetch` `…; a fetch given an
 objective sends the page's text and the objective to TypeSafe …`, and for either `…; Jev off: no TypeSafe key` or
 `…; Jev off (AGENTRUN_WEB_JEV_OFF)`.
@@ -3403,6 +3834,15 @@ to the agent. Unanswered for 15 minutes, the ask expires: the agent hears `expir
 instruction, the done-when condition and the ask's times, never the viewer's link or token. A run's process that dies
 while the ask waits is started again, as a working run's is, and the new process takes the wait up: it reads the owner's
 answer, or writes the expiry. The record goes when the run ends, or when its process lets its browser sessions go.
+
+An API-only server (`AGENTRUN_API_ONLY=1`) serves neither the live view nor the hand-back, so no one could answer an
+ask there. Instead, the ask is refused at once: nothing is held, the run never waits, and the agent's tool result tells
+it no person can answer a hand-over on this server and to find what it needed another way. Its capabilities say
+`features.browser_live.take_over: false` and `ask: false`. The server writes this to its store at start (settings key
+`browser.no_person`), and each run's browser reads it there, in the runner or in the run's own process, so a runner
+needs no switch of its own. An ask the run made earlier that has no answer yet is answered `expired` with the same words
+once the run's browser takes the wait up, so it never stands in front of a later question. A runner from an earlier
+release reads nothing there and still parks on the ask.
 
 ### Saved sign-ins
 
@@ -3732,7 +4172,8 @@ agy) and pi's lines to a person's pi are cut the same way before any viewer, or 
 gets them, and a dialog a person answers is answered with what it hid. A Codex pane's commands are cut the same way on
 their way back: each chunk of what a command prints through Codex's exec-server relay, and a person's `!command` or a
 view's command run by the session's front, so Codex's model, its rollout and the TUI never get the value. A file Codex
-reads itself (an @-mentioned file, a patch's read) gets the file as it is, so a patch never writes `*`s over a key. That
+reads itself (an @-mentioned file or a patch's read) is refused if it contains a held value; any other file is returned
+as it is, so a patch never writes `*`s over a key. That
 cut also finds a value the CLI colours,
 wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
 and the next command that asks for the key gets it again.
@@ -3740,6 +4181,29 @@ and the next command that asks for the key gets it again.
 A pane is told the names it may ask for: its instructions end with a generated "Keys" section (`Keys: GH_TOKEN,
 LINEAR_API_KEY.`, and the command), read from the grants at each claim. It holds names only, never a reference or a
 value. An agent granted nothing gets no such section.
+
+#### A run's own token
+
+A host that keeps one service account per workspace (a hosted backend in front of this server) starts each run with
+its workspace's token instead: `onepassword_token` on `POST /agents/{agent_id}/runs`, `POST /runs` or a message
+(`capabilities.features.run_onepassword`). It is a launch secret, as `model_key` is: taken off the body before anything
+reads it, sealed with the run's launch, erased when the run ends, and never in the run's saved body, its timeline, its
+view, a log or an Idempotency-Key's fingerprint. Each claim of the run opens it and carries it into the run's redactor
+before any command runs, so the token, its base64 and its hex are cut from what the run writes. Then every shell
+command of the run (bash, a background command, a computer's shell, a pane's commands) gets it as
+`OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, and the box image's `op` (the 1Password CLI's shim) signs
+in with it: `op read op://Vault/Item/field` and `op run -- cmd` work as they do on a laptop. Nothing writes it to a file,
+the image or the run's folder. A shell under a bash policy is handed none. The run's 1Password references (an MCP
+header, a pane's grants) are read with the run's token too, never the server's own: a server that sets
+`OP_SERVICE_ACCOUNT_TOKEN` where it starts serves its own runs with it, and a run that brings its own reads with that.
+An API-only server (`AGENTRUN_API_ONLY=1`), which hosts many workspaces, never reads with its own token: a run there
+that brings none reads no 1Password, and its commands get no `OP_SERVICE_ACCOUNT_TOKEN`. Its runners learn it from the
+store, where the server holds it at start. A self-hosted server keeps its own token for runs that bring none.
+A message that brings a token replaces the run's from its next claim on, for its commands and its 1Password references
+alike; one that brings none keeps it. A run that ended has its token erased with its launch secrets, so a message that
+opens it again brings the token afresh. The runner that claims the run reads the token, so while a runner of a release
+that does not know it is there, a start or a message that brings one is 503 `unavailable` and
+`capabilities.features.run_onepassword` is false.
 
 ## MCP servers
 
@@ -3953,6 +4417,38 @@ a per_run server's tools with no credential: save it again with `headers` for a 
 knows. The tools are those it listed at its save, so a server whose tool list varies by caller shows each run the saved
 list.
 
+### Grant saved MCP servers to one pane
+
+A host can give a person's pane access to connected apps without editing the agent. Check
+`GET /v2/capabilities` for `features.run_mcp_grants: true` and enable panes with
+`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1` on the server and runner. Start a pane
+with a server token on `POST /v2/agents/{agent_id}/runs`. For example, this body grants two tools on
+`issues` and every grantable tool on `docs`.
+
+```json
+{
+  "input": { "content": "" },
+  "pane": "codex",
+  "mcp_grants": [
+    { "server": "issues", "tools": ["list_issues", "get_issue"] },
+    { "server": "docs" }
+  ]
+}
+```
+
+Each name must resolve to a saved server in the agent's workspace or a shared server. If the definition
+already grants any tool on a server, its selection wins for that entire server. Otherwise repeated entries
+combine, and each tool appears once. The pane keeps the selected tools from the saved listing at start,
+including after a wake. Calls pass through the same tool settings and quotas as the agent's own grants.
+
+Send per-run credentials separately in `mcp_auth`. A pane omits a server that requires a per-run credential
+when none was supplied. The runner holds the credentials and serves the tools through the pane's MCP proxy.
+
+A console session or a key created in the console gets `403 forbidden`. A non-pane start, an inline run,
+an unknown server or an invalid grant gets `422 input_invalid`. A fresh start gets `409 agent_not_runnable`
+if it would join a live pane and either start added servers. Retry with the original `Idempotency-Key` to
+recover that run, or end the live pane before starting a new one.
+
 ### Signing in with OAuth
 
 A server whose preview answers `details.auth: "oauth"` is signed in to by this server, which keeps the tokens: the
@@ -4044,6 +4540,16 @@ and the run's other tools load as they always do. A workflow's nodes bind no MCP
 tool yet: a workflow that grants one, in its `tools` or on a node, is `422` ("a workflow's nodes don't bind MCP tools
 here yet; grant it to an agentic agent").
 
+A whole server is one grant: `mcp:<server>/*` (`"tools": ["mcp:github/*"]`, `features.mcp_client.server_grant`) grants
+every tool the saved server lists that a grant can carry. The save pins them all as it pins a tool granted by name, and
+leaves out a meta tool (one that runs other actions by name), a tool whose `x-mcp-header` cannot be sent and a malformed
+resource operation, rather than refusing the save. It leaves out too a tool whose input the agent's harness would drop
+or retype (the tool's `grant_problems` for that harness, `features.mcp_client.server_grant_leaves_out_retyped`): that
+tool could not run on that harness, and a grant of it by name is still refused. A run whose pin holds such a tool (pinned
+before its harness refused it) is refused at its start until the agent is saved again. A server not saved, `hands`, or a
+server that lists nothing a grant carries on the agent's harness is `422`; a workflow's nodes take no wildcard. The definition keeps the one grant; the run offers the pinned tools, each called and gated as
+`mcp:<server>/<tool>`, and an edit while the server can't be listed keeps its previous pin of the server.
+
 A known **meta tool**, one that runs other actions by name, is never granted: Composio's `COMPOSIO_MULTI_EXECUTE_TOOL`,
 `COMPOSIO_REMOTE_WORKBENCH`, `COMPOSIO_REMOTE_BASH_TOOL` and `COMPOSIO_PROXY_EXECUTE`, Klavis Strata's `execute_action`
 (on `klavis.ai`), Zapier's `execute_zapier_read_action`, `execute_zapier_write_action` and `write_code_action` (on
@@ -4100,7 +4606,11 @@ save's `422` says, under a harness id when that harness's own MCP client would d
   reads `input_required` with `pending.kind: "approval"`, the tool, its arguments and its price (or "not metered"),
   until the owner answers `POST /v2/runs/{id}/approvals/{approval_id}` from their password session. Allowed, the run
   sends the call once and resumes with its result; denied, it resumes with the refusal. A restart while a call is
-  parked loses nothing.
+  parked loses nothing. With accounts off (`AGENTRUN_ACCOUNTS=0`, the API-only profile, a hosted server) there is no
+  password session to answer, so an asked call is refused at once instead of parking. A save there warns, on each tool
+  the agent has whose calls would ask (`definition.tools[i]`, or `definition.tool_settings.<tool>` for a tool it gets
+  by default), naming the tool: set it to allow or deny. The agent still saves. Under `approvals: "never"` an ask runs
+  unattended, so nothing is warned.
 - **Pins.** An MCP tool's own key (`mcp:<server>/<tool>`, never the wildcard) may also carry `pin`, 1 to 8 of the
   tool's top-level arguments, each to the one JSON scalar its calls must carry (`null`: the argument left out), or a
   list of 1 to 16 of them, the argument one of the list, compared strictly:
@@ -4150,6 +4660,16 @@ its browser, desktop or phone, or a stopped turn) and `run.ended` when it ends
 (completed, failed or cancelled, once the run's end is written). A [schedule](#schedules) whose firing fails sends a third,
 `trigger.failed`; a server with no triggers never sends one.
 
+For a computer started with `POST /v2/computers/held` or `computers_start`, both messages use the computer's `id`.
+
+- `computer.process_exited` reports `id`, `process_id`, `exit_code`, `signal` and `ended_by` for a background command
+  started with `computers_exec`. An exit on its own says `itself`. A command killed when the computer is let go says
+  `release`, `cap` or `idle`. The exit code and signal can be null. Read the output with
+  `GET /v2/computers/held/{id}/exec/{process_id}`.
+- `computer.released` reports `id`, `provider` and `ended_by` when the computer is let go. When the provider's
+  intervals are complete, `compute_seconds` counts the time from creation to deletion and `gpu_seconds` counts
+  that time multiplied by the number of GPUs, both rounded to whole seconds.
+
 The server follows the store's run-change feed: each run that reaches its end, or that its runner lets go waiting on a
 person, is told once, in order, whichever runner wrote it, so a receiver that reads the run back on its message
 (`GET /v2/runs/{id}`) reads it as the message says. The end's time is the store's, so the row's `ended_at` and the
@@ -4171,7 +4691,7 @@ the webhook was set is never sent.
             "url": "https://agents.example.com/#/runs/…", "pending": { "kind": "question" } } }
 ```
 
-A message is thin: ids, the agent's name, the status, the title and a link to the run on the page; never a tool's
+A run message is thin: ids, the agent's name, the status, the title and a link to the run on the page; never a tool's
 arguments, an output or an input, which the API reads (`GET /v2/runs/{id}`). `agent_name` is the agent's name as the
 message is built (a rename after it is not sent again), or its id when it has none. The title is the run's own, as the store holds it: a trigger's
 run is titled from its trigger, `<Source> <name>` and the event when its source names one ("Webhook reviews:
@@ -4778,9 +5298,19 @@ arguments ("Asks because ..."). With accounts off, where no one can approve, suc
 An agent whose definition says `checkout: repository` starts each run in a checkout of the repository the run names: its
 start's `repo`, else the first `https://github.com/<owner>/<repo>` in its first message (a github trigger's run, its
 payload's). The same command, token and rules as a pull request's checkout fetch the remote's `HEAD` (its default branch)
-one commit deep and check it out detached in `repo/` (ref `repo/head`), and list its files one a line in
+one commit deep and check it out on the run's own branch `agentrun/<run>` in `repo/` (ref `repo/head`), and list its files one a line in
 `repo/.git/agentrun-files`, so an agent with `read` and no shell can still find what to open. The run's system prompt
-names the repository, the branch, the commit and the list, or why there is no checkout.
+names the repository, the branch, the commit and the list, or why there is no checkout. On a server that keeps runs'
+folders on Archil, once the run's checkout is in its folder, the server builds or refreshes a warm copy of the repository's
+objects on the run's disk (`repos/<owner>/<name>.warm`, in no run's folder), bounded by half the checkout's time left, so a
+later run on the same repository fetches only what is new; with runs' folders on this machine there is no copy. The copy is never trusted: a run borrows its packs alone and checks out the commit GitHub just sent, taken into a
+repository of its own. An Archil exec holds the folders it mounts, so another run's checkout or copy step can hold the
+copy: a run's checkout waits for it 5 s at most and then checks out with no copy, its command keeping the checkout's
+whole time either way, and a copy step waits 2 s and leaves the copy as it is. The borrowing fetch from GitHub gets a
+quarter of the checkout's time at most; past it, or if the copy fails its check, the checkout runs again with no copy in
+an exec of its own, given the checkout's whole time again (its start later by at most that quarter). A copy step that runs out of its time marks the copy, so runs with no more time skip it for a week;
+one whose fetch fails does not. The token is revoked once the checkout ends, whichever way
+it ends (a stop included).
 
 ### Suggested agents
 
@@ -4900,7 +5430,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `POST /agents/{id}/current` | `{revision}`: one of the agent's revisions becomes current again. |
 | `POST /agents/{id}/archive`, `POST /agents/{id}/unarchive` | [Archiving](#archiving): hides the agent and its runs from the lists, or shows them again. Answers the agent, with `archived_at`. |
 | `DELETE /agents/{id}` | This server's own route (`x-agentrun-serve: "agentdelete/1"`): [deletes an agent another system owns](#deleting-an-agent-another-system-owns) (one an inline run made) whole, and [purges](#purging-a-run-or-an-agent-made-here) an archived agent made here. `204`; an agent made here not archived is `409 agent_not_archived`. |
-| `DELETE /runs/{id}` | This server's own route (`x-agentrun-serve: "purge/1"`): [purges](#purging-a-run-or-an-agent-made-here) a run that is not live, its cost kept in every total. `204`, again on a second `DELETE`; a live run is `409 run_not_final`, and every route of a purged run is `410 purged` but its usage (`runusage/8`). |
+| `DELETE /runs/{id}` | This server's own route (`x-agentrun-serve: "purge/1"`): [purges](#purging-a-run-or-an-agent-made-here) a run that is not live, its cost kept in every total. `204`, again on a second `DELETE`; a live run or one awaiting final usage is `409 run_not_final`, and every route of a purged run is `410 purged` but its usage (`runusage/8`). |
 | `DELETE /agents/{id}/sign-ins/{key}` | This server's own route (`x-agentrun-serve: "signins/1"`): forgets one of the agent's [saved sign-ins](#saved-sign-ins), at its vendor and here. `409 sign_in_held` while a run holds its save lease, or while a run it was handed is still going. |
 | `POST /agents/{id}/runs`, `GET /agents/{id}/runs` | A run of the current revision, or of `revision`. An agentic run's input is `{content: string}`; a workflow run's is what its workflow's input schema takes. `file_ids` names [uploaded](#uploads) files, copied into the run's `work/inputs/` before it starts and named in its first message. `labels` (this server's own, `runlabels/1`) is the caller's map of its own strings for the run: at most 16 keys, each 1 to 63 letters, digits, `.`, `_`, `-` or `/` starting with a letter or a digit, each value 1 to 256 characters with no control character; kept as given, served as `labels` on every read of the run (`{}` when none), never read by the server otherwise, so no place for a secret. The agent's runs, newest first; `label` filters them as `GET /runs` does. |
 | `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it, `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. `view=light` (`runslight/1`) with `status=working`, and no other filter but `limit` and `cursor`, is for a host that polls which runs still work: `working` holds each run last listed working (`run_id`, `agent_id`, `status`, `state`, `cost.usd`, `cost.cap_usd`, `behind`, and `held` while a runner holds it) and `runs` is empty. It reads the runs' rows and builds no run's view. A run that ended is never in it; one a runner holds may read as it was last listed (`behind: true`), so read the run itself before acting on it, and read a run it leaves out. A failed run's summary carries its `error`, and a waiting run's its `pending`. Without `scope`, here and on an agent's runs, `cursor` and `next_cursor` are the base64url, unpadded, of a decimal offset into the newest-first list (`MjA` reads from row 20); a host that merges this list with runs of its own may compute one from its offset. |
@@ -4932,7 +5462,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET` and `POST /triggers`, `GET`, `PATCH` and `DELETE /triggers/{id}`, `POST /triggers/{id}/fire`, `GET /triggers/{id}/firings`, `POST` and `PUT /triggers/{id}/secret`, `POST /hooks/{id}` (no token: [signed](#webhook-triggers)) | [Schedules](#schedules), this server's own routes (`x-agentrun-serve: "trigger/1"`): schedules that start an agent's capped runs, each firing once, and their history. |
 | `GET /templates`, `POST /templates/{name}/apply` | [Templates](#templates), this server's own routes (`x-agentrun-serve: "templates/1"`): the template packages it ships, and an apply that makes one's agent and triggers, all or nothing. |
 | `GET /marketplace/templates` | [Templates](#templates), this server's own route (`x-agentrun-serve: "marketplace/1"`): marketplace.agentrun.ai's templates as this server read them, each with the package here that it is. |
-| `POST /mcp` | This server's own route (`x-agentrun-serve: "mcp/1"`): the [MCP endpoint](#for-coding-agents), Streamable HTTP with one JSON-RPC message per POST (`server/discover`, `tools/list`, `tools/call`, and the Tasks extension's `tasks/get`, `tasks/update` and `tasks/cancel`, at protocol 2026-07-28, with no handshake; `initialize`, `ping`, `tools/list`, `tools/call` at the 2025 and 2024 revisions), answered as JSON, stateless. Its twenty-two tools call these routes in process with the caller's token. The Bearer token only, never the page's cookie; a browser `Origin` other than this server's own is `403`; any other method is `405`. |
+| `POST /mcp` | This server's own route (`x-agentrun-serve: "mcp/1"`): the [MCP endpoint](#for-coding-agents), Streamable HTTP with one JSON-RPC message per POST (`server/discover`, `tools/list`, `tools/call`, and the Tasks extension's `tasks/get`, `tasks/update` and `tasks/cancel`, at protocol 2026-07-28, with no handshake; `initialize`, `ping`, `tools/list`, `tools/call` at the 2025 and 2024 revisions), answered as JSON, stateless. Its twenty-nine tools call these routes in process with the caller's token. The Bearer token only, never the page's cookie; a browser `Origin` other than this server's own is `403`; any other method is `405`. |
 | `GET /usage` | The runs' costs, by meter, agent, key, day or region (`key` and `region` are one line, `local`). By meter, `tools` holds the runs' paid tool calls and the workflow decisions Parallel charged on its own API, as `cost.tools_usd` does; `browser_time` their browser sessions' time; and `compute_time` (`computemeter/1`) the time of the computers they made, what each run's ledger booked for it (the sum of its `GET /runs/{id}/usage` `compute_time` lines), in dollars alone. A run of unknown cost adds what it is known to have spent so far (its `so_far_usd`: each priced charge, browser time and paid tools included) and is counted in `unpriced_runs` (in the total and in each line it is unknown on), so no sum is ever null, it never passes as $0, and a total is never below a line of its own: with `unpriced_runs` above 0 the total is a lower bound. `basis` says how the costs were reached ([A run's cost](#a-runs-cost-its-tokens-and-its-basis)). |
 
 Quotes answer `501 unsupported_here` naming the feature. Home export and import (`GET` and `PUT /agents/{id}/home`) and
@@ -4971,12 +5501,12 @@ runtime alternative too. Purged runs retain numeric counters but no private sour
 remain conservative alternatives to potentially overlapping source views. Otherwise an unproven remainder is
 counted in `unknown_runs` coverage rather than silently discarded or guessed as zero.
 Historical identity remains valid when learning is
-disabled or revoked. Archiving a learning profile does not disconnect its observed source. Multiple collectors
-reporting the same verified session use the copy with the largest reported total for each UTC day, then the freshest
-receipt and stable session id. Disjoint days remain included; overlapping same-day copies are never added because
-the server retains daily aggregates rather than request identities. This may leave unknown coverage when collectors
-hold disjoint requests within the same day; their aggregate intersection cannot be inferred. The selected figure
-is then a lower bound, not a complete count of that session.
+disabled or revoked. Archiving a learning profile does not disconnect its observed source. With compatible
+polling connectors, each native request contributes once to the workspace, even when collectors watch the
+same files. Later cumulative Claude Code readings update that request on its earliest reported UTC day.
+Distinct identified requests from different collectors can therefore contribute on the same day. For older
+reports that carry only aggregate counts, the server chooses the largest coherent view of a verified session
+on each day. Its coverage can be incomplete.
 Unbound observations have no native identity proof and remain distinct. Display names and project labels never
 establish identity, so an unbound collector cannot deduplicate a separately recorded run.
 
@@ -5260,7 +5790,8 @@ ids of the tokens whose every request must carry it (comma-separated): such a to
 backend that forgot the header is refused rather than handed every tenant's rows. A request with no header is served
 as before.
 
-A request in a workspace is served only: the runs' reads and lists (`GET /runs`, `/runs/{id}`, its timeline, files,
+A request in a workspace can start a run inline (`POST /runs` with `external`). The other operations it is served are
+the runs' reads and lists (`GET /runs`, `/runs/{id}`, its timeline, files,
 export, usage, graph and trace), a run's message, stop, cancel, cap raise, pause, resume, archive, unarchive, grade, held start
 and purge (`DELETE /runs/{id}`); the agents' list, read, create, revisions, definition and current revision,
 archive, unarchive, delete and package, a revision's skills, its home's list, reads and removals (not a write: nothing
@@ -5285,7 +5816,10 @@ another workspace (or of none)
 answers the same `404` as an id no row has, and every list holds the workspace's rows alone, paged within them; bundled
 template packages are every workspace's. What it makes is the workspace's: an agent (made or applied), an imported
 package (its name is the workspace's own: another workspace imports the same name as its own package), a file. A run is its agent's workspace's,
-whoever started it, so a run a request with no header starts on that agent is the workspace's too. A run's `file_ids`
+whoever started it, so a run a request with no header starts on that agent is the workspace's too. A scoped inline
+start records the workspace on the run and on the agent it makes. An `external` reference (source, kind and id) names
+one agent across the server. If that agent belongs to another workspace or to none, the scoped start gets
+`404 not_found` and writes no version or run. A run's `file_ids`
 take the workspace's files alone: one out of it reads as no file. An `Idempotency-Key` is the workspace's own: the same
 key in another workspace starts afresh. A trigger is its agent's workspace's: another's answers the same `404` as an id
 no trigger has, and a new one naming another workspace's agent or run is refused in the words an unknown one gets. A
@@ -5336,7 +5870,9 @@ run of another workspace or a request with no header, reads it as a disk Archil 
 credential minted. A run's mount credential is minted on the whole disk, so two callers on one disk would reach each
 other's folders, and one's delete of the disk would take the other's. Of two workspaces naming a disk at once, one binds
 it. A request with no header has no workspace to bind: it names a disk no workspace has bound, as before, and binds
-none. A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
+none. With placement or a regional key configured, a pane started without a header can also name the ready
+workspace disk already selected through its agent. This does not bind a launch disk to a workspace.
+A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
 same words; an agent's own disk binds nothing.
 
 "First" counts the runs that named the disk before the server kept its binding (a store from an earlier version), each
@@ -5346,11 +5882,179 @@ workspaces named, or of a workspace and of none, is refused to every caller: `42
 `disk_shared`, naming no workspace. Each claim of a run on a launch disk checks the binding again, so a run queued or
 reopened on a disk another workspace holds fails at its claim, before any mount credential is minted.
 
-A computer paired with the server is the operator's own machine, never a workspace's. An agent create or definition edit
-in a workspace that names one as its computer's provider (or its place's box) is `422` at `definition.computer` (or
-`definition.place`), nothing written; a run of an agent in a workspace whose revision names one fails its claim with
-`computer_unavailable`, in the same words. `features.computers` in a workspace's `GET /capabilities` counts no kind a
-paired computer alone offers.
+By default a workspace cannot use a computer paired with the server. Naming one as a provider or place's box
+returns `422` at `definition.computer` or `definition.place` on save. A previously saved agent is refused at start
+(`409`) and a queued run at claim (`computer_unavailable`). The paired list and pairing stay with the operator.
+A workspace's `GET /capabilities` counts no kind a paired computer alone offers.
+
+For a single embedded device in one workspace, use the following setting. For independent pairings, see
+[multiple reservations](#multiple-reservations-and-event-only-devices). Either
+[pair the computer](#a-persons-own-computer) first or reserve a fresh id to enroll a board through the API-only
+server. Set the same environment variable on the server and each runner before starting them, substituting the
+workspace name and the paired or reserved id.
+
+```sh
+export AGENTRUN_EMBEDDED_GRANT='{"workspace":"org:one","computer":"cmp-abcdefghijkmnpqr"}'
+```
+
+When a runner runs in a separate process, give it `AGENTRUN_PUBLIC_URL` pointing to the server's HTTPS
+address. This enables the paired-computer relay. The board will reconnect as a job takes and releases
+its connection. An online board alone tells you only that the server has a connection.
+
+Set the agent's `computer` to `{"kind":"embedded","provider":"cmp-abcdefghijkmnpqr"}` and
+`definition.tool_settings.embedded.permission` to `"allow"`. A server denial overrides this grant. Only that paired driver
+can reconnect to an API-only server with its own device token. An offline device can be saved but must connect
+before the run starts. The run and agent must belong to the granted workspace. The grant cannot be used for
+held computers. Invalid or absent settings grant nothing. Remove the pairing to block new starts and claims,
+or unset the variable and restart both server and runners.
+
+On voice-capable boards, a run can play a short WAV without shell or file tools. Upload the file
+with the run at `mail.wav` or `input_files/mail.wav` and pass `voice_file: "mail.wav"` with
+`wat` to `computer_wasm_run`. Use clip 3 once. The name must select exactly one input in those
+locations. The file must be mono PCM16 at 8000 or 16000 Hz, no longer than two seconds or 66,000
+bytes. The encoded audio and program share the 16 KiB limit. An invalid file stops the invocation
+before sending a program. See the [computer package](../computer/README.md) for conversion and
+a complete call. A simulated receipt confirms execution in the simulator only.
+
+The backend can read the assignment with `GET /v2/embedded-device` on an API-only server. Send
+`AgentRun-Workspace` and a bearer token whose id is listed in `AGENTRUN_WORKSPACE_TOKENS`. Omit
+`AgentRun-Caller`. The response contains only `{"provider":"cmp-abcdefghijkmnpqr","online":true}`.
+A fresh reservation returns 404. Once revoked, the same reservation still returns 404, with
+`error.details.reason` set to `reservation_retired` and `error.details.provider` naming the retired id.
+The operator must reserve a new id before another pairing.
+`online` is true while this server has a live connection with an accepted driver handshake. An offline
+board or a connection relayed to a separate runner returns `false`. A missing grant, another workspace,
+or a missing, invalid or revoked pairing returns `404 not_found`.
+
+To enroll a StackChan K151 on an API-only server, the operator generates a unique id for this enrollment
+(`cmp-` followed by 16 random characters from `abcdefghijkmnpqrstuvwxyz23456789`) and configures the grant
+above before issuing a code. Keep the backend routes private. The board needs only the exchange and WebSocket
+routes over TLS.
+
+1. The backend uses the same headers as the assignment read to send
+   `POST /v2/embedded-device/pairings` with only `{"provider":"cmp-abcdefghijkmnpqr"}`.
+   `201` returns `code` and `expires_at` (UTC). Show the code only to the person pairing the board.
+   It expires after ten minutes, works once and replaces the previous code for that reservation.
+2. The board sends `POST /v2/embedded-device/pair` with only `code`, `name` and its `hello` object.
+   The code is the credential. Omit Authorization, cookies, workspace and caller headers. The board
+   must report protocol `0.3`, kind `embedded`, OS `esp-idf`, architecture `xtensa`, maker `M5Stack`,
+   model `StackChan K151`, only the `wasm` group and both `wasm.named` and `wasm.mic_event` enabled.
+   `201` returns `computer` and `token` to the board alone. Never log codes or tokens. Wrong, expired,
+   replaced or consumed codes return `404`. Operator pairing codes do not work here.
+3. The board connects to `/v2/embedded-device/attach` with its bearer token and the
+   `agentrun.computer.0.3` WebSocket subprotocol. It answers the same hello on each connection,
+   including when reconnecting to reach a separate runner. A hosted machine token is refused.
+4. To retire the board, the backend sends `DELETE /v2/embedded-device/cmp-abcdefghijkmnpqr` with
+   its workspace headers. A successful `204` revokes the token and closes the live socket. Both issuance
+   and removal require the exact expected provider. A stale provider returns `404`. Issuing a code for
+   an already paired or revoked id returns `409`. Use a fresh id and update the grant for a new enrollment.
+
+With the single grant and a launch hook, this same workspace backend can subscribe an assigned agent to a double clap.
+Use `POST /v2/triggers` with a `start_run` target and the following source.
+
+```json
+{"kind":"device","computer":"cmp-abcdefghijkmnpqr","event":"board.double_clap"}
+```
+
+The agent must select the reserved board and allow its embedded tools. An administrator can create
+the trigger disabled and enable it after confirming the intended run and budget. With either grant
+format, a workspace member can pause the subscription with `{"enabled":false}`. Changing run limits
+or resuming it requires the workspace backend. The API-only server refuses manual firing. A paired board can submit a double clap to
+`POST /v2/embedded-device/events` with its bearer token and
+`{"id":"0123456789abcdef0123456789abcdef","type":"board.double_clap","gap_ms":450,"peak":2000}`.
+Never send samples. If delivery is uncertain, retry promptly with the same id. Outside its visible
+history each trigger keeps up to 5,000 event keys from the past day, dropping the oldest first.
+Once the key is gone, replaying a clap can start another job. A `202` acknowledges the report
+without revealing any matching triggers. The signed launch hook identifies these starts with `source_kind: "device"`, with the payload
+marked as untrusted. A deactivated trigger, a removed assignment or a revoked board cannot authorize
+a fresh start from an earlier handoff.
+
+#### Multiple reservations and event-only devices
+
+For independent devices, use `AGENTRUN_EMBEDDED_GRANTS` **instead of** the single setting on the API-only
+server and every runner. Each entry reserves a fresh computer id before enrollment. Here is one example.
+
+```sh
+export AGENTRUN_EMBEDDED_GRANTS='[{"workspace":"org:one","computer":"cmp-aaaaaaaaaaaaaaaa","profile":"thermometer.v1"},{"workspace":"org:one","computer":"cmp-bbbbbbbbbbbbbbbb","profile":"board.v1"}]'
+```
+
+Choose 1 to 16 exact records. A repeated computer id, duplicate key, invalid entry, unknown profile or setting
+both variables disables all grants. Reserve a fresh, randomly generated id for each device. A change of workspace,
+profile or grant format cannot transfer a pairing. Revoke before changing a reservation.
+
+To show all reservations in one read, the API-only backend sends `GET /v2/embedded-device/reservations`
+with the same workspace token and `AgentRun-Workspace` header as the assignment read. Omit
+`AgentRun-Caller`, query parameters and the request body. The response uses `Cache-Control: no-store`
+and lists only that workspace's reservations in grant order. The single legacy setting or a workspace
+without grants returns 404. For the example above, a response could look like this.
+
+```json
+{"devices":[{"provider":"cmp-aaaaaaaaaaaaaaaa","profile":"thermometer.v1","status":"offline"},{"provider":"cmp-bbbbbbbbbbbbbbbb","profile":"board.v1","status":"unpaired"}]}
+```
+
+Offer pairing only for `unpaired`, which means no pairing exists even if a code is pending.
+An eligible pairing is `online` after a confirmed handshake on this server and `offline` otherwise.
+A revoked pairing for this exact reservation is `retired`. Any other existing pairing is
+`unavailable`, including one whose workspace or profile changed.
+
+Use the backend headers, issuance and retirement routes above for each provider. Read status with
+`GET /v2/embedded-device?provider=cmp-aaaaaaaaaaaaaaaa`. Omitting the provider works only when that
+workspace has one reservation. The same code exchange accepts the K151 hello above for `board.v1`
+and this exact hello for `thermometer.v1`.
+
+```json
+{
+  "protocol": "0.3", "version": "0.3.0", "kind": "embedded", "os": "esp-idf", "arch": "xtensa",
+  "groups": ["events"], "device": {"maker": "Lab", "model": "Thermometer"},
+  "features": {"events.temperature_f": true}
+}
+```
+
+A thermometer bridge may instead report its own OS (`linux`, `macos`, `windows`) and architecture
+(`x64`, `arm64`, `arm`, `ia32`). Keep the other fields unchanged. A sensor can report without a socket.
+If connected, it must keep its profile. An events-only device cannot be an agent's computer.
+
+With a launch hook configured, the workspace backend can create a subscription with `POST /v2/triggers`.
+Set an appropriate budget and confirm the agent and threshold before enabling it with `PATCH /v2/triggers/{id}`.
+
+```json
+{
+  "name": "Warm room", "enabled": false,
+  "source": {
+    "kind": "device", "computer": "cmp-aaaaaaaaaaaaaaaa", "event": "sensor.reading",
+    "metric": "temperature", "unit": "F", "above": 85
+  },
+  "target": {
+    "kind": "start_run", "agent_id": "monitor",
+    "input": {"content": "Report the temperature."}, "max_cost_usd": 0.5
+  }
+}
+```
+
+For a clap, substitute `{"kind":"device","computer":"cmp-bbbbbbbbbbbbbbbb","event":"board.double_clap"}`
+and send the existing clap report. Either source can start an agent without a computer. To use a board as
+output, assign that device in the same workspace and explicitly allow its embedded tools. The source can
+be a different device. Manual firing is unavailable. The normal signed launch hook and run limits apply.
+Use the scoped backend token without a caller to start the handed firing. The API and runner recheck the
+subscription, pairing and permissions before starting work.
+
+The thermometer posts one report to `/v2/embedded-device/events` with its own bearer. Generate a new
+16-byte lowercase hex id per reading. Replace `observed_at` with its actual Unix time in milliseconds.
+
+```json
+{"type":"sensor.reading","id":"0123456789abcdef0123456789abcdef","metric":"temperature","unit":"F","value":86.5,"observed_at":1700000000000}
+```
+
+Readings must be finite, at most 120 seconds old and at most 5 seconds ahead. For each subscription the first
+reading sets the baseline. A later reading fires only when the previous reading was at or below `above`
+(−100 to 250 inclusive) and the new one is higher than that threshold. At 85°F, the sequence
+84, 85, 86, 87, 85, 86 fires on readings three and six. The baseline survives restarts. A disabled subscription
+accepts no readings and starts over when enabled. Retry an uncertain report unchanged only while fresh.
+A reading every 30 seconds stays below 5,000 keys per day, including non-crossings. Equal or earlier times
+cannot move the baseline. A `202` returns `{"firings":[]}` or matching `{"key":"fir_…"}` entries.
+A key identifies a firing. The launch hook and run history show whether a job actually started.
+
+#### Workspace callers
 
 A backend that serves many people on one server token names the person each request is for in the `AgentRun-Caller`
 header, 1 to 128 letters, digits, `:`, `.`, `_`, `@` or `-`, an opaque name the server keeps on each run that request
@@ -5392,7 +6096,11 @@ with its group or workspace, by its runner (a run whose tools run in the server'
 
 `agentrun-serve workspace-backfill FILE [--apply]` puts agents made before the backend sent the header in a workspace:
 FILE is `{"<agent id>": "<workspace>"}`. It sets an agent with none, refuses one in another workspace and keeps it, and
-without `--apply` writes nothing and prints what it would do. On SQLite it adds the workspace columns first when a server
+without `--apply` writes nothing and prints what it would do. It never writes an agent the server owns: one whose
+external source is among the server's own (`SERVER_SOURCES`, the shared agents behind its in-process starts, such as a
+held computer's). Such an agent serves every workspace only while it is in none: one in none is skipped and stays
+there, and one a workspace already holds is named, since the server's own starts answer 404 until its workspace is
+cleared. Either exits 1, as a refused agent does. On SQLite it adds the workspace columns first when a server
 of this build has not yet opened the store. A store behind this build (on Postgres, below migration 0040) is refused with
 exit 2 and never migrated: start a server of this build once, then run it again.
 
@@ -5703,6 +6411,107 @@ retried. A refused call is never sent and frees its slot under `most`. A call wh
 is refused unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the
 host, so its call of a checked tool is refused, as for any quota.
 
+#### A run's GitHub token from its operator
+
+A hosting operator that holds its users' GitHub App connections can give a run a GitHub installation token for its
+shell, so `git push` and `gh` work in the agent's own commands. The operator mints the token; this server holds no App
+key for it and hands the operator no compute provider key.
+
+1. **Capability.** `GET /v2/capabilities` answers `features.github_operator: true` on a server with a launch hook
+   (`AGENTRUN_LAUNCH_HOOK_URL` and a usable `AGENTRUN_LAUNCH_HOOK_SECRET`), and `false` on one without.
+2. **Opt in at the start.** `POST /v2/agents/{id}/runs` and `POST /v2/runs` take `"github": "operator"`. Any other value
+   is refused with 422 `not_an_option`, and the field on a server without a launch hook with 422 `not_allowed`. The run
+   keeps it for every later turn and claim (continuations, a claim taken again, a replacement computer), and its read
+   shows it. It is a plain field: it counts toward the request's `Idempotency-Key` fingerprint.
+3. **The ask.** Before a shell command of such a run, when the run holds no token or its token has under 30 minutes
+   left, the server POSTs to the hook, signed as every hook ask is, and waits at most 10 s:
+
+   ```json
+   { "kind": "github_token", "event_id": "8b0c5f8e-...", "run_id": "run_...", "agent_id": "builder",
+     "labels": { "job": "job_123" } }
+   ```
+
+   `webhook-id` is the `event_id`, a new UUID per ask. A runner apart from the server asks through it (as a learning
+   judge's ask goes), so the hook's secret never leaves the server; the answer crosses the store sealed under the
+   server's seal key. Commands that start together share one ask.
+4. **The answer.** `200 {"token": "...", "expires_at": "<ISO-8601>"}` gives the run that token. Anything else gives it
+   none: `200 {"unavailable": "<code>"}`, any other status or body, no answer in 10 s, or a token with 30 minutes or less
+   to go. The command then runs without GitHub's variables, and the run asks again no sooner than 60 s later. Neither
+   the token nor the answer's body is ever written to the model's context, the timeline, a trace, a log, the labels or
+   an error message.
+5. **Each command's environment.** The command, and no file, is given:
+   - `GH_TOKEN=<token>`, `GH_PROMPT_DISABLED=1` and `GIT_TERMINAL_PROMPT=0`;
+   - two git config entries through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, appended after
+     any entries the command already has: `credential.https://github.com.helper` set empty (which drops every helper an
+     image or a config file set for that host), then the same key set to
+     `!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f`.
+
+   This holds for the native bash tool and the `exec` of a host tool, a CLI harness's shell, a pane's tool commands
+   (pi's and Claude Code's, through the pane bridge; Codex's, through the runner's relay to its exec server, and a
+   person's own `!command` in a Codex pane), Archil's serverless exec and a computer's `process.start` and `exec.run`
+   (computerd puts a call's environment over the image's). In a Codex pane the variables are added to each
+   `process/start` on its way from Codex to the exec server, after any keys the command asked for with
+   `agentrun-secret`, so Codex, its rollout and the TUI never see them, and what each command prints reaches them cut of
+   the token. A computer with no shell gets nothing. A kept or
+   persistent computer, and a persistent workspace disk, keep nothing of it: the token is never written to the agent's
+   command line, a file, `/etc/agentrun/image.env`, the run's disk, `$HOME`, `/tmp`, a repository's `.git/config` or a
+   remote URL. One exception is how Archil's serverless exec takes an environment: as every variable of such an exec
+   always has, the token travels in Archil's exec request and sits in the arguments of the exec's own wrapper
+   (`env -i -- NAME=value`) inside that exec's one-off container while the command runs.
+6. **Held and revoked.** Each token joins the runner's redactor (and the run's journal cut) before any command is handed
+   it, and the server's secret list while it is live. When the claim lets the run go, the runner revokes every token
+   it was handed, best effort (`DELETE https://api.github.com/installation/token` with `Authorization: token <token>`).
+   So hand each run a token of its own: a token shared between runs stops working when the first of them is let go.
+7. **A pane's repository, in a workspace.** EXPERIMENTAL (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`). A pane run that names a
+   repository (its start's `repo`, or its agent's one) has the server clone it, push its branches (the agentrun MCP tool
+   `push_branch`) and open its pull requests (`open_pull_request`). Those use the server's GitHub App, which a run in a
+   workspace is never given: the App is the server operator's, not a workspace's. A workspace's pane run started with
+   `github: "operator"` uses its operator token for them instead, on the server's side alone. The clone's and the push's
+   git read it from their stdin, the pull request sends it in its `Authorization` header, and nothing of it goes to the
+   pane's CLI process, argv, a file or the workspace. Any pane whose commands run through the pane's tool bridge (today
+   pi, Claude Code and agy) has each command handed the token in its own environment, as a headless run's commands are
+   (items 1 to 6). A Codex pane's commands don't run through the bridge: each is handed the token on its way to Codex's
+   exec server instead, and Codex's own process holds none. Where the region runs
+   no command on its own, the clone runs in a sandbox the claim starts from the run's own computer, and that sandbox's
+   git is handed the token for the clone. It is the same token the run's commands would be handed, held and revoked the
+   same way: once, when the claim lets the run go, not after each use. Its permissions are whatever the hook's host
+   minted. What the server does with it stays narrow: the run's one repository, a push never to the repository's default
+   branch, and a pull request only from a branch the pane pushed. A pane's clone borrows the workspace's mirror of the
+   repository only when the run's own keep of it just fetched with the run's token; a keep that fails, a run with no
+   token among them, borrows no older generation, and the clone goes to GitHub with whatever access the run has. On
+   Archil, a mirror fetch already sent runs on to its own deadline after the pane ends (Archil's exec can't be stopped
+   once sent), but its token is revoked when the claim lets the run go. The revoke stops the fetch's new requests to
+   GitHub, not a transfer already authenticated, which may finish after it; a fetch cut short updates no ref, and the
+   next keep removes what it left half written. On Archil the token also rides in the exec's line, which holds at most
+   1024 bytes: an operator token past about 750 characters doesn't fit, and its clone and mirror keep are refused, never
+   staged on the disk. A checkout made without a mirror is partial (`blob:none`): history it lacks is fetched only by a
+   command that holds a credential. A repository a run clones, with an operator
+   token or otherwise, and its mirror are readable by every pane on that workspace's disk, so put a private repository
+   only in a workspace whose members may read it. A workspace's pane run without `github: "operator"`, or one whose hook
+   gives no token, clones only a public repository, and its pushes and pull requests are refused in words that say why.
+
+**Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
+prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a
+command's environment. AgentRun writes the token nowhere, and every token is revoked at the claim's release. A command
+that prints its environment (`env`) puts the token in its output: that output reaches the model, the timeline and the
+journal cut of it, but a copy the output leaves on a disk (Archil's exec spills a command's output to files it deletes
+once read; a background process's log) is not cut, and holds a token that stops working at the release.
+
+**Limits.**
+
+- A background process (`process.start`) keeps the token it started with: one that runs past that token's expiry, or
+  past its claim (a park that keeps the computer revokes the claim's tokens), loses GitHub access. Start it again to
+  give it a fresh token.
+- A background process, a computer's shell op and a Codex pane's command are given their entries counted from the
+  call's own environment, not the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries
+  replaced for those calls.
+- A token the run never takes (one whose answer arrived after its 10 s bound, or one that is not token-shaped) is not
+  revoked by AgentRun; it lapses at its expiry.
+- A run under a bash policy (`tool_settings.bash.policy`, today only `read-only`) is handed no token: the read-only
+  policy turns git's network transports off, and a policy is never loosened.
+- A Codex pane's command that names a 1Password key `GH_TOKEN` with `agentrun-secret` gets the operator's token in that
+  variable instead, as a pi or Claude Code pane's does.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:
@@ -5822,11 +6631,13 @@ with no stream and no session. It speaks protocol revision 2026-07-28 and the on
 its `_meta`, and its `MCP-Protocol-Version`, `Mcp-Method` and (for `tools/call`) `Mcp-Name` headers say what its body
 says, else it is `400` `HeaderMismatch` (-32020). `server/discover` answers the versions, the capabilities (`tools`, and
 `extensions`: the Tasks extension, below) and the instructions; it and `tools/list` say a client may keep them for an
-hour (`ttlMs`, `cacheScope` `public`). Each 2026-07-28 result is `resultType` `complete` and names this server in its
+hour (`ttlMs`, `cacheScope` `public`). A 2026-07-28 result has `resultType` `complete` or `task` and names this server in its
 `_meta`; a method the endpoint lacks there (`initialize` and `ping` among them) is `404`. A version it does not speak is
 `400` `UnsupportedProtocolVersion` (-32022), listing those it does. An older client opens with `initialize`, which agrees
-its version (else 2025-11-25), and is answered as before. `whoami` and `runs_files` declare an `outputSchema`; the
-others' structured content is their route's JSON.
+its version (else 2025-11-25), and is answered as before. `tools/list` gives an `outputSchema` for `whoami`, `runs_files`
+and all `computers_*` and `disks_*` tools. It describes the tool's `structuredContent`, including refusals and the result
+of a completed task. `computers_search` and `computers_code` put their text in `structuredContent.text` and keep
+images in `content`. A `computers_call` answer cut at 64 KiB has `truncated: true` and the shortened `text`.
 
 A 2026-07-28 client that declares the [Tasks extension](https://modelcontextprotocol.io/extensions/tasks/overview)
 (`io.modelcontextprotocol/tasks` in its `clientCapabilities.extensions`) gets `runs_start`'s run as a task:
@@ -5846,7 +6657,16 @@ hand-back route). A workflow run a person paused stays `working`, its `statusMes
 application can stop, an SDK run or a CLI session's, is `409` `not_continuable`) is its error, `-32602` with the
 route's `code` in its `data`. Each takes the task id as its `Mcp-Name`; an unknown task is `-32602`, and a
 caller that does not declare the extension is `400` `MissingRequiredClientCapability` (-32021). A client that does not
-declare it gets the queued run, as before. Its twenty-two tools, the twelve computer tools among them (below):
+declare it gets the queued run, as before.
+
+For a Tasks client, `computers_start` returns the computer immediately if it comes up within the wait. If it is
+still starting, the client gets a task with ID `start:<first run id>`. Poll `tasks/get` with that ID. Each poll
+advances the same start through `GET /computers/held/{id}` and reports `working` until the start ends. On
+`completed`, check `result.isError` for a refusal. On success, use `result.structuredContent.id` for calls and
+release. The result matches a retry under the same key (`why: "replayed"`), so the computer's ID can differ
+from the first run's if another provider supplied it. `tasks/cancel` requests release of a pending start.
+
+The endpoint offers twenty-nine tools.
 
 | Tool | Routes |
 | --- | --- |
@@ -5859,15 +6679,22 @@ declare it gets the queued run, as before. Its twenty-two tools, the twelve comp
 | `runs_files` | `GET /runs/{id}/files`, or one file's text up to 64 KiB. |
 | `runs_respond`, `runs_cancel` | `POST /runs/{id}/messages` (`idempotency_key` is its `Idempotency-Key`), `POST /runs/{id}/cancel`. |
 | `computers_providers` | `GET /computers/providers`: the providers that can give a computer here, ranked, each other one skipped saying why, and the ones with no keys here as one `unconfigured` list (`GET /computers`). |
-| `computers_start` | `POST /computers/held`, waiting until the computer is up (50 s at most, then `starting` with its `idempotency_key`); the next pick when one is at capacity. |
+| `computers_start` | `POST /computers/held`, waiting up to 50 s, then a task for a Tasks client or `starting` with its `idempotency_key` for other clients. |
 | `computers_call`, `computers_release` | `POST /computers/held/{id}/call`, `DELETE /computers/held/{id}`. |
 | `computers_exec` | `POST /computers/held/{id}/exec`; to a client that takes MCP tasks, a task its `tasks/get` follows through `/call` while it runs, and once it ended through `GET /computers/held/{id}/exec/{process_id}` (which keeps its end: `ended_by`, and `ttlMs` to its `kept_until`). |
 | `computers_push` | `POST /computers/held/{id}/push`, the archive given as `tar_base64` or downloaded from an https `url` on a public host. |
 | `computers_volumes`, `computers_volume_delete` | `GET /computers/volumes`, `DELETE /computers/volumes/{name}`. |
-| `computers_port` | `POST /computers/held/{id}/ports`: a port of the computer open through its provider's own tunnel, its URL and the token that guards it. |
+| `computers_port` | `POST /computers/held/{id}/ports`: start the server first, then open its TCP port through the provider's tunnel. Keep the returned token secret. If nothing listens on loopback or all interfaces, the relay provider returns `424 upstream_failed` before opening a tunnel. If the server stops later, an HTTP request that reaches the relay gets a 502 naming the port. |
 | `computers_list` | `GET /computers/held` (`name` filters), the ones let go in the last day too, and each start still on its way, `starting`. |
 | `computers_search` | None: the typed `computers` API a `computers_code` script calls, as TypeScript declarations rendered from the computer tools' schemas and docs. |
 | `computers_code` | The routes of the computer tools a script calls: `computers.<name>(args)` is `computers_<name>`. |
+| `disks_list` | `GET /workspace/disk` shows the disk's id, whether it is pending and each agent's folder. |
+| `disks_files` | `GET /workspace/disk/files` lists `desk/` and `agents/` by default, or the folder given as `under`. |
+| `disks_read` | `GET /workspace/disk/files/{path}` reads up to 64 KiB of text and gives the file's download URL. |
+| `disks_write` | `PUT /workspace/disk/files/{path}` creates or replaces a file with the UTF-8 text in `content`. |
+| `disks_delete` | `DELETE /workspace/disk/files/{path}` removes one file and answers `{path, deleted: true}`. |
+| `disks_search` | None: the typed `disks` API a `disks_code` script calls, as TypeScript declarations rendered from the disk tools' schemas and docs. |
+| `disks_code` | The routes of the disk tools a script calls: `disks.<name>(args)` is `disks_<name>`. |
 
 Each tool calls its routes in process, with the caller's token, so it checks and answers as they do: the route's JSON is
 the result's structured content (and its text), and a refusal is a result with `isError` holding the route's `error`. A
@@ -5884,7 +6711,30 @@ what to read to learn whether it took effect, `retryable: false`. The endpoint t
 page's session cookie is never taken there), refuses a browser `Origin` other than this server's own, and on loopback
 refuses a `Host` that is not a loopback name, as every route does.
 
-**Computer tools.** Always listed: ten tools that get a client a held computer from the best provider here and let it go, each one of the [held computers' routes](#a-computer-held-for-you), so they rank, start, fall back and let go as the routes do: `computers_providers` (the providers whose keys and daemon are ready here, a vendor's sandbox on a server whose run folders are on its own disk too, since a held computer mounts no run folder; ranked by measured boot time, round trip and price, each with its isolation, GPU types and images, the image its operator names here, `AGENTRUN_E2B_TEMPLATE` or `AGENTRUN_DAYTONA_SNAPSHOT`, first), `computers_start` (falling back to the next pick when one is at capacity), `computers_call`, `computers_exec` (a long command in the background), `computers_push` (a tar of code unpacked into a folder, skipped when its `files_hash` is the last push's), `computers_volumes` and `computers_volume_delete` (the named volumes a sandbox's `volumes` mounts), `computers_port` (a port of the computer open through its provider's tunnel), `computers_list` and `computers_release`. The measured table ships in the package and is judged by its own dates, never by the clock: a provider whose last conformance pass is more than 14 days before the table's newest measurement is skipped, one measured with no pass is offered last saying why (`demoted`), and each pick's `age_days` shows how old its measurement is on this server's clock without changing the order. `computers_exec` answers a client that declares the Tasks extension a task, `exec:<computer id>:<process id>`: `tasks/get` says `working` with the ends of its output, then `completed` with its `exitCode`, `signal`, `ended_by` (`itself`, or `release`, `cap` or `idle` when its computer's let-go killed it) and the last 24 KiB of `stdout` and `stderr` at most (as text when both are UTF-8, else base64 of every byte; less when the answer would pass 64 KiB, cut from the start of the longest, its `note` naming the first byte shown of each), its end kept from then for a day (`ttlMs` from its `createdAt` to when that end goes, as the extension counts it; `null` while it runs), and `tasks/cancel` kills it (`process.signal` KILL); once `computers_release` let the computer go, `tasks/get` answers the end the release kept for a day (one still running then killed by it, `ended_by` `release` in the release's `processes`), and a task with no end kept is `-32602`. Any other client gets its `process_id` and a `poll` line: `process.wait` with `timeoutMs` 50000, under the 60 s Claude Code cuts a tool call that sends nothing at unless its `MCP_TOOL_TIMEOUT` raises it, then `process.read`. A client says what it needs, not which vendor: `gpu` ({type, count}, by the vendor's own type names), `image` (one the provider offers for the kind by name) and `isolation` (the least it takes: container < gvisor < microvm = vm < machine), and a sandbox's or a desktop's size (`size` by name, or `cpus` and `memory_gb` at least, each pick listing its `sizes`), on both `computers_providers` and `computers_start`; the router picks only among providers whose descriptor's configuration gives them, says why it skips each other one, and a named provider that can't is refused in words. The start's answer says what the computer got as its run reads it (`image`, `gpu`, `size`). `computers_start`'s `idempotency_key` is the start's `Idempotency-Key`: a retry answers the computer the first call got and makes no run. A start given none is made under one of the tool's own (`mcp-<uuid>`). A start not up within 50 s goes on, its walk stepping to its end, and the tool answers `{id, state: "starting", idempotency_key, next}` (a retry under the key with `wait: false`, one step); `computers_start` again with the same arguments and key moves that same start on and answers the computer once it is up (its `id` the run of the provider it came up on, as the route's is: another than the `starting` one's after a fallback), and `computers_list` lists the start meanwhile, `starting` under its `id` with the provider it is on, from its runs as stored, until the start's deadline (one past it with no computer up is over, as every read of it finds): it only reads (its `readOnlyHint` holds) and moves no start on. `computers_release` answers `released: "requested"` once its release outlives 50 s; it goes on. `computers_call` asks the computer to wait 50 s at most: an `exec.run` with no `timeoutMs` gets 50000 and one over it is refused (`params.timeoutMs`), pointing to `computers_exec`, since the computer kills a command still running at its `timeoutMs` (SIGTERM to it and every process it started, SIGKILL 2 s later), and an answer with `timedOut` says so in its `note`; a `process.wait`'s `timeoutMs` is capped at 50000, a `note` saying so; an `input.actions` batch that takes more is refused (`params.actions`), nothing sent, counting its waits, holds and the `ms` its actions name, and where `ms` is left out the computer's own (a `long_press` 800 ms, a `swipe` 300, a `pinch` 400 on a phone), 60 ms in a double tap and 100 ms before an action that follows a `key`; and a `ui.act`, which runs its steps, settles (up to 3 s for each window it reads: the window of an app that came in front unless it waits for a window, its own, and an expect's window; after a verified `set`, half a second and the reads again) and waits for its expect one after the other, is refused with nothing sent when what its steps hold a phone for (each step up to 400 ms waiting for a sign it landed; a drag's `ms`, 300 when it names none; with `foreground: true` a right click's 800 ms touch, 60 ms between a click's taps, 500 ms for a field typed into to take the focus, and a scroll's swipe, its larger of `dx` and `dy` in ms, 300 at least, plus 30), the settle and its expect's `timeoutMs` (5000 when left out) add up to more than 50000 (`params.expect.timeoutMs`, or `params.steps` when the steps alone leave no room), never cut short once its steps have changed the screen. The first provider's run is created under the key in a key space of the routes' own that no client's `Idempotency-Key` can name (so a `POST /runs` under `job` is never a start's), each next one under an id made from the first's, and a retry reads them back (`AgentRun-Replay-Only`). A retry answers only a run a start made: any other is refused (`idempotency_mismatch`), never released or cancelled. What the tools add to the routes: their arguments' names (`minutes` for `hold_minutes`, `max_seconds` for `limits.max_seconds`, `gpu`, `image` and `isolation` for `needs`), `computers_call`'s exec timeout and waits of 50 s at most, a screen shot read whole and answered as an image, output as text where it is UTF-8, and an answer cut at 64 KiB. Every token holder can start computers on the providers whose keys this server has; with no provider ready, `computers_providers` says why for each one, the ones with no keys here as one `unconfigured` list of names, and `computers_start` is refused `computer_unavailable` with what it skipped (`skipped` and `unconfigured` alike). A server whose token holders must not spend those accounts saves no provider keys. A held computer is let go once no call came for its minutes (30 by default, 120 at most), at `computers_start`'s `max_seconds` (its `limits.max_seconds`), by `computers_release`, and by the janitor once it is past its deadline or its run is over; no spend cap ends it, and a `max_cost_usd` sent to `computers_start` is refused saying so. `computers_start`'s `name` labels it, and `computers_list` shows each one's `name`, `state`, `age_s`, `gpu_seconds` and, once it ended, `ended_by`.
+**Computer tools.** Always listed: ten tools that get a client a held computer from the best provider here and let it go, each one of the [held computers' routes](#a-computer-held-for-you), so they rank, start, fall back and let go as the routes do: `computers_providers` (the providers whose keys and daemon are ready here, a vendor's sandbox on a server whose run folders are on its own disk too, since a held computer mounts no run folder; ranked by measured boot time, round trip and price, each with its isolation, GPU types and images, the image its operator names here, `AGENTRUN_E2B_TEMPLATE` or `AGENTRUN_DAYTONA_SNAPSHOT`, first), `computers_start` (falling back to the next pick when one is at capacity), `computers_call`, `computers_exec` (a long command in the background), `computers_push` (a tar of code unpacked into a folder, skipped when its `files_hash` is the last push's), `computers_volumes` and `computers_volume_delete` (the named volumes a sandbox's `volumes` mounts), `computers_port` (a port of the computer open through its provider's tunnel), `computers_list` and `computers_release`. The measured table ships in the package and is judged by its own dates, never by the clock: a provider whose last conformance pass is more than 14 days before the table's newest measurement is skipped, one measured with no pass is offered last saying why (`demoted`), and each pick's `age_days` shows how old its measurement is on this server's clock without changing the order. `computers_exec` answers a client that declares the Tasks extension a task, `exec:<computer id>:<process id>`: `tasks/get` says `working` with the ends of its output, then `completed` with its `exitCode`, `signal`, `ended_by` (`itself`, or `release`, `cap` or `idle` when its computer's let-go killed it) and the last 24 KiB of `stdout` and `stderr` at most (as text when both are UTF-8, else base64 of every byte; less when the answer would pass 64 KiB, cut from the start of the longest, its `note` naming the first byte shown of each), its end kept from then for a day (`ttlMs` from its `createdAt` to when that end goes, as the extension counts it; `null` while it runs), and `tasks/cancel` kills it (`process.signal` KILL); once `computers_release` let the computer go, `tasks/get` answers the end the release kept for a day (one still running then killed by it, `ended_by` `release` in the release's `processes`), and a task with no end kept is `-32602`. Any other client gets its `process_id` and a `poll` line: `process.wait` with `timeoutMs` 50000, under the 60 s Claude Code cuts a tool call that sends nothing at unless its `MCP_TOOL_TIMEOUT` raises it, then `process.read`. A client says what it needs, not which vendor: `gpu` ({type, count}, by the vendor's own type names), `image` (one the provider offers for the kind by name) and `isolation` (the least it takes: container < gvisor < microvm = vm < machine), and a sandbox's or a desktop's size (`size` by name, or `cpus` and `memory_gb` at least, each pick listing its `sizes`), on both `computers_providers` and `computers_start`; the router picks only among providers whose descriptor's configuration gives them, says why it skips each other one, and a named provider that can't is refused in words. The start's answer says what the computer got as its run reads it (`image`, `gpu`, `size`). `computers_start`'s `idempotency_key` is the start's `Idempotency-Key`: a retry answers the computer the first call got and makes no run. A start given none is made under one of the tool's own (`mcp-<uuid>`). A start still pending after 50 s continues. A Tasks client polls as described above. For other clients the tool answers `{id, state: "starting", idempotency_key, next}` (a retry under the key with `wait: false`, one step); `computers_start` again with the same arguments and key moves that same start on and answers the computer once it is up (its `id` the run of the provider it came up on, as the route's is: another than the `starting` one's after a fallback), and `computers_list` lists the start meanwhile, `starting` under its `id` with the provider it is on, from its runs as stored, until the start's deadline (one past it with no computer up is over, as every read of it finds): it only reads (its `readOnlyHint` holds) and moves no start on. `computers_release` answers `released: "requested"` once its release outlives 50 s; it goes on. `computers_call` asks the computer to wait 50 s at most: an `exec.run` with no `timeoutMs` gets 50000 and one over it is refused (`params.timeoutMs`), pointing to `computers_exec`, since the computer kills a command still running at its `timeoutMs` (SIGTERM to it and every process it started, SIGKILL 2 s later), and an answer with `timedOut` says so in its `note`; a `process.wait`'s `timeoutMs` is capped at 50000, a `note` saying so; an `input.actions` batch that takes more is refused (`params.actions`), nothing sent, counting its waits, holds and the `ms` its actions name, and where `ms` is left out the computer's own (a `long_press` 800 ms, a `swipe` 300, a `pinch` 400 on a phone), 60 ms in a double tap and 100 ms before an action that follows a `key`; and a `ui.act`, which runs its steps, settles (up to 3 s for each window it reads: the window of an app that came in front unless it waits for a window, its own, and an expect's window; after a verified `set`, half a second and the reads again) and waits for its expect one after the other, is refused with nothing sent when what its steps hold a phone for (each step up to 400 ms waiting for a sign it landed; a drag's `ms`, 300 when it names none; with `foreground: true` a right click's 800 ms touch, 60 ms between a click's taps, 500 ms for a field typed into to take the focus, and a scroll's swipe, its larger of `dx` and `dy` in ms, 300 at least, plus 30), the settle and its expect's `timeoutMs` (5000 when left out) add up to more than 50000 (`params.expect.timeoutMs`, or `params.steps` when the steps alone leave no room), never cut short once its steps have changed the screen. The first provider's run is created under the key in a key space of the routes' own that no client's `Idempotency-Key` can name (so a `POST /runs` under `job` is never a start's), each next one under an id made from the first's, and a retry reads them back (`AgentRun-Replay-Only`). A retry answers only a run a start made: any other is refused (`idempotency_mismatch`), never released or cancelled. What the tools add to the routes: their arguments' names (`minutes` for `hold_minutes`, `max_seconds` for `limits.max_seconds`, `gpu`, `image` and `isolation` for `needs`), `computers_call`'s exec timeout and waits of 50 s at most, a screen shot read whole and answered as an image, output as text where it is UTF-8, and an answer cut at 64 KiB. Every token holder can start computers on the providers whose keys this server has; with no provider ready, `computers_providers` says why for each one, the ones with no keys here as one `unconfigured` list of names, and `computers_start` is refused `computer_unavailable` with what it skipped (`skipped` and `unconfigured` alike). A server whose token holders must not spend those accounts saves no provider keys. A held computer is let go once no call came for its minutes (30 by default, 120 at most), at `computers_start`'s `max_seconds` (its `limits.max_seconds`), by `computers_release`, and by the janitor once it is past its deadline or its run is over; no spend cap ends it, and a `max_cost_usd` sent to `computers_start` is refused saying so. `computers_start`'s `name` labels it, and `computers_list` shows each one's `name`, `state`, `age_s`, `gpu_seconds` and, once it ended, `ended_by`.
+
+Before paying for a GPU, check each pick in `computers_providers`. Under `network.mode` of `allow`,
+`network.hosts` lists the permitted names, including wildcard rules, for ports 80/443 only.
+For example, Git over SSH on port 22 stays blocked even when its host is listed. The other modes are `none` and `open`.
+`network.managed_by` identifies the server or the vendor. The computer's start and read show its own launch
+policy, including the winning provider after fallback. A computer without a snapshot reports `unknown`.
+If a download is denied, name the blocked host (for example, `download.blender.org`) and ask the operator
+to review the list. This field is read-only.
+
+`computers_call` is for short calls only (up to 55 s). For longer commands use `computers_exec`: a client with
+MCP Tasks follows its task with `tasks/get`; any other client waits with `process.wait` and reads with `process.read`.
+Inside `computers_code`, use the returned `process_id` and the polling instructions. Scripts never have MCP Tasks.
+The synchronous `exec.run` limit is 50,000 ms. If a call timed out, check its effects before starting it again.
+
+**Disk tools.** If `disks_list` answers `not_found`, make the workspace's Archil disk with `agentrun fs setup` or
+`POST /v2/workspace/disk`. Give paths from the disk's root. To read a pane's files, call `disks_files` with
+`{"under":"wt/<pane>"}`, then pass a listed `path` to `disks_read`. A list cut at 2,000 files or 16 folders deep
+says `truncated: true`. For cut text or a binary file (`text: null`), download the whole file at `url` with the token.
+Only `desk/` and `agents/<agent>/` take writes and deletes. A write replaces the whole file and the entire MCP
+request must fit in 1 MiB. Deleting a folder gives `invalid_file_path`, deleting a missing file `not_found`.
+`disks_code {code, language}` runs a script over the disk tools as `computers_code` does over the computer tools
+(`await Promise.all(paths.map((path) => disks.read({path})))` reads many files in one tool call); `disks_search` answers
+its typed `disks` API. A disk call holds nothing billed, so its answer names nothing left held.
 
 **Code mode.** `computers_code {code, language}` runs a script over the computer tools in one tool call, as Cloudflare's
 Code Mode does for an API: `computers.<name>(args)` is the tool `computers_<name>` with those arguments, run with the
@@ -5908,7 +6758,9 @@ A number argument that arrives as a string holding one (`"minutes": "5"`) is ref
 words that say the client's tool list is older than the server's (naming `whoami`'s `schema`) and to reconnect: a client
 that never read an argument's type sends it as a string.
 
-A long command keeps its computer: the hold lets a computer go once no call came for its minutes (`hold_minutes`, `computers_start`'s `minutes`: default 30, at most 120) and no process the owner started in the background (`process.start` through `POST /runs/{id}/computer/call`, `POST /computers/held/{id}/call` or `computers_call`) still runs on it. When the count runs out, the runner asks the computer (`process.list`) which of those still run; while one does, the count starts again, and the hold's journal entry says so, so `computer.held.until` stays true. When it sees the last of them ended, the count starts once more, so the owner has at least the hold's minutes after the end (at most twice them) to read the result. A `process.list` that fails counts as none running. The computer's lifetime still bounds it: 24 hours at most, less on a provider whose own cap is shorter. A 3-hour training job runs to its end with no call in between; the computer is billed meanwhile, so release it once you have read the result.
+A long command keeps its computer: the hold lets a computer go once no call came for its minutes (`hold_minutes`, `computers_start`'s `minutes`: default 30, at most 120) and no process the owner started in the background (`computers_exec` or `process.start` through `POST /runs/{id}/computer/call`, `POST /computers/held/{id}/call` or `computers_call`) still runs on it. When the count runs out, the runner asks the computer (`process.list`) which of those still run; while one does, the count starts again, and the hold's journal entry says so, so `computer.held.until` stays true. When it sees the last of them ended, the count starts once more, so the owner has at least the hold's minutes after the end (at most twice them) to read the result. A failed listing on a capped computer leaves the command pending until the next check.
+The computer can keep accruing charges until the result is known, you release it, or it reaches
+`max_seconds`. A hold without a cap still expires on a failed listing. The computer's lifetime still bounds it: 24 hours at most, less on a provider whose own cap is shorter. A 3-hour training job runs to its end with no call in between; the computer is billed meanwhile, so release it once you have read the result.
 
 ```sh
 claude mcp add --transport http agentrun "$AGENTRUN_BASE_URL/mcp" --header "Authorization: Bearer $AGENTRUN_API_KEY"
@@ -5935,11 +6787,18 @@ harness this server does not run yet saves with a warning on `definition.harness
 `409 agent_not_runnable` with `details.harness`; it never runs on pi instead. This server runs pi always, and
 `claude-agent`, `codex` and `opencode` when each adapter's package, pins and provider endpoint check out; the harness's
 `reason` says what is missing. With a ChatGPT plan signed in, pi and codex need no key
-([on a ChatGPT plan](#on-a-chatgpt-plan)); claude-agent and opencode still do. `claude-agent` and `codex` install themselves on first use: AgentRun never ships the
-Claude Agent SDK or the Codex CLI, and the first run on each (or the first agent saved on it) installs the version AgentRun
+([on a ChatGPT plan](#on-a-chatgpt-plan)); claude-agent and opencode still do.
+
+An image built with `AGENTRUN_BAKE_HARNESSES` can supply `claude-agent` and `codex` directly. A verified install at
+the pin needs no link in the data and no fetch. Each claim checks it again. A refused install blocks that harness
+even if a copy exists in the data. On upgrade, stop older writers and check for `harness_links_clean` for each
+harness. If a volume mount already changed image permissions, start a fresh container after cleanup.
+See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md).
+
+Without the image's install, the first run on each harness (or the first agent saved on it) installs the version AgentRun
 pins (`@anthropic-ai/claude-agent-sdk@0.3.286`, `@openai/codex@0.174.0`) from npm into `<data>/harnesses/claude-agent`
-or `<data>/harnesses/codex`, with the npm that runs the server, once. Each install is pinned by the lock the server
-ships, `harnesses/claude-agent/` or `harnesses/codex/` (a package.json that names the package at the pin, and npm's lock
+or `<data>/harnesses/codex`, with the npm that runs the server, once. An API-only server never fetches a harness.
+Each install is pinned by the lock the server ships, `harnesses/claude-agent/` or `harnesses/codex/` (a package.json that names the package at the pin, and npm's lock
 for it: every package of the tree, the platform packages that hold the Claude CLI or the Codex binary and the peers'
 dependencies included, by sha512), which `npm ci --ignore-scripts --include=optional` holds every tarball to, from
 whichever registry the person's npm config names; a config that omits optional packages still gets this platform's CLI.
@@ -6115,12 +6974,16 @@ The built-in harnesses promise `exact`, `every_call` and `proxy`. These fields a
 
 ## Decision workflows
 
-A workflow's typed questions (its `judge`, `pick`, `sift`, `route` and `ask` nodes) run on a decision provider when
-this server's environment sets the provider's key. They are fast decisions, not agent turns: one request per node, with
-typed answers and their probabilities.
+A workflow's typed questions (its `judge`, `pick`, `sift`, `route` and `ask` nodes) run on a decision provider.
+Each node makes one request for typed answers and their probabilities.
 
-- Jev, TypeSafe's System One, through `@parcha/agentrun-jev`, answers a node that names no provider. Set
-  `TYPESAFE_API_KEY`: it is the route whose key stays out of a run's reach (below). `OPENROUTER_API_KEY` also works,
+For hosted Jev, [choose the model gateway account](#jev-on-a-model-gateway). Use the `jev` provider for
+Jev models on that route. Explicit Jev requests through the OpenRouter provider are refused before sending.
+With automatic routing the server uses the following provider keys.
+
+- Jev, TypeSafe's System One, through `@parcha/agentrun-jev`, answers a node that names no provider.
+  Both direct and gateway TypeSafe requests default to `jev-1.16.0`. Set the node's `model` to use another version.
+  Set `TYPESAFE_API_KEY`: it is the route whose key stays out of a run's reach (below). `OPENROUTER_API_KEY` also works,
   for Jev through OpenRouter, and so does a model gateway on OpenRouter: with `AGENT_MODEL_BASE_URL` on the host
   `openrouter.ai` and neither key set, Jev runs on `AGENT_MODEL_API_KEY`.
 - Parallel Decisions, through `@parcha/agentrun-decisions`, answers a node that says `provider: "parallel"`, with web
@@ -6213,12 +7076,24 @@ stays in every total.
   and a learning run its kept learning names. A replay or a shadow run a check or an audit starts while the `DELETE`
   runs holds it: `409 run_not_final` naming that run, the run not purged, and the next `DELETE` purges both. Once the
   run is purged, no replay or shadow run of it is started.
+- If a run negotiated `live_usage_v1`, its usage must also be final. A run purge checks every run made from it,
+  and an archived agent purge checks all affected runs before cleanup. A `409 run_not_final` with
+  `details.reason` set to `usage_not_final` lists `details.runs` and `details.missing_sources`. Late charges can
+  still arrive. Retry the DELETE when `GET /v2/runs/{id}/usage/live` reports `final: true`.
+  On an API-only server, erasing an externally owned run can still proceed immediately. A host that needs
+  the final bill should wait for it before erasing the run or deleting the external agent.
 - A live run (queued, working, waiting on a person or an approval, or held by a runner), or a live run made from it,
   is `409 run_not_final` (`details.runs`), nothing purged: cancel it first. A run that ended and takes a follow-up
   (idle), or that a person stopped, is not live. Such a run reads idle a moment before its runner writes it ended: a
   `DELETE` then waits for that, up to 30 seconds, and purges it.
 - A message, a trigger's message or a grade sent to the run while its `DELETE` runs waits for it, then is `410 purged`:
   nothing opens the run again or keeps a grade of it under its purge.
+- With Archil placement or a regional key enabled, Serve checks every agent that owns a disk named by
+  the launch. If any owner belongs to another workspace, deleting the run or its agent stops with
+  `403 forbidden`. Serve keeps the launch record and leaves the remote folder untouched. Ask the server
+  operator to verify disk ownership and correct the workspace assignment before resuming the deletion.
+  An older launch that named a disk by ID alone uses a current owner's region in preference to a removed
+  owner's record. A removed owner's record still identifies the account when no current owner remains.
 - `503 unavailable` while its folder on an Archil disk is not deleted there yet: the run is not purged, and the next
   `DELETE` finishes it, as it finishes a purge that stopped part way (its purge time is set last).
 - On disk. On both stores the purge deletes or blanks the rows above; what the database files keep differs.
@@ -6298,6 +7173,10 @@ with a disk still stored on the agent: turn Archil on again first), or a run's f
 (Archil failed, a computer still holds the folder, or Archil is off), or a trigger that reached the agent after the
 delete removed its triggers (the next `DELETE` removes it, its registration upstream first). A delete stopped
 part way (a crash) is finished the same way: every step is safe to do again.
+
+With Archil placement or a regional key enabled, a launch disk owned by an agent in another workspace
+stops step 3 with `403 forbidden`. The agent stays closed to new runs and its launch record stays available
+for cleanup. Have the operator verify disk ownership and correct the workspace assignment before retrying.
 
 ## The console
 
@@ -6562,14 +7441,28 @@ trigger create's answer is kept as a read answers it (a composio trigger's seale
 answer, a run's input among them, is kept and replayed as it was. A record an earlier server wrote with the body itself
 is rewritten at the start, and the log says how many.
 
+On Postgres (`AGENTRUN_STORE_URL`) the store keeps these answers, so every server on the schema replays them, and so does
+a server started on an empty data directory. A keyed request first writes a pending row for its key. Another request
+under the key, on any server, gets `409 idempotency_in_progress` until the first answers. If the first server goes down
+mid-request, the row stops holding the key 30 seconds after the server's last renewal, and the next retry does the work.
+A run create, a pause or resume, an SDK run start and a guarded message write their own receipt with their effect, so a
+retry after such a crash still answers what was done. Other routes do the work again, as after a restart without the
+answer. Each start imports the file's answers that are still within the window: a live answer or a request at work in
+the store wins, a pending row whose lease ran out gives way to the file's answer, and an answer naming a run or agent a
+delete forgot is not imported. The server still writes the file, so a rollback to
+a release that reads only the file replays the same answers. If that release purges a run or an agent, the next start
+of a newer server forgets the store's answers that name it.
+
 A completed agentic run's `result` is `{output: null, final_answer}`; a completed workflow run's is
-`{output: <the workflow's output>, final_answer: null}`. A completed run whose final answer the model's own output limit
-cut also has `cut`: `{reason: "output_limit", output_tokens, message}` (`output_tokens` null when the harness reports no
-count; `message` says it, e.g. "The answer was cut at the model's output limit (32000 tokens)."). `final_answer` is then
-the text the model wrote before the cut, never with the note in it. `cut` is absent on every other run, never null; its
-`reason` is a closed set, `output_limit` alone today. An answer cut at the output the run's spend cap left still fails
-the run (`run_failed`, in the cap's words, with `details.reason` `cap_cut`, read from the answer's stop on every harness
-AgentRun caps: pi, Claude Agents, Codex, Goose and agy).
+`{output: <the workflow's output>, final_answer: <terminal report or null>}`. A report or prose artifact writes
+`report_markdown` in the completed task. The run read serves that text even when `output.path` selects a different
+value. A prose artifact's `path` creates no workspace file. When an agent reaches the model's output limit, the runner can ask
+it to continue up to twice per run, in the same session and within the remaining budget. Each new request is billed
+normally. The runner joins the fragments before checking the output schema and serving `final_answer`.
+
+If the answer is still cut, the result includes `cut` with `reason: "output_limit"`, `output_tokens` for the last cut
+(null when unknown) and a message. If no text was produced, the run fails with `run_failed` and
+`details.reason: "output_limit"`. A spend cut stops immediately with `details.reason: "cap_cut"`.
 
 Every completed run's `result` also has `artifact` (`x-agentrun-serve: "artifact/1"`): `{main, embeds, problem}`, the
 deliverable a console shows first. What names it travels with the agent, never a guess from a file's name:
@@ -6581,7 +7474,8 @@ deliverable a console shows first. What names it travels with the agent, never a
   report, and a schema with none names nothing (`main` null: its fields are the answer). A save refuses an `x-artifact`
   that names no string property (`422`, field `definition.output_schema.x-artifact`).
 - An agent with no `output_schema`: its `final_answer` is the report (`field` `final_answer`).
-- A workflow: its terminal artifact node's file (`field` `artifact`), else its report node's `report_markdown`.
+- A workflow: its terminal artifact node's file (`field` `artifact`), else its report or prose artifact
+  (`field` `final_answer`).
 
 `main` is `{kind, path?, content_type?, size_bytes?, field, title?}`: `kind` is `report`, `html`, `video`, `audio`,
 `image`, `pdf`, `slides` or `file`, read from the file's extension; `path` is the run file (read it at
@@ -6617,7 +7511,11 @@ A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `
   that run: when its job compiles, the bar its check passes, how often its served answer is audited. The start must
   bring its own `model_key` and `max_cost_usd`, else `400 learning_needs_cap` and nothing starts or is stored, since all
   of its learning work spends that key inside that cap: the compile turn inside its claim, a check's replay runs on
-  their share of what the cap leaves, and an audit's shadow on what is left after that. A replay or a shadow that does
+  their share of what the cap leaves, and an audit's shadow on what is left after that. A start held to a turn budget
+  (`turn_budget_v1` pinned at its start) may leave out `max_cost_usd`: no cap is stored for it, and its learning work
+  shares what the turn's guard leaves instead, the guard less what the turn spent and holds (what the run booked counts
+  even before its usage catches up) and what that work took already (never what earlier turns spent, their compile turns included), with none when the turn's usage can't be read. The run's later steps, one a grade reopens on the same turn included, are admitted with what that work holds and spent, as a capped run's are. With an explicit
+  `max_cost_usd` it is bound by its cap as above. A start that is not held to a turn budget still needs both. A replay or a shadow that does
   not fit is dropped before it starts, nothing spent, and says so in words in the run's `learning_work.dropped` and in a
   `learning` row of its timeline. A follow-up keeps the numbers and spends its own key alone: once the run's turn ended
   (which erases its key), a message to it must bring `model_key` (the run's `max_cost_usd` still caps it), else
@@ -7010,17 +7908,26 @@ and says how its figure was reached.
   rounded as `usd` is. It is inside `usd`, never added to it: `usd` less `tools_usd` is what its model requests and its
   other decisions cost (Jev's, an OpenRouter model's, Parallel's model reached through OpenRouter). A paid call in a learning run's end-of-run turn is learning's (in `learning_usd`), never in
   `tools_usd`. A learning run a follow-up opened again counts its job and every follow-up turn, each round's end-of-run
-  turn left out, as its `usd` does: a follow-up's turns are the job's, not learning's. 0 when it made no paid call. Null while a paid call's charge is unknown (as `usd` is then); while the run
+  turn left out, as its `usd` does: a follow-up's turns are the job's, not learning's. 0 when it made no paid call. Null while a paid call's charge is counted at its hold; while the run
   is at work (until it ended, stopped or failed); and for an imported, native or SDK run, whose `usd` is its import's or its harness's own figure
   and whose tool calls the server never books. Each call's own charge is its span's `usd` on `GET /runs/{id}/trace`.
   Since `toolsusd/4`, the time of a browser a create race left running that the run never held is not in `tools_usd`:
   it is absorbed (`absorbed: "create_race"` on its usage line), booked in `usd` and never billed.
-- `billable_usd` (on `GET /runs/{id}` alone, `billable/1`): `usd` less what its absorbed usage lines cost, the figure a
-  caller bills the run's owner by. `usd`, `total` and `all_in_usd` keep the absorbed time so the run's cost record is
-  whole; `billable_usd` alone leaves it out. With no absorbed line it is exactly `usd` (an imported, native or SDK run
-  has none), so a run whose `usd` is known never has it null for want of a race; while the run is at work it is `usd`
-  less the absorbed time booked so far, read from the same journal records as `usd`, and a bound `usd` gives a bound. Null only when `usd` is null or an absorbed
-  line's cost is unknown.
+  Since `toolsusd/6`, nor is a paid call the run ended with no figure for (its charge unknown: cut by a stop or a lost
+  claim, or settled with none): it is absorbed (`absorbed: "cut_unpriced"` on its usage line) and never billed, so an
+  ended run's `tools_usd` is what its calls with a figure cost, where before it read null.
+- `billable_usd` (on `GET /runs/{id}` alone, `billable/3`) excludes every usage line with `billable: false` from
+  `usd` exactly once. For example, when a runner stops during a request and the next attempt sends it again,
+  the unfinished request is excluded even without an `absorbed` tag. While the run is active the deduction uses the same snapshot as `usd`.
+  An ended job has an exact bill if its journal matches the stored bound and all holds are on excluded
+  requests with a priced retry in the same session and logical turn.
+  The run read omits `upper_bound` and reports gross `usd` as null, keeping `so_far_usd` and `unpriced`.
+  The usage total keeps its bound. Learning room reserves that whole bound even though the bill counts
+  only the exact billable lines. If a hold is billable, a retry has no price, or the totals disagree,
+  the run keeps `upper_bound`, reports the full bound in `billable_usd` and leaves `learning_spend.bill_usd` null.
+  The `billable/2` exception still applies when an ended run's only unknowns are paid calls marked
+  `cut_unpriced` and the remaining costs are exact. Then `billable_usd` gives the known billable lines while
+  `usd` stays null. Otherwise an unknown total or excluded cost makes `billable_usd` null.
 - `GET /stats` (`cost.basis`) and `GET /usage` (`basis`) say the same words over the runs they sum: `estimate` when any
   run's is, else `reported` when any run's is, else `unpriced`. A run whose end stored no basis (one that ended before
   this, or a workflow run: its run read still says its basis from its booking) counts as `estimate` when it cost anything.
@@ -7072,14 +7979,31 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
 - A field a meter does not use is null, and so is a name the record does not keep: never `""`.
 - A charge of unknown cost makes its line's `usd` null, with `so_far_usd` and `unpriced` beside it, never $0. `total`
   joins the lines by the rule `cost.usd` is, so `total.usd` is the run's `cost.usd`, with the same `so_far_usd`,
-  `unpriced` and `upper_bound` beside it; the `tools` lines sum to `cost.tools_usd`.
+  `unpriced` and `upper_bound` beside it; the `tools` lines sum to `cost.tools_usd`, with one exception. When an off-key
+  paid call was acknowledged with an amount or receipt other than the provider amount this server's runner recorded for
+  it (a charge mismatch, logged `charge_mismatch`), that call's `tools` line carries the runner's amount and `total`
+  follows it. `cost.usd`, `cost.tools_usd` and `cost.billable_usd` keep the journal's booking, the acknowledged amount.
+  An acknowledgement on another receipt is refused: the run books nothing on that receipt, and the run's cap and the
+  runner's own check against it both keep the call at its hold, while its `tools` line carries the runner's amount. A
+  runner's amount above the hold is billed but counted at the hold, so a run can pass its cap by at most that
+  difference. An acknowledgement on the call's own receipt at another amount is booked at that amount on the run's cap;
+  the runner's own check counts the runner's amount at the run's rate. Only acknowledgements written after this server
+  records mismatches are corrected.
+- For a host that meters the run's model key itself, the off-key `tools` lines are the run's paid tools when this read
+  serves them. With no lines (a run the server cannot split), `cost.tools_usd` on the run read is the fallback. The
+  figure for a run with no meter of its own on the host and the learning split (`cost.learning_spend`) read `cost.usd`:
+  the split's room is the cap, divided by the run's highest rate on a run with `limits.rates`, less `cost.usd`, never
+  below 0. A $10 cap at rate 2 with a $3 job leaves $2 for learning. Which of these a host bills depends on how it
+  meters the run: no single read decides every bill.
 - Learning is not on the lines. A learning run's end-of-run turn is this server's work for the agent, not the run's
   task, and `cost.usd` leaves it out too; its spend is `learning_usd` on the run read.
 - When the lines can change: only while the run works. A follow-up opens an ended run again (a trigger's often does),
   and it ends again later. `ended_at` is the end the lines cover: keep it with them, and read again at `run.ended`, which
   fires at each end. A later read with another `ended_at`, or null, means the run moved since.
 - `lines` and `total` are null, with `reason`, while the run is at work (`running`), for a run whose figure is not its
-  booking's (`not_booked`: an imported, native or SDK run, or a CLI run whose model requests went past its proxy). A
+  booking's (`not_booked`: an imported, native or SDK run). A CLI run whose model requests went past its proxy has lines
+  (`runusage/11`; before, `not_booked` and none): what it booked, its paid calls and its browser and computers' time, as
+  any run's, and one `tokens` line for its model with `usd` null (`so_far_usd` 0, `unpriced` 1), so `total.usd` is null. A
   host that bills in credits answers `credits` (`credits/1`) for a run it billed that way, with `credits_charged`,
   `credits_held` and `charge_state` beside it, as on the run's `cost`; this server bills in dollars and never does. A
   host whose booking settles after the run ends answers `settling` (`runusage/10`) for an ended run until it does, with
@@ -7135,6 +8059,12 @@ already answered and calls already finished are reused, not sent again. What it 
 the cut claim sent and never finished, cut in flight or cut off by a crash. Those requests are the infrastructure's
 cost, not the task's.
 
+A deploy that rolls the runners stops the old ones one at a time. A run one of them hands back as it drains goes to a
+runner of another build when one is live and claiming. A runner of the drained claim's own build, which may be the next
+one stopped, leaves the run for up to two minutes. So a run in flight is handed back once per roll, not once per old
+runner. With one build only (a restart, a scale-down), or once the two minutes pass, any runner takes it at once, and a
+run with a stop or cancel waiting is never held.
+
 The read says which is which (`runusage/5`). It does not change what anything costs: `total` and `cost.usd` still hold
 every line.
 
@@ -7155,6 +8085,19 @@ which leave it out:
 ```json
 { "meter": "browser_time", "model": null, "provider": "browserbase", "charged_by": "browserbase", "quantity": 60,
   "unit": "second", "basis": "estimate", "attempt": 1, "billable": false, "absorbed": "create_race", "usd": 0.002 }
+```
+
+A paid tool call the run ended with no figure for is the infrastructure's too (`runusage/12`): one cut while it was out
+(by a stop, or by a claim lost mid-call), or settled with no cost (a monid run that said none). Its provider may have
+billed it, and nothing says what, so no one is billed for it, and never at its hold. It is on a `tools` line of its own
+with `absorbed: "cut_unpriced"`, `billable: false` and `usd: null`, with `held_usd` beside it: what the run's cap held
+for its calls, summed (null for a run with no cap). A hold is the most the cap let the calls spend, never their cost. A
+provider charge read back later (a fal job's receipt) books on the call's own line as before, and the call is no longer
+absorbed. While the run is at work a call still out stays on its provider's line.
+
+```json
+{ "meter": "tools", "model": null, "provider": "monid", "charged_by": "monid", "quantity": 1, "unit": "call",
+  "basis": "estimate", "attempt": 1, "billable": false, "absorbed": "cut_unpriced", "held_usd": 0.003, "usd": null }
 ```
 
 The attempts live in the store's `run_attempts` table: one row per claim, written in the claim's own transaction. Each
@@ -7194,6 +8137,16 @@ closed on a store fault was handed back for ever, fatal faults too. A hand-back 
 died, `died` is set and `fault` is not. Postgres gets the column from migration `0042_run_attempts_fault.sql`, additive
 in the same way as 0041; a SQLite store gets it at the server's open, and a runner waits for that server.
 
+A claim that resumes a cut turn (a takeover from a lost runner, or a hand-back) of a run that had a sandbox starts the
+sandbox at the claim, not at the run's first tool call that uses it, after letting the earlier claims' machines go. When
+the provider refuses that start, the run is handed back as a `retry` cut with nothing of the turn written on the claim.
+A refusal here means the provider was at capacity, could not be reached past the launch's tries, kept rate-limiting it,
+or refused it for any other reason, its image included. The run is claimable again 30 s later, then 60 s, then 120 s.
+The fourth refused start in a turn ends the run failed, `computer_unavailable` in the server's words, as a first claim's
+refused start ends it. These hand-backs count with a turn's self-closed Sessions, in the store's count of `retry` cuts
+with neither `died` nor `fault`, so no new column is needed. A computer this server can't offer, or one lost past its
+recreates, still ends the run at once. A runner's `computerBackoffMs` option sets the first wait.
+
 A turn is the work one claim starts afresh: the run's first, a follow-up's, or a resume after a park. A claim is a redo
 only of the claim it takes over, and only when that claim wrote its row. A runner of an earlier build, running beside
 this server through an upgrade, writes none. When the claim after it takes over, it starts a new turn, so no earlier
@@ -7212,10 +8165,12 @@ Each part of the usage is matched to its claim this way:
 
 Each model request a claim sends to this server's model gateway carries the run, turn and attempt as LiteLLM's
 spend-logs metadata, in the header `x-litellm-spend-logs-metadata` (LiteLLM v1.110.0 and later). For example:
-`{"agentrun_run_id":"run_…","agentrun_turn":1,"agentrun_attempt":2}`. A gateway's spend logs can then be matched to the
-run's lines call by call. "This server's model gateway" means `AGENT_MODEL_BASE_URL`, or `ANTHROPIC_BASE_URL` on its
-origin. The header is sent on pi's routes and Claude Code's; Codex's adapter takes no extra headers yet. It is never
-sent to a vendor's own endpoint.
+`{"agentrun_run_id":"run_…","agentrun_turn":1,"agentrun_attempt":2}`. The attempt also goes as a request tag, in the
+header `x-litellm-tags` (`agentrun_attempt:2`): LiteLLM keeps a request's tags on the row it writes for a failed request,
+where on its Responses and Messages routes it leaves out the spend-logs metadata, and a stream its provider ended part
+way is such a row, with spend. A gateway's spend logs can then be matched to the run's lines call by call. "This
+server's model gateway" means `AGENT_MODEL_BASE_URL`, or `ANTHROPIC_BASE_URL` on its origin. Both headers are sent on the
+routes of pi, Claude Code, Codex and OpenCode. Neither is ever sent to a vendor's own endpoint.
 
 ### Computer time
 
@@ -7294,15 +8249,15 @@ settings, a setting it leaves out at its default, plus any charge the page adds 
 Where the page and `get_pricing` disagree, the higher is held. The endpoints of those families (Ideogram v3 and
 character, Nano Banana Pro and 2, each also served as a Gemini image preview, Veo 3 and 3.1, Kling v3, sync-lipsync v2,
 Fabric 1.0) are each decided: priced by their settings or at one rate. Some of their video endpoints have no reader for
-the length fal bills (the changelog lists them). These endpoints' rates are decided, but their holds aren't yet: under a cap, a job on one is refused until its length can be read. Ideogram v4, v4.5 and v4.6 and Nano Banana
-2.1 are such families with no rate decided, so all of them are refused under a cap. An image job whose `limit_generations` is anything but `true` or
-left out is refused under a cap too: `false` lets its prompt ask for more images than it names, each billed. A variant fal adds to one of them is refused under a cap until it is decided, in words that
-name it, never held at `get_pricing`'s one rate. Any other endpoint is priced at `get_pricing`'s one rate, whatever its
-settings. A job whose units can't be known before it runs (one billed by compute time or tokens,
-one that names no size or length, media whose length can't be read, an endpoint with no listed price, a setting value
-the model page names no rate for, a variant whose rate is not decided) is refused under a cap,
-in words that say why; with no cap it runs, booked as an unknown charge. A price saved for a fal tool takes the place
-of this. A request costs its input, plus the output it
+the length fal bills (the changelog lists them). A missing price or unit count leaves a job's charge unknown.
+That includes a length that cannot be measured, a rate that depends on an unknown setting, or an image count the
+prompt can change. For a capped run, a mixed `submit_jobs` batch holds the priced jobs in full, plus up to $3
+per unknown job with a minimum of $0.01 each. The cap counts that hold when the charge stays unknown.
+Usage shows an unknown cost until fal reports a charge. A completed result can supply its `usage.cost` or
+billable units at an established unit price. The first report replaces the unknown amount on the original
+job, even if the job resumed on a new runner. A result read's own fee never changes the job's charge.
+A price saved for a fal
+tool takes the place of this. A request costs its input, plus the output it
 is sent with at the output price, plus any fee its tokens do not show (below). Its input is priced at its worst case:
 every input token at the higher of the input and cache-write prices, since the provider may bill any of it as a cache
 write and a cache can miss at any request. So no request passes the cap, a cache miss included: a request costs at most
@@ -7334,7 +8289,9 @@ typical step + the least answer for the conversation waiting on it, never more t
 that stays held at its hold: a browser session's open reserve, and a pending paid step, such as a queued job whose call
 has returned and whose quoted hold is close to what it bills), leaves less than that, the run's tool gate
 refuses every call a model makes, in every conversation of the run, on every harness, before any setting or approval
-is read, with one fixed text: "Budget nearly spent: stop calling tools and answer now from what you have." A call that
+is read, with one fixed text: "Budget nearly spent: stop calling tools and answer now from what you have. Don't decline the task
+because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the
+run's budget would add." A call that
 would open a child conversation is refused the same way, so no new one starts. Nothing in flight is cut: a child still
 working gets the same refusal on its next call and answers, a call a running tool makes is that tool's and runs, and
 model requests are judged by the cap as before, so the run's final answer still lands. The cap stays the last line: a
@@ -7767,6 +8724,8 @@ carries no cost at all, as from a provider that does not price the model. The te
   reap that does not hold does. SysV IPC objects (`ipcs`) a run leaves are not removed.
   `GET /v2/capabilities` says `run_isolation: "uid"`. A runner shared by many customers: see the threat model,
   [docs/multi-tenant-runners.md](../../docs/multi-tenant-runners.md).
+- The AgentRun image defaults to `AGENTRUN_RUN_USER=slot` even when the setting is empty. If the image is missing
+  `agentrun-runas`, its runner refuses to claim runs. Restore the helper or reinstall the image.
 - A platform that strips the image's file capabilities, or starts it with `no-new-privileges` (Docker's
   `security_opt: no-new-privileges:true`, Kubernetes' `allowPrivilegeEscalation: false`), leaves the helper unable to
   switch, or unable to start (a spawn `EPERM`): the runner then refuses to claim, saying so and naming the setting, and

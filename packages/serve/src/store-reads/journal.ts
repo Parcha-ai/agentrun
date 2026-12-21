@@ -4,21 +4,23 @@
 // The renderer and the hearing keep their words; only where the entries come from changes.
 import { createHash } from "node:crypto";
 import { inspect } from "node:util";
+import { visitRows } from "../rows.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { Hearing } from "../heard.js";
-import { redacted, redactedAnswer, withheldWhole } from "../key-refusal.js";
+import { heldNumber, redacted, redactedAnswer, redactionWindow, withheldWhole } from "../key-refusal.js";
 import { LEARNED_NODES_MAX, learnedCallEntries } from "../learned-nodes.js";
 import { type ComputerCallRecord, computerCallsOf, shownName } from "../computer-calls.js";
 import { labelled, type Reflect, reflects } from "../reflect-range.js";
 import { reflectRanges } from "../runner/end-of-run.js";
 import { journalEntries, journalRecords, recordOf } from "../runner/journal-reader.js";
+import { joinedAnswers } from "../runner/output-continuation.js";
 import { endedAnswer, KINDS } from "../runner/journal-kinds.js";
-import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf } from "../runner/metrics.js";
+import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems, openRequestsOf, withoutOpenRequests } from "../runner/metrics.js";
 import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
 import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js";
 import { costOfRun } from "./runs.js";
@@ -27,6 +29,7 @@ import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
 import { PANE_STATE, ROLLOUT } from "../runner/pane-rollout.js";
 import { forgetPaneTranscripts, withPaneTranscripts } from "./pane-transcript.js";
+import { mediaJobsOf, mediaShaped, withMediaJobs } from "./media-jobs.js";
 
 /** How a reader that never needs a call's input whole and cuts no held value from what it reads (a run's spend: it reads
  *  no input at all) reads a run's journal (Store.readJournal): light, each long string of a call's input read as its two
@@ -64,7 +67,7 @@ export async function runReflect(store: Store, runId: string, context: Context):
 type Records = Awaited<ReturnType<typeof journalRecords>>;
 
 /** runReflect over records already read. */
-export function reflectOf(records: Records): Pick<Reflect, "after" | "until" | "earlier"> | undefined {
+export function reflectOf(records: Pick<Records, "entries" | "submissions">): Pick<Reflect, "after" | "until" | "earlier"> | undefined {
   const ranges = reflectRanges(records.submissions ?? [], records.entries);
   const newest = ranges.at(-1);
   if (newest === undefined) return undefined;
@@ -72,7 +75,7 @@ export function reflectOf(records: Records): Pick<Reflect, "after" | "until" | "
   return { after: newest.from - 1, ...(newest.until !== undefined ? { until: newest.until } : {}), ...(earlier.length ? { earlier } : {}) };
 }
 
-/** The CLI record (a harness whose own records are resume log only, record "loop": adapter-loop.ts openCliRecord) as the
+/** The CLI record (a harness whose own records are resume log only, record "loop": runner/loop/cli-record.ts openCliRecord) as the
  *  pi-shaped entries the timeline renderer reads: a model message is an assistant turn, a person message a user turn, and a
  *  tool call its assistant tool-call and its result. So a claude-agent / codex / opencode run reads the same rows, words
  *  and final answer as a pi run of the same conversation. A run's own pi entries and its end-of-run turn (already model
@@ -90,7 +93,7 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
       const stopReason = data.stopReason === "length" ? "length" : "stop";
       return { ...entry, kind: "pi.assistant", model: [{ role: "assistant", stopReason, content: [{ type: "text", text }], ...(typeof data.outputTokens === "number" ? { usage: { output: data.outputTokens } } : {}), ...timestamp }] };
     }
-    // The end-of-run turn's answer, as the CLI record keeps it (adapter-loop.ts answered): a model turn that ended, so the
+    // The end-of-run turn's answer, as the CLI record keeps it (runner/loop/cli-record.ts answered): a model turn that ended, so the
     // timeline shows it as pi's end-of-run turn shows its own (labelled then marks it the learning's).
     if (entry.kind === KINDS.endOfRunTurn && data.role === "model") {
       const text = typeof data.text === "string" ? data.text : "";
@@ -137,7 +140,9 @@ export function withPaidCosts(entries: readonly EntryLike[]): EntryLike[] {
   for (const e of entries) {
     if (e.conversationId !== conv || e.kind !== RUNNER_RECORDS.request) continue;
     const d = (e.data ?? {}) as { turn?: number; model?: string; call?: string; charged_by?: string; tool?: string; tag?: string };
-    if (typeof d.turn === "number" && typeof d.model === "string" && d.model.startsWith("paid:")) named.set(d.turn, { ...(typeof d.tool === "string" && d.tool ? { tool: d.tool, own: true as const } : { tool: d.model.slice("paid:".length) }), ...(typeof d.call === "string" ? { call: d.call } : {}), ...(typeof d.charged_by === "string" && d.charged_by ? { chargedBy: d.charged_by } : {}), ...(typeof d.tag === "string" && d.tag ? { tag: d.tag } : {}) });
+    // A single submit's receipt marker is internal. Display its paid name or the calling tool.
+    const tool = d.tool === "fal.submit_job.single" || d.tool === "fal.submit_jobs.single" ? undefined : d.tool;
+    if (typeof d.turn === "number" && typeof d.model === "string" && d.model.startsWith("paid:")) named.set(d.turn, { ...(typeof tool === "string" && tool ? { tool, own: true as const } : { tool: d.model.slice("paid:".length) }), ...(typeof d.call === "string" ? { call: d.call } : {}), ...(typeof d.charged_by === "string" && d.charged_by ? { chargedBy: d.charged_by } : {}), ...(typeof d.tag === "string" && d.tag ? { tag: d.tag } : {}) });
   }
   const charges: { turn: number; tool: string; own?: true; call?: string; chargedBy?: string; tag?: string; usd: number | null }[] = [];
   for (const e of entries) {
@@ -230,6 +235,14 @@ export function withoutFeedbackRounds<Row extends { readonly id: string; readonl
   });
 }
 
+/** The same live bookings feed the cost block and the timeline. Fall back to
+ *  answers before the first model booking unless a cut left a request out. */
+export function inFlightEntries(entries: readonly EntryLike[], cut: boolean) {
+  if (costIsBooked(entries, isCliRecord(entries))) return undefined;
+  const settled = withoutOpenRequests(entries, cut);
+  return bookedSpend(settled, "model").requests || (cut && openRequestsOf(entries)) ? settled : undefined;
+}
+
 /** A run's timeline rows, the renderer (timelineOf) unchanged, over the one store's entries, with a CLI harness's record
  *  rendered as its pi-shaped entries (piShaped) and its paid tool charges read back from the paid-tools session
  *  (withPaidCosts). A run whose record carries no per-request cost (a CLI harness's, a workflow's: metrics.ts
@@ -273,10 +286,37 @@ export async function runTimeline(store: Store, runId: string, context: Context,
     const at = slot && journalRevisionOf(entries);
     const kept = slot && rendersKept.get(store.origin)?.get(slot.key);
     if (kept && kept.at === at) return [...kept.rows];
-    timelineRenders.seen?.(runId);
-    const rows = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(piShaped(shown))), asked), entries);
-    if (slot && at !== undefined) keepRender(store, slot, at, rows);
-    return rows;
+    const make = async () => {
+      timelineRenders.seen?.(runId);
+      // A media program's jobs, each read as one call from what its run journals (media-jobs.ts): none on any other run.
+      // Read here, once a render, so the rows kept carry them: what they're read from (the journal, its meters and its end)
+      // and the cut their model goes through are the memo's key, and a read that takes kept rows reads no job again.
+      const jobs = mediaJobsOf(shown);
+      const made = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs))))), asked), entries);
+      return withMediaJobs(made, shown, jobs, asked.redact);
+    };
+    if (!slot || at === undefined) return make();
+    // Join only work eligible for the same memo entry, including the purge generation. Later passes
+    // may replace elements of the array, so each reader takes its own copy.
+    let pending = rendering.get(store.origin);
+    if (!pending) rendering.set(store.origin, (pending = new Map()));
+    const other = pending.get(slot.key);
+    if (other && other.at === at && other.since === slot.since) return [...await other.rows];
+    const rows = make().then(async (made) => {
+      const cost = await renderCost(slot.key, at, made);
+      if (pending.get(slot.key)?.rows === rows && servedSince(store) === slot.since) {
+        let cache = rendersKept.get(store.origin);
+        if (!cache) rendersKept.set(store.origin, (cache = new ByteLru(() => renderBudget.bytes, (_, entry) => entry.cost)));
+        cache.set(slot.key, { at, rows: made, cost });
+      }
+      return made;
+    });
+    pending.set(slot.key, { at, since: slot.since, rows });
+    try {
+      return await rows;
+    } finally {
+      if (pending.get(slot.key)?.rows === rows) pending.delete(slot.key);
+    }
   };
   const first = await render();
   const catalog = await runCatalog(store, runId, first);
@@ -284,9 +324,11 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // the run's rows are rendered again with those names' catalog names, so each is labelled by its own.
   const hashed = hashedMcp(catalog?.values() ?? []);
   const rendered = hashed.size ? await render(hashed) : first;
-  const priced = booked ? bookedUsage(rendered, entries, options) : withFreeUsage(rendered, entries, options);
-  // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const run = await store.runs.get(runId);
+  const live = !booked && !options.settled && run?.state === "running" && !run.importedFrom && (!reflect || reflect.until !== undefined)
+    ? inFlightEntries(entries, read.turnCut === true) : undefined;
+  const priced = booked || live ? bookedUsage(rendered, live ?? entries, options, entries, run?.startedAt) : withFreeUsage(rendered, entries, options);
+  // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
   return labelled(reflect, withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact));
 }
@@ -353,10 +395,10 @@ const catalogNamed = (rows: TimelineEvent[], catalog: ReadonlyMap<string, string
 
 /** Whether the run's newest turn is over, cut (turns.ts: no message of the run's open, the newest one's end interrupted),
  *  its end-of-run turn's entries apart, as the run's view reads its status. */
-function turnCutOf(records: Records, reflect: Reflect | undefined): boolean {
+export function turnCutOf(records: Pick<Records, "entries" | "submissions">, reflect = reflectOf(records) as Reflect | undefined): boolean {
   const turns = new Turns();
   turns.note(recordOf(records.entries), records.submissions ?? [], reflect ? (id: number) => reflects(reflect, id) : undefined);
-  return turns.end()?.status === "interrupted";
+  return turns.cut;
 }
 
 /** `rows` with each tool call's result row carrying the computer protocol calls it made (`computer_calls`, and
@@ -418,14 +460,14 @@ function withFreeUsage(rows: readonly TimelineEvent[], entries: readonly EntryLi
   return rows.map((each, i) => (i === at ? { ...row, summary, usage: { ...row.usage!, free: true as const } } : each));
 }
 
-/** A CLI or workflow run's `rows` with its usage row in its booking's words (runner/metrics.ts bookedSpend over every
+/** A live, CLI or workflow run's `rows` with its usage row in its booking's words (runner/metrics.ts bookedSpend over every
  *  session of the run but its decisions'): its model requests and its paid tool calls, their sum (unknown while one's cost is, with what is known so far,
  *  costsofar/1), in the renderer's words (`Cost` once ended, else `Cost so far`). The renderer's own row is replaced in
  *  place; a run that booked a request and rendered none gets one at the end. One that booked none keeps its rows, with no
  *  usage row, unless it is a CLI run whose model worked with none booked (metrics.ts cliModelWorked: its requests went
  *  past its model proxy): its usage row says its cost is unknown, its model's work one charge with no price, so its view,
  *  live or ended, reads unknown, never $0. */
-function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions): TimelineEvent[] {
+function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions, sent = entries, startedAt?: number): TimelineEvent[] {
   const nativeAggregate = entries.some(entry => entry.kind === 'runner.request' && (entry.data as {aggregate?:boolean})?.aggregate);
   const model = bookedSpend(entries, "model");
   const paid = bookedSpend(entries, "paid");
@@ -433,9 +475,10 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   const kept = rows.filter((row) => row.kind !== "usage");
   const unbooked = !model.requests && isCliRecord(entries) && cliModelWorked(entries);
   if (!model.requests && !paid.requests && !unbooked) {
-    // A run whose cap refused its first request (its park at the cap, an agentrun.budget entry) says it sent none, as a
-    // pi run's usage line does: never a request it did not make, and never silence about why nothing ran.
-    if (!entries.some((entry) => entry.kind === KINDS.budget) || kept.length === 0) return kept;
+    // A run whose cap refused its first request (its park at the cap, an agentrun.budget entry), or whose model proxy
+    // refused a request unsent (MODEL_REQUEST_UNSENT), says it sent none, as a pi run's usage line does: never a request
+    // it did not make, and never silence about why nothing ran.
+    if (!entries.some((entry) => entry.kind === KINDS.budget || entry.kind === MODEL_REQUEST_UNSENT) || kept.length === 0) return kept;
     const last = kept[kept.length - 1]!;
     return [...kept, { ...last, id: `${last.conversation_id ?? 0}:usage`, kind: "usage", summary: "no model request sent", agent_label: null, text: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null, usage: { usd: 0, requests: 0 } }];
   }
@@ -443,26 +486,35 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   // hold keeps its bound on a known sum ("at most"), and joins no known part of an unknown one.
   const cost = costWordsOf([model, paid], unbooked ? 1 : 0);
   const usd = cost.usd;
-  // Every model request on a free model, booked so, and nothing else charged: its $0 says why.
-  const free = usd === 0 && model.free === true;
+  // Pending requests count as sent and prevent an all-free label. Their holds never add spend.
+  const sentModel = sent === entries ? model : bookedSpend(sent, "model");
+  const free = usd === 0 && sentModel.free === true;
   const dollars = (value: number) => (value === 0 ? "$0" : `$${value.toFixed(4)}`);
   const spent = free ? FREE_COST : usd !== null ? `${cost.upper_bound ? "at most " : ""}${dollars(usd)}` : `${dollars(cost.so_far_usd ?? 0)} known, ${cost.unpriced ?? 0} not priced,`;
   // Its tool calls with no price as the renderer counted them from the journal (TOOL_UNMETERED), as on a pi run's row.
   const notMetered = at >= 0 ? (rows[at]!.usage?.not_metered ?? 0) : 0;
-  const calls = toolCallWords(paid.requests, notMetered);
+  const calls = toolCallWords(paid.requests - extraBatchItems(entries), notMetered);
+  const requests = sentModel.requests;
   const summary = nativeAggregate
     // "… not priced," ends in the comma that reads before " over …"; before "; " it takes none.
     ? usageWords(options, spent.replace(/,$/, ""), `native model request count unavailable${calls}`, "; ")
     : unbooked
     ? usageWords(options, "unknown", `its model's requests were not metered${calls}`, ", ")
-    : usageWords(options, spent, `${model.requests} model request${model.requests === 1 ? "" : "s"}${calls}`);
+    : usageWords(options, spent, `${requests} model request${requests === 1 ? "" : "s"}${calls}`);
   // Its so-far figures whenever the words say them: while the cost is unknown, and beside a bound (its exact part and holds).
-  const usage = { usd, requests: nativeAggregate ? null : model.requests, ...(cost.so_far_usd !== undefined && cost.unpriced !== undefined ? { so_far_usd: cost.so_far_usd, unpriced: cost.unpriced } : {}), ...(notMetered ? { not_metered: notMetered } : {}), ...(free ? { free: true as const } : {}), ...(cost.upper_bound ? { upper_bound: true as const } : {}) };
+  const usage = { usd, requests: nativeAggregate ? null : requests, ...(cost.so_far_usd !== undefined && cost.unpriced !== undefined ? { so_far_usd: cost.so_far_usd, unpriced: cost.unpriced } : {}), ...(notMetered ? { not_metered: notMetered } : {}), ...(free ? { free: true as const } : {}), ...(cost.upper_bound ? { upper_bound: true as const } : {}) };
   const last = rows[rows.length - 1];
+  const start = !last && startedAt !== undefined ? new Date(startedAt).toISOString() : undefined;
   const base: TimelineEvent = at >= 0 ? rows[at]! : {
+    ...(start ? { timestamp: start, created_at: start } : {}),
     ...last!, id: `${last?.conversation_id ?? 0}:usage`, agent_label: null, text: null,
     tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null,
   };
+  // A synthetic usage row shares the preceding row's time, never its message origin.
+  if (at < 0) {
+    delete base.origin;
+    delete base.trigger;
+  }
   const row: TimelineEvent = { ...base, kind: "usage", summary, usage };
   const out = [...kept];
   out.splice(at >= 0 ? at : out.length, 0, row);
@@ -521,7 +573,7 @@ export function forgetServedAnswers(store: Store, runId: string): string[] {
  *  held value, in the order the reader was handed them (redacted takes them in that order, so a set read in another
  *  order is cut again, never served a cut made of another order), and its census mode (its censusDigest, "none", or
  *  "unreadable"), so a value saved or a census written since is a new set and every text is cut again (the values'
- *  JSON escapes a lone surrogate as written, so values that differ only in one are two sets). By each text's digest, of
+ *  JSON escapes a lone surrogate as written, so values that differ only in one are two sets). By the digest of the part each cut reads, of
  *  its UTF-16 units as written (as UTF-8 every lone surrogate is the one replacement character, and two texts that
  *  differ only in one would share a slot), what the row's redactor made of it (key-refusal.ts
  *  redacted) or whether it is withheld whole (withheldWhole). A reader that follows a run (a console's live Timeline,
@@ -588,11 +640,11 @@ function forgetCuts(origin: Store, runId: string): void {
  *  "unreadable" (its rows withheld, read under no values). */
 export type RowCut = { readonly values: readonly string[]; readonly censusDigest?: string } | "unreadable";
 
-/** The row redactor (`redact`) and the whole-text check (`holds`) of run `runId`'s rows under its `cut` (run-cut.ts
- *  runCutValues), as a reader's TimelineOptions takes them: each text cut once per cut, its values in their order and its
+/** The row redactor (`redact`), the whole-text check (`holds`) and the held-number check (`held`) of run `runId`'s rows
+ *  under its `cut` (run-cut.ts runCutValues), as a reader's TimelineOptions takes them: each text cut once per cut, its values in their order and its
  *  census mode (cutsKept), what was cut kept only while no run's text was forgotten since `since` (servedSince, taken
  *  before the read began). */
-export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: number): { redact: (text: string) => string; holds: (text: string) => boolean } {
+export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: number): { redact: (text: string) => string; holds: (text: string) => boolean; held: (value: number | bigint) => boolean } {
   const origin = store.origin;
   const values = cut === "unreadable" ? [] : cut.values;
   const mode = cut === "unreadable" ? "unreadable" : (cut.censusDigest ?? "none");
@@ -642,14 +694,19 @@ export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: num
     }
     return made;
   };
+  // One extra unit distinguishes a complete text from a longer one that redacted clips at the same window.
+  // Only the preview has this bound. A held value anywhere in the text can change holds.
+  const preview = redactionWindow(values) + 1;
   const cutters = {
-    redact: (text: string) => once("redact", text, () => redacted(text, values)),
+    redact: (text: string) => once("redact", text.slice(0, preview), () => redacted(text, values)),
     holds: (text: string) => once("holds", text, () => withheldWhole(text, values)),
+    held: (value: number | bigint) => heldNumber(value, values),
   };
-  // Each names the set it cuts by (cutOfRedactor), so a render by these two alone is kept under that set (rendersKept).
+  // Each names the set it cuts by (cutOfRedactor), so a render by these three alone is kept under that set (rendersKept).
   const named = { set, since };
   cutOfRedactor.set(cutters.redact, named);
   cutOfRedactor.set(cutters.holds, named);
+  cutOfRedactor.set(cutters.held, named);
   return cutters;
 }
 
@@ -665,7 +722,8 @@ const cutOfRedactor = new WeakMap<object, { readonly set: string; readonly since
  *  `calls` read's, labels, a live redactor: never kept), so the Whole, rendered with no redactor, is never kept. Dropped
  *  with the run's other texts (forgetServedAnswers), and kept only while no run's text was forgotten since the read that
  *  made its cut began. Each row kept is frozen: a pass after the render makes new rows, never writes into these. */
-const rendersKept = new WeakMap<Store, ByteLru<{ readonly at: string; readonly rows: readonly TimelineEvent[] }>>();
+const rendersKept = new WeakMap<Store, ByteLru<{ readonly at: string; readonly rows: readonly TimelineEvent[]; readonly cost: number }>>();
+const rendering = new WeakMap<Store, Map<string, { at: string; since: number; rows: Promise<TimelineEvent[]> }>>();
 /** The bound of the render memo (rendersKept): half the cut memo's, read at start. */
 export const renderBudget = { bytes: Math.floor(cutBudget.bytes / 2) };
 /** What one kept row costs beyond its strings: the object and its numbers and flags, as counted. */
@@ -680,8 +738,6 @@ function stringBytesOf(value: unknown): number {
   else for (const [key, item] of Object.entries(value)) sum += 2 * key.length + stringBytesOf(item);
   return sum;
 }
-const rowsCost = (key: string, kept: { readonly at: string; readonly rows: readonly TimelineEvent[] }): number =>
-  2 * (key.length + kept.at.length) + kept.rows.reduce((sum, row) => sum + RENDER_ROW + stringBytesOf(row), 0);
 
 /** The journal revision `entries` (a run's, in log order) are at: how many, the last id, and a hash of every id in order.
  *  A journal only grows, so a read with any entry more or other reads another revision. */
@@ -695,9 +751,9 @@ export function journalRevisionOf(entries: readonly EntryLike[]): string {
  *  options, or undefined when it is not kept (rendersKept). */
 function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptions, cwd: string | undefined, keep: number | undefined): { readonly key: string; readonly since: number } | undefined {
   const cut = given.redact && cutOfRedactor.get(given.redact);
-  if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut) return undefined;
+  if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut || !given.held || cutOfRedactor.get(given.held) !== cut) return undefined;
   for (const [name, value] of Object.entries(asked)) {
-    if (name === "redact" || name === "holds" || (name === "path" && !given.path)) continue;
+    if (name === "redact" || name === "holds" || name === "held" || (name === "path" && !given.path)) continue;
     if (typeof value === "function" || name === "calls" || name === "labels") return undefined;
   }
   if (servedSince(store) !== cut.since) return undefined;
@@ -711,13 +767,14 @@ export function rendersKeptOf(store: Store): { bytes: number; keys: string[] } {
   return { bytes: kept?.bytes ?? 0, keys: [...(kept?.keys() ?? [])] };
 }
 
-/** `rows` kept in `slot` at journal revision `at`, frozen, while no run's text was forgotten since its cut was made. */
-function keepRender(store: Store, slot: { readonly key: string; readonly since: number }, at: string, rows: readonly TimelineEvent[]): void {
-  if (servedSince(store) !== slot.since) return;
-  let kept = rendersKept.get(store.origin);
-  if (!kept) rendersKept.set(store.origin, (kept = new ByteLru(() => renderBudget.bytes, rowsCost)));
-  for (const row of rows) Object.freeze(row);
-  kept.set(slot.key, { at, rows });
+/** Freeze and count in short slices before publishing. Insertion and eviction use the finished total. */
+async function renderCost(key: string, at: string, rows: readonly TimelineEvent[]): Promise<number> {
+  let cost = 2 * (key.length + at.length);
+  await visitRows(rows, (row) => {
+    Object.freeze(row);
+    cost += RENDER_ROW + stringBytesOf(row);
+  });
+  return cost;
 }
 
 /** What the readers of `store` keep of their cuts now: the bytes counted (cutBudget bounds it), the texts and the sets, and

@@ -6,8 +6,10 @@
 //   - `byteMask`: a command's output as the pane's tool bridge streams it back to the CLI (pane-bridge.ts), so neither
 //     the CLI nor its model gets a value a command prints;
 //   - `streamMask`: the bytes a terminal pane's CLI draws (pty-host.ts), before any viewer or the screen kept for the
-//     next one to attach gets them;
-//   - `lineMask`: pi's RPC lines, from which a person's pi draws its screen (pi-attach.ts).
+//     next one to attach gets them.
+//
+// `bytesHold` says whether a whole file holds a value in a form `byteMask` cuts, so a Codex pane's file read is refused
+// for the same forms (codex-secrets.ts).
 //
 // A stream comes in chunks, which may split a value. A stream mask remembers the head of a value a chunk ended on,
 // and masks its rest at the start of the next chunk. A head shorter than MIN_SECRET at a chunk's end is shown, as the
@@ -15,17 +17,59 @@
 // colour a value, wrap it, or indent its next line. So a stream mask looks for values in the characters a person sees:
 // escape sequences, other control characters, line breaks and the spaces that start a line are passed over, never
 // masked, and never break a match.
-import { MIN_SECRET } from "../redact/secrets.js";
+import { base64Needles, MIN_SECRET } from "../redact/secrets.js";
 
-/** The forms a value is written in, each as `encode` gives it: as is, and inside a JSON string. */
-const formsOf = (values: readonly string[], encode: (form: string) => string): string[] =>
-  [...new Set(values.filter((value) => value.length >= MIN_SECRET).flatMap((value) => [value, JSON.stringify(value).slice(1, -1)]))].map(encode);
+/** The forms a value is looked for in. `raw`: as is and inside a JSON string (each as `encode` gives it), its base64 and
+ *  base64url, and the journal's base64 alignments for a value inside a longer blob, each JSON and base64 form with its
+ *  slashes escaped (`\/`) too, matched as the text stands. `seen`: each of those as a person sees it (seenForm),
+ *  matched in what a person sees of the text, so an encoding a tool wraps (base64 at 76 characters, `xxd -p` at 60) is
+ *  found whole. `hex`: lowercase, matched in the text with only ASCII A-F lowered, so byte indexes stay put, both as it
+ *  stands and as a person sees it. Every mask here and a whole file's check (bytesHold) look for these. */
+type Forms = { raw: string[]; seen: string[]; hex: string[] };
+
+const NO_FORMS: Forms = { raw: [], seen: [], hex: [] };
+
+function formsOf(values: readonly string[], encode: (form: string) => string = (form) => form): Forms {
+  const exact = new Set<string>();
+  const hex: string[] = [];
+  for (const value of values) {
+    if (value.length < MIN_SECRET) continue;
+    exact.add(encode(value));
+    const bytes = Buffer.from(value);
+    // A decoded RPC string can itself contain JSON, for example a tool's output. Some JSON writers put a slash as `\/`:
+    // each JSON or base64 form with a slash is looked for that way too.
+    for (const form of [JSON.stringify(value).slice(1, -1), bytes.toString("base64"), bytes.toString("base64url"), ...base64Needles(bytes)]) {
+      exact.add(encode(form));
+      if (form.includes("/")) exact.add(encode(form.replaceAll("/", "\\/")));
+    }
+    hex.push(bytes.toString("hex"));
+  }
+  const raw = [...exact];
+  const seen = [...new Set(raw.map(seenForm))].filter((form) => form.length >= MIN_SECRET);
+  return { raw, seen, hex };
+}
+
+/** formsOf over `values` as they are at each call, each form as `encode` gives it, built again only when the values'
+ *  contents change: a mask is called for every chunk or line, and the values seldom change between two. */
+function streamForms(values: () => readonly string[], encode?: (form: string) => string): () => Forms {
+  let last: readonly string[] | undefined;
+  let forms = NO_FORMS;
+  return () => {
+    const given = values();
+    if (last && given.length === last.length && given.every((value, i) => value === last![i])) return forms;
+    last = [...given];
+    forms = formsOf(given, encode);
+    return forms;
+  };
+}
+
+const lowerHex = (text: string) => text.replace(/[A-F]/g, (c) => c.toLowerCase());
 
 /** Where a stream's scan is between chunks: in an escape sequence or not, and just past a line break. */
 type Scan = { mode: "text" | "esc" | "esc1" | "csi" | "osc" | "oscEsc"; afterBreak: boolean };
 
-/** The characters of `chunk` a person sees, and the index of each in it. */
-function visible(chunk: string, scan: Scan): { text: string; at: number[] } {
+/** The characters of `chunk` a person sees, and the index of each in it (none kept with `keepAt` false). */
+function visible(chunk: string, scan: Scan, keepAt = true): { text: string; at: number[] } {
   let text = "";
   const at: number[] = [];
   for (let i = 0; i < chunk.length; i++) {
@@ -54,17 +98,18 @@ function visible(chunk: string, scan: Scan): { text: string; at: number[] } {
     else {
       scan.afterBreak = false;
       text += c;
-      at.push(i);
+      if (keepAt) at.push(i);
     }
   }
   return { text, at };
 }
 
-/** `text` with each index in `marks` (of its characters, not code points) put as `*`. */
+/** `text` with each index in `marks` (of its characters, not code points) put as `*`. A line break or other control
+ *  character inside a value is never put as `*`: a value of many lines keeps its lines. */
 function put(text: string, marks: ReadonlySet<number>): string {
   if (!marks.size) return text;
   let out = "";
-  for (let i = 0; i < text.length; i++) out += marks.has(i) ? "*" : text[i];
+  for (let i = 0; i < text.length; i++) out += marks.has(i) && text[i]! >= " " && text[i] !== "\x7f" ? "*" : text[i];
   return out;
 }
 
@@ -77,7 +122,7 @@ function wholes(text: string, forms: readonly string[], marks: Set<number>, at: 
 
 /** A form as a stream mask looks for it: what a person sees of it, so a value of many lines (a private key) is found
  *  as its output is, past its own line breaks and the spaces that start its lines. */
-const seenForm = (form: string) => visible(form, { mode: "text", afterBreak: false }).text;
+const seenForm = (form: string) => visible(form, { mode: "text", afterBreak: false }, false).text;
 
 /** Where a value a chunk ended in stands: its form, and how much of it came. */
 type Open = { form: string; at: number };
@@ -117,39 +162,50 @@ function matcher(): (text: string, forms: readonly string[]) => Set<number> {
   };
 }
 
-/** A stream mask over text of `encode`'s alphabet: one per stream, chunk by chunk. Each chunk is matched twice: as a
+function formMatcher() {
+  const exact = matcher();
+  const hex = matcher();
+  return (text: string, forms: readonly string[], hexForms: readonly string[]) => {
+    const marks = exact(text, forms);
+    for (const i of hex(lowerHex(text), hexForms)) marks.add(i);
+    return marks;
+  };
+}
+
+/** A stream mask over the forms `forms` gives: one per stream, chunk by chunk. Each chunk is matched twice: as a
  *  person sees it (a value a terminal UI coloured, wrapped or indented), and as it is (a value inside an escape
  *  sequence's payload, a link's URL, which a person does not see but the bytes still carry). */
-function chunks(values: () => readonly string[], encode: (form: string) => string): (chunk: string) => string {
+function chunks(forms: () => Forms): (chunk: string) => string {
   const scan: Scan = { mode: "text", afterBreak: false };
-  let seenMatch = matcher();
-  let rawMatch = matcher();
+  let seenMatch = formMatcher();
+  let rawMatch = formMatcher();
   return (chunk) => {
-    const raw = formsOf(values(), encode);
+    const { raw, seen, hex } = forms();
     const { text, at } = visible(chunk, scan);
     if (!raw.length) {
-      seenMatch = matcher();
-      rawMatch = matcher();
+      seenMatch = formMatcher();
+      rawMatch = formMatcher();
       return chunk;
     }
-    const seen = [...new Set(raw.map(seenForm))].filter((form) => form.length >= MIN_SECRET);
-    // A line break or other control character inside a value is never put as `*`: a value of many lines keeps its lines.
-    const marks = new Set([...rawMatch(chunk, raw)].filter((i) => chunk[i]! >= " " && chunk[i] !== "\x7f"));
-    for (const i of seenMatch(text, seen)) marks.add(at[i]!);
+    const marks = rawMatch(chunk, raw, hex);
+    for (const i of seenMatch(text, seen, hex)) marks.add(at[i]!);
     return put(chunk, marks);
   };
 }
 
 /** A terminal's output, as text, chunk by chunk. One per terminal. */
 export function streamMask(values: () => readonly string[]): (chunk: string) => string {
-  return chunks(values, (form) => form);
+  return chunks(streamForms(values));
 }
+
+/** A form's UTF-8 bytes, one latin1 character each: latin1 is one character per byte, both ways, so no byte is lost or
+ *  changed. */
+const asBytes = (form: string) => Buffer.from(form, "utf8").toString("latin1");
 
 /** A command's output, as bytes, chunk by chunk: a value's UTF-8 bytes are each put as `*`. Bytes that are not text
  *  pass as they are. One per command. */
 export function byteMask(values: () => readonly string[]): (chunk: Buffer) => Buffer {
-  // latin1 is one character per byte, both ways: no byte is lost or changed.
-  const mask = chunks(values, (form) => Buffer.from(form, "utf8").toString("latin1"));
+  const mask = chunks(streamForms(values, asBytes));
   return (chunk) => {
     const text = chunk.toString("latin1");
     const out = mask(text);
@@ -157,131 +213,15 @@ export function byteMask(values: () => readonly string[]): (chunk: Buffer) => Bu
   };
 }
 
-/** `text` with each whole occurrence of each of `forms` put as `*`s. */
-function masked(text: string, forms: readonly string[]): string {
-  const marks = new Set<number>();
-  wholes(text, forms, marks);
-  return put(text, marks);
-}
-
-/** A select's options as a person is shown them: each masked and, where the mask makes two alike (lines that differ
- *  only in values of one length), each later twin given its count, " (2)", or a higher one where that text is offered
- *  already, as pi-pane-extension's distinctOptions does for pi's own picks. pi answers a pick by its text, so each shown
- *  option must name one offered option: dialogAnswer finds the pick by its place here. Options the mask leaves alone
- *  are as offered. */
-function shownOptions(options: readonly string[], given: readonly string[]): string[] {
-  const shown = options.map((option) => masked(option, given));
-  if (shown.every((one, i) => one === options[i])) return shown;
-  const taken = new Set(shown);
-  const seen = new Map<string, number>();
-  return shown.map((line) => {
-    const count = (seen.get(line) ?? 0) + 1;
-    seen.set(line, count);
-    if (count === 1) return line;
-    let n = count;
-    while (taken.has(`${line} (${n})`)) n += 1;
-    const option = `${line} (${n})`;
-    taken.add(option);
-    return option;
-  });
-}
-
-/** A person's answer to a dialog of pi's (pi-attach.ts), with what the mask hid put back, so pi gets an answer it can
- *  match: the dialog went out masked (lineMask), and the person picked or edited what they were shown.
- *
- *  - `select`: a value pi offered as an option, picked by its masked text, goes back as pi offered it (pi finds the
- *    option it offered by its text). Two options the mask made alike were shown apart (shownOptions), and each goes
- *    back as its own.
- *  - `editor`: a run of `*`s as long as a value the prefill held goes back as that value, when no other value the
- *    prefill held is as long (which of two the person kept could not be told).
- *
- *  Anything else (an input's text, a confirm, a cancel) goes as the person sent it. `request`: the dialog's line, as pi
- *  wrote it. Never throws. */
-export function dialogAnswer(request: string, answer: Record<string, unknown>, values: readonly string[]): Record<string, unknown> {
-  const value = answer.value;
-  const given = values.filter((one) => one.length >= MIN_SECRET);
-  if (typeof value !== "string" || !value.includes("*") || !given.length) return answer;
-  let asked: { method?: unknown; options?: unknown; prefill?: unknown } | null;
-  try {
-    asked = JSON.parse(request) as typeof asked;
-  } catch {
-    return answer;
-  }
-  if (asked?.method === "select" && Array.isArray(asked.options)) {
-    const options = asked.options;
-    if (!options.every((option): option is string => typeof option === "string")) return answer;
-    // By its place among the options as shown, not the first whose mask reads so: two may mask alike.
-    const at = shownOptions(options, given).indexOf(value);
-    return at < 0 || options[at] === value ? answer : { ...answer, value: options[at] };
-  }
-  if (asked?.method === "editor" && typeof asked.prefill === "string") {
-    const prefill = asked.prefill;
-    const held = given.filter((one) => prefill.includes(one));
-    let out = value;
-    for (const one of held) {
-      if (held.some((other) => other !== one && other.length === one.length)) continue;
-      out = out.replace(new RegExp(`(?<!\\*)\\*{${one.length}}(?!\\*)`, "g"), () => one);
-    }
-    return out === value ? answer : { ...answer, value: out };
-  }
-  return answer;
-}
-
-/** A whole line with each value in it masked: pi's RPC lines, each whole and JSON. Each string in the line (a key's
- *  too) is masked as decoded, and the line written again, so a mask never touches the JSON around a string (a value
- *  that starts with a quote, once matched across one, would break the line). A line that is not JSON is masked as
- *  text, each value as written and as JSON writes it. */
-export function lineMask(values: () => readonly string[]): (line: string) => string {
-  // pi streams an answer as deltas of each content block (message_update: text_delta, thinking_delta, toolcall_delta,
-  // by contentIndex), which a client appends: a value split across two deltas is whole on its screen. Each block's deltas
-  // go through a stream mask of their own, from its start to its end; the block's end carries its whole content, which
-  // the walk below masks as any string.
-  const blocks = new Map<string, (chunk: string) => string>();
-  return (line) => {
-    const given = values().filter((value) => value.length >= MIN_SECRET);
-    if (!given.length) return line;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      return masked(line, formsOf(given, (form) => form));
-    }
-    let changed = false;
-    const event = parsed as { type?: unknown; assistantMessageEvent?: { type?: unknown; contentIndex?: unknown; delta?: unknown } } | null;
-    if (event?.type === "message_start" || event?.type === "message_end") blocks.clear();
-    const part = event?.type === "message_update" ? event.assistantMessageEvent : undefined;
-    if (part && typeof part.type === "string" && part.type.includes("_")) {
-      const at = part.type.lastIndexOf("_");
-      const key = `${part.type.slice(0, at)}:${String(part.contentIndex)}`;
-      const step = part.type.slice(at + 1);
-      if (step === "start" || step === "end") blocks.delete(key);
-      else if (step === "delta" && typeof part.delta === "string") {
-        let mask = blocks.get(key);
-        if (!mask) blocks.set(key, (mask = streamMask(values)));
-        const out = mask(part.delta);
-        if (out !== part.delta) {
-          part.delta = out;
-          changed = true;
-        }
-      }
-    }
-    const walk = (node: unknown): unknown => {
-      if (typeof node === "string") {
-        const out = masked(node, given);
-        if (out !== node) changed = true;
-        return out;
-      }
-      if (Array.isArray(node)) return node.map(walk);
-      if (node && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([key, inner]) => [walk(key), walk(inner)]));
-      return node;
-    };
-    const out = walk(parsed);
-    // A select's options, masked, kept apart where the mask makes two alike (dialogAnswer maps a pick back by place).
-    const asked = parsed as { type?: unknown; method?: unknown; options?: unknown } | null;
-    if (changed && asked?.type === "extension_ui_request" && asked.method === "select" && Array.isArray(asked.options)) {
-      const options = asked.options;
-      if (options.every((option): option is string => typeof option === "string")) (out as { options: string[] }).options = shownOptions(options, given);
-    }
-    return changed ? JSON.stringify(out) : line;
-  };
+/** Whether `bytes`, read whole, hold a value in any form byteMask cuts from a command's output: the same forms
+ *  (formsOf), as the bytes stand and as a person sees them. */
+export function bytesHold(values: readonly string[], bytes: Buffer): boolean {
+  const { raw, seen, hex } = formsOf(values, asBytes);
+  if (!raw.length) return false;
+  const text = bytes.toString("latin1");
+  const lower = lowerHex(text);
+  if (raw.some((form) => text.includes(form)) || hex.some((form) => lower.includes(form))) return true;
+  const shown = visible(text, { mode: "text", afterBreak: false }, false).text;
+  const shownLower = lowerHex(shown);
+  return seen.some((form) => shown.includes(form)) || hex.some((form) => shownLower.includes(form));
 }

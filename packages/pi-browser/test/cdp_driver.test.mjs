@@ -3,13 +3,14 @@
 // into view, then pressed and released at the element's centre), fill, type, select, goto, each answered with its one
 // line of what changed; a stale id and a navigated page fail as a stale snapshot; and through pageTools' run, actions
 // work (a batch's every line, through the driving guard too) and code is refused in words; type appends after a field's
-// whole text, paced by its delay; press takes modifier combinations.
+// whole text, paced by its delay; press takes modifier combinations; a goto Chrome answers as a download is a file, sent to web_fetch.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { drivingGuarded } from "../dist/core/driving-guard.js";
 import { cdpDriver, CDP_CODE_REFUSED } from "../dist/driver/cdp.js";
 import { BROWSER_TOOLS, NAVIGATED_SNAPSHOT_ERROR, pageTools } from "../dist/index.js";
-import { classifyBrowserError } from "../dist/core/failures.js";
+import { classifyBrowserError, NAVIGATION_DOWNLOAD_ERROR } from "../dist/core/failures.js";
+import { NavigationDownloadError } from "../dist/vendor/browser-use-pi/page.js";
 import { fakeAxPage } from "./fixtures/fake-ax-page.mjs";
 
 async function open(t) {
@@ -191,6 +192,35 @@ test("through pageTools' run: actions work, and code is refused in words that sa
   const failure = JSON.parse(coded.content[0].text);
   assert.equal(failure.code, "refused");
   assert.equal(failure.message, CDP_CODE_REFUSED);
+});
+
+test("through pageTools' run: a goto Chrome answers as a download is a file, not a page: not retried, and sent to web_fetch", async (t) => {
+  const { page, driver } = await open(t);
+  const pdf = "https://example.test/files/report.pdf";
+  page.state.downloads.add(pdf);
+  page.state.aborts.add("https://example.test/superseded");
+  const session = { driver, tag: "ar-run-1-1", sessionId: "sess-1", record: { lastUrl: "https://example.test/form" }, notice: null, interrupted: null, recorded: false, effects: null, downloads: null };
+  const port = { session: async () => session, dispatching: async () => {}, journal: async () => {}, mark: async () => {}, settle: async () => {}, ended: async () => false, dropped: async () => {}, navigated: async () => {} };
+  const call = { callId: "d1", conversationId: 1, signal: undefined, label: "node", redact: (value) => value, evidence: { file: async () => ({ path: "evidence/x.md" }) } };
+  const said = await pageTools().run({ actions: [{ op: "goto", url: pdf }] }, port, call);
+  assert.equal(said.isError, true);
+  const failure = JSON.parse(said.content[0].text);
+  assert.equal(failure.code, "not_content", said.content[0].text);
+  assert.equal(failure.retryable, false, "the same goto downloads again: retrying it is a loop");
+  assert.equal(failure.next?.action, "other_source");
+  assert.match(failure.next.note, /web_fetch/);
+  assert.ok(failure.message.includes(pdf), failure.message);
+  assert.equal(page.state.url, "https://example.test/form", "the page stayed where it was");
+  assert.equal(new NavigationDownloadError(pdf).name, NAVIGATION_DOWNLOAD_ERROR, "the failure reads the vendored page's error by its name");
+  // In a batch, after an action that ran, the driver wraps the download in an Error whose cause it is: the URL still comes through.
+  const batch = JSON.parse((await pageTools().run({ actions: [{ op: "goto", url: "https://example.test/next" }, { op: "goto", url: pdf }] }, port, { ...call, callId: "d1b" })).content[0].text);
+  assert.equal(batch.code, "not_content", JSON.stringify(batch));
+  assert.equal(batch.retryable, false);
+  assert.ok(batch.next.note.includes(pdf), batch.next.note);
+  // An abort that is not a download (another navigation took over, say) keeps its own words and code.
+  const other = JSON.parse((await pageTools().run({ actions: [{ op: "goto", url: "https://example.test/superseded" }] }, port, { ...call, callId: "d2" })).content[0].text);
+  assert.equal(other.code, "code_error");
+  assert.match(other.message, /Navigation failed: net::ERR_ABORTED/);
 });
 
 test("the contract of a driver that takes code offers goto, code and no scroll, wait or back, and says a browser computer takes actions only", () => {

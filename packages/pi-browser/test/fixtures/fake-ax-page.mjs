@@ -53,7 +53,10 @@ export async function fakeAxPage({ url = "https://example.test/form", title = "T
     scroll: { top: 0, height: 3000, view: 800, grows: 0, panel: null },
     // `commits` false: a move through the history is answered, and its navigation never commits; "index": the history
     // alone names the earlier entry.
-    history: { at: 0, entries: [{ id: 1, url }], commits: true } };
+    history: { at: 0, entries: [{ id: 1, url }], commits: true },
+    // URLs Chrome answers as a download (a file, not a page: `isDownload`), and URLs it answers aborted for another reason;
+    // the page stays where it was for both.
+    downloads: new Set(), aborts: new Set() };
   const sockets = new Set();
 
   const axTree = () => {
@@ -104,7 +107,10 @@ export async function fakeAxPage({ url = "https://example.test/form", title = "T
         else if (state.history.commits) setTimeout(() => { state.history.at = to; navigate(state.history.entries[to].url); event("Page.frameNavigated", { frame: { id: "MAIN", url: state.url } }); }, 50);
         return undefined;
       }
-      case "Page.navigate": navigate(params.url); opened(params.url); return reply({ frameId: "MAIN", loaderId: `L${state.doc}` });
+      case "Page.navigate":
+        if (state.downloads.has(params.url)) return reply({ frameId: "MAIN", loaderId: "L-download", errorText: "net::ERR_ABORTED", isDownload: true });
+        if (state.aborts.has(params.url)) return reply({ frameId: "MAIN", loaderId: "L-aborted", errorText: "net::ERR_ABORTED", isDownload: false });
+        navigate(params.url); opened(params.url); return reply({ frameId: "MAIN", loaderId: `L${state.doc}` });
       case "Page.captureScreenshot": return reply({ data: Buffer.from("fake-png").toString("base64") });
       case "DOM.resolveNode": return state.nodes[params.backendNodeId] ? reply({ object: { objectId: `obj-${params.backendNodeId}` } }) : error("No node with given id found");
       case "DOM.scrollIntoViewIfNeeded": {

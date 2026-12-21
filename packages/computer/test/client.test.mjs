@@ -192,3 +192,18 @@ test("close() fails pending calls with gone", async () => {
 	assert.equal(result.ok, false);
 	assert.equal(result.error.code, "gone");
 });
+
+test("an unanswered Wasm request times out once without changing the wire parameters", async (t) => {
+	const { client, next } = pair();
+	t.after(() => client.close());
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	let reply;
+	const params = { module: "AGFzbQEAAAA=" };
+	client.call("wasm.run", params).then(result => { reply = result; });
+	const request = await next();
+	assert.deepEqual(request.params, params);
+	t.mock.timers.tick(30_000);
+	await tick();
+	assert.equal(reply?.error?.code, "timeout");
+	assert.deepEqual(await next(), { jsonrpc: "2.0", method: CANCEL_METHOD, params: { id: request.id } });
+});

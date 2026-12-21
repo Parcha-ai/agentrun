@@ -19,6 +19,7 @@ import {
 import type { Message } from "@earendil-works/pi-ai";
 import type { WorkflowDeps } from "@parcha/agentrun-dsl";
 import { canonicalSha256, runStopOf, type RecoveryNodeParams } from "@parcha/agentrun-dsl/recovery";
+import { dayLine } from "../environment.js";
 import { SUBMIT_TOOL } from "./host-tools.js";
 import { nodeThinking } from "./thinking.js";
 import { closeNodeAttempt, runNodeAttempt, type NodeScope } from "./node.js";
@@ -57,6 +58,8 @@ export type NodeRecord = Pick<RecordContract, "contracts" | "checks"> & {
 };
 
 export type NodeHost = {
+  readonly operatorSystem?: string | undefined;
+  readonly zone?: string;
   /** The agent a node's conversation runs with: its model, thinking level, working directory and the host's own
    *  extensions and tools. The runner adds its extension and `submit` where the host did not place them. The node's
    *  own thinking level outranks the host's; when neither names one, the node thinks at medium (never at the level its
@@ -205,7 +208,8 @@ export function nodeRunner(host: NodeHost, options: { name?: string } = {}): {
         const label = record.label ?? `the ${node.label} record`;
         const offered = (listed<ToolRegistration>(agent.tools) ? agent.tools : listed<Extension>(agent.extensions) ? agent.extensions.flatMap((selected) => selected.tools ?? []) : [])
           .map((offer) => offer.name).filter((name) => name !== SUBMIT_TOOL);
-        const system = [...node.system, host.stance?.(node, { tools: offered })].filter(Boolean).join("\n\n");
+        // A new attempt gets today's date. Resuming the same conversation keeps its stored system text.
+        const system = [host.operatorSystem, dayLine(new Date(), host.zone), ...node.system, host.stance?.(node, { tools: offered })].filter(Boolean).join("\n\n");
         const input = inputOf(node.user);
         const reviewers: Reviewer[] = [
           ...(host.verify ? [(candidate: unknown, at: { round: boolean }) => host.verify!(candidate, node, at)] : []),

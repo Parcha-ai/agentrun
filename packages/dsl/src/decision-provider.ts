@@ -105,8 +105,9 @@ export interface DecisionOutcome {
 /** `outcome_unknown`: the request was sent and its outcome is not known (a 408, a 5xx, a connection lost after
  *  sending). It may have been answered and billed, so it is not sent again; the run escalates the decision as
  *  interrupted. `payment_required`: the provider refused the key's account (a 402: out of credit), before any work, so
- *  nothing was billed. */
-export type DecisionProviderErrorCode = "configuration" | "auth" | "payment_required" | "rate_limited" | "timeout" | "aborted" | "invalid_request" | "invalid_response" | "http" | "connection" | "outcome_unknown";
+ *  nothing was billed. An `operator_jev_ceiling` decision is unsent and retryable when another call temporarily
+ *  holds the remaining operator budget. */
+export type DecisionProviderErrorCode = "configuration" | "auth" | "payment_required" | "operator_jev_ceiling" | "rate_limited" | "timeout" | "aborted" | "invalid_request" | "invalid_response" | "http" | "connection" | "outcome_unknown";
 
 /** A provider's failure. Its message names what failed, never a key, a header, a request or response body. */
 export class DecisionProviderError extends Error {

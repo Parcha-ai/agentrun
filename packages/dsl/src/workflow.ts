@@ -11,14 +11,16 @@ import { riskyPatterns } from "./pattern-screen.js";
 import { formatPointerWarning, parsePointerWarning } from "./pointer-warning.js";
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
+import { codeOutputKeys } from "./code-output.js";
 import { stateReadChecks } from "./workflow-state-reads.js";
 import { interruptionOf, moveEffectAttempt, type EffectAttempt, type EffectAttemptEvent, type InterruptedAttempt } from "./workflow-effect-attempt.js";
 import { missingOutputFields, predicatePathMiss } from "./workflow-probe-results.js";
 import { branchKnowledge, type BranchKnowledge } from "./workflow-branch-knowledge.js";
-import { decisionFieldProblems, negated, predicateShapeErrors, resultPathMissing } from "./workflow-predicate-diagnostics.js";
+import { decisionFieldProblems, negated, predicateShapeErrors, resultPathMissing, unusedImageTokens } from "./workflow-predicate-diagnostics.js";
 import { checkTerminalRendering, containsReportNode, workflowWarnings } from "./workflow-validation.js";
 import { resolveSchemaForWorkflow } from "./schema-references.js";
 import { isRecord } from "./record.js";
+import { CHOICES_FROM_OUT_KEYWORDS, isChoiceSlot, runtimeQuestionProperties } from "./runtime-questions.js";
 export { resolveSchemaForWorkflow } from "./schema-references.js";
 import { setLongTimeout, type LongTimer } from "./long-timer.js";
 import { isRecoveryError } from "./recovery/errors.js";
@@ -88,8 +90,13 @@ export type WorkflowNode =
 /** A judgment as typed questions. `state` is what the questions see, interpolated by value from the
  *  workflow state (a whole-string placeholder keeps its type); `out` is a flat schema of enums,
  *  booleans and level-integers — the question set. The schema-valid value lands at `as`, the raw
- *  answers with their confidences at `<as>$answers`. No tools, no turns, one request. */
-export type JudgeNode = { node: "judge"; label: string; state: Record<string, unknown>; out: string; as: string; requires?: string[]; provider?: string; model?: string; evidence?: DecisionEvidenceMode; timeoutMs?: number; images?: DecisionImages; metadata?: NodeMetadata };
+ *  answers with their confidences at `<as>$answers`. No tools, no turns, one request.
+ *  `choicesFrom` takes the questions from state at run time instead: exactly one placeholder (`"{plan.questions}"`)
+ *  whose value maps each question id to {type: "choice" | "boolean" | "score", instructions, criteria}. `out` is then
+ *  an object schema: with no properties it takes any ids; with properties the ids are exactly those, a property that
+ *  is exactly `{"type": "string"}` (a description allowed) takes a runtime choice and any other keeps its declared question. A map that breaks
+ *  these rules fails the node (WorkflowStateError, reason "invalid_runtime_choice") before its judge is asked. */
+export type JudgeNode = { node: "judge"; label: string; state: Record<string, unknown>; out: string; as: string; choicesFrom?: string; requires?: string[]; provider?: string; model?: string; evidence?: DecisionEvidenceMode; timeoutMs?: number; images?: DecisionImages; metadata?: NodeMetadata };
 /** One choice whose options are the items of a list. `describe` renders each item as its option
  *  text (`{item.field}`); `allowNone` adds a none-of-these option. The result at `as` is
  *  {index, item, none, option}; confidence is `<as>$answers.confidence.pick` and the
@@ -672,8 +679,8 @@ const RETRY_ON_NAMES: readonly string[] = [...CALL_RETRY_CLASSES, ...EFFECT_FAIL
 export type ValidateWorkflowOptions = {
   executeCode?: boolean;
   /** The run's input, or only its keys: what the reachability checks (STATE_PATH_UNPRODUCED, STATE_PATH_EXCLUDED) start
-   *  from, and what they find is an error. Neither given, the input schema's `properties` stand in, and what they find is
-   *  a warning. */
+   *  from, and what they find is an error. Neither given, the input schema's `properties` stand in, and missing keys warn
+   *  unless the schema closes the set of keys. */
   input?: Record<string, unknown>;
   inputKeys?: string[];
   probeContext?: { references?: Record<string, string>; references_parsed?: Record<string, { header: string[]; rows: string[][] }> };
@@ -689,10 +696,24 @@ export type ValidateWorkflowOptions = {
 };
 
 export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOptions): { ok: true; warnings?: string[]; reserved?: ReservedName[] } | { ok: false; errors: string[]; issues: ValidationIssue[]; warnings?: string[]; reserved?: ReservedName[] } {
+  return checkDocument(workflow, opts, opts?.input === undefined && opts?.inputKeys === undefined);
+}
+
+// A stored document is checked before the run has supplied input keys or host patches.
+// That pass must not reject a possible host result or a state key supplied by a slice seed.
+function checkDocument(
+  workflow: Workflow,
+  opts: ValidateWorkflowOptions | undefined,
+  authoring: boolean,
+  onEscalation?: () => void,
+): ReturnType<typeof validateWorkflow> {
   const bounded = workflowDocumentError(workflow);
   if (bounded) return { ok: false, errors: [bounded], issues: [{ path: "", code: "DOCUMENT_INVALID", message: bounded }] };
   const shapeIssues = workflowShapeIssues(workflow);
   if (shapeIssues.length) return { ok: false, errors: shapeIssues.map(issue => issue.message), issues: shapeIssues.map(issue => ({ path: issue.path, code: "SHAPE_INVALID", message: issue.message })) };
+  // A valid terminal is the root or the last step of its chain. Desugaring drops a prose path.
+  const steps = workflow.root?.node === "chain" ? workflow.root.steps : undefined;
+  const terminal = steps ? steps.at(-1) : workflow.root;
   workflow = desugarWorkflow(workflow);
   const errors: string[] = [];
   const issues: ValidationIssue[] = [];
@@ -714,23 +735,34 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   const ptrOf = (path: string): string => pointers.get(path) ?? "";
   const declaredInput = workflow.input && Object.hasOwn(workflow.schemas, workflow.input.schemaId)
     ? resolveSchemaForWorkflow(workflow, workflow.schemas[workflow.input.schemaId]) : undefined;
-  // With no input and no inputKeys, an input schema with properties names the keys a run starts with: they are "derived",
-  // and what the reachability checks find from them is a warning (`CODE at <pointer>: <message>`), never an error. An
-  // input schema that takes extra properties lets a real input carry a key it does not declare; a run's start checks its
-  // real input. Derived keys run no authored code: a code node is not probed, as without keys.
-  const derived = opts?.input === undefined && opts?.inputKeys === undefined && isRecord(declaredInput) && isRecord(declaredInput.properties);
-  const inputKeys = opts?.input !== undefined ? Object.keys(opts.input ?? {}) : opts?.inputKeys ?? (derived ? Object.keys(declaredInput.properties as Record<string, unknown>) : undefined);
+  // Derived keys never cause a code probe. Only a closed schema rules out undeclared names.
+  const closed = isRecord(declaredInput) && declaredInput.additionalProperties === false && !declaredInput.patternProperties;
+  const derived = opts?.input === undefined && opts?.inputKeys === undefined && isRecord(declaredInput) && (closed || isRecord(declaredInput.properties));
+  const inputKeys = opts?.input !== undefined ? Object.keys(opts.input ?? {}) : opts?.inputKeys ?? (derived ? Object.keys(declaredInput.properties ?? {}) : undefined);
+  let dynamicPatch = false;
   // `past` is set once the walk is inside or past a map or a loop, where these checks used to stop: what they find there
   // is a warning in every mode, never a refusal. `prior` holds what an enclosing loop's body writes: a later pass reads it.
   const reachability: { available: Set<string>; unknowable: boolean; past: boolean; prior: Set<string> } | null = inputKeys ? { available: new Set(inputKeys), unknowable: false, past: false, prior: new Set() } : null;
   /** Whether a read of `key` here may find it: written before, or by an enclosing loop's earlier pass. */
   const reached = (key: string): boolean => !!reachability && (reachability.available.has(key) || reachability.prior.has(key));
+  /** Every key any node writes, wherever the walk meets it (a map's body, each branch of a route or a parallel). A branch or
+   *  a map never takes a key back out: it names what some run may write, not what every run has. */
+  const written = new Set<string>();
+  /** A node writes `keys`: the state holds them from here on. */
+  const produce = (...keys: string[]): void => {
+    if (!reachability) return;
+    for (const key of keys) { reachability.available.add(key); written.add(key); }
+  };
   const derivedWarnings: string[] = [];
-  /** A finding of the reachability checks: an error with the input keys given, a warning with derived ones or `past` a
-   *  map or a loop. The checks that never stopped at a map or a loop (an artifact's file, a predicate against a code
+  if (terminal?.node === "artifact" && artifactNodeIsProse(terminal) && terminal.path !== undefined) {
+    derivedWarnings.push(formatPointerWarning("ARTIFACT_PROSE_PATH", steps ? `/root/steps/${steps.length - 1}` : "/root",
+      "Path is only used for file artifacts. This step writes the report in report_markdown and creates no workspace file."));
+  }
+  /** A finding of the reachability checks: an error with the input keys given, a warning with open input schemas or `past` a
+   *  map or a loop. The checks that never stopped at a map or a loop (a predicate against a code
    *  node's shape, the output's required fields) pass `past` false and keep their severity. */
   const unreached = (code: ValidationCode, path: string, message: string, past = reachability?.past ?? false): void => {
-    if (derived || past) derivedWarnings.push(formatPointerWarning(code, path, message));
+    if (past || (derived && (!authoring || !closed || code !== "STATE_PATH_UNPRODUCED"))) derivedWarnings.push(formatPointerWarning(code, path, message));
     else fail(code, path, message);
   };
   // Closed, typed producers let us reject impossible nested paths without running
@@ -748,6 +780,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   const probedSubtrees = new Map<string, unknown[]>();
   const producedFiles = new Set<string>();
   let mayEscalate = false;
+  let childMayEscalate = false;
   // Keys written by a code node whose source uses spread syntax: a spread of probed state
   // enumerates to {} under the tolerant proxy, so required-field checks over such shapes would
   // false-positive — they stand down instead.
@@ -885,6 +918,26 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     if (compiled.ok === false) { for (const e of compiled.errors) fail("SCHEMA_INVALID", `/schemas/${pointerKey(schemaId)}`, `${path} (${label}): schema "${schemaId}": ${e}`); return null; }
     return compiled.questions;
   };
+  /** A judge whose questions come from state: `choicesFrom` is one placeholder of a state path something upstream
+   *  produces, and `out` an object schema whose declared properties are runtime choice slots or questions of their own. */
+  const checkChoicesFrom = (node: JudgeNode, label: string, path: string): void => {
+    const from: unknown = node.choicesFrom;
+    if (typeof from !== "string" || !CHOICES_FROM.test(from)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): choicesFrom must be exactly one placeholder of a state path, such as "{plan.questions}"`);
+    else checkInterpolations(from, label, path);
+    const schema = typeof node.out === "string" && Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : undefined;
+    if (!isRecord(schema) || schema.type !== "object") { fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): ${schema === undefined ? unknownOut(node.out) : `out schema "${node.out}" is not an object schema`}; a judge with choicesFrom binds its questions into one`); return; }
+    // Binding rebuilds the schema from its properties: a rule it would drop is refused here, never dropped silently.
+    const at = `/schemas/${pointerKey(node.out)}`;
+    const declared = isRecord(schema.properties) ? Object.keys(schema.properties) : [];
+    const dropped = Object.keys(schema).filter((key) => !CHOICES_FROM_OUT_KEYWORDS.has(key));
+    if (dropped.length) fail("SCHEMA_INVALID", at, `${path} (${label}): schema "${node.out}": ${dropped.join(", ")} cannot hold for questions from choicesFrom; an out schema with choicesFrom takes only ${[...CHOICES_FROM_OUT_KEYWORDS].join(", ")}`);
+    if (schema.required !== undefined && !(Array.isArray(schema.required) && schema.required.every((id) => typeof id === "string" && declared.includes(id)))) fail("SCHEMA_INVALID", at, `${path} (${label}): schema "${node.out}": with choicesFrom, required names only properties out declares (every question is required)`);
+    if (schema.additionalProperties !== undefined && schema.additionalProperties !== true && !(schema.additionalProperties === false && declared.length)) fail("SCHEMA_INVALID", at, `${path} (${label}): schema "${node.out}": with choicesFrom, additionalProperties is true, or false when out declares its properties; the questions from state decide the rest`);
+    const own = isRecord(schema.properties) ? Object.entries(schema.properties).filter(([, spec]) => !isChoiceSlot(spec)) : [];
+    if (!own.length) return;
+    const compiled = compileQuestions({ ...schema, properties: Object.fromEntries(own) }, workflow.schemas as Record<string, unknown>);
+    if (compiled.ok === false) for (const e of compiled.errors) fail("SCHEMA_INVALID", `/schemas/${pointerKey(node.out)}`, `${path} (${label}): schema "${node.out}": ${e}`);
+  };
   // `within` names what takes only a mechanical predicate: a poll, or a `not`.
   const checkPredicate = (pred: unknown, label: string, path: string, field: string, within?: "poll" | "not"): boolean => {
     const name = (pred as any)?.predicate;
@@ -895,9 +948,10 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       fail("PREDICATE_INVALID", ptrOf(path), `${path} (${label}): ${field}: a predicate names itself in its "predicate" field beside its own fields, e.g. {"predicate": "${keyed ?? "field_true"}", "path": "..."}${keyed ? `, not {"${keyed}": {...}}` : ""}`);
       return false;
     }
-    if (!pred || !PREDICATES.has(name)) { fail("PREDICATE_INVALID", ptrOf(path), `${path} (${label}): ${field}: unknown predicate "${name}"`); return false; }
+    const allowed = [...(within ? MECHANICAL_PREDICATE_NAMES : PREDICATES)].join(", ");
+    if (!pred || !PREDICATES.has(name)) { fail("PREDICATE_INVALID", ptrOf(path), `${path} (${label}): ${field}: unknown predicate "${name}". Choose one of ${allowed}`); return false; }
     if (within && !MECHANICAL_PREDICATE_NAMES.has(name)) {
-      fail("PREDICATE_INVALID", ptrOf(path), within === "poll" ? `${path} (${label}): ${field}: unknown predicate "${name}" (a poll reads a value, never asks a question)` : `${path} (${label}): ${field}: not takes only a mechanical predicate, not "${name}"`);
+      fail("PREDICATE_INVALID", ptrOf(path), within === "poll" ? `${path} (${label}): ${field}: unknown predicate "${name}" (a poll reads a value, never asks a question). Choose one of ${allowed}` : `${path} (${label}): ${field}: not takes only a mechanical predicate, not "${name}"`);
       return false;
     }
     const errors = predicateShapeErrors(pred as any);
@@ -959,6 +1013,13 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           else compileTransform(node.code);
         } catch (e: any) { fail("CODE_INVALID", ptrOf(path), `${path} (${node.label}): ${e?.message || e}`); }
         if (reachability) {
+          // Authoring only. At run time the host can supply runCode and afterNode patches.
+          // Keep those contracts and the existing checks for reads after code unchanged.
+          if (authoring && workflow.output?.path) {
+            const names = node.as ? [node.as] : codeOutputKeys(node.code);
+            if (names) for (const key of names) written.add(key);
+            else dynamicPatch = true;
+          }
           const patches = probeCodePatches(node.code, { path, label: node.label });
           const keys = new Set(patches.flatMap((patch) => Object.keys(patch)));
           if (/\.\.\./.test(node.code)) for (const key of keys) spreadTaintedKeys.add(key);
@@ -970,7 +1031,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
               ...patches.flatMap((patch) => Object.prototype.hasOwnProperty.call(patch, key) ? [patch[key]] : []),
             ];
             if (values.length) {
-              reachability.available.add(key);
+              produce(key);
               probedSubtrees.set(key, values);
             }
           }
@@ -1002,17 +1063,17 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
             if (v.override !== undefined && (typeof v.override?.below !== "number" || v.override.below <= 0 || v.override.below >= 1)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): verify.override.below must be in (0, 1)`);
           }
         }
-        if (reachability && node.node === "report") { reachability.available.add("report_markdown"); typedOutputs.delete("report_markdown"); }
+        if (reachability && node.node === "report") { produce("report_markdown"); typedOutputs.delete("report_markdown"); }
         else if (reachability && node.node !== "report") {
           const key = node.as || node.label;
-          reachability.available.add(key); rememberOutput(key, workflow.schemas[node.out]);
-          if (node.verify) { reachability.available.add(`${key}$verify`); typedOutputs.delete(`${key}$verify`); }
+          produce(key); rememberOutput(key, workflow.schemas[node.out]);
+          if (node.verify) { produce(`${key}$verify`); typedOutputs.delete(`${key}$verify`); }
         }
         return;
       case "map":
         if (node.resultPath !== undefined && (typeof node.resultPath !== "string" || !node.resultPath.trim())) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): resultPath must be a non-empty path in the completed item state`);
         if (node.maxConcurrency !== undefined && (!Number.isSafeInteger(node.maxConcurrency) || node.maxConcurrency < 1)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): maxConcurrency must be a positive safe integer`);
-        if (!node.itemsPath) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): itemsPath required`);
+        if (!node.itemsPath) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label?.trim() || "map"}): itemsPath required`);
         checkItemsPath(node, path);
         if (!node.as) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): as required`);
         if (node.onItemFailure !== undefined && node.onItemFailure !== "stop" && node.onItemFailure !== "collect") fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): onItemFailure must be "stop" or "collect"`);
@@ -1030,7 +1091,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           const before = { available: new Set(reachability.available), unknowable: reachability.unknowable, typed: new Map(typedOutputs) };
           const items = typeof node.itemsPath === "string" ? schemaAt(node.itemsPath) : undefined;
           reachability.past = true;
-          reachability.available.add("item").add("item_index");
+          produce("item", "item_index");
           rememberOutput("item", items?.type === "array" && !items.prefixItems ? items.items : undefined); typedOutputs.delete("item_index");
           walk(node.body, `${path}.body`, `${ptr}/body`);
           const resultPath = typeof node.resultPath === "string" && node.resultPath.trim() ? node.resultPath : undefined;
@@ -1042,8 +1103,8 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           } else if (!reachability.unknowable && !resultPath && bodyAs) result = schemaAt(bodyAs);
           reachability.available = before.available; reachability.unknowable = before.unknowable;
           typedOutputs.clear(); for (const [key, value] of before.typed) typedOutputs.set(key, value);
-          if (node.as) { reachability.available.add(node.as); rememberOutput(node.as, result ? { type: "array", items: result } : undefined); }
-          if (node.onItemFailure === "collect" && typeof node.failedAs === "string") { reachability.available.add(node.failedAs); typedOutputs.delete(node.failedAs); }
+          if (node.as) { produce(node.as); rememberOutput(node.as, result ? { type: "array", items: result } : undefined); }
+          if (node.onItemFailure === "collect" && typeof node.failedAs === "string") { produce(node.failedAs); typedOutputs.delete(node.failedAs); }
         }
         return;
       case "parallel":
@@ -1084,7 +1145,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           // The body reads its own writes from a later pass (`prior`); past the loop the state is what the body's walk leaves,
           // never a key only an earlier pass may have written. A body holding an unaliased code node writes keys no walk
           // knows: the check stops there, as before.
-          if (reachability && !bodyWrites) reachability.unknowable = true;
+          if (reachability && !bodyWrites) { reachability.unknowable = true; reachability.past = true; }
           const prior = reachability && bodyWrites ? reachability.prior : undefined;
           if (reachability && prior) { reachability.past = true; reachability.prior = new Set([...prior, ...bodyWrites!]); for (const key of bodyWrites!) typedOutputs.delete(key); }
           walk(node.body, `${path}.body`, `${ptr}/body`);
@@ -1103,14 +1164,20 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         for (const problem of decisionFieldProblems(node as unknown as Record<string, unknown>)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): ${problem}`);
         if (!isRecord(node.state) || !Object.keys(node.state).length) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): state must be a non-empty object map of what the questions see`);
         else checkStateMap(node.state, label, path);
-        checkQuestionSchema(node.out, label, path);
-        checkImages(node.images, label, path, [node.state, typeof node.out === "string" && Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : null]);
+        if (node.choicesFrom === undefined) checkQuestionSchema(node.out, label, path);
+        else checkChoicesFrom(node, label, path);
+        // A token may sit in a question from state: a judge with choicesFrom has its tokens checked when its questions are bound.
+        checkImages(node.images, label, path, node.choicesFrom === undefined ? [node.state, typeof node.out === "string" && Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : null] : undefined);
         if (!node.as?.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): as required`);
         checkRequires({ label, requires: node.requires }, path);
         if (reachability && node.as) {
-          reachability.available.add(node.as); reachability.available.add(`${node.as}$answers`);
-          rememberOutput(node.as, workflow.schemas[node.out]); typedOutputs.delete(`${node.as}$answers`);
-          if (typeof node.out === "string" && (Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : undefined)) probedSubtrees.set(node.as, [shapeFromSchema(workflow.schemas[node.out] as Record<string, unknown>)]);
+          produce(node.as, `${node.as}$answers`);
+          // Questions from state, under an out that declares none, have ids only the run knows: the shape is unknown.
+          const out = typeof node.out === "string" && Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] as Record<string, unknown> : undefined;
+          const open = node.choicesFrom !== undefined && !(isRecord(out?.properties) && Object.keys(out.properties).length);
+          rememberOutput(node.as, open ? undefined : workflow.schemas[node.out]); typedOutputs.delete(`${node.as}$answers`);
+          if (open) probedSubtrees.delete(node.as);
+          else if (out) probedSubtrees.set(node.as, [shapeFromSchema(out)]);
         }
         return;
       }
@@ -1126,7 +1193,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         if (!node.as?.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): as required`);
         if (node.allowNone !== undefined && typeof node.allowNone !== "boolean") fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): allowNone must be boolean`);
         checkRequires({ label, requires: node.requires }, path);
-        if (reachability && node.as) { reachability.available.add(node.as); reachability.available.add(`${node.as}$answers`); typedOutputs.delete(node.as); typedOutputs.delete(`${node.as}$answers`); probedSubtrees.set(node.as, [{ index: 0, item: "", none: false, option: "" }]); }
+        if (reachability && node.as) { produce(node.as, `${node.as}$answers`); typedOutputs.delete(node.as); typedOutputs.delete(`${node.as}$answers`); probedSubtrees.set(node.as, [{ index: 0, item: "", none: false, option: "" }]); }
         return;
       }
       case "sift": {
@@ -1139,7 +1206,9 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         const compiled = checkQuestionSchema(node.out, label, path);
         checkImages(node.images, label, path, [node.state, node.describe, typeof node.out === "string" && Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : null]);
         if (!node.as?.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): as required`);
-        if (node.keep !== undefined) {
+        if (node.keep === undefined) {
+          derivedWarnings.push(formatPointerWarning("SIFT_KEEP_UNSET", ptr, `${path} (${label}) keeps every item. Set Keep to filter.`));
+        } else {
           const k = node.keep as { path?: unknown; gte?: unknown };
           if (!k || typeof k !== "object" || typeof k.path !== "string" || !k.path.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): keep.path must name a question id (or <id>.confidence)`);
           else if (compiled) {
@@ -1150,7 +1219,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           if (k?.gte !== undefined && !(typeof k.gte === "number" && Number.isFinite(k.gte))) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): keep.gte must be a number`);
         }
         checkRequires({ label, requires: node.requires }, path);
-        if (reachability && node.as) { reachability.available.add(node.as); typedOutputs.delete(node.as); probedSubtrees.set(node.as, [{ items: [], values: [], answers: [], kept: [] }]); }
+        if (reachability && node.as) { produce(node.as); typedOutputs.delete(node.as); probedSubtrees.set(node.as, [{ items: [], values: [], answers: [], kept: [] }]); }
         return;
       }
       case "route": {
@@ -1192,7 +1261,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         checkRequires({ label, requires: node.requires }, path);
         // The route writes its choice under `as` (and a judged route its answers under `<as>$answers`) before the branch runs.
         if (typeof node.as === "string" && node.as.trim()) for (const key of byValue ? [node.as] : [node.as, `${node.as}$answers`]) {
-          reachability?.available.add(key); typedOutputs.delete(key); probedSubtrees.delete(key);
+          produce(key); typedOutputs.delete(key); probedSubtrees.delete(key);
         }
         {
           // Each branch starts from the state the route leaves it, never from a sibling's; the state after is what every branch leaves.
@@ -1217,9 +1286,12 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         if (!type) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): artifact type must be a non-empty string`);
         for (const key of ["instructions", "state", "sopSection", "tools", "effort", "thinking"] as const) if (node[key] !== undefined) fail("NODE_KEY_UNKNOWN", ptrOf(path), `${path} (${label}): ${key} is a prose-artifact field; a ${type ?? "file"} artifact has no model in the loop`);
         if (typeof node.path !== "string" || !node.path.trim() || node.path.startsWith("/") || node.path.split("/").includes("..")) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): path must be a workspace-relative file`);
-        else if (reachability && !producedFiles.has(node.path)) unreached("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): path "${node.path}" is not produced by any earlier shell call (declare it in that call's produces)`, false);
+        // A call's produces are interpolated when it runs; an artifact's path never is, so a placeholder in it names a
+        // file no run makes, even when a produces entry spells the same template.
+        else if (placeholdersOf(node.path).length) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): path "${node.path}" holds a placeholder, and an artifact's path is never filled in: name the fixed file an earlier shell call produces`);
+        else if (!producedFiles.has(node.path)) fail("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): path "${node.path}" is not produced by any earlier shell call (declare it in that call's produces)`);
         checkRequires({ label, requires: node.requires }, path);
-        if (reachability) { reachability.available.add("artifact"); typedOutputs.delete("artifact"); }
+        if (reachability) { produce("artifact"); typedOutputs.delete("artifact"); }
         return;
       }
       case "workflow": {
@@ -1234,7 +1306,13 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         else {
           if (containsReportNode(child.root, routeBodies)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${label}): a child cannot render a report or deliver an artifact; the parent owns the terminal`);
           if (typeof child.input?.schemaId !== "string" || !Object.hasOwn(child.schemas, child.input.schemaId)) fail("WORKFLOW_FIELD_INVALID", `${ptrOf(path)}/workflow`, `${path} (${label}): the child must declare input.schemaId in its own schemas`);
-          const validated = validateWorkflow(child, { executeCode: opts?.executeCode, inputKeys: Object.keys(node.input && typeof node.input === "object" ? node.input : {}), ...(opts?.tools ? { tools: opts.tools } : {}), ...(opts?.reservedNames ? { reservedNames: opts.reservedNames } : {}) });
+          // The invocation fixes the child's input keys even while authoring the parent.
+          const validated = checkDocument(child, {
+            executeCode: opts?.executeCode,
+            inputKeys: Object.keys(node.input && typeof node.input === "object" ? node.input : {}),
+            ...(opts?.tools ? { tools: opts.tools } : {}),
+            ...(opts?.reservedNames ? { reservedNames: opts.reservedNames } : {}),
+          }, authoring, () => { childMayEscalate = true; });
           if (!validated.ok) for (const issue of validated.issues) fail(issue.code, `${ptr}/workflow${issue.path}`, `${path} (${label}) child: ${issue.message}`);
           // The child's findings that warn (past a map or a loop in it, or against derived keys) are the parent's too, at their
           // place in the parent, as its errors are. Its cost advice is the parent's own walk's (workflowWarnings visits a
@@ -1248,7 +1326,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           for (const step of steps) if (step.node === "call" && Array.isArray(step.produces)) for (const file of step.produces) producedFiles.add(String(file));
         }
         if (node.input && typeof node.input === "object") checkInterpolations(node.input, label, path);
-        if (reachability && typeof node.as === "string") { reachability.available.add(node.as); rememberOutput(node.as, workflow.schemas[node.out]); }
+        if (reachability && typeof node.as === "string") { produce(node.as); rememberOutput(node.as, workflow.schemas[node.out]); }
         return;
       }
       case "call": {
@@ -1312,7 +1390,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         checkRequires({ label, requires: node.requires }, path);
         checkInterpolations({ args: node.args, input: node.input, env: node.env }, label, path);
         if (reachability) {
-          reachability.available.add(node.as);
+          produce(node.as);
           rememberOutput(node.as, node.via === "shell" ? SHELL_RESULT_SCHEMA : workflow.schemas[node.out!]);
           if (node.out && (Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : undefined)) probedSubtrees.set(node.as, [shapeFromSchema(workflow.schemas[node.out] as Record<string, unknown>)]);
           else if (node.via === "shell") probedSubtrees.set(node.as, [shapeFromSchema(SHELL_RESULT_SCHEMA)]);
@@ -1323,10 +1401,25 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   };
   walk(workflow?.root, "root", "/root");
   checkTerminalRendering(workflow, routeBodies, pointerKey, fail);
-  if (reachability && !reachability.unknowable && !mayEscalate && workflow?.output?.path) {
+  // An invoked workflow propagates its escalation before any caller reads its output.
+  const canSkipOutput = mayEscalate || childMayEscalate;
+  if (canSkipOutput) onEscalation?.();
+  // An escalation ends a run before its output is read, so a workflow that may escalate is not held to what every path
+  // writes: a route branch that escalates never writes the key its siblings do. Its output path still names an input key
+  // or a key some node writes. A workflow whose nodes write no key at all can only end by escalating (a gate): it stands down.
+  if (reachability && workflow?.output?.path) {
     const head = workflow.output.path.split(".")[0];
-    if (!reached(head)) unreached("STATE_PATH_UNPRODUCED", "", `output: path "${workflow.output.path}" has no input or upstream producer; select the final node's as key (or label when as is omitted)`);
-    else checkTypedPath(workflow.output.path, "output", "");
+    if (reachability.unknowable) {
+      if (authoring && !reached(head) && !written.has(head)) {
+        if (canSkipOutput) derivedWarnings.push(formatPointerWarning("STATE_PATH_UNPRODUCED", "", `output: no step declares "${head}". Check that each run produces this field unless it escalates.`));
+        else if (dynamicPatch) derivedWarnings.push(formatPointerWarning("STATE_PATH_UNPRODUCED", "", `output: no step declares "${head}". Check that a code step returns this field.`));
+        else unreached("STATE_PATH_UNPRODUCED", "", `output: no step writes "${head}". Save a result under that name or change the output path.`);
+      }
+    } else {
+      const produced = mayEscalate ? reached(head) || written.has(head) || !written.size : reached(head);
+      if (!produced) unreached("STATE_PATH_UNPRODUCED", "", `output: path "${workflow.output.path}" has no input or upstream producer; select the final node's as key (or label when as is omitted)`);
+      else if (!mayEscalate) checkTypedPath(workflow.output.path, "output", "");
+    }
   }
   // Output-completeness: when the node writing the output path is a probeable code node, its
   // probed shape must carry every REQUIRED key of the output schema. A required field added to
@@ -1364,6 +1457,8 @@ export function placeholderValue(state: Record<string, unknown>, path: string): 
 
 /** A whole-string placeholder, marked optional or not (interpolateValue keeps its value's type). */
 const WHOLE_PLACEHOLDER = /^\{([a-zA-Z0-9_.$]+)(\?)?\}$/;
+/** A judge's `choicesFrom`: one whole placeholder of a state path, never marked optional. */
+const CHOICES_FROM = /^\{[a-zA-Z0-9_.$]+\}$/;
 /** A placeholder inside a longer string: never marked (`{x?}` there is literal text). */
 const INNER_PLACEHOLDER = /\{([a-zA-Z0-9_.$]+)\}/g;
 /** The placeholders a state value's string holds, as interpolateValue fills them: a whole string is one, marked optional
@@ -1555,7 +1650,7 @@ export class WorkflowCodeError extends Error {
 export class WorkflowStateError extends Error {
   readonly code = "state_invalid";
   constructor(summary: string, readonly stage: string, readonly path: string,
-    readonly reason: "required_nonempty" | "missing_interpolation" | "expected_list" | "empty_selection" | "missing_map_result" | "map_too_large" | "parallel_write_conflict" | "reserved_state_key" | "route_missing" | "route_unknown" | "route_type") {
+    readonly reason: "required_nonempty" | "missing_interpolation" | "expected_list" | "empty_selection" | "missing_map_result" | "map_too_large" | "parallel_write_conflict" | "reserved_state_key" | "route_missing" | "route_unknown" | "route_type" | "invalid_runtime_choice") {
     super(summary);
     this.name = "WorkflowStateError";
   }
@@ -1952,6 +2047,7 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
   if (deps.memo && memoized === undefined && !node.poll && !deps.syntheticEffects) {
     await deps.memo.put(idempotencyKey, effectNode, result);
   }
+  for (const file of produces) (deps as LocatedDeps)[PRODUCED_FILES]?.add(file);
   return { ...state, [node.as]: result };
 }
 
@@ -2258,9 +2354,37 @@ const meteringOf = (decided: { model: string | null; cost_usd: number | null; re
 /** A decided node's sidecar: its answers' confidences, and the evidence it carries. */
 const sidecarOf = (decided: { answers: Record<string, SystemOneAnswer>; evidence?: DecisionEvidence[] }) => ({ ...answersSidecar(decided.answers), ...(decided.evidence ? { evidence: decided.evidence } : {}) });
 
+/** The workflow a judge with `choicesFrom` is asked through, for this invocation alone: its `out` schema replaced by the
+ *  questions its state holds now (runtimeQuestionProperties), checked against the host's question limit and decision
+ *  providers. The workflow itself is never changed: invocations running at once may each hold other questions. */
+/** The question map a judge refused, on its invalid_runtime_choice error: a non-enumerable symbol key, never serialized
+ *  with the error, read only by the dry run to tell a map the caller gave from one synthetic values made. */
+export const REFUSED_QUESTION_MAP = Symbol("workflow.refusedQuestionMap");
+
+function bindRuntimeQuestions(node: JudgeNode & { choicesFrom: string }, state: Record<string, unknown>, workflow: Workflow, deps: WorkflowDeps): Workflow {
+  const questions = interpolateValue(node.choicesFrom, state, node.label);
+  const declared = workflow.schemas[node.out] as Record<string, unknown>;
+  const bound = runtimeQuestionProperties(questions, isRecord(declared.properties) ? declared.properties : undefined);
+  const path = node.choicesFrom.slice(1, -1);
+  const refuse = (summary: string): never => {
+    const error = new WorkflowStateError(summary, node.label, path, "invalid_runtime_choice");
+    Object.defineProperty(error, REFUSED_QUESTION_MAP, { value: questions });
+    throw error;
+  };
+  if (bound.ok === false) return refuse(`judge node "${node.label}": ${path} does not hold a question map: ${bound.problem}`);
+  const properties = { ...bound.properties };
+  const schema = { ...(declared.definitions !== undefined ? { definitions: declared.definitions } : {}), type: "object", properties, required: Object.keys(properties), additionalProperties: false };
+  const asked: Workflow = { ...workflow, schemas: { ...workflow.schemas, [node.out]: schema } };
+  for (const token of unusedImageTokens(node.images, [node.state, schema])) refuse(`judge node "${node.label}": images token ${JSON.stringify(token)} appears in neither the node's state nor its questions; write it where the image belongs`);
+  assertQuestionCount(deps, Object.keys(properties).length, node.label);
+  checkDecisionProviders(node, deps, asked);
+  return asked;
+}
+
 async function runJudgeNode(node: JudgeNode, state: Record<string, unknown>, workflow: Workflow, deps: WorkflowDeps): Promise<Record<string, unknown>> {
   assertNodeInputs(node, state);
-  const set = questionSetOf(workflow, node);
+  const asked = node.choicesFrom === undefined ? workflow : bindRuntimeQuestions(node as JudgeNode & { choicesFrom: string }, state, workflow, deps);
+  const set = questionSetOf(asked, node);
   const decided = await decide(deps, { workflowState: state, decision: decisionOf(node), images: resolveImages(node.images, state, node.label), nodeKind: "judge", kind: "judge", judgeKind: "judge", label: node.label, state: interpolateValue(node.state, state, node.label), questions: set.questions }, (answers) => {
     const value = set.decode(answers);
     return { rule: { kind: "judge" }, action: value, value };
@@ -2431,10 +2555,13 @@ async function runRouteNode(node: RouteNode, state: Record<string, unknown>, wor
 }
 
 const EXECUTION_PATH = Symbol("workflow.executionPath");
+// A declaration on a route that did not run cannot supply a file. A recovery driver instead
+// verifies the actual bytes on commit, including files produced before a resume.
+const PRODUCED_FILES = Symbol("workflow.producedFiles");
 const SCOPED_EFFECTS = Symbol("workflow.scopedEffects");
 /** The map item a scoped copy of deps runs for, so host policy context can name it. */
 const MAP_ITEM = Symbol("workflow.mapItem");
-type LocatedDeps = WorkflowDeps & { [EXECUTION_PATH]?: string; [SCOPED_EFFECTS]?: boolean; [MAP_ITEM]?: MapItem };
+type LocatedDeps = WorkflowDeps & { [PRODUCED_FILES]?: Set<string>; [EXECUTION_PATH]?: string; [SCOPED_EFFECTS]?: boolean; [MAP_ITEM]?: MapItem };
 /** The reserved state key host policy writes under. Engine-owned like every `$`-prefixed key: no node may name it. */
 export const HOST_STATE_KEY = "$host";
 /** Whether a state key is engine-owned: it holds a `$` (`$host`, `<as>$answers`, `<as>$verify`). No node may declare a write to one. */
@@ -2926,6 +3053,10 @@ async function runNodeBody(node: WorkflowNode, state: Record<string, unknown>, w
     case "artifact": {
       assertNodeInputs(node, state);
       const type = node.type;
+      const files = (deps as LocatedDeps)[PRODUCED_FILES];
+      if (files && !files.has(String(node.path))) {
+        throw new EffectFailure(`No earlier shell call produced "${node.path}" on this run. Check the steps leading to the artifact.`, null, { code: "effect_produces_missing", detail: { path: node.path } });
+      }
       const artifact: ArtifactState = { path: String(node.path), filename: String(node.path).split("/").pop() as string, type };
       deps.onEvent?.({ type: "artifact.declared", label: node.label, detail: artifact });
       return { ...state, artifact };
@@ -3125,7 +3256,7 @@ export async function runWorkflow(workflow: Workflow, input: Record<string, unkn
   // A host that executes code nodes itself never has them executed here, not even as validation probes.
   const executeCode = deps.runCode ? false : undefined;
   // A run takes a document already stored: a reserved name a save would refuse is a warning here, never a refusal.
-  const valid = validateWorkflow(workflow, { executeCode, reservedNames: "warn" });
+  const valid = checkDocument(workflow, { executeCode, reservedNames: "warn" }, false);
   if (!valid.ok) throw new WorkflowInvalidError(String(workflow?.name), valid.errors, valid.issues);
   workflow = desugarWorkflow(workflow);
   if (workflow.input) {
@@ -3135,6 +3266,7 @@ export async function runWorkflow(workflow: Workflow, input: Record<string, unkn
   const reachable = validateWorkflow(workflow, { executeCode, inputKeys: Object.keys(input), reservedNames: "warn" });
   if (!reachable.ok) throw new WorkflowInvalidError(workflow.name, reachable.errors, reachable.issues);
   assertWorkflowCapabilities(workflow.root, deps, workflow);
+  if (!deps.recovery && !(deps as LocatedDeps)[PRODUCED_FILES]) deps = { ...deps, [PRODUCED_FILES]: new Set<string>() } as LocatedDeps;
   if (needsComposedRecovery(workflow.root)) deps = { ...deps, [SCOPED_EFFECTS]: true } as LocatedDeps;
   if (deps.recovery && !deps.recovery.supportsExecutionPaths && needsComposedRecovery(workflow.root)) throw new Error("Composed child workflows require recovery.supportsExecutionPaths: true and stores keyed by executionPath");
   if (Object.prototype.hasOwnProperty.call(input, HOST_STATE_KEY)) throw new WorkflowInputInvalidError(workflow.name, [`input must not contain the reserved "${HOST_STATE_KEY}" key`]);
@@ -3163,7 +3295,7 @@ export async function runWorkflowSlice(
   focus: { from: string; to?: string; seed?: Record<string, unknown> },
   deps: WorkflowDeps,
 ): Promise<{ status: "complete"; state: Record<string, unknown>; focus: { from: string; to: string } } | { status: "escalated"; state: Record<string, unknown>; escalation: Escalation }> {
-  const valid = validateWorkflow(workflow, { executeCode: deps.runCode ? false : undefined, reservedNames: "warn" });
+  const valid = checkDocument(workflow, { executeCode: deps.runCode ? false : undefined, reservedNames: "warn" }, false);
   if (!valid.ok) throw new WorkflowInvalidError(String(workflow?.name), valid.errors, valid.issues);
   const desugared = desugarWorkflow(workflow);
   const root = desugared.root.node === "chain" ? desugared.root.steps : [desugared.root];

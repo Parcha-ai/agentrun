@@ -94,7 +94,10 @@ test("a page of fewer chunks than FOUND_CHUNKS is shown whole in its chunks, eac
 test("an annotated fetch as the model reads it: the page's JSON, its found chunks and the line that says how to read on", async () => {
   const { web: w } = lookingWeb(TWELVE, scores(12));
   const { answer } = await w.fetch(PUBLIC, { find: NEED });
-  assert.equal(webFetchText(answer), JSON.stringify(answer));
+  const { untrusted_start, untrusted_end, ...page } = JSON.parse(webFetchText(answer));
+  assert.match(untrusted_start, /<untrusted_page>$/);
+  assert.equal(untrusted_end, "</untrusted_page>");
+  assert.deepEqual(page, answer);
   assert.deepEqual(Object.keys(answer), ["ok", "url", "status", "title", "original_chars", "found", "via", "sift"]);
 });
 

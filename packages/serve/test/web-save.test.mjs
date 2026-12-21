@@ -1024,7 +1024,7 @@ test("a list saved as text is served back as text/csv or text/plain with X-Conte
     // The bytes as saved, a BOM included: Response.text() would decode it away.
     assert.deepEqual(Buffer.from(await res.arrayBuffer()), text(body), path);
     const download = await fetch(`${baseUrl}/runs/${run_id}/files/${path}?download=1`, { headers: { authorization: `Bearer ${token}` } });
-    assert.equal(download.headers.get("content-disposition"), `attachment; filename="${path.split("/").at(-1)}"`, path);
+    assert.equal(download.headers.get("content-disposition"), `attachment; filename="${path.split("/").at(-1)}"; filename*=UTF-8''${path.split("/").at(-1)}`, path);
     assert.equal(download.headers.get("x-content-type-options"), "nosniff", path);
     await download.arrayBuffer();
   }

@@ -64,6 +64,9 @@ export const cutPasses = { count: 0 };
  *  (`CAPS.text` in timeline/; a summary and a tool result's preview at 500), which the error box reads too. */
 const SHOWN = 2000;
 
+/** How much of a row redacted reads, including a held value that crosses the end of the preview. */
+export const redactionWindow = (secrets: readonly string[], shown = SHOWN): number => shown + widestForm(secrets);
+
 /** `text`, a run's error as serve shows it, with no held secret in it: the one rule learning's checker uses
  *  (redact/secrets.ts redactSecrets: each value as written, JSON-escaped, base64 at each offset, hex and percent-encoded,
  *  and secret-shaped text), over `secrets`, the values the server holds and handed its run.
@@ -75,7 +78,7 @@ const SHOWN = 2000;
  *  that is shown more. */
 export function redacted(text: string, secrets: readonly string[], shown = SHOWN): string {
   cutPasses.count++;
-  const window = shown + widestForm(secrets);
+  const window = redactionWindow(secrets, shown);
   if (text.length <= window) return redactSecrets(text, secrets, Buffer.byteLength(text));
   const out = redactSecrets(text.slice(0, window), secrets, window * 4);
   // A replacement moves what follows it left by at most S characters in all: the shortening, plus 2 for each "[redacted]"

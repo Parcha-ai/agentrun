@@ -8,13 +8,47 @@
 // written out of that order
 // (an end late past the next start of its id, or an end with no start followed by a real later step of its id) are
 // read as written, and can close the wrong step.
-import type { CapMark, StartMark } from "./marks.js";
+import { amendment, type Booking } from "./ledger.js";
+import type { CapMark, EndMark, StartMark } from "./marks.js";
 
 /** What the marks say: the cap's spend (null: unknown), the run's reported cost (null once any step's own cost is unknown,
  *  as a step a crash cut), and how many requests were sent (a refused one is none). */
 export type Spend = { spentUsd: number | null; reportedUsd: number | null; requests: number };
 
+/** Match each report to just one end, even when a later step reuses an id. */
+export function chargesOf(marks: readonly CapMark[]) {
+  const pending = new Map<string, EndMark>();
+  const rows = marks.slice();
+  const at = new Map<string, number>();
+  for (const [index, mark] of marks.entries()) {
+    if (mark.kind === "start" && !mark.refused) pending.delete(mark.id);
+    if (mark.kind === "end" && mark.rule === "charged:held" && mark.receiptKey && !pending.has(mark.id)) {
+      pending.set(mark.id, mark);
+      at.set(mark.id, index);
+    }
+    if (mark.kind !== "charge") continue;
+    const end = pending.get(mark.id);
+    if (!end || !amendment(end.receiptKey, mark.receiptKey, mark.usd, end.usd)) continue;
+    rows[at.get(mark.id)!] = { kind: "end", id: mark.id, at: end.at, usd: mark.usd, rule: "charged" };
+    pending.delete(mark.id);
+  }
+  const held = new Map<string, Booking>();
+  for (const [id, end] of pending) {
+    held.set(id, { usd: end.usd, rule: "charged:held", receiptKey: end.receiptKey! });
+    // An uncapped, still-unknown charge will be counted separately by the live ledger.
+    if (end.usd === null) rows[at.get(id)!] = { ...end, usd: 0 };
+  }
+  return { rows, held };
+}
+
 export function spendOf(marks: readonly CapMark[]): Spend {
+  const { rows, held } = chargesOf(marks);
+  const spend = totalsOf(rows);
+  if ([...held.values()].some((end) => end.usd === null)) spend.spentUsd = null;
+  return spend;
+}
+
+export function totalsOf(marks: readonly CapMark[]): Spend {
   let spent: number | null = 0;
   let reported: number | null = 0;
   let requests = 0;
@@ -45,13 +79,13 @@ export function spendOf(marks: readonly CapMark[]): Spend {
       if (open.has(mark.id)) {
         open.delete(mark.id);
         ended.add(mark.id);
-        add(mark.usd, true);
+        add(mark.usd, !mark.receiptKey);
       } else if (!ended.has(mark.id)) {
         // An end with no start yet (out of order, or a step whose start mark is gone) counts its figure, once, and closes
         // the start of its id that comes after it.
         ended.add(mark.id);
         early.add(mark.id);
-        add(mark.usd, true);
+        add(mark.usd, !mark.receiptKey);
       }
     }
   }

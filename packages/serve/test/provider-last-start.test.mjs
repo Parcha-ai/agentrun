@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { createComputerRoutes } from "../dist/computers.js";
-import { CapacityRefused } from "../dist/computer-capacity.js";
+import { CapacityRefused, capacityEnd, capacityEndMessage, createRefusal } from "../dist/computer-capacity.js";
 import { ownWords, providerError } from "../dist/workspace/provider-error-words.js";
 import { byProvider, clearLastStart, KEEP_WAIT_MS, lastStartKey, lastStartsOf, noteStart, readLastStart } from "../dist/workspace/provider-last-start.js";
 import { fakeFactories, KINDS, PROVIDERS, tools } from "./fixtures/computer-kinds.mjs";
@@ -44,6 +44,18 @@ function settingsOf() {
 }
 
 const note = (settings, extra = {}) => ({ settings, provider: "orgo", label: "Orgo", kind: "desktop", now: () => AT, log: () => {}, ...extra });
+
+test("an account's single phone is distinguished from a busy service without echoing either vendor reply", async () => {
+  for (const sessionLimit of [1, 2, undefined]) {
+    const settings = settingsOf();
+    const refusal = createRefusal({ code: "limit", sessionLimit, message: "private reply" }, "r", "phone-harness", () => {});
+    await assert.rejects(noteStart(Promise.reject(refusal), note(settings, { label: "Phone harness", kind: "phone", provider: "phone-harness" })), CapacityRefused);
+    const words = settings.puts.at(-1)[1].words;
+    assert.doesNotMatch(words, /private reply/);
+    assert.equal(/one phone.*in use/i.test(words), sessionLimit === 1);
+    assert.equal(capacityEndMessage(capacityEnd("Phone harness", "phone", refusal)), words);
+  }
+});
 
 test("the provider list shows each provider's last start beside ready: a failure in serve's words, a start, and null where none is kept", async (t) => {
   const { store } = await storeOn(t);

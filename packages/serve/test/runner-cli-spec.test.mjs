@@ -22,6 +22,7 @@ import { fakeOllama } from "./fixtures/fake-ollama.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
+const { readAgentAttach } = await import("../dist/agent-attach.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -206,7 +207,7 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
   let models = createModels();
   harnessRun = await Harness.open(store.journal(claim), { models: () => models, registry, onReport: () => {} }, ctx);
   const env = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }), ...more };
-  const heldCalls = { codexStateSeed: 0 };
+  const heldCalls = { codexStateSeed: 0, codexAttachPut: 0 };
   if (ownProcess) {
     childHeld = heldFor(
       { env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("no pi route"), computerForClaim: noComputer().forClaim, serverFacts: OWN_MACHINE, ...given },
@@ -217,6 +218,7 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
     const held = childHeld.held;
     setHeld(new Proxy(held, {
       get(target, name) {
+        if (name === "codexAttachPut") return async (...args) => ((heldCalls.codexAttachPut += 1), target.codexAttachPut(...args));
         if (name !== "codexStateSeed") return Reflect.get(target, name);
         return async () => {
           heldCalls.codexStateSeed += 1;
@@ -413,11 +415,17 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
     t.after(() => seeding?.stop());
     assert.equal(made.heldCalls.codexStateSeed, 1, "the production claim asks its runner for the seed once");
     let startedPid;
-    await captureStart(t, made, {
+    // No listening socket handed to this process (none in its environment): the session runs all the same, with no front,
+    // so nothing is handed over and the attach route finds no session to attach to.
+    const failed = await captureStart(t, made, {
       row: "codex/state-seed-path",
       pidOf: async () => (startedPid ??= await descendantPid(async (argv, pid) => argv.includes("app-server") && /(?:^|\/)codex$/.test(await readlink(`/proc/${pid}/exe`).catch(() => "")))),
       secrets: [key], replacements: [[gateway.origin, "<provider>"]],
-    });
+    }).then(() => undefined, (error) => error);
+    assert.equal(failed?.message, undefined, "the session runs with no front");
+    assert.equal(made.heldCalls.codexAttachPut, 0, "no hand-over asked of the runner");
+    assert.deepEqual(await made.store.agentAttaches.of(made.claim.runId), [], "no hand-over row");
+    assert.equal(await readAgentAttach(made.store, SEAL_KEY, made.claim.runId, "codex"), undefined, "the attach route finds no session");
     await until(async () => startedPid && !(await readFile(`/proc/${startedPid}/stat`).then(() => true, () => false)), "the captured state-seed CLI to exit before fixture teardown", 2_000);
   });
 });
@@ -1111,4 +1119,10 @@ test("a moved claim without its private completion receipt refuses before writin
   const binding = { id: "a".repeat(64), snapshot: "b".repeat(64), project: "b".repeat(64), configuration: "c".repeat(64) };
   await assert.rejects(specOn(t, "codex", { body: { sourceSync: binding }, prepare: async dir => { data = dir; await linkHarnesses(dir); } }), /project.*placement|completion.*receipt/i);
   assert.equal(existsSync(join(runFolder(data, "agent-1", RUN), "inputs", "message.md")), false);
+});
+
+test("a CLI run receives the launch's operator section before its environment and definition", async (t) => {
+  const { environmentLine } = await import("../dist/environment.js");
+  const { spec } = await specOn(t, "codex", { prepare: (data) => linkHarnesses(data), launch: { operatorSystem: "Use headings." } });
+  assert.deepEqual(spec.session.system.slice(0, 3), ["Use headings.", environmentLine(), "Answer."]);
 });

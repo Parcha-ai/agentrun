@@ -50,7 +50,12 @@ const handoff = env.HANDOFF_DIR ? {
 let providerCalls = 0;
 // STUB_OBSERVER: an observer that sees one POST leave the browser as each run starts, so a cut run has sent requests.
 const recorders = [];
-const stub = { closed: false, holding: true, record(each) { recorders.push(each); return () => {}; }, async flush() {}, close() { stub.closed = true; } };
+const stub = {
+  closed: false, holding: true,
+  record(each) { recorders.push(each); return () => {}; },
+  async flush() { if (env.DROP_OBSERVER === "1") stub.close(); },
+  close() { stub.closed = true; },
+};
 // GATE_CODE: a snapshot waits until a run of that code has reached the page, so the run is journaled while the snapshot runs.
 let ran;
 const gate = new Promise((resolve) => { ran = resolve; });

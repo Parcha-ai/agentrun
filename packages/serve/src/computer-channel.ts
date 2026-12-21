@@ -26,6 +26,8 @@ import { BODY_FIELDS } from "./body-fields.js";
 export const COMPUTER_CALL = "computer_call";
 /** The journal entry kind the runner commits for each call. */
 export const CALL_KIND = "computer.call";
+/** A server's wait for a process exit. Only an owner's call counts as activity on a held computer. */
+export const PROCESS_WATCH = "computer.process_watch";
 
 /** The longest a call that names no time of its own runs on the computer, a wait for a person's hand-back included,
  *  before the runner ends it (callBudgetMs). */
@@ -52,13 +54,17 @@ export const TAKE_MS = 60_000;
 /** How often the server reads a call's row when no wake comes (a runner in another process). */
 export const CHANNEL_POLL_MS = 250;
 
-/** The computer protocol's methods (spec/computer/protocol.json; a test keeps the two equal). A call names one of them. */
-export const PROTOCOL_METHODS: readonly string[] = [
+/** Methods accepted by the generic computer call route and the corresponding runner channel. */
+export const CHANNEL_METHODS: readonly string[] = [
   "apps.install", "apps.launch", "apps.list", "apps.terminate", "deadline.extend", "exec.run", "files.list", "files.mkdir",
   "files.move", "files.read", "files.remove", "files.stat", "files.write", "hello", "input.actions", "mount.sync", "ping", "process.list",
   "process.read", "process.resize", "process.signal", "process.start", "process.wait", "process.write", "screen.read", "screen.shot",
   "screen.watch", "tar.pull.begin", "tar.pull.end", "tar.pull.read", "tar.push.begin", "tar.push.end", "tar.push.write", "ui.act", "ui.observe",
 ];
+
+/** The full protocol in spec/computer/protocol.json. Only the permissioned embedded tool can submit a Wasm
+ *  program, with the run's file and microphone event checks. A generic call cannot submit one directly. */
+export const PROTOCOL_METHODS: readonly string[] = [...CHANNEL_METHODS, "wasm.run"];
 
 /** The channel's one call that is no protocol method: a port of the run's computer opened through its provider's tunnel
  *  (ClaimComputer.port), params `{ port }`, answered `{ url, auth }`. The runner runs it on the provider, never on the
@@ -72,11 +78,11 @@ export type ComputerAnswer = { readonly ok: true; readonly value: unknown } | { 
 /** One call: a protocol method and its params. */
 export type ComputerCall = { readonly method: string; readonly params: Record<string, unknown> };
 
-/** A call body's issues: `method` one of PROTOCOL_METHODS, `params` an object when given, no other field. */
+/** A call body's issues: `method` one of CHANNEL_METHODS, `params` an object when given, no other field. */
 export function callIssues(body: Record<string, unknown>): InputIssue[] {
   const issues = unknownFields(body, BODY_FIELDS.callRunComputer);
-  if (typeof body.method !== "string" || !PROTOCOL_METHODS.includes(body.method)) {
-    issues.push({ field: "method", reason: body.method === undefined ? "missing" : "not_an_option", message: `method is one of the computer protocol's methods: ${PROTOCOL_METHODS.join(", ")}` });
+  if (typeof body.method !== "string" || !CHANNEL_METHODS.includes(body.method)) {
+    issues.push({ field: "method", reason: body.method === undefined ? "missing" : "not_an_option", message: `method is one of the computer call channel's methods: ${CHANNEL_METHODS.join(", ")}` });
   }
   if (body.params !== undefined && (typeof body.params !== "object" || body.params === null || Array.isArray(body.params))) {
     issues.push({ field: "params", reason: "wrong_type", message: "params is an object: the method's params" });
@@ -157,13 +163,13 @@ export async function sendRow(store: ChannelStore, runId: string, command: { kin
  * takes calls, its computer let go), in the runner's words; 503 when no runner took the row in time. A call that fails
  * on the computer is still an answer: `{ ok: false, error }`.
  */
-export async function callComputer(store: ChannelStore, runId: string, call: ComputerCall, options: ChannelOptions = {}): Promise<ComputerAnswer> {
+export async function callComputer(store: ChannelStore, runId: string, call: ComputerCall, options: ChannelOptions & { watchExit?: boolean } = {}): Promise<ComputerAnswer> {
   const run = await store.runs.get(runId);
   if (!run) throw new ApiError("not_found", `no run ${runId}`);
   if (run.state !== "running") throw new ApiError("computer_not_live", `run ${runId}'s computer is not up now: the run is ${run.state}`);
   // The params as one JSON text: the store never reads into them, and a string Postgres's jsonb refuses (an escaped NUL, a
   // lone surrogate) is only escaped text inside it, so the row settles (store/dialect.ts settledBody) whatever was typed.
-  const id = await sendRow(store, runId, { kind: COMPUTER_CALL, body: { method: call.method, params: JSON.stringify(call.params ?? {}), answers: false } }, (options.takeMs ?? TAKE_MS) + callBudgetMs(call), options.pollMs);
+  const id = await sendRow(store, runId, { kind: COMPUTER_CALL, body: { method: call.method, ...(options.watchExit ? { watchExit: true } : {}), params: JSON.stringify(call.params ?? {}), answers: false } }, (options.takeMs ?? TAKE_MS) + callBudgetMs(call), options.pollMs);
   const answer = await store.answerOf(runId, id);
   return (answer?.value as ComputerAnswer | undefined) ?? { ok: false, error: { code: "gone", message: "the call's answer was already read" } };
 }

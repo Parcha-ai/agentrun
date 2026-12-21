@@ -170,7 +170,9 @@ export function recorder() {
 
 /** `store` (the runner's part of it), recording into `record`. */
 export function observed(store, record) {
-  // A runner that died (record.dieAfterStopped: right after its store wrote a stopped run) writes nothing more.
+  // A runner that died (record.dead; record.dieAfterStopped: right after its store wrote a stopped run) writes nothing
+  // more: no claim or renew either. A poll it began before it died could otherwise land after the test moved the store's
+  // clock past its lease, claim the run again and hold it from the next runner for a whole lease.
   const alive = () => {
     if (record.dead) throw new Error("the runner process died");
   };
@@ -188,6 +190,7 @@ export function observed(store, record) {
       claimsOf: (runner) => store.runs.claimsOf(runner),
       launch: (runId) => store.runs.launch(runId),
       async claimMany(runner, k, options) {
+        alive();
         const claims = await store.runs.claimMany(runner, k, options);
         const at = Date.now();
         for (const claim of claims) record.claims.push({ runId: claim.runId, runner, epoch: claim.epoch, at, until: claim.until, from: claim.from });
@@ -196,11 +199,13 @@ export function observed(store, record) {
       },
     },
     async claim(runId, runner, options) {
+      alive();
       const claim = await store.claim(runId, runner, options);
       if (claim) record.claims.push({ runId, runner, epoch: claim.epoch, at: Date.now(), until: claim.until });
       return claim;
     },
     async renew(claim, options) {
+      alive();
       if (record.blockRenew.has(claim.runner)) throw Object.assign(new Error("the store stayed locked past its busy timeout"), { name: "StoreBusy" });
       if (record.holdRenew) {
         record.renewsHeld += 1;
@@ -211,6 +216,7 @@ export function observed(store, record) {
     },
     // The runner's renew of all it holds, in one transaction: the same hooks as renew's, the hold once for the batch.
     async renewMany(claims, options) {
+      alive();
       if (claims.some((claim) => record.blockRenew.has(claim.runner))) throw Object.assign(new Error("the store stayed locked past its busy timeout"), { name: "StoreBusy" });
       if (record.holdRenew) {
         record.renewsHeld += 1;

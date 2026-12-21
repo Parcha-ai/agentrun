@@ -30,10 +30,11 @@ const journalOf = async (store, runId) => (await journalRecords(store.readJourna
 const worst = (k, output) => (codexGrown(k).inputTokensMax * 2.5 + output * 10) / 1e6;
 
 /** Agent `id` on `harness` told `instructions`, with read and write (each call passes the run's gate, the wrap-up's
- *  reserve among it), and one run of it under `capUsd`. */
+ *  reserve among it), and one run of it under `capUsd`: a number is its max_cost_usd, an object its start's budget
+ *  fields as they are (`limits`, with its rates). */
 async function start(api, id, harness, instructions, capUsd) {
   assert.equal((await api("POST", "/agents", agent(id, { harness, instructions, tools: ["read", "write"] }))).status, 201);
-  const started = await api("POST", `/agents/${id}/runs`, { input: { content: "go" }, max_cost_usd: capUsd });
+  const started = await api("POST", `/agents/${id}/runs`, { input: { content: "go" }, ...(typeof capUsd === "number" ? { max_cost_usd: capUsd } : capUsd) });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   return started.body.run_id;
 }
@@ -121,6 +122,26 @@ for (const harness of HARNESSES) {
     const run = (await api("GET", `/runs/${runId}`)).body;
     assert.ok(run.cost.usd <= 0.3, `$${run.cost.usd}`);
     neverPast(await heldOf(store, runId), 0.3, harness);
+  });
+
+  test(`${harness}: on a run with rates, the refusal names the cap as its host set it and the share of it left for the model: $0.60 at a rate of 2 leaves $0.30, below the same need as the $0.30 cap's`, { timeout: 120_000 }, async (t) => {
+    // The case above in the host's dollars (limits.rates, every provider at 2): the same call refused for the same
+    // reserve, and the sentence says the $0.60 the host set, the $0.30 it leaves the model, and the need in the model's
+    // dollars, the figure the $0.30 cap without rates names.
+    const { api, store } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), faux: SONNET });
+    const runId = await start(api, `tight-rated-${harness}`, harness, "Grow a Codex-shaped context for 2 requests, each calling read while it streams.", { limits: { time_usd: 0, other_usd: 0.6, rates: { anthropic: 2, openai: 2 } } });
+    await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 100_000 });
+    const journal = await journalOf(store, runId);
+    const results = journal.filter((entry) => entry.kind === "faux.result");
+    assert.ok(results.length >= 1 && results[0].data.refused === true, `the first call refused: ${JSON.stringify(results.map((entry) => entry.data))}`);
+    const timeline = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
+    const refusal = timeline.find((row) => row.kind === "tool_result" && `${row.text ?? ""} ${row.summary ?? ""}`.includes("Budget nearly spent"));
+    const said = `${refusal?.text ?? ""} ${refusal?.summary ?? ""}`;
+    const need = /This run's cap of \$0\.60 leaves \$0\.30 for \S+ at low effort, below the about \$(\d+\.\d\d) it needs for one more step and an answer\./.exec(said)?.[1];
+    assert.ok(need !== undefined && Number(need) > 0.3, `the cap, the model's share and the need in the model's dollars, named: ${said}`);
+    assert.doesNotMatch(said, /is below what/, "not the sentence of a run without rates");
+    const run = (await api("GET", `/runs/${runId}`)).body;
+    assert.ok(run.cost.usd <= 0.3, `the providers' $${run.cost.usd}, within the $0.30 the cap leaves at 2`);
   });
 }
 

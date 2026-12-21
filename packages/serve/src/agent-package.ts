@@ -46,6 +46,8 @@ export type ExportInput = {
   signIns: readonly { provider: string; name: string }[];
   /** The time by the triggers' clock, in epoch milliseconds. */
   now: number;
+  /** The harness ids a package on this server may name (harness-table.ts tableIds); built-in ones when absent. */
+  harnesses?: readonly string[];
 };
 
 /** The package's digest: sha256, in hex, over its files sorted by path, each written as `path NUL bytes NUL`. */
@@ -228,6 +230,10 @@ export function agentPackage(input: ExportInput): AgentPackage {
     const triggerName = String(view.name);
     let source = isObject(view.source) ? { ...view.source } : {};
     const kind = String(source.kind);
+    if (kind === "device") {
+      remade.push({ kind: "trigger", name: triggerName, reason: "Pair a device on the target and recreate this trigger there." });
+      continue;
+    }
     // A one-shot schedule whose time has passed fired here (or was missed): an apply refuses a time in the past.
     if (kind === "schedule" && typeof source.at === "string" && Date.parse(source.at) <= input.now) {
       remade.push({ kind: "trigger", name: triggerName, reason: `It fired once, at ${source.at}, which has passed: give it a new time on the target.` });
@@ -346,7 +352,7 @@ export function agentPackage(input: ExportInput): AgentPackage {
   const answer = [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([path, content]): PackageFile => ({ path, encoding: "utf8", content }));
   // Read back as any package is: each problem is a reason the export would not apply anywhere.
   try {
-    const pkg = readPackage(memoryFiles(pkgName, `the export of ${agent.id}`, new Map(answer.map((file) => [file.path, Buffer.from(file.content, "utf8")]))));
+    const pkg = readPackage(memoryFiles(pkgName, `the export of ${agent.id}`, new Map(answer.map((file) => [file.path, Buffer.from(file.content, "utf8")]))), input.harnesses ? { harnesses: input.harnesses } : undefined);
     if (inputs && stable(pkg.inputSchema) !== stable(compiledForm(inputSchema!))) blocked.push({ kind: "input_schema", name: "inputs", reason: "Its input schema uses JSON Schema a package's inputs can't say, so the target's agent would take other input." });
   } catch (error) {
     if (!(error instanceof PackageError)) throw error;

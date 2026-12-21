@@ -1,6 +1,6 @@
 // What opencode is, as its adapter states it (AdapterFacts): the server reads these and never branches on its name. They
 // describe the harness; none renames or reshapes what its model sees.
-import type { AdapterFacts } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, toolSchemaProblems } from "@parcha/agentrun-kernel";
 import { OPENCODE_VERSION } from "./binary.js";
 import { openCodePolicy } from "./host/policy.js";
 import { OPENCODE_BASE_INPUT_TOKENS } from "./versions.js";
@@ -28,6 +28,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   // The server is named first, as the other lines name a package beside it: OpenCode's CLI is an optional peer of the
   // server's own.
   install: Object.freeze({ npmLine: `npm install @parcha/agentrun-serve opencode-ai@${OPENCODE_VERSION}`, spec: `opencode-ai@${OPENCODE_VERSION}`, codes: Object.freeze({ install: "OPENCODE_NOT_INSTALLED", pins: "OPENCODE_PIN_MISMATCH" }) }),
+  // What its session check refuses in a host tool's schema (adapter.ts check()): what no harness takes (an object root,
+  // valid 2020-12, no remote $ref). OpenCode carries the rest of a schema as given.
+  schemaProblems: toolSchemaProblems,
   // The adapter's tools reach the model as `hands_<host tool>`.
   hostName: (given: string) => given.replace(/^hands_/, ""),
   // Its first request's own input before the agent's prompt, measured on the pinned binary (versions.ts).

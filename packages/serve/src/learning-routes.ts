@@ -20,7 +20,8 @@ import { ApiError, invalid } from "./errors.js";
 import type { ServingState } from "./learn/promote.js";
 import { type ItemStatus, detailShown, filesView, type Learning, type LearningCompile, reasonShown, type Shown } from "./learning.js";
 import type { Impact } from "./learning-run.js";
-import { isObject, unknownFields } from "./validate.js";
+import { unknownFields } from "./validate.js";
+import { bytesOf, jsonObjectOf } from "./http-body.js";
 import { BODY_FIELDS } from "./body-fields.js";
 import { launchOf } from "./handed-values.js";
 import { learningStartOf } from "./run-launch.js";
@@ -291,26 +292,13 @@ export async function textBody(req: IncomingMessage, max: number): Promise<strin
   const type = String(req.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
   const json = type === "application/json";
   if (!json && type !== "text/markdown" && type !== "text/plain") throw new ApiError("unsupported_media_type", "the body is the file's whole text: text/markdown or text/plain, or application/json {text}");
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += (chunk as Buffer).length;
-    if (size <= max) chunks.push(chunk as Buffer);
-  }
-  if (size > max) throw new ApiError("payload_too_large", `the body is over ${max} bytes`, { details: { limit: "max_body_bytes" } });
-  const raw = Buffer.concat(chunks);
+  const raw = await bytesOf(req, max);
   if (!json) {
     const text = raw.toString("utf8");
     if (!Buffer.from(text, "utf8").equals(raw)) throw invalid([{ field: "text", reason: "wrong_type", message: "the body is not UTF-8 text" }]);
     return text;
   }
-  let value: unknown;
-  try {
-    value = JSON.parse(raw.toString("utf8") || "null");
-  } catch {
-    throw new ApiError("bad_request", "the body is not JSON");
-  }
-  if (!isObject(value)) throw new ApiError("bad_request", "the body is not a JSON object");
+  const value = jsonObjectOf(raw);
   const issues = unknownFields(value, BODY_FIELDS.putLearningCorrections);
   // A lone surrogate is no text: UTF-8 would carry it as U+FFFD, a text other than the one sent.
   if (typeof value.text !== "string" || /\p{Cs}/u.test(value.text)) issues.push({ field: "text", reason: value.text === undefined ? "missing" : "wrong_type", message: "text is the file's whole text" });
@@ -424,10 +412,11 @@ export function runLearningBody(input: { readonly id: string; readonly learning:
     // Each cut of the host's secrets (printable), then as every served text is (`shown`: no loopback address).
     problems: (problems ?? []).map((problem) => printable(problem, secrets)).map(({ rule, path, detail }) => ({ rule: shown.text(rule) as typeof rule, ...(path === undefined ? {} : { path: shown.text(path) }), detail: shown.text(detail) })),
     // The compile turn's record (learn/compile.ts): the workflow it wrote and each attempt with what the checks refused,
-    // its kept draft's digest and whether that serves (its promotion: true, held false, null while undecided); null when
+    // its kept draft's digest and whether that serves (its promotion: true, held false, null while undecided), and what became
+    // of its answer's re-pick (`repick`, learn/compile.ts DraftRepick) when one was asked; null when
     // the run compiled nothing. A draft that never passed is never silent: its errors are `draft_errors`. Each text cut of
     // the host's secrets.
-    compiled: learning.compiled ? { workflow: shown.name(learning.compiled.workflow), attempts: learning.compiled.attempts.map(({ ok, errors }) => ({ ok, errors: errors.map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)) })), digest: learning.compiled.digest ?? null, promoted: learning.compiled.promoted ?? null, ...(learning.compiled.stopped ? { stopped: learning.compiled.stopped } : {}) } : null,
+    compiled: learning.compiled ? { workflow: shown.name(learning.compiled.workflow), attempts: learning.compiled.attempts.map(({ ok, errors }) => ({ ok, errors: errors.map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)) })), digest: learning.compiled.digest ?? null, promoted: learning.compiled.promoted ?? null, ...(learning.compiled.stopped ? { stopped: learning.compiled.stopped } : {}), ...(learning.compiled.repick ? { repick: learning.compiled.repick } : {}) } : null,
     draft_errors: (learning.draft_errors ?? []).map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)),
     // What became of the compile the run's end could ask (learning.ts LearningCompile); null when it could ask none. Its
     // workflow cut as every name is, its words as every text.

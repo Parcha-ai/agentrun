@@ -22,21 +22,29 @@ import { harnessAllow, HarnessListInvalid, harnessRefusal, notAllowedEnd, runner
 import { servesOthers } from "../serves-others.js";
 // A runner told nothing of its server (AdapterSpecDeps.serverFacts absent) knows only that it is apart: serving others.
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
+import { currentSubscription } from "../trigger-device.js";
 import { personStarted, type RunLaunch } from "../run-launch.js";
 import { resolveHarness } from "./adapters/index.js";
 import { adapterRunSpecFromLaunch, type AdapterSpecDeps, PI_WIRES, runAndRevision } from "./adapter-run-spec.js";
 import { createAdapterLoop } from "./adapter-loop.js";
+import { webCheckFor } from "./web-check.js";
 import { savedModelKeys, withModelKeys } from "./claim-secrets.js";
 import { withRequestMetadata } from "../request-metadata.js";
 import { noServerKeyFor } from "../run-model-key.js";
-import { createDispatchLoop } from "./dispatch.js";
+import { createDispatchLoop, type DispatchDeps } from "./dispatch.js";
 import { ClaimRefused, type LoopFactory } from "./loop-contract.js";
 import { storeSettings } from "./adapter-run-spec.js";
 import { claimPlane, overCeilings } from "../tool-plane.js";
-import { SECRET_NAMES } from "../secrets.js";
+import { copyEnv, SECRET_NAMES } from "../secrets.js";
+import { bindJev, hostedJev } from "../jev-operator.js";
+import { heldJev } from "./held-jev.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { sealedKeyNames } from "../server-keys.js";
 import { toolingOf } from "../tools.js";
+import { held } from "./held.js";
+import { monidWebOf, parseToolName } from "../tool-names.js";
+import { builtInWebOn } from "./monid-run.js";
+import { requiredCarriers } from "./tool-routes.js";
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -81,6 +89,22 @@ export async function refuseHarnessOff(deps: Pick<AdapterSpecDeps, "serverFacts"
   if (why) throw new ClaimRefused(notAllowedEnd(why));
 }
 
+/** A host can enqueue the run long before the runner claims it. The durable launch carries
+ * the subscription's activation. Check it in the trusted runner before opening a run process. */
+export async function refuseInactiveDevice(deps: Pick<AdapterSpecDeps, "store" | "computerDeps">, launch: RunLaunch, runId: string): Promise<void> {
+  const { trigger } = launch;
+  if (!trigger?.attrs?._activation) return;
+  const { store } = deps;
+  const current = await store.triggers.get(trigger.id);
+  const run = await store.runs.get(runId);
+  const workspace = await store.runs.workspace(runId);
+  if (!run || !current || current.agentId !== run.agentId ||
+      workspace !== await store.agents.workspace(run.agentId) ||
+      !(await currentSubscription(store, deps.computerDeps.embeddedGrant, current, trigger.attrs, workspace === null ? "operator" : "workspace"))) {
+    throw new ClaimRefused("The device subscription or its permissions are no longer active.");
+  }
+}
+
 /** The dispatch's `resolve`, built from the runner's deps: it reads the run's revision (for a workflow revision) and
  *  returns the loop the run runs on, or undefined when this runner does not run it (the dispatch fails it in words).
  *  `keysCounted`: a run's own process (run-child.ts), whose runner counted its harness's key rows before it made the
@@ -88,18 +112,27 @@ export async function refuseHarnessOff(deps: Pick<AdapterSpecDeps, "serverFacts"
  *  it never counts them again; its claim's spec opens the claim's own keys and refuses the run if not every one opened.
  *  Nor does it ask again whether its harness is offered (refuseHarnessOff): its runner asked first, with its server's
  *  facts, before it made the process. */
-export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly keysCounted?: boolean } = {}): (harness: string, launch: RunLaunch, runId: string) => Promise<LoopFactory | undefined> {
-  return async (harness, launch, runId) => {
+export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly keysCounted?: boolean } = {}): DispatchDeps["resolve"] {
+  return async (harness, launch, runId, claim) => {
     if (!options.keysCounted) {
       await refuseHarnessOff(given, harness);
       // A pane's process is its CLI's harness, whatever the agent's is: that one must be offered too.
       if (launch.pane !== undefined) await refuseHarnessOff(given, paneHarnessOf(launch.pane));
       await refuseRecipeTriggerRun(given, harness, launch);
+      await refuseInactiveDevice(given, launch, runId);
     }
     // The model gateway saved in the console (model-gateway.ts), read from the store at each claim and laid over the run
     // environment as its variables would be, so a gateway saved or removed since reaches the next run with no restart. A
     // gateway the runner's environment names wins, and nothing saved is read over it.
-    const deps = await withSavedGatewayDeps(given);
+    let deps = await withSavedGatewayDeps(given);
+    const env = deps.env ?? process.env;
+    const binding = hostedJev(env);
+    if (binding && !binding.relayed && (binding.provider || binding.guard)) {
+      if (!claim || claim.runId !== runId) throw new ClaimRefused("Operator Jev requires a live run claim.");
+      // The local workflow and tool gates authorize calls. Only the runner's child channel issues ranking handles.
+      const local = heldJev(binding, deps.store, claim, env, "journal", deps.log ?? (() => {}), async kind => kind === "decision");
+      deps = { ...deps, env: bindJev(copyEnv(env), { ...local.host!, provider: local.child?.provider }) };
+    }
     const made = await loopOn(deps, harness, launch, runId);
     return made && holdingGatewayKey(made, deps.env);
   };
@@ -168,13 +201,45 @@ async function savedNamesOver(deps: AdapterSpecDeps): Promise<NodeJS.ProcessEnv>
   return out;
 }
 
+const directToolsOf = (deps: AdapterSpecDeps) =>
+  "directTools" in deps && typeof deps.directTools === "function" ? deps.directTools : undefined;
+
+/** Check the effective revision before handing a claim to its process and
+ * when choosing a loop. Only the parent needs a direct sender and seal key. */
+export async function checkProtectedRoutes(deps: AdapterSpecDeps, launch: RunLaunch, revision: Revision) {
+  const tooling = await toolingOf(revision);
+  const on = builtInWebOn(tooling.tools, launch.plane);
+  const required = requiredCarriers(launch, { ...tooling, tools: tooling.tools.filter(name => {
+    const tool = parseToolName(name);
+    const web = !tooling.workflow && tool?.kind === "monid" && monidWebOf(tool.provider, tool.endpoint);
+    return !web || !on.includes(web.tool);
+  }) });
+  const isolated = deps.sealKey === undefined && held() !== undefined;
+  if (required.includes("monid") || (required.includes("web") && !directToolsOf(deps) && !isolated)) {
+    throw new Error("Protected direct tool route is unavailable.");
+  }
+}
+
 /** The loop a claimed run runs on, over `deps` (the saved gateway laid over its environment). */
 async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch, runId: string): Promise<LoopFactory | undefined> {
   // A workflow revision runs on the workflow loop whatever the harness its body names (its default is pi): read the
   // revision to tell it apart from an agentic pi run (in a run's own process, its runner's claim read).
-  const { revision } = await runAndRevision(deps, runId);
+  const { run, revision } = await runAndRevision(deps, runId);
   // The plane this claim hands every reader (the secrets, the tools, the run's process), read once here, before any binds.
   if (revision) launch = await underServerCeilings(deps, launch, runRevision(revision, launch) as unknown as Revision);
+  const directTools = directToolsOf(deps);
+  if (launch.features?.tool_admission_v1) {
+    if (!revision) throw new Error("Protected tool grants are unavailable.");
+    await checkProtectedRoutes(deps, launch, runRevision(revision, launch) as unknown as Revision);
+  }
+  if (launch.mediaProgram) {
+    const { createMediaLoop } = await import("./media-loop.js");
+    return createMediaLoop(launch, launch.mediaProgram, deps);
+  }
+  if (run && !launch.sdk && !launch.cli_learning && !launch.native) {
+    const check = await webCheckFor(deps);
+    if (check) deps = { ...deps, webResult: { agentId: run.agentId, labels: run.labels, check } };
+  }
   if (revision && isWorkflowRevision(revision)) {
     // A workflow run on the workflow loop: its claim-time spec (workflow-spec.ts) resolves each tier's model the one way
     // the runner resolves any (routeProviderOf over the route, the default when no providerOf is given).
@@ -184,7 +249,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     // fakes (the disk's file API and the control plane) as an agentic run's spec takes them, so no test's Mode 2 workflow
     // claim reaches Archil.
     const [{ createWorkflowLoop }, { workflowSpecOf }] = await Promise.all([import("./workflow-loop.js"), import("./workflow-spec.js")]);
-    return createWorkflowLoop(workflowSpecOf({ store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), ...(deps.makeArchilDisk ? { makeArchilDisk: deps.makeArchilDisk } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }), deps.tracing ? { tracing: deps.tracing } : {});
+    return createWorkflowLoop(workflowSpecOf({ ...(directTools ? { directTools } : {}), webResult: deps.webResult, store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), ...(deps.makeArchilDisk ? { makeArchilDisk: deps.makeArchilDisk } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }), deps.tracing ? { tracing: deps.tracing } : {});
   }
   // A backend SDK run's compile turn is asked on the runner's one model route, on the agent's own model (its learning
   // start's), its key from the runner's environment, else the one saved in Settings → Model keys, read at each ask.
@@ -239,6 +304,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
  *  start and the test server pass this to startRunner. */
 export function dispatchRunner(deps: AdapterSpecDeps): LoopFactory {
   return createDispatchLoop({
+    recoveryStore: deps.store,
     // A run started while its agent's learning round was open reads its seed again first (learning-reseed.ts).
     launchOf: reseededLaunchOf({ store: deps.store, data: deps.data, shown: runnerShown(deps), log: deps.log ?? (() => undefined), waitMs: roundWaitMsOf(deps.env) }),
     resolve: resolveRunnerLoop(deps),

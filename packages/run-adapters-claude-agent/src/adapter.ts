@@ -13,16 +13,17 @@ import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } fro
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, capCutOf, keptCapCuts, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, capCutOf, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
 import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, lostPrompts } from "./harness.js";
-import { JournalSessionStore, type BarrierTimers } from "./store.js";
+import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
 import type { ClaudeAgentLogin, ClaudeLoginToken } from "./login.js";
 import type { ToolServerModules } from "./host/tool-server.js";
@@ -119,6 +120,8 @@ export interface ClaudeAgentProvider {
   /** Headers sent with every model request, the CLI's small-model calls included (a gateway's spend tags:
    *  `{ "x-litellm-tags": "job:...,run:..." }`). The CLI can neither set nor override them. Send a gateway's only to it. */
   headers?: Readonly<Record<string, string>>;
+  /** The upstream is a LiteLLM gateway, as the host's configuration says (ModelProxyOptions.gateway). */
+  gateway?: "litellm";
 }
 
 export interface ClaudeAgentAdapterOptions {
@@ -205,6 +208,14 @@ export interface ClaudeAgentAdapterOptions {
   now?: () => Date;
   /** The IANA zone a user turn's day is read in (harness.ts dateLine), the one the host's environment line names. Default UTC. */
   zone?: string;
+  /** Clients on a session's conversation (attach.ts, docs/claude-attach.md): each session gets `attach(client, door)`.
+   *  A client is sent the conversation and each message as it comes; its turns go through the host's door. */
+  attach?: boolean;
+}
+
+/** A session of an adapter made with `attach`: a client joins its conversation, its turns going through `door`. */
+export interface ClaudeAttachSession extends AdapterSession {
+  attach(client: AttachClient, door: AttachDoor): Attached;
 }
 
 /** How long the CLI waits on a silent stream from a model on the host's own machine (an Ollama model): the longest the
@@ -502,6 +513,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
           ...(provider.auth ? { auth: provider.auth } : {}),
           ...(provider.headers ? { headers: provider.headers } : {}),
+          ...(provider.gateway ? { gateway: provider.gateway } : {}),
           // The CLI's own date lines follow the clock (policy.ts `day`).
           ...(options.now ? { day: () => isoDay(options.now!(), options.zone) } : {}),
           ...(options.log ? { log: options.log } : {}),
@@ -514,8 +526,24 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // the session's level.
       // Handed nothing once the drive of the moment is stopped (withStopEndingPrompts).
       const sdk = withStopEndingPrompts(thinkingAt(options.sdk ?? (await import("@anthropic-ai/claude-agent-sdk")) as unknown as ClaudeAgentSdk, thinkingOf(spec, thinking)), () => drive.signal);
+      // The session's attach point: its clients outlive each drive. The conversation is read from the journal, so a client
+      // that joins between turns needs no drive.
+      const hub = options.attach
+        ? new ClaudeAttachHub({
+            history: async () => {
+              const lines = (await readJournal<TranscriptLine>(drive, CLAUDE_STREAM)).map((record) => record.data).filter((line): line is TranscriptLine => line !== undefined);
+              const ids = submissionsByUuid(drive.state().submissions.map((one) => one.id));
+              return { lines, submissionOf: (uuid) => ids.get(uuid) };
+            },
+            // A turn runs now; a turn left open by a stop (waiting for the host to recover or settle it) does not.
+            open: () => turning(),
+            used: (id) => drive.state().submissions.some((one) => one.id === id) || journalRecords(drive.state(), CLAUDE_STREAM).some((record) => record.id === id),
+            ...(options.log ? { log: options.log } : {}),
+          })
+        : undefined;
       const harness = claudeCodeHarness({
         name: CLAUDE_AGENT_ID,
+        ...(hub ? { attach: hub } : {}),
         capCut: capCuts.capCut,
         sandbox: {
           attach: (ctx, request) => acquire({ ctx, ...(request.model ? { model: request.model } : {}), ...(request.deadline === undefined ? {} : { deadline: request.deadline }) }),
@@ -602,26 +630,28 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).
       const holdsTurn = (folded: typeof initial) => Boolean(recoveryNote(folded)) || pendingSubmissions(folded).length > 0;
-      let state: AdapterSession["state"] = holdsTurn(initial)
-        ? "open_turn"
-        : initial.submissions.length === 0 && turnsIn(drive).length === 0 ? "new" : "idle";
-
-      let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
-      let closed = false;
-      // A turn is in flight: set as run() starts it, cleared only right after the drive's last look at the inbox (below),
-      // with nothing awaited between, so a submission written meanwhile is either sent by this turn or starts the next.
-      let turning = false;
+      const session = createSessionController({
+        name: "agentrun-harness-claude",
+        initial: holdsTurn(initial) ? "open_turn"
+          : initial.submissions.length === 0 && turnsIn(drive).length === 0 ? "new" : "idle",
+        holdsTurn: () => holdsTurn(drive.state()),
+        halt: (reason) => drive.halt?.(reason),
+        closeHost,
+      });
+      // Until the drive's last look at the inbox, it owns any new submission.
+      // Its public state can already be idle while it still owns that work.
+      const turning = () => session.phase === "turning" || session.phase === "draining";
       /** steer() calls waiting for the harness to hand their message to the CLI, by submission id. */
       const sentWaiters = new Map<string, () => void>();
       /** A submission written while no turn was in flight, still unsent: it starts one. */
       const kick = () => {
-        if (!turning && !closed && pendingSubmissions(drive.state()).length > 0) void run();
+        if (!turning() && session.phase !== "closed" && pendingSubmissions(drive.state()).length > 0) void run();
       };
       const run = () => {
         const before = turnsIn(drive).length;
-        state = "idle";
-        turning = true;
-        running = (async () => {
+        return session.start((finish) => (async () => {
+          hub?.turnStarted();
+          let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose final answer the model cut at its output limit, the CLI's recovery of it spent, says so on its
           // turn_end: stopReason "length", with the output tokens its result reports, and the cap's figures when the run's
@@ -648,28 +678,32 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
                 outcome = abortedOutcome(current.signal, io.signal);
                 // A stop that landed before this turn ran (while send() was still recording its prompt) found no turn to
                 // stop, and reads the session as it was: the turn is open now, its prompt pending, so it reads open_turn.
-                state = holdsTurn(current.state()) ? "open_turn" : "idle";
+                next = holdsTurn(current.state()) ? "open_turn" : "idle";
               }
               // The CLI exited mid-turn: the drive is rebuilt from the log and the turn resumes, a few times.
               else if (error instanceof Restart && attempt < RESTARTS) drive = await open(attempt + 1);
               else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
             }
           }
-          turning = false;
+          // Clients not sent the turn's result (a CLI that could not be started again, a turn with no outcome) are sent one.
+          hub?.turnEnded();
+          // A steer from turn_end must see the inbox free and start a turn.
+          finish(next);
           io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
           return outcome;
         })().catch((error: unknown) => {
-          turning = false;
+          hub?.turnEnded();
+          // A failed reopen also releases this turn's claim on the inbox.
+          finish("idle");
           throw error;
-        });
-        return running;
+        }));
       };
       // A drive that was halted (an interrupt) holds the session no more: the next turn opens a fresh one, on the same
       // writer (the adapter never opens the session itself).
       const ready = async () => {
-        if (closed) throw new Error("agentrun-harness-claude: the session is closed");
+        if (session.phase === "closed") throw new Error("agentrun-harness-claude: the session is closed");
         // A turn a steer started meanwhile is waited for too.
-        while (turning && running) await running;
+        while (turning() && session.running) await session.running;
         if (drive.signal.aborted && !io.signal.aborted) drive = await open();
       };
 
@@ -696,23 +730,27 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         credential: async () => (await provider.credential()) ?? "",
         ...(options.price ? { price: withWebSearches(options.price) } : {}),
         ...(provider.headers ? { headers: provider.headers } : {}),
+        ...(provider.gateway ? { gateway: provider.gateway } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),
       }, randomBytes(32).toString("base64url"));
       let hostClosed = false;
-      const closeHost = async () => {
+      async function closeHost() {
         if (hostClosed) return;
         hostClosed = true;
         await hostPort?.close().catch(() => {});
-      };
+      }
       io.signal.addEventListener("abort", () => void closeHost(), { once: true });
       if (io.signal.aborted) await closeHost();
       return {
-        get state() { return state; },
-        async send(text) {
+        get state() { return session.state; },
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door) } : {}),
+        async send(text, sent) {
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
           await ready();
-          await drive.submit({ id: randomUUID(), kind: "prompt", text });
+          // A session with clients keeps the host's id: a client's turn is shown to it under its own id (attach.ts).
+          const id = hub && sent?.id && CLIENT_ID.test(sent.id) && !drive.state().submissions.some((one) => one.id === sent.id) ? sent.id : randomUUID();
+          await drive.submit({ id, kind: "prompt", text });
           // Sent by the turn a steer started meanwhile, if one did; else a turn of its own.
           kick();
         },
@@ -721,7 +759,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         // its own. Placed under the host's id once: the same id again (a runner lost after the placement hands the row on
         // again) places nothing, and says the model has it when the transcript already does.
         async steer(text, id, mode = "steer", _options) {
-          if (closed) throw new Error("agentrun-harness-claude: the session is closed");
+          if (session.phase === "closed") throw new Error("agentrun-harness-claude: the session is closed");
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new message");
           const submissionId = id ?? randomUUID();
           if (drive.state().submissions.some((s) => s.id === submissionId)) {
@@ -735,7 +773,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
             return;
           }
           // A drive an interrupt halted is opened again before anything is written through it.
-          if (!turning) await ready();
+          if (!turning()) await ready();
           // steer() returns once the CLI has the message (the turn in flight then takes it at its next step), or once the
           // turn that would have sent it is over: a host that lets the work go on after steer() returns has not raced it.
           let wake!: () => void;
@@ -744,19 +782,19 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           try {
             await drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
             kick();
-            const turn = running;
+            const turn = session.running;
             await Promise.race([sent, ...(turn ? [turn.then(() => undefined, () => undefined)] : [])]);
           } finally {
             sentWaiters.delete(submissionId);
           }
         },
         async recover() {
-          if (state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to recover");
+          if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to recover");
           await ready();
           void run();
         },
         async settleOpenTurn(options = {}) {
-          if (state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to settle");
+          if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to settle");
           await ready();
           // The turn's end in the session's own transcript, as a turn that ends writes it: the next open finds no open turn,
           // and the next turn carries no recovery of this one. Nothing is sent. A prompt the turn placed that the CLI never
@@ -768,10 +806,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
           const unsent = lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
-          state = "idle";
+          session.settled();
         },
         async turnEnd() {
-          if (running) return running;
+          if (session.running) return session.running;
           // No turn ran in this session: the last turn the session's records hold, ended before it opened (a lost runner's
           // steer the model already answered, placed again here, starts no turn). None at all: there is no turn to wait for.
           const last = turnsIn(drive).at(-1)?.data as { status?: TurnStatus; error?: string } | undefined;
@@ -786,11 +824,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           calls.draining = true;
           try {
             if (drainMs > 0) await calls.idle(drainMs);
-            drive.halt?.(new SessionHalt("interrupted"));
-            await running?.catch(() => {});
-            // The turn it stopped is still open in the session (an interrupt writes no end, and a prompt it stopped before
-            // the harness placed it is still pending): open_turn, so a host that is done with it settles it here.
-            if (holdsTurn(drive.state())) state = "open_turn";
+            await session.interrupt();
           } finally {
             // Calls the halt cut off have no outcome to wait for; the next turn starts clean.
             calls.clear();
@@ -798,15 +832,13 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           }
         },
         async close() {
-          if (closed) return;
-          closed = true;
-          drive.halt?.(new SessionHalt("closed"));
-          await running?.catch(() => {});
-          await closeHost();
+          // Only the first caller waits for this drive and the host port.
+          if (session.phase === "closed") return;
+          return session.close();
         },
         // The session's one model route, for the host's own request beside the CLI's: the session's host port, which
         // never restarts once closed.
-        port: (label: string) => (closed || hostClosed || !hostPort ? undefined : { url: hostPort.url, key: hostPort.sideKey(label), model: modelFor(spec), api: "anthropic-messages" as const }),
+        port: (label: string) => (session.phase === "closed" || hostClosed || !hostPort ? undefined : { url: hostPort.url, key: hostPort.sideKey(label), model: modelFor(spec), api: "anthropic-messages" as const }),
       };
     },
   };

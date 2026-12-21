@@ -23,9 +23,9 @@ function withEnv(t, values) {
 
 const ledger = async (file) => (await readFile(file, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
 
-test("capabilities list browser with the variables it is missing (names only), and a run of a revision naming it then is 409", async (t) => {
+test("capabilities list browser with the variables it is missing (names only), and a run of a revision naming it then starts without it, saying why", async (t) => {
   withEnv(t, { BROWSERBASE_PROJECT_ID: "fake-project" });
-  const { api, baseUrl } = await serve(t);
+  const { api, baseUrl, store } = await serve(t);
   const caps = (await client(baseUrl)("GET", "/capabilities")).body;
   // Half of Browserbase's keys and none of Kernel's: no vendor runs, and the reason names each one's variables.
   // The plane keeps its own value (a run's meta stores it); only the words a person reads name Settings first.
@@ -36,11 +36,15 @@ test("capabilities list browser with the variables it is missing (names only), a
   // No workflow model node takes the browser (#2098).
   assert.ok(!caps.workflows.node_tools.includes("browser"), JSON.stringify(caps.workflows.node_tools));
   assert.ok(!JSON.stringify(caps).includes("fake-project"), "no value of a variable is shown");
-  assert.equal((await api("POST", "/agents", { definition: { id: "browse", name: "browse", instructions: "Browse.", tools: ["browser"] } })).status, 201);
-  const refused = await api("POST", "/agents/browse/runs", { input: { content: "Browse the example page." } });
-  assert.deepEqual([refused.status, refused.body.error.code], [409, "agent_not_runnable"]);
-  assert.match(refused.body.error.message, /The\ tool\ browser\ does\ not\ run\ here\ on\ pi:\ it\ needs\ a\ Browserbase\ key:\ save\ one\ in\ Settings\ →\ API\ Keys\ \(or\ set\ BROWSERBASE_API_KEY\ and\ BROWSERBASE_PROJECT_ID\ where\ the\ server\ starts\),\ or\ a\ Kernel\ key:\ save\ one\ in\ Settings\ →\ API\ Keys\ \(or\ set\ KERNEL_API_KEY\ where\ the\ server\ starts\)\./);
-  assert.deepEqual((await api("GET", "/runs")).body.runs, []);
+  const saved = await api("POST", "/agents", { definition: { id: "browse", name: "browse", instructions: "Browse.", tools: ["browser"] } });
+  assert.equal(saved.status, 201);
+  assert.deepEqual(saved.body.warnings.map((warning) => warning.message), [`The tool browser does not run here on pi: ${reason}. A run starts without it.`], "the save warns of it, naming the tool and why");
+  const started = await api("POST", "/agents/browse/runs", { input: { content: "Browse the example page." } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const { body: launch } = await store.runs.launch(started.body.run_id);
+  assert.deepEqual(launch.tools_left_out, [{ tool: "browser", why: `browser is one of this agent's tools, and this run has none: ${reason}` }]);
+  assert.equal(launch.plane?.browser, undefined, "its plane resolves no browser");
+  await follow(api, started.body.run_id, ["completed"]);
 });
 
 test("an agentic run calls the browser: the provider on its runner is reached and answers, and the session is let go when the run is", async (t) => {

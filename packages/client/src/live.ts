@@ -53,6 +53,7 @@ export async function waitRun(send: Send, runId: string, options: WaitOptions = 
   const deadline = timeoutMs === undefined ? Infinity : Date.now() + wholeMs(timeoutMs);
   let after = 0;
   let last: Run | undefined;
+  let rechecking = false;
   const late = async (): Promise<never> => {
     try {
       last = await getJson<Run>(send, `/runs/${id}`, RUN, Date.now() + LAST_READ_MS, signal);
@@ -73,9 +74,16 @@ export async function waitRun(send: Send, runId: string, options: WaitOptions = 
       if (ended(page.status, page.final === true)) {
         const run = await getJson<Run>(send, `/runs/${id}`, RUN, deadline, signal);
         last = run;
-        // A message can reopen the run between the two reads: then it is waited for again.
+        // Feedback can start between reads. Long-poll immediately so settlement can wake a short wait.
+        // Back off only if the timeline and run keep disagreeing about settlement.
+        if (run.status === "completed" && run.poll_after_ms > 0) {
+          if (rechecking) await pause(Math.min(run.poll_after_ms, Math.max(1, (deadline - Date.now()) / 2)), signal);
+          rechecking = true;
+          continue;
+        }
         if (ended(run.status, true)) return run;
       }
+      rechecking = false;
       if (page.unchanged && !page.has_more) await pause(Math.min(page.poll_after_ms ?? 1000, Math.max(1, deadline - Date.now())), signal);
     }
   } catch (error) {

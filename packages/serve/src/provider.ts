@@ -150,9 +150,12 @@ export function anthropicModelId(model: ModelRef): string {
  *  calling Anthropic itself; `origin` and `credential` are never read (no proxy, no key). */
 /** `headers`: what each request on serve's own gateway carries beside its key (request-metadata.ts: the run, turn and
  *  attempt it was made for, as LiteLLM's spend-logs metadata); none on any other endpoint. */
+/** `gateway`: `litellm` where serve's gateway is LiteLLM by the host's configuration (AGENT_MODEL_GATEWAY_KIND): the
+ *  harness's proxy then counts what was seen of a stop on it, a stop before the first token included (run-adapters
+ *  proxy.ts gatewayKeepsNoStop), as LiteLLM keeps no record of a stream its client stopped. */
 /** `fetch`: the route's own, for a model it translates onto the wire (routedProvider): the harness's proxy forwards
  *  with it, to `origin` (ROUTE_ORIGIN), and nothing goes to the network but what the route sends. */
-export type Provider = { origin: string; credential: () => string | Promise<string>; auth: "bearer" | "x-api-key"; modelId: string; priceModel: ModelRef; billing?: "plan"; refused?: (credential: string) => Promise<void>; login?: RunLogin; headers?: Readonly<Record<string, string>>; fetch?: typeof fetch };
+export type Provider = { origin: string; credential: () => string | Promise<string>; auth: "bearer" | "x-api-key"; modelId: string; priceModel: ModelRef; billing?: "plan"; refused?: (credential: string) => Promise<void>; login?: RunLogin; headers?: Readonly<Record<string, string>>; gateway?: "litellm"; fetch?: typeof fetch };
 
 /** The provider of a held run its model kept from running at its create (run-launch.ts hold.refused), on pi and on every
  *  CLI harness's proxy: its model's route chooses no model and reads no key, so a host with no key for its model still
@@ -190,10 +193,13 @@ function routedProvider(env: NodeJS.ProcessEnv, wire: ProxyWire, model: ModelRef
   return { origin: ROUTE_ORIGIN, credential: () => "model-route", auth: "x-api-key", modelId: wireId, priceModel: model, fetch: sent };
 }
 
-/** `env`'s gateway headers (gatewayHeadersOf), as a Provider's optional field. */
-const onGateway = (env: NodeJS.ProcessEnv): { headers?: Readonly<Record<string, string>> } => {
+/** The env naming what serve's gateway is: `litellm`, a LiteLLM gateway. Any other value, or none, says nothing. */
+export const GATEWAY_KIND_ENV = "AGENT_MODEL_GATEWAY_KIND";
+
+/** `env`'s gateway headers (gatewayHeadersOf) and the gateway's kind (GATEWAY_KIND_ENV), as a Provider's optional fields. */
+const onGateway = (env: NodeJS.ProcessEnv): Pick<Provider, "headers" | "gateway"> => {
   const headers = gatewayHeadersOf(env);
-  return headers ? { headers } : {};
+  return { ...(headers ? { headers } : {}), ...(env[GATEWAY_KIND_ENV] === "litellm" ? { gateway: "litellm" as const } : {}) };
 };
 
 /** OpenRouter's key, read per request, refused by name where it is not set. */

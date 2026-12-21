@@ -1,3 +1,5 @@
+import { drainReportsFor } from "./end-reports.js";
+import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 // Build the runner's AdapterRunSpec from the launch record and revision. The spec supplies the workspace, computer,
 // tools, model route, spend cap and end metrics to the adapter loop.
 // The dispatch switch (dispatch.ts resolve) runs a pi run on `createAdapterLoop((claim, run) =>
@@ -20,13 +22,14 @@ import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimi
 import { inspectWorkflow, type Workflow } from "@parcha/agentrun-dsl";
 import type { AdapterFacts, BeforeRequest, HostTool, JsonValue, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
 import { factsOf } from "../harness-table.js";
-import { decisionProvidersIn } from "../decisions.js";
+import { hostDecisionCharger } from "../jev-operator.js";
+import { decisionProvidersIn, runnableDecisionProvidersIn } from "../decisions.js";
 import type { Approvals } from "../approvals.js";
 import type { installForClaim, installSettled } from "../harness-install.js";
 import type { ViewerSeam, LiveViewerStore } from "../browser-live.js";
 import { dropLiveViewer, putLiveViewer } from "../browser-live.js";
 import { liveForRun, type RunnerLive, runnerLiveOf } from "../live-reach.js";
-import { llmTiers, type ModelRef, nodeTiers, type PinnedModel, type Tier, thinkingLevel, TIERS, tierModelOf, workflowNodes } from "../model.js";
+import { gatewayBaseCeiling, llmTiers, type ModelRef, nodeTiers, type PinnedModel, type Tier, thinkingLevel, TIERS, tierModelOf, workflowNodes } from "../model.js";
 import { heldRefusedProvider } from "../provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
 import { learningStartOf, seedFailed, type RunLaunch } from "../run-launch.js";
@@ -34,7 +37,10 @@ import { launchAllowancesOf } from "../run-limits.js";
 import { offKeyProviders } from "../prices.js";
 import type { RevisionRow, RunRow, Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
-import { type ArgumentsOf, deniedText, noApproverText, type Permission, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
+import { type ArgumentsOf, deniedText, noApproverText, type Permission, permissionKeys, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
+import { mcpNameOf } from "../tool-names.js";
+import type { ResultGuardDeps } from "../result-guard.js";
+import type { WebResult } from "../web-result.js";
 import { type HostVerdict, runToolCheck, type ServedCheck, servedCheckOf, type ToolCheck, toolCheckOf } from "../learning-judge.js";
 import { checkedArguments, checkRefusedText, checkTooLargeText, checkUnjudgedText, MAX_CHECKED_ARGUMENT_BYTES, quotaBecause, quotaCovers, quotaKeysOf, quotaNodeText, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -52,12 +58,13 @@ import { effortGuidance } from "../effort-guidance.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
-import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
+import { learningEndOfRun, roomReadsOf, spentBesideOf } from "./learning-end.js";
 import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
 import { PORT_PROVIDER, tieredModels, tierProvider } from "../port-models.js";
 import { promptOf, readsSkills } from "../skills.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
-import { BROWSER_SKILL, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
+import { withFalVoice } from "../workspace/fal-voices.js";
+import { BROWSER_SKILL, withDeviceSkill, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
 import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { diskRecordings } from "../recordings-disk.js";
@@ -66,7 +73,7 @@ import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { handedSignInReadsBack, signInReads } from "../sign-ins-store.js";
 import { UNREADABLE_SIGN_IN } from "../run-view.js";
 import { durableWait } from "../workflow/pi-versions.js";
-import { type ClaimModelKey, claimMcpGateway, claimModelEnv, claimModelKey, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, onClaimKey, keyedNow, hostDecisionKeys, layGatewayRunKey, layJevRunKey, learnedDecisionKeys, type PlanHandBack, subagentTierKeys, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
+import { type ClaimModelKey, claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, onClaimKey, keyedNow, hostDecisionKeys, layGatewayRunKey, layJevRunKey, learnedDecisionKeys, type PlanHandBack, subagentTierKeys, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd } from "../learning-work.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { agreeOnOf } from "../learning-setting.js";
@@ -95,8 +102,8 @@ import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import { type SpecHolds, specBuilt } from "./spec-holds.js";
 import { type ModelRoute, type RouteCost, watchedRoute } from "./model-route.js";
 import type { KeyHeard } from "../key-refusals.js";
-import { archilClaim, archilWhereHeld, type ArchilClaimOptions, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { archilClaim, archilWhereHeld, type ArchilClaimOptions, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { agentDiskIdOf, claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import { type claimComputer, type ComputerDeps, computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import type { RunComputer } from "../workspace/run-tools.js";
@@ -109,13 +116,18 @@ import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { heldSpecOf, startWithinCap } from "./held-run.js";
 import { loopComputerOf, type OpenPort } from "./computer-channel.js";
 import { githubAppAccess } from "./github-app.js";
+import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
+import { withRunToken } from "../onepassword/run-token.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
-import { besideBuiltInWeb, builtInWebOn, type MonidFake, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
+import { bindDirectWeb } from "../web-run.js";
+import { recoverDirectCuts, flushDirect, directFor, type DirectDeps } from "../direct-tools.js";
+import { besideBuiltInWeb, builtInWebOn, pinLessLeftOut, type MonidFake, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
+import { registerComputerRelease } from "./final-sync.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
 
@@ -154,7 +166,7 @@ export interface ClaimComputer {
   /** The release at the run's park, which keeps the computer it `keeps` (computer-for-claim.ts ClaimComputer.park). */
   park?(): Promise<boolean>;
   /** The park's keep written before the run's timeline says it (computer-for-claim.ts ClaimComputer.keepRow). */
-  keepRow?(): Promise<boolean>;
+  keepRow?(deadline?: number): Promise<boolean>;
 }
 /** The one shared claim-time computer every spec takes (computer-for-claim.ts), passed in by the runner: the composer's
  *  (workspace/computer-deps.ts computerDepsFrom), or a test's stand-in. */
@@ -198,7 +210,13 @@ export async function runAndRevision(deps: Pick<AdapterSpecDeps, "store" | "clai
 /** What the runner hands the spec builder, beside the claim and the loop's own Harness (the AdapterRun): the store (its
  *  agent and run reads, and the live-viewer seam the browser tool writes through), the data directory a Mode 1 run folder
  *  sits in, the model route, and the key the live-viewer tokens are sealed under. One per runner, not per claim. */
-export interface AdapterSpecDeps {
+export interface AdapterSpecDeps extends DirectDeps {
+  readonly mcpTools?: import("./mcp-run.js").McpToolsFor;
+  /** The same trusted sink used by mediaTools, available even without a media workspace or run key. */
+  readonly mediaOutcomeHost?: Pick<import("../tool-admission.js").ToolHost, "toolOutcome">;
+  /** Installed only on a runner that can verify keyed submissions for this claim. */
+  readonly mediaTools?: (claim: import("../store/store.js").Claim, launch: import("../run-launch.js").RunLaunch,
+    gateway: import("../fal-gateway.js").FalJobDeps) => Promise<import("../media-tools.js").MediaTools>;
   /** The run's environment: the runner's, without the server's token (as the old per-run process read it). */
   readonly env: NodeJS.ProcessEnv;
   /** The data directory (--data): a Mode 1 run's folder sits under it (workspace/paths runFolder). */
@@ -291,6 +309,10 @@ export interface AdapterSpecDeps {
    *  its own is handed its runner's (run-child-deps.ts): the rows the check reads and writes are the server's, which a
    *  run's process may not read. Absent, this process asks through its own store. */
   readonly toolCheck?: ToolCheck;
+  /** A child asks its runner. Only the runner can read the launch hook's settings. */
+  readonly resultCheck?: ResultGuardDeps["check"];
+  /** Bound once at dispatch to the run that owns the tools. */
+  readonly webResult?: WebResult;
   /** The launch hook's host's check of what a run is about to be given of what its agent learned (learning-judge.ts
    *  servedCheckOf), handed and absent as `toolCheck` is. */
   readonly servedCheck?: ServedCheck;
@@ -354,7 +376,9 @@ export function capModelOf(route: ModelRoute): CapModel {
     : null;
   // The cap reads a request's provider overhead by the route's own wire (providerInputOverhead), and whose allowance it
   // draws by the route's charger (ModelRoute.chargedBy).
-  return { id: route.model, api: route.provider.api, price, outputCeiling: route.outputCeiling ?? null, ...(route.local ? { local: true } : {}), ...(route.chargedBy === undefined ? {} : { chargedBy: route.chargedBy }) };
+  // Keep the previous no-usage booking for gateway models with a raised output ceiling.
+  const base = gatewayBaseCeiling(route.named?.split("/")[0] ?? "", route.outputCeiling);
+  return { id: route.model, api: route.provider.api, price, outputCeiling: route.outputCeiling ?? null, ...(route.local ? { local: true } : {}), ...(route.chargedBy === undefined ? {} : { chargedBy: route.chargedBy }), ...(base === undefined ? {} : { baseCeiling: base }) };
 }
 
 /** The model of a held run its model kept from running at its create (run-launch.ts hold.refused): as its revision names
@@ -518,7 +542,7 @@ export type RunPermissions = {
   readonly quota: (tool: string, args: unknown) => string | undefined;
 };
 
-export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick<Claim, "runId">, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } }, root: RunFiles, shell: ShellPlace | undefined, options: { readonly effectOf?: (name: string) => ToolEffect | undefined; readonly argumentsOf?: ArgumentsOf; readonly facts: AdapterFacts | undefined; readonly names?: readonly string[]; readonly turnedOff?: boolean; readonly onComputerOff?: (kind: string) => Promise<void>; /** The run's tool quotas (RunLaunch.toolQuotas). */ readonly quotas?: readonly ToolQuota[]; /** The host's check of a call a quota checks, by the settings key it is asked as and its arguments (learning-judge.ts runToolCheck): absent, every such call is unjudged. */ readonly check?: (tool: string, args: unknown) => Promise<HostVerdict>; /** A pinned tool's input schema by its catalog name (ClaimMcp.schemaOf): what a checked call's encoded bytes are found by, to leave out of the check (tool-quotas.ts checkedArguments). */ readonly schemaOf?: (name: string) => unknown; /** An MCP tool's or monid endpoint's catalog name by its wire name, as the journal records it (ClaimMcp.catalogOf). */ readonly catalogOf?: (wire: string) => string | undefined }): Promise<NonNullable<AdapterRunSpec["gate"]> & { readonly permissions: RunPermissions; readonly learn: (flows: readonly LearnedWorkflow[]) => void; readonly askedOn: (host: ToolHost) => void; readonly computerOff: () => boolean; /** Whether the run can write a file now, as its gate decides a save_as (RunGate.writeBar): what its files note and computer_screenshot's save_as are offered by. */ readonly writes: () => boolean; /** The computer ops the gate refuses whatever their arguments (RunGate.opsRefused: not given, denied, or an ask no one can approve): what computer_op and a script's `computer` leave out. */ readonly opsRefused: () => readonly string[] }> {
+export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick<Claim, "runId">, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } }, root: RunFiles, shell: ShellPlace | undefined, options: { readonly effectOf?: (name: string) => ToolEffect | undefined; readonly argumentsOf?: ArgumentsOf; readonly facts: AdapterFacts | undefined; readonly names?: readonly string[]; readonly turnedOff?: boolean; readonly onComputerOff?: (kind: string) => Promise<void>; /** The run's tool quotas (RunLaunch.toolQuotas). */ readonly quotas?: readonly ToolQuota[]; /** The host's check of a call a quota checks, by the settings key it is asked as and its arguments (learning-judge.ts runToolCheck): absent, every such call is unjudged. */ readonly check?: (tool: string, args: unknown) => Promise<HostVerdict>; /** A pinned tool's input schema by its catalog name (ClaimMcp.schemaOf): what a checked call's encoded bytes are found by, to leave out of the check (tool-quotas.ts checkedArguments). */ readonly schemaOf?: (name: string) => unknown; /** An MCP tool's or monid endpoint's catalog name by its wire name, as the journal records it (ClaimMcp.catalogOf). */ readonly catalogOf?: (wire: string) => string | undefined }): Promise<NonNullable<AdapterRunSpec["gate"]> & { readonly allowsFalRead: (name: string, args: Record<string, unknown>) => Promise<boolean>; readonly permissions: RunPermissions; readonly learn: (flows: readonly LearnedWorkflow[]) => void; readonly askedOn: (host: ToolHost) => void; readonly computerOff: () => boolean; /** Whether the run can write a file now, as its gate decides a save_as (RunGate.writeBar): what its files note and computer_screenshot's save_as are offered by. */ readonly writes: () => boolean; /** The computer ops the gate refuses whatever their arguments (RunGate.opsRefused: not given, denied, or an ask no one can approve): what computer_op and a script's `computer` leave out. */ readonly opsRefused: () => readonly string[]; /** The quota slots a call this gate let through holds, given back (a call that never ran to its end, with no journal entry to free them: a person's `!command` whose exec failed or was stopped). */ readonly release: (callId: string) => void }> {
   // Two reads of the server's settings that need nothing of each other: asked at once.
   const [first, approvers] = await Promise.all([storeSettings(store), readApprovers(store.settings)]);
   let current = first;
@@ -755,7 +779,22 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
   // What the session reads for a tool no call of which reaches the gate (SessionIO.permission): a deny for one a tool
   // quota covers, since no such call can be counted or put to a person; else its setting now (permission).
   const sessionPermission = async (tool: string): Promise<Permission> => (coveringOf(tool).length ? "deny" : permission(tool));
-  return Object.assign(decide, { askedAs: (tool: string, args?: unknown) => gate.askedAs(tool, args), permissions, permission, sessionPermission, learnedOf, learn: (flows: readonly LearnedWorkflow[]) => void (learned = flows), askedOn: (made: ToolHost) => void (host = made), computerOff: () => gate.computerOff !== undefined, writes: () => gate.writeBar() === undefined, opsRefused: () => gate.opsRefused() });
+  // Automatic reads cannot inherit a wildcard, a read lift or a human
+  // approval. Give both checks one immutable view, even across concurrent calls.
+  const allowsFalRead = async (name: string, args: Record<string, unknown>) => {
+    if (!revision.body.tools?.includes(name) || coveringOf(name, args).length) return false;
+    const snapshot = await storeSettings(store);
+    const explicit = snapshot.settings[name];
+    if (snapshot.unreadable || snapshot.problems.length || !Object.hasOwn(snapshot.settings, name) ||
+        explicit?.permission !== "allow" || explicit.fallback || explicit.brokenPin) return false;
+    const agent = (revision.body.toolSettings ?? {}) as Record<string, { permission?: string; fallback?: boolean }>;
+    const setting = permissionKeys(name).map(k => agent[k]).find(value => value?.permission !== undefined);
+    if (setting && (setting.fallback || setting.permission !== "allow")) return false;
+    const check = runGate({ ...where, ...(shell === undefined ? {} : { computer: shell === "computer" }) },
+      claim.runId, revision, () => snapshot, approvers);
+    return await check.decide(name, args, { keepAsk: true }) === "allow";
+  };
+  return Object.assign(decide, { allowsFalRead, askedAs: (tool: string, args?: unknown) => gate.askedAs(tool, args), permissions, permission, sessionPermission, learnedOf, learn: (flows: readonly LearnedWorkflow[]) => void (learned = flows), askedOn: (made: ToolHost) => void (host = made), computerOff: () => gate.computerOff !== undefined, writes: () => gate.writeBar() === undefined, opsRefused: () => gate.opsRefused(), release: (callId: string) => void [...quotaHeld.values()].forEach((held) => held.delete(callId)) });
 }
 
 /** The server's tool settings from the store now; a read that throws is unread (no value of it said). A workflow's call
@@ -787,6 +826,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // (a release, a workspace's end), the model route's translation and the session's model proxy. It holds the keys the
   // claim opens (below), too.
   const cut = run.redact;
+  // The run's own 1Password token (onepassword/run-token.ts), asked as the claim starts, before anything below awaits: a
+  // message that replaces it while the claim is set up reaches the run's next claim, never this one's commands.
+  const onepasswordAtClaim = launch.hold?.agent === false ? undefined : claimOnePasswordTokenAtStart(deps, claim, (values) => cut.carry(claim.runId, values));
   const log = (line: string) => (deps.log ?? (() => {}))(cut(line));
   // The spec's step marks (step-marks.ts), on its log: in a run's own process, posted to its runner's (run-child-deps.ts).
   const mark = stepMarks(claim.runId, log);
@@ -821,8 +863,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const agentless = launch.hold?.agent === false;
   const archilSettings = await loadArchilSettings(deps.store, deps.env);
   const mode: 1 | 2 = archilSettings === undefined || agentless ? 1 : 2;
-  // Its region with no serverless exec, where it has none: a run with no computer that mounts its folder has no shell.
-  const noExec = agentless ? undefined : noExecRegionOf(archilSettings);
   // Whether the claim's computer is one a lost claim may leave running for the runner's next claim (it keeps: a desktop,
   // a phone or a sandbox), known once it is made: at a loss the runner goes on from (claimLost), its mount keeps the
   // claim's credential (archil-claim.ts leftAtLoss), and what becomes of that computer removes it.
@@ -838,7 +878,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // test reaches the real control plane. MOUNT_TTL_MS is the credential's safety net (its computer's 24 h bound), not its lifetime.
     // The disk is the run's (run-disk.ts): its launch record's, else its agent's, made on its first run that needs one,
     // and read at Archil at every claim.
-    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimLost ? { leftAtLoss: () => leaves && run.claimLost?.() === true } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimLost ? { leftAtLoss: () => leaves && run.claimLost?.() === true } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+  const noExec = noExecRegionOf(archil);
   // Each resource is held the moment it exists (spec-holds.ts): a throw after it lets it go.
   holds.hold({ archil });
   // Its Archil settings and, in Mode 2, the claim's Archil disk held (the runner's, in a run's own process).
@@ -870,7 +911,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // there is none. Held from the fetch's start, so the release (after the tools' end) removes it however the claim ends; a
   // person's stop ends the fetch at once (run.stopped). On an Archil region with no serverless exec (noExec) the disk runs
   // no command: the checkout waits for the run's computer (below, checkoutWhereNoExec).
-  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, launch, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
+  // A run told it can push its branch: one its operator hands a GitHub token (github: operator), with no bash policy.
+  const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && bashPolicyOf(body.toolSettings) === undefined };
+  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, pushing, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
   holds.hold({ checkout });
   mark("child.checkout", at);
   at = stepNow();
@@ -921,7 +964,18 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // through the session this spec returns, after `tools` is made.
   let filedIn: Workspace | undefined;
   const hold = (values: string[]) => cut.hold(values);
-  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({ claim, store: deps.store, sealKey: deps.sealKey, grants: granted, ...(await claimMcpGateway({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId, granted)), harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: cut, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...mcpOriginsOf(deps), ...reach, say: (words) => run.phase?.(words), ...claimMetering(deps, fakes?.web, launch) });
+  // Only the ordinary in-process gateway can pair the session ticket
+  // with the actual dispatch. No capability crosses the run channel.
+  const tickets: RunCapConfig["pendingTickets"] = launch.features?.turn_budget_v1 &&
+    !launch.features.tool_admission_v1 && deps.sealKey && !runnerSeam() ? new Map() : undefined;
+  const literal = (revisionRow.body as RevisionBody | null)?.tools;
+  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({
+    ...(tickets && deps.sealKey && { falEvidence: {
+      store: deps.store, claim, tickets, sealKey: deps.sealKey, turnRates: launch.turnRates,
+      allow: async (name: string, args: Record<string, unknown>) =>
+        Array.isArray(literal) && literal.includes(name) && gate.allowsFalRead(name, args),
+    } }),
+    claim, store: deps.store, sealKey: deps.sealKey, grants: granted, ...(await claimMcpGateway({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId, granted)), harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: cut, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...mcpOriginsOf(deps), ...reach, say: (words) => run.phase?.(words), ...claimMetering(deps, fakes?.web, launch) });
   // The claim's MCP goes to the loop, which lets it go; a build that throws lets it go itself.
   holds.hold({ passed: mcp });
   mark("child.mcp", at);
@@ -953,7 +1007,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // the run's recordings folder, beside its folder, said on its timeline. A sandbox starts at the run's first call of it,
     // unless the run's hold or its checkout (where Archil has no serverless exec) needs it at the claim (startNow); its
     // making is recorded in the run's journal (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archilSettings), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
   ));
 
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
@@ -972,7 +1026,15 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
   // earlier claim's holds its acts to what it showed. Its read answers a path under .agents/skills/ from the claim's skills.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  // A run whose operator gives its GitHub token (launch.github, operator-github.ts): each shell command is handed it,
+  // asked as the command starts, and every token the claim was handed is revoked at its release.
+  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => cut.carry(claim.runId, [token])) : undefined;
+  holds.hold({ github });
+  // The run's own 1Password token as the claim started (onepasswordAtClaim): carried into the run's redactor before its
+  // tools exist, then handed to each shell command beside GitHub's, as OP_SERVICE_ACCOUNT_TOKEN.
+  const onepassword = await onepasswordAtClaim;
+  const commandEnv = withRunToken(github?.commandEnv, onepassword);
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   mark("child.tools", at);
   filedIn = tools.filed;
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
@@ -986,7 +1048,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // its own exec, writing through its mount, where this claim started it (ClaimComputer.fresh); with none, or one an
   // earlier claim or another run had, the run is told why there is none (pr-checkout.ts).
   if (body.checkout && noExec !== undefined) {
-    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, launch, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
+    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, pushing, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
     holds.hold({ checkout });
   }
 
@@ -999,7 +1061,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // tools unlock and its model needs, scoped to the run as the old per-run environment was, so one run's keys never reach
   // another's on this runner (claim-secrets.ts). MCP credentials are the other per-claim secret and come through mcp-claim.
   at = stepNow();
-  const toolEnv = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, { ...revisionRow, body } as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
+  const direct = directFor(deps, launch, claim);
+  const toolEnv = await claimSecrets({ webResult: deps.webResult, store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, { ...revisionRow, body } as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
   // The run's own model key, when its caller handed one (model_key, sealed in its launch): opened at every claim, a reclaim
   // after a crash among them, and held by the run's one redactor. Its model routes read it alone; its tools never do.
   // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
@@ -1023,7 +1086,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // model and reads no key, so a key saved since runs a new run, never this one. Its claim lays only the keys any claim
   // of the run lays (its tools', a key handed with it: claimSecrets lays it no model key), routes no subagent tier and
   // takes no learning step (below).
-  const route = heldRefusal !== undefined ? heldRefusedRoute(heldModelOf(body.model), heldRefusal) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
+  // An inline media program uses its run key for fal only. No text model is pinned or called.
+  const noModel = heldRefusal ?? (launch.mediaProgram && !launch.model ? "A media program cannot call a text model." : undefined);
+  const route = noModel !== undefined ? heldRefusedRoute(heldModelOf(body.model), noModel) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
   await planBeforeRun(modelEnv, route.provider.plan ? { provider: PLAN_PROVIDER } : undefined);
   mark("child.route", at);
   at = stepNow();
@@ -1123,6 +1188,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // priced as that route books it: one id the run's model and a tier share is priced apart, never at the other's price.
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
+    ...(tickets && { pendingTickets: tickets }),
+    ...hostDecisionCharger(deps.env),
+    drainReports: drainReportsFor(launch.features),
     capUsd: () => launch.maxCostUsd,
     // Its model requests priced at what their cache is expected to make them cost, where its start said so
     // (RunLaunch.capPricing); else at their worst case.
@@ -1142,10 +1210,13 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(maxRequestsOf(body.maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf(body.maxRequests) }),
     // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
     ...launchAllowancesOf(launch, offKeyProviders(deps.env ?? {}), onClaimKey(runKey)),
+    ...turnAdmission(launch, deps.store, claim),
   };
   // The run's cap figure and what a refusal does to it (parkOf, with the kernel's raise rule): present only when the run
   // has a cap. A park names the cap the loop holds the run to then (a raise's, else this one).
-  const cap = capUsd === undefined
+  const cap = launch.features?.turn_budget_v1
+    ? { ...turnPolicy(launch, revisionRow.body), followUpOf }
+    : capUsd === undefined
     ? undefined
     : {
         capUsd,
@@ -1183,7 +1254,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // them (held.ts learnedFirst), over the workflows it reads at the claim's seed itself. A held run its model kept from
   // running takes none of them: it settles no audit and starts no replay run, starts on no workflow, and its tool runs
   // none (so no learned tier is routed, below).
-  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary, ...fastModelOf(deps.env) }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
+  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary, ...roomReadsOf(run.ledger, turnAdmission(launch, deps.store, claim).turnBudget, turnLedgerReads(launch, deps.store, claim)), ...fastModelOf(deps.env) }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
   // What the run is given of what its agent learned, put to the launch hook's host first (runner/learning-served.ts): its
   // # Learned section and the workflows its tool would run, once learnedFirst chose them; an item the host does not keep
   // is withheld, the run runs on without it. A server with no hook, or a run that learns nothing, asks nothing.
@@ -1225,10 +1296,11 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // Harness is open before the session, and at the run's end (the browser tool's reconcile and release hang off these). The
   // adapter loop runs them from the spec's `lifecycle` (adapter-loop.ts hostLifecycle).
   const life = hostLifecycle();
-  // The claim's computers' time booked up to now before the run's end or park is written (compute-cost.ts), so the end's
-  // cost holds it: the release that deletes them comes after the end.
-  const settleComputers = computer.settle;
-  if (settleComputers) life.register.beforeRelease(() => settleComputers());
+  // The claim's synced folder's final sync, then its computers' time booked up to now, before the run's end or park is
+  // written (final-sync.ts, compute-cost.ts): under the live claim, so a failed sync is said on the run, and the end's cost
+  // holds the time; at the end, the booking comes after the project capture, so the capture's time is the run's too. The
+  // release that deletes them comes after the end.
+  registerComputerRelease(life.register, computer, { runId: claim.runId, log });
   // Each fal job a submit left running that no answer since said had ended booked at its hold, before the end or park is
   // written, so the end's cost holds it (mcp-gateway.ts settleOpen); an answer in a later claim finds nothing open.
   if (mcp) life.register.beforeRelease(() => mcp.settleOpen());
@@ -1243,7 +1315,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser
     ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: cut }, { ...revisionRow, body } as unknown as Parameters<typeof claimPlaneBrowsers>[1], { runId: claim.runId, epoch: claim.epoch, startedAt: runRow.startedAt }, toolEnv)
     : undefined;
-  const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
+  bindDirectWeb(toolEnv, direct);
+  const host: ToolHost = { ...buildToolHost({ root, ...(archil ? { archilRun: runRow } : {}), workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
   gate.askedOn(host);
 
   // The run's tools. The hands (read/write/edit/bash and the background tools) are the kernel registry's over the run's
@@ -1259,9 +1332,13 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // its MCP tools in the loop's one catalog seam; their answers pass the run's one redactor as the other non-hand tools'.
   // Less the endpoints the run's own web_search and web_fetch do the work of, where they are on (besideBuiltInWeb).
   const webOn = builtInWebOn(granted, launch.plane, (tool) => gate.permissions.policy(tool));
-  const monid = monidWhereHeld(besideBuiltInWeb(revisionRow.monidPin ?? undefined, webOn), toolEnv, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
+  const visibleMonid = besideBuiltInWeb(pinLessLeftOut(revisionRow.monidPin ?? undefined, launch.toolsLeftOut), webOn);
+  if (launch.features?.tool_admission_v1 && visibleMonid && Object.keys(visibleMonid).length) {
+    throw new Error("Protected direct tool route is unavailable.");
+  }
+  const monid = monidWhereHeld(visibleMonid, toolEnv, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
   const catalog = withMonid(mcp, monid && { ...monid, tools: monid.tools.map((tool) => answersCut(tool, cut)) });
-  const nonHandTools = (await bindNonHandTools(host, revision.kind, granted, run, context, results, root, launch.plane, workflows, native, gate.permissions, tiers, catalog, () => route.model, replay)).map((tool) => answersCut(tool, cut));
+  const nonHandTools = (await bindNonHandTools(host, revision.kind, granted, run, context, results, root, launch, workflows, native, gate.permissions, tiers, catalog, () => route.model, replay)).map((tool) => answersCut(tool, cut));
   const sessionTools = [...handTools, ...nonHandTools];
 
   // The shared system prompt builder orders the sections for every harness. This spec supplies the revision's
@@ -1273,7 +1350,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const browsing = native.some((extension) => extension.name === BROWSER_TOOL);
   const kindSkills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
   const skills = browsing ? kindSkills : withoutSkill(kindSkills, body.skills ?? {}, BROWSER_SKILL);
-  const instructions = promptOf((body.instructions ?? "").trim(), skills, skillTexts, { onDemand: movedProject || readsSkills(granted) });
+  const baseInstructions = promptOf(withDeviceSkill((body.instructions ?? "").trim(), computer.computer), skills, skillTexts, { onDemand: movedProject || readsSkills(granted) });
+  const instructions = withFalVoice(baseInstructions, written, sessionTools, keyed && gate.permissions.policy("fal") !== "deny");
   const guidance = effortGuidance(launch.effort);
   // The run's clock: a template eval case's (EvalFakes.now), else the real one.
   const now = fakes?.now;
@@ -1285,15 +1363,21 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const folder = tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined;
   // With the browser bound (its durable extension among the run's native ones), pi renders its section itself: the prompt
   // takes none of it, only the # Web line that points at it.
-  const system = systemPrompt({ environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, web: webOn, ...(browsing ? { browser: { section: undefined } } : {}), outputSchema: body.outputSchema, learned: seeded, guidance });
+  const system = systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, web: webOn, ...(browsing ? { browser: { section: undefined } } : {}), outputSchema: body.outputSchema, learned: seeded, guidance });
 
   // The subagent tool, one of the session's own tools (no extension of its own): a child's tools are a subset of the
   // revision's grants (each by its session name: an MCP tool's wire name, the browser's registrations), its model the
   // agent's own or one of the tiers resolved above.
   if (revision.kind === "agentic" && granted.includes(SUBAGENT_TOOL)) {
     const browserNames = native.filter((extension) => extension.name !== "ask_person").flatMap((extension) => (extension.tools ?? []).map((tool) => tool.name));
+    // A server's wildcard (mcp:<server>/*) grants the tools its pin holds (the claim's catalog): a child may be given
+    // each by its own catalog name too, as one granted by name is.
+    const underWildcard = (catalog?.tools ?? []).flatMap((tool) => {
+      const name = catalog!.catalogOf(tool.name);
+      return name !== undefined && mcpNameOf(name) && !granted.includes(name) && permissionKeys(name).slice(1).some((key) => granted.includes(key)) ? [name] : [];
+    });
     piTools.push(subagentTool({
-      granted,
+      granted: underWildcard.length ? [...granted, ...underWildcard] : granted,
       sessionNames: (grant) => (grant === BROWSER_TOOL ? browserNames : catalogSessionNames(catalog, grant)),
       tier: (tier) => {
         const why = tierWhy.get(tier);
@@ -1306,7 +1390,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
         if (at.unpriced && !at.provider.plan && launch.maxCostUsd !== undefined) return { why: `${at.model} has no known price here, so this run's cost cap cannot hold its requests.` };
         return { ref: { provider: tierProvider(subagentRoute(tier)), modelId: at.model } };
       },
-      preamble: environmentLine(now, zone, folder),
+      preamble: [launch.operatorSystem, environmentLine(now, zone, folder)].filter(Boolean).join("\n\n"),
     }));
   }
 
@@ -1349,9 +1433,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     handed: runnerSecrets(toolEnv),
     stored: () => storeSecrets(deps.store, deps.sealKey, deps.data),
     log,
-    // A workflow draft's decision nodes are checked against the host's decision providers, on its keys (LS-07).
-    decisionProviders: async () => decisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, DECISION_PROVIDER_KEYS)) }),
-  }), { ...audits, launch, redact: run.redact });
+    // A workflow draft's decision nodes are checked against the host's decision providers runnable on this run (LS-07).
+    decisionProviders: async () => runnableDecisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, DECISION_PROVIDER_KEYS)) }, keyedNow(runKey)()),
+  }), { ...audits, launch, redact: run.redact, ...roomReadsOf(run.ledger, turnAdmission(launch, deps.store, claim).turnBudget, turnLedgerReads(launch, deps.store, claim)) });
   // The rest of the spec after its route: the adapter, its session, its gate, its learned first choice and its tiers.
   mark("child.session", at);
 
@@ -1373,15 +1457,17 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(body.outputSchema !== undefined ? { outputSchema: body.outputSchema } : {}),
     ...(cap ? { cap } : {}),
     // Its routes, as its GenAI trace names them (otel/genai.ts): the session's, and each tier's by its name.
-    // And the agent the run is of (its id and name; the loop cuts them).
+    // And the agent the run is of (its id and name) and its launch's caller (the loop cuts them).
     trace: {
       ...traceOfRoute(route),
       routes: new Map([...tierRoutes].map(([tier, routed]) => [tier, traceOfRoute(routed)])),
       agent: await agentOfRun(deps.store.agents, runRow.agentId),
+      ...(launch.caller ? { caller: launch.caller } : {}),
     },
     // The run's MCP for a harness with its own client (mcp-run.ts), with its monid endpoints beside it (monid-run.ts):
     // the catalog tools the session mounts; absent when none.
     ...(catalog ? { mcp: catalog } : {}),
+    ...(direct !== undefined && { recoverDirectCuts: (steps, paid) => recoverDirectCuts(direct, paid, steps) }),
     // The run's own model key: a command row opens it again before the next model request (a message's new key).
     ...(runKey ? { modelKey: runKey } : {}),
     // The run's end-of-run step, when it learns (the spec's, which the loop prefers over its deps': adapter-loop.ts stepOf).
@@ -1407,7 +1493,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(computer.replaced ? { computerNote: computerReplacedNote(computer.replaced) } : {}),
     // A computer that reaches less than the internet: the model is told once in the run, on its first request, where it
     // reaches (nowhere, or the hosts of its list).
-    ...(computer.reach && computer.computer && computer.computer.kind !== "browser" ? { computerReachNote: computerReachNote({ kind: computer.computer.kind, reach: computer.reach }) } : {}),
+    ...(computer.reach && computer.computer && computer.computer.kind !== "browser" && computer.computer.kind !== "embedded" ? { computerReachNote: computerReachNote({ kind: computer.computer.kind, reach: computer.reach }) } : {}),
     // A desktop or a phone that holds none of the run's files: the model is told once in the run where they are, or, where
     // the gate would refuse a save (RunGate.writeBar), that a screenshot can't be saved to them.
     ...(tools.apart ? { computerFilesNote: computerFilesNote({ ...tools.apart, writes: gate.writes(), outlives: computer.outlives === true }) } : {}),
@@ -1457,8 +1543,11 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // says nothing of a keep). A computer the gate turned off is not kept (spec-holds.ts Held.computerOff), so the
     // timeline says nothing of keeping it and no row is written.
     keptWords: () => (computer.keeps === undefined || gate.computerOff() ? undefined : computerKeptWords(computer.keeps)),
-    ...(computer.keeps && computer.keepRow ? { keep: () => computer.keepRow!() } : {}),
-    release: async (how) => holds.reportRelease(await holds.release(how)),
+    ...(computer.keeps && computer.keepRow ? { keep: (deadline?: number) => computer.keepRow!(deadline) } : {}),
+    release: async (how) => {
+      try { holds.reportRelease(await holds.release(how)); }
+      finally { await flushDirect(direct); }
+    },
     ...(movedProject ? { projectCheckpoint: projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
       workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
       secrets: async () => runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)),
@@ -1538,6 +1627,7 @@ export async function learnedTierRoutes(workflows: readonly LearnedWorkflow[], e
  *  request, labelled learned_workflow), each a request on the run's one route, booked on the run's one ledger and priced
  *  by the session's policy. Its call nodes run the agent's tools' effects on `env`, the run's scoped keys. */
 export async function learnedWorkflowHostTool(opts: {
+  readonly operatorSystem: string | undefined;
   readonly run: AdapterRun;
   /** The revision's kind: only an agentic revision's run has the tool. */
   readonly kind: string;
@@ -1587,7 +1677,7 @@ export async function learnedWorkflowHostTool(opts: {
   const providers = await decisionProvidersIn(opts.env);
   const decisions = providers ? { decisions: { providers, book: opts.run.ledger.decisions, pause: (refusal: Refusal) => opts.run.ledger.pause(refusal) } } : {};
   // A call node's native web_search goes through the session's port too, labelled web_search, as the run's own does.
-  const tool = learnedWorkflowTool({ workflows: flows, granted: opts.granted, ...(opts.plane ? { plane: opts.plane } : {}), env: opts.env, work: opts.work, models: tieredModels(byProvider) as never, modelOf, search: () => opts.run.ledger.models(WEB_SEARCH_TOOL), policy: opts.permissions.policy, denyFrom: opts.permissions.denyFrom, refresh: opts.permissions.refresh, filed: opts.permissions.filed, quota: opts.permissions.quota, mcpTools, ...(opts.mcp?.annotationsOf ? { mcpAnnotations: (name: string) => opts.mcp!.annotationsOf!(name) } : {}), nestedOf: (callId) => nestedBy.get(callId), ...decisions, ...(opts.workspace ? { workspace: opts.workspace } : {}), ...(opts.modelName ? { modelName: opts.modelName } : {}), ...(opts.replay ? { replay: opts.replay } : {}) });
+  const tool = learnedWorkflowTool({ workflows: flows, operatorSystem: opts.operatorSystem, redact: opts.run.redact, granted: opts.granted, ...(opts.plane ? { plane: opts.plane } : {}), env: opts.env, work: opts.work, models: tieredModels(byProvider) as never, modelOf, search: () => opts.run.ledger.models(WEB_SEARCH_TOOL), policy: opts.permissions.policy, denyFrom: opts.permissions.denyFrom, refresh: opts.permissions.refresh, filed: opts.permissions.filed, quota: opts.permissions.quota, mcpTools, ...(opts.mcp?.annotationsOf ? { mcpAnnotations: (name: string) => opts.mcp!.annotationsOf!(name) } : {}), nestedOf: (callId) => nestedBy.get(callId), ...decisions, ...(opts.workspace ? { workspace: opts.workspace } : {}), ...(opts.modelName ? { modelName: opts.modelName } : {}), ...(opts.replay ? { replay: opts.replay } : {}) });
   const host = hostToolOf(LEARNED_WORKFLOW_TOOL, tool as never, opts.ctx);
   if (!host) return undefined;
   // The tool nests calls (HostTool.nests): its MCP nodes are the session's tools called nested in it, which the harness
@@ -1680,6 +1770,7 @@ export function valueCut(tool: string, value: JsonValue, cut: Redact): JsonValue
  *  session's viewer over through (the store, never files), and the run's own Workspace (`workspace`: in Mode 2 its folder
  *  on the run's disk), where a tool files what the run's read finds later. */
 export function buildToolHost(opts: {
+  readonly archilRun?: { agentId: string; disk: string | null };
   readonly root: string;
   readonly workspace: Workspace;
   readonly claim: Claim;
@@ -1722,6 +1813,18 @@ export function buildToolHost(opts: {
     env: opts.env,
     install: (extension) => run.registry.install(extension),
     onConversation: life.register.onConversation,
+    ...(run.falDelivery ? {
+      falDelivery: run.falDelivery,
+      falWorkspace: async () => {
+        const workspace = await opts.store.runs.workspace(claim.runId);
+        // A separate run process has the workspace, while its parent owns the disk handle.
+        // Read the same launch or agent disk identity the runner used to open the folder.
+        const location = opts.archilRun
+          ? opts.archilRun.disk ?? await agentDiskIdOf(opts.store, opts.archilRun.agentId)
+          : root;
+        return workspace === undefined || !location ? undefined : JSON.stringify([workspace, location]);
+      },
+    } : {}),
     beforeResume: life.register.beforeResume,
     beforeRelease: life.register.beforeRelease,
     releaseCut: life.register.releaseCut,
@@ -1814,7 +1917,7 @@ export async function browserHostTools(host: ToolHost, granted: readonly string[
   return { tools: binding.tools.flatMap((registration) => hostToolOf(BROWSER_TOOL, registration, ctx, RUNS_ONCE) ?? []), section: binding.section ?? (() => undefined) };
 }
 
-async function bindNonHandTools(host: ToolHost, kind: string, granted: readonly string[], run: AdapterRun, context: Context, results: ToolResults, root: string, plane: RunLaunch["plane"], workflows: readonly LearnedWorkflow[], native: Extension[], permissions: RunPermissions, tiers: ReadonlyMap<string, LearnedTier>, mcp?: ClaimMcp, modelName?: (tier: string | undefined) => string | undefined, replay?: ReplayCalls): Promise<AdapterRunSpec["session"]["tools"]> {
+async function bindNonHandTools(host: ToolHost, kind: string, granted: readonly string[], run: AdapterRun, context: Context, results: ToolResults, root: string, { plane, operatorSystem }: Pick<RunLaunch, "plane" | "operatorSystem">, workflows: readonly LearnedWorkflow[], native: Extension[], permissions: RunPermissions, tiers: ReadonlyMap<string, LearnedTier>, mcp?: ClaimMcp, modelName?: (tier: string | undefined) => string | undefined, replay?: ReplayCalls): Promise<AdapterRunSpec["session"]["tools"]> {
   // Fail closed (browserListed): the browser binds only on the native route (BROWSER_ON_RUNNER) and with the claim's
   // one-ledger booking on its ToolHost (host.ledger.paid); otherwise its extension is not installed. learned_workflow
   // binds below with no web tool, so a learned run with no web tool still lists it.
@@ -1828,7 +1931,7 @@ async function bindNonHandTools(host: ToolHost, kind: string, granted: readonly 
   // the session's tools the harness is told of: its model nodes run on the session's proxied models (run.ledger.models),
   // each a request on the run's one route labelled learned_workflow. The agent's scoped keys (host.env) are its call
   // nodes'.
-  const learned = await learnedWorkflowHostTool({ run, kind, granted, plane, env: host.env, work: root, workflows, permissions, ctx, tiers, ...(mcp ? { mcp } : {}), ...(host.workspace ? { workspace: host.workspace } : {}), ...(modelName ? { modelName } : {}), ...(replay ? { replay } : {}) });
+  const learned = await learnedWorkflowHostTool({ run, kind, granted, plane, operatorSystem, env: host.env, work: root, workflows, permissions, ctx, tiers, ...(mcp ? { mcp } : {}), ...(host.workspace ? { workspace: host.workspace } : {}), ...(modelName ? { modelName } : {}), ...(replay ? { replay } : {}) });
   if (learned) tools.push(learned);
 
   // The browser (tl-browser), on pi's native route: tools.ts's own binding on this run's ToolHost (its store, claim and seal

@@ -25,7 +25,7 @@
 import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
-import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, uncharged } from "../monid.js";
+import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidReceipt, monidText, rateWaitOf, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
 import { MONID_PROVIDER, monidNameOf, monidWebOf } from "../tool-names.js";
@@ -34,9 +34,11 @@ import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { held } from "./held.js";
+import { permissionKeys } from "../tool-gate.js";
+import { withUnshapedInput } from "./unshaped-input.js";
 
 /** The run's monid endpoints, as the loop's catalog seam reads them. */
-export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf" | "schemaOf">;
+export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf" | "schemaOf" | "refusalOf">;
 /** The longest answer, as JSON, a script reads whole as its value (monidTools): a nested call's value is recorded with
  *  its call, so a longer one reaches the script as its text, cut and filed as the model reads it. */
 export const SCRIPT_VALUE_MAX = 1_000_000;
@@ -70,6 +72,15 @@ export function besideBuiltInWeb(pin: MonidPinBody | undefined, on: readonly str
   return kept.length === Object.keys(pin).length ? pin : Object.fromEntries(kept);
 }
 
+/** `pin` less each endpoint a grant its run's start left out offers (`leftOut`, its launch's tools_left_out: a monid
+ *  grant with no key here, runnable.ts), so the run has none of them; the same pin where it left none out. */
+export function pinLessLeftOut(pin: MonidPinBody | undefined, leftOut: readonly { readonly tool: string }[] | undefined): MonidPinBody | undefined {
+  const out = new Set(leftOut?.map((one) => one.tool));
+  if (!pin || !out.size) return pin;
+  const kept = Object.entries(pin).filter(([endpoint]) => !permissionKeys(endpoint).some((key) => out.has(key)));
+  return kept.length === Object.keys(pin).length ? pin : Object.fromEntries(kept);
+}
+
 /** One host tool per endpoint of `pin`, on the claim's environment `env` (its key, and the tests' fake under faux), an
  *  answer too long for the model filed in `work()`; undefined when the pin holds none. `runId` names the run in the log;
  *  `capped`, whether the run has a spend cap now (its launch's, read at each call). `fake`: a template eval case's monid
@@ -77,7 +88,7 @@ export function besideBuiltInWeb(pin: MonidPinBody | undefined, on: readonly str
  *  first and failing, so it is never sent, and nothing is held or booked. */
 export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, runId?: string, capped: () => boolean = () => false, fake?: MonidFake): ClaimMonid | undefined {
   const call = monidCaller(pin, env, runId, capped, fake);
-  return call && monidTools(pin, work, call);
+  return call && monidTools(pin, work, false, call);
 }
 
 /** One call of a pinned endpoint, by its catalog name, with the tool's input, inside the tool call `context` names (its
@@ -95,7 +106,8 @@ export type MonidCall = (name: string, input: unknown, context: { readonly signa
 export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, options: { readonly sealKey: Buffer | undefined; readonly runId?: string; readonly capped?: () => boolean; readonly fake?: MonidFake }): ClaimMonid | undefined {
   const seam = options.sealKey ? undefined : held();
   if (!seam) return monidForClaim(pin, env, work, options.runId, options.capped, options.fake);
-  return monidTools(pin, work, async (name, input, context) => {
+  // Its shapeless fields go to the runner as the model wrote them, read back there after its approval check.
+  return monidTools(pin, work, true, async (name, input, context) => {
     const given = await seam.monidCall(name, input, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) });
     if ("json" in given) return JSON.parse(given.json) as MonidAnswer;
     // A long answer, in its pieces, in order (held.ts MONID_PART_CHARS).
@@ -107,17 +119,21 @@ export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.Proces
 
 /** One host tool per endpoint of `pin`, each call made by `call` and its answer read as monidText reads it (an answer
  *  too long for the model filed in `work()`); undefined when the pin holds none. */
-function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: MonidCall): ClaimMonid | undefined {
+function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, held: boolean, call: MonidCall): ClaimMonid | undefined {
   const names = Object.keys(pin ?? {});
   if (!pin || !names.length) return undefined;
   const catalog = new Map<string, string>();
+  // Each endpoint its answers said is off until a time (offPastLongWait's `unavailable_until`), by catalog name: until
+  // then the gate refuses its calls before it asks anyone (refusalOf).
+  const off = new Map<string, number>();
   const tools: HostTool[] = names.flatMap((name) => {
     const at = monidNameOf(name);
     if (!at) return [];
     const pinned = pin[name]!;
     const wire = wireName(name);
     catalog.set(wire, name);
-    return [{
+    // Its shapeless fields (an Apify actor's list with no items) offered as their value or JSON text (unshaped-input.ts).
+    return [withUnshapedInput({
       name: wire,
       description: pinned.description,
       inputSchema: pinned.input as Record<string, unknown>,
@@ -125,6 +141,8 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
       replay: "never" as const,
       call: async (args, context) => {
         const answer = await call(name, args ?? {}, { signal: context.signal, callId: context.callId });
+        const until = typeof answer.unavailable_until === "string" ? Date.parse(answer.unavailable_until) : NaN;
+        if (until > Date.now()) off.set(name, until);
         // The run's files are read only for an answer too long for the model (monidText), never for a refusal.
         const whole = JSON.stringify(answer);
         const text = whole.length <= CLIP ? whole : await monidText(answer, work(), at.provider);
@@ -134,7 +152,7 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
         // call answered an object or a string by its length. Held to SCRIPT_VALUE_MAX, since the value is recorded.
         return { text, ...(whole.length <= SCRIPT_VALUE_MAX ? { structured: answer as JsonValue } : {}) };
       },
-    } satisfies HostTool];
+    } satisfies HostTool, { asGiven: held })];
   });
   return {
     tools,
@@ -148,6 +166,10 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
       return usd === null ? "priced by usage" : usd;
     },
     schemaOf: (name) => monidSchemaOf(pin, name),
+    refusalOf: (name) => {
+      const until = off.get(name);
+      return until !== undefined && Date.now() < until ? `${unavailableWords(name, until)}; nothing was sent.` : undefined;
+    },
   };
 }
 
@@ -185,7 +207,13 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     const client = await clientOf();
     const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: MONID_PROVIDER, reported: true }, async () => {
       const refused = await going();
-      return refused === undefined ? client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal) : uncharged({ error: refused });
+      if (refused !== undefined) return uncharged({ error: refused });
+      const answer = await client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal);
+      if (signal.aborted || estimateOf(answer) !== undefined || chargeOf(answer) !== null || !capped() ||
+          typeof answer.runId !== "string" || !answer.runId) return answer;
+      // Still inside the original step. Keep its answer (including any error) and settle once.
+      const cost = await client.receiptCost(answer.runId, signal);
+      return cost ? { ...answer, cost } : answer;
     }, (outcome) => {
       if (!("result" in outcome)) return null;
       const usd = chargeOf(outcome.result);
@@ -237,7 +265,8 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
   /** One paid step for the call `callId` of `name` on the run's ledger `ledger`: held at `held.usd`, `send` run, settled at
    *  what monid says it charged; a charge above the hold is logged (overHold) and left to the run's cap. */
   const paidCall = async (ledger: PaidBooking, callId: string | undefined, name: string, held: Held, send: () => Promise<MonidAnswer>) => {
-    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: MONID_PROVIDER, reported: true }, send, (outcome) => {
+    // A run monid gave no charge for keeps its run's id as its receipt (monidReceipt), beside its unknown figure.
+    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: MONID_PROVIDER, reported: true, awaitingCharge: monidReceipt }, send, (outcome) => {
       if (!("result" in outcome)) return null;
       if (repriced(outcome.result)) return GIVEN_BACK;
       const usd = chargeOf(outcome.result);
@@ -247,7 +276,7 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     overHold(name, chargeOf(paid.result), held.usd);
     return paid;
   };
-  return async (name, args, context) => {
+  return offPastLongWait(runId, async (name, args, context) => {
     const at = Object.hasOwn(pin, name) ? monidNameOf(name) : undefined;
     if (!at) return uncharged({ error: `${name} is not a monid endpoint this run was granted; nothing was sent.` });
     const pinned = pin[name]!;
@@ -292,8 +321,46 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
       return { error: paid.refused };
     }
     return paid.result;
+  });
+}
+
+/** The longest wait a 429 (monid's, or a provider's it passes through: monid.ts rateWaitOf) may name and leave its
+ *  endpoint on for the run: 15 minutes, as the built-in web search holds a rate limit (agentrun-web search.ts
+ *  MAX_WAIT_MS). A run has no clock of its own to measure a wait against, and a provider naming a longer one (AnyAPI's
+ *  "resend the same request in 80881 seconds") has spent a count the run will not see reset. */
+const MONID_LONGEST_WAIT_S = 15 * 60;
+
+/** `call`, with each endpoint whose 429 names a wait past MONID_LONGEST_WAIT_S off for the rest of the run (`runId` names
+ *  it in the log), until that wait ends: the call that met it says so plainly, and every later call of the endpoint,
+ *  whatever its input, is refused unsent, before it is held, so the model is not led to send it again under another
+ *  input (another of its routes) into the same limit or a hang. Each such answer names when the endpoint is on again
+ *  (`unavailable_until`), which the run's tools read (monidTools) so the gate refuses the endpoint's next call before
+ *  it asks a person about it. The run's other endpoints are untouched. It holds for the caller's life, one claim of the
+ *  run (monidCaller). */
+function offPastLongWait(runId: string | undefined, call: MonidCall): MonidCall {
+  const off = new Map<string, number>();
+  return async (name, args, context) => {
+    const until = off.get(name);
+    if (until !== undefined && Date.now() < until) return uncharged({ error: `${unavailableWords(name, until)}; nothing was sent.`, unavailable_until: isoSecond(until) });
+    const answer = await call(name, args, context);
+    const seconds = rateWaitOf(answer);
+    if (answer.error === undefined || seconds === undefined || seconds <= MONID_LONGEST_WAIT_S) return answer;
+    // Held to a year, so any wait named is a date.
+    const turned = Date.now() + Math.min(seconds, 365 * 86_400) * 1000;
+    off.set(name, turned);
+    console.error(`[runner] run ${runId ?? "(unnamed)"}: ${name}: a 429 named a wait of ${seconds} s; off for the rest of the run`);
+    return Object.assign(answer, { error: `${unavailableWords(name, turned)}; it is not sent again in this run. ${answer.error}`, unavailable_until: isoSecond(turned) });
   };
 }
+/** Why `name` is not sent until `until` (ms), in the model's words: the endpoint unavailable for the rest of the run, the
+ *  wait left (hours, else minutes, rounded) and its end. */
+const unavailableWords = (name: string, until: number) => {
+  const seconds = Math.max(0, Math.round((until - Date.now()) / 1000));
+  const left = seconds >= 3600 ? `${Math.round(seconds / 3600)} h` : `${Math.round(seconds / 60)} min`;
+  return `${name} is unavailable for the rest of this run: its provider is rate-limiting it for ${left} (until ${isoSecond(until)}), longer than a run waits; answer from what you have, or use another tool`;
+};
+/** `ms` as a UTC time to the second. */
+const isoSecond = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 
 type Endpoint = { provider: string; endpoint: string };
 /** monid's estimate for a call priced by usage, in USD; or its answer when monid gave none (refused unrun, or ran it,
@@ -324,6 +391,7 @@ export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefin
   if (!monid) return mcp;
   return {
     tools: [...(mcp?.tools ?? []), ...monid.tools],
+    ...(mcp?.recoverCuts && { recoverCuts: mcp.recoverCuts }),
     unconnected: mcp?.unconnected ?? [],
     ...(mcp?.leftOut ? { leftOut: mcp.leftOut } : {}),
     catalogOf: (tool) => mcp?.catalogOf(tool) ?? monid.catalogOf(tool),
@@ -332,6 +400,7 @@ export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefin
     effectOf: (name) => mcp?.effectOf(name),
     annotationsOf: (name) => mcp?.annotationsOf?.(name),
     priceOf: (name) => mcp?.priceOf(name) ?? monid.priceOf(name),
+    refusalOf: (name) => mcp?.refusalOf?.(name) ?? monid.refusalOf?.(name),
     fresh: async () => (await mcp?.fresh()) ?? [],
     settleOpen: async () => mcp?.settleOpen(),
     release: () => mcp?.release(),

@@ -101,7 +101,7 @@ test("a Nano Banana 2.1 or svg-layering job its input can't bound is refused, ne
   }
 });
 
-test("a Nano Banana 2.1 or svg-layering job is booked at the usage.cost fal reports, up to its hold", async () => {
+test("a Nano Banana 2.1 or svg-layering job is booked at the full usage.cost fal reports", async () => {
   const { falMeter } = await load();
   for (const [endpoint, input, result] of [
     [NB21, { prompt: "a fox" }, { images: [{ url: A }], description: "" }],
@@ -113,7 +113,7 @@ test("a Nano Banana 2.1 or svg-layering job is booked at the usage.cost fal repo
     const usage = { input_tokens: 30, output_text_tokens: 200, output_image_tokens: 1120, cost: 0.0413468 };
     assert.equal(quote.chargeOf(done({ ...result, usage })), 0.041347, `${endpoint}: fal's cost`);
     assert.equal(quote.chargeOf(done(result)), quote.holdUsd, `${endpoint}: no usage, the hold`);
-    assert.equal(quote.chargeOf(done({ ...result, usage: { ...usage, cost: quote.holdUsd + 1 } })), quote.holdUsd, `${endpoint}: never over the hold`);
+    assert.equal(quote.chargeOf(done({ ...result, usage: { ...usage, cost: 2 } })), 2, `${endpoint}: the full reported amount`);
   }
 });
 

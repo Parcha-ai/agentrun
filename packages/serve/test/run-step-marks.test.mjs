@@ -143,12 +143,13 @@ const ORDER = [
   "runner.place",
   "runner.reads",
   "runner.gateway",
+  // Begun with the claim's keys (Mode 2's Archil claim needs none of the steps after it): its one settings read ends first.
+  "claim.archil.settings",
   "claim.secrets",
   "runner.slot",
   "runner.viewer",
   "runner.tracing",
   "runner.scratch",
-  "claim.archil.settings",
   "workspace.open",
   "runner.inputs",
   "child.spawn",
@@ -266,8 +267,9 @@ test("a run on a sandbox in a process of its own: one bash call, and every step 
     assert.ok(!line.includes("fake-test-key"), `a line carries a key: ${line}`);
   }
   for (const line of steps) for (const word of [PROMPT, COMMAND, "Work.", gw.url]) assert.ok(!line.includes(word), `a step line carries ${word}: ${line}`);
-  for (const mark of marks) for (const [name, value] of Object.entries(mark.fields)) assert.match(`${name}=${value}`, /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|ordinal=\d+|caller=[a-z_]+)$/, `a step's fields are labels and counts: ${name}=${value}`);
+  for (const mark of marks) for (const [name, value] of Object.entries(mark.fields)) assert.match(`${name}=${value}`, /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|ordinal=\d+|caller=[a-z_]+|bytes=\d+|files=\d+)$/, `a step's fields are labels and counts: ${name}=${value}`);
   assert.deepEqual(marks.find((mark) => mark.step === "computer.provider_attach").fields, { ordinal: "1", caller: "setup" }, "the claim's first read of its machine, by the sandbox's set-up");
+  assert.deepEqual(marks.find((mark) => mark.step === "runner.inputs").fields, { bytes: String(Buffer.byteLength(JSON.stringify({ content: PROMPT }))), files: "0" }, "the inputs step says its input's size in bytes and how many uploads it placed");
 });
 
 const FIXTURE = [
@@ -293,6 +295,21 @@ test("a point reads 0 whatever ms its moment falls on: a step under a ms is neve
   // A step past a ms keeps each end read to the ms, so steps begun at one moment share their start.
   now.mock.mockImplementation(() => start + 5.3);
   assert.deepEqual(stepSpan(start), { ms: Math.round(origin + start + 5.3) - Math.round(origin + start), at: Math.round(origin + start + 5.3) });
+});
+
+test("a model request's leaving is a point on one clock read: it reads 0 at the request's moment, however far the clock moves after it", async (t) => {
+  const { observeTrace } = await import("../dist/runner/loop/observe.js");
+  const lines = [];
+  const observation = observeTrace(Promise.resolve(undefined), { log: (line) => lines.push(line), redact: (text) => text, mcp: () => false, run: async () => ({}) });
+  observation.bindSteps(RUN);
+  // The request is read at 100; any later read of the clock is a whole ms on, at 101.
+  const reads = [100];
+  t.mock.method(performance, "now", () => reads.shift() ?? 101);
+  assert.equal(observation.ownRequest(1), true);
+  const [mark] = stepMarksOf(lines.join("\n"));
+  assert.equal(mark.step, "loop.model.request");
+  assert.equal(mark.ms, 0, "a request's leaving is a point");
+  assert.equal(mark.end, Math.round(performance.timeOrigin + 100), "at the moment the request was read");
 });
 
 test("run-steps.mjs: each run's steps from a log, in the order they began, offsets from the create's start, as a table and as JSON", () => {

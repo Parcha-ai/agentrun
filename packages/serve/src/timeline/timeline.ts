@@ -1,7 +1,7 @@
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
-import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
+import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
-import { BESIDE_SUFFIX, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
+import { BESIDE_SUFFIX, isPersonShellRow, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
 import { moveRequestUsage, usageRead, type Clamp, type RequestCostEvent, type RequestPrice, type RequestUsageState, type Tokens, type UsageRead } from "./request-usage.js";
@@ -46,6 +46,9 @@ export type TimelineEvent = {
   /** `server` on the row of a message the server wrote into the run, `trigger` on a trigger's (origin.ts): a `phase` row,
    *  which counts, as a person's `user_message` does, as the message its turn took (`isMessageRow`). */
   origin?: "server" | "trigger";
+  /** `user_shell` on the `tool_use` and `tool_result` rows of a person's own command in the run's computer (USER_SHELL):
+   *  theirs, not the model's, and never a message the run took. */
+  source?: "user_shell";
   /** On a trigger's row (`origin: "trigger"`) alone: its trigger, from the message's origin, so a client labels the row
    *  by its source without reading its summary. `name`, the trigger's name as it is now, is serve's to add (this
    *  projector writes its id): the one the summary shows, so a client drops exactly that prefix, colons and all. */
@@ -90,6 +93,25 @@ export type TimelineEvent = {
    *  head past that), as `calls.redact` makes it, its URLs' query values elided as the preview's are; a web call's every
    *  url, its long texts cut to fit (CALL_RESULT_CHARS). */
   tool_result_text?: string | null;
+  /** On a media program's `media.run` call's `tool_use` row alone: the job it is, read from the run's journal
+   *  (store-reads/media-jobs.ts withMediaJobs). This projector writes none. */
+  media_job?: MediaJobRow;
+};
+
+/** A media program's paid job as its run's rows say it (store-reads/media-jobs.ts). `index`: its place among the program's
+ *  calls (1 for the first, whatever kind; a gap is a call that made no job). `status`: `running` while the run is live and
+ *  the job open; `completed`, its answer recorded; `refused`, no job was made (the cap's room, the gateway's refusal); `failed`,
+ *  fal refused its input; `stopped`, the run was stopped or cancelled while it was open; `unknown`, the run ended with no
+ *  record of how it went. `reason`: the host's named kind, only where a persisted entry names it. `outputs`: a completed
+ *  job's output files, counted. `meter` and `runner_metered_usd`: the runner's own accounting of its charge, never a bill. */
+export type MediaJobRow = {
+  index: number;
+  model: string;
+  status: "running" | "completed" | "refused" | "failed" | "stopped" | "unknown";
+  reason?: string;
+  outputs?: number;
+  meter: "metered" | "pending" | "unknown" | "none";
+  runner_metered_usd?: number;
 };
 
 /** A pi conversation entry as stored: `pi.assistant`, `pi.tool-result`, a host's own kind. */
@@ -140,6 +162,11 @@ export const REQUEST_COST = "agentrun.request_cost";
 /** A request the host refused before it left (the run was cancelled): pi answers it with an error entry, which is not a
  *  request and not a failure to show, so the timeline skips the error entry that answers each refusal. */
 export const REQUEST_REFUSED = "agentrun.request_refused";
+/** A model request of a pane's CLI that the session's model proxy refused before it was sent (its policy's refusal,
+ *  ModelProxyOptions.onRefused): `{ status, message, at }`, the status and words its client was answered. It reached no
+ *  provider, so nothing bills it. The CLI writes its own error for it in its transcript; the first error after this mark
+ *  that carries its words is that refusal's row: not sent, costing nothing, no request. Another error keeps its own note. */
+export const MODEL_REQUEST_UNSENT = "agentrun.model_request_unsent";
 /** The key a host sets in a tool result's `details` (which only a reader of the result sees, never the model) when the
  *  call was refused before it ran (a gate's deny, a person's): `{ [CALL_REFUSED]: true }`. Its rows read as refused, the
  *  call in plain words ("Refused: write deny.md"), never as a call that ran and failed ("Wrote deny.md failed"). */
@@ -212,6 +239,11 @@ export const COMPUTER_NOTE = "agentrun.computer_note";
  *  browser-cost.ts unheld): `words` say how many and which, and any it could not release. A row of its own, the server's,
  *  as the wrap-up's; no request, no cost (each one's time is its BROWSER_CHARGED). */
 export const BROWSERS_UNHELD = "agentrun.browsers_unheld";
+/** The run's synced folder's final sync, made before its end or park was written (serve's runner/final-sync.ts), failed or
+ *  did not finish within its deadline: `words` say writes since the last sync may be missing, `code` why (`timeout`
+ *  past its deadline, `deadline_ms`), `timed_out`. Never the provider's words. A row of its own, the server's, as the
+ *  wrap-up's; no request, no cost. */
+export const FOLDER_SYNC_FAILED = "agentrun.folder_sync_failed";
 /** A tool call with no price, run outside the run's cost and its cap (an MCP tool its owner set no price for): `tool`,
  *  `charged_by` and `call` name it. It shows as a row of its own, "not metered", and the usage row counts it
  *  (`not_metered`); it is no charge and never makes the cost unknown. */
@@ -229,6 +261,14 @@ export const REQUEST_CONTINUED = "agentrun.request_continued";
  *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. No
  *  request, no cost; one without a summary shows nothing. */
 export const HOST_PHASE = "agentrun.phase";
+/** The tool a stretch of the run's computer time is booked under (cap.ts COMPUTE_TOOL), one charge for each priced
+ *  resource: in the run's cost, and no tool call of the run's. */
+export const COMPUTE_CHARGE = "compute";
+/** A person's `!command` that ran in the run's computer (runner/codex-run-front.ts shellRow): `command` and `output` as the
+ *  model's record of it has them, already cut by the run's redactor, `exit_code` (a number; null when a signal ended it;
+ *  absent when not known), `duration_ms` and `at` (ms). A `tool_use` row and its `tool_result` row, `source` user_shell,
+ *  named as the person's: neither a message nor a turn, and no tool call of the model's. One with no command shows nothing. */
+export const USER_SHELL = "agentrun.user_shell";
 /** A secret granted to the run, or refused it, from the operator's vault (onepassword/resolve.ts SecretAudit): `name` (the
  *  slot: a header's or a variable's name), `to` (where it went: `mcp:<server>`, `exec`, `tool`), `source`, `outcome`, and a
  *  refusal's `reason`. Never the value, never the reference. One `phase` row: "Granted NAME from 1Password (to)", or
@@ -330,6 +370,10 @@ export type TimelineOptions = {
    *  withholds them whole: the call's rows read it as one with no arguments, or its output's preview, summary and a
    *  `calls` read's text read "[redacted]". Default: none withheld. */
   holds?: (text: string) => boolean;
+  /** Whether a number in a call's arguments shows a held value (a key that is all digits): where a row shows the arguments
+   *  as they are (a catalog tool's input preview, a `calls` read's `tool_input` when `calls.held` is not given), such a
+   *  number reads "[redacted]". Default: none held. */
+  held?: (value: number | bigint) => boolean;
   /** For a reader that grades the run (a template eval): each `tool_use` row carries its call's arguments whole
    *  (`tool_input`), and each `tool_result` row the head of its output to `result` characters (`tool_result_text`; a
    *  web call's every url, each of its strings redacted on its own), made safe by `redact`, a redactor that reads that
@@ -406,9 +450,11 @@ function createMeter() {
   let known = 0;
   let unknown = 0;
   // Paid tool calls whose charges are in the cost (TOOL_COST), each once however many it booked (paidCallOf), and calls
-  // with no price, run outside it (TOOL_UNMETERED).
+  // with no price, run outside it (TOOL_UNMETERED). The run's computer time (COMPUTE_CHARGE) is in the cost and is no
+  // call: counted apart, only so a run whose cost is that time alone still has its usage row.
   const paidCalls = new Set<string>();
-  // Of those, the calls with a charge whose cost is unknown: each one charge not priced, however many it booked.
+  let computeCharges = 0;
+  // Group unknown charges by call except for independently booked jobs in a batch.
   const unpricedCalls = new Set<string>();
   // The call each browser session was last charged under (BROWSER_CHARGE's `tag`): a charge of it with no call of its
   // own, a release after the run's last call, is that call's.
@@ -434,6 +480,10 @@ function createMeter() {
   let capRefusals = 0;
   // Whether the cap refused one: a run with no request but that refusal says so on its usage line.
   let refusedAny = false;
+  // Requests the session's model proxy refused unsent (MODEL_REQUEST_UNSENT), each with its status and words, still to
+  // be answered by the CLI's error that carries them; and the one the latest such error answered.
+  const proxyUnsent: { status: number | undefined; words: string }[] = [];
+  let lastProxyUnsent: { status: number | undefined; words: string } | undefined;
   // What the cap limited the latest generation request's output to, when it did (its start mark's `clamp`).
   let lastClamp: Clamp | undefined;
   // Continuations of an answer still to come (REQUEST_CONTINUED): each next pi.assistant shows and is not counted.
@@ -488,6 +538,11 @@ function createMeter() {
       if (entry.recordedCall || data?.mirrors !== undefined) return { kind: "recorded_call" };
       const error = message.stopReason === "error";
       if (error && refused > 0) return { kind: "refusal_answer", category: "unsent" };
+      if (error && proxyUnsent.length > 0) {
+        const said = str(message.errorMessage) ?? "";
+        const at = proxyUnsent.findIndex((one) => one.words !== "" && said.includes(one.words));
+        if (at >= 0) return { kind: "proxy_unsent_answer", at };
+      }
       if (continued > 0) return { kind: "continued" };
       if (error && capRefusals > 0) return { kind: "refusal_answer", category: "cap" };
       if (error) {
@@ -508,6 +563,10 @@ function createMeter() {
     }
     switch (entry.kind) {
       case REQUEST_REFUSED: return { kind: "refusal_mark", category: "unsent" };
+      case MODEL_REQUEST_UNSENT: {
+        const status = typeof data?.status === "number" && Number.isInteger(data.status) ? data.status : undefined;
+        return { kind: "proxy_unsent_mark", status, words: (str(data?.message) ?? "").trim() };
+      }
       case REQUEST_CONTINUED: return { kind: "continuation_mark" };
       case "pi.compaction": return { kind: "compaction" };
       case REQUEST_STARTED:
@@ -523,7 +582,7 @@ function createMeter() {
       }
       case REQUEST_COST: return { kind: "side_cost", usd: costFigure(data?.usd), tokens: tokensOf(data?.usage, data?.failed === true) };
       case TOOL_STARTED: return { kind: "paid_hold", call: str(data?.call) };
-      case TOOL_COST: return { kind: "paid_cost", call: str(data?.call), tag: data?.tool === BROWSER_CHARGE ? str(data.tag) : undefined, usd: costFigure(data?.usd) };
+      case TOOL_COST: return { kind: "paid_cost", call: str(data?.call), tag: data?.tool === BROWSER_CHARGE ? str(data.tag) : undefined, usd: costFigure(data?.usd), perJob: data?.tool === "fal.submit_jobs", compute: data?.tool === COMPUTE_CHARGE };
       case TOOL_UNMETERED: return { kind: "unmetered_tool" };
       case REQUEST_COST_PENDING: return { kind: "pending_price" };
       case REQUEST_COST_LATE: return { kind: "late_price", usd: costFigure(data?.usd), tokens: tokensOf(data?.usage) };
@@ -548,6 +607,14 @@ function createMeter() {
           }
         }
         break;
+      case "proxy_unsent_mark":
+        proxyUnsent.push({ status: event.status, words: event.words });
+        break;
+      case "proxy_unsent_answer":
+        // Never sent: no request, no cost; the run's usage line says $0 when it holds nothing else.
+        lastProxyUnsent = proxyUnsent.splice(event.at, 1)[0];
+        refusedAny = true;
+        return "unsent";
       case "continuation_mark":
         continued += 1;
         break;
@@ -585,8 +652,10 @@ function createMeter() {
       case "paid_cost": {
         held.delete(event.call ?? "");
         const call = paidCallOf(event.call, event.tag);
-        paidCalls.add(call);
+        if (event.compute) computeCharges += 1;
+        else paidCalls.add(call);
         if (event.usd !== undefined) known += event.usd;
+        else if (event.perJob) unknown += 1;
         else if (!unpricedCalls.has(call)) {
           unpricedCalls.add(call);
           unknown += 1;
@@ -673,7 +742,7 @@ function createMeter() {
    *  exact charges as `so_far_usd` and the holds as `unpriced` beside it; with one
    *  of no known cost, the hold is a ceiling that bounds nothing, so it joins no `so_far_usd` and counts as `unpriced`.
    *  `beside`: requests booked beside the entries (a pi run's side requests, TimelineOptions.side), joined by that rule. */
-  function usage(read: UsageRead, beside?: SideSpend, holdsUnpriced = false): { usd: number | null; requests: number; charges: number; so_far_usd?: number; unpriced?: number; not_metered?: number; upper_bound?: true } | undefined {
+  function usage(read: UsageRead, beside?: SideSpend, holdsUnpriced = false): { usd: number | null; requests: number; charges: number; compute?: number; so_far_usd?: number; unpriced?: number; not_metered?: number; upper_bound?: true } | undefined {
     // A request marked as it left with no entry for it, other than one still in flight: counted, at a cost no one knows.
     // One in flight alone makes no row yet, so the row appears where it did before requests were marked.
     // A settled run has nothing in flight: its last request with no entry, or its open compaction, was cut by the
@@ -690,7 +759,7 @@ function createMeter() {
     const cutCalls = settled ? held.size : 0;
     const unmetered = notMetered ? { not_metered: notMetered } : {};
     const sides = beside?.requests ?? 0;
-    if (!requests && !free && !atMost && !stopped && !compactions && !cut && !paidCalls.size && !cutCalls && !sides) return refusedAny || notMetered ? { usd: 0, requests: 0, charges: 0, ...unmetered } : undefined;
+    if (!requests && !free && !atMost && !stopped && !compactions && !cut && !paidCalls.size && !computeCharges && !cutCalls && !sides) return refusedAny || notMetered ? { usd: 0, requests: 0, charges: 0, ...unmetered } : undefined;
     const count = requests + Math.max(0, marked - answered) + Math.max(compactions, compacting) + sides;
     // The parts: the exact charges, the holds of cut requests (and how many), and the charges of no known cost.
     const exact = known + stoppedKnown + (price?.kind === "exact" ? price.usd : 0) + (beside?.known ?? 0);
@@ -699,11 +768,13 @@ function createMeter() {
     const unpriced = unknown + pending.length + Math.max(0, marked - open - free - atMost - stopped - answered) + Math.max(0, compacting - (settled ? 0 : sidesOpen) - compactions) + cutCalls + (beside?.unpriced ?? 0);
     const round = (usd: number) => Math.round(usd * 1e6) / 1e6;
     const charges = paidCalls.size + cutCalls;
+    // The run's computer time: in the cost, no call, and still a cost the row says (never "no model request sent").
+    const compute = computeCharges ? { compute: computeCharges } : {};
     // A reader that says no "at most" (TimelineOptions.holdsUnpriced) reads a hold as a cost no one knows.
-    if (unpriced > 0 || (holdsUnpriced && holds > 0)) return { usd: null, requests: count, charges, so_far_usd: round(exact), unpriced: unpriced + holds, ...unmetered };
+    if (unpriced > 0 || (holdsUnpriced && holds > 0)) return { usd: null, requests: count, charges, ...compute, so_far_usd: round(exact), unpriced: unpriced + holds, ...unmetered };
     // A bound says its exact part and how many holds it counts beside it, so a reader that joins this row with more
     // charges (serve's costWordsOf over usageParts) never takes the hold for spend.
-    return { usd: round(exact + bounded), requests: count, charges, ...(holds > 0 ? { so_far_usd: round(exact), unpriced: holds, upper_bound: true as const } : {}), ...unmetered };
+    return { usd: round(exact + bounded), requests: count, charges, ...compute, ...(holds > 0 ? { so_far_usd: round(exact), unpriced: holds, upper_bound: true as const } : {}), ...unmetered };
   }
 
   // A workflow's decision requests (Jev, Parallel), from its receipts: requests of their own, beside its entries'.
@@ -731,7 +802,7 @@ function createMeter() {
     return { ...tokens, requests: all, unmetered: Math.min(all, unmetered + cut), models: kept, ...(model !== undefined ? { model } : {}) };
   }
 
-  return { push, decide, usage, clamp: () => lastClamp, settled };
+  return { push, decide, usage, clamp: () => lastClamp, unsent: () => lastProxyUnsent, settled };
 }
 
 type OpenCall = { conv: number; name: string; args: Obj; round?: number; use: TimelineEvent; done: boolean };
@@ -929,11 +1000,15 @@ function createProjector(options: TimelineOptions) {
     if (row.tool_input_preview !== null) row.tool_input_preview = clean(row.tool_input_preview, caps.preview);
     if (row.tool_result_preview !== null) row.tool_result_preview = clean(row.tool_result_preview, caps.preview);
     if (row.text !== null) row.text = whole ? cut(row.text, caps.text) : clean(row.text, caps.text);
-    for (const key of ["round", "parent_tool_use_id", "session", "path", "usage", "origin"] as const) if (row[key] === undefined) delete row[key];
+    for (const key of ["round", "parent_tool_use_id", "session", "path", "usage", "origin", "source"] as const) if (row[key] === undefined) delete row[key];
     return row;
   }
 
-  const viewOf = (message: Obj): ToolResultView => ({ text: textOf(message), details: message.details, isError: message.isError === true });
+  // A workflow read's text belongs to the model. Keep it out of previews, full call views and trace spans.
+  const viewOf = (message: Obj): ToolResultView => {
+    const bytes = obj(message.details)?.workflowReadBytes;
+    return { text: typeof bytes === "number" ? `${bytes} bytes` : textOf(message), details: message.details, isError: message.isError === true };
+  };
   /** Text as the host's `redact` makes it (as given without one). */
   const redactText = (text: string): string => (options.redact && text ? options.redact(text) : text);
   /** A value (a call's arguments, a result's details) with each of its strings as the host's `redact` makes it, so a
@@ -1008,15 +1083,27 @@ function createProjector(options: TimelineOptions) {
   };
   /** The `tool_use` row of a call: its summary and preview from `args`, as its rows show them (argsOf), and a `calls`
    *  read's `tool_input` from `raw`, the arguments as the call came; `fields` is what differs between a stored call and
-   *  a nested one. Arguments argsOf withholds whole preview as "[redacted]". */
+   *  a nested one. */
   const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) =>
-    make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: withheldArgs.has(args) ? "[redacted]" : inputPreview(args, caps.preview), ...inputOf(args, raw), ...fields });
+    make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
+  /** A call's input preview from `args`, as its rows show them (argsOf): "[redacted]" for arguments argsOf withholds whole;
+   *  else the value of the first key a preview reads (inputPreview); else, for a catalog tool's call (an MCP server's,
+   *  monid's), whose arguments are its own, the arguments as compact JSON, `{}` for none, read as a `calls` read's
+   *  `tool_input` reads them (inputShown: each name through `redact`, a number `held` names as "[redacted]") to the
+   *  preview's bound, which make() cuts it at. A built-in tool's call with none of those keys has none: what a computer
+   *  act types is never shown. */
+  const previewOf = (name: string, args: Obj): string | null => {
+    if (withheldArgs.has(args)) return "[redacted]";
+    const known = inputPreview(args, caps.preview);
+    if (known !== null || !isCatalogTool(labelled(name))) return known;
+    return JSON.stringify(inputShown(args, caps.preview, (text) => text, redactText, options.held ?? options.calls?.held));
+  };
   /** A `calls` read's `tool_input` (inputShown), at most `calls.result` characters of names and values a row: the raw arguments
    *  through `calls.input`, else the arguments as the rows show them. None when the arguments themselves are withheld:
    *  argsOf reads `raw` whole through `holds`, so a value split across two of the raw strings withholds both. */
   const inputOf = (args: Obj, raw: Obj): { tool_input?: Obj } => {
     if (!options.calls || withheldArgs.has(args)) return {};
-    const { result, input, held } = options.calls;
+    const { result, input, held = options.held } = options.calls;
     const shown = obj(input ? inputShown(raw, result, input, options.redact, held) : inputShown(args, result, (text) => text, options.redact, held));
     return shown ? { tool_input: shown } : {};
   };
@@ -1054,10 +1141,11 @@ function createProjector(options: TimelineOptions) {
     const failedSummary = () => refused(view) || (view.isError && saysFailure(tool.name, { text: shown.text, details: view.details, isError: true })) ? `${named}: ${failure(shown.text)}` : `${named} failed: ${failure(shown.text)}`;
     // One the run's end closed has no outcome: interrupted, as a call cut off reads (interrupt), with no status.
     const unended = endedWithRun(view);
+    const bytes = obj(view.details)?.workflowReadBytes;
     return make("tool_result", conv, rowId, {
       summary: unended ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
       tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? scrubbedCut(shown.text, caps.preview) : null,
-      tool_result_size_bytes: utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
+      tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(options.calls ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
   };
@@ -1122,7 +1210,7 @@ function createProjector(options: TimelineOptions) {
     if (entry.kind === CAP_REFUSED) return out;
     // A paid call the run went on without, kept for the run's view: its result row is the call's own.
     if (entry.kind === PAID_CALL_REFUSED) return out;
-    if (entry.kind === CAP_WRAPUP || entry.kind === COMPUTER_NOTE || entry.kind === BROWSERS_UNHELD) {
+    if (entry.kind === CAP_WRAPUP || entry.kind === COMPUTER_NOTE || entry.kind === BROWSERS_UNHELD || entry.kind === FOLDER_SYNC_FAILED) {
       // What the run's model was told near its cap, or after its computer was replaced: the server's row (`origin:
       // "server"`, in the words of its other rows), no request, no cost, and no message any turn took (its id ends in
       // NOTE_SUFFIX, which isMessageRow passes over). A dollar cap's note (it names `capUsd`) with no cost words says
@@ -1144,6 +1232,14 @@ function createProjector(options: TimelineOptions) {
       // (computer_unavailable: ...): the row says the words, its text keeps the code.
       const words = why.replace(/^spend_cap_reached(?: \([^)]*\))?: /, "").replace(/^computer_unavailable: /, "");
       add(make("error", conv, base, { summary: firstLine(words.startsWith("Not sent:") ? words : `Not sent: ${words}`), text: why }));
+    } else if (metered === "unsent" && message) {
+      // A request the session's model proxy refused before it went out: the CLI's error for it is that refusal, said as
+      // one, never a failure a provider may still bill.
+      const refusal = meter.unsent();
+      const words = redactedWhy(refusal?.words || (str(message.errorMessage) ?? ""));
+      const head = "Not sent: the runner refused this model request before it went out, so it costs nothing";
+      const said = refusal?.status === undefined ? words : `${refusal.status}: ${words}`;
+      add(make("error", conv, base, { summary: `${head} (${cut(firstLine(said), Math.max(0, caps.summary - head.length - 3))})`, text: redactedWhy(str(message.errorMessage) ?? words) }));
     } else if (metered === "charge") {
       // A paid tool's charge: counted in the cost, and shown on a line of its own, or a browser's on its call's row.
       const data = obj(entry.data);
@@ -1279,7 +1375,9 @@ function createProjector(options: TimelineOptions) {
         const child = obj(message.details)?.conversationId;
         if (typeof child === "number") {
           for (const row of adopt(conv, child, id, args, named)) touch(row);
-          add(make("subagent_completed", conv, `${conv}:done:${id}`, { summary: `Subagent done: ${scrubUrls(firstLine(shown.text))}`, tool_use_id: id }));
+          // A call answered as its child started (`details.spawnOnly`: a spawn whose child runs beside its parent) says
+          // nothing of the child's end: no completion here.
+          if (obj(message.details)?.spawnOnly !== true) add(make("subagent_completed", conv, `${conv}:done:${id}`, { summary: `Subagent done: ${scrubUrls(firstLine(shown.text))}`, tool_use_id: id }));
         }
       }
     } else if (entry.kind === "pi.system") {
@@ -1297,6 +1395,36 @@ function createProjector(options: TimelineOptions) {
       if (typeof at === "number" && Math.abs(at) <= 8.64e15) stamp = at;
       const summary = str(obj(entry.data)?.summary);
       if (summary) add(make("phase", conv, base, { summary: firstLine(summary) }));
+    } else if (entry.kind === USER_SHELL) {
+      // A person's command and its output, as the model's record has them: redacted by the host once more before any cut,
+      // as a person's message is. Its rows are a call's pair, the person's, so a client shows it as a command that ran.
+      const data = obj(entry.data);
+      if (typeof data?.at === "number" && Math.abs(data.at) <= 8.64e15) stamp = data.at;
+      const command = redactText(str(data?.command) ?? "");
+      if (command) {
+        const output = redactText(str(data?.output) ?? "");
+        const exit = typeof data?.exit_code === "number" ? data.exit_code : data?.exit_code === null ? null : undefined;
+        const ran = `You ran \`${cut(scrubUrls(firstLine(command)), 60)}\``;
+        const callId = `user-shell:${base}`;
+        // A read with its calls (`calls`) carries the command as the model's bash call's arguments and the output as its
+        // result, the same shapes (inputOf, resultText): a share's export reads the call's context from them
+        // (share-context.ts callContexts), so a credential file's or a dump command's output is cut as one dump, as the
+        // model's own call of it is.
+        const args = { command };
+        // Its entry is written as it ended (`at`): the call row shows when it started (`duration_ms` before), its result when
+        // it ended, so a client reads how long it ran.
+        const ended = stamp;
+        const ms = typeof data?.duration_ms === "number" && Number.isFinite(data.duration_ms) && data.duration_ms >= 0 ? data.duration_ms : 0;
+        stamp = ended - ms;
+        add(make("tool_use", conv, base, { summary: ran, tool_name: "bash", tool_use_id: callId, tool_input_preview: command, source: "user_shell", ...inputOf(args, args) }));
+        stamp = ended;
+        add(make("tool_result", conv, `${base}:result`, {
+          summary: exit === 0 ? ran : `${ran}: ${exit === null ? "ended by a signal" : exit === undefined ? "its end is not known" : `exit ${exit}`}`,
+          tool_name: "bash", tool_use_id: callId, tool_status: exit === 0 ? "success" : "failed",
+          tool_result_preview: output || null, tool_result_size_bytes: utf8Bytes(output), source: "user_shell",
+          ...(options.calls ? { tool_result_text: resultText("bash", output) } : {}),
+        }));
+      }
     } else if (entry.kind === SECRET_AUDIT) {
       const data = obj(entry.data);
       if (typeof data?.at === "number" && Math.abs(data.at) <= 8.64e15) stamp = data.at;
@@ -1342,6 +1470,13 @@ function createProjector(options: TimelineOptions) {
         add(make("phase", conv, `${base}${BESIDE_SUFFIX}`, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
         add(make("user_message", conv, base, { summary: `You: ${firstLine(said)}`, text: shownMessage(said, caps.text) }));
       } else add(make("phase", conv, base, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
+      // A CLI may have recovered several times internally. Once its last
+      // fragment moves into a continuation, earlier texts are provisional.
+      const earlier = provisional.get(conv);
+      if (earlier && origin.kind === "server" && origin.reason === "output_continue") {
+        earlier.kind = "text_block";
+        touch(earlier);
+      }
       provisional.delete(conv);
     } else if (message?.role === "user" && (entry.kind === "pi.user" || !entry.kind.startsWith("pi."))) {
       const author = str(obj(entry.data)?.author);
@@ -1411,13 +1546,13 @@ function createProjector(options: TimelineOptions) {
   function usage(nothingInFlight = false): TimelineEvent | undefined {
     const counted = meter.usage(usageRead(options.settled === true, nothingInFlight), options.side, options.holdsUnpriced === true);
     if (!counted || root === undefined) return undefined;
-    const { usd, requests, charges, so_far_usd, unpriced, not_metered, upper_bound } = counted;
+    const { usd, requests, charges, compute, so_far_usd, unpriced, not_metered, upper_bound } = counted;
     const paid = toolCallWords(charges, not_metered);
     // A cost that counts a cut request at its hold is the most the run can have cost: said so.
     const spent = usd !== null ? `${upper_bound ? "at most " : ""}${dollars(usd)}` : so_far_usd !== undefined && unpriced !== undefined ? `${dollars(so_far_usd)} known, ${unpriced} not priced,` : "unknown";
     return make("usage", root, `${root}:usage`, {
       // A run whose only request its cap refused sent none, and says so; otherwise what is known so far (costsofar/1).
-      summary: requests === 0 && !charges ? "no model request sent" : usageWords(options, spent, `${requests} model request${requests === 1 ? "" : "s"}${paid}`),
+      summary: requests === 0 && !charges && !compute ? "no model request sent" : usageWords(options, spent, `${requests} model request${requests === 1 ? "" : "s"}${paid}`),
       // The contract's TimelineUsage and its costsofar/1 fields, while the cost is unknown: no other of the meter's reaches it.
       usage: { usd, requests, ...(so_far_usd !== undefined && unpriced !== undefined ? { so_far_usd, unpriced } : {}), ...(not_metered ? { not_metered } : {}), ...(upper_bound ? { upper_bound } : {}) },
     });
@@ -1502,7 +1637,9 @@ export async function timelineOfYielding(entries: readonly EntryLike[], options:
  *  runner's loop parks on exactly the turn ends the view would call waiting, and the two can never disagree; the id is the
  *  call the park entry names. Truthy when it waits, undefined when it does not. */
 export function endedOnTurnEndingTool(entries: readonly EntryLike[]): string | undefined {
-  const last = timelineOf(entries, { settled: true }).findLast((row) => row.kind !== "usage" && row.kind !== "phase");
+  // A person's own command (isPersonShellRow) is no step of the turn's: one run after the turn ended on a person's
+  // question leaves it ended there, its question still the person's to answer.
+  const last = timelineOf(entries, { settled: true }).findLast((row) => row.kind !== "usage" && row.kind !== "phase" && !isPersonShellRow(row));
   if (last?.kind !== "tool_result" || last.tool_name === null || last.tool_status !== "success" || !endsTurn(last.tool_name)) return undefined;
   return last.tool_use_id ?? undefined;
 }

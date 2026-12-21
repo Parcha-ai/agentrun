@@ -316,9 +316,9 @@ test("on Archil, a workflow run begun in the documents folder as a folder of its
 test("on Archil, a workflow claim refused before it reaches the run's folder takes no Archil step and opens nothing", async (t) => {
   const got = await onArchil(t);
   // A model node naming a tool the runner does not bind for a node: refused at the claim, before anything starts.
-  const unbound = { ...pageThenJudge, root: { node: "agent", label: "ask", instructions: "Read it.", tools: ["read"], out: "Verdict", as: "verdict" } };
+  const unbound = { ...pageThenJudge, root: { node: "agent", label: "ask", instructions: "Read it.", tools: ["write"], out: "Verdict", as: "verdict" } };
   await made(got.server, { doc: "doc.pdf" }, {}, unbound);
-  await assert.rejects(claimed(t, got), /names read, which the runner does not bind for a model node/);
+  await assert.rejects(claimed(t, got), /names write, which the runner does not bind for a model node/);
   assert.deepEqual(got.keys, [], "no Archil disk was made for the claim");
   assert.deepEqual(got.control.requests, [], "nor was Archil's control plane asked anything");
   assert.equal(got.disk.calls.length, 0, "nor was the disk");

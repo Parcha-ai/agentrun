@@ -4,6 +4,7 @@
 // a browser only where there is one to open.
 import { statfs } from "node:fs/promises";
 import { totalmem } from "node:os";
+import { diskCheck, freeBytesAt } from "./disk-health.js";
 import { REQUEST_BUSY_MS, whenFree } from "./agents.js";
 import type { Store } from "./store/index.js";
 import { DEFAULT_HARNESS, HARNESSES } from "./harness.js";
@@ -11,7 +12,7 @@ import { builtinHarness, ownerHarness, ownerTable } from "./harness-table.js";
 
 /** The port a server listens on unless --port says otherwise (cli.ts), and the one a standalone runner's loopback reads
  *  never go to (runner/main.ts runnerLoopback); and the free disk under the data directory below which health fails,
- *  unless the server says otherwise. Both live in listen-first.ts, which the CLI loads before the rest of the server. */
+ *  unless the server says otherwise. Both are available to the CLI before it loads the rest of the server. */
 export { DEFAULT_PORT, MIN_FREE_MIB } from "./listen-first.js";
 
 const MiB = 2 ** 20;
@@ -107,8 +108,8 @@ export async function healthOf(store: Pick<Store, "agents">, data: string, minFr
   } finally {
     clearTimeout(timer);
   }
-  const free = await fsStat(data).then((fs) => fs.bavail * fs.bsize, () => undefined);
-  const disk = free === undefined ? "cannot_check" : free >= minFreeBytes ? "ok" : "below_floor";
+  const free = await freeBytesAt(data, fsStat);
+  const disk = diskCheck(free, minFreeBytes);
   if (answered !== "ok" || disk !== "ok") return { status: "failing", checks: { store: answered, disk } };
   // The runners' read within what is left of the same HEALTH_STORE_MS: one that does not answer in time is not read (ok),
   // so health never waits on a store that answered once and is now slow (a pool filled between the two reads).

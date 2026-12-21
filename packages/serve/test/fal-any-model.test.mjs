@@ -1,9 +1,5 @@
-// On the model gateway, a run's fal tool makes a job of any model fal's catalog has as one this server can price, the
-// agent's list or not: the model a search found is looked up by its id in fal's catalog (falFind: falCatalogModel and
-// offerOf), then priced as any model is there, at fal's price for its input (or the operator's price where its list names
-// one), and a job whose price can't be worked out is refused unsent. A model fal's catalog doesn't have, one it has that
-// serve can't price, or a catalog that can't be read, is refused in words, nothing sent. Direct, on the server's own fal
-// key, only the agent's models make jobs.
+// The gateway may use models found in the catalog even when a job has no price.
+// Direct, on the server's own key, only the agent's models make jobs.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -49,7 +45,7 @@ function ledger() {
 const work = () => localWorkspace(mkdtempSync(join(tmpdir(), "fal-any-")));
 function job(base, gw, { models = [], find, route, input = SIZED } = {}) {
   const book = ledger();
-  // fal's OpenAPI read offline with no default size, so an unsized job is refused rather than quoted again over the network.
+  // The offline OpenAPI names no default for an unsized job.
   const lengths = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }) };
   const deps = { base, key: () => KEY, wait: async () => {}, fetch: gw.fetch, work: work(), models, lengths, ...(find ? { find } : {}), ...(route ? { route } : {}) };
   return { book, answer: bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model: MODEL, input }, deps)) };
@@ -80,15 +76,14 @@ test("gateway: a model the catalog does not offer is refused in words, nothing s
   assert.equal(book.admits.length, 0);
 });
 
-test("gateway: a model found that can't be priced from its input is still refused unsent by the pricer", async () => {
+test("gateway: a model found that can't be priced from its input runs with an unpriced hold", async () => {
   const base = baseOf();
   const gw = net(taken(base));
   const { book, answer } = job(base, gw, { find: async () => ({ found: true }), input: { prompt: "a cat" } });
   const done = await answer;
-  assert.equal(done.ok, false);
-  assert.match(done.refused, /could not be worked out/);
-  assert.ok(!gw.calls.some((call) => call.startsWith("POST ")), "nothing submitted");
-  assert.equal(book.admits.length, 0);
+  assert.ok(done.ok);
+  assert.match(book.admits[0].basis, /could not be worked out/);
+  assert.equal(gw.calls.filter((call) => call.startsWith("POST ")).length, 1);
 });
 
 test("direct: only the agent's models make jobs, and the catalog is never asked", async () => {
@@ -116,7 +111,7 @@ test("falFind looks a model up in fal's catalog by its id: found, not found, not
   try {
     assert.deepEqual(await falFind(MODEL), { found: true });
     assert.deepEqual(await falFind("acme/missing"), { why: "fal's catalog has no such model" });
-    assert.match((await falFind(video)).why, /can't price its jobs/);
+    assert.deepEqual(await falFind(video), { found: true });
     assert.match((await falFind("acme/broken")).why, /^fal's catalog could not be read to look it up \(fal's model catalog answered 500/);
     // A lookup is kept as a catalog page is: asked again, fal is not.
     const before = gw.calls.length;

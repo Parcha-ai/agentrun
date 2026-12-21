@@ -1,10 +1,11 @@
 // A claude-agent run on a model its provider does not serve fails the way a pi run does: as its model's failure, with
 // the model and the provider's 404 as data (details: reason model_error, status 404, model). Two shapes of the 404:
-//  - the provider's words name the model: the model proxy ends the turn in its own words (the kernel's
+//  - the provider's words refuse the model: the model proxy ends the turn in its own words (the kernel's
 //    modelRefusedWords, "… does not serve <model> (HTTP 404) …"), which stay as they are, and serve reads the status
 //    from them;
-//  - they do not: the Claude CLI words the 404 as "There's an issue with the selected model (…)", with no status, and
-//    the harness puts the status its result reports (api_error_status) in the CLI's envelope, `API Error: 404 …`.
+//  - they do not (a 404 the proxy passes on as it came): the Claude CLI words any 404 as "There's an issue with the
+//    selected model (…)", with no status, and the harness puts the status its result reports (api_error_status) in the
+//    CLI's envelope, `API Error: 404 …`.
 // The gateway is a loopback one (fixtures/faux-gateway.mjs) that answers the model's every request 404 in LiteLLM's
 // words; the keys are dummies.
 import assert from "node:assert/strict";
@@ -44,8 +45,8 @@ test("a claude-agent run whose provider answers 404 naming its model fails as a 
   assert.ok(!run.error.message.includes("litellm"), JSON.stringify(run.error));
 });
 
-test("a claude-agent run whose provider answers 404 in words that do not name its model fails as a model_error with the model and the 404, in the CLI's words with the status", { timeout: 180_000, skip: noSetpriv }, async (t) => {
-  const run = await runOnGone(t, "litellm.NotFoundError: NotFoundError: Fireworks_aiException - Model not found, inaccessible, and/or not deployed");
+test("a claude-agent run whose provider answers 404 in words the model proxy passes on fails as a model_error with the model and the 404, in the CLI's words with the status", { timeout: 180_000, skip: noSetpriv }, async (t) => {
+  const run = await runOnGone(t, "litellm.NotFoundError: NotFoundError: OpenAIException - 404 page not found");
   assert.equal(run.error.code, "run_failed", JSON.stringify(run.error));
   assert.deepEqual(run.error.details, { reason: "model_error", model: `agent-model/${GONE}`, status: 404 }, JSON.stringify(run.error));
   assert.match(run.error.message, /^claude-agent: API Error: 404 There's an issue with the selected model/, JSON.stringify(run.error));

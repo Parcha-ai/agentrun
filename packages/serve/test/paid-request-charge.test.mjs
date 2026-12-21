@@ -45,3 +45,16 @@ test("paidRequest answers `held` when its settle was not written, and refuses un
   assert.deepEqual(await charged({ billed: true, cost: { usd: 0.0004, basis: "said" } }, { fails: true }), { charge: { kind: "held", usd: FEE.usd }, settled: [] });
   await assert.rejects(paidRequest(FEE, async () => assert.fail("never sent")), PaidRefused);
 });
+
+test("paidRequest holds a fee with no price here at $0 and sends it, never refused for that; it settles at the cost its send said, past the hold where the cost says so (unpricedCost's ×2), else never above it", async () => {
+  const fee = { name: "Exa's /search", by: "exa", usd: 0, basis: "no price here", unpriced: true };
+  const run = async (sent) => {
+    const ledger = ledgerOf();
+    const held = [];
+    const charge = await bookedIn({ call: "call-1", paid: ledger.paid }, () => paidRequest(fee, async (usd) => (held.push(usd), sent)));
+    return { charge, settled: ledger.settled, held };
+  };
+  assert.deepEqual(await run({ billed: true, cost: { usd: 0.007, basis: "twice its billed", pastHold: true } }), { charge: { kind: "billed", usd: 0.007, basis: "twice its billed" }, settled: [0.007], held: [0] });
+  assert.deepEqual(await run({ billed: true, cost: { usd: 0, basis: "absorbed", pastHold: true } }), { charge: { kind: "billed", usd: 0, basis: "absorbed" }, settled: [0], held: [0] });
+  assert.deepEqual(await run({ billed: true, cost: { usd: 0.007, basis: "said" } }), { charge: { kind: "billed", usd: 0, basis: "said" }, settled: [0], held: [0] }, "no pastHold: never above its hold");
+});

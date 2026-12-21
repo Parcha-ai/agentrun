@@ -683,7 +683,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			json = undefined;
 		}
 		if (status >= 200 && status < 300) return ok({ status, json });
-		const answer = (typeof json === "object" && json !== null ? json : {}) as { error?: string; code?: string; retry_after_seconds?: number };
+		const answer = (typeof json === "object" && json !== null ? json : {}) as { error?: string; code?: string; retry_after_seconds?: number; session_limit?: number };
 		const said = this.#clean(answer.error ?? (text.slice(0, 200) || STATUS_CODES[status] || "no words"));
 		const where = `${method} ${path}`;
 		if (status === 401) return fail("denied", `${where}: the phone harness refused the API key (401): ${said}`);
@@ -692,7 +692,12 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			const retry = answer.retry_after_seconds;
 			return fail("limit", `${where}: ${said}${typeof retry === "number" && Number.isFinite(retry) && retry > 0 ? `; try again in ${retry} s` : ""} (phones_busy)`);
 		}
-		if (answer.code === "session_limit") return fail("limit", `${where}: ${said} (session_limit)`);
+		if (answer.code === "session_limit") {
+			const limit = answer.session_limit;
+			const message = `${where}: ${said} (session_limit)`;
+			if (typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0) return { ok: false, error: { code: "limit", message, sessionLimit: limit } };
+			return fail("limit", message);
+		}
 		if (status === 404) return fail("not_found", `${where}: ${said} (404)`);
 		const failed = vendorFail("phone-harness",`${where}: ${said} (${status}${answer.code ? `, ${answer.code}` : ""})`);
 		// A 5xx is no refusal: a gateway may answer it for a request the service went on to act on.

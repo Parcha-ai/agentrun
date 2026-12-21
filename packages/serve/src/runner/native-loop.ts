@@ -30,12 +30,13 @@ import { HOST_PHASE } from '../timeline/index.js';
 import { KINDS } from './journal-kinds.js';
 import { servedCheckOf } from '../learning-judge.js';
 import { servedLearning } from './learning-served.js';
-import { agentOfRun, tracedAgent, written } from '../otel/genai.js';
+import { agentOfRun, tracedOwner, written } from '../otel/genai.js';
 import type { RunTrace } from '../otel/tracer.js';
 import type { ModelUsage } from '@parcha/agentrun-kernel';
 import { claimTrace, endingTrace } from './loop-trace.js';
 import { bookedSpend, cliRunMetrics } from './metrics.js';
-import { CONTINUE_WORDS, NO_ANSWER_WORDS, stopEnd, type AlsoRow, type Claim, type LoopFactory, type StopReason } from './loop-contract.js';
+import { CONTINUE_WORDS, NO_ANSWER_WORDS, stopEnd, type AlsoRow, type Claim, type LoopFactory } from './loop-contract.js';
+import { LoopStop } from './loop/loop-stop.js';
 import { END_PATCH_MS, END_PATCH_UNKNOWN, REAL_TIMER } from './loop.js';
 import { storeSecrets } from './store-secrets.js';
 import { runnerSecrets, mustHold } from './redact.js';
@@ -76,12 +77,17 @@ async function lockProject(data:string,target:NativeBinding,runId:string):Promis
 export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFactory{
  return deps=>{
  const held=mustHold(deps.redact,'A native loop');
- let stopped:StopReason|undefined;const abort=new AbortController();let session:NativeSession|undefined;
- let settled:Promise<unknown>|undefined;
+ const stop=new LoopStop('latest');const abort=new AbortController();let session:NativeSession|undefined;
  const signal=AbortSignal.any([deps.signal,abort.signal]);
  return {
  command:async()=>({refused:'Native jobs support stop and cancel. Start a new run for another task; in-session steering and approvals are unavailable.'}),
- stop:async(reason)=>{stopped=reason;abort.abort(new Error('Native run stopped'));await session?.close();await settled?.catch(()=>{});},
+ stop:async(reason)=>{
+  stop.move({type:'stop',reason});
+  abort.abort(new Error('Native run stopped'));
+  await session?.close();
+  const {settled}=stop.snapshot;
+  await settled?.catch(()=>{});
+ },
  start(claim){
   const claimedAt=Date.now();
   // The claim's trace of its run (loop-trace.ts), ended with the claim: a chat span per turn (its CLI's requests are its
@@ -103,12 +109,12 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
    const source=await host.store.runs.get(claim.runId);if(!source)throw new Error('Native run no longer exists.');
    const agentId=source.agentId;
    // The run's trace, opened once the job holds its project and its keys are held (a claim that finds the project busy
-   // parks and comes back: it has none), or at the end it writes: its harness as analytics files it (its runtime), and
-   // the model its target asks its CLI for.
+   // parks and comes back: it has none), or at the end it writes: its agent and its launch's caller, its harness as
+   // analytics files it (its runtime), and the model its target asks its CLI for.
    const openTrace=async()=>{
     if(traceOpened)return;traceOpened=true;
     trace=await claimTrace(host,claimedAt);
-    trace?.known({runId:claim.runId,agent:tracedAgent(await agentOfRun(host.store.agents,agentId),deps.redact),harness:written(launch.native?.runtime??'native',deps.redact),...(launch.native?.model?{model:written(launch.native.model,deps.redact)}:{})});
+    trace?.known({runId:claim.runId,...tracedOwner({agent:await agentOfRun(host.store.agents,agentId),caller:launch.caller},deps.redact),harness:written(launch.native?.runtime??'native',deps.redact),...(launch.native?.model?{model:written(launch.native.model,deps.redact)}:{})});
    };
    const revision=(await host.store.agents.revision(source.revisionId))?.body as {instructions?:string;outputSchema?:unknown;maxToolCalls?:number}|undefined;
    const outputSchema=revision?.outputSchema;
@@ -168,7 +174,7 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     nativeSessionId=result.sessionId;await recordResult(result,label);partialText='';live();return result;
    };
    let also:readonly AlsoRow[]|undefined;
-   const interrupted=()=>deps.signal.aborted||stopped?.kind==='claim-lost'||stopped?.kind==='shutdown';
+   const interrupted=()=>deps.signal.aborted||stop.snapshot.reason?.kind==='claim-lost'||stop.snapshot.reason?.kind==='shutdown';
    let endPatch:Pick<RunPatch,'costUsd'|'metrics'>|undefined;
    const readEndPatch=async(model:string,runtime?:string,usage?:NativeUsage)=>{
     if(endPatch!==undefined)return endPatch;
@@ -234,7 +240,7 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     const content=inputMessage(launch.input);
     await append(KINDS.message,{role:'person',text:content,at:Date.now(),...(launch.inputOrigin?{origin:launch.inputOrigin}:{})});
     await append(`${MARK}.sending`,{phase:'task'});await deps.flush();
-    const context=[savedInstructions,learned.text,outputContract(outputSchema)].filter(Boolean).join('\n\n');
+    const context=[launch.operatorSystem,savedInstructions,learned.text,outputContract(outputSchema)].filter(Boolean).join('\n\n');
     session=broker?await openRemoteSession(broker,target,{context:context||undefined,runId:claim.runId,signal,onEvent}):await openNativeSession({target,context:context||undefined,signal,onEvent,env:nativeEnvironment()});
     const task=async(prompt:string)=>{
      const result=await send(prompt,'task');
@@ -279,8 +285,9 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     const message=redact(error instanceof Error?error.message:String(error));
     const partial=await readEndPatch(launch.native?.model??launch.native?.runtime??'native',launch.native?.runtime);
     if(interrupted())return {state:'interrupted' as const};
-    if(stopped?.kind==='command'){
+    if(stop.snapshot.reason?.kind==='command'){
      await openTrace();
+     const {reason:stopped}=stop.snapshot;
      const stoppedEnd=stopEnd(stopped.cancel);
      await append(KINDS.end,stoppedEnd,{...stoppedEnd,...partial},undefined,stopped.commandId);return {state:'stopped' as const};
     }
@@ -295,7 +302,7 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     return {state:'failed' as const,error:{code:'native_failed',message,...cause}};
    }finally{await session?.close();await unlock?.();await rm(join(host.data,'native-context',claim.runId),{recursive:true,force:true});}
   };
-  const run=endingTrace(()=>trace,work());settled=run;return run;
+  const run=endingTrace(()=>trace,work());stop.move({type:'attach',settled:run});return run;
  }
  };
  };

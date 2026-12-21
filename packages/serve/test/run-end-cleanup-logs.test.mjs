@@ -109,27 +109,34 @@ test("janitor log redaction preserves the typed outcome and raw repeat decisions
   const { info } = await endedRun(store);
   let failure = fail("unreachable", `Delete refused for ${KEY}.`);
   let attempts = 0;
-  let released;
   const provider = {
     id: "e2b",
     capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 60_000 }),
     list: async () => ok([info("late", new Date(clock.now - 1))]),
     release: async () => {
       attempts++;
-      released?.resolve();
       return failure;
     },
   };
   const deps = { store, computers: optionsFor(provider), env: {}, sealKey: undefined, now: () => clock.now };
   const said = [];
+  // A pass still holds the janitor after provider release. Wait for its last store read
+  // before advancing the clock or the next tick will correctly skip a busy janitor.
+  let copied;
+  const copy = store.importKeptLeases;
+  t.mock.method(store, "importKeptLeases", (...args) => {
+    const page = copy(...args);
+    copied?.resolve(page);
+    return page;
+  });
   t.mock.timers.enable({ apis: ["setInterval"] });
   const janitor = startJanitor({ ...deps, everyMs: 1, log: (line) => said.push(line) });
   t.after(janitor.close);
   await janitor.first;
   const tick = async () => {
-    released = Promise.withResolvers();
+    copied = Promise.withResolvers();
     t.mock.timers.tick(1);
-    await released.promise;
+    await copied.promise;
     await new Promise(setImmediate);
   };
   await tick();

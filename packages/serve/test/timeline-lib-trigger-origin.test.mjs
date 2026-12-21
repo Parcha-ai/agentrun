@@ -12,11 +12,11 @@ const WEBHOOK = { kind: "trigger", trigger_id: "trg_1", source: "webhook", owner
 const SCHEDULE = { kind: "trigger", trigger_id: "trg_2", source: "schedule", owner: true };
 
 test("a trigger origin is read only in its own shape: a string id, a known source, a boolean owner", () => {
-  for (const source of ["schedule", "webhook", "slack", "github", "composio", "email", "feed"]) for (const owner of [true, false]) {
+  for (const source of ["schedule", "webhook", "slack", "github", "composio", "email", "feed", "device"]) for (const owner of [true, false]) {
     const origin = { kind: "trigger", trigger_id: "trg_1", source, owner };
     assert.deepEqual(originOf(origin), origin, `${source}, owner ${owner}`);
   }
-  assert.deepEqual(timeline.TRIGGER_SOURCES, ["schedule", "webhook", "slack", "github", "composio", "email", "feed"]);
+  assert.deepEqual(timeline.TRIGGER_SOURCES, ["schedule", "webhook", "slack", "github", "composio", "email", "feed", "device"]);
   assert.deepEqual(originOf({ ...WEBHOOK, extra: "dropped" }), WEBHOOK, "read as its four fields");
   for (const [bad, why] of [
     [{ ...WEBHOOK, source: "fax" }, "an unknown source"],
@@ -71,6 +71,16 @@ test("isMessageRow counts a trigger's row and the server's, and never the server
     { id: "e7", kind: "phase" },
   ];
   assert.deepEqual(rows.filter(isMessageRow).map((row) => row.id), ["e1", "e2", "e3"]);
+});
+
+test("a reading from a paired device is external input, never a person's message", () => {
+  const origin = { kind: "trigger", trigger_id: "trg_3", source: "device", owner: false };
+  const entries = [user("Temperature crossed the threshold.", 0, { data: { origin } })];
+  assert.equal(messageOrigins(entries).get(entries[0])?.owner, false);
+  const [row] = timelineOf(entries);
+  assert.equal(row.origin, "trigger");
+  assert.deepEqual(row.trigger, { id: "trg_3", source: "device", owner: false });
+  assert.equal(row.summary, "Device trg_3: Temperature crossed the threshold.");
 });
 
 test("a trigger's row names its trigger as fields, {id, source, owner}, so a client labels it by source without reading its text; a server's row and a person's have none", () => {

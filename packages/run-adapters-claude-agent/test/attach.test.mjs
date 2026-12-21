@@ -1,0 +1,628 @@
+// A Claude Agent session's attach point (attach.ts): a client is sent the conversation from the journal's transcript,
+// then each message the CLI emits; its turns go through the host's door and nothing of its reaches the CLI. The fixtures
+// are the pinned CLI's own output for one turn with a host tool (stream-json, as query() runs it) and the transcript it
+// wrote, recorded against a stand-in model.
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test as nodeTest } from 'node:test';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { CLAUDE_ATTACH_HISTORY_MAX, CLAUDE_ATTACH_NOT_OFFERED, CLAUDE_ATTACH_TEXT_ONLY, ClaudeAttachHub, claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
+import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing';
+import { submissionsByUuid } from '../dist/attach.js';
+import { uuidFrom } from '../dist/ids.js';
+
+process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = '1';
+const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
+const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-attach-'));
+after(() => rmSync(ROOT, { recursive: true, force: true }));
+
+const jsonl = (name) => readFileSync(new URL(`fixtures/${name}`, import.meta.url), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+const TRANSCRIPT = jsonl('attach-transcript-cli-2.1.286.jsonl');
+const SDK = jsonl('attach-sdk-cli-2.1.286.jsonl');
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+/** A client that keeps what it is sent, and a door that keeps what it is handed. */
+function client() {
+  const frames = [];
+  return { frames, send: (frame) => frames.push(structuredClone(frame)) };
+}
+function door({ refuse } = {}) {
+  const calls = [];
+  return {
+    calls,
+    submit: async (text, id) => {
+      calls.push(['submit', text, id]);
+      if (refuse) throw refuse;
+    },
+    interrupt: async () => void calls.push(['interrupt']),
+  };
+}
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const hubOn = (source = {}) => new ClaudeAttachHub({ history: async () => ({ lines: TRANSCRIPT, submissionOf: () => undefined }), open: () => false, used: () => false, ...source });
+
+test('a client that joins is sent the turn as the SDK\'s messages, read from the transcript: no attachment, queue or cost line', async () => {
+  const hub = hubOn();
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  assert.equal(one.frames.length, 1);
+  const [{ history, open, truncated }] = one.frames;
+  assert.equal(open, false);
+  assert.equal(truncated, undefined);
+  assert.deepEqual(history.map((m) => [m.type, typeof m.message.content === 'string' ? m.message.content : m.message.content.map((b) => b.type).join(',')]), [
+    ['user', 'please run the tests'],
+    ['assistant', 'text'],
+    ['assistant', 'tool_use'],
+    ['user', 'tool_result'],
+    ['assistant', 'text'],
+  ]);
+  assert.ok(history.every((m) => typeof m.uuid === 'string' && m.parent_tool_use_id === null && typeof m.session_id === 'string'));
+  assert.equal(history[2].message.content[0].name, 'mcp__hands__bash', 'the tool keeps its real name: a client renames it for display');
+  assert.ok(history[3].tool_use_result !== undefined, 'a tool result keeps the CLI\'s own result');
+});
+
+test('each message the CLI emits goes to every client; no stream event, no system message, no cost of the CLI\'s own', async () => {
+  const hub = hubOn();
+  const [a, b] = [client(), client()];
+  hub.join(a, door());
+  hub.join(b, door());
+  await tick();
+  for (const message of SDK) hub.message(message);
+  for (const one of [a, b]) {
+    const live = one.frames.slice(1).map((f) => f.message);
+    assert.deepEqual(live.map((m) => m.type), ['assistant', 'assistant', 'user', 'assistant', 'result']);
+    const result = live.at(-1);
+    assert.equal(result.total_cost_usd, 0);
+    assert.equal(result.modelUsage, undefined);
+    assert.equal(result.subtype, 'success');
+  }
+  assert.ok(SDK.some((m) => m.type === 'stream_event') && SDK.some((m) => m.type === 'system'), 'the fixture has both');
+});
+
+test('a message that comes while the history is read is sent after it, once, and one the history holds is not sent again', async () => {
+  let release;
+  const read = new Promise((resolve) => (release = resolve));
+  const hub = hubOn({ history: () => read });
+  const one = client();
+  hub.join(one, door());
+  const held = TRANSCRIPT.find((l) => l.type === 'assistant');
+  hub.message({ type: 'assistant', uuid: held.uuid, session_id: 's', parent_tool_use_id: null, message: held.message });
+  hub.message({ type: 'assistant', uuid: 'new-one', session_id: 's', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'after' }] } });
+  assert.equal(one.frames.length, 0, 'nothing before the history');
+  release({ lines: TRANSCRIPT, submissionOf: () => undefined });
+  await tick();
+  assert.ok(one.frames[0].history);
+  assert.deepEqual(one.frames.slice(1).map((f) => f.message.uuid), ['new-one']);
+});
+
+test('a client\'s turn goes to the door under its own id (a UUID), as text; an image or a refused turn is answered in words', async () => {
+  const hub = hubOn();
+  const one = client();
+  const open = door();
+  const attached = hub.join(one, open);
+  await tick();
+  const uuid = '0d6a9a4e-1c1b-4c55-9a39-2f4b54b0a001';
+  attached.receive({ event: { type: 'user', uuid, message: { role: 'user', content: 'run the tests' } }, ack: 'a1' });
+  attached.receive({ event: { type: 'user', uuid: 'b2', message: { role: 'user', content: [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }] } }, ack: 'a2' });
+  attached.receive({ event: { type: 'user', uuid: 'c3', message: { role: 'user', content: [{ type: 'image', source: {} }] } }, ack: 'a3' });
+  await tick();
+  assert.deepEqual(open.calls.map(([, text]) => text), ['run the tests', 'one\ntwo']);
+  assert.equal(open.calls[0][2], uuid);
+  assert.match(open.calls[1][2], UUID, 'an id that is not a UUID is replaced: the message could not come back under it');
+  assert.notEqual(open.calls[1][2], 'b2');
+  assert.deepEqual(one.frames.slice(1), [{ ack: 'a1' }, { ack: 'a2' }, { ack: 'a3', error: { message: CLAUDE_ATTACH_TEXT_ONLY } }], 'a client\'s turns are answered in the order it sent them');
+
+  const refused = Object.assign(new Error('agentrun: the message check refused this message'), { envelope: { error: { code: 'message_refused' } } });
+  const shut = client();
+  const closed = door({ refuse: refused });
+  hub.join(shut, closed).receive({ event: { type: 'user', uuid: 'd4', message: { role: 'user', content: 'hi' } }, ack: 'a4' });
+  await tick();
+  assert.deepEqual(shut.frames.at(-1), { ack: 'a4', error: { message: 'agentrun: the message check refused this message', data: { error: { code: 'message_refused' } } } });
+});
+
+test('a repeated id is replaced; a frame with a bad ack, or no event, is dropped', async () => {
+  const taken = '7a1c0e52-3b9d-4c55-9a39-2f4b54b0a003';
+  const hub = hubOn({ used: (id) => id === taken });
+  const one = client();
+  const open = door();
+  const attached = hub.join(one, open);
+  await tick();
+  attached.receive({ event: { type: 'user', uuid: 'taken', message: { content: 'again' } } });
+  attached.receive({ event: { type: 'user', uuid: 'x', message: { content: 'bad ack' } }, ack: 'has space' });
+  attached.receive({ ack: 'a5' });
+  attached.receive({ event: [] });
+  await tick();
+  assert.equal(open.calls.length, 1);
+  assert.notEqual(open.calls[0][2], 'taken');
+  assert.equal(one.frames.length, 1, 'only the history');
+});
+
+test('Esc is the door\'s interrupt; every other control request is refused to its client alone, and reaches nothing', async () => {
+  const hub = hubOn();
+  const [one, other] = [client(), client()];
+  const open = door();
+  const attached = hub.join(one, open);
+  hub.join(other, door());
+  await tick();
+  attached.receive({ event: { type: 'control_request', request_id: 'r1', request: { subtype: 'interrupt' } } });
+  for (const [id, subtype] of [['r2', 'set_model'], ['r3', 'list_models'], ['r4', 'file_suggestions'], ['r5', 'mcp_status']]) attached.receive({ event: { type: 'control_request', request_id: id, request: { subtype, model: 'sonnet', query: 'no' } } });
+  attached.receive({ event: { type: 'control_response', response: { subtype: 'success', request_id: 'x' } } });
+  await tick();
+  assert.deepEqual(open.calls, [['interrupt']]);
+  const answers = one.frames.slice(1).map((f) => f.message.response).sort((x, y) => x.request_id.localeCompare(y.request_id));
+  assert.deepEqual(answers, [
+    { subtype: 'success', request_id: 'r1' },
+    ...['r2', 'r3', 'r4', 'r5'].map((id) => ({ subtype: 'error', request_id: id, error: CLAUDE_ATTACH_NOT_OFFERED })),
+  ]);
+  assert.equal(other.frames.length, 1, 'the other client hears none of it');
+});
+
+test('a history that cannot be read is said, never shown as an empty conversation; a long one sends its latest messages whole', async () => {
+  const broken = client();
+  hubOn({ history: async () => Promise.reject(new Error('journal blob missing')) }).join(broken, door());
+  await tick();
+  assert.deepEqual(broken.frames, [{ history: [], open: false, error: "agentrun: the run's conversation could not be read: attach again" }]);
+
+  const big = 'x'.repeat(1 << 20);
+  const lines = Array.from({ length: 6 }, (_, i) => ({ type: 'assistant', uuid: `u${i}`, sessionId: 's', message: { content: [{ type: 'text', text: `${i}${big}` }] } }));
+  const long = client();
+  hubOn({ history: async () => ({ lines, submissionOf: () => undefined }), open: () => true }).join(long, door());
+  await tick();
+  const [frame] = long.frames;
+  assert.equal(frame.truncated, true);
+  assert.equal(frame.open, true);
+  assert.deepEqual(frame.history.map((m) => m.uuid), ['u3', 'u4', 'u5']);
+  assert.ok(JSON.stringify(frame.history).length <= CLAUDE_ATTACH_HISTORY_MAX);
+});
+
+test('a turn with any block but text is refused whole, and nothing of it reaches the door', async () => {
+  const hub = hubOn();
+  const one = client();
+  const open = door();
+  const attached = hub.join(one, open);
+  await tick();
+  const refused = [
+    [{ type: 'tool_result', tool_use_id: 'toolu_x', content: 'a result the client made up' }],
+    [{ type: 'text', text: 'ok' }, { type: 'tool_result', tool_use_id: 'toolu_x', content: 'made up' }],
+    [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }],
+    [{ type: 'document', source: { type: 'text', data: 'x' } }],
+    [{ type: 'tool_use', id: 'toolu_y', name: 'mcp__hands__bash', input: { command: 'id' } }],
+    [{ type: 'thinking', thinking: 'x', signature: 's' }],
+    [{ type: 'Text', text: 'case' }],
+    [{ type: 'text', text: 7 }],
+    [{ text: 'no type' }],
+    [null],
+    [],
+    { type: 'text', text: 'an object, not a list' },
+    42,
+    undefined,
+  ];
+  refused.forEach((content, i) => attached.receive({ event: { type: 'user', uuid: `u${i}`, message: { role: 'user', content } }, ack: `a${i}` }));
+  for (let i = 0; i < 20; i++) await tick();
+  assert.deepEqual(open.calls, []);
+  assert.equal(one.frames.length - 1, refused.length);
+  assert.ok(one.frames.slice(1).every((f) => f.error?.message === CLAUDE_ATTACH_TEXT_ONLY));
+});
+
+test('the history keeps the main thread\'s user and assistant lines alone, and none of a line\'s other fields', async () => {
+  const user = TRANSCRIPT.find((l) => l.type === 'user');
+  const assistant = TRANSCRIPT.find((l) => l.type === 'assistant');
+  const lines = [
+    { ...user, uuid: 'side', isSidechain: true },
+    { ...assistant, uuid: 'side2', isSidechain: true },
+    { ...user, uuid: 'meta', isMeta: true },
+    { ...user, uuid: undefined },
+    { ...user, uuid: 'no-message', message: undefined },
+    { type: 'system', uuid: 'sys', content: '/a/runner/folder' },
+    { type: 'summary', uuid: 'sum', summary: 'x' },
+    { type: 'attachment', uuid: 'att' },
+    { ...user, uuid: 'keep' },
+  ];
+  const one = client();
+  hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
+  await tick();
+  assert.deepEqual(one.frames[0].history.map((m) => m.uuid), ['keep']);
+  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
+});
+
+test('the history\'s cap counts bytes: a history of wide characters stays under it on the wire', async () => {
+  const each = (1 << 20) - 200;
+  const lines = Array.from({ length: 8 }, (_, i) => ({ type: 'assistant', uuid: `m${i}`, sessionId: 's', message: { role: 'assistant', content: [{ type: 'text', text: '漢'.repeat(each / 3) }] } }));
+  const one = client();
+  hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
+  await tick();
+  const [frame] = one.frames;
+  assert.equal(frame.truncated, true);
+  assert.ok(frame.history.length > 0 && frame.history.length < 8);
+  assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= CLAUDE_ATTACH_HISTORY_MAX + 100, `${Buffer.byteLength(JSON.stringify(frame))} bytes`);
+});
+
+test('a client\'s turn under an id already sent, or already in the session, goes under a new one', async () => {
+  const ids = { live: '11111111-1111-4111-8111-111111111111', journal: '22222222-2222-4222-8222-222222222222', fresh: '33333333-3333-4333-8333-333333333333' };
+  const hub = hubOn({ used: (id) => id === ids.journal });
+  const one = client();
+  const open = door();
+  const attached = hub.join(one, open);
+  await tick();
+  hub.message({ type: 'assistant', uuid: ids.live, session_id: 's', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'hi' }] } });
+  for (const [name, uuid] of Object.entries(ids)) attached.receive({ event: { type: 'user', uuid, message: { content: name } } });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(open.calls.map(([, text, id]) => [text, id === ids[text]]), [['live', false], ['journal', false], ['fresh', true]]);
+});
+
+test('two clients\' turns under one id at once: the second goes under a new one', async () => {
+  const hub = hubOn();
+  let release;
+  const slow = new Promise((resolve) => (release = resolve));
+  const calls = [];
+  const shared = { submit: async (text, id) => { calls.push([text, id]); await slow; }, interrupt: async () => {} };
+  const a = hub.join(client(), shared);
+  const b = hub.join(client(), shared);
+  await tick();
+  const uuid = '44444444-4444-4444-8444-444444444444';
+  a.receive({ event: { type: 'user', uuid, message: { content: 'a' } } });
+  b.receive({ event: { type: 'user', uuid, message: { content: 'b' } } });
+  for (let i = 0; i < 5; i++) await tick();
+  release();
+  assert.deepEqual(calls.map(([text]) => text), ['a', 'b']);
+  assert.equal(calls[0][1], uuid);
+  assert.notEqual(calls[1][1], uuid, 'the id is taken as the first turn goes to the door, before it answers');
+});
+
+test('a message sent live before a client joins, not yet in the journal, reaches it after the history, once', async () => {
+  const hub = hubOn({ history: async () => ({ lines: TRANSCRIPT.filter((l) => l.type !== 'assistant' || l.uuid !== last.uuid), submissionOf: () => undefined }) });
+  const last = TRANSCRIPT.findLast((l) => l.type === 'assistant');
+  const first = TRANSCRIPT.find((l) => l.type === 'assistant');
+  hub.message({ type: 'assistant', uuid: first.uuid, session_id: 's', parent_tool_use_id: null, message: first.message });
+  hub.message({ type: 'assistant', uuid: last.uuid, session_id: 's', parent_tool_use_id: null, message: last.message });
+  hub.message({ type: 'result', subtype: 'success', uuid: 'r1', session_id: 's', total_cost_usd: 1 });
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  assert.ok(one.frames[0].history.some((m) => m.uuid === first.uuid));
+  assert.ok(!one.frames[0].history.some((m) => m.uuid === last.uuid));
+  assert.deepEqual(one.frames.slice(1).map((f) => f.message.uuid), [last.uuid], 'the one the journal lacks, after the history; no past result');
+});
+
+test('a client\'s answers wait for its history: an ack never comes first', async () => {
+  let read;
+  const reading = new Promise((resolve) => (read = resolve));
+  const hub = hubOn({ history: async () => { await reading; return { lines: [], submissionOf: () => undefined }; } });
+  const one = client();
+  const attached = hub.join(one, door());
+  attached.receive({ event: { type: 'user', uuid: '55555555-5555-4555-8555-555555555555', message: { content: 'early' } }, ack: 'e1' });
+  attached.receive({ event: { type: 'control_request', request_id: 'q1', request: { subtype: 'interrupt' } }, ack: 'e2' });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(one.frames, [], 'nothing before the history');
+  read();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.ok('history' in one.frames[0]);
+  assert.deepEqual(one.frames.slice(1).map((f) => f.ack ?? f.message?.type).sort(), ['control_response', 'e1', 'e2']);
+});
+
+test('a message taken mid-turn is in the history as the user message it was, under its id', async () => {
+  const submission = '66666666-6666-4666-8666-666666666666';
+  const cli = '77777777-7777-4777-8777-777777777777';
+  const lines = [
+    { type: 'attachment', uuid: 'a1', sessionId: 's', attachment: { type: 'queued_command', prompt: 'also check the docs', source_uuid: cli } },
+    { type: 'attachment', uuid: 'a2', sessionId: 's', attachment: { type: 'queued_command', prompt: 'a forwarded note', source_uuid: 'x', isMeta: true } },
+    { type: 'attachment', uuid: 'a3', sessionId: 's', attachment: { type: 'queued_command', prompt: 'a sub-agent\'s', source_uuid: 'y' }, isSidechain: true },
+  ];
+  const one = client();
+  hubOn({ history: async () => ({ lines, submissionOf: (uuid) => (uuid === cli ? submission : undefined) }) }).join(one, door());
+  await tick();
+  assert.deepEqual(one.frames[0].history, [{ type: 'user', message: { role: 'user', content: 'also check the docs' }, uuid: submission, session_id: 's', parent_tool_use_id: null }]);
+});
+
+test('a prompt a recovery message carried is under its submission\'s id in the history and live alike: sent once', async () => {
+  const submission = '55555555-5555-4555-8555-555555555555';
+  const ids = submissionsByUuid([submission, 'host-id']);
+  assert.deepEqual([ids.get(uuidFrom(submission)), ids.get(uuidFrom(`note:${submission}`)), ids.get(uuidFrom('note:host-id'))], [submission, submission, 'host-id']);
+  // An id that is another's `note:` form keeps its own line, in either order.
+  for (const order of [[`note:${submission}`, submission], [submission, `note:${submission}`]]) assert.equal(submissionsByUuid(order).get(uuidFrom(`note:${submission}`)), `note:${submission}`);
+  const note = uuidFrom(`note:${submission}`);
+  const line = { type: 'user', uuid: note, sessionId: 's', message: { role: 'user', content: 'The run was moved; go on.\n\nfix the build' } };
+  const hub = hubOn({ history: async () => ({ lines: [line], submissionOf: (uuid) => ids.get(uuid) }) });
+  // Sent live as the harness sends it (under its first submission), before the client joins, the journal already holding it.
+  hub.message({ type: 'user', message: line.message, parent_tool_use_id: null, uuid: note, session_id: 's' }, submission);
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  assert.deepEqual(one.frames[0].history.map((m) => m.uuid), [submission]);
+  assert.equal(one.frames.length, 1, 'not sent again after the history');
+});
+
+test('a sub-agent\'s message is not sent live, as the history leaves it out', async () => {
+  const hub = hubOn();
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  hub.message({ type: 'assistant', uuid: 'sub', parent_tool_use_id: 'toolu_task', session_id: 's', message: { content: [{ type: 'text', text: 'sub' }] } });
+  hub.message({ type: 'assistant', uuid: 'main', parent_tool_use_id: null, session_id: 's', message: { content: [{ type: 'text', text: 'main' }] } });
+  assert.deepEqual(one.frames.slice(1).map((f) => f.message.uuid), ['main']);
+});
+
+test('a stop goes at once, even while the door holds a turn back until the running one ends; the held turn is stopped once taken', async () => {
+  const hub = hubOn();
+  let endTurn;
+  const running = new Promise((resolve) => (endTurn = resolve));
+  const calls = [];
+  // A door that takes a turn only once the running turn ends (as a session's send does), and whose stop ends it.
+  const attached = hub.join(client(), {
+    submit: async (text) => {
+      calls.push(`submit ${text}`);
+      await running;
+      calls.push('taken');
+    },
+    interrupt: async () => {
+      calls.push('interrupt');
+      endTurn();
+    },
+  });
+  await tick();
+  attached.receive({ event: { type: 'user', uuid: '99999999-9999-4999-8999-999999999999', message: { content: 'go' } } });
+  await tick();
+  attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
+  for (let i = 0; i < 10; i++) await tick();
+  assert.deepEqual(calls, ['submit go', 'interrupt', 'taken', 'interrupt'], 'the stop reached the door while the turn was held back, then again once it was taken');
+});
+
+test('a stop sent while the door holds a turn back is not sent again when the door refuses that turn: the turn running then may be another client\'s', async () => {
+  const hub = hubOn();
+  let refuse;
+  const refused = new Promise((resolve) => (refuse = resolve));
+  const calls = [];
+  const alice = hub.join(client(), {
+    submit: async (text) => {
+      calls.push(`alice submit ${text}`);
+      await refused;
+      throw new Error('agentrun: the run is winding down a stop: send it again');
+    },
+    interrupt: async () => void calls.push('alice interrupt'),
+  });
+  const bob = hub.join(client(), {
+    submit: async (text) => void calls.push(`bob submit ${text}`),
+    interrupt: async () => void calls.push('bob interrupt'),
+  });
+  await tick();
+  alice.receive({ event: { type: 'user', uuid: '66666666-6666-4666-8666-666666666666', message: { content: 'go' } } });
+  await tick();
+  alice.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
+  await tick();
+  bob.receive({ event: { type: 'user', uuid: '55555555-5555-4555-8555-555555555555', message: { content: 'mine' } } });
+  await tick();
+  refuse();
+  for (let i = 0; i < 10; i++) await tick();
+  assert.deepEqual(calls, ['alice submit go', 'alice interrupt', 'bob submit mine'], 'one stop, at once: none after the refusal, so Bob\'s turn runs on');
+});
+
+test('a stop sent while the door holds a turn back still goes again when the door fails the turn unsure: it may have reached the run', async () => {
+  const hub = hubOn();
+  let fail;
+  const failed = new Promise((resolve) => (fail = resolve));
+  const calls = [];
+  const attached = hub.join(client(), {
+    submit: async (text) => {
+      calls.push(`submit ${text}`);
+      await failed;
+      throw Object.assign(new Error('agentrun: the server failed on the message, which may still have reached the run'), { mayHaveReached: true });
+    },
+    interrupt: async () => void calls.push('interrupt'),
+  });
+  await tick();
+  attached.receive({ event: { type: 'user', uuid: '44444444-4444-4444-8444-444444444444', message: { content: 'go' } } });
+  await tick();
+  attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
+  await tick();
+  fail();
+  for (let i = 0; i < 10; i++) await tick();
+  assert.deepEqual(calls, ['submit go', 'interrupt', 'interrupt'], 'stopped at once, then again: the turn may be running');
+});
+
+test('a stop with a bad ack is dropped whole: it stops nothing, not even the turn held back before it', async () => {
+  const hub = hubOn();
+  let take;
+  const held = new Promise((resolve) => (take = resolve));
+  const calls = [];
+  const attached = hub.join(client(), {
+    submit: async (text) => (calls.push(`submit ${text}`), await held),
+    interrupt: async () => void calls.push('interrupt'),
+  });
+  await tick();
+  attached.receive({ event: { type: 'user', uuid: '77777777-7777-4777-8777-777777777778', message: { content: 'go' } } });
+  attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } }, ack: 'not an id!' });
+  take();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(calls, ['submit go']);
+});
+
+test('a turn sent right after a stop waits for the stop to end before it reaches the door', async () => {
+  const hub = hubOn();
+  let stopped;
+  const stopping = new Promise((resolve) => (stopped = resolve));
+  const calls = [];
+  const attached = hub.join(client(), {
+    submit: async (text) => void calls.push(`submit ${text}`),
+    interrupt: async () => {
+      calls.push('interrupt');
+      await stopping;
+      calls.push('stopped');
+    },
+  });
+  await tick();
+  attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
+  attached.receive({ event: { type: 'user', uuid: '88888888-8888-4888-8888-888888888888', message: { content: 'next' } } });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(calls, ['interrupt'], 'held while the stop winds down');
+  stopped();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(calls, ['interrupt', 'stopped', 'submit next']);
+});
+
+test('a turn that ended with no result sent gets one for its clients; a turn that sent one, or none at all, gets nothing more', async () => {
+  const hub = hubOn();
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  hub.turnEnded();
+  assert.equal(one.frames.length, 1, 'no turn yet');
+  hub.message({ type: 'assistant', uuid: 'a', session_id: 's', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'working' }] } });
+  hub.turnEnded();
+  const result = one.frames.at(-1).message;
+  assert.deepEqual([result.type, result.subtype, result.is_error, result.total_cost_usd, result.session_id, result.errors], ['result', 'error_during_execution', true, 0, 's', []]);
+  hub.turnEnded();
+  hub.message({ type: 'result', subtype: 'success', uuid: 'r', session_id: 's' });
+  hub.turnEnded();
+  assert.deepEqual(one.frames.slice(1).map((f) => f.message.type), ['assistant', 'result', 'result']);
+  // A turn that started and failed before its first message (its login refused, say) ends for clients too.
+  hub.turnStarted();
+  hub.turnEnded();
+  hub.turnEnded();
+  assert.deepEqual(one.frames.slice(1).map((f) => f.message.subtype ?? f.message.type), ['assistant', 'error_during_execution', 'success', 'error_during_execution']);
+});
+
+test('a client joining as the next turn starts, before its first message, reads it as running', async () => {
+  const hub = hubOn({ open: () => true });
+  hub.message({ type: 'result', subtype: 'success', uuid: 'r', session_id: 's' });
+  const before = client();
+  hub.join(before, door());
+  await tick();
+  assert.equal(before.frames[0].open, false, 'the last turn sent its result');
+  hub.turnStarted();
+  const after = client();
+  hub.join(after, door());
+  await tick();
+  assert.equal(after.frames[0].open, true);
+});
+
+test('a refusal reaches the client whole, for the host to redact; a frame that is not an object is dropped', async () => {
+  const words = `agentrun: ${'a long refusal '.repeat(40)}`;
+  const one = client();
+  const attached = hubOn().join(one, door({ refuse: new Error(words) }));
+  await tick();
+  for (const bad of [null, [], 'text', 7]) attached.receive(bad);
+  attached.receive({ event: { type: 'user', uuid: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', message: { content: 'hi' } }, ack: 'w1' });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(one.frames.slice(1), [{ ack: 'w1', error: { message: words } }]);
+});
+
+test('a closed client is sent nothing more, and its late answers go nowhere', async () => {
+  const hub = hubOn();
+  const one = client();
+  const attached = hub.join(one, door());
+  attached.close();
+  await tick();
+  hub.message({ type: 'assistant', uuid: 'later', message: { content: [] } });
+  attached.receive({ event: { type: 'user', uuid: 'z', message: { content: 'hi' } }, ack: 'a9' });
+  await tick();
+  assert.deepEqual(one.frames, []);
+  assert.equal(hub.size, 0);
+});
+
+// The session: a client's turn is the host's message, sent to the session under the client's id; the turn's messages
+// reach every client, and a client that joins later reads the turn from the journal, its user message under that id.
+test('a session made with attach: the client\'s turn runs under its id, and a later client reads it from the journal', async (t) => {
+  const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
+  t.after(() => provider.close());
+  const adapter = claudeAgentAdapter({
+    model: 'claude-test',
+    provider: { origin: provider.url, credential: () => 'provider-secret' },
+    price: () => 0,
+    sessionsDir: mkdtempSync(join(ROOT, 's-')),
+    standIn: { command: process.execPath },
+    attach: true,
+    sdk: fakeSdk({ remoteModel: true, mirrorLagMs: 10 }),
+  });
+  const spec = { key: 'step:attach', label: 'chat', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  assert.equal(typeof session.attach, 'function');
+
+  // The host's door: a client's turn is the run's next message, sent to the session under the client's id.
+  const host = { submit: (text, id) => session.send(text, { id }), interrupt: () => session.interrupt() };
+  const first = client();
+  const attached = session.attach(first, host);
+  await tick();
+  assert.deepEqual(first.frames, [{ history: [], open: false }]);
+
+  const uuid = '5e0bc1f2-8d0a-4c55-9a39-2f4b54b0a002';
+  attached.receive({ event: { type: 'user', uuid, message: { role: 'user', content: 'hello' } }, ack: 'k1' });
+  for (let i = 0; i < 100 && !first.frames.some((f) => f.ack); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal((await session.turnEnd()).status, 'completed');
+  const live = first.frames.slice(1);
+  assert.deepEqual(live[0], { ack: 'k1' });
+  const shown = live.slice(1).map((f) => f.message);
+  assert.deepEqual(shown[0], { type: 'user', message: { role: 'user', content: 'hello' }, parent_tool_use_id: null, uuid, session_id: shown[0].session_id }, 'the turn\'s user message, under the client\'s id');
+  assert.ok(shown.some((m) => m.type === 'assistant'));
+  assert.equal(shown.at(-1).type, 'result');
+  assert.ok(shown.every((m) => m.type !== 'system' && m.type !== 'stream_event'));
+
+  const later = client();
+  session.attach(later, host);
+  for (let i = 0; i < 50 && !later.frames.length; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  const [{ history }] = later.frames;
+  assert.deepEqual(history.map((m) => m.type), ['user', 'assistant']);
+  assert.equal(history[0].uuid, uuid, 'read from the journal under the same id');
+});
+
+test('a turn a client stops mid-call ends for it in a result, as the CLI ends one', async (t) => {
+  const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
+  t.after(() => provider.close());
+  let started;
+  let finish;
+  const calling = new Promise((resolve) => (started = resolve));
+  const tool = { name: 'wait', description: 'Waits.', inputSchema: { type: 'object' }, async call() { started(); return new Promise((resolve) => (finish = resolve)); } };
+  const adapter = claudeAgentAdapter({
+    model: 'claude-test',
+    provider: { origin: provider.url, credential: () => 'provider-secret' },
+    price: () => 0,
+    sessionsDir: mkdtempSync(join(ROOT, 's-')),
+    standIn: { command: process.execPath },
+    attach: true,
+    sdk: fakeSdk({ script: ['call wait {}'], endOnAbort: true }),
+  });
+  const spec = { key: 'step:stop', label: 'chat', system: [], tools: [tool], context: 'fresh' };
+  const store = memorySessionStore();
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(async () => {
+    finish?.({ text: 'done' });
+    await session.close();
+  });
+  const host = { submit: (text, id) => session.send(text, { id }), interrupt: () => session.interrupt() };
+  const one = client();
+  const attached = session.attach(one, host);
+  await tick();
+  attached.receive({ event: { type: 'user', uuid: '88888888-8888-4888-8888-888888888888', message: { content: 'wait' } } });
+  await calling;
+  attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
+  for (let i = 0; i < 200 && !one.frames.some((f) => f.message?.type === 'result'); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  const result = one.frames.find((f) => f.message?.type === 'result')?.message;
+  assert.equal(result?.subtype, 'error_during_execution');
+  assert.equal(result.is_error, true);
+  assert.equal(result.total_cost_usd, 0);
+  assert.deepEqual(result.errors, [], 'no host error text reaches the client');
+
+  const later = client();
+  session.attach(later, host);
+  for (let i = 0; i < 50 && !later.frames.length; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(later.frames[0].open, false, 'a turn the stop left open is not running');
+});
+
+test('a session made without attach offers none, and keeps its own ids', async (t) => {
+  const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
+  t.after(() => provider.close());
+  const adapter = claudeAgentAdapter({ model: 'claude-test', provider: { origin: provider.url, credential: () => 'k' }, price: () => 0, sessionsDir: mkdtempSync(join(ROOT, 's-')), standIn: { command: process.execPath }, sdk: fakeSdk({ remoteModel: true }) });
+  const spec = { key: 'step:plain', label: 'chat', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  assert.equal(session.attach, undefined);
+  await session.send('hi', { id: 'client-id' });
+  await session.turnEnd();
+  const { foldSession } = await import('@parcha/agentrun-kernel/kernel');
+  assert.notEqual(foldSession(spec.key, await store.read(spec.key)).submissions[0].id, 'client-id');
+});

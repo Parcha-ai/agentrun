@@ -12,7 +12,7 @@ import { closeSync, constants, fstatSync, openSync, readdirSync, readSync } from
 import { parentPort, workerData } from "node:worker_threads";
 import { openBeneathSync } from "./beneath.js";
 import { foldedBelow } from "./folded.js";
-import { globRegex } from "./glob.js";
+import { globMatcher } from "./glob.js";
 
 /** A file grep searches from its bytes: `path` is its match path, and what a glob is tested against. */
 export type GrepText = { readonly path: string; readonly bytes: Uint8Array };
@@ -48,14 +48,14 @@ const sorted = (names: string[]): string[] => names.sort((a, b) => (a < b ? -1 :
 
 function run(job: GrepJob, post: (message: unknown) => void): void {
   const regex = new RegExp(job.pattern);
-  const glob = job.glob === undefined ? undefined : { regex: globRegex(job.glob), whole: job.glob.includes("/") };
+  const glob = job.glob === undefined ? undefined : { test: globMatcher(job.glob), whole: job.glob.includes("/") };
   let found = 0;
   const STOP = Symbol("stop");
 
   /** Whether `rel` is in the folder the job skips. */
   const skipped = (rel: string): boolean => job.skip !== undefined && foldedBelow(rel.split("/"), job.skip) !== undefined;
   /** Whether a file of `size` bytes at `rel`, named `name`, is searched: within the size, and the glob's. */
-  const searched = (size: number, rel: string, name: string): boolean => size <= job.fileMax && !(glob && !glob.regex.test(glob.whole ? rel : name));
+  const searched = (size: number, rel: string, name: string): boolean => size <= job.fileMax && !(glob && !glob.test(glob.whole ? rel : name));
   const searchFile = (fd: number, size: number, rel: string, name: string): void => {
     if (!searched(size, rel, name)) return;
     const content = Buffer.alloc(size);

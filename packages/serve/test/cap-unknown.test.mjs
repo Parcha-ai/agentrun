@@ -13,12 +13,14 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { bookedCapSpend } from "../dist/runner/metrics.js";
 import { runEntries } from "../dist/store-reads/journal.js";
-import { agent, follow, serve } from "./support.mjs";
+import { NO_WEB, agent, follow, serve } from "./support.mjs";
 import { until } from "./runner-support.mjs";
 
 
 /** `entries`, in order, as the one store's journal hands them to the cap's reading (store-reads/cap.ts spentOverStore runs
  *  cap.ts spentFrom over a run's records): each a stored record, with its conversation. */
+// What every budget note ends with (kernel BUDGET_NOT_A_REASON), spelled out.
+const BUDGET_TAIL = "Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add.";
 const rowsOf = (entries) => entries.map((entry) => JSON.parse(JSON.stringify({ conversationId: 1, ...entry })));
 /** /usage's meters for a run whose journal holds `entries` (store-reads/cap.ts metersOverStore runs cap.ts meterFiguresFrom
  *  over a run's records), without the known-dollars figures beside them. */
@@ -386,7 +388,7 @@ test("QA 7.4: a pi run under a $1 cap, stopped while its clamped request is out,
   const run = await finished(api, runId);
   // Told what is left with its request (the faux model quotes the last message, the cap's note appended to it): $1 less
   // the stop's $0.1024, about $0.90, never the cap spent on a hold.
-  const told = "<system-reminder>AgentRun server note: This run's budget is about $0.90, enough for little work: answer as soon as you can.</system-reminder>";
+  const told = `<system-reminder>AgentRun server note: This run's budget is about $0.90, enough for little work: answer as soon as you can. ${BUDGET_TAIL}</system-reminder>`;
   assert.deepEqual([run.status, run.error?.code ?? null, run.result?.final_answer], ["completed", null, `On go on${told}: done.`], `the follow-up runs: ${JSON.stringify(run.error)}`);
   const stops = await stopsOf(store, runId);
   assert.equal(stops.length, 1, `one stopped request: ${JSON.stringify(stops)}`);
@@ -399,7 +401,7 @@ test("QA 7.4: a pi run under a $1 cap, stopped while its clamped request is out,
 test("a capped pi run refused for room with no stop pauses at its cap: its cost stays the known total it spent, and the refused request counts as no request", async (t) => {
   const { api, store } = await serve(t, { faux: new URL("./fixtures/faux-input-priced.mjs", import.meta.url).pathname });
   // A probe: one paid request (asking the person), to learn what one costs.
-  assert.equal((await api("POST", "/agents", agent("probe", { tools: ["ask_person"] }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("probe", { tools: ["ask_person"], tool_settings: NO_WEB }))).status, 201);
   const probe = (await api("POST", "/agents/probe/runs", { input: { content: "Pick a region." } })).body.run_id;
   await follow(api, probe, ["input_required"]);
   const first = (await view(api, probe)).cost.usd;
@@ -409,7 +411,7 @@ test("a capped pi run refused for room with no stop pauses at its cap: its cost 
   // line is near $1.05; under it the run is told to finish), so the ask goes with no note. The answer is a long message,
   // input priced: its least, its 20,000 bytes read as tokens (about $2), is more than what the cap leaves after the ask,
   // so it cannot be bought.
-  assert.equal((await api("POST", "/agents", agent("plain", { tools: ["ask_person"] }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("plain", { tools: ["ask_person"], tool_settings: NO_WEB }))).status, 201);
   const runId = (await api("POST", "/agents/plain/runs", { input: { content: "Pick a region." }, max_cost_usd: 1.2 })).body.run_id;
   await follow(api, runId, ["input_required"]);
   assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "eu ".repeat(6_666) })).body.mode, "answer");

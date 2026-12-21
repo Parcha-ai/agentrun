@@ -230,6 +230,27 @@ test('contributor guidance at the root is archived and receipted; unlisted root 
   assert.ok(!receipt.files.some(file => file.path === 'UNLISTED.md'));
 });
 
+test('the four Board guests ship as scanned WebAssembly text, with no binary or other guest admitted', async t => {
+  const f = await fixture(t);
+  const guests = ['clap', 'dance', 'mail', 'mic'].map(name => 'examples/board/' + name + '.wat');
+  for (const path of guests) await f.write(path, '(module)\n');
+  await f.run();
+  const receipt = JSON.parse(await readFile(join(f.root, '.release/source-export-receipt.json'), 'utf8'));
+  const listing = await f.listing();
+  for (const path of guests) {
+    assert.ok(listing.includes('agentrun-dsl-source/' + path + '\n'), path);
+    assert.equal(receipt.files.find(file => file.path === path)?.kind, 'text', path);
+  }
+  await f.write(guests[0], '\0asm');
+  await assert.rejects(f.run(), /NUL byte in expected text file: examples\/board\/clap\.wat/);
+  await f.write(guests[0], '(module)\n');
+  await f.write('examples/board/unknown.wat', '(module)\n');
+  await assert.rejects(f.run(), /Unreviewed source-export file type: examples\/board\/unknown\.wat/);
+  await rm(join(f.root, 'examples/board/unknown.wat'));
+  await f.write('examples/board/dance.wasm', '\0asm');
+  await assert.rejects(f.run(), /Unreviewed source-export file type: examples\/board\/dance\.wasm/);
+});
+
 test('formal model sources are archived and scanned as text; an unreviewed file type still stops the export', async t => {
   const f = await fixture(t);
   const models = ['spec/model/Model.tla', 'spec/model/Model.cfg'];
@@ -344,9 +365,9 @@ test('the code owners file is archived and scanned as text; another extensionles
   await assert.rejects(f.run(), /Unreviewed source-export file type: \.github\/OWNERS/);
 });
 
-test('the computer image recipe (the root helper, its Dockerfile and its two build scripts) is archived and scanned as text; another file there still stops the export', async t => {
+test('the computer image recipe (the root helper, the 1Password CLI shim, its Dockerfile and its two build scripts) is archived and scanned as text; another file there still stops the export', async t => {
   const f = await fixture(t);
-  const box = ['packages/computer/box/agentrun-archil', 'packages/computer/box/Dockerfile', 'packages/computer/box/build-daytona.py', 'packages/computer/box/build-modal.py'];
+  const box = ['packages/computer/box/agentrun-archil', 'packages/computer/box/Dockerfile', 'packages/computer/box/build-daytona.py', 'packages/computer/box/build-modal.py', 'packages/computer/box/op'];
   for (const path of box) await f.write(path, '# fixture\n');
   await f.run();
   const receipt = JSON.parse(await readFile(join(f.root, '.release/source-export-receipt.json'), 'utf8'));

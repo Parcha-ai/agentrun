@@ -11,7 +11,7 @@ import { guard, webFetch } from "./support.mjs";
 
 const URL_ = "http://public.example/big";
 /** The line after a part's JSON, as the model reads it after the page. */
-const where = (page) => webFetchText(page).slice(JSON.stringify(page).length + 1) || undefined;
+const where = (page) => webFetchText(page).split("\n").slice(1).join("\n") || undefined;
 /** What the part no part follows says of a page cut before it was read: where it was cut, readPage's own bound. */
 const CUT = "The page was cut at 1,000,000 characters of HTML before reading; the rest wasn't read.";
 /** serve's guard, its readPage given no deadline: these pages are read to test the cut, and a loaded runner that ran the

@@ -84,8 +84,8 @@ export const browserWatch = (view: Pick<LiveViewHost, "watch">, tag: string): Re
 /** A run's browser sessions' recordings, each by its tag, where its claim records (ClaimBrowser.record): the answer is
  *  told session `id` under `tag` at its launch or its reopening, which starts its own (named by its computer, `id`) and
  *  ends the one before it under that tag, and null at its release, which ends it. With no `record`, nothing. */
-export function sessionRecordings(view: Pick<LiveViewHost, "watch">, record: ((id: string, watch: RecordWatch) => Recording) | undefined): (tag: string, id: string | null) => Promise<void> {
-  const held = new Map<string, { id: string; recording: Recording }>();
+export function sessionRecordings(view: Pick<LiveViewHost, "watch">, record: ((id: string, watch: RecordWatch) => Pick<Recording, "stop">) | undefined): (tag: string, id: string | null) => Promise<void> {
+  const held = new Map<string, { id: string; recording: Pick<Recording, "stop"> }>();
   return async (tag, id) => {
     const before = held.get(tag);
     if (before?.id === id) return;

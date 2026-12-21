@@ -1,0 +1,159 @@
+// Result moderation runs on the text a tool would deliver, with the run identity supplied by its host.
+import { RESULT_CHECK_MS, RESULT_SLOTS } from "./learning-judge.js";
+import { logLine } from "./print.js";
+import { until } from "./until.js";
+import type { WebDecider } from "@parcha/agentrun-web";
+import { guardParts, guardPolicy, guardWindows, withheldLine } from "@parcha/agentrun-web/server";
+
+export { RESULT_CHECK_MS };
+export const RESULT_CHARS = 64_000;
+export type ResultGuardMode = "off" | "shadow" | "gate";
+export type ResultGuardAsk = {
+  surface: "mcp" | "web"; tool: string; server?: string; arguments?: unknown; text: string;
+  runId: string; agentId: string; labels?: Readonly<Record<string, string>>;
+};
+export type ConnectorResultQuestion = {
+  kind: "connector_result"; agent_id: string; run_id: string; labels: Readonly<Record<string, string>>;
+  tool: string; arguments: unknown; result_text: string; result_chars: number;
+};
+export type ConnectorResultAnswer = {
+  skipped?: "busy";
+  verdict: "allow" | "refuse" | "unjudged"; reason_class?: string; text?: string; retryable?: boolean;
+};
+export type ResultGuardDeps = {
+  mode: ResultGuardMode; check?: (question: ConnectorResultQuestion, signal?: AbortSignal) => Promise<ConnectorResultAnswer>;
+  decider?: Pick<WebDecider, "guard">; log?: (line: string) => void; signal?: AbortSignal;
+};
+export type ResultGuardOutcome = {
+  action: "deliver" | "withhold"; text: string; retryable?: boolean; sentChars: number;
+  injection?: number | "unjudged"; harm?: Pick<ConnectorResultAnswer, "verdict" | "reason_class">;
+};
+
+function prefix(text: string, size: number): string {
+  if (text.length <= size) return text;
+  return text.slice(0, /[\uD800-\uDBFF]/.test(text[size - 1]!) ? size - 1 : size);
+}
+
+function questionOf(ask: ResultGuardAsk, text: string): ConnectorResultQuestion {
+  const args = ask.arguments ?? {};
+  const json = JSON.stringify(args);
+  return {
+    kind: "connector_result", agent_id: ask.agentId, run_id: ask.runId, labels: { ...ask.labels }, tool: ask.tool,
+    arguments: json.length > 4_000 || typeof args !== "object" || Array.isArray(args) ? prefix(json, 4_000) : args,
+    result_text: text, result_chars: ask.text.length,
+  };
+}
+
+async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal): Promise<ConnectorResultAnswer> {
+  const missing = { verdict: "unjudged" } as const;
+  if (signal.aborted) return missing;
+  try {
+    const answer = await until(check(questionOf(ask, text), signal), signal);
+    return answer?.verdict === "allow" || answer?.verdict === "refuse" || answer?.skipped === "busy" ? answer : missing;
+  } catch {
+    return missing;
+  }
+}
+
+const oneLine = (tool: string) => tool.replace(/[\r\n\u2028\u2029]/g, "");
+
+function notice(ask: ResultGuardAsk, retryable = false): string {
+  if (ask.surface === "web") return withheldLine(ask.tool, retryable);
+  const tool = oneLine(ask.tool);
+  return retryable
+    ? `this tool result was withheld: result moderation is unavailable right now. The call itself already ran; run it again only if it only reads data ${tool}`
+    : `this tool result was withheld by result moderation ${tool}`;
+}
+
+// A web read has one outcome and deadline. Each host question carries just its own page window.
+async function webHarmOf(ask: ResultGuardAsk, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, stop: AbortController): Promise<ConnectorResultAnswer> {
+  const answers = await Promise.all(guardWindows(ask.text).map(async text => {
+    const answer = await harmOf({ ...ask, text }, text, check, signal);
+    if (answer.verdict === "refuse") stop.abort();
+    return answer;
+  }));
+  return answers.find(a => a.verdict === "refuse") ?? answers.find(a => a.verdict !== "allow") ?? answers[0]!;
+}
+
+async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: number): Promise<ResultGuardOutcome> {
+  const text = prefix(ask.text, RESULT_CHARS);
+  const deadline = AbortSignal.timeout(RESULT_CHECK_MS);
+  const stop = new AbortController();
+  const signal = AbortSignal.any([deadline, stop.signal, ...(deps.signal ? [deps.signal] : [])]);
+  const harmCheck = deps.check && (ask.surface === "web"
+    ? webHarmOf(ask, deps.check, signal, stop)
+    : harmOf(ask, text, deps.check, signal));
+  const pageCheck = deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS }, guardPolicy("gate")).catch(() => undefined);
+  const answer = await harmCheck;
+  if (answer?.skipped && deps.mode !== "gate") {
+    stop.abort();
+    return skipped(ask, deps, started);
+  }
+  const page = await pageCheck;
+  const score = page?.injection && page.injection !== "unjudged" ? page.injection.score : undefined;
+  const injection = !deps.decider ? undefined : typeof score === "number" && score >= 0 && score <= 1 ? score : "unjudged";
+  const reason = answer?.reason_class;
+  const harm = answer && { verdict: answer.verdict, ...(reason && /^[a-z0-9_]{1,64}$/.test(reason) ? { reason_class: reason } : {}) };
+  const details = { sentChars: ask.surface === "web" ? ask.text.length : text.length, harm, injection } as const;
+  let result: ResultGuardOutcome;
+  if (answer?.verdict === "refuse") {
+    result = { ...details, action: "withhold", text: answer.text || notice(ask, answer.retryable === true), retryable: answer.retryable === true };
+  } else if (page?.wall.error?.code === "operator_jev_ceiling") {
+    // The tool already ran. Only a fresh read can safely retry this check.
+    result = page.refusal?.retryable
+      ? { ...details, action: "withhold", retryable: true, text: notice(ask, true) }
+      : { ...details, action: "withhold", text: "Result withheld because the operator Jev ceiling was reached for this run." };
+  } else if (page?.withheld && injection !== "unjudged") {
+    result = { ...details, action: "withhold", text: notice(ask) };
+  } else if ((answer && answer.verdict !== "allow") || injection === "unjudged") {
+    result = { ...details, action: "withhold", retryable: true, text: notice(ask, true) };
+  } else {
+    const note = text.length < ask.text.length ? "\nThe rest of this result was not read." : "";
+    result = { ...details, action: "deliver", text: text + note };
+  }
+  record(ask, deps, result, started, answer?.skipped, page?.wall.error?.code === "operator_jev_ceiling");
+  return result;
+}
+
+function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardOutcome, started: number, skipped?: "busy", ceiling = false) {
+  try {
+    const route = deps.check ? (deps.decider ? "host+direct" : "host") : deps.decider ? "direct" : "none";
+    const reason = ceiling ? "operator_jev_ceiling" : skipped ?? result.harm?.reason_class ?? (route === "none" ? "none"
+      : result.retryable ? "unjudged" : result.action === "withhold" ? "refuse" : "allow");
+    deps.log?.(logLine("result_guard", {
+      mode: deps.mode, surface: `agentrun_${ask.surface}`, run_id: ask.runId, ...(ask.server && { server: ask.server }), tool: ask.tool,
+      chars: ask.text.length, sent_chars: result.sentChars,
+      ...(result.injection !== undefined && { injection: result.injection }),
+      ...(result.harm && { harm: result.harm.verdict }),
+      reason_class: reason, route, judged_chars: result.sentChars,
+      ...(route === "none" && { judge: "none" }),
+      ...(skipped && { skipped }),
+      action: deps.mode !== "gate" && result.action === "withhold" ? "would_withhold" : result.action,
+      latency_ms: Date.now() - started,
+    }));
+  } catch { /* A failed log cannot change delivery. */ }
+}
+
+function skipped(ask: ResultGuardAsk, deps: ResultGuardDeps, started: number): ResultGuardOutcome {
+  const pass = { action: "deliver", text: ask.text, sentChars: 0 } as const;
+  record(ask, deps, pass, started, "busy");
+  return pass;
+}
+
+let shadowChecks = 0;
+
+/** Shadow returns the original text immediately. Gate delivers only the prefix that the configured checks saw. */
+export async function guardResult(ask: ResultGuardAsk, deps: ResultGuardDeps): Promise<ResultGuardOutcome> {
+  const started = Date.now();
+  const pass = { action: "deliver", text: ask.text, sentChars: 0 } as const;
+  if (deps.mode === "off") return pass;
+  if (!deps.check && !deps.decider) {
+    record(ask, deps, pass, started);
+    return pass;
+  }
+  if (deps.mode === "gate") return moderate(ask, deps, started);
+  if (shadowChecks >= RESULT_SLOTS) return skipped(ask, deps, started);
+  shadowChecks++;
+  void moderate(ask, deps, started).catch(() => {}).finally(() => { shadowChecks--; });
+  return pass;
+}

@@ -123,8 +123,8 @@ test("createWeb's own refused options, the judge's pageGuard, drop and trim, are
   const order = { search: ["exa"], fetch: ["direct"] };
   const decider = { id: "fake", sift: async () => null };
   const cases = [
-    [{ order, judge: { decider, pageGuard: pasted } }, TypeError, /^pageGuard must be true or false \(it was a string\)$/],
-    [{ order, judge: { decider, pageGuard: { key: pasted } } }, TypeError, /^pageGuard must be true or false \(it was an object\)$/],
+    [{ order, judge: { decider, pageGuard: pasted } }, TypeError, /^pageGuard must be true or false, off, shadow, warn, gate, or \{ mode, threshold\? \} \(it was a string\)$/],
+    [{ order, judge: { decider, pageGuard: { key: pasted } } }, TypeError, /^pageGuard must be true or false, off, shadow, warn, gate, or \{ mode, threshold\? \} \(it was an object\)$/],
     [{ order, judge: { decider, drop: pasted } }, TypeError, /^judge\.drop must be true \(it was a string\)$/],
     [{ order, judge: { decider, rank: { trim: { keepWhole: pasted, chars: 300, pick: "best" } } } }, TypeError, /^trim needs keepWhole, chars and pick/],
     [{ order, judge: { decider, rank: pasted } }, TypeError, /^judge\.rank must be an object \(it was a string\)$/],

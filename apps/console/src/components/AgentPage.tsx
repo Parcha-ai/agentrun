@@ -484,7 +484,7 @@ function WorkflowTab({ agent }: TabProps) {
         {graph.nodes.length ? <WorkflowGraph graph={graph} marks={marks} label="The workflow's graph" minScale={0.55} />
           : <p className="p-6 text-center font-mono text-body text-muted-foreground">This revision's workflow has no root node to draw.</p>}
       </div>
-      <div className="border-t px-4 py-2"><GraphLegend /></div>
+      <GraphLegend graph={graph} marks={marks} className="border-t px-4 py-2" />
     </section>
   );
 }

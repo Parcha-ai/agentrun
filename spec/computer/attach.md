@@ -128,7 +128,9 @@ as a synced folder in its `/workspace` (Mode 2; Mode 1 runs a sandbox only on Do
   KILL to its process group, waited for up to 5 s, the box refused if one outlives it), empties `/workspace` of what
   an earlier run left (each entry removed, a link never followed; the box refused, in words naming what was left, when
   one can't be), then pushes the run's folder in. Each change goes back to the run's folder before the call that made it answers, and once
-  more at release, through the claim's epoch fence: a run that has lost the box can't write the folder. The next run
+  more before the run's end or park is written, through the claim's epoch fence: a run that has lost the box can't write
+  the folder. That last sync is cut after 15 s; one that fails or is cut is said on the run's timeline, and the run
+  ends or parks as it would have. The next run
   on the box finds its folder as the run's folder holds it, never as the box was left.
 - **Only under `/workspace`.** On a person's own machine the synced folder writes only under its workspace directory,
   never through a link. Init extracts a push opening each name `O_NOFOLLOW` from `/workspace` down, and refuses an

@@ -12,6 +12,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
+import Ajv2020 from "ajv/dist/2020.js";
 import { readBackOf, tarOf } from "@parcha/agentrun-computer";
 import { MODEL_KEYS } from "../dist/model.js";
 import { claimSeam, heldServer, letGoSeen, mcpClient, SANDBOX_HELLO } from "./computers-held-fixture.mjs";
@@ -37,6 +38,60 @@ const recording = (answer = () => answered({})) => {
   return { sent, context: { call: async (request) => (sent.push(request), answer(request)), origin: "http://serve.test", version: "0", requestId: "req_test" } };
 };
 
+test("computer output schemas validate tool results, including MCP additions and refusals", async (t) => {
+  const { mcp } = await onServer(t);
+  const { tools } = (await mcp.request("tools/list")).result;
+  const ajv = new Ajv2020({ strict: false, validateFormats: false });
+  const schemas = new Map();
+  for (const name of COMPUTER_TOOLS) {
+    const { outputSchema } = tools.find((one) => one.name === name);
+    assert.equal(outputSchema?.type, "object", name);
+    const valid = ajv.compile(outputSchema);
+    assert.equal(valid({}), false, name);
+    assert.ok(valid({ error: { code: "input_invalid", message: "invalid argument" } }), name);
+    schemas.set(name, valid);
+  }
+  const check = async (name, args, answer) => {
+    const result = answer ? await tool(name).run(args, { ...recording(() => answered(answer)).context, client: {} }) : await mcp.tool(name, args);
+    const valid = schemas.get(name);
+    assert.ok(valid(result.structuredContent), `${name}: ${JSON.stringify(valid.errors)}`);
+    return result.structuredContent;
+  };
+  await check("computers_providers", {});
+  const ranked = await check("computers_providers", { kind: "desktop" });
+  const { id, network } = await check("computers_start", { kind: "desktop" });
+  assert.equal(network.mode, "allow");
+  assert.ok(network.hosts.includes("pypi.org"));
+  assert.deepEqual(network, ranked.picks[0].network);
+  assert.deepEqual((await check("computers_list", {})).computers.find(one => one.id === id).network, network);
+  for (const name of ["computers_start", "computers_providers"]) {
+    const listing = tools.find(one => one.name === name);
+    assert.match(listing.description, /80\/443/);
+    assert.ok(listing.description.length <= 400);
+    if (name === "computers_start") assert.match(listing.description, /computers_providers before paying for a GPU/);
+    else assert.doesNotMatch(listing.description, /^Check computers_providers/);
+    assert.equal(listing.inputSchema.properties.network, undefined);
+  }
+  assert.match(tools.find(one => one.name === "computers_call").description, /download\.blender\.org/);
+  await check("computers_call", { id, method: "screen.shot" }, { ok: true, value: { size: 8, data: "iVBORw0KGgo=", eof: true } });
+  await check("computers_call", { id, method: "process.wait", params: { timeoutMs: 90_000 } }, { ok: true, value: {} });
+  const long = await check("computers_call", { id, method: "files.list" }, { ok: true, value: { path: "x".repeat(70_000) } });
+  assert.equal(long.truncated, true);
+  await check("computers_exec", { id, argv: ["true"] }, { id, process_id: "p1", pid: 1 });
+  await check("computers_push", { id, to: "/app", tar_base64: "eA==" }, { id, to: "/app", files_hash: "a".repeat(64), files: 1, bytes: 1, entries: 1, unchanged: false });
+  await check("computers_port", { id, port: 80 }, { id, port: 80, url: "https://example.test", auth: { type: "provider_token", header: "x-token", value: "test" } });
+  await check("computers_volumes", {}, { volumes: [{ name: "data", provider: "fake", size_bytes: null, created_at: new Date().toISOString(), mounted_by: [id] }] });
+  await check("computers_volume_delete", { name: "data" }, { name: "data", provider: "fake", deleted: true });
+  await check("computers_release", { id }, { id, released: true, run_status: "cancelled", processes: [{ process_id: "p1", argv: ["true"], started_at: 1000, exit_code: 0, signal: null, ended_by: "itself" }] });
+  const release = tool("computers_release");
+  const requested = await release.run({ id }, { call: () => new Promise(() => {}), timing: { startMs: 1 } });
+  assert.equal(requested.structuredContent.released, "requested");
+  assert.ok(schemas.get("computers_release")(requested.structuredContent));
+  await check("computers_release", { id });
+  assert.match((await check("computers_search", { query: "start" })).text, /computers/);
+  assert.match((await check("computers_code", { code: "return 42;" })).text, /42/);
+});
+
 test("each tool sends exactly its route: its arguments as the route's query, body and Idempotency-Key", async () => {
   const gpu = { type: "H100", count: 2 };
   // computers_providers reads Settings → Computers after the ranking, for the providers with no keys here (unconfigured).
@@ -44,11 +99,13 @@ test("each tool sends exactly its route: its arguments as the route's query, bod
   const cases = [
     ["computers_providers", { kind: "sandbox", prefer: "cheap", region: "us", image: "cuda", isolation: "vm", gpu }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", prefer: "cheap", region: "us", image: "cuda", isolation: "vm", gpu_type: "H100", gpu_count: 2 } }, VIEW],
     ["computers_providers", {}, { method: "GET", path: "/computers/providers", query: {} }, VIEW],
+    ["computers_providers", { live: true }, { method: "GET", path: "/computers/providers", query: { live: "true" } }, VIEW],
     ["computers_start", { kind: "sandbox", provider: "modal", prefer: "fast", region: "us", minutes: 5, max_cost_usd: 2, gpu, image: "cuda", isolation: "gvisor", idempotency_key: "job-1" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", provider: "modal", prefer: "fast", region: "us", max_cost_usd: 2, needs: { gpu, image: "cuda", isolation: "gvisor" }, hold_minutes: 5 }, headers: { "idempotency-key": "job-1" } }],
     // A sandbox's size: by name, or CPUs and memory at least, beside GPUs; the route's own names under needs.
     ["computers_providers", { kind: "sandbox", size: "cpu-4x8" }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", size: "cpu-4x8" } }, VIEW],
     ["computers_providers", { kind: "sandbox", cpus: 8, memory_gb: 16, gpu }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", cpus: 8, memory_gb: 16, gpu_type: "H100", gpu_count: 2 } }, VIEW],
     ["computers_start", { kind: "sandbox", gpu, cpus: 16, memory_gb: 64, idempotency_key: "job-2" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", needs: { gpu, cpus: 16, memory_gb: 64 } }, headers: { "idempotency-key": "job-2" } }],
+    ["computers_start", { kind: "sandbox", gpu: [gpu, { type: "T4", count: 1 }], idempotency_key: "order" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", needs: { gpu: [gpu, { type: "T4", count: 1 }] } }, headers: { "idempotency-key": "order" } }],
     ["computers_start", { kind: "sandbox", size: "cpu-4x8", idempotency_key: "job-3" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", needs: { size: "cpu-4x8" } }, headers: { "idempotency-key": "job-3" } }],
     ["computers_call", { id: "run/1", method: "files.list", params: { path: "/" } }, { method: "POST", path: "/computers/held/run%2F1/call", body: { method: "files.list", params: { path: "/" } } }],
     ["computers_list", {}, { method: "GET", path: "/computers/held" }, { method: "GET", path: "/runs", query: { label: "agentrun.mcp:computer", limit: 100 } }],
@@ -110,6 +167,10 @@ test("a route's input_invalid is the tool's error with its fields named as the t
   assert.equal(started.isError, true);
   assert.deepEqual(started.structuredContent.error.fields.map((one) => one.field), ["minutes", "gpu", "image", "isolation", "size", "cpus", "memory_gb", "kind"]);
   assert.equal(started.content[0].text, JSON.stringify(started.structuredContent));
+  // A part of an argument is named under the tool's argument too: an ordered gpu list's choice and its fields.
+  const parts = recording(refusal([{ field: "needs.gpu[1]", reason: "not_an_option", message: "1" }, { field: "needs.gpu[2].count", reason: "wrong_type", message: "2" }, { field: "needs.gpuish", reason: "wrong_type", message: "3" }]));
+  const named = await tool("computers_start").run({ kind: "sandbox" }, parts.context);
+  assert.deepEqual(named.structuredContent.error.fields.map((one) => one.field), ["gpu[1]", "gpu[2].count", "needs.gpuish"]);
   const ranked = await tool("computers_providers").run({}, recording(refusal([{ field: "gpu_count", reason: "wrong_type", message: "c" }, { field: "prefer", reason: "not_an_option", message: "p" }])).context);
   assert.deepEqual(ranked.structuredContent.error.fields.map((one) => one.field), ["gpu", "prefer"]);
   // Any other refusal is the route's as it is, but for the providers with no keys here, one unconfigured list.
@@ -124,7 +185,7 @@ test("the computer tools are listed with their hints, and computers_providers ra
   const init = await mcp.request("initialize", INIT);
   assert.match(init.result.instructions, /computers_start.*computers_release/s);
   const { tools } = (await mcp.request("tools/list")).result;
-  assert.deepEqual(tools.map((one) => one.name).slice(10), COMPUTER_TOOLS);
+  assert.deepEqual(tools.map((one) => one.name).filter((name) => name.startsWith("computers_")), COMPUTER_TOOLS);
   const hints = Object.fromEntries(tools.slice(10).map((one) => [one.name, one.annotations]));
   assert.equal(hints.computers_providers.readOnlyHint, true);
   assert.equal(hints.computers_list.readOnlyHint, true);
@@ -196,7 +257,10 @@ test("computers_start takes the first pick, and when it is at capacity lets its 
   assert.equal(unknown.structuredContent.error.code, "input_invalid", "a method the protocol does not have is the route's 422");
 
   const listed = (await mcp.tool("computers_list", {})).structuredContent;
-  assert.deepEqual(listed.computers.map((one) => [one.id, one.provider, one.kind, one.state]), [[got.id, "faux-desktop", "desktop", "waiting"]], JSON.stringify(listed));
+  assert.deepEqual(listed.computers.map((one) => [one.id, one.provider, one.kind, one.state, one.gpu, one.size_text]), [
+    [got.id, "faux-desktop", "desktop", "waiting", null, null],
+    [first.run_id, "faux-dial", "desktop", "ended", null, null],
+  ], JSON.stringify(listed));
   assert.equal(typeof listed.computers[0].until, "string");
 
   const released = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
@@ -204,7 +268,7 @@ test("computers_start takes the first pick, and when it is at capacity lets its 
   const ended = (await server.api("GET", `/runs/${got.id}`)).body;
   assert.deepEqual([ended.status, ended.computer?.held?.state], ["cancelled", "released"], `the run itself ended, no run row left queued: ${JSON.stringify(ended)}`);
   const listedEnded = (await mcp.tool("computers_list", {})).structuredContent.computers;
-  assert.deepEqual(listedEnded.map((one) => [one.state, one.ended_by, one.name, one.gpu_seconds]), [["ended", "release", null, 0]], `a released computer is listed ended for a day: ${JSON.stringify(listedEnded)}`);
+  assert.deepEqual(listedEnded.map((one) => [one.state, one.ended_by, one.name, one.gpu_seconds]), [["ended", "release", null, 0], ["ended", "start_failed", null, 0]], `a released computer is listed ended for a day: ${JSON.stringify(listedEnded)}`);
   const again = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
   assert.deepEqual(again, { id: got.id, released: true, run_status: "cancelled", processes: [] }, "a second release answers released too");
   assert.ok(await letGoSeen(seam, got.id), "the claim let the computer go");
@@ -267,6 +331,40 @@ test("computers_start with an idempotency_key, retried, answers the computer the
   assert.notEqual(fresh.id, first.id, "a new key starts another");
   assert.equal(await runs(), 4);
   await mcp.tool("computers_release", { id: fresh.id });
+});
+
+test("computers_providers prices a phone without inventing a benchmark, and both tools explain when the plan's only phone is in use", async (t) => {
+  const bin = await scratch(t);
+  await writeFile(join(bin, "adb"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  withEnv(t, { PATH: [bin, process.env.PATH].join(delimiter), PHONE_HARNESS_API_KEY: "fake", PHONE_HARNESS_SESSION_LIMIT: "1" });
+  const server = await serve(t, { faux: undefined, computerForClaim: async () => { throw new Error("no phone should be rented"); } });
+  const mcp = mcpClient(server);
+  const provider = "phone-harness";
+  const phones = async () => (await mcp.tool("computers_providers", { kind: "phone" })).structuredContent;
+  const ledger = server.store.computerLedger;
+  const deadline = new Date(Date.now() + 60_000).toISOString();
+  await ledger.put(provider, "released", {}, { deadline, released: new Date().toISOString() });
+  await ledger.put(provider, "expired", {}, { deadline: new Date(0).toISOString() });
+  const { picks: [pick] } = await phones();
+  await t.test("the list price without a measurement", () => {
+    assert.deepEqual([pick.provider, pick.usd_per_hour, pick.unmeasured, pick.boot_ms], [provider, 3, true, null]);
+  });
+
+  await ledger.put(provider, "occupied", {}, { deadline });
+  const full = await phones();
+  assert.deepEqual(full.picks, []);
+  const words = /one phone.*in use/i;
+  assert.match(full.skipped.find((one) => one.provider === provider).reason, words);
+  for (const asked of ["auto", provider]) {
+    const { error } = (await mcp.tool("computers_start", { kind: "phone", provider: asked }, { ok: false })).structuredContent;
+    assert.equal(error.code, "computer_unavailable");
+    assert.match(error.message, words);
+  }
+  delete process.env.PHONE_HARNESS_SESSION_LIMIT;
+  assert.equal((await phones()).picks[0].provider, provider, "do not assume an account limit for other plans");
+  process.env.PHONE_HARNESS_SESSION_LIMIT = "1";
+  await ledger.remove(provider, "occupied");
+  assert.equal((await phones()).picks[0].provider, provider);
 });
 
 test("on a server whose operator names E2B's template and Daytona's snapshot: computers_providers takes and lists them, the providers being as a run's start reads them", async (t) => {
@@ -430,4 +528,38 @@ test("computers_push's url is downloaded (https only) and sent as the push's bod
   const refused = recording();
   await assert.rejects(failing.find((one) => one.name === "computers_push").run({ id: "run-1", to: "/app", url: "https://10.0.0.1/a.tar" }, refused.context), (error) => (assert.equal(error.field, "url"), assert.match(error.message, /the host is private/), true));
   assert.deepEqual(refused.sent, []);
+});
+
+test("computers_push's url cut on its way is the tool's answer, unavailable and retryable, with the request's id; any other failure is still the refusal on url", async () => {
+  const { BrowserFailureError } = await import("@parcha/pi-browser");
+  const failure = (retryable, message) => new BrowserFailureError({ ok: false, code: retryable ? "command_failed" : "refused", retryable, effect: "none", message });
+  const push = (error) => computerTools(async () => { throw error; }).find((one) => one.name === "computers_push");
+  const url = "https://bucket.test/code.tar.gz";
+  // A read to make again: answered, not thrown, so tools/call hands it to the model as the tool's result.
+  const cut = recording();
+  const answer = await push(failure(true, "the file ended before its gzip stream did")).run({ id: "run-1", to: "/app", url }, cut.context);
+  assert.equal(answer.isError, true);
+  assert.deepEqual(answer.structuredContent, { error: { code: "unavailable", message: `the archive at ${url} was not downloaded: the file ended before its gzip stream did; call computers_push again`, retryable: true, request_id: "req_test" } });
+  assert.deepEqual(JSON.parse(answer.content[0].text), answer.structuredContent);
+  assert.deepEqual(cut.sent, [], "nothing sent");
+  // The same tool's request id, whichever request it is.
+  const other = recording();
+  const again = await push(failure(true, "the file ended before its last chunk")).run({ id: "run-1", to: "/app", url }, { ...other.context, requestId: "req_other" });
+  assert.equal(again.structuredContent.error.request_id, "req_other");
+  // Not a read to make again (a refusal, a failure that says it is not retryable, any other error): the refusal on url.
+  for (const error of [failure(false, "refused: the file is over 512 MiB"), new BrowserFailureError({ ok: false, code: "command_failed", retryable: false, effect: "none", message: "no" }), new Error("the host answered 404")]) {
+    const refused = recording();
+    await assert.rejects(push(error).run({ id: "run-1", to: "/app", url }, refused.context), (thrown) => (assert.equal(thrown.field, "url"), assert.equal(thrown.reason, "wrong_type"), assert.equal(thrown.message, `the archive at url was not downloaded: ${error.message}`), true), error.message);
+    assert.deepEqual(refused.sent, []);
+  }
+});
+
+test("over MCP, computers_push's refusal on url is still the 422 input_invalid", async (t) => {
+  // The server's own download refuses an http address before it reads anything: the tool's 422, not a JSON-RPC error.
+  const { mcp } = await onServer(t);
+  const answer = (await mcp.request("tools/call", { name: "computers_push", arguments: { id: "run-1", to: "/app", url: "https://127.0.0.1/a.tar" } })).result;
+  assert.equal(answer.isError, true);
+  assert.equal(answer.structuredContent.error.code, "input_invalid");
+  assert.equal(answer.structuredContent.error.retryable, false);
+  assert.equal(answer.structuredContent.error.fields[0].field, "url");
 });

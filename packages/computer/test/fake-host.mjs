@@ -420,6 +420,12 @@ export function fakeHost({
 		if (method === "exec.run") {
 			const argv = params.argv;
 			if (argv[0] === DAEMON && argv[1] === "probe") {
+				if (argv[2] === "--listening") {
+					const ports = m.box.listening;
+					const exitCode = ports === null ? 4 : ports?.includes(Number(argv[3])) ? 0 : 3;
+					const stderr = Buffer.from(m.box.listenerError ?? "").toString("base64");
+					return result({ exitCode, stdout: "", stderr, timedOut: false, truncated: false });
+				}
 				// Init's egress relay answers on the loopback where init started a proxy, unless the box says it is down.
 				const relayed = m.init?.network && m.box.relay !== "down" ? [RELAY] : [];
 				const targets = argv.slice(2).filter((_, i) => i % 2 === 1);
@@ -447,6 +453,7 @@ export function fakeHost({
 				if (m.box.probe === "no-gate") for (const key of ["routes", "routesError", "nameservers", "dns"]) delete report[key];
 				return result({ exitCode: 0, stdout: Buffer.from(`${JSON.stringify(report)}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
 			}
+			if (argv[0] === "env") return result({ exitCode: 0, stdout: Buffer.from(`HOME=${m.box.cwd}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
 			// A command still running: its answer comes once it ends, which a test never lets it.
 			if (argv[0] === "sleep") return undefined;
 			return result({ exitCode: 0, stdout: Buffer.from(`${argv.join(" ")}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });

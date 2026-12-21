@@ -1,7 +1,7 @@
 // A person's follow-up to a completed CLI run (claude-agent, codex), as the runner runs it: the run ends, the store reopens
 // it with the follow-up's steer (runs.reopen), and the runner claims it again and runs that steer as a new turn on the
 // session the run's journal holds. The follow-up answers, the run ends again, and both turns are on its timeline. Before
-// the CLI record wrote a reopen's follow-up as its own entry (adapter-loop.ts CliRecord.followUp), the reopened run was
+// the CLI record wrote a reopen's follow-up as its own entry (runner/loop/cli-record.ts CliRecord.followUp), the reopened run was
 // claimed and sat running for good: its row waited on a pi submission no CLI harness writes. pi's case is
 // runner-follow-up-reopen.test.mjs. (rt-hand-1's probe.)
 // claude-agent runs the pinned SDK and CLI, linked as a first use installs them, against a fake Anthropic; codex runs on

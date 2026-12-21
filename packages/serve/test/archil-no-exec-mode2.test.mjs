@@ -11,6 +11,10 @@ import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { scratch, serve, withEnv } from "./support.mjs";
+import { offlineOpenRouter } from "./fixtures/offline-openrouter.mjs";
+
+// OpenRouter's public catalog, which a server started without --faux reads, is answered here, off the network.
+const openrouter = offlineOpenRouter();
 
 const UNSET = ["AGENTRUN_SEAL_KEY", "AGENTRUN_BOXES", "DOCKER_HOST", "DOCKER_CONTEXT", "ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "E2B_API_KEY", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "DAYTONA_API_KEY", "AGENT37_API_KEY"];
 const NO_EXEC = /[Aa]gents without a computer have no shell on this server/;
@@ -112,6 +116,7 @@ for (const docker of [true, false]) {
     assert.match(bash.reason, NO_EXEC);
     assert.doesNotMatch(bash.reason, INFRA);
     const none = await noComputer(api);
+    // No serverless exec in the region, so no grep either: Archil's grep runs where its exec does.
     assert.deepEqual([none.shell, none.host_tools], ["none", ["read", "write", "edit"]], JSON.stringify(none));
     assert.match(none.shell_note, NO_EXEC);
     assert.doesNotMatch(none.shell_note, INFRA);
@@ -125,7 +130,7 @@ for (const docker of [true, false]) {
     assert.equal("default_reason" in caps.places, false);
     assert.equal(caps.tools.find((tool) => tool.name === "bash").available, true);
     const none = await noComputer(api);
-    assert.deepEqual([none.shell, none.host_tools], ["local", ["read", "write", "edit", "bash"]], JSON.stringify(none));
+    assert.deepEqual([none.shell, none.host_tools], ["local", ["read", "write", "edit", "grep", "bash"]], JSON.stringify(none));
     assert.equal(none.shell_note, "No computer: bash runs in a fresh container on the folder's own storage; background commands need a computer.");
     const made = await api("POST", "/agents", fresh("aws-bash", ["read", "write", "bash"]));
     assert.equal(made.status, 201, JSON.stringify(made.body));
@@ -184,3 +189,7 @@ for (const docker of [true, false]) {
     assert.deepEqual((await api("GET", "/runs")).body.runs, [], "no run started");
   });
 }
+
+test("nothing above reached openrouter.ai: its catalog was answered here", () => {
+  assert.deepEqual(openrouter.refused, []);
+});

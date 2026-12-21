@@ -67,6 +67,7 @@ function fakeProvider(root, record, groups, machine = "linux") {
     },
     async create(spec, context) {
       record.created.push(spec);
+      context?.onProgress?.("The instance is booting.");
       (record.requests ??= []).push(context?.requestId);
       return { ok: true, value: { id: "c1", name: "c1" } };
     },
@@ -115,7 +116,7 @@ function views(refusal) {
  *  lazyLaunch): `run` makes it as such a call does (its `lazy.make()` inside a tool call of the run's) before it answers,
  *  so what these tests read of a made sandbox is there, unless `lazy`, which leaves it as the claim answered it. Each
  *  kind the claim tells the run's journal of (onMade) is in `made`. `startNow`: the claim's own (a held run's). */
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port, agent, runWorkspace } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, onComputerNote, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port, agent, runWorkspace } = {}) {
   const root = scratch();
   // `agent`: the run's agent, {id, workspace} (undefined workspace: the store has no such agent). `runWorkspace`: the
   // run's own workspace (null: none), and the store has the run's row, its workspace read as Runs.workspace reads it:
@@ -132,7 +133,7 @@ async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", 
   const workspace = localWorkspace(root);
   if (workspaceExec) { const execute = workspace.exec.bind(workspace); workspace.exec = (argv, options) => workspaceExec(argv, options, execute); }
   const run = async () => {
-    const answer = await computerForClaim({ runId: "run-1", epoch, ...WHOSE, computer: setting, ...(boxAllow ? { boxAllow } : {}), ...(agent ? { agentId: agent.id } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, onMade: (kind) => void made.push(kind), ...(startNow ? { startNow: true } : {}), ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
+    const answer = await computerForClaim({ runId: "run-1", epoch, ...WHOSE, computer: setting, ...(boxAllow ? { boxAllow } : {}), ...(agent ? { agentId: agent.id } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, onMade: (kind) => void made.push(kind), ...(startNow ? { startNow: true } : {}), ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(onComputerNote ? { onComputerNote } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
     if (!lazy && answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
     return answer;
   };
@@ -369,6 +370,17 @@ test("once its computer is connected, the claim says what it is, from its hello:
   await (await sandbox.run()).release();
   assert.deepEqual(said[1], { provider: "Docker", kind: "sandbox", hello: { os: "linux", arch: "amd64" } }, "no version where the hello names none");
   assert.equal(computerReadyWords(said[1]), "The sandbox is ready: Linux (amd64), from Docker.");
+});
+
+test("a provider's boot phase reaches the run timeline while its claim is starting", async () => {
+  const phases = [];
+  const box = await claim({ kind: "sandbox", provider: "docker" }, {
+    onComputerNote: (words) => phases.push(words),
+    onConnected: () => phases.push("ready"),
+  });
+  const answer = await box.run();
+  await answer.release();
+  assert.deepEqual(phases, ["The instance is booting.", "ready"]);
 });
 
 test("before its computer is made the claim says it is starting one, so the run's timeline is never blank while a phone boots", async () => {
@@ -700,6 +712,25 @@ test("a sandbox's GPUs go into the spec its provider makes the computer with; GP
   assert.equal(await refusal({ kind: "sandbox", provider: "modal", gpu: { type: "H100", count: 1 } }, { mode: 2, keys: MODAL_KEYS }), "Modal could not start a sandbox computer: this run's folder can't be synced into a computer here");
   assert.equal(await refusal({ kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 1 } }, { mode: 2, keys: { DAYTONA_API_KEY: "dk" } }), "Daytona could not start a sandbox computer: this run's folder can't be synced into a computer here");
   assert.match(await refusal({ kind: "sandbox", provider: "docker", gpu: { type: "T4", count: 1 } }), /^A Docker sandbox can't have this agent's GPUs: this provider offers no GPU/);
+});
+
+test("a GPU sandbox that names no image is made from its provider's GPU image where the operator's is not one its GPUs start from: Daytona's GPU snapshot, never the box snapshot the operator names", async () => {
+  // Daytona's GPU computers with an Archil mount, so Mode 2 holds the run's folder on this machine's workspace.
+  const archilGpu = ({ unmounted: _unmounted, ...gpu }) => ({ ...gpu, mounts: ["archil"] });
+  const kinds = { ...KINDS, PROVIDERS: KINDS.PROVIDERS.map((one) => (one.id === "daytona" ? { ...one, capabilities: one.capabilities.map((c) => (c.gpu ? { ...c, gpu: archilGpu(c.gpu) } : c)) } : one)) };
+  const keys = { DAYTONA_API_KEY: "dk", DAYTONA_ARCHIL_EGRESS: "192.0.2.40:18100:42050", AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-box-0123456789ab" };
+  const spec = computerSpecOf({ AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-box-0123456789ab" });
+  const gpu = { type: "H100", count: 1 };
+  const { record, run } = await claim({ kind: "sandbox", provider: "daytona", gpu }, { mode: 2, keys, kinds, spec });
+  const answer = await run();
+  assert.equal(record.created[0].image, "daytona-gpu");
+  assert.deepEqual(record.created[0].gpu, gpu);
+  await answer.release();
+  // Without GPUs it is the operator's box snapshot, as before.
+  const plain = await claim({ kind: "sandbox", provider: "daytona" }, { mode: 2, keys, kinds, spec });
+  const without = await plain.run();
+  assert.equal(plain.record.created[0].image, "agentrun-box-0123456789ab");
+  await without.release();
 });
 
 // The network each computer is made with is the server's own spec builder's (computerSpecOf, under the default list),

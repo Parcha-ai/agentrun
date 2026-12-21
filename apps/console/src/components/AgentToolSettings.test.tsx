@@ -84,23 +84,36 @@ describe("AgentEditor, an agent's tool settings", () => {
     expect(page.row("web_search")!.textContent).toContain(`pi: unavailable: ${OFF}`);
   });
 
-  it("with the server's web_search off, an agent that does not grant it picks its own provider first, then grants it, and saves both", async () => {
-    const OFF = "web_search is turned off in settings";
-    const off = toolChoices([{ ...SEARCH, provider: "off", available: false, reason: OFF, resolves: { pi: `unavailable: ${OFF}`, "claude-agent": `unavailable: ${OFF}`, codex: `unavailable: ${OFF}` } }, FETCH]);
+  // An agent that grants only read, on a server whose capabilities mark web_search unavailable under `choices`; `grant`
+  // is web_search's tick in its Tools list.
+  async function withoutSearch(providerChoices: typeof choices) {
     const offCaps = { ...caps, tools: caps.tools.map((t) => (t.name === "web_search" ? { ...t, available: false } : t)) };
     const base = agentWith();
     const agent: Agent = { ...base, definition: { ...base.definition, tools: ["read"] }, tools: [{ name: "read", permission: "allow" as const, permission_from: "default" as const, default_permission: "allow" as const, permissions: ["allow" as const, "ask" as const, "deny" as const] }] };
-    const page = await open(agent, { providerChoices: off, editorCaps: offCaps });
-    const grant = () => page.host.querySelector<HTMLInputElement>('input[value="web_search"]')!;
-    // The server's off is the only obstacle: the grant waits for a provider of the agent's own, offered before it.
-    expect(grant().disabled).toBe(true);
+    const page = await open(agent, { providerChoices, editorCaps: offCaps });
+    return { ...page, grant: () => page.host.querySelector<HTMLInputElement>('input[value="web_search"]')! };
+  }
+
+  it("with the server's web_search unavailable (Parallel, no key), an agent that does not grant it picks its own provider first, then grants it, and saves both", async () => {
+    const NO_KEY = "PARALLEL_API_KEY is not set";
+    const page = await withoutSearch(toolChoices([{ ...SEARCH, provider: "parallel", available: false, reason: NO_KEY, resolves: { pi: `unavailable: ${NO_KEY}`, "claude-agent": `unavailable: ${NO_KEY}`, codex: `unavailable: ${NO_KEY}` } }, FETCH]));
+    // The server's pick is the only obstacle: the grant waits for a provider of the agent's own, offered before it.
+    expect(page.grant().disabled).toBe(true);
     expect(page.row("web_search")).toBeTruthy();
     await page.choose("web_search", "exa-keyless");
-    expect(grant().disabled).toBe(false);
-    await act(async () => { grant().click(); });
+    expect(page.grant().disabled).toBe(false);
+    await act(async () => { page.grant().click(); });
     await page.click(/^Save revision$/);
     expect(page.saves[0].tool_settings).toEqual({ web_search: { provider: "exa-keyless" } });
     expect(page.saves[0].tools).toContain("web_search");
+  });
+
+  it("with the server's web_search off, a ceiling over an agent's pick, the agent's own provider leaves the grant disabled: its runs would get no search", async () => {
+    const OFF = "web_search is turned off in settings";
+    const page = await withoutSearch(toolChoices([{ ...SEARCH, provider: "off", available: false, reason: OFF, resolves: { pi: `unavailable: ${OFF}`, "claude-agent": `unavailable: ${OFF}`, codex: `unavailable: ${OFF}` } }, FETCH]));
+    expect(page.grant().disabled).toBe(true);
+    await page.choose("web_search", "exa-keyless");
+    expect(page.grant().disabled).toBe(true);
   });
 
   it("what a tool resolves to is the server's word only for the model it was read for: another model in the form says once saved", async () => {

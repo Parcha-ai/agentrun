@@ -11,8 +11,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolSchemaProblems, type HostSkill } from "@parcha/agentrun-kernel";
-import type { AdapterEvent, AdapterSession, AgentAdapter, GateCall, HostTool, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
+import type { AdapterEvent, AgentAdapter, GateCall, HostTool, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
+import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { INTERRUPT_MS, openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
@@ -36,6 +36,8 @@ export interface OpenCodeProvider {
   /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata). OpenCode can
    *  neither set nor override them, and they never reach its process. Send a gateway's only to it. */
   headers?: Readonly<Record<string, string>>;
+  /** The upstream is a LiteLLM gateway, as the host's configuration says (ModelProxyOptions.gateway). */
+  gateway?: "litellm";
 }
 
 export interface OpenCodeAdapterOptions {
@@ -206,20 +208,27 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).
       const holdsTurn = (folded: typeof initial) => Boolean(recoveryNote(folded)) || pendingSubmissions(folded).length > 0;
-      let state: AdapterSession["state"] = holdsTurn(initial)
-        ? "open_turn"
-        : initial.submissions.length === 0 && turnsIn(drive).length === 0 ? "new" : "idle";
+      const session = createSessionController({
+        name: "opencode",
+        initial: holdsTurn(initial) ? "open_turn"
+          : initial.submissions.length === 0 && turnsIn(drive).length === 0 ? "new" : "idle",
+        holdsTurn: () => holdsTurn(drive.state()),
+        // Interrupt gives OpenCode a chance to abort first. Only close
+        // unconditionally halts the drive.
+        halt(reason) {
+          if (reason.kind === "closed") drive.halt?.(reason);
+        },
+        closeHost,
+      });
 
-      let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
-      let closed = false;
       // Whether this session's interrupt stopped the turn in flight (its end is not written: the turn stays open).
       let interrupted = false;
       const run = () => {
         const before = turnsIn(drive).length;
         const current = drive;
-        state = "idle";
         interrupted = false;
-        running = (async () => {
+        return session.start(async (finish) => {
+          let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string };
           // The turn's answer cut at the model's output limit, as its end in the records says: told on its turn_end.
           let cut: { stopReason: "length"; outputTokens?: number } | undefined;
@@ -229,7 +238,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
             if (ended?.stopReason === "length") cut = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}) };
             // A turn its interrupt stopped has no end in the records (it stays open): interrupted.
             outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : interrupted || driveEnd === "interrupted" ? { status: "interrupted" } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
-            if (driveEnd === "interrupted" && holdsTurn(current.state())) state = "open_turn";
+            if (driveEnd === "interrupted" && holdsTurn(current.state())) next = "open_turn";
           } catch (error) {
             // Stopped by the session or its host: interrupted. Halted by anything else: failed, naming why.
             outcome = current.signal.aborted
@@ -238,17 +247,17 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
             // A stop that landed before this turn ran (while send() was still recording its prompt) found no turn to stop,
             // and reads the session as it was: the turn is open now, its prompt pending, so it reads open_turn (#1565, as
             // codex's adapter does).
-            if (current.signal.aborted) state = holdsTurn(current.state()) ? "open_turn" : "idle";
+            if (current.signal.aborted) next = holdsTurn(current.state()) ? "open_turn" : "idle";
           }
+          finish(next);
           io.onEvent({ type: "turn_end", status: outcome.status, ...(cut && outcome.status === "completed" ? cut : {}) });
           return outcome;
-        })();
-        return running;
+        });
       };
       // A drive that was halted holds the session no more: the next turn opens a fresh one, on the same writer.
       const ready = async () => {
-        if (closed) throw new Error("opencode: the session is closed");
-        if (running) await running;
+        if (session.phase === "closed") throw new Error("opencode: the session is closed");
+        if (session.running) await session.running;
         if (drive.signal.aborted && !io.signal.aborted) drive = await open();
       };
 
@@ -264,32 +273,33 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
         origin: options.provider.origin,
         credential: async () => (await options.provider.credential()) ?? "",
         ...(options.provider.headers ? { headers: options.provider.headers } : {}),
+        ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
         ...(options.price ? { price: options.price } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),
       }, randomBytes(32).toString("base64url"));
       let hostClosed = false;
-      const closeHost = async () => {
+      async function closeHost() {
         if (hostClosed) return;
         hostClosed = true;
         await hostPort.close().catch(() => {});
-      };
+      }
       io.signal.addEventListener("abort", () => void closeHost(), { once: true });
       if (io.signal.aborted) await closeHost();
       return {
-        get state() { return state; },
+        get state() { return session.state; },
         async send(text) {
           await ready();
           await drive.submit({ id: randomUUID(), kind: "prompt", text });
           void run();
         },
         async recover() {
-          if (state !== "open_turn") throw new Error("opencode: there is no turn to recover");
+          if (session.state !== "open_turn") throw new Error("opencode: there is no turn to recover");
           await ready();
           void run();
         },
         async settleOpenTurn(options = {}) {
-          if (state !== "open_turn") throw new Error("opencode: there is no turn to settle");
+          if (session.state !== "open_turn") throw new Error("opencode: there is no turn to settle");
           await ready();
           // The turn's end in the session's own transcript, as a turn that ends writes it: the next open finds no open turn,
           // and the next turn carries no recovery of this one. Nothing is sent, and OpenCode is not started. A prompt the turn
@@ -299,12 +309,9 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
           const sent = sentSubmissions(folded);
           const unsent = (recoveryNote(folded)?.turn.placed ?? []).filter((id) => !sent.has(id));
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
-          state = "idle";
+          session.settled();
         },
-        async turnEnd() {
-          if (!running) throw new Error("opencode: no turn is in flight");
-          return running;
-        },
+        turnEnd: session.turnEnd,
         async interrupt() {
           // OpenCode is asked to end the turn (it stops spending), and no end is written for it, as codex's interrupt
           // writes none: the turn stays open, its host settles it (a person's stop), or the next process resumes it (the
@@ -312,21 +319,16 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
           interrupted = true;
           const stopped = control ? await control.interrupt(INTERRUPT_MS).catch(() => false) : false;
           if (!stopped) drive.halt?.(new SessionHalt("interrupted"));
-          await running?.catch(() => {});
-          // A turn the halt stopped is still open in the session (a halt writes no end, and a prompt it stopped before the
-          // drive placed it is still pending): open_turn, so a host that is done with it settles it here.
-          if (holdsTurn(drive.state())) state = "open_turn";
+          return session.interrupt();
         },
         async close() {
-          if (closed) return;
-          closed = true;
-          drive.halt?.(new SessionHalt("closed"));
-          await running?.catch(() => {});
-          await closeHost();
+          // Only the first OpenCode caller waits for the turn and host port.
+          if (session.phase === "closed") return;
+          return session.close();
         },
         // The session's one model route, for the host's own request beside OpenCode's: the session's host port, which
         // never restarts once closed.
-        port: (label: string) => (closed || hostClosed ? undefined : { url: `${hostPort.url}`, key: hostPort.sideKey(label), model: modelFor(spec), api: "openai-responses" as const }),
+        port: (label: string) => (session.phase === "closed" || hostClosed ? undefined : { url: `${hostPort.url}`, key: hostPort.sideKey(label), model: modelFor(spec), api: "openai-responses" as const }),
       };
     },
   };

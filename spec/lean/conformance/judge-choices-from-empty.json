@@ -1,0 +1,52 @@
+{
+  "description": "A judge whose choicesFrom holds no question map fails with invalid_runtime_choice before its judge is asked.",
+  "workflow": {
+    "v": 2,
+    "name": "refund-pick",
+    "schemas": {
+      "Any": {
+        "type": "object"
+      },
+      "Asked": {
+        "type": "object"
+      }
+    },
+    "output": {
+      "schemaId": "Any",
+      "path": "picked"
+    },
+    "root": {
+      "node": "judge",
+      "label": "pickRefund",
+      "state": {
+        "note": "{note}"
+      },
+      "out": "Asked",
+      "as": "picked",
+      "choicesFrom": "{plan.questions}"
+    }
+  },
+  "input": {
+    "note": "Refund the April desk.",
+    "plan": {
+      "questions": {}
+    }
+  },
+  "script": {},
+  "expected": {
+    "valid": true,
+    "outcome": "failed",
+    "error": {
+      "kind": "state",
+      "reason": "invalid_runtime_choice",
+      "label": "pickRefund",
+      "path": "plan.questions"
+    },
+    "events": {
+      "/root": [
+        "node.start:pickRefund",
+        "node.end:pickRefund:failed"
+      ]
+    }
+  }
+}

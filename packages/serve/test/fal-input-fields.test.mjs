@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { falJob } from "../dist/fal-gateway.js";
-import { falInputFieldsOf, falLengthRules } from "../dist/fal-length-rule.js";
+import { falInputFieldsOf, falInputSchemaOf, falLengthRules } from "../dist/fal-length-rule.js";
 
 const BASE = "https://gw.example";
 const KEY = "sk-run-key-1";
@@ -127,4 +127,28 @@ test("the kept readings carry each endpoint's input fields from the one OpenAPI 
   assert.equal(reads, 1, "one read serves the rule and the fields");
   const failed = falLengthRules({ read: async () => { throw new Error("offline"); } });
   assert.match((await failed.inputFor(REF, signal)).why, /could not be read \(offline\)/);
+});
+
+// A media run stages a named model's file fields by its input schema, read from the same OpenAPI document (one read, kept
+// with the fields) where fal's catalog has no row for the model; its references resolve from the schema itself.
+test("the input schema fal's OpenAPI states is read with the fields, its references kept resolvable", async () => {
+  const read = falInputSchemaOf(refDocument, REF);
+  assert.deepEqual(read, {
+    schema: {
+      type: "object",
+      properties: refDocument.components.schemas.RefInput.properties,
+      required: [],
+      components: { schemas: refDocument.components.schemas },
+    },
+  });
+  assert.match(falInputSchemaOf({ paths: {} }, REF).why, /no input schema/);
+
+  let reads = 0;
+  const rules = falLengthRules({ read: async () => (reads += 1, refDocument) });
+  const signal = new AbortController().signal;
+  assert.deepEqual(await rules.schemaFor(REF, signal), read);
+  assert.equal((await rules.inputFor(REF, signal)).fields.length, 4);
+  assert.equal(reads, 1);
+  const failed = falLengthRules({ read: async () => { throw new Error("offline"); } });
+  assert.match((await failed.schemaFor(REF, signal)).why, /could not be read \(offline\)/);
 });

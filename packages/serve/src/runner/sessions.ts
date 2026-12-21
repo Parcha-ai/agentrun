@@ -12,9 +12,11 @@
 // checked inside the commit that appends.
 import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, type Cursor, type Harness, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
-import { SessionFenced, type SessionRecord, type SessionStore, type SessionWriter } from "@parcha/agentrun-kernel";
+import { reportedTurns, SessionFenced, type SessionRecord, type SessionStore, type SessionWriter } from "@parcha/agentrun-kernel";
 import { type Claim, Fenced, type Store } from "../store/store.js";
 import { KINDS, type SessionKeyData } from "./journal-kinds.js";
+import { DECISION_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { admittingDecision } from "./decision-ticket.js";
 import { ClaimLost } from "./runner.js";
 
 const PAGE = 500;
@@ -77,7 +79,7 @@ export function journalSessions(harness: Harness, context: Context, store: Pick<
     const id = await find(key);
     const out: SessionRecord[] = [];
     if (id) await scan(id, (entry) => out.push({ kind: entry.kind, data: (entry.data ?? null) as SessionRecord["data"] }));
-    return out;
+    return reportedTurns(out);
   };
 
   /** One commit through the run's Harness: refused SessionFenced once the claim's fence refuses it, and for good. */
@@ -148,7 +150,16 @@ export function journalSessions(harness: Harness, context: Context, store: Pick<
           await commit(key, async (tx) => {
             // Checked in the commit: an open that resolved before it fences this writer, whatever its own timing.
             if (holders.get(key) !== holder) throw new SessionFenced(key);
-            for (const record of records) await tx.appendEntry(conversation, { kind: record.kind, data: record.data as never });
+            for (const record of records) {
+              const entry = await tx.appendEntry(conversation, { kind: record.kind, data: record.data as never });
+              if (key !== DECISION_SESSION || record.kind !== "runner.request") continue;
+              const scope = admittingDecision.getStore();
+              const data = record.data as { model: string; turn: number; ledgerId?: string };
+              if (scope && data.model === "decision:" + scope.decisionId) {
+                scope.ticket = { decisionId: scope.decisionId, entry: Number(entry.id), turn: data.turn,
+                  ...(data.ledgerId && { ledgerId: data.ledgerId }) };
+              }
+            }
           });
         },
       };

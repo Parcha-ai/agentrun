@@ -147,6 +147,7 @@ test("an inline definition is refused in POST /agents' own words, and the extern
 function shapeOf(value, ids) {
   const text = JSON.stringify(value, (_key, v) => {
     if (typeof v !== "string") return v;
+    if (_key === "completed_turn" && /^\d+\.\d+$/.test(v)) return "<turn>";
     let s = v;
     for (const [id, name] of ids) s = s.split(id).join(name);
     return /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(s) ? "<time>" : s;
@@ -169,7 +170,20 @@ test("a run started inline reads exactly as a run of an agent made with POST /ag
   assert.deepEqual(started(external_.body), started(plain.body), "the 202");
   await follow(api, plain.body.run_id, ["completed"]);
   await follow(api, external_.body.run_id, ["completed"]);
-  const read = async (path, run) => shapeOf((await api("GET", path)).body, ids(run));
+  const read = async (path, run) => {
+    const body = shapeOf((await api("GET", path)).body, ids(run));
+    if (path.endsWith("/timeline")) {
+      // A poll before the answer can move usage to the end and leave gaps.
+      // Compare the order and every row field except the absolute sequence.
+      let previous = -1;
+      for (const row of body.rows) {
+        assert.ok(Number.isInteger(row.seq) && row.seq > previous);
+        previous = row.seq;
+        delete row.seq;
+      }
+    }
+    return body;
+  };
   for (const path of ["", "/timeline"]) {
     assert.deepEqual(await read(`/runs/${external_.body.run_id}${path}`, external_.body), await read(`/runs/${plain.body.run_id}${path}`, plain.body), `GET /runs/{id}${path}`);
   }

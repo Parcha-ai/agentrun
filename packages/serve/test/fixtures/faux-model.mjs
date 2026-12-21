@@ -65,6 +65,8 @@ function replyTo(context, faux) {
   const browse = first.includes("Browse the example page");
   // Files the page as evidence with browser_read, then delivers the record.
   const read = first.includes("Read the example page");
+  // A model node that searches the web once for what follows "Search the web for " (up to its full stop), then submits.
+  const nodeSearch = /Search the web for ([^.]+)\./.exec(first)?.[1];
   // "Use the learned workflow <name> on <question>.": the run's learned_workflow, then its answer as the tool said it.
   const learned = /Use the learned workflow (\S+) on (.+?)\.$/.exec(first);
   // "Reply with the learned workflow <name>'s output on <question>.": the run's learned_workflow, then its output as the
@@ -136,6 +138,8 @@ function replyTo(context, faux) {
         }), { stopReason: "toolUse" });
       })();
     }
+    if (nodeSearch && results === 0) return faux.message(faux.toolCall("web_search", { objective: nodeSearch, n: 2 }), { stopReason: "toolUse" });
+    if (nodeSearch && results === 1) return faux.message(faux.toolCall("submit", { answer: 42 }), { stopReason: "toolUse" });
     if ((browse || read) && results === 0) return faux.message(faux.toolCall(read ? "browser_read" : "snapshot", {}), { stopReason: "toolUse" });
     if ((browse || read) && results === 1) return faux.message(faux.toolCall("submit", { answer: 42 }), { stopReason: "toolUse" });
     if (answered) return faux.message("Submitted.");
@@ -403,6 +407,9 @@ function replyTo(context, faux) {
   // "Hold the follow-up until <file>.": the first turn answers at once; a follow-up's turn waits for the file.
   const followHeld = /^Hold the follow-up until (\S+)\.$/.exec(first);
   if (followHeld) return users.length === 1 ? faux.message("First.") : untilExists(followHeld[1]).then(() => faux.message("Followed."));
+  // "Fail in these words: <text>": the provider refuses the request in exactly <text>.
+  const failWords = /^Fail in these words: (.+)$/.exec(first);
+  if (failWords) return faux.message("", { stopReason: "error", errorMessage: failWords[1] });
   // "Fail once <file> exists.": works until the test makes the file, then the provider refuses the request.
   const failOnce = /^Fail once (.+?) exists\.$/.exec(first);
   if (failOnce && users.length === 1) return untilExists(failOnce[1]).then(() => faux.message("", { stopReason: "error", errorMessage: "the provider refused the request" }));

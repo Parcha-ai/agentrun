@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useLabels } from "../labels";
 import { cn } from "../lib/cn";
 
 // A copy of the console's field (apps/console/src/components/ui/field.tsx), reduced to what the workflow views use, so they import nothing
@@ -35,11 +36,12 @@ export function Field({ label, id, required, optional, note, hint, error, warnin
   label: React.ReactNode; id?: string; required?: boolean; optional?: boolean; note?: React.ReactNode; hint?: React.ReactNode; error?: React.ReactNode; warning?: React.ReactNode;
   aside?: React.ReactNode; group?: boolean | "heading"; className?: string; children: React.ReactNode;
 }) {
+  const words = useLabels();
   const auto = React.useId();
   const control = id ?? `${auto}-control`;
   const [labelId, noteId, hintId, errorId, warningId] = [`${auto}-label`, `${auto}-note`, `${auto}-hint`, `${auto}-error`, `${auto}-warning`];
   const describedBy = [note && noteId, hint && hintId, error && errorId, warning && warningId].filter(Boolean).join(" ") || undefined;
-  const heading = <>{label}{required && <span className="text-destructive-text" aria-hidden> *</span>}{optional && <span className="font-normal normal-case text-muted-foreground"> (optional)</span>}</>;
+  const heading = <>{label}{required && <span className="text-destructive-text" aria-hidden> *</span>}{optional && <span className="font-normal normal-case text-muted-foreground"> {words.optional}</span>}</>;
   return (
     <div className={className} {...(group === true ? { role: "group", "aria-labelledby": labelId, "aria-describedby": describedBy } : {})}>
       <div className="mb-2 flex items-center justify-between gap-3">

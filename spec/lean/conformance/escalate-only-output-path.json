@@ -1,0 +1,53 @@
+{
+  "description": "A workflow whose nodes write no key ends only by escalating: its output path names nothing and it validates.",
+  "workflow": {
+    "v": 2,
+    "name": "gate-only",
+    "schemas": {
+      "Any": {
+        "type": "object"
+      }
+    },
+    "output": {
+      "schemaId": "Any",
+      "path": "absent"
+    },
+    "root": {
+      "node": "chain",
+      "steps": [
+        {
+          "node": "escalate",
+          "label": "gate",
+          "when": {
+            "predicate": "field_true",
+            "path": "review"
+          },
+          "kind": "review",
+          "stage": "gate",
+          "summary": "Needs a person."
+        }
+      ]
+    }
+  },
+  "input": {
+    "review": true
+  },
+  "script": {},
+  "expected": {
+    "valid": true,
+    "outcome": "escalated",
+    "state": {
+      "review": true
+    },
+    "escalation": {
+      "kind": "review",
+      "stage": "gate",
+      "label": "gate"
+    },
+    "events": {
+      "/root/steps/0": [
+        "escalate.evaluated:gate:true"
+      ]
+    }
+  }
+}

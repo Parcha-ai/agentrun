@@ -1,8 +1,8 @@
 // Lays the CLI harnesses an image runs into the image itself, at its build (the Dockerfile's AGENTRUN_BAKE_HARNESSES):
 // each by the same `npm ci` a first use runs (src/harness-install.ts npmInstall), from the lock serve ships, at the pin
 // its adapter names, into <root>/<harness>@<version>-<platform>. The build then writes <root> into
-// /etc/agentrun/baked-harnesses, root's and read-only (packages/serve/docker/Dockerfile does): a server links its data's
-// harness folder to that install and fetches nothing at run time. Each install is sealed (sealBake) once laid, its
+// /etc/agentrun/baked-harnesses, root's and read-only (packages/serve/docker/Dockerfile does): the server loads each verified
+// install directly, with no link from its data or fetch at run time. Each install is sealed (sealBake) once laid, its
 // programs left exec-only, and a server's user checks them by their seal, unread, only under the root that file names.
 // AGENTRUN_BAKED_HARNESSES=<root> alone serves an image built before that file, whose programs are readable.
 // agy, a pinned native archive its owner installs (harness-owned.ts), is laid by that same checked download and unpack
@@ -22,7 +22,7 @@ if (!root || !list) {
   console.error("usage: node scripts/bake-harnesses.mjs <root> <harness>[,<harness>...]");
   process.exit(2);
 }
-// The build's own environment, without what would turn the install into a link or a refusal.
+// The build lays its own install regardless of the server's runtime settings.
 const env = { ...process.env };
 delete env.AGENTRUN_BAKED_HARNESSES;
 delete env.AGENTRUN_API_ONLY;
@@ -40,10 +40,9 @@ for (const id of list.split(",").map((each) => each.trim()).filter(Boolean)) {
   const pins = await PINS[id]();
   const dir = bakedDirOf(root, id, pins);
   // fromImage: false: the build lays the install, so it never looks for one (the image's root file may already name this
-  // root, and an install already here is laid again, not linked over itself).
+  // root, and an install already here is laid again).
   await npmInstall(entry, dir, pins, { env, fromImage: false });
-  // Its seal beside it: the digest of its tree and of the lock it was laid from, which a server checks before it links the
-  // install and again at every claim, so a tree changed or cut short since is never used.
+  // Each claim checks the tree and lock digests against this seal before loading from the image.
   await sealBake(entry, dir, pins);
   console.log(`bake-harnesses: ${entry.package}@${pins.version} for ${pins.platform} in ${dir}`);
 }

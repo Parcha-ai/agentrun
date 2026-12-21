@@ -1,0 +1,94 @@
+// A runner's loop held until a supervisor kills it (its heartbeat stale) still names what held it: the stall watch's
+// worker writes the line itself while the hold is under way (stall-profile.ts heldFd), since the held thread can't, and a
+// SIGKILL leaves the line written. A hold in one native call, which V8's profiler can't sample, is said as
+// `profile=unanswered`. One line a hold, at most HELD_LINE_MAX characters: function names, files, lines, counts, ms and
+// the open steps' names alone.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { closeSync, mkdtempSync, openSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+const { bytesAtMost, heldLine, HELD_LINE_MAX, HELD_PATH_MAX, startStallProfile } = await import("../dist/stall-profile.js");
+
+const CHILD = fileURLToPath(new URL("./fixtures/stall-held-child.mjs", import.meta.url));
+
+/** The lines child `kind` writes until `done` reads them so, then the child killed with SIGKILL, and its lines after. */
+async function killedMidHold(kind, done, ms = 30_000) {
+  const child = spawn(process.execPath, [CHILD, kind], { stdio: ["ignore", "pipe", "inherit"] });
+  let out = "";
+  child.stdout.on("data", (chunk) => (out += chunk));
+  const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve(signal)));
+  try {
+    for (const end = Date.now() + ms; !done(out.split("\n")) && Date.now() < end; ) await sleep(50);
+    // A second line would be written within this wait, were one to come.
+    await sleep(1_500);
+  } finally {
+    child.kill("SIGKILL");
+  }
+  assert.equal(await exited, "SIGKILL");
+  return out.split("\n").filter(Boolean);
+}
+
+const profiled = (lines) => lines.filter((line) => / event=runner_stall_profile /.test(line));
+
+test("a hold killed by SIGKILL mid-hold leaves its line: the function that held the loop, the hold so far and the steps open before it", { timeout: 60_000 }, async () => {
+  const lines = await killedMidHold("js", (now) => profiled(now).length > 0);
+  assert.ok(lines.includes("holding"));
+  const said = profiled(lines);
+  assert.equal(said.length, 1, `one line a hold: ${JSON.stringify(said)}`);
+  const [line] = said;
+  assert.match(line, /^at=\S+ event=runner_stall_profile runner=pod-1-r1 started_after_ms=\d+ samples=\d+ top1="\d+% [^"]*stall-held-child\.mjs:\d+[^"]*"/);
+  assert.match(line, / still_held=1 held_ms=(\d+) before_steps=run_1:workspace\.write:4096 before_open=1 before_rss_mib=\d+ before_heap_mib=\d+ before_external_mib=\d+ level=warn$/);
+  assert.ok(Number(/ held_ms=(\d+)/.exec(line)[1]) >= 1_000, "said while held, a profile's length in");
+  assert.ok(line.length <= HELD_LINE_MAX);
+});
+
+test("a hold in one native call is said as unanswered, before the kill", { timeout: 60_000 }, async () => {
+  const lines = await killedMidHold("native", (now) => profiled(now).length > 0);
+  const said = profiled(lines);
+  assert.equal(said.length, 1, JSON.stringify(said));
+  assert.match(said[0], /^at=\S+ event=runner_stall_profile runner=pod-1-r1 started_after_ms=\d+ profile=unanswered still_held=1 held_ms=\d+ before_steps=run_1:workspace\.write:4096 before_open=1 before_rss_mib=\d+ before_heap_mib=\d+ before_external_mib=\d+ level=warn$/);
+});
+
+test("the held line's format: its fields as given, each path cut, the whole line capped", () => {
+  const watch = { event: "runner_stall_profile", fields: { runner: "pod-1-r1" } };
+  const own = { started_after_ms: 512, samples: 190, top1: `91% ${"f".repeat(1_000)} a.js:1`, top2: "5% g b.js:2" };
+  const line = heldLine(watch, own, 10_600.4);
+  assert.match(line, /^at=\S+ event=runner_stall_profile runner=pod-1-r1 started_after_ms=512 samples=190 top1="91% f+…" top2="5% g b\.js:2" still_held=1 held_ms=10600 level=warn$/);
+  assert.equal(/top1="([^"]*)"/.exec(line)[1].length, HELD_PATH_MAX);
+  const many = heldLine(watch, Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`top${i}`, "x".repeat(HELD_PATH_MAX)])), 1);
+  assert.ok(Buffer.byteLength(many) <= HELD_LINE_MAX && Buffer.byteLength(many) > HELD_LINE_MAX - 4, `${Buffer.byteLength(many)} bytes`);
+  assert.match(many, /… level=warn$/);
+});
+
+test("a line cut to the cap counts UTF-8 bytes, cut at a character", () => {
+  const line = `at=1 event=runner_stall_profile top1="${"é".repeat(3_000)}" level=warn`;
+  const cut = bytesAtMost(line, HELD_LINE_MAX);
+  assert.ok(Buffer.byteLength(cut) <= HELD_LINE_MAX, `${Buffer.byteLength(cut)} bytes`);
+  assert.ok(Buffer.byteLength(cut) > HELD_LINE_MAX - 4, "cut no shorter than a character needs");
+  assert.match(cut, /é… level=warn$/);
+  assert.equal(bytesAtMost("short level=warn", HELD_LINE_MAX), "short level=warn");
+});
+
+test("a line the worker wrote while the loop was held goes to the log exporter once the loop is back, and to no stream again", { timeout: 60_000 }, async (t) => {
+  const file = join(mkdtempSync(join(tmpdir(), "held-line-")), "out.log");
+  const fd = openSync(file, "a");
+  t.after(() => closeSync(fd));
+  const written = [];
+  const shipped = [];
+  const watch = startStallProfile({ write: (line) => written.push(line), shipped: (line) => shipped.push(line), afterMs: 300, forMs: 1_000, everyMs: 60_000, event: "runner_stall_profile", fields: { runner: "pod-1-r1" }, heldFd: fd });
+  t.after(() => watch.stop());
+  await sleep(1_000);
+  const text = "a long tool result ".repeat(2_000);
+  for (const end = performance.now() + 3_000; performance.now() < end; ) JSON.stringify([...text].reverse());
+  for (const end = Date.now() + 5_000; !shipped.length && Date.now() < end; ) await sleep(50);
+  const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+  assert.equal(lines.length, 1, JSON.stringify(lines));
+  assert.match(lines[0], / still_held=1 held_ms=\d+ level=warn$/);
+  assert.deepEqual(shipped, lines, "the same line, exported");
+  assert.deepEqual(written, [], "never written to the thread's stream again");
+});

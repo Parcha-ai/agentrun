@@ -2,6 +2,7 @@
 // did, its tool calls and its messages, read the same way for every harness, so no harness grades itself. Two sources,
 // one output: a pi run's own records (its pi.tool tasks and its pi.user / pi.assistant entries), and a CLI run's
 // agentrun.* entries (runner/journal-kinds.ts). A run's stop reason is on its run row (its end commit's summary).
+import { reportedTurns } from "@parcha/agentrun-kernel";
 import type { Context } from "@earendil-works/chord/context";
 import { type MessageOrigin, originOf } from "../timeline/index.js";
 import type { ConversationId, ConversationRecord, EntryRecord, SubmissionRecord, TaskRecord } from "@earendil-works/pi-durable";
@@ -76,26 +77,46 @@ export async function journalSubmissions(journal: JournalReads, context: Context
 /** Every entry of the run (the CLI record and pi's entries alike): its conversations and their entries, no task and no
  *  submission read, for a reader of entries alone (an ask, an answer). */
 export async function journalEntries(journal: JournalReads, context: Context): Promise<EntryRecord[]> {
-  const conversations = await scanAll<ConversationRecord>((cursor) => journal.scanConversations({ order: "ascending" } as never, PAGE, cursor as never, context));
   const entries: EntryRecord[] = [];
-  for (const conversation of conversations) {
-    entries.push(...(await scanAll<EntryRecord>((cursor) => journal.scanEntries({ conversationId: conversation.id as ConversationId, order: "ascending" }, PAGE, cursor as never, context))));
-  }
+  for await (const records of rawConversations(journal, context)) entries.push(...reportedTurns(records));
   return entries;
+}
+
+/** Keep conversation boundaries, including across pages. A charge only corrects a turn of its own conversation. */
+export async function* rawConversations(journal: JournalReads, context: Context) {
+  const conversations = await scanAll<ConversationRecord>((cursor) => journal.scanConversations({ order: "ascending" } as never, PAGE, cursor as never, context));
+  for (const conversation of conversations) {
+    yield scanAll<EntryRecord>((cursor) => journal.scanEntries({ conversationId: conversation.id as ConversationId, order: "ascending" }, PAGE, cursor as never, context));
+  }
+}
+
+/** Whether the run's journal holds nothing yet: no entry in any conversation and no submission. At most one row is read
+ *  of each, stopping at the first found, so a long journal costs no more to tell than a short one. */
+export async function journalEmpty(journal: JournalReads, context: Context): Promise<boolean> {
+  for (let cursor: unknown = undefined; ; ) {
+    const page = await journal.scanConversations({ order: "ascending" } as never, PAGE, cursor as never, context);
+    for (const conversation of page.items) {
+      const { items } = await journal.scanEntries({ conversationId: conversation.id as ConversationId, order: "ascending" }, 1, undefined, context);
+      if (items.length > 0) return false;
+    }
+    if (page.next === undefined) break;
+    cursor = page.next;
+  }
+  return (await journal.scanSubmissions({ order: "ascending" } as never, 1, undefined, context)).items.length === 0;
 }
 
 /** A page of the newest-first read (newestRootEntryOf). */
 const TAIL_PAGE = 50;
 
-/** The newest entry of the run's root (its first conversation, as runner.ts reads it) whose kind is one of `kinds`, else
+/** The newest entry of the run's root (its first conversation, as runner.ts reads it) matching `kinds` and the optional filter, else
  *  undefined (none, or no conversation yet). Read newest first, a page at a time, stopping at the page that holds it:
  *  what it reads grows with the entries after that one, never with the run's whole journal. */
-export async function newestRootEntryOf(journal: JournalReads, kinds: readonly string[], context: Context): Promise<EntryRecord | undefined> {
+export async function newestRootEntryOf(journal: JournalReads, kinds: readonly string[], context: Context, matches?: (entry: EntryRecord) => boolean): Promise<EntryRecord | undefined> {
   const [root] = (await journal.scanConversations({ order: "ascending" } as never, 1, undefined, context)).items;
   if (root === undefined) return undefined;
   for (let cursor: unknown = undefined; ; ) {
     const page = await journal.scanEntries({ conversationId: root.id as ConversationId, order: "descending" }, TAIL_PAGE, cursor as never, context);
-    const found = page.items.find((entry) => kinds.includes(entry.kind));
+    const found = page.items.find((entry) => kinds.includes(entry.kind) && (!matches || matches(entry)));
     if (found !== undefined || page.next === undefined) return found;
     cursor = page.next;
   }

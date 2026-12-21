@@ -16,7 +16,8 @@ function fixture({ chargedBy = "parallel" } = {}) {
   const log = [];
   const paid = {
     admit: async (request) => (log.push(["admit", request.id, request.chargedBy ?? null]), { id: request.id, heldUsd: request.holdUsd, stoppedUsd: () => request.holdUsd }),
-    settle: async (id, usd, options) => (log.push(["settle", id, usd, options?.givenBack === true]), usd),
+    settle: async (id, usd, options) => (log.push(["settle", id, usd, options?.awaitingCharge ?? (options?.givenBack === true)]), usd),
+    amend: async (key, price) => (log.push(["amend", key]), price(0.002)),
     spentUsd: () => 0,
     heldUsd: () => 0,
   };
@@ -30,6 +31,18 @@ function fixture({ chargedBy = "parallel" } = {}) {
   const call = (inner) => cap.effect(cap.admittedEffect(inner))({ node: { label: "search-0", tool: "web_search" }, input: {}, executionPath: "0", effect: { id: "e0" } });
   return { log, call };
 }
+
+test("a reserved booking carries the receipt and reports against the same key", async () => {
+  const { log, call } = fixture();
+  await call(async () => {
+    const { paid } = heldBooking();
+    await paid.admit({ id: "inner", name: "search", holdUsd: 0.005, basis: "list", chargedBy: "parallel" });
+    await paid.settle("inner", null, { awaitingCharge: { key: "job" } });
+    assert.equal(await paid.amend("job", (rate) => rate * 2), 0.004);
+  });
+  assert.deepEqual(log[1], ["settle", log[0][1], null, { key: "job" }]);
+  assert.deepEqual(log[2], ["amend", "job"]);
+});
 
 test("a hold its effect never took is given back marked so, at 0, never settled as a charge", async () => {
   const { log, call } = fixture();

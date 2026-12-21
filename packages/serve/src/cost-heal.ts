@@ -9,6 +9,7 @@
 // never waited on by it, so a big store never holds its start. Stopped between runs by `stopped`. A run whose read or
 // write fails is counted and passed, never the sweep's end: its next read heals it. The server says one count line of
 // what it read, healed and failed on, no ids, when it read any.
+import { logLine } from "./print.js";
 import type { Store } from "./store/store.js";
 import { healedOverStore } from "./store-view.js";
 
@@ -36,4 +37,23 @@ export async function healEndedCosts(store: Store, { stopped = () => false, page
     after = ids[ids.length - 1];
     await new Promise((next) => setImmediate(next));
   }
+}
+
+/** Start one pass after the server listens. Stop lets the current run finish before the store closes. */
+export function startCostHeal(store: Store, log: ((line: string) => void) | undefined) {
+  let costHealStopped = false;
+  const costHealSaid = (fields: Record<string, string | number>) => {
+    const line = logLine("cost_heal", fields);
+    if (log) log(line);
+    else process.stderr.write(`agentrun-serve: ${line}\n`);
+  };
+  const costHealed = healEndedCosts(store, { stopped: () => costHealStopped })
+    .then(({ read, healed, failed }) => (read > 0 ? costHealSaid({ read, healed, failed, ...(failed > 0 ? { level: "warn" } : {}) }) : undefined))
+    .catch((error: Error) => costHealSaid({ condition: "cost_heal_failed", error: error.message, level: "error" }));
+  return {
+    stop() {
+      costHealStopped = true;
+      return costHealed;
+    },
+  };
 }

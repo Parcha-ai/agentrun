@@ -4,7 +4,7 @@
 import { clip, PAGE_MAX_BYTES, type Read } from "../page.js";
 import { defineProvider, type ProviderRun, type Reader, readerOf } from "../provider.js";
 import { bare, type Failed, failed, type Hit, keyWide, type Limit, type Search, type SearchAsk, searchBreaker, type Searched } from "../search.js";
-import { firecrawlHits, firecrawlMerged, firecrawlPageOf, firecrawlQueries, firecrawlScrapeOptions } from "./firecrawl.js";
+import { firecrawlHits, firecrawlMerged, firecrawlPageOf, firecrawlQueries, firecrawlScrapeOptions, firecrawlTbsAfter } from "./firecrawl.js";
 import { KEYED_MAX_BYTES, thrownFailure } from "./keyed.js";
 import { type Bounded, callTool, MAX_BYTES, RATE_LIMITED, textBlocks, type Words } from "./mcp.js";
 
@@ -109,11 +109,11 @@ async function firecrawlCall<T>(name: string, args: Record<string, unknown>, wha
 }
 
 /** `ask` searched as keyed Firecrawl searches it: one call per query, at once, merged. Each sends the objective, which
- *  the keyless tool requires. */
+ *  the keyless tool requires, and the ask's after as the tool's time filter (firecrawlTbsAfter) where it has one. */
 async function searchTyped(ask: SearchAsk, options: FirecrawlOptions): Promise<Searched> {
   const { queries, limit } = firecrawlQueries(ask);
   const each = await Promise.all(queries.map((query) =>
-    firecrawlCall<Hit[]>(FIRECRAWL_SEARCH_TOOL, { query, limit, objective: ask.objective, scrapeOptions: firecrawlScrapeOptions() }, "search", KEYED_MAX_BYTES, (json) => firecrawlHits(json.data) ?? failed("error", "UNREADABLE", "Firecrawl's search answered no results this server reads"), options),
+    firecrawlCall<Hit[]>(FIRECRAWL_SEARCH_TOOL, { query, limit, objective: ask.objective, ...(ask.after ? { tbs: firecrawlTbsAfter(ask.after) } : {}), scrapeOptions: firecrawlScrapeOptions() }, "search", KEYED_MAX_BYTES, (json) => firecrawlHits(json.data) ?? failed("error", "UNREADABLE", "Firecrawl's search answered no results this server reads"), options),
   ));
   return firecrawlMerged("firecrawl-keyless", ask, each);
 }

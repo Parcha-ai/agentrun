@@ -17,7 +17,8 @@ import { BOX_IDS } from "../dist/place-offers.js";
 import { providerOptions } from "../dist/computer-keys.js";
 import { computerProviderMakers } from "../dist/workspace/computer-providers.js";
 import { toolKeysOverStore } from "../dist/tool-keys-store.js";
-import { ARCHIL_API_KEY_ENV } from "../dist/workspace/archil-key.js";
+import { ARCHIL_API_KEY_ENV, archilKeyEnv } from "../dist/workspace/archil-key.js";
+import { ARCHIL_CONTROL_URLS } from "../dist/workspace/archil-mount-credential.js";
 import { PROVIDERS as COMPUTER_PROVIDERS } from "@parcha/agentrun-computer";
 import { openSqliteStore } from "../dist/store/index.js";
 import { STORE_FILE } from "../dist/store/sqlite/store.js";
@@ -48,7 +49,7 @@ const CONFINED = existsSync("/usr/bin/setpriv");
 const BOX_KEYS = BOX_IDS.flatMap((id) => COMPUTER_PROVIDERS.find((entry) => entry.id === id).keys.map((key) => key.name)).filter(keyShaped);
 /** The server's own: its tokens (the token and the token list), the seal key its tool keys are kept under, the key it
  *  signs its proofs to its runners with, and the boxes' keys. */
-const SERVER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", "AGENTRUN_RELAY_SIGNING_KEY", ...BOX_KEYS];
+const SERVER_ONLY = ["AGENTRUN_JEV_OPERATOR_KEY", "AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", "AGENTRUN_RELAY_SIGNING_KEY", ...BOX_KEYS];
 /** Every secret serve and a run's process read: each must be on the launcher's list. */
 /** The decision keys: held by the server like the rest, and handed to a workflow run's process only on its decision
  *  descriptor, for its decision provider (decisions.ts), never with the run's secrets. */
@@ -294,7 +295,7 @@ test("started by its launcher, no process of its user holds a secret in its envi
 
 /** The account keys serve reads for its computer providers and for Archil, by the modules that name them: each key a
  *  computer descriptor declares that is named like a key (not DAYTONA_API_URL or ORGO_WORKSPACE_ID), and Archil's. */
-const ACCOUNT_KEYS = [...new Set([...COMPUTER_PROVIDERS.flatMap((provider) => provider.keys.map((key) => key.name)).filter(keyShaped), ARCHIL_API_KEY_ENV])];
+const ACCOUNT_KEYS = [...new Set([...COMPUTER_PROVIDERS.flatMap((provider) => provider.keys.map((key) => key.name)).filter(keyShaped), ARCHIL_API_KEY_ENV, ...Object.keys(ARCHIL_CONTROL_URLS).map(archilKeyEnv)])];
 
 // The boxes' keys are read from the descriptors, so a change to which providers are boxes could shrink them unseen:
 // Daytona's and Modal's, the boxes the hand list named before, stay among them.

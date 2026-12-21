@@ -4,6 +4,7 @@
 // the key's spend has billed it already, and `usd` less `tools_usd` is what the key was spent on.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { journalEntries } from "../dist/runner/journal-reader.js";
 import { usageLinesOf, withoutModelKeyed } from "../dist/run-usage.js";
 import { bookedSpend, costWordsOf } from "../dist/runner/metrics.js";
 
@@ -37,6 +38,28 @@ test("a gateway fal job's charge is on fal's tools line marked on_model_key, apa
   ]);
   near(total.usd, 0.058, "the run's cost counts every charge, the gateway's among them");
   for (const one of lines) if (one.on_model_key === undefined) assert.ok(!("on_model_key" in one), "absent, never false");
+});
+
+test("a late report changes the run's cost once and stays off the separately billed tools subtotal", async () => {
+  const rows = [
+    ...keys(),
+    e(9, "runner.request", { turn: 1, heldUsd: 1, model: "paid:fal example", paid: true, charged_by: "fal", tool: "fal", on_model_key: true }),
+    e(9, "runner.turn", { turn: 1, usd: null, awaitingCharge: { key: "receipt" } }),
+    e(7, "runner.charge", { turn: 1, key: "receipt", usd: 3 }),
+    e(9, "runner.charge", { turn: 2, key: "receipt", usd: 4 }),
+    e(9, "runner.charge", { turn: 1, key: "another", usd: 5 }),
+    e(9, "runner.charge", { turn: 1, key: "receipt", usd: 0.125 }),
+    e(9, "runner.charge", { turn: 1, key: "receipt", usd: 9 }),
+  ];
+  const all = await journalEntries({
+    scanConversations: async () => ({ items: [1, 7, 9].map((id) => ({ id })) }),
+    scanEntries: async ({ conversationId }) => ({ items: rows.filter((r) => r.conversationId === conversationId) }),
+  });
+  const { lines, total } = usageLinesOf(all, GATEWAY);
+  assert.deepEqual(lines.map((line) => [line.quantity, line.usd, line.on_model_key]), [[1, 0.125, true]]);
+  assert.equal(total.usd, 0.125);
+  assert.equal(costWordsOf([bookedSpend(withoutModelKeyed(all), "paid")]).usd, 0);
+  assert.equal(rows.find((r) => r.kind === "runner.turn").data.usd, null);
 });
 
 test("tools_usd leaves the charges on the run's model key out: usd less tools_usd is what the key paid for", () => {

@@ -19,19 +19,22 @@
 //   copyFilesInto), PLACE_CONCURRENCY at a time across every start on the server, all within PLACE_TIMEOUT_MS. A file
 //   whose write got no answer, or a 429 or 5xx, is copied again on ARCHIL_BACKOFF, its turn let go while it waits
 //   (workspace/archil-again.ts). A copy that still fails, or whose next try would start past the deadline, refuses the
-//   start in words, and what it wrote is removed. An upload's writes to the uploads disk are tried the same way, for
-//   UPLOAD_WRITE_BUDGET_MS. The launch then says so
-//   (RunLaunch.filesPlaced) and names the disk, so the claim mounts that disk and copies nothing.
+//   start in words (the latter naming the file and its tries, archil-again.ts gaveUpWords), and what it wrote is
+//   removed: tried again on the same backoff for UNDO_BUDGET_MS while the start still holds its run id, once when the
+//   start was refused at its deadline (the id is let go with that refusal), and a folder that still can't be removed is
+//   logged ("files: left:", with its disk and key) for a later sweep to find. An upload's writes to the uploads disk
+//   are tried the same way, for UPLOAD_WRITE_BUDGET_MS. The launch then says so (RunLaunch.filesPlaced) and names the
+//   disk, so the claim mounts that disk and copies nothing.
 // - Retention (sweepUploads): a file older than the retention (AGENTRUN_UPLOAD_RETENTION, default 7d; "off" keeps every
 //   file) that no run in the store names is deleted. A mark of a run the store no longer has, or keeps only as a deleted
 //   run's tombstone (runKeepsUploads), does not count, but a mark younger than MARK_GRACE_MS does: its run may be
 //   starting now, its row not yet written.
 //
 // Mode 1 is uploads.ts alone, unchanged.
-import { type ArchilSettings, loadArchilSettings, serverIdOf } from "./archil-settings.js";
+import { archilPlacementEnabled, type ArchilSettings, loadArchilSettings, runDiskRegion, serverIdOf } from "./archil-settings.js";
 import { ApiError, invalid } from "./errors.js";
 import type { KeyEnv } from "./key-meta.js";
-import type { LaunchDisk, RunLaunch } from "./run-launch.js";
+import type { RunLaunch } from "./run-launch.js";
 import type { Store } from "./store/index.js";
 import { serialBy } from "./files.js";
 import { createHash } from "node:crypto";
@@ -39,14 +42,15 @@ import { type StepFields, stepMarks, stepNow } from "./step-marks.js";
 import { ID, type Json } from "./validate.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
 import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
-import { againAfter, type Backoff, writeAgain } from "./workspace/archil-again.js";
+import { againAfter, archilAnswer, type Backoff, gaveUpWords, writeAgain } from "./workspace/archil-again.js";
+import { type ProviderTell, redactedProviderText } from "./workspace/provider-error-words.js";
 import { availableDisk, diskNamed, ensureDisk } from "./workspace/archil-disks.js";
 import { stderrLog } from "./workspace/computer-intervals.js";
-import { archilApiKey } from "./workspace/archil-key.js";
+import { type ArchilAccount, archilAccount } from "./workspace/archil-key.js";
 import type { ArchilControlOptions } from "./workspace/archil-mount-credential.js";
 import { archilWorkspace } from "./workspace/archil.js";
 import { agentDirName, runKey } from "./workspace/paths.js";
-import { runDiskOf } from "./workspace/run-disk.js";
+import { type RunDisk, runDiskOf } from "./workspace/run-disk.js";
 import { isWorkspaceError, type Workspace, WorkspaceError } from "./workspace/index.js";
 import {
   answerOf, copyFilesInto, type FileRecord, fileSeen, type FileUploadAnswer, recordText, INPUTS_DIR, isUploadedFile, MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, mismatchOf, pathProblem, readyFilesOf, type Received, reservation, sentInOneCall, slots,
@@ -82,14 +86,18 @@ const MARKS = "runs";
  *  (NGHTTP2_ENHANCE_YOUR_CALM), measured live. Two at a time copied 20 files of 10 MiB in 11 to 14 s. */
 export const PLACE_CONCURRENCY = 2;
 /** The pauses between tries of an Archil write that got no answer, or a 429 or 5xx (archil-again.ts archilAgain), at a
- *  start's copy and an upload's write alike: 1 s, doubling, at most 8 s, so a 45 s budget holds about 8 tries. */
-export const ARCHIL_BACKOFF: Backoff = { baseMs: 1_000, capMs: 8_000 };
+ *  start's copy and an upload's write alike: 1 s, doubling, at most 16 s, each its lower half and a random part of the
+ *  rest (so the copies a gateway reset together do not come back together), so a 45 s budget holds about 6 tries. */
+export const ARCHIL_BACKOFF: Backoff = { baseMs: 1_000, capMs: 16_000, jitter: Math.random };
 /** How long an upload's write to the uploads disk (its bytes, its record) is tried, from its first try. */
 export const UPLOAD_WRITE_BUDGET_MS = 45_000;
 
 /** How long a start may spend copying its files (and making its agent's disk, when it has none) before it is refused:
- *  well inside a client's read timeout of a start (grep reads one for 90 s). */
+ *  well inside a client's read timeout of a start (a client reads one for 90 s). */
 export const PLACE_TIMEOUT_MS = 45_000;
+/** How long a refused start's removal of what it wrote is tried, on ARCHIL_BACKOFF: with PLACE_TIMEOUT_MS, still inside
+ *  that read timeout. */
+export const UNDO_BUDGET_MS = 20_000;
 /** A mark younger than this keeps its file whether or not its run is in the store yet. */
 export const MARK_GRACE_MS = 60 * 60_000;
 /** The retention of uploaded files no run names, when AGENTRUN_UPLOAD_RETENTION is not set: 7 days. */
@@ -162,7 +170,7 @@ export class WorkspaceUploads implements UploadStore {
   private write(path: string, data: Uint8Array | string): Promise<void> {
     const again = this.again;
     if (again === undefined) return this.workspace.write(path, data);
-    return writeAgain(() => this.workspace.write(path, data), { baseMs: again.baseMs, capMs: again.capMs, deadlineAt: Date.now() + again.budgetMs });
+    return writeAgain(() => this.workspace.write(path, data), { baseMs: again.baseMs, capMs: again.capMs, ...(again.jitter ? { jitter: again.jitter } : {}), deadlineAt: Date.now() + again.budgetMs });
   }
 
   private exclusive<T>(id: string, work: () => Promise<T>): Promise<T> {
@@ -448,6 +456,8 @@ export interface ArchilUploadsOptions {
    *  tried (default UPLOAD_WRITE_BUDGET_MS): a test's. */
   readonly backoff?: Backoff;
   readonly uploadWriteBudgetMs?: number;
+  /** How long a refused start's removal is tried (default UNDO_BUDGET_MS): a test's. */
+  readonly undoBudgetMs?: number;
   /** Where a start's placing says its step marks (step-marks.ts): the server's log. None, and it says none. */
   readonly log?: (line: string) => void;
 }
@@ -486,21 +496,21 @@ export function archilUploads(options: ArchilUploadsOptions) {
 
   /** The settings and the account key, or undefined in Mode 1. A key that can't be read is 503 in words naming what to
    *  save, never a value. */
-  async function opened(): Promise<{ settings: ArchilSettings; key: string; control: ArchilControlOptions } | undefined> {
-    const settings = await loadArchilSettings(store, env);
-    if (settings === undefined) return undefined;
-    let key: string;
+  async function opened(): Promise<ArchilAccount | undefined> {
+    const defaults = await loadArchilSettings(store, env);
+    return defaults && accountFor(defaults, defaults.region);
+  }
+
+  async function accountFor(defaults: ArchilSettings, region: string): Promise<ArchilAccount> {
     try {
-      key = (await archilApiKey({ env, keys: store.sealedKeys, sealKey })).value;
+      return await archilAccount(region, { defaults, store, env, sealKey, control: options.control });
     } catch (error) {
       throw new ApiError("unavailable", `This server keeps uploads on Archil, and its Archil key can't be read: ${(error as Error).message}`);
     }
-    const control: ArchilControlOptions = { region: settings.region, key: () => key, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}), ...(options.control?.fetch ? { fetch: options.control.fetch } : {}) };
-    return { settings, key, control };
   }
 
-  const diskOf = (settings: ArchilSettings, key: string, diskId: string): ArchilDisk =>
-    (options.control?.makeDisk ?? archilDisk)({ disk: diskId, region: settings.region, s3BaseUrl: settings.s3Url, key: () => key });
+  const diskOf = (account: ArchilAccount, diskId: string): ArchilDisk =>
+    (options.control?.makeDisk ?? archilDisk)({ disk: diskId, region: account.region, s3BaseUrl: account.s3Url, key: account.control.key });
 
   /** The uploads disk's id: found by its name, or made when `make` (the first upload); undefined when it is not there and
    *  not to be made. Archil's refusal is 424 in its words, the key scrubbed. */
@@ -528,35 +538,59 @@ export function archilUploads(options: ArchilUploadsOptions) {
    *  otherwise, with none, a store of no files. */
   async function here(make: boolean): Promise<WorkspaceUploads | undefined> {
     const open = await opened();
-    if (open === undefined) return undefined;
-    const diskId = await uploadsDiskId(open.settings, open.key, open.control, make);
-    return diskId === undefined ? new WorkspaceUploads(emptyWorkspace) : new WorkspaceUploads(archilWorkspace(diskOf(open.settings, open.key, diskId), UPLOADS_KEY), turnsOf(diskId), { ...(options.backoff ?? ARCHIL_BACKOFF), budgetMs: options.uploadWriteBudgetMs ?? UPLOAD_WRITE_BUDGET_MS });
+    return open && uploadsOn(open, make);
+  }
+
+  /** `tell`: a start's (place), so a failed read of an upload's bytes or write of its mark is said under its run, the
+   *  account key redacted; without, under no run. */
+  async function uploadsOn(open: ArchilAccount, make: boolean, tell?: ProviderTell): Promise<WorkspaceUploads> {
+    const diskId = await uploadsDiskId(open, open.control.key(), open.control, make);
+    return diskId === undefined ? new WorkspaceUploads(emptyWorkspace) : new WorkspaceUploads(archilWorkspace(diskOf(open, diskId), UPLOADS_KEY, tell ? { tell } : {}), turnsOf(diskId), { ...(options.backoff ?? ARCHIL_BACKOFF), budgetMs: options.uploadWriteBudgetMs ?? UPLOAD_WRITE_BUDGET_MS });
   }
 
   /** In Mode 2, run `runId`'s files (`launch.files`, checked ready) copied into its folder before its row is written: its
    *  disk resolved as its claim resolves it, then each file at work/inputs/<path>, and each marked as the run's. Undefined
-   *  in Mode 1 (the claim copies them, uploads.ts). A disk that can't be had, a file that can't be read or written, or a
+   *  in Mode 1 (the claim copies them, uploads.ts). A missing account key refuses the start before any copy (503).
+   *  A disk that can't be had, a file that can't be read or written, or a
    *  copy past the time allowed refuses the start in words (424), what it wrote removed. */
   async function place(runId: string, agentId: string, launch: RunLaunch): Promise<Placed | undefined> {
     const ids = launch.files ?? [];
     if (!ids.length) return undefined;
     const open = await opened();
     if (open === undefined) return undefined;
+    const region = await runDiskRegion(store, agentId, launch.archilDisk, open, env);
+    const destination = region === open.region ? open : await accountFor(open, region);
     const timeoutMs = options.placeTimeoutMs ?? PLACE_TIMEOUT_MS;
     const signal = AbortSignal.timeout(timeoutMs);
     const deadlineAt = Date.now() + timeoutMs;
-    const refused = (why: string): ApiError => new ApiError("upstream_failed", `The run's files could not be copied into its folder on Archil, so it was not started: ${why.split(open.key).join("[the key]")}`);
+    const secrets = destination === open ? [open.control.key()] : [open.control.key(), destination.control.key()];
+    const refused = (why: string): ApiError => new ApiError("upstream_failed", `The run's files could not be copied into its folder on Archil, so it was not started: ${secrets.reduce((text, key) => text.split(key).join("[the key]"), why)}`);
     const late = `it took longer than ${timeoutMs / 1000} s`;
     /** The run's folder's parent on its disk, once the disk is resolved: what undo removes the run's folder from. */
     let runs: Workspace | undefined;
-    let disk: { diskId: string; kind: "launch" | "agent" } | undefined;
+    let disk: RunDisk | undefined;
     /** The placing's step marks (step-marks.ts), said once it is done: a refused start says none. */
     const steps: string[] = [];
+    const backoff = options.backoff ?? ARCHIL_BACKOFF;
+    /** A file's copy that failed on each try until the next would have started past the deadline, by its last failure:
+     *  how many tries it had, for words that name it (gaveUpWords), with the time since the placing began. */
+    const gaveUp = new WeakMap<object, { readonly tries: number }>();
+    const copyAgain = (error: unknown, tries: number): number | undefined => {
+      const wait = againAfter(error, tries, backoff);
+      // copyFilesInto stops here too: no try starts at or after the deadline.
+      if (wait !== undefined && Date.now() + wait >= deadlineAt && typeof error === "object" && error !== null) gaveUp.set(error, { tries });
+      return wait;
+    };
+    const copyStartedAt = Date.now();
     const took = (step: string, startedAt: number, fields?: StepFields): void => stepMarks(runId, (line) => void steps.push(line))(step, startedAt, fields);
     // All of the placing (the records read, the run's disk, the marks, the copy) is one piece of work, raced against the
     // deadline: the start answers by then whatever a call to Archil is still waiting on.
+    // The start's workspace, read in its request: neither row says it before the start writes them.
+    const startedIn = workspaceNow();
+    // Archil's own words for a failed read, write or removal go to the runner log under this run's id, its keys redacted.
+    const tell: ProviderTell = { runId, log: stderrLog, secrets };
     const work = (async () => {
-      const uploads = (await here(false))!;
+      const uploads = await uploadsOn(open, false, tell);
       // The records and the run's disk are read side by side: neither needs the other. Both settle before either's failure
       // is told, the records' first, so nothing of a refused start is still being made.
       const diskAt = stepNow();
@@ -564,7 +598,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
         uploads.readyFiles(ids),
         // The claim's resolver, without the run (its row is not written yet): the disk then rides the launch, so every
         // claim of the run mounts this one.
-        runDiskOf({ store, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), control: open.control, signal, availableMs: timeoutMs }),
+        runDiskOf({ store, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), ...(startedIn !== undefined ? { workspace: startedIn } : {}), control: destination.control, defaultRegion: open.region, placement: archilPlacementEnabled(env), signal, availableMs: timeoutMs }),
       ]);
       if (records.status === "rejected") throw records.reason;
       if (resolved.status === "rejected") {
@@ -575,8 +609,8 @@ export function archilUploads(options: ArchilUploadsOptions) {
       disk = resolved.value;
       signal.throwIfAborted();
       took("run.files.disk", diskAt);
-      const runDisk = diskOf(open.settings, open.key, disk.diskId);
-      const runFolders = archilWorkspace(runDisk, `agents/${agentDirName(agentId)}/runs`, { queueMs: 5_000 });
+      const runDisk = diskOf(destination, disk.diskId);
+      const runFolders = archilWorkspace(runDisk, `agents/${agentDirName(agentId)}/runs`, { queueMs: 5_000, tell });
       runs = runFolders;
       // Beside the marks and the copy's look at what inputs/ holds, the run's folders are made from the top down, so each
       // file's put lands at once on an Archil that makes no parent for a put (workspace/archil.ts #put). A folder already
@@ -592,9 +626,6 @@ export function archilUploads(options: ArchilUploadsOptions) {
       // No file is written before its marks are: a mark that fails refuses the start, as the copy's own failure does.
       const ready = Promise.allSettled([marked, folders]).then(() => marked).then(() => took("run.files.ready", readyAt));
       ready.catch(() => undefined);
-      // Archil's own words for a failed write go to the runner log under this run's id.
-      const tell = { runId, log: stderrLog, secrets: [open.key] };
-      const backoff = options.backoff ?? ARCHIL_BACKOFF;
       const copyAt = stepNow();
       /** The longest a file of this start waited for a copy slot (PLACE_CONCURRENCY), in ms. */
       let waited = 0;
@@ -606,18 +637,33 @@ export function archilUploads(options: ArchilUploadsOptions) {
         });
       };
       try {
-        await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId), { tell }), files, (file) => uploads.bytes(file), { concurrency: PLACE_CONCURRENCY, turn, signal, again: { after: (error, tries) => againAfter(error, tries, backoff), deadlineAt }, ready });
+        await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId), { tell }), files, (file) => uploads.bytes(file), { concurrency: PLACE_CONCURRENCY, turn, signal, again: { after: copyAgain, deadlineAt }, ready });
       } finally {
         // Settled before the placing is, so no folder lands after an undo.
         await ready.catch(() => undefined);
       }
       took("run.files.copy", copyAt, { count: files.length, waited: Math.round(waited) });
     })();
-    /** Removes what the placing wrote, once every read and write it started has settled, so none lands after. */
-    const undo = async (): Promise<void> => {
+    /** Removes what the placing wrote, once every read and write it started has settled, so none lands after. With
+     *  `again`, tried again as a copy is (a call that got no answer, a 429 or 5xx; its session let go, archil-disk.ts)
+     *  for UNDO_BUDGET_MS; without, tried once. A folder still there then is left, and said on the runner log with its
+     *  disk and key, for a later sweep to find. */
+    const removeWritten = async (again: boolean): Promise<void> => {
       await work.catch(() => undefined);
-      await runs?.remove(runId, { recursive: true, force: true }).catch(() => undefined);
+      const folders = runs;
+      if (folders === undefined) return;
+      const remove = () => folders.remove(runId, { recursive: true, force: true });
+      try {
+        await (again ? writeAgain(remove, { ...backoff, deadlineAt: Date.now() + (options.undoBudgetMs ?? UNDO_BUDGET_MS) }) : remove());
+      } catch (error) {
+        try {
+          stderrLog(`run ${runId} files: left: ${redactedProviderText(`the run's folder agents/${agentDirName(agentId)}/runs/${runId} on Archil disk ${disk?.diskId ?? "(unknown)"} was not removed after its start was refused: ${archilAnswer(error, secrets)}`, secrets)}`);
+        } catch {}
+      }
     };
+    /** The undo of a start still being answered, or whose caller holds its run id until the undo ends (startRun): no
+     *  other start of the same id can have placed files yet, so the removal may be tried again. */
+    const undo = (): Promise<void> => removeWritten(true);
     try {
       await new Promise<void>((resolve, reject) => {
         const onAbort = () => reject(signal.reason);
@@ -628,19 +674,23 @@ export function archilUploads(options: ArchilUploadsOptions) {
       signal.throwIfAborted();
     } catch (error) {
       if (signal.aborted) {
-        // Answered now; what is still in flight is removed once it settles.
-        void undo();
+        // Answered now; what is still in flight is removed once it settles. Tried once: the run id is let go with this
+        // refusal, so a later start of the same id may place its own files there, and a removal tried again for
+        // UNDO_BUDGET_MS would remove them.
+        void removeWritten(false);
         throw refused(`the copy of its files: ${late}`);
       }
       await undo();
-      throw error instanceof ApiError ? error : refused(String((error as Error)?.message ?? error));
+      if (error instanceof ApiError) throw error;
+      const given = typeof error === "object" && error !== null ? gaveUp.get(error) : undefined;
+      const path = isWorkspaceError(error) ? error.path : undefined;
+      throw refused(given !== undefined && path !== undefined ? gaveUpWords(path, error, given.tries, Date.now() - copyStartedAt) : String((error as Error)?.message ?? error));
     }
     // A log that throws is never the start's failure (step-marks.ts): the files are placed, and the caller needs the undo.
     try {
       for (const line of steps) options.log?.(line);
     } catch {}
-    const launchDisk: LaunchDisk = launch.archilDisk ?? { diskId: disk!.diskId, kind: disk!.kind };
-    return { launch: { ...launch, archilDisk: launchDisk, filesPlaced: true }, undo };
+    return { launch: { ...launch, archilDisk: launch.archilDisk ?? disk!, filesPlaced: true }, undo };
   }
 
   /** One sweep of the uploads disk (WorkspaceUploads.sweep), in Mode 2 with the disk there: the ids deleted. */

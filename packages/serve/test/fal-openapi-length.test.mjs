@@ -51,6 +51,23 @@ async function quote(endpoint, input, { rules, reader = recorded(), unitPrice = 
   return falMeter({ lengths }).quote("run_model", { endpoint_id: endpoint, input }, pricing(unitPrice, unit), signal);
 }
 
+test("reported units need an unambiguous rate when duration is estimated", async () => {
+  const q = await quote(KLING26, { duration: "abc" }, { unitPrice: 0.07 });
+  const item = { status: "completed", request_id: "job", result: { duration: 5 } };
+  const charge = (fields) => q.chargeOf({ structuredContent: { ...item, ...fields } });
+  assert.equal(q.holdUsd, 1.4);
+  assert.equal(charge({}), null, "a video's duration alone is not its billable units");
+  assert.equal(q.unitUsd, 0.14, "the model defaults to audio on");
+  assert.equal(charge({ billable_units: 5 }), 0.7);
+  assert.equal(charge({ billable_units: 5, result: { usage: { cost: 0.6 } } }), 0.6);
+  const ambiguous = await quote(KLING26, { duration: "abc", generate_audio: "auto" }, { unitPrice: 0.07 });
+  assert.equal(ambiguous.unitUsd, undefined, "an unlisted audio setting leaves the rate unknown");
+  assert.equal(ambiguous.chargeOf({ structuredContent: { ...item, billable_units: 5 } }), null);
+  const single = await quote(HAND, { duration: "abc" }, { unitPrice: 0.07 });
+  assert.equal(single.unitUsd, 0.07);
+  assert.equal(single.chargeOf({ structuredContent: { ...item, billable_units: 5 } }), 0.35);
+});
+
 test("an endpoint whose OpenAPI leaves one length field is priced at the duration the job names", async () => {
   const reader = recorded();
   const flash = await quote(FLASH, { prompt: "a fox in the snow", duration: 8 }, { reader, unitPrice: 0.07 });

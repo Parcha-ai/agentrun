@@ -8,6 +8,8 @@
 // a run ends, never loops. Its OOM-kill count is memory-pressure.ts oomKills. Per turn, so a long conversation that met
 // deaths weeks ago is not ended by one now: each new turn is a person's new ask.
 import { readdirSync, readFileSync } from "node:fs";
+import { constants as osConstants } from "node:os";
+import type { FailureCause } from "./failure-cause.js";
 
 /** How many times in one turn a run whose process died is handed back to resume from its journal, across every runner,
  *  before the turn's next death ends it failed. */
@@ -42,6 +44,19 @@ export const RUN_SELF_CLOSE_RESUMES = RUN_DEATH_RESUMES;
 export const closedForGood = (closes: number, resumes: number): string =>
   `the run's harness session closed itself ${closes === 1 ? "once" : `${closes} times`} in this turn, with no stop asked of it and no store fault seen. ${resumes === 0 ? "Its runner resumes no run whose session closed itself" : `It was resumed from its journal after each of the first ${resumes}`}, so the runner ends it here rather than try it again on any runner.`;
 
+/** How many times in one turn a run whose computer could not be started on a claim that resumes its cut turn (a provider
+ *  at capacity, not reached, rate-limiting or refusing the start: run-failure.ts computerStartRefused) is handed back to
+ *  try again, across every runner, before the turn's next such refusal ends it failed in the computer's words. Counted in
+ *  the turn's hand-backs cut retry with neither a death nor a store fault (Claim.selfCloses), the count a self-closed
+ *  Session reads too, so the two causes share it and no turn hands back more than this many times for either. Each
+ *  hand-back waits COMPUTER_REFUSED_BACKOFF_MS, doubling (runner.ts). */
+export const RUN_COMPUTER_REFUSED_RESUMES = 3;
+
+/** The wait before a run handed back for its computer's refused start is claimable again, doubling for each such
+ *  hand-back of its turn: 30 s, 60 s, 120 s, about 3.5 min in all, so a provider's short outage or rate limit passes
+ *  before the run ends. Unless told (RunnerOptions.computerBackoffMs). */
+export const COMPUTER_REFUSED_BACKOFF_MS = 30_000;
+
 /** The count of the turn's deaths, store faults or self-closes this one makes: the store's count before this claim
  *  (`stored`, read in its transaction) and this one, or, on a store that keeps no attempts, this runner's own count
  *  (`here`, this one included), which knows no turns. */
@@ -75,6 +90,23 @@ export type RunDeath =
 /** The signals a machine's stop sends every process in the container (a runtime that signals them all, the run's beside
  *  its runner's), before any SIGKILL, which by then takes the runner too. */
 const STOP_SIGNALS: ReadonlySet<string> = new Set(["SIGTERM", "SIGINT", "SIGHUP"]);
+
+/** Whether a child process's failure (`execFile`'s error, or an error whose `cause` holds one) is a death by a machine's
+ *  stop (STOP_SIGNALS): its own `signal`, or a child of its own that died so, which a shell exits with as 128 plus the
+ *  signal's number (bash's 143 for SIGTERM, saying "Terminated"). Never a kill its parent made (`killed`: execFile's
+ *  timeout, a child.kill): that is the step's own failure. */
+export function stopSignalled(error: unknown): boolean {
+  for (let at = error, depth = 0; at !== null && typeof at === "object" && depth < 8; at = (at as { cause?: unknown }).cause, depth++) {
+    const { signal, code, killed } = at as { signal?: unknown; code?: unknown; killed?: unknown };
+    if (killed === true) return false;
+    if (typeof signal === "string" && STOP_SIGNALS.has(signal)) return true;
+    if (typeof code === "number" && STOP_EXIT_CODES.has(code)) return true;
+  }
+  return false;
+}
+
+/** The exit codes a shell gives for a child of its own a stop's signal ended (STOP_SIGNALS): 128 plus its number. */
+const STOP_EXIT_CODES: ReadonlySet<number> = new Set([...STOP_SIGNALS].map((name) => 128 + osConstants.signals[name as NodeJS.Signals]));
 
 /** Whether `death` is one a machine's stop makes (STOP_SIGNALS): one while the run's runner closes is the close's, handed
  *  back cut drain and counted as no death of the run's (runner.ts closesUnder). A SIGKILL, an OOM kill, a crash or a hang
@@ -208,4 +240,21 @@ export class RunDeaths {
   of(runId: string): number {
     return this.#deaths.get(runId) ?? 0;
   }
+}
+
+const ENDS_HERE = ", so the runner ends it here rather than try it again on any runner.";
+const ENDS_HERE_START = ", so the runner ends it here rather than start it again on any runner.";
+const COUNTED = "(?:once|[1-9][0-9]* times)";
+
+/** The class of a run's end in one of the words above, as the runner gives that end (runner.ts storeFaulted: platform; a
+ *  Session closed itself, with none: internal, its run_ended line's; run-child-host.ts RunProcessDied, failure-of.ts:
+ *  child_exit), read from the words alone: a row whose journal refused its end keeps only them (runner.ts endRun).
+ *  Undefined for any other summary. */
+export function runnerEndClass(summary: string | null | undefined): FailureCause | undefined {
+  if (typeof summary !== "string") return undefined;
+  if (summary.startsWith("the store failed this run's step with a fault no retry mends: ")) return "platform";
+  if (new RegExp(`^the store failed this run's step ${COUNTED} in this turn, the last: `).test(summary) && summary.endsWith(ENDS_HERE)) return "platform";
+  if (new RegExp(`^the run's harness session closed itself ${COUNTED} in this turn, with no stop asked of it and no store fault seen\\. `).test(summary) && summary.endsWith(ENDS_HERE)) return "internal";
+  if (new RegExp(`^the run's process died ${COUNTED} in this turn, the last by `).test(summary) && summary.endsWith(ENDS_HERE_START)) return "child_exit";
+  return undefined;
 }

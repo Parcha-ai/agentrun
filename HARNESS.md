@@ -94,7 +94,8 @@ to `"restart"`; `"load"` needs the recipe's `declares.load`, else its first laun
 
 Any other agent runs on an adapter you write (the kernel's `AgentAdapter`). Give `kit.adapterEntry(facts, adapter)`,
 where `adapter(launch)` builds it for one run. `launch` holds the model, where to forward its requests
-(`launch.provider`: the origin, the credential and how it is sent), the price of a request's usage, a log, the
+(`launch.provider`: the origin, the credential and how it is sent, and `gateway: "litellm"` when the server's gateway
+is LiteLLM, which your model proxy takes as its `gateway` option), the price of a request's usage, a log, the
 confinement its process starts under, the skills it loads itself (`launch.skills`), and the server's environment. Your
 harness gets `launch.skills` only when it loads skills itself: give `kit.adapterEntry` a `skillCheck` in its third
 argument, and the run's skills that check accepts are taken out of the prompt and handed to your adapter.

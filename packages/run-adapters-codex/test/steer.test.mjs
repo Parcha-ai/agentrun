@@ -1,0 +1,239 @@
+// A person's message mid-turn on a Codex session (AdapterSession.steer, adapter.ts): written to the session's log as a
+// steer, placed by the turn in flight once its tool call is in, and sent Codex as `turn/steer` before the call's result
+// goes back, so the step after the call has it. On the stand-in app-server (fake-app-server.mjs), with its model requests
+// through the session's real proxy; the code-mode row on the pinned binary (skipped without it, as code-mode-wiring's).
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { env } from 'node:process';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { foldSession } from '@parcha/agentrun-kernel/kernel';
+import { recoveryNote, transcriptOf } from '@parcha/agentrun-kernel/process';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { findCodex } from '../dist/binary.js';
+import { verifyCodexBinary } from '../dist/verify.js';
+
+process.env.AGENTRUN_CODEX_STANDIN = '1';
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
+const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
+const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-steer-'));
+after(() => rmSync(ROOT, { recursive: true, force: true }));
+let n = 0;
+const until = async (ok, what, ms = 20_000) => {
+  for (const end = Date.now() + ms; !(await ok()); ) {
+    assert.ok(Date.now() < end, `not within ${ms} ms: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+};
+
+/** A session on the stand-in whose turns follow `script`; `booked`: each model request the session's hooks admitted. */
+async function session(script, tools, standInEnv = {}) {
+  const dir = mkdtempSync(join(ROOT, `s${n++}-`));
+  const file = join(dir, 'script.json');
+  writeFileSync(file, JSON.stringify(script));
+  const methods = join(dir, 'methods');
+  const requests = [];
+  const fetch = async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    const events = [{ delta: 'ok' }, { delta: '', type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
+    return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const codex = codexAdapter({
+    model: 'luna-test',
+    provider: { origin: 'https://provider.invalid', credential: () => 'k' },
+    sessionsDir: join(dir, 'sessions'),
+    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'remote', FAKE_CODEX_SCRIPT: file, FAKE_CODEX_LOG: methods, ...standInEnv } },
+    fetch,
+  });
+  const spec = { key: 'k', label: 'k', system: [], tools, context: 'fresh' };
+  const store = memorySessionStore();
+  const booked = [];
+  const events = [];
+  const answered = [];
+  const models = { beforeRequest: async (request) => void booked.push(request), afterRequest: async (request) => void answered.push(request) };
+  const open = async () => codex.open(spec, { store, writer: await store.open('k'), models, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+  const folded = async () => foldSession('k', await store.read('k'));
+  const sent = () => (existsSync(methods) ? readFileSync(methods, 'utf8').split('\n') : []);
+  return { open, folded, sent, requests, booked, answered, events, store, dir };
+}
+
+/** A tool that waits for the test to let it go (`release`), saying when it started (`started`). */
+function waiting() {
+  let started;
+  const begun = new Promise((resolve) => { started = resolve; });
+  let release;
+  const released = new Promise((resolve) => { release = resolve; });
+  const tool = { name: 'wait', description: 'Wait.', inputSchema: { type: 'object' }, replay: 'safe', call: async (_args, { signal }) => {
+    started();
+    await Promise.race([released, new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('cut')), { once: true }))]);
+    return { text: 'waited' };
+  } };
+  return { tool, begun, release };
+}
+
+/** Every line of the Codex rollouts under a session's folder (`dir`), parsed. */
+const rolloutLines = (dir) => readdirSync(dir, { recursive: true }).filter((name) => /rollout-.*\.jsonl$/.test(String(name))).flatMap((name) => readFileSync(join(dir, String(name)), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)));
+
+/** The session's turn records and the steer's placements. */
+const turnsOf = (state) => transcriptOf(state).filter((r) => r.data?.type === 'turn');
+
+test('a steer mid-turn lands after the tool call in flight, in the same turn: journaled as a steer, sent Codex before the result, said taken, one turn, every request through the session\'s hooks', { timeout: 60_000 }, async () => {
+  const { tool, begun, release } = waiting();
+  const s = await session(['call wait {}'], [tool]);
+  const a = await s.open();
+  await a.send('go');
+  await begun;
+  await a.steer('check the totals', 'steer-1');
+  assert.ok(!(await s.folded()).placed.has('steer-1'), 'written, not placed, while the call runs: placed once it is in');
+  release();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  const state = await s.folded();
+  assert.deepEqual(state.submissions.map((x) => [x.kind, x.text]), [['prompt', 'go'], ['steer', 'check the totals']]);
+  assert.ok(state.placed.has('steer-1'), 'placed');
+  assert.equal(turnsOf(state).length, 1, 'one turn: no turn of its own');
+  const methods = s.sent();
+  // Codex has the steer before the call's result: turn/steer, then the answer to the tool call (the turn's first answer to
+  // a request of Codex's), so the step after the call reads it.
+  const steerAt = methods.indexOf('turn/steer');
+  const resultAt = methods.indexOf('response', methods.indexOf('turn/start'));
+  assert.ok(steerAt > methods.indexOf('turn/start') && steerAt !== -1 && steerAt < resultAt, `sent as turn/steer before the call's result: ${methods.join(',')}`);
+  assert.equal(methods.filter((m) => m === 'turn/start').length, 1);
+  // The stand-in's answer after the call says what was steered in, so the step after the call had it.
+  assert.ok(s.events.some((e) => e.type === 'text' && /steered: check the totals/.test(e.delta ?? '')) || JSON.stringify(s.requests).includes('check the totals'), 'the step after the call had the steer');
+  assert.deepEqual(s.events.filter((e) => e.type === 'message_taken').map((e) => e.ids), [['steer-1']], 'said taken once');
+  assert.equal(s.booked.length, s.requests.length, 'every model request went through the session\'s hooks (its cap)');
+  // The same id again (a runner lost after the steer was written hands the row on again) writes nothing.
+  await a.steer('check the totals', 'steer-1');
+  assert.equal((await s.folded()).submissions.filter((x) => x.id === 'steer-1').length, 1);
+  await a.close();
+});
+
+test('a steer Codex refuses mid-turn (turn/steer answered with an error) is carried into a Codex turn of its own in the same session turn: two turn/starts, the steer once under its own id, said taken once, every model request admitted and booked through the session\'s hooks', { timeout: 60_000 }, async () => {
+  const { tool, begun, release } = waiting();
+  const s = await session(['call wait {}', 'answer after the carry'], [tool], { FAKE_CODEX_STEER: 'reject' });
+  const a = await s.open();
+  await a.send('go');
+  await begun;
+  await a.steer('check the totals', 'steer-1');
+  release();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  const state = await s.folded();
+  assert.deepEqual(state.submissions.map((x) => [x.kind, x.id === 'steer-1' ? x.id : undefined, x.text]), [['prompt', undefined, 'go'], ['steer', 'steer-1', 'check the totals']], 'the steer once, under its own id');
+  assert.ok(state.placed.has('steer-1'), 'placed');
+  assert.equal(turnsOf(state).length, 1, 'one session turn');
+  const methods = s.sent();
+  assert.equal(methods.filter((m) => m === 'turn/steer').length, 1, 'turn/steer sent once, and refused');
+  assert.equal(methods.filter((m) => m === 'turn/start').length, 2, `the refused steer carried into a Codex turn of its own: ${methods.join(',')}`);
+  // Codex's rollout holds the carried steer once, as the user's message of the second turn, under the steer's own id.
+  const said = rolloutLines(s.dir).map((line) => line.payload?.item).filter((item) => item?.type === 'UserMessage' && JSON.stringify(item.content).includes('check the totals'));
+  assert.deepEqual(said.map((item) => item.client_id), ['steer-1'], `the carried steer in Codex's rollout once, under its own id: ${JSON.stringify(said)}`);
+  assert.deepEqual(s.events.filter((e) => e.type === 'message_taken').map((e) => e.ids), [['steer-1']], 'said taken once');
+  assert.ok(s.requests.length > 0);
+  assert.deepEqual([s.booked.length, s.answered.length], [s.requests.length, s.requests.length], 'every request that reached the gateway was admitted and booked by the session\'s hooks');
+  await a.close();
+});
+
+test('a steer that comes after the turn\'s inbox read empty and before its drive ends is a turn of its own, tracked, never left pending', { timeout: 60_000 }, async () => {
+  // The stand-in lingers once its stdin closes (the drive is past its inbox and waiting on app-server's exit).
+  const s = await session(['say done', 'say the steer'], [], { FAKE_CODEX_LINGER: '1' });
+  const a = await s.open();
+  await a.send('go');
+  await until(() => s.sent().includes('stdin closed'), 'the drive past its inbox');
+  assert.equal(a.state, 'idle', 'still in its turn: the session reads idle, never open_turn');
+  await a.steer('one more thing', 'steer-2');
+  await a.turnEnd();
+  // The first turn's end, then the steer's own turn, which the session tracks.
+  await until(async () => turnsOf(await s.folded()).length === 2, 'the steer\'s own turn ended');
+  const state = await s.folded();
+  assert.ok(state.placed.has('steer-2'), 'placed');
+  assert.equal(state.submissions.filter((x) => x.id === 'steer-2').length, 1);
+  assert.deepEqual(pendingIds(state), [], 'nothing left pending');
+  await a.close();
+});
+
+const pendingIds = (state) => state.submissions.filter((x) => x.kind !== 'withdraw' && !state.placed.has(x.id) && !state.withdrawn.has(x.id)).map((x) => x.id);
+
+test('a steer during a stop is refused; one written before the stop and not yet placed is dropped by the settle, never carried into the next message', { timeout: 60_000 }, async () => {
+  const { tool, begun } = waiting();
+  const s = await session(['call wait {}', 'say after'], [tool]);
+  const a = await s.open();
+  await a.send('go');
+  await begun;
+  await a.steer('before the stop', 'steer-3');
+  const stopping = a.interrupt();
+  await assert.rejects(a.steer('during the stop', 'steer-4'), /stopping/);
+  await stopping;
+  await a.turnEnd();
+  if (a.state === 'open_turn') await a.settleOpenTurn();
+  await a.send('and now?');
+  await a.turnEnd();
+  const state = await s.folded();
+  assert.ok(!state.placed.has('steer-3') && state.withdrawn.has('steer-3'), 'the unplaced steer was dropped');
+  assert.ok(!state.submissions.some((x) => x.id === 'steer-4'), 'the refused one was never written');
+  const last = state.submissions.filter((x) => state.placed.has(x.id)).at(-1);
+  assert.equal(last.text, 'and now?', 'the next message carries no steer');
+  await a.close();
+});
+
+test('a steer written between turns that a crash left pending reads as no crashed turn: the next process runs it as a turn of its own, with no recovery note', { timeout: 60_000 }, async () => {
+  const s = await session(['say done'], []);
+  const a = await s.open();
+  await a.send('go');
+  await a.turnEnd();
+  await a.close();
+  // A steer in the log, never placed: the runner was lost right after writing it.
+  const writer = await s.store.open('k');
+  await writer.append([{ kind: 'kernel.submission', data: { id: 'steer-5', kind: 'steer', text: 'a late steer', receivedAt: new Date().toISOString() } }]);
+  const before = await s.folded();
+  assert.equal(recoveryNote(before), undefined, 'no crashed turn: every turn has its end');
+  const b = await s.open();
+  assert.equal(b.state, 'open_turn', 'input the session holds, owed a turn');
+  const asked = s.requests.length;
+  await b.recover();
+  assert.equal((await b.turnEnd()).status, 'completed');
+  const state = await s.folded();
+  assert.ok(state.placed.has('steer-5'));
+  const told = JSON.stringify(s.requests.slice(asked));
+  assert.ok(told.includes('a late steer'), 'the model had the steer');
+  assert.doesNotMatch(told, /\[Recovery\]|interrupted/i, 'told nothing of a crash');
+  await b.close();
+});
+
+// The pinned binary's code mode: a steer that comes while a script waits on a host tool reaches the model at the
+// script's yield, the request made while the tool is still running.
+const binary = verifyCodexBinary(findCodex());
+const skip = binary instanceof Error && env.AGENTRUN_CODEX_REQUIRE_BINARY !== '1' ? binary.message : false;
+test('code mode: a steer that comes while a script waits on a tool reaches the model at the script\'s yield, before the tool returns', { skip, timeout: 240_000 }, async () => {
+  const usage = { input_tokens: 10, input_tokens_details: null, output_tokens: 2, output_tokens_details: null, total_tokens: 12 };
+  const sse = (k, items) => [{ type: 'response.created', response: { id: `resp_${k}` } }, ...items.map((item) => ({ type: 'response.output_item.done', item })), { type: 'response.completed', response: { id: `resp_${k}`, usage } }].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('');
+  const { tool, begun, release } = waiting();
+  let toolDone = false;
+  // Not `wait`: code mode has a wait of its own, on a script's cell.
+  const held = { ...tool, name: 'pause', call: async (...args) => { const r = await tool.call(...args); toolDone = true; return r; } };
+  const seen = [];
+  const fetch = async (_url, init) => {
+    seen.push({ body: JSON.parse(init.body), toolDone });
+    const k = seen.length;
+    const items = k === 1
+      ? [{ type: 'custom_tool_call', name: 'exec', input: '// @exec: {"yield_time_ms": 1000}\nawait tools.pause({});\ntext("paused");', call_id: 'call_js' }]
+      : [{ type: 'message', role: 'assistant', id: `msg_${k}`, content: [{ type: 'output_text', text: 'done' }] }];
+    return new Response(sse(k, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const codex = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'k' }, sessionsDir: mkdtempSync(join(ROOT, 'cm-')), fetch });
+  const store = memorySessionStore();
+  const spec = { key: 'cm', label: 'cm', system: [], tools: [held], context: 'fresh' };
+  const a = await codex.open(spec, { store, writer: await store.open('cm'), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  await a.send('wait, then answer');
+  await begun;
+  await a.steer('change of plan', 'steer-cm');
+  await until(() => seen.some((r) => JSON.stringify(r.body.input ?? []).includes('change of plan')), 'a request that holds the steer', 60_000);
+  const first = seen.find((r) => JSON.stringify(r.body.input ?? []).includes('change of plan'));
+  assert.equal(first.toolDone, false, 'the model had it at the yield, while the tool still ran');
+  release();
+  await a.turnEnd();
+  assert.ok(foldSession('cm', await store.read('cm')).placed.has('steer-cm'));
+  await a.close();
+});

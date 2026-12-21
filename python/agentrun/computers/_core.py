@@ -56,7 +56,7 @@ class NotSupportedYet(AgentRunError):
 class ComputerEnded(AgentRunError):
     """A computer a start was waiting on that had already ended when the start read it: its max_seconds passed between
     reads, or a retry under the start's key found it let go. Never handed back as up. `ended_by` is why it went (its
-    read's: cap, release, cancel, idle, lost; None where the server does not say). Start another."""
+    read's: expired, release, cancel, idle, lost; None where the server does not say). Start another."""
 
     kind: ClassVar[Kind] = "refused"
 

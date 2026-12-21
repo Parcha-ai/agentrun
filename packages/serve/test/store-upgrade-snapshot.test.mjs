@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Connection, openSqliteStore, openStore } from "../dist/store/index.js";
 import { prepareUpgradeSnapshot } from "../dist/store/sqlite/upgrade-snapshot.js";
-import { RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, SCHEMA_VERSION, COMPUTER_OWED } from "../dist/store/schema.js";
+import { RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, SCHEMA_VERSION, COMPUTER_OWED } from "../dist/store/schema.js";
 import { sqliteOnly } from "./store-target.mjs";
 
 const fixture = new URL("./store-fixtures/store-v0.1.0-beta.230.sql", import.meta.url);
@@ -150,10 +150,14 @@ test("startup reports the source size only while taking a new copy", sqlite, asy
   const { dir, file, backup } = oldStore(t);
   const size = (statSync(file).size / 2 ** 20).toFixed(1);
   await open(dir);
-  assert.deepEqual(lines, [`Backing up the store before upgrading… ${size} MiB`]);
+  assert.deepEqual(lines, [
+    `Backing up the store before upgrading… ${size} MiB`,
+    "Upgrading SQLite to schema 20. Copying 0 learning_items rows and 0 learning_saves rows.",
+  ]);
   const saved = identity(backup);
+  lines.length = 0;
   await open(dir);
-  assert.equal(lines.length, 1);
+  assert.deepEqual(lines, []);
   assert.deepEqual(identity(backup), saved);
 });
 
@@ -201,12 +205,13 @@ test("an in-place restore cannot reuse a pending backup of the previous store", 
 test("a runner writes neither a marker nor a copy", sqlite, async (t) => {
   const { dir, file } = oldStore(t, new URL("./store-fixtures/store-v0.1.0-beta.363.sql", import.meta.url));
   // The columns and tables this build's runner waits for its server to add (schema.ts RUN_ATTEMPTS_DIED,
-  // RUN_ATTEMPTS_FAULT, COMPUTER_OWED, SQLITE_RUNNER_NEEDS), added as that server's open adds them, and the version it brings the file to (the snapshot
+  // RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, COMPUTER_OWED, SQLITE_RUNNER_NEEDS), added as that server's open adds them, and the version it brings the file to (the snapshot
   // holds no workflow document keyed by NUL, so effectKeyUpgrade rewrites nothing but the version), so the runner opens it.
   const db = new DatabaseSync(file);
   try {
     db.exec(RUN_ATTEMPTS_DIED);
     db.exec(RUN_ATTEMPTS_FAULT);
+    db.exec(RUN_ATTEMPTS_VERSION);
     db.exec(COMPUTER_OWED);
     db.prepare("UPDATE store_meta SET schema_version = ? WHERE singleton = 1").run(SCHEMA_VERSION);
   } finally { db.close(); }

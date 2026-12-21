@@ -29,8 +29,9 @@ export type ComputerAnswer =
   | { state: "live"; kind: ComputerKind; viewer: string; hold: ComputerHold };
 
 /** Why a parked run's kept computer of `kind` is not kept any more, from its keep's row (computer-kept.ts): its time
- *  passed, in the timeout's words, at that time; its end begun before its time (a claim that could not reach it gave its
- *  row back for its runner to end, or a later park kept nothing beside that runner's row), not kept with no reason, at
+ *  passed, at that time, in words that name no length (its `until` may be a delivery's wait, not KEEP_MS); its end
+ *  begun before its time (a claim that could not reach it gave its row back for its runner to end, or a later park kept
+ *  nothing beside that runner's row), not kept with no reason, at
  *  `now` (its `until` is no time of this run's, and is still to come); nothing while it is kept, with no row, or with one
  *  of another kind (a sandbox's: it has no screen). Only for a run still parked: a resumed run's row, taken or left
  *  ended, says nothing. `now` is on the store's clock, the one the row's `until` was stamped on. */

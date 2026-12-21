@@ -56,7 +56,7 @@ The validator model covers reachability of `requires`, `itemsPath` and interpola
 
 ## What is not modeled
 
-- **JSON Schema.** Schema compilation, `$ref` resolution, question schemas and typed path checks need a schema engine. Schema acceptance is the `schemaOk` oracle.
+- **JSON Schema.** Schema compilation, `$ref` resolution, question schemas and typed path checks need a schema engine. Schema acceptance is the `schemaOk` oracle. A judge's `choicesFrom` is modeled up to its placeholder: it must be one, its head must be produced upstream, and at run time it must resolve to a non-empty object (`choicesOk`). What each question in that object must be, and the schema it binds, are question-schema rules and are not modeled.
 - **JavaScript.** Code nodes return what the `code` oracle says, and validation's code probes are not modeled. Conformance cases script each code node's return value, and the TypeScript test checks that the real code returned exactly that.
 - **Effects in detail.** A `call`, including retries, polling, memoization and its deadline, is one atomic oracle call. Recovery polling relies on the host admission contract described in F8.
 - **Host adapters, recovery, checkpoints, cancellation, cost and events other than control flow.** Recovery's `resume` and `commit`, checkpoint failure modes, abort signals and `onEvent` details are outside this model. What a recovery driver does with effects across crashes is a separate model in the same project, below.

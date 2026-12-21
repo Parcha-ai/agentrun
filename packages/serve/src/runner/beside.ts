@@ -2,13 +2,15 @@
 // the template eval's in-process server (template-eval.ts), which would otherwise leave every run it starts queued.
 import { tmpdir } from "node:os";
 import { maxRunsOf } from "../host.js";
-import { errLine, flushLines, type LineLevel, LINES_FLUSH_MS, outLine } from "../line-out.js";
+import { errLine, flushLines, type LineLevel, LINES_FLUSH_MS, outLine, runnerLine } from "../line-out.js";
+import { outputsWritten } from "./output-lines.js";
 import { durationMs } from "../print.js";
 import { RUNNER_LOOPS, RUNNER_RENEWAL_BOUND_MS, type RunnerEvent, runnerCloseBoundMs } from "./runner.js";
 import { paneSectionSources } from "./pane-instructions.js";
 
-/** The runner's own lines on stderr, in its name: off the event loop when stderr is a file (line-out.ts). */
-const runnerLog = (line: string): void => errLine(`agentrun-serve runner: ${line}`);
+/** The runner's own lines on stderr, in its name: off the event loop when stderr is a file (line-out.ts). `run`: the run
+ *  a line is of, its record in the run's trace (runnerLine). */
+const runnerLog = (line: string, run?: string): void => runnerLine(line, run);
 
 /** How long a busy run may finish its turn when the server stops, unless --drain-timeout says (cli.ts). */
 export const DRAIN_TIMEOUT = "30s";
@@ -48,8 +50,10 @@ export function besideStopping(server: { runs: number; boundMs: number }, held: 
  *  hold lasts and the server keeps the box in its hub. `dial`: the server's (Serve.dial), which
  *  a remote provider's create takes, so a machine that dials the server lands in this process's hub. Returns the runner
  *  and a close() that stops both and closes its store. `loopsTold`: `loops` was given (besideRunnerOptions), so on uid
- *  isolation a number past the helper's slots is refused rather than cut. */
-export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs, env, janitor, ownProcesses, hub, beside, dial, mcpLoopback, mcpOwn, serverFacts, ollamaHost, evalFakes, harnessInstall, onLine, onRunEnded, readMemory }: { loops?: number; loopsTold?: boolean; drainMs?: number; env?: NodeJS.ProcessEnv; ollamaHost?: string; janitor?: boolean; ownProcesses?: boolean; hub?: import("@parcha/agentrun-computer").AttachHub; beside?: { readonly runner: string; readonly incarnation: string }; dial?: import("@parcha/agentrun-computer").HostedDial; mcpLoopback?: boolean; mcpOwn?: readonly string[]; serverFacts?: () => import("../serves-others.js").ServesOthersFacts; evalFakes?: (agentId: string) => import("./adapter-run-spec.js").EvalFakes | undefined; harnessInstall?: import("../harness-install.js").HarnessInstaller; onLine?: (line: string, level: LineLevel | null, run?: string) => void; onRunEnded?: (status: string) => void; readMemory?: () => import("./memory-pressure.js").ContainerMemory | undefined } = {}): Promise<{ runner: Awaited<ReturnType<typeof import("./runner.js")["startRunner"]>>; close: () => Promise<void> }> {
+ *  isolation a number past the helper's slots is refused rather than cut. `gaugeEveryMs`: how often its gauge line is said
+ *  (a test's; RUNNER_GAUGE_EVERY_MS by default). `stdoutReport`: this process's stdout is its caller's report (the template
+ *  eval's), so its close writes no note of its own there (line-out.ts flushLines). */
+export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs, env, janitor, ownProcesses, hub, beside, dial, mcpLoopback, mcpOwn, serverFacts, ollamaHost, evalFakes, harnessInstall, onLine, onRunEnded, readMemory, gaugeEveryMs, stdoutReport }: { loops?: number; loopsTold?: boolean; drainMs?: number; env?: NodeJS.ProcessEnv; ollamaHost?: string; janitor?: boolean; ownProcesses?: boolean; hub?: import("@parcha/agentrun-computer").AttachHub; beside?: { readonly runner: string; readonly incarnation: string }; dial?: import("@parcha/agentrun-computer").HostedDial; mcpLoopback?: boolean; mcpOwn?: readonly string[]; serverFacts?: () => import("../serves-others.js").ServesOthersFacts; evalFakes?: (agentId: string) => import("./adapter-run-spec.js").EvalFakes | undefined; harnessInstall?: import("../harness-install.js").HarnessInstaller; onLine?: (line: string, level: LineLevel | null, run?: string) => void; onRunEnded?: (status: string) => void; readMemory?: () => import("./memory-pressure.js").ContainerMemory | undefined; gaugeEveryMs?: number; stdoutReport?: boolean } = {}): Promise<{ runner: Awaited<ReturnType<typeof import("./runner.js")["startRunner"]>>; close: () => Promise<void> }> {
   // A paired box in the server's hub is held under a route naming this runner, which the server must know: never one
   // without the other.
   if (hub !== undefined && beside === undefined) throw new Error("a runner beside a server takes the server's hub with the name and incarnation the server gave it (Serve.beside)");
@@ -146,7 +150,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // are said in its name as the runner subcommand says them (main.ts troubleLine: a lost claim on stdout, an error on
   // stderr), so a lapse of its claims shows its cause.
   const { runLine } = await import("../print.js");
-  const { metricLine, startRunnerGauge } = await import("./runner-metrics.js");
+  const { gaugeWriter, metricLine, startRunnerGauge } = await import("./runner-metrics.js");
   const name = beside?.runner ?? runnerName();
   // Said on the data folder before it claims: whether its runs on Claude Code's login stay in this process, its CLI on
   // the login's folder (claude-login-token.ts sayLoginRunner), for a runner whose runs are users of their own to read.
@@ -176,7 +180,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { claimReserve, containerMemory, memoryEventFiles, memoryGate, oomKillTeller, startMemoryEnder } = await import("./memory-pressure.js");
   const memoryOf = readMemory ?? (() => containerMemory());
   const memory = { ...runnerMemory(store, undefined, runs, isolation ? runProcessMib() : 0), ...claimReserve({ read: memoryOf }) };
-  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
+  const runner = startRunner({ store, name, usageEnv: runs, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
   // runner's, on stderr (a stderr whose reader closed loses them, never the process: cli.ts).
   const { startJanitor } = await import("../workspace/computer-janitor.js");
@@ -199,7 +203,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
     ...(readMemory ? {} : { events: memoryEventFiles() }),
     onRead: oomKillTeller({ runner: name, read: memoryOf, write: (line) => (onLine ? onLine(line, "warn") : outLine(line, "warn")) }),
   });
-  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), memory: memoryOf, memoryEnds: ender.ends });
+  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: gaugeWriter(onLine), memory: memoryOf, memoryEnds: ender.ends, ...(gaugeEveryMs === undefined ? {} : { everyMs: gaugeEveryMs }) });
   // Its close stops the ChatGPT renewals its claims' readers make on its store once the close tells it
   // (RUNNER_RENEWALS_SERVED_MS in, or the drain's end if sooner: a run the drain lets finish may need one), and drains
   // the ones out, within the window the close hands, before the store closes: a refresh token OpenAI spent leaves its
@@ -220,8 +224,11 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
         await claimInstallsStopped();
       }, () => stopRenewing(), store);
       seal.release();
+      // A run's output still being read is written first, within LINES_FLUSH_MS (output-lines.ts outputsWritten).
+      await outputsWritten(LINES_FLUSH_MS);
       // Its last lines out before its caller goes on (or exits): within LINES_FLUSH_MS, the rest on the process's exit.
-      await flushLines(LINES_FLUSH_MS);
+      // A stdout that is its caller's report (the template eval's) is never given the close's note.
+      await flushLines(LINES_FLUSH_MS, stdoutReport ? { keepOff: [1] } : {});
     },
   };
 }

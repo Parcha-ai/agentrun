@@ -41,6 +41,9 @@ export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: n
  *  beside the cap's words (cutByCap) and the code run_failed. */
 export const CAP_CUT = "cap_cut";
 
+/** Answer stops in the order served by RunError.details.reason. */
+export const ANSWER_CUT_REASONS = [OUTPUT_LIMIT, CAP_CUT] as const;
+
 /** The words of a run cut at the model's output limit (cutAtLimit), and of one its cap cut (cutByCap, the cap as money
  *  says it). */
 export const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;
@@ -134,8 +137,10 @@ export type LoopEnd =
    *  stopDeath), which the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder).
    *  `unstarted`: handed back before the run's harness started, for its runner's own cause (run-child-host.ts: no free
    *  slot, a slot whose reap did not hold): released cut drain, never counted as a Session that closed itself (runner.ts
-   *  selfClosed). */
-  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true }
+   *  selfClosed). `computerRefused`: handed back because its computer could not be started on a claim that resumes a
+   *  cut turn (adapter-loop.ts, run-failure.ts computerStartRefused), in the run's end's words were it ended so: the
+   *  runner hands it back under the turn's budget, or ends it in those words past it (runner.ts computerRefusedBack). */
+  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true; readonly computerRefused?: string }
   /** `cause`: the failure's class (failure-cause.ts), when the loop knows it. */
   | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause }; readonly endRepair?: EndRepair }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
@@ -163,6 +168,28 @@ export class ClaimRefused extends Error {
   constructor(message?: string, options: ErrorOptions & { readonly failure?: "refused" | "harness_signin" } = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.failure = options.failure ?? "refused";
+  }
+}
+
+/** A pane's CLI that could not be put in place on its runner before its session (PaneDriver.prepare: Codex's pinned
+ *  build fetched, Claude Code installed, agy found): the run never reached its model, so it ends failed as the harness
+ *  not available here (failure-of.ts: harness_install), never as an error of the CLI's or its model's. Its message is
+ *  the step's own; `cause` is what the step threw. */
+export class PaneUnprepared extends Error {
+  override name = "PaneUnprepared";
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), { cause: error });
+  }
+}
+
+/** A pane's CLI whose start failed before it returned its session (PaneDriver.start: its jail's probe, its spawn, its
+ *  initialize): the run never reached its model, so it ends failed as what the run needs before its harness starts
+ *  (failure-of.ts: setup), never as an error of the CLI's or its model's. Its message is the start's own; `cause` is what
+ *  the start threw. */
+export class PaneUnstarted extends Error {
+  override name = "PaneUnstarted";
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), { cause: error });
   }
 }
 
@@ -319,6 +346,11 @@ export interface LoopDeps {
    *  claim's run folder may be a later claim's. Never the signal's reason, which a shutdown sets before a loss can.
    *  Absent: unknown, and nothing is swept. */
   stillHolds?: () => boolean | Promise<boolean>;
+  /** Waits for the runner's own ledger of the claim's paid steps (runner-ledger.ts) to write what it holds, up to the
+   *  release's margin: asked by the run's end before it reads its cost and a person's stop that came meanwhile, so a stop
+   *  that arrives while those writes land is this end's. Set by a run in a process of its own (run-child.ts), whose
+   *  runner's ledger is across the channel; absent in the runner's own process, where nothing is waited for. */
+  ledgerSettled?: () => Promise<unknown>;
   /** Whether this runner lost the claim (its fence, as stillHolds reads it) while it goes on claiming, never once it is
    *  closing: its next poll may claim the run again, so the run's spec leaves its computer running for that claim
    *  (spec-holds.ts, computer-left.ts). Absent: no, and a lost claim's computer goes as before. */
@@ -376,6 +408,11 @@ export interface LoopDeps {
   /** While its runner closes: when the loop's release must have ended (ms since the epoch), so the cut and its record land
    *  inside the close's window (Runner.close). Undefined: not closing, and the release has its own bound alone. */
   releaseBy?: () => number | undefined;
+  /** While its runner closes: what is left of the close's window in ms (ProcessClose.stopLeftMs, on the monotonic clock
+   *  the runner's own wait for the window's end runs on), past which its claims are no longer renewed. The claim's ledger
+   *  flush keeps its margin but ends there, never a whole margin after a cut's booking: the booking and the flush share
+   *  the one deadline. Undefined: not closing, the margin alone. */
+  stopLeftMs?: () => number | undefined;
 }
 
 /** A run's in-flight tool state and partial answer. The ticker writes this state to run_live, where the timeline wake

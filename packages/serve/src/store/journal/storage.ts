@@ -6,6 +6,9 @@
 // commit error is final). A patch of the run row (state, cost, metrics, ended_at) staged before a commit lands in that
 // same transaction, so a run's end and its last journal commit are one commit; a command it takes lands with its effect
 // (taken_at, exactly once). `close` leaves the store's connection open: the store owns it.
+import { requireTimeSample, indexBrowser } from "../time-evidence.js";
+import { createHash } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { apply } from "@earendil-works/chord/delta";
@@ -37,6 +40,8 @@ import {
   type TaskQuery,
   type TaskRecord,
 } from "@earendil-works/pi-durable";
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { usageWritten, watchesUsage } from "../usage-wake.js";
 import { wakeCommands } from "../command-wake.js";
 import { isFinalRunState } from "../run-states.js";
 import { PI_TABLE as T } from "../schema.js";
@@ -44,6 +49,7 @@ import { type Dialect, settledBody, SQLITE } from "../dialect.js";
 import { lightMaxOf, lightRecord } from "./light-record.js";
 import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
+import { readableJson } from "../sqlite/run-launch.js";
 import { applyRunPatch, refuseLeftovers } from "../sqlite/run-patch.js";
 import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../store.js";
 
@@ -114,6 +120,27 @@ function readsOf(db: JournalConnection): Pick<SqliteExecutor, "get" | "all"> {
 /** A run's first id to mint: pi's root conversation is 1. */
 export const JOURNAL_FIRST_ID = 2;
 const FIRST_ID = JOURNAL_FIRST_ID;
+/** pi's root conversation, the one every run's first entry is in. */
+const ROOT_CONVERSATION = 1;
+
+/** The journal of a run no runner ever claimed, written by the store in the transaction that ends it in its runner's
+ *  place (run-transition.ts stopUnclaimed): pi's root conversation and one `agentrun.end` entry holding `end`, at the
+ *  first id and seq a journal takes, and the journal's next id and seq after them, as a runner's first commit leaves them.
+ *  Every reader then reads that end as it reads a runner's (the timeline's "Run cancelled" phase reads `cancelPhase` from
+ *  it). Under the journal's key lock, as a commit takes it. A journal that already holds a row is left as it is: false. */
+export async function writeUnclaimedEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, runId: string, end: JsonValue): Promise<boolean> {
+  await tx.dialect.lockKey(tx as never, `journal:${runId}`);
+  const held = await tx.get<{ one: number }>(`SELECT 1 AS one FROM ${T.recordIds} WHERE run_id = ? UNION ALL SELECT 1 AS one FROM ${T.metadata} WHERE run_id = ? LIMIT 1`, runId, runId);
+  if (held !== undefined) return false;
+  const seq = 1;
+  const entry = { id: FIRST_ID, conversationId: ROOT_CONVERSATION, kind: "agentrun.end", data: end };
+  await tx.run(`INSERT INTO ${T.recordIds} (run_id, id, record_type) VALUES (?, ?, ?), (?, ?, ?)`, runId, ROOT_CONVERSATION, "conversation", runId, FIRST_ID, "entry");
+  await tx.run(`INSERT INTO ${T.conversations} (run_id, id, owner_conversation_id, owner_task_id, record) VALUES (?, ?, ?, ?, ?)`, runId, ROOT_CONVERSATION, null, null, encodeJson({ id: ROOT_CONVERSATION }));
+  await tx.run(`INSERT INTO ${T.entries} (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?, ?)`, runId, FIRST_ID, ROOT_CONVERSATION, null, seq, encodeJson(entry));
+  await tx.run(`INSERT INTO ${T.metadata} (run_id, next_id, next_seq) VALUES (?, ?, ?)`, runId, String(FIRST_ID + 1), seq + 1);
+  return true;
+}
+
 /** The most ids one statement of a batch's id check reads (#readChecks): far under what SQLite or Postgres binds. */
 const ID_READ_GROUP = 1000;
 
@@ -289,7 +316,8 @@ export class RunStorage implements Journal {
   /** The journal of `claim`'s run on `db` (the store's connection, its schema in place). Its id namespace is read, and made
    *  on first use, by its first commit or mintId. `now`: the store's clock (epoch ms). `keep`: see `keep`; one
    *  that is not a positive whole number reads whole. */
-  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding(), { keep }: { keep?: number } = {}) {
+  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding(), { keep, browserEnded }: { keep?: number; browserEnded?: () => Promise<void> } = {}) {
+    this.#browserEnded = browserEnded;
     this.#landing = landing;
     this.keep = keep !== undefined && Number.isSafeInteger(keep) && keep > 0 ? keep : undefined;
     this.#db = db;
@@ -303,17 +331,26 @@ export class RunStorage implements Journal {
   }
 
   /** Told when this journal closes (the store drops it from the journals it hands out). */
+  readonly #browserEnded: (() => Promise<void>) | undefined;
   readonly #onClose: (() => void) | undefined;
 
   /** The record column a scan of entries or tasks selects: as kept, or for a light reader as its bytes when it is long
-   *  enough to hold a string it cuts (#record). */
+   *  enough to hold a string it cuts (#records). */
   get #recordColumn(): string {
     return this.keep !== undefined ? `${this.#dialect.textOrBytesOver("record", lightMaxOf(this.keep))} AS record` : "record";
   }
 
-  /** A record #recordColumn selected, parsed: a light reader's with each long string of a call's input cut. */
-  #record<T>(value: SqliteValue | undefined): T {
-    return this.keep !== undefined ? (JSON.parse(lightRecord(value as string | Uint8Array, this.keep)) as T) : parseJson<T>(value!);
+  /** Decode a page in order. For a large read-only record, let timers and sockets run between the store's
+   *  UTF-8 decoding and JSON.parse. A 20 MB result can take tens of milliseconds in each phase. A claimed
+   *  journal (the runner) and ordinary pages never wait on a timer. */
+  async #records<T>(rows: Row[]): Promise<T[]> {
+    const records: T[] = [];
+    for (const { record } of rows) {
+      const text = this.keep === undefined ? String(record) : lightRecord(record as string | Uint8Array, this.keep);
+      if (this.#epoch === 0 && text.length >= 4 * 1024 * 1024) await wait(1);
+      records.push(JSON.parse(text) as T);
+    }
+    return records;
   }
 
   /** The journal of `claim`'s run on `db`, its id namespace read (and made on first use). */
@@ -412,8 +449,8 @@ export class RunStorage implements Journal {
     const staged = this.#staged;
     // The takes this commit writes: those whose effect a stored batch of it holds.
     const taking: number[] = [];
-    // Whether a stored batch of this commit writes the staged patch's effect: only then does the patch land.
-    let patching = false;
+    // The stored batch that writes the staged patch's effect: only then does the patch land.
+    let patching: readonly StorageWrite[] | undefined;
     // A commit of journal rows alone is lazy (TransactionOptions.lazy): the run's own at once, on the disk at the next
     // flush, which comes before every call that must not run twice and every model request (side-effects.ts, Store.flush),
     // as SQLite's every commit is. One that may land a staged run patch or take a command (what other processes act on:
@@ -486,11 +523,30 @@ export class RunStorage implements Journal {
         // or retire, takes nothing: the command's runner puts a marker entry, freshly minted, in that batch).
         const fresh = this.#freshIds(writes, read.types);
         await this.#applyBatch(writer, writes, documentActions, seq, read);
+        // A discovery hint only. The source remains the journal, including
+        // when a crash leaves the browser running without a claim.
+        for (const write of writes) {
+          if (write.type !== "entry") continue;
+          const { kind, data } = write.value;
+          if (Number(write.value.conversationId) === 1 && kind.startsWith("agentrun.browser")) {
+            await indexBrowser(writer, this.#dialect, this.#runId, Number(write.value.id), this.#now());
+          }
+          if (kind !== "agentrun.browser_session_open" && kind !== "agentrun.browser_session_ended") continue;
+          const tag = (data as { tag?: unknown } | null)?.tag;
+          if (typeof tag !== "string") continue;
+          const key = "usage-browser." + createHash("sha256").update(JSON.stringify([this.#runId, tag])).digest("hex");
+          if (kind === "agentrun.browser_session_ended") {
+            await requireTimeSample(writer, this.#dialect, this.#runId, "browser_time", this.#now());
+            await writer.run("DELETE FROM settings WHERE key = ?", key);
+          } else await writer.run(`INSERT INTO settings (key, value, updated_at)
+            SELECT ?, ?, ? FROM run_launch WHERE run_id = ? AND ${this.#dialect.jsonText(readableJson(this.#dialect, "body"), ["features", "live_usage_v1"])} IS NOT NULL
+            ON CONFLICT (key) DO NOTHING`, key, JSON.stringify({ runId: this.#runId }), this.#now(), this.#runId);
+        }
         seqs.push(seq);
         candidateNextId = Math.max(candidateNextId, this.#candidateNextId(writes));
         // A take whose effect this stored batch newly writes is this commit's, and so is the staged patch.
         for (const [command, { effect }] of this.#takes) if (fresh.has(effect) && !taking.includes(command)) taking.push(command);
-        if (staged?.effect !== undefined && fresh.has(staged.effect)) patching = true;
+        if (staged?.effect !== undefined && fresh.has(staged.effect)) patching = writes;
       }
       landedSeq = next;
       if (seqs.length > 0) {
@@ -514,7 +570,21 @@ export class RunStorage implements Journal {
         }
         // A run patch that made the run final: its other untaken rows are refused in this commit, after its own takes.
         // A person's message that came while it was ending opens a completed run again instead (refuseLeftovers).
-        if (patching) await refuseLeftovers(tx, this.#runId, staged?.run?.state, now, this.#dialect, staged?.run?.keepsEnd === true, staged?.run?.census);
+        if (patching && staged?.run) {
+          const won = await refuseLeftovers(tx, this.#runId, staged.run.state, now, this.#dialect, staged.run.keepsEnd === true, staged.run.census);
+          // Only here is the outcome settled: a cancel can win a normal end. A stopped turn can also be cancelled
+          // in place later. Mark only the fresh AgentRun end that landed this patch, before the transaction commits.
+          if (won === "cancelled" || staged.run.state === "stopped") {
+            const effect = patching.find((write) => writeId(write) === staged.effect);
+            if (effect?.type === "entry" && effect.value.kind === "agentrun.end") {
+              const { data } = effect.value;
+              if (data && typeof data === "object" && !Array.isArray(data)) {
+                const record = { ...effect.value, data: { ...data, cancelPhase: true } };
+                await tx.run(`UPDATE ${T.entries} SET record = ? WHERE run_id = ? AND id = ?`, encodeJson(record), this.#runId, effect.value.id);
+              }
+            }
+          }
+        }
         // A take staged while this commit was on its way, and taken by it: the commit is durable after all.
         if (lazy && (patching || taking.length > 0) && this.#dialect.name === "postgres") await tx.run("SET LOCAL synchronous_commit = on");
       }
@@ -525,11 +595,13 @@ export class RunStorage implements Journal {
     if (lazy && seqs.length > 0 && this.#dialect.name === "postgres") this.#landing.unproven = true;
     this.#nextId = Math.max(this.#nextId, candidateNextId);
     // Ids written now are no longer fresh: a take staged after this cannot name them.
+    let released = false;
     for (const [index, writes] of batches.entries()) {
       if (index >= seqs.length) break;
       for (const write of writes) {
         const id = writeId(write);
         if (id !== undefined) this.#minted.delete(id);
+        if (write.type === "entry" && write.value.kind === "agentrun.browser_session_ended") released = true;
       }
     }
     // Landed with its effect: no longer staged (a patch whose effect this commit did not store waits).
@@ -540,8 +612,13 @@ export class RunStorage implements Journal {
     if (this.#where !== undefined && (taking.length > 0 || (patching && isFinalRunState(staged?.run?.state)))) {
       wakeCommands(this.#where, { runId: this.#runId, what: "answered" });
     }
+    if (this.#where && watchesUsage(this.#where) && batches.some((batch, index) => index < seqs.length &&
+        batch.some(w => w.type === "entry" && (w.value.kind === RUNNER_RECORDS.turn || w.value.kind === RUNNER_RECORDS.request)))) {
+      usageWritten(this.#where, this.#runId, true);
+    }
     // COMMIT returned: the stored batches are durable (to the store's synchronous level; flush makes them so on disk).
     for (const [index, seq] of seqs.entries()) receive(index, seq);
+    if (released) await this.#browserEnded?.();
     return refused === undefined ? { kind: "stored", stored: seqs.length } : { kind: "refused", stored: seqs.length, refused: refused.error };
   }
 
@@ -835,7 +912,7 @@ export class RunStorage implements Journal {
       if (upper !== undefined) (clauses.push("id <= ?"), params.push(upper));
       params.push(limit + 1 - values.length);
       const rows = await this.#read.all<Row>(`SELECT ${this.#recordColumn} FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?`, ...params);
-      values.push(...rows.map((row) => this.#record<EntryRecord>(row.record)));
+      values.push(...await this.#records<EntryRecord>(rows));
       const parent: Parent | undefined = parentOf(conversation);
       if (values.length > limit || parent === undefined) break;
       const bound: number = upper === undefined ? parent.at : Math.min(upper, parent.at);
@@ -871,7 +948,7 @@ export class RunStorage implements Journal {
       if (segment.upper !== undefined) (clauses.push("id <= ?"), params.push(segment.upper));
       params.push(limit + 1 - values.length);
       const rows = await this.#read.all<Row>(`SELECT ${this.#recordColumn} FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id ASC LIMIT ?`, ...params);
-      values.push(...rows.map((row) => this.#record<EntryRecord>(row.record)));
+      values.push(...await this.#records<EntryRecord>(rows));
       if (values.length > limit) break;
     }
     return page(values, limit, "ascending");
@@ -896,7 +973,7 @@ export class RunStorage implements Journal {
     if (query.background !== undefined) (clauses.push("background = ?"), params.push(query.background ? 1 : 0));
     params.push(limit + 1);
     const rows = await this.#read.all<Row>(`SELECT ${this.#recordColumn} FROM ${T.tasks} WHERE ${clauses.join(" AND ")} ORDER BY id ${scan.direction} LIMIT ?`, ...params);
-    return page(rows.map((row) => this.#record<StoredTask>(row.record)), limit, start.order);
+    return page(await this.#records<StoredTask>(rows), limit, start.order);
   }
 
   async submission(id: SubmissionId, _context: Context): Promise<SubmissionRecord | undefined> {

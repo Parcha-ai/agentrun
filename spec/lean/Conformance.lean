@@ -226,6 +226,7 @@ def reasonName : StateReason → String
   | .routeMissing => "route_missing"
   | .routeUnknown => "route_unknown"
   | .routeType => "route_type"
+  | .invalidRuntimeChoice => "invalid_runtime_choice"
 
 def errJson : Err → List (String × String)
   | .required l _ p _ => [("kind", "state"), ("reason", "required_nonempty"), ("label", l), ("path", ".".intercalate p)]

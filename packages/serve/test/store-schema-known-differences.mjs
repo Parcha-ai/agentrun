@@ -7,6 +7,7 @@ const defaultText = { type: "text", nullable: false, default: null, collation: "
 const migrationLedger = {
   columns: {
     applied_at: integer, name: defaultText,
+    rollback_evidence: { ...defaultText, nullable: true },
     runners_breaking: { type: "boolean", nullable: false, default: "false", collation: null },
     sha256: defaultText, version: integer,
   },
@@ -81,14 +82,15 @@ export const INTENDED_DIFFERENCES = [
     tieKey: { sqlite: "rowid", postgres: "ord" },
     reason: "Preserve equal-time order through any later copy.",
   },
+  {
+    label: "D11",
+    path: "runners.checks",
+    add: ["( host is null ) = ( port is null )"],
+    reason: "Postgres checks the relay pair on every write. SQLite relies on the presence writer to supply both fields together.",
+  },
 ];
 
-// Each drift entry is removed when its fix lands.
-export const KNOWN_DIFFERENCES = [
-  { label: "D6", path: "learning_items.checks", add: ["version >= 1"], reason: "Migration 0032 checks item versions. SQLite's learning-items DDL omits that check." },
-  { label: "D7", path: "learning_items.checks", add: ["( writers is null or json_valid ( writers ) )"], reason: "Migration 0032 checks writers JSON. SQLite's learning-items DDL omits that check." },
-  { label: "D8", path: "learning_saves.checks", add: ["version >= 1"], reason: "Migration 0032 checks save versions. SQLite's learning-saves DDL omits that check." },
-];
+export const KNOWN_DIFFERENCES = [];
 
 export function expectedPostgres(sqlite) {
   const expected = structuredClone(sqlite);

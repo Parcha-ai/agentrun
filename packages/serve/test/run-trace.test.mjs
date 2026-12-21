@@ -3,13 +3,14 @@
 // under the request that made it and takes no longer than its result says, and what a record does not keep is said so
 // (a plan-billed CLI run's requests), never filled in.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { request } from "node:http";
 import { test } from "node:test";
 import { traceApprovals, traceSpans, TRACE_SPANS_MAX } from "../dist/run-trace.js";
 import { answersOf, asksOf, withApprovalRows } from "../dist/run-view.js";
 import { piShaped, withPaidCosts } from "../dist/store-reads/journal.js";
 import { timelineOf } from "../dist/timeline/index.js";
-import { agent, follow, serve } from "./support.mjs";
+import { agent, answerFlow, flowAgent, follow, serve } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const FAUX = new URL("./fixtures/faux-read-notes-priced.mjs", import.meta.url).pathname;
@@ -393,6 +394,41 @@ async function uploaded(server, path, text) {
   assert.equal(sent, 200);
   return made.body.file?.file_id ?? made.body.file_id;
 }
+
+test("a workflow node can recover a code only with its own read grant, without exposing the attachment in trace or timeline", async (t) => {
+  const server = await serve(t, { faux: new URL("./fixtures/faux-workflow-read.mjs", import.meta.url).pathname });
+  const { api } = server;
+  const code = randomBytes(8).toString("hex");
+  const tail = `Code: ${code}`;
+  const prefix = "Private résumé.\n".repeat(3000);
+  const text = prefix + " ".repeat(65536 - Buffer.byteLength(prefix + tail)) + tail;
+  const file = await uploaded(server, "notes.txt", text);
+  const flow = answerFlow();
+  flow.schemas.Answer.properties.answer.type = "string";
+  const node = { ...flow.root.steps[0], node: "agent" };
+  flow.root.steps = [
+    { ...node, label: "without", as: "first", tools: [] },
+    { ...node, tools: ["read"] },
+  ];
+  const saved = await api("POST", "/agents", flowAgent("reader", flow, { tools: ["read"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const started = await api("POST", "/agents/reader/runs", { input: { question: "Code in inputs/notes.txt?" }, file_ids: [file] });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const id = started.body.run_id;
+  const { rows } = await follow(api, id, ["completed", "failed"]);
+  const run = (await api("GET", `/runs/${id}`)).body;
+  assert.equal(run.result?.output?.answer, code, JSON.stringify(run.error));
+  const trace = (await api("GET", `/runs/${id}/trace`)).body;
+  const reads = trace.spans.filter((s) => s.name === "read");
+  assert.equal(reads.length, 1);
+  assert.match(reads[0].input_preview, /inputs\/notes.txt/);
+  assert.equal(reads[0].result_size_bytes, Buffer.byteLength(text));
+  const whole = (await api("GET", `/runs/${id}/timeline?calls=whole`)).body;
+  const result = whole.rows.find((r) => r.kind === "tool_result" && r.tool_name === "read");
+  assert.equal(result.tool_result_size_bytes, Buffer.byteLength(text));
+  assert.equal(whole.rows.find((r) => r.tool_name === "submit").tool_input.answer, "not offered");
+  assert.doesNotMatch(JSON.stringify({ trace, rows, whole }), /Private résumé/);
+});
 
 test("GET /runs/{id}/trace: a run that read a file is two requests and the call between them, and its requests' costs are the run's cost", { timeout: 90_000 }, async (t) => {
   const server = await serve(t, { faux: FAUX });

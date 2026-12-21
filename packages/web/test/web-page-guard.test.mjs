@@ -1,7 +1,7 @@
 // The page guard (WebConfig.judge.pageGuard, off unless set, beside the judge's decider): each page a fetch reads is asked about once (pageGuardRequest, the same
 // words for every page and provider): is it the page's content or a wall, and does it carry instructions addressed to
 // an AI reader. The receipt carries the verdicts and their scores. A judged wall or injection adds one plain `warning`
-// to the answer and the page's text is kept: a hint, never a gate. A page the guard cannot judge adds nothing.
+// to the answer and keeps the page's text in boolean true mode. A page the guard cannot judge adds no warning.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";

@@ -66,15 +66,16 @@ import { uuidv7 } from "../ids.js";
 import { FINAL_STATES, RunFinal, RunPurged, type RunRow, type Store, StoreConstraint } from "../store/store.js";
 import { openRunLaunch, sealHandedLaunch } from "../store/seal.js";
 import { type AtRunEnd, LEARNING_CHILD_MS, learningChildrenOf, noteLearningChild, RUN_CAP_MIN_USD } from "../learning-work.js";
-import { correctedSince, roomAtEndOf } from "./learning-end.js";
+import { correctedSince, learningRoomOf, type RoomReads } from "./learning-end.js";
 import { workflowCallsIn } from "../learning-cost.js";
 import { WORKFLOWS_DIR } from "../learn/workflow-draft.js";
-import { rateOfLimits } from "../run-limits.js";
 import { isCliRecord, piShaped, runEntries, runTimeline } from "../store-reads/journal.js";
+import { rootAnswerRow } from "../timeline/index.js";
 import type { McpPin } from "../mcp-gateway.js";
 import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
+import { egressUnread } from "../run-egress.js";
 import { agentRun, deniedInLaunch, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
 import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, servedLastOf, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
 import { CORRECTIONS_CAP, correctionWords } from "../learn/corrections.js";
@@ -107,6 +108,9 @@ export interface PromotionDeps {
   readonly keyed?: () => boolean;
   /** Where the claim queues what starts at its run's end (learning-work.ts atRunEnd). */
   readonly atEnd?: AtRunEnd;
+  /** The claim's own reads for its learning work's room under its turn's guard (learning-end.ts RoomReads, guardRoomOf):
+   *  its fenced turn budget, and what its paid steps and computers hold open now. Absent: no room under the guard. */
+  readonly roomReads?: RoomReads;
   /** Set on a check started from `atEnd`: it is not queued again. */
   readonly ending?: true;
   /** Set on the check of a revision the claimed run wrote at its own end (checkWritten): that run, its answer given, is
@@ -651,7 +655,7 @@ const checkable = (deps: Pick<PromotionDeps, "runId">, row: RunRow): boolean =>
  *  `workflow` itself, unless its newest grade gives a known answer for what the check compares (trustedGrade, on `on`,
  *  the check's agree_on) (`own`, how many); `anyRevision` (a step-down's check, learn/step-down.ts): through any revision
  *  of it, the one it stepped down from included, whose answer it would repeat. */
-async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: { readonly of: readonly string[]; readonly n: number; readonly self?: string }, audited: readonly string[], of: CheckCallers, on?: readonly string[], anyRevision = false): Promise<{ inputs: ReplayInput[]; looked: number; unfit: number; files: number; own: number }> {
+async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: { readonly of: readonly string[]; readonly n: number; readonly self?: string }, audited: readonly string[], of: CheckCallers, on?: readonly string[], anyRevision = false): Promise<{ inputs: ReplayInput[]; looked: number; unfit: number; files: number; own: number; unread: number }> {
   const { resolveSchemaForWorkflow } = await import("@parcha/agentrun-dsl");
   const since = await sinceReset(deps.store, deps.agentId);
   const learns = (row: RunRow) => row.agentId === deps.agentId && (row.disk ?? null) === null && since(row);
@@ -660,7 +664,11 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   // by id and listed first: it completed (only a completed run compiles), and no workflow answered it (none was there).
   const ending = pick.self === undefined ? undefined : await deps.store.runs.get(pick.self);
   const selfRow = ending && learns(ending) && ending.archivedAt === null && !ending.importedFrom ? [ending] : [];
-  const last = pick.n ? await lastOwnRuns(deps.store, deps.agentId, pick.n + pick.of.length, deps.runId, "caller" in of ? of.caller : undefined) : [];
+  // A run whose launch keeps an egress this server does not read (run-launch.ts unreadEgress) is passed over before the
+  // limit, so older runs fill the window; how many were (`unread`) says whether a check with none left waits for them.
+  let unread = 0;
+  const readable = (body: unknown): boolean => (egressUnread(body) ? (unread += 1, false) : true);
+  const last = pick.n ? await lastOwnRuns(deps.store, deps.agentId, pick.n + pick.of.length, deps.runId, "caller" in of ? of.caller : undefined, undefined, readable) : [];
   const listed = [...selfRow, ...named, ...last.filter((row) => !pick.of.includes(row.id) && row.id !== pick.self).slice(0, pick.n)];
   // And an audit hold's disagreeing shadow runs: the agent's answers the recompile must say too.
   for (const id of audited) {
@@ -672,10 +680,12 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   // A run whose start denied tools (RunCreate tool_settings) is outside learning (runs-over-store.ts learningStartFor):
   // lastOwnRuns passes over it, and the named, audited and self runs read by bare id are held to it here, where a replay
   // would run its caller's input with the tools that caller denied.
+  // Nor is a run whose launch keeps an egress this server does not read (run-launch.ts unreadEgress): its replay's claim is
+  // refused (workspace/computer-deps.ts claimComputer), so it would be scored a failed input of a workflow that never ran.
   const own = (await Promise.all(listed.map(async (row) => {
     const body = await deps.store.runs.launch(row.id).then((one) => one.body, () => undefined);
     return { row, launch: readLaunchBody(body), denied: deniedInLaunch(body) };
-  }))).filter(({ launch, denied }) => !denied && (!("caller" in of) || launch?.caller === of.caller));
+  }))).filter(({ launch, denied }) => !denied && (launch?.unreadEgress === undefined || (unread += 1, false)) && (!("caller" in of) || launch?.caller === of.caller));
   // A run whose agent answered through this very revision (its learned_workflow call ran it and answered: an unchecked
   // draft the agent may call, toolFlowsFor) holds the draft's own answer, so the draft would agree with itself there: no
   // input, unless its newest grade gives the owner's known answer for what the check compares (trustedGrade). A grade
@@ -693,7 +703,7 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
     out.push({ run: row.id, launch });
   }
   const selfCounted = own.filter(({ row, launch }) => self.has(row.id) && !launch?.files?.length).length;
-  return { inputs: out, looked: own.length, unfit: own.length - out.length - files - selfCounted, files, own: selfCounted };
+  return { inputs: out, looked: own.length, unfit: own.length - out.length - files - selfCounted, files, own: selfCounted, unread };
 }
 
 /** Whether a run's newest grade gives the owner's known answer for everything a check compares on it (checkInputOf):
@@ -769,8 +779,15 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
   const down = from === undefined ? undefined : { step_down: { from } };
   const bar: CheckBar = { ...loop, attempt: down ? 1 : attemptOf(records, workflow.name, digest) };
   const self = deps.own && deps.runId !== undefined ? deps.runId : undefined;
-  const { inputs, looked, unfit, files, own } = await checkInputs(deps, workflow, { of: [], n: self === undefined ? loop.compile_after : loop.compile_after - 1, ...(self !== undefined ? { self } : {}) }, down ? [] : auditInputsOf(records, workflow.name, digest), { caller }, loop.agree_on, down !== undefined);
+  const { inputs, looked, unfit, files, own, unread } = await checkInputs(deps, workflow, { of: [], n: self === undefined ? loop.compile_after : loop.compile_after - 1, ...(self !== undefined ? { self } : {}) }, down ? [] : auditInputsOf(records, workflow.name, digest), { caller }, loop.agree_on, down !== undefined);
   const through = own ? `${own} answered through ${down ? "a revision of it" : "this revision itself"}, never counted as the agent's own answer unless graded` : "";
+  // No input it takes, and a run it could be checked on keeps an egress this server does not read (a newer server's,
+  // mid-deploy), whatever the others held: no verdict, no stop and no hold, nothing recorded, as that run may hold the
+  // input it takes. A later claim, once a server that reads them runs or they read again, checks it then.
+  if (!inputs.length && unread) {
+    log(`workflow-first: ${workflow.name} at ${digest} is not checked on this claim: ${plural(unread, "run")} it could be checked on ${unread === 1 ? "keeps" : "keep"} an egress this server does not read, and no other has an input it takes; a later claim checks it, and it does not serve this run`);
+    return;
+  }
   if (!inputs.length && down) {
     const why = !looked ? "the agent has no completed run of its own to check it against" : `none of the agent's last ${plural(looked, "completed run")} has an input it takes${through ? ` (${through})` : ""}`;
     await holdUnchecked(deps, workflow.name, digest, bar, `${NOTHING_TO_CHECK}: ${why}; ${STEP_DOWN_BACK}`, (was) => was === undefined, { extra: down });
@@ -1238,13 +1255,15 @@ async function reserve(deps: PromotionDeps, workflow: LearnedWorkflow, digest: s
 /** The cap of each of `n` replay runs of a check on the claimed run's own key, at that run's end: what its learning bound
  *  leaves then (learning-end.ts roomAtEndOf: its cap and learning's runaway bound past it, less its turns, its compile
  *  turn, and the learning work it started already; a run that spent its whole cap still leaves that bound), shared among
- *  them to a millionth. Undefined for a run with no cap (its replays have none either). Null where that share is under a
+ *  them to a millionth. A run with no cap that learns under its turn's guard shares what the guard leaves its turn
+ *  instead (learning-end.ts learningRoomOf). Undefined for a run bound by neither (its replays have no cap either). Null where that share is under a
  *  run's smallest cap: the check drops (`learning_bound`). */
-async function keyedCapOf(deps: PromotionDeps, n: number): Promise<number | undefined | null> {
-  const capUsd = deps.launch.maxCostUsd;
-  if (capUsd === undefined || !deps.runId) return undefined;
-  // On a run with rates, what its learning bound leaves, given in the replays' dollars (learning-end.ts auditRoomOf).
-  const room = await roomAtEndOf(deps.store, deps.runId, capUsd, rateOfLimits(deps.launch.limits));
+export async function keyedCapOf(deps: Pick<PromotionDeps, "store" | "runId" | "launch" | "roomReads">, n: number): Promise<number | undefined | null> {
+  if (!deps.runId) return undefined;
+  // On a run with rates, what its learning bound leaves, given in the replays' dollars (learning-end.ts auditRoomOf); with
+  // no cap, under its turn's guard, what the guard leaves its turn (learning-end.ts guardRoomOf).
+  const room = await learningRoomOf(deps.store, deps.runId, deps.launch, undefined, deps.roomReads);
+  if (room === undefined) return undefined;
   const each = Math.floor((room / n) * 1e6 + 1e-6) / 1e6;
   return each < RUN_CAP_MIN_USD ? null : each;
 }
@@ -1451,10 +1470,15 @@ function replayLaunchOf(deps: PromotionDeps, keyed?: { readonly capUsd: number |
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
     ...(launch.boxAllow !== undefined ? { boxAllow: launch.boxAllow } : {}),
     ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
+    // The claimed run's egress, which only a server token's start set (run-egress.ts); a person's ask makes a launch with none.
+    ...(launch.egress ? { egress: launch.egress } : {}),
+    ...(launch.unreadEgress !== undefined ? { unreadEgress: launch.unreadEgress } : {}),
     ...(launch.learning ? { learning: launch.learning } : {}),
     ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
   };
-  return { revision: deps.revisionId, body: launchBody(base), ...((deps.sealKey || held()) && deps.runId ? { handed_from: deps.runId } : {}), ...(keyed ? { keyed: true as const } : {}) };
+  // Who started it, so a relaunch knows (startReplay): a claim's check the server's, a person's ask (askReplay, which
+  // claims no run) the owner's, whose replays take no open egress.
+  return { revision: deps.revisionId, body: launchBody(base), ...((deps.sealKey || held()) && deps.runId ? { handed_from: deps.runId } : {}), ...(keyed ? { keyed: true as const } : {}), initiator: deps.runId === undefined ? "owner" : "server" };
 }
 
 /** Whether `was`, a digest's newest record now, is still the replay `record` reserved: replaying, under the same replay
@@ -1521,7 +1545,18 @@ async function startReplay(deps: PromotionDeps, workflow: LearnedWorkflow, diges
   const paidBy = launch.keyed && launch.handed_from ? { paidBy: launch.handed_from } : {};
   // Its start, and its deadline from it (learning-work.ts LEARNING_CHILD_MS): its runner cancels it there.
   const at = (deps.now ?? Date.now)();
-  const replay: RunLaunch = { ...base, input: from.input, title: `Replay of ${workflow.name}: ${from.title}`.slice(0, 200), replay: { of, workflow: workflow.name, digest, ...paidBy, deadlineAt: at + LEARNING_CHILD_MS } };
+  // Its network is the replayed run's own, never the shared launch's (the claimed run's, read later): its list as its start
+  // stamped it (box_allow, with whether the operator set it) and its egress, so a run that was open under none replays open
+  // under none, and a listed run's input on its list. A launch from before box_allow was stamped keeps the shared list.
+  // Open egress is a server token's grant alone (run-egress.ts), so only a replay the server started (`launch.initiator`
+  // "server", a claim's check) carries it. One its owner asked for (askReplay) runs without it, on the run's list: the
+  // owner's session could not have asked for it. So does one reserved before replays named who started them (no
+  // `initiator`): whose it was is unknown, and it fails closed. One this server does not read is
+  // carried as it was kept (run-launch.ts unreadEgress), whoever asked, so the replay's claim refuses it.
+  const { egress: _claimed, unreadEgress: _claimedUnread, boxAllow: claimedList, boxAllowSet: claimedSet, ...shared } = base;
+  const list = from.boxAllow !== undefined ? { boxAllow: from.boxAllow, ...(from.boxAllowSet ? { boxAllowSet: true as const } : {}) } : { ...(claimedList !== undefined ? { boxAllow: claimedList } : {}), ...(claimedSet ? { boxAllowSet: true as const } : {}) };
+  const network = { ...list, ...(from.egress && launch.initiator === "server" ? { egress: from.egress } : {}), ...(from.unreadEgress !== undefined ? { unreadEgress: from.unreadEgress } : {}) };
+  const replay: RunLaunch = { ...shared, ...network, input: from.input, title: `Replay of ${workflow.name}: ${from.title}`.slice(0, 200), replay: { of, workflow: workflow.name, digest, ...paidBy, deadlineAt: at + LEARNING_CHILD_MS } };
   const sealed = await handedTo(deps, launch, id);
   // The reserving claim's run names it as its learning work before it exists (learning-work.ts), so no replay runs that
   // its run's learning_work does not list; the same write moves that run's learning deadline to this one's.
@@ -1568,13 +1603,14 @@ async function relaunch(deps: PromotionDeps, workflow: LearnedWorkflow, digest: 
   return made;
 }
 
-/** A run's final answer row, its text whole (its last final answer row that is not its end-of-run turn's), or null: none,
+/** A run's final answer row, its text whole (its root's last final answer row, rootAnswerRow, that is not its end-of-run
+ *  turn's), or null: none,
  *  or its record could not be read. `turn`: the row of that id instead (the answer an audit is of, runner/audit.ts), so an
  *  answer a follow-up gave since is never read for it. */
 export async function answerRowOf(store: PromotionDeps["store"], runId: string, context: Context, turn?: string): Promise<{ id: string; text: string } | null> {
   try {
     const rows = await runTimeline(store, runId, context, { settled: true, caps: { text: Number.POSITIVE_INFINITY } });
-    const row = rows.findLast((one) => one.kind === "final_answer" && one.agent_label !== LEARNING_LABEL && (turn === undefined || one.id === turn));
+    const row = rootAnswerRow(rows, (one) => one.agent_label !== LEARNING_LABEL && (turn === undefined || one.id === turn));
     return typeof row?.text === "string" ? { id: row.id, text: row.text } : null;
   } catch {
     return null;

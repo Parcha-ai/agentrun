@@ -223,7 +223,7 @@ test("under searchInTurn's deadline (the real AbortSignal.any), a provider sees 
 test("Parallel's client, one keyed client for both tools: a URL not below Parallel's API is never sent with its key", async () => {
   const sent = [];
   const client = web.parallelExtract(KEY, async (url) => (sent.push(String(url)), new Response("{}", { status: 200 })));
-  await assert.rejects(client.post("https://elsewhere.example/v1/search", { mode: "fast", search_queries: ["q"] }), (error) => error instanceof web.PaidRefused && error.message === "Parallel's /v1/search was not sent: it has no price here");
+  await assert.rejects(client.post("https://elsewhere.example/v1/search", { mode: "fast", search_queries: ["q"] }), (error) => error instanceof web.PaidRefused && error.message === "Parallel's /v1/search was not sent: it is not on Parallel's API, and the request carries the key");
   await client.post(web.PARALLEL_SEARCH_URL, { mode: "fast", search_queries: ["q"] });
   assert.deepEqual(sent, [web.PARALLEL_SEARCH_URL], "only Parallel's own URL was sent");
 });

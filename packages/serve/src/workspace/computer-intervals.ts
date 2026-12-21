@@ -15,7 +15,7 @@ import type { ComputerProvider, ComputerResources, ComputerSpec } from "@parcha/
 import type { ComputeFigures } from "../compute-cost.js";
 import { errLine } from "../line-out.js";
 import { logLine } from "../print.js";
-import type { ComputerIntervals, OwedPrice } from "../store/index.js";
+import type { Claim, ComputerIntervals, OwedPrice } from "../store/index.js";
 
 /** The store as these writes need it: its intervals, where it keeps them (a test's store or an older caller's may not). */
 export type IntervalsStore = { readonly computerIntervals?: ComputerIntervals };
@@ -26,8 +26,9 @@ export interface IntervalWrites {
   opened(provider: string, providerId: string, runId: string, kind: string | null, figures: ComputeFigures): Promise<void>;
   /** The run's park kept it past its claim. */
   kept(provider: string, providerId: string): Promise<void>;
-  /** Its provider's delete answered ok, now. */
-  ended(provider: string, providerId: string): Promise<void>;
+  /** Its provider's delete answered ok. Confirm only when the interval store acknowledges the end. */
+  ended(provider: string, providerId: string, confirm?: () => void): Promise<void>;
+  custody(provider: string, providerId: string, from: number, to?: number, prices?: readonly OwedPrice[]): Promise<boolean | void>;
   /** A claim booked `ms` more of its time on the run's ledger (compute-cost.ts). */
   booked(provider: string, providerId: string, ms: number): Promise<void>;
   /** A claim held it from `from` to `to`, its resources priced as `priced`, and the run's ledger refused to book that
@@ -57,12 +58,13 @@ export function figuresOf(spec: Pick<ComputerSpec, "gpu" | "cpus" | "memoryMb">,
 }
 
 /** The interval writes over `store` (none written where it keeps none), on the clock `now`, failures said on `log`. */
-export function intervalWrites(store: IntervalsStore | undefined, log: (line: string) => void = stderrLog, now: () => number = Date.now): IntervalWrites {
+export function intervalWrites(store: IntervalsStore | undefined, log: (line: string) => void = stderrLog, now: () => number = Date.now, claim?: Claim): IntervalWrites {
   const intervals = store?.computerIntervals;
-  const safely = async (what: string, write: (intervals: ComputerIntervals) => Promise<void>): Promise<void> => {
+  const safely = async (what: string, write: (intervals: ComputerIntervals) => Promise<void>, confirm?: () => void): Promise<void> => {
     if (!intervals) return;
     try {
       await write(intervals);
+      confirm?.();
     } catch (error) {
       log(`the computer interval of ${what} was not written: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -71,7 +73,14 @@ export function intervalWrites(store: IntervalsStore | undefined, log: (line: st
     opened: (provider, providerId, runId, kind, figures) =>
       safely(`${provider} ${providerId} (run ${runId})`, (to) => to.opened({ runId, provider, providerId, kind, ...figures, startedAt: now() })),
     kept: (provider, providerId) => safely(`${provider} ${providerId}`, (to) => to.kept(provider, providerId)),
-    ended: (provider, providerId) => safely(`${provider} ${providerId}`, (to) => to.ended(provider, providerId, now())),
+    ended: (provider, providerId, confirm) => safely(`${provider} ${providerId}`, (to) => to.ended(provider, providerId, now()), confirm),
+    custody: async (provider, providerId, from, to, prices) => {
+      let recorded = false;
+      await safely(`${provider} ${providerId} custody`, async intervals => {
+        if (claim && intervals.custody) recorded = await intervals.custody(claim, provider, providerId, from, to, prices) !== false;
+      });
+      return recorded;
+    },
     // A store with no booked writes (an older test's) keeps none.
     booked: (provider, providerId, ms) => safely(`${provider} ${providerId}'s booked time`, async (to) => void (await to.booked?.(provider, providerId, ms))),
     // A store with no owed writes (an older test's) keeps none.

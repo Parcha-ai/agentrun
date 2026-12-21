@@ -1,5 +1,5 @@
 // A Claude Code or Codex run's Timeline rows carry the time each entry was written, as a pi run's do (#2206): the
-// loop's CLI record (adapter-loop.ts openCliRecord) stamps each of its entries (`at`), and the store's read of the record
+// loop's CLI record (runner/loop/cli-record.ts openCliRecord) stamps each of its entries (`at`), and the store's read of the record
 // (store-reads/journal.ts piShaped) carries that time onto the pi-shaped message the renderer dates its row by. Before,
 // every row of such a run read 1970-01-01T00:00:00.000Z.
 import assert from "node:assert/strict";

@@ -406,6 +406,8 @@ export interface HeldRedact extends Redact {
   /** Forget what run `runId` carried, once the runner lets its claim go: a later run's writes are never cut of it. The
    *  values stay held (`hold`). */
   dropCarried(runId: string): void;
+  /** How many values it holds (`hold`): a count, never a value, for the runner's stall line (runner/main.ts). */
+  heldCount(): number;
   /** What this redactor is made of, for a cut made in a worker (run-cut-pool.ts) that makes the same redactor again from
    *  them: its base's values (undefined when the base does not know them) and the values held since. Raw secrets, as
    *  heldValues: a function's answer, never a field, and the function is not enumerable. */
@@ -425,20 +427,28 @@ export function mustHold(redact: HeldRedact | undefined, where: string): HeldRed
 export function heldRedactor(base: Redact): HeldRedact {
   if (isHeld(base)) return base;
   const held = new Set<string>();
+  /** `held` as one array, made again only when `hold` adds a value it did not hold: redactedAnswer's needles are derived
+   *  once per array (redact/secrets.ts derivedOf), so a new array per text derived every held value's forms again for
+   *  every text, and a run's end, cutting each of its records, held the runner's loop for seconds. */
+  let heldList: readonly string[] = [];
   /** Each run's carried values and their cut, made at its first use after a carry. */
   const carried = new Map<string, { values: Set<string>; cut?: Redact }>();
   const cut = ((text: string) => {
     const once = base(text);
-    return once && held.size ? redactedAnswer(once, [...held]) : once;
+    return once && heldList.length ? redactedAnswer(once, heldList) : once;
   }) as HeldRedact;
   /** Every value handed to `hold` that a redactor can cut, read apart from what it keeps (mustSeed). */
   const offered = new Set<string>();
   cut.hold = (values) => {
+    let grew = false;
     for (const value of values) {
       if (!cuttable(value)) continue;
       offered.add(value);
+      if (held.has(value)) continue;
       held.add(value);
+      grew = true;
     }
+    if (grew) heldList = [...held];
   };
   cut.carry = (runId, values) => {
     cut.hold(values);
@@ -454,6 +464,7 @@ export function heldRedactor(base: Redact): HeldRedact {
     return run.cut;
   };
   cut.dropCarried = (runId) => void carried.delete(runId);
+  cut.heldCount = () => held.size;
   // Its values are the base's and every one held since; a base that does not know its own leaves them unknown.
   const known = base.heldValues;
   if (known) withHeldValues(cut, () => [...new Set([...known(), ...held])]);
@@ -839,17 +850,28 @@ export const SHAPE_REACH = 8_192;
  *  least) or left by what it took, so the output's first `keep - shift` characters come from text before `keep` (the
  *  rule redactedLive keeps a streamed tail back by). A `cut` that does not know its values (no heldValues) cuts text of
  *  at most `keep` characters and shows only leftOutNote for a longer one: with no widest form known, no head of it is
- *  shown. Cuts at most `keep` plus the wider of SHAPE_REACH and the widest form, however long `text` is. */
-export function headCut(cut: Redact, text: string, keep: number): string {
+ *  shown. Cuts at most `keep` plus the wider of SHAPE_REACH and the widest form, however long `text` is. `bytes`: the
+ *  whole line's size when `text` is only its head (a line read in part, output-lines.ts): its note says that size, and
+ *  it always has one. */
+export function headCut(cut: Redact, text: string, keep: number, bytes?: number): string {
   const values = cut.heldValues?.();
-  if (values === undefined) return text.length <= keep ? cut(text) : leftOutNote(bytesOf(text));
+  if (values === undefined) return text.length <= keep && bytes === undefined ? cut(text) : leftOutNote(bytes ?? bytesOf(text));
   const widest = widestForm(values);
-  if (text.length <= keep + widest) return cut(text);
+  if (text.length <= keep + widest && bytes === undefined) return cut(text);
   const read = text.slice(0, keep + Math.max(widest, SHAPE_REACH));
   const out = cut(read);
   const shift = read.length - out.length + 2 * (out.split("[redacted]").length - 1);
   let shown = Math.max(0, Math.min(out.length, keep - shift));
   // Never half of a character written as a surrogate pair.
   if (shown > 0 && shown < out.length && (out.charCodeAt(shown - 1) & 0xfc00) === 0xd800) shown -= 1;
-  return `${out.slice(0, shown)}${leftOutNote(bytesOf(text))}`;
+  return `${out.slice(0, shown)}${leftOutNote(bytes ?? bytesOf(text))}`;
+}
+
+/** `text` as one line of text: each line break (\r, \n, U+2028, U+2029) and every other control character but the tab
+ *  (C0, DEL, C1: a terminal's escape sequences among them) written as its escape (\n, \r, \u001b, ...), so what a line
+ *  holds is shown as text and never as a line of its own or a terminal's command. Applied after a cut (headCut), never
+ *  before: a cut finds a held value as the run wrote it, and a value holding a character JSON leaves raw (U+2028, DEL,
+ *  C1) is not found once escaped, so the whole line would be redacted. */
+export function oneLine(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => (c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
 }

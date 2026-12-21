@@ -11,7 +11,7 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { LEARNED_WORKFLOW_TOOL } from "../dist/learned-workflow.js";
 import { landWorkflows, promoteChecked } from "./learned-workflow-seed-support.mjs";
 import { sleep } from "./learn-support.mjs";
-import { agent, answerFlow, follow, serve, withEnv } from "./support.mjs";
+import { NO_WEB, agent, answerFlow, follow, serve, withEnv } from "./support.mjs";
 
 const ASK = "Use the learned workflow answer on What is six times seven.";
 /** Each model's price, USD per million input, output and cache-read tokens: the run's own model dearer than the fast one. */
@@ -43,7 +43,7 @@ test("a learned workflow's node refused for room parks the run: pi's next reques
     { node: "extract", label: "quick", tier: "fast", instructions: "Answer the question as a number.", out: "Answer", as: "quick" },
     { node: "extract", label: "answer", instructions: "Give the number in `quick` again.", out: "Answer", as: "answer" },
   ];
-  assert.equal((await api("POST", "/agents", agent(id, { learning: true, harness: "pi", instructions: ASK }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent(id, { learning: true, harness: "pi", instructions: ASK, tool_settings: NO_WEB }))).status, 201);
   await landWorkflows(data, id, [{ name: "answer", description: "Answers a question as a number; use when the person asks for the answer", workflow: flow }]);
   // The cap still governs a workflow that already passed its independent check.
   await promoteChecked(store, id, [{ name: "answer", workflow: flow }]);

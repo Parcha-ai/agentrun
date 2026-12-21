@@ -207,7 +207,7 @@ test("a server's clean stop mid-request, then a restart: the resumed sandbox run
 
 const HOLD = "The sandbox is kept for 10 minutes while you decide.";
 const SAME = `${READY} It's the same sandbox, as the wait left it.`;
-const LAPSED_NEW = `${READY} The sandbox wasn't kept: 10 minutes passed. It's a new sandbox: the one before is gone, with what was on it.`;
+const LAPSED_NEW = `${READY} The time to keep the sandbox has expired. It's a new sandbox: the one before is gone, with what was on it.`;
 const BASH_ASKS = { tools: ["bash", "read"], toolSettings: { bash: { permission: "ask" } } };
 /** A read first, which makes the run's sandbox (at its first tool call that uses it), then the bash that asks. */
 const CAT = [READ, { call: "bash", args: { command: "cat /tmp/outside-1" } }, { say: "done" }];

@@ -397,7 +397,7 @@ export class ComposioTriggers implements TriggerUpstream {
 
   /** `step` in the turn of saved server `name`'s Composio project, when it is a Composio server (its key opens): a create
    *  still making its first trigger on it is saved, and counted, before `step` reads who uses it. Any other server's runs
-   *  at once. A save that moves the server off what its triggers stand on checks inUse in it (server.ts saveMcpServer). */
+   *  at once. A save that moves the server off what its triggers stand on checks inUse in it (routes/mcp-writes.ts saveMcpServer). */
   async inTurnOf<T>(name: string, step: () => Promise<T>): Promise<T> {
     const credential = await this.deps.credential(name, "route").catch(() => undefined);
     return credential ? this.serial(credential.key, step) : step();

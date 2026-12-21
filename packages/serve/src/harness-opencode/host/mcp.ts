@@ -13,6 +13,7 @@
 // The server never runs a tool itself: `call` does, through the kernel's tool bridge, so each call is an effect whose
 // intent is durable before it runs. A client that goes away before the answer aborts the call's signal.
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { HOST_CALL_STOP_MS } from "@parcha/agentrun-kernel";
 import { sameKey } from "@parcha/agentrun-kernel/host";
 
 /** A tool as the MCP server lists it. */
@@ -52,8 +53,9 @@ export interface McpServer {
   close(): Promise<void>;
 }
 
-/** How long close() waits for the calls it aborted to settle. */
-export const CLOSE_SETTLE_MS = 5_000;
+/** How long close() waits for the calls it aborted to settle (HOST_CALL_STOP_MS: a paid call reads back what it was
+ *  charged). A stop's end waits here: the drive skips its own settle once stopped. */
+export const CLOSE_SETTLE_MS = HOST_CALL_STOP_MS;
 
 /** The MCP protocol versions this server speaks; a client's own is answered in kind when it is one of them. */
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];

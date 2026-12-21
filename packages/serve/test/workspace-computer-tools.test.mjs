@@ -48,8 +48,9 @@ function scriptComputer(run, tools) {
 /** The file tools alone: no computer's shell in Mode 1. */
 const FILES = ["read", "write", "edit"];
 /** With Archil's exec (Mode 2, no computer's shell): bash only. */
-const LOCAL = [...FILES, "bash"];
-const COMPUTER = [...LOCAL, "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"];
+const DISK = [...FILES, "grep"];
+const LOCAL = [...DISK, "bash"];
+const COMPUTER = [...FILES, "bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"];
 /** The computer's tools, a desktop's and a phone's alike. */
 const TOOLS = [...COMPUTER_TOOLS];
 const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys"];
@@ -283,6 +284,27 @@ test("under a bash policy a script's shell carries the policy's git lock-down as
 // tools bound for a codemode script's nested calls alone. computer_op is bound for scripts alone under both. The same on
 // every harness: the host's codemode calls whichever of them the run binds.
 const listedOf = (run) => run.hostTools(run.kindTools).filter((tool) => !tool.deferred).map((tool) => tool.name);
+
+test("the workspace supplies grep with read while an embedded device offers only a deferred program call", async () => {
+  const hello = {
+    protocol: "0.3", version: "0.3.0", kind: "embedded", os: "esp-idf", arch: "xtensa", groups: ["wasm"],
+    device: { maker: "M5Stack", model: "StackChan K151" },
+    features: { "wasm.named": true, "wasm.frame_mono": true },
+  };
+  const client = { call: async () => assert.fail("binding tools must not send work to the board") };
+  const run = await runTools(localWorkspace(scratch()), { kind: "embedded", computer: { client }, hello }, { mode: 2, context: ctx });
+  try {
+    assert.deepEqual(run.kindTools, ["computer_wasm_run"]);
+    assert.deepEqual(listedOf(run), []);
+    const tools = run.hostTools(["read", ...run.kindTools]);
+    assert.deepEqual(tools.filter((tool) => !tool.deferred).map((tool) => tool.name), ["read", "grep"]);
+    const program = tools.find((tool) => tool.name === "computer_wasm_run");
+    assert.deepEqual(Object.keys(program.inputSchema.properties).sort(), ["frame", "module", "tool", "wat"]);
+  } finally {
+    await run.end();
+  }
+});
+
 test("surface tools: a desktop's and a phone's run lists computer_observe, computer_act, computer_screenshot and the hand-over; computer_op is bound for scripts alone; no computer_script", async () => {
   for (const [kind, groups] of [["desktop", DESKTOP_GROUPS], ["phone", PHONE_GROUPS]]) {
     const run = await runTools(localWorkspace(scratch()), { kind, computer: fakeScreen(scratch()), hello: helloOf(kind, groups), surface: "tools" }, { mode: 1, context: ctx });
@@ -310,7 +332,7 @@ test("exec false on a desktop whose provider mounts: the run's folder is mounted
     const root = scratch();
     const computer = fakeScreen(root);
     const run = await runTools(localWorkspace(root), { kind: "desktop", computer, hello: helloOf("desktop", DESKTOP_GROUPS), check: { readBackOf }, exec: false }, { mode, context: ctx });
-    assert.deepEqual(names(run), [...FILES, ...TOOLS], `mode ${mode}: the file tools on the run's folder and the computer's tools, no bash`);
+    assert.deepEqual(names(run), [...(mode === 2 ? DISK : FILES), ...TOOLS], `mode ${mode}: the file tools on the run's folder and the computer's tools, no bash`);
     assert.equal(run.shell, "none", `mode ${mode}`);
     assert.equal(run.hands.processes, undefined, `mode ${mode}: no background processes`);
     assert.ok(computer.methods().includes("readBack"), `mode ${mode}: the folder is attached`);
@@ -335,7 +357,7 @@ test("exec false on a desktop whose provider mounts: the run's folder is mounted
   }
   // A phone in Mode 2 has Archil's bash ("local") as a rule; exec false takes it away too.
   const phone = await runTools(localWorkspace(scratch()), { kind: "phone", computer: fakeScreen(scratch()), hello: helloOf("phone", PHONE_GROUPS), exec: false }, { mode: 2, context: ctx });
-  assert.deepEqual(names(phone), [...FILES, ...TOOLS]);
+  assert.deepEqual(names(phone), [...DISK, ...TOOLS]);
   await phone.end();
 });
 

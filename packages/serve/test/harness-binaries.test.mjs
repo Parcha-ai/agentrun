@@ -14,7 +14,7 @@ import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
 import { codexTarget } from "@parcha/agentrun-harness-codex";
-import { agent, harnessData, scratch, serve, withEnv } from "./support.mjs";
+import { agent, harnessData, PARALLEL_KEYLESS, scratch, serve, startedWithout, withEnv } from "./support.mjs";
 import { findOpenCode } from "../dist/harness-opencode/binary.js";
 
 test("the start's probe of the harnesses, a save and a run check of a codex revision check each harness's binary once", { timeout: 120_000 }, async (t) => {
@@ -52,16 +52,15 @@ test("the start's probe of the harnesses, a save and a run check of a codex revi
     Object.assign(childProcess, real);
     syncBuiltinESMExports();
   });
-  const { api } = await serve(t, { data, faux: undefined, harnesses: false });
+  const { api, store } = await serve(t, { data, faux: undefined, harnesses: false });
   const offers = (await api("GET", "/capabilities")).body.harnesses;
   const codex = offers.find((offer) => offer.id === "codex");
   if (!codex.available) return t.skip(`codex does not run here: ${codex.reason}`);
-  // A save checks the revision's model on codex; its run is refused after the same check, for a key this server lacks
-  // (web_search on Parallel, with no Parallel key).
+  // A save checks the revision's model on codex; its run starts after the same check, without a tool whose key this
+  // server lacks (web_search on Parallel, with no Parallel key), and is cancelled.
   const saved = await api("POST", "/agents", agent("coder", { harness: "codex", tools: ["web_search"], tool_settings: { web_search: { provider: "parallel" } } }));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  const run = await api("POST", "/agents/coder/runs", { input: { content: "hi" } });
-  assert.deepEqual([run.status, run.body.error?.code, run.body.error?.details?.missing], [409, "agent_not_runnable", { web_search: ["PARALLEL_API_KEY"] }]);
+  await startedWithout(api, store, "coder", "web_search", PARALLEL_KEYLESS);
   const claude = offers.find((offer) => offer.id === "claude-agent");
   assert.deepEqual(Object.fromEntries(asked), { codex: 1, ...(claude.available || asked.has("claude") ? { claude: 1 } : {}) }, `each binary checked once (${JSON.stringify(offers.map((offer) => [offer.id, offer.available, offer.reason ?? null]))})`);
 });
@@ -111,15 +110,14 @@ test("the start's probe, a save and a run check of an opencode revision check Op
     fs.promises.open = real.open;
     syncBuiltinESMExports();
   });
-  const { api } = await serve(t, { faux: undefined });
+  const { api, store } = await serve(t, { faux: undefined });
   const opencode = (await api("GET", "/capabilities")).body.harnesses.find((offer) => offer.id === "opencode");
   if (!opencode.available) return t.skip(`opencode does not run here: ${opencode.reason}`);
-  // A save checks the revision's model on opencode; its run is refused after the same check, for a key this server lacks
-  // (web_search on Parallel, with no Parallel key).
+  // A save checks the revision's model on opencode; its run starts after the same check, without a tool whose key this
+  // server lacks (web_search on Parallel, with no Parallel key), and is cancelled.
   const saved = await api("POST", "/agents", agent("opener", { harness: "opencode", tools: ["web_search"], tool_settings: { web_search: { provider: "parallel" } } }));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  const run = await api("POST", "/agents/opener/runs", { input: { content: "hi" } });
-  assert.deepEqual([run.status, run.body.error?.code, run.body.error?.details?.missing], [409, "agent_not_runnable", { web_search: ["PARALLEL_API_KEY"] }]);
+  await startedWithout(api, store, "opener", "web_search", PARALLEL_KEYLESS);
   assert.deepEqual({ versions: asked, reads: read }, { versions: 1, reads: 1 }, "OpenCode's binary checked once: one --version, its bytes read once");
 });
 

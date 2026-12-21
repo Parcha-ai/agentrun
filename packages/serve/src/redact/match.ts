@@ -1230,6 +1230,16 @@ const CASED_PREFIXES: ReadonlySet<string> = new Set(["N", "E", "X", "L", "u8"]);
 /** JSON's punctuation between its values. */
 const STRUCTURE = only("{}[],:");
 
+/** Whether a run outside a string can end at `code` (partsOf): a quote, whitespace, JSON's punctuation, or at level 1 a
+ *  "\", which unitAt reads as an escape. */
+const endsRun = (code: number, level: 0 | 1): boolean => code === 0x22 || (level === 1 && code === 0x5c) || isSpace(code) || STRUCTURE(code);
+
+/** Whether each character of `text` is Latin-1 (below U+0100). */
+function latin1(text: string): boolean {
+  for (let k = 0; k < text.length; k++) if (text.charCodeAt(k) > 0xff) return false;
+  return true;
+}
+
 /** The character of a JSON text at `at` (before `to`) as `level` reads it, and where it ends: at level 0 each raw
  *  character is itself; at level 1, the text of a string, an escape is the character it stands for ("\" and one
  *  character, "\u" and four hex digits), so a string written in that string has its quotes as "\"". */
@@ -1317,6 +1327,11 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
       } else if (bare < 0) [bare, lone] = [at, char];
       else lone = lone.length === 1 ? lone + char : "";
       at = end;
+      // The rest of a run no longer an operator, to the next character that could end it, read as unitAt reads it:
+      // each unit is itself, but an escape at level 1, and the quoted join's apostrophes and words are left to the loop.
+      if (bare >= 0 && lone === "" && kind !== "quoted") {
+        for (let code = text.charCodeAt(at); at < to && !endsRun(code, level); code = text.charCodeAt(++at)) scanned.chars++;
+      }
       continue;
     }
     endBare(at);
@@ -1324,7 +1339,18 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
     [string, operators] = [true, []];
     // The string: to its closing quote, each escape (a "\" and the character after it) passed over whole.
     let close = end;
-    while (close < to) {
+    // A string at level 0, where each unit is the character itself: read to its closing quote as the loop below does.
+    if (level === 0 && char === '"') {
+      while (close < to) {
+        const unit = text.charCodeAt(close);
+        scanned.chars++;
+        if (unit === 0x22) break;
+        if (unit === 0x5c && close + 1 < to) {
+          scanned.chars++;
+          close += 2;
+        } else close++;
+      }
+    } else while (close < to) {
       const inner = unitAt(text, close, to, level);
       if (inner.char === char) break;
       if (char === "'" && !main && (inner.char === "\n" || inner.char === "\r")) {
@@ -1737,11 +1763,19 @@ function textOf(text: string, spec: ViewSpec, separates: boolean): string | unde
     if (count > 0) pieces.push(bytes.toString("latin1", 0, count));
     count = 0;
   };
+  // A stretch that squeezes to Latin-1 characters no more than its own (an accented Latin letter squeezes to its ASCII
+  // letter) goes on in `bytes`, which then never holds more than the characters read; any other is a piece of its own.
   const flushGroup = () => {
     scanned.chars += group.length;
-    flushBytes();
-    pieces.push(squeezed(group));
+    const out = squeezed(group);
+    const made = group.length;
     group = "";
+    if (out.length <= made && latin1(out)) {
+      for (let k = 0; k < out.length; k++) bytes[count++] = out.charCodeAt(k);
+      return;
+    }
+    flushBytes();
+    pieces.push(out);
   };
   const read = (code: number) => {
     if (code >= 128) {
@@ -2501,6 +2535,42 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
     const flat = flatOf(lower);
     return holdsIn(flat.text, covers ? flat.covered : undefined, folds);
   }
+}
+
+/** The views holds reads a text through, of each of `texts`: for each view (VIEWS) holds would read of their text
+ *  together (its `when`, of their families together), each text's readings in it (a join's, and main's reading of it
+ *  where that pairs its quotes otherwise, as holds reads them; textOf first, as holds reads it, and as a terminal shows
+ *  it where a terminal control is in it), each cut at each SEPARATOR: `fields[i]`, the pieces of `texts[i]`, any one of
+ *  which may stand for it. `join`: the view reads a join, where the `joined` needles are read too. So a caller can read
+ *  a held value whose pieces stand in several of the texts in each view holds reads one text in (mcp-wire.ts echoedIn). */
+export function viewsOfTexts(texts: readonly string[], needles: Needles): { index: number; join: boolean; fields: string[][] }[] {
+  if (!texts.length) return [];
+  const sources = texts.map((text) => (text.includes(SEPARATOR) ? text.replaceAll(SEPARATOR, "\u0000") : text));
+  const families = sources.map((text) => familiesOf(text, needles));
+  const has = Object.fromEntries((Object.keys(families[0]!) as (keyof Families)[]).map((key) => [key, families.some((one) => one[key])])) as Families;
+  // Each text's joins, built once whatever views read them, as holds builds them once per text.
+  const joins = sources.map(() => new Map<string, Join>());
+  const joinFor = (at: number, kind: JoinKind, main = false): Join => {
+    const key = main ? `${kind} main` : kind;
+    let join = joins[at]!.get(key);
+    if (!join) joins[at]!.set(key, (join = kind === "both" ? bothOf(joinFor(at, "quoted", main), joinFor(at, "again", main)) : joinOf(sources[at]!, kind, undefined, main)));
+    return join;
+  };
+  const out: { index: number; join: boolean; fields: string[][] }[] = [];
+  VIEWS.forEach((spec, index) => {
+    if (!spec.when(has)) return;
+    const fields = sources.map((text, at) => {
+      const reads = !spec.join ? [text] : [joinFor(at, spec.join).text, ...(spec.join === "both" ? (["quoted", "again"] as const) : [spec.join]).filter((kind) => joinFor(at, kind).differs & PAIRS).map((kind) => joinFor(at, kind, true).text)];
+      const pieces = new Set<string>();
+      for (const read of reads) {
+        const shown = textOf(read, spec, spec.join !== undefined);
+        for (const view of shown !== undefined ? [shown] : readingsOf(read, spec, undefined, spec.join !== undefined).map((one) => one.text)) for (const piece of view.split(SEPARATOR)) if (piece.length > 0) pieces.add(piece);
+      }
+      return [...pieces];
+    });
+    out.push({ index, join: spec.join !== undefined, fields });
+  });
+  return out;
 }
 
 /** planCut's first step: every form, hex, folded identifier and shape of `text` as it came, and `held`, merged. */

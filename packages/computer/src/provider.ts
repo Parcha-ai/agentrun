@@ -292,6 +292,7 @@ export const KIND_SHAPES: Readonly<Record<ComputerKind, { os: readonly ComputerO
 	ios: { os: ["ios"], daemon: ["none"] },
 	// A browser: the provider answers it, its CDP target the connection's cdp.
 	browser: { os: ["linux"], daemon: ["none"] },
+	embedded: { os: ["esp-idf"], daemon: ["none"] },
 };
 
 /** Why kind, os and daemon are not a valid pair, in words; none when they are. */
@@ -531,8 +532,12 @@ export interface KeyChoice {
  * the create's own steps as it ends (CreateMark).
  */
 export interface CreateContext extends CallContext {
+	/** One launch's server-selected offer. Never supplied by the computer program. */
+	choice?: CapacityChoice;
 	requestId: string;
 	mark?: CreateMark;
+	/** A change in the vendor's boot phase, for the run timeline. */
+	onProgress?: (words: string) => void;
 	/** EXPERIMENTAL. An agent's workspace on a workspace disk (a mount with view) found held at its mount: the server's
 	 *  takeover of a dead box's hold (mount-archil.ts ArchilTakeOver). None, and such a held folder is refused. */
 	archilTakeOver?: ArchilTakeOver;
@@ -606,7 +611,38 @@ export interface ComputerConnection {
 	cdp?: { url: string };
 }
 
+export interface AvailabilityContext {
+	signal: AbortSignal;
+	deadline: number;
+	cpus?: number;
+	memoryGb?: number;
+	size?: string;
+}
+
+export interface AvailabilityRow {
+	type: string;
+	/** False for a vendor offer the adapter cannot launch. Omitted means startable. */
+	startable?: boolean;
+	gpu?: GpuSpec;
+	aliases?: string[];
+	cpus?: number;
+	memory_gb?: number;
+	arch?: "amd64" | "arm64";
+	/** null means unknown. Only a successful check can report an empty list. */
+	regions_with_capacity: string[] | null;
+	usd_per_hour?: number;
+	billing?: string;
+	observed_at?: string;
+}
+
+export interface CapacityChoice {
+	row: AvailabilityRow;
+	expires: number;
+}
+
 export interface ComputerProvider {
+	/** A read-only observation, never a reservation. */
+	available?(context: AvailabilityContext): Promise<AvailabilityRow[]>;
 	readonly id: string;
 	readonly version: string;
 	capabilities(): ComputerCapabilities;

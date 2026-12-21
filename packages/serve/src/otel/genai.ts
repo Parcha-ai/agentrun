@@ -46,12 +46,15 @@ export interface TracedAgent {
   readonly name?: string;
 }
 
-/** What a run's spans say of it, known once its spec is: its id, its agent, its harness, and the model route its
- *  requests take (AdapterRunSpec.trace), each where known. */
+/** What a run's spans say of it, known once its spec is: its id, its agent, its caller, its harness, and the model route
+ *  its requests take (AdapterRunSpec.trace), each where known. */
 export interface TracedRun {
   readonly runId: string;
   /** The agent it is a run of: absent, its spans name none (never the harness in its place). */
   readonly agent?: TracedAgent;
+  /** Who it was started for (RunLaunch.caller, run-caller.ts), already cut (tracedCaller): absent, a run with no caller,
+   *  whose spans name none. */
+  readonly caller?: string;
   readonly harness: string;
   /** The harness's model is billed to a plan (its wire `plan`): its turns are its chat spans, with no usage. */
   readonly plan?: boolean;
@@ -144,6 +147,27 @@ export function tracedAgent(agent: AgentOfRun, redact?: (text: string) => string
   return { id: cut(agent.id), ...(name ? { name } : {}) };
 }
 
+/** The longest caller a span carries: a caller (run-caller.ts) is a credential's id with, from a backend, a name of at
+ *  most 128 characters, so a whole one always fits. */
+export const CALLER_MAX = 256;
+
+/** A run's caller as its spans carry it (agentrun.caller): through the runner's redactor (its head alone, headCut), then
+ *  with every secret-shaped run cut (redactSecrets over no value), then cut at CALLER_MAX. It holds ids alone (a token's,
+ *  a key's, a trigger's, a backend's person's), never a credential, and is cut as an agent's name is all the same. A blank
+ *  one is none: the spans then name no caller. */
+export function tracedCaller(caller: string | undefined, redact?: (text: string) => string): string | undefined {
+  if (!caller?.trim()) return undefined;
+  const cut = redactSecrets(redact ? headCut(redact, caller, CALLER_MAX) : caller, []);
+  return cut.length > CALLER_MAX ? cut.slice(0, CALLER_MAX) : cut;
+}
+
+/** Who a run is of, as its spans carry it: its agent (tracedAgent) and its caller (tracedCaller), each only where known,
+ *  from what its spec read (SpecTrace) or its runner read from the store. */
+export function tracedOwner(of: { readonly agent?: AgentOfRun | undefined; readonly caller?: string | undefined }, redact?: (text: string) => string): { agent?: TracedAgent; caller?: string } {
+  const caller = tracedCaller(of.caller, redact);
+  return { ...(of.agent ? { agent: tracedAgent(of.agent, redact) } : {}), ...(caller ? { caller } : {}) };
+}
+
 /** How a trace names what its session's events name: `mcp`, whether a tool of that name is an MCP server's; `redact`, the
  *  runner's redactor; `content`, whether its trace captures content (GenAiTracing.content): only then does an event
  *  carry any. */
@@ -183,9 +207,10 @@ export function tracedModel(asked: string | undefined, rule: { readonly known: (
 }
 
 /** What a run's spec says its trace names (AdapterRunSpec.trace, WorkflowRunSpec.trace): its route (the provider id its
- *  model is named by, its host, its model), its other routes by the name its requests carry (ModelRequest.route), and the
- *  agent it is a run of (its id and name as its row has them; the loop cuts them: tracedAgent). */
-export type SpecTrace = RouteTrace & { readonly routes?: ReadonlyMap<string, RouteTrace>; readonly agent?: AgentOfRun };
+ *  model is named by, its host, its model), its other routes by the name its requests carry (ModelRequest.route), the
+ *  agent it is a run of (its id and name as its row has them) and its caller (its launch's, RunLaunch.caller). The loop
+ *  cuts the agent and the caller (tracedOwner). */
+export type SpecTrace = RouteTrace & { readonly routes?: ReadonlyMap<string, RouteTrace>; readonly agent?: AgentOfRun; readonly caller?: string };
 
 /** How a loop names its requests' models: by its spec's trace (`trace`), its price table's model of an id (`priced`:
  *  the id it prices a model by, where it has one), and the runner's redactor. */
@@ -214,13 +239,16 @@ export const spanName = {
 };
 
 /** What every span of the run carries: the agent as the conventions name it (gen_ai.agent.name, the person's name for
- *  it; gen_ai.agent.id, its id), and the harness that ran it on agentrun.harness, which no GenAI attribute names. */
+ *  it; gen_ai.agent.id, its id), who the run was started for on agentrun.caller (its launch's caller: `token:<id>`,
+ *  `token:<id>/<name>`, `key:<id>`, `trigger:<id>`; none for a run with no caller), and the harness that ran it on
+ *  agentrun.harness. No GenAI attribute names either of the last two. */
 function common(run: TracedRun, operation: "invoke_agent" | "chat" | "execute_tool"): Attributes {
   return {
     "gen_ai.operation.name": operation,
     "gen_ai.conversation.id": run.runId,
     ...(run.agent ? { "gen_ai.agent.id": run.agent.id } : {}),
     ...(run.agent?.name ? { "gen_ai.agent.name": run.agent.name } : {}),
+    ...(run.caller ? { "agentrun.caller": run.caller } : {}),
     "agentrun.harness": run.harness,
     "agentrun.run.id": run.runId,
     "session.id": run.runId,

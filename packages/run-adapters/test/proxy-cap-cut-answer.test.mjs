@@ -59,3 +59,24 @@ test("the turn's own answer to a request the run's cap limited reaches its clien
   const unhooked = await answered(t, { ticket: { outputTokensMax: 100, capCut: CUT }, body: { turn: true, max: 1_000 }, hooked: false });
   assert.equal(unhooked.text, ANSWER, 'a policy without the hook');
 });
+
+test("a stale cut refuses before dispatch with a one-second retry", async t => {
+  let sent = 0;
+  const p = await startModelProxy({
+    policy: {
+      id: "test", routes: [{ method: "POST", path: "/v1/test" }],
+      keyOf: headers => headers.authorization, authHeaders: () => ({}),
+      apply: body => body, answers: () => true, outputAsked: () => 10,
+      limitOutput: body => body, usageOf: () => ({}),
+    },
+    model: "test", origin: "https://provider.invalid", credential: () => "example", price: () => 0, log: () => {},
+    hooks: { async beforeRequest() { throw Object.assign(new Error("unavailable"), { name: "UsageCutUnavailable" }); }, afterRequest: async () => {} },
+    fetch: async () => { sent++; return new Response(ANSWER); },
+  }, KEY);
+  t.after(() => p.close());
+  const response = await fetch(new URL("/v1/test", p.url), {
+    method: "POST", headers: { authorization: KEY, "content-type": "application/json" }, body: "{}",
+  });
+  await response.text();
+  assert.deepEqual([response.status, response.headers.get("retry-after"), sent], [503, "1", 0]);
+});

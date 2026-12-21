@@ -28,12 +28,14 @@ const textOf = (item) => (typeof item?.content === "string" ? item.content : (it
 const stepsIn = (input) => input.filter((item) => item.type === "function_call" || item.role === "assistant").length;
 
 /** A fetch that answers OpenAI's Responses API as `script` says, one step per request. Records every request body. */
-export function scriptedResponses(script, requests = []) {
+export function scriptedResponses(script, requests = [], received) {
   return async (_url, init = {}) => {
     const body = JSON.parse(String(init.body ?? "{}"));
     requests.push(body);
     const input = body.input ?? [];
-    const step = stepsIn(input);
+    // An interrupted response never becomes an assistant item on the Codex
+    // rollout. Count the scripted request itself for cut-answer scenarios.
+    const step = script.some((item) => item.cut) ? requests.length - 1 : stepsIn(input);
     const next = script[step];
     const usage = { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } };
     const done = { type: "response.completed", response: { id: `resp_${step}`, object: "response", status: "completed", usage } };
@@ -45,6 +47,8 @@ export function scriptedResponses(script, requests = []) {
     // The newest person message (a steer, once one was placed), and the newest call's output (on a resume, the one the
     // resume wrote into the rollout Codex resumed from: the model reads it back as it would any result).
     const lastPerson = [...input].reverse().find((item) => item.role === "user");
+    // What the model was handed last, for a case's diagnostics (`received`).
+    if (lastPerson) received?.({ text: textOf(lastPerson) });
     const lastResult = [...input].reverse().find((item) => item.type === "function_call_output");
     const resultText = (output) => (typeof output === "string" ? output : (output ?? []).map((part) => part.text ?? "").join(""));
     const text = next === undefined ? "" : "say" in next ? next.say : "sayLastResult" in next ? resultText(lastResult?.output) : textOf(lastPerson);
@@ -98,16 +102,16 @@ function tracked(adapter) {
  *  session's proxy to the script, on the stand-in app-server. One sessions folder per loop: a resume on another runner
  *  opens the session from the run's journal. */
 export function codexSpec(setup, options = {}) {
-  strictOptions("codexSpec's setup", setup, ["script", "tools", "hooks", "agentId", "endOfRun"]);
+  strictOptions("codexSpec's setup", setup, ["script", "tools", "hooks", "agentId", "endOfRun", "received"]);
   strictOptions("codexSpec", options, ["fetch", "requests", "price"]);
-  const { script, tools, hooks, agentId, endOfRun } = setup;
+  const { script, tools, hooks, agentId, endOfRun, received } = setup;
   const sessionsDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-codex-conformance-"));
   dirs.push(sessionsDir);
   return async () => {
     const harness = await productionCliHarness("codex", {
       model: MODEL,
       sessionsDir,
-      fetch: options.fetch ?? scriptedResponses(script, options.requests),
+      fetch: options.fetch ?? scriptedResponses(script, options.requests, received),
       price: options.price ?? (() => 0),
       standIn: { command: process.execPath, args: [STAND_IN], env: { FAKE_CODEX_MODEL: "responses" } },
     });
@@ -128,8 +132,9 @@ export function codexSpec(setup, options = {}) {
   };
 }
 
-/** The subject the suite runs: Codex through the adapter loop. What its adapter declares (steer false,
- *  recoversCutAnswers 0): the suite derives the cases those rule out. The runner process the process cases start is no test runner, and
+/** The subject the suite runs: Codex through the adapter loop. What its adapter declares (steer true,
+ *  recoversCutAnswers 0): the suite derives the cases those rule out. Its run keeps a CLI's record (cliRecord), so a
+ *  steer's row is taken once the model took it, and steer-placed-crash runs. The runner process the process cases start is no test runner, and
  *  the Codex stand-in runs only under one (its guard), so those cases cannot run on the stand-in. */
 export const codexSubject = {
   name: "codex through the adapter loop",
@@ -137,6 +142,7 @@ export const codexSubject = {
   facts,
   // Its model is one Codex runs no code mode for (a gateway's own id), so the host's codemode is offered and its cases run.
   ownCodemode: codexRunsCodeMode(MODEL),
+  cliRecord: true,
   unsupported: {
     "crash-before-intent-process": "the Codex stand-in runs only under a test runner, and the conformance runner process is none (the in-process crash case covers the point)",
     "crash-after-intent-process": "the Codex stand-in runs only under a test runner, and the conformance runner process is none (the in-process crash case covers the point)",

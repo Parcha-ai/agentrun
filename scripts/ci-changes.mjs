@@ -14,9 +14,10 @@
 // here), so a change to a package reaches the jobs that build or install it.
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { consoleBuildInputs } from './build-console.mjs';
 import { isMain } from './is-main.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -29,11 +30,18 @@ export const INERT = ['docs/', 'changes/', /^[^/]+\.md$/, 'LICENSE', 'NOTICE', '
 
 const STRANGER = ['@parcha/agentrun-dsl', '@parcha/agentrun-jev', '@parcha/pi-browser', '@parcha/agentrun-kernel', '@parcha/agentrun-harness-claude', '@parcha/agentrun-harness-codex', '@parcha/agentrun-harness-acp', '@parcha/agentrun-serve'];
 const SERVE = '@parcha/agentrun-serve';
-// The console's own folder and the source it builds from outside it (vite.config.ts's aliases, the Dockerfile's console
-// stage); its tests also read every file that may name the server's address (src/lib/addressVariable.test.ts):
-// packages/agentrun's scripts, every package's Markdown, the guides, examples and deploy templates.
+// Keep the browser flows on the whole packages. The console job itself needs the build's inputs, the fixtures
+// and raw files its tests read, and the configs that can affect resolution. The changes job checks wording on
+// every skip, including a guide, CLI or server change that otherwise reaches none of the console's imports.
 const CONSOLE_SOURCE = ['apps/console/', 'packages/dsl/', 'packages/client/', 'packages/serve/', 'packages/web/', 'packages/pi-browser/', 'packages/workflow-ui/'];
-const CONSOLE = [...CONSOLE_SOURCE, 'README.md', 'python/README.md', /^packages\/.*\.md$/, 'packages/agentrun/lib/', /^(?:docs|examples|deploy)\/.*\.(?:md|mjs|ts|yaml|yml)$/];
+const CONSOLE = [
+  'apps/console/', 'packages/dsl/', 'packages/workflow-ui/',
+  ...consoleBuildInputs.filter((path) => path.startsWith('packages/')).map((path) => extname(path) ? path : path + '/'),
+  'packages/serve/templates/', 'packages/serve/test/fixtures/', 'packages/serve/src/page.ts', 'packages/serve/src/model.ts',
+  // Only narrow known source, test and guide paths in the other four packages. A new kind of input runs in full.
+  /^packages\/(?:client|serve|web|pi-browser)\/(?!src\/.*\.ts$|(?:skills|test)\/.*\.(?:ts|mts|mjs|md)$|[^/]+\.md$)/,
+  /^packages\/.*\/(?:package\.json|tsconfig[^/]*\.json|pnpm-(?:lock|workspace)\.yaml|[^/]+\.config\.[^/]+|\.npmrc)$/,
+];
 
 /**
  * ci.yml's gated jobs: job id to what reaches it, `{ paths, packages }`. `packages` are workspace package names, each taken
@@ -103,6 +111,10 @@ export function jobsFor({ event, changed, workspace = readWorkspace() }) {
   const own = Object.fromEntries(Object.entries(JOBS).map(([job, { paths = [], packages = [] }]) => [job, [...paths, ...packageDirs(workspace, packages)]]));
   const unknown = changed.find((path) => !INERT.some((pattern) => matches(path, pattern)) && !Object.values(own).some((patterns) => patterns.some((pattern) => matches(path, pattern))));
   if (unknown) return every(`${unknown} is a path no job names: unknown runs every job`);
+  // Other jobs already account for all of packages/. Keep the console on for an unfamiliar package too.
+  const workspaceDirs = [...workspace.values()].map(({ dir }) => dir);
+  const unknownPackage = changed.find((path) => path.startsWith('packages/') && !workspaceDirs.some((dir) => path.startsWith(dir)));
+  if (unknownPackage) own.console.push(unknownPackage);
   const jobs = {}, why = {};
   for (const [job, patterns] of Object.entries(own)) {
     const path = changed.find((candidate) => patterns.some((pattern) => matches(candidate, pattern)));
@@ -121,17 +133,26 @@ export function changedSince(at, base) {
   }
 }
 
-function main(argv) {
+async function main(argv) {
   const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { event: { type: 'string' }, base: { type: 'string' } } });
   if (!values.event || (values.base === undefined) === (positionals.length === 0)) throw new Error('usage: ci-changes.mjs --event <event> (--base <rev> | <path>...)');
   const changed = values.base === undefined ? [...new Set(positionals)].sort() : values.event === 'pull_request' ? changedSince(process.cwd(), values.base) : [];
   const { jobs, why, all } = jobsFor({ event: values.event, changed });
   if (all) console.log(`every job runs: ${all}`);
   else for (const [job, on] of Object.entries(jobs)) console.log(on ? `${job}: runs, ${why[job]} reaches it` : `${job}: skipped, no changed path reaches it`);
+  // verify requires this job to pass. Publish no skip if either check fails, and leave full runs to Vitest.
+  if (!jobs.console) {
+    const { checkAddressVariable, checkClientAddress, checkSettingsWords } = await import('../apps/console/wording.ts');
+    const { SETTINGS_PAGES, KEY_GROUPS } = await import('../apps/console/src/components/settingsPlaces.ts');
+    checkClientAddress();
+    checkAddressVariable();
+    checkSettingsWords([...SETTINGS_PAGES, ...KEY_GROUPS]);
+    console.log('console: address variable and Settings wording passed');
+  }
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(jobs).map(([job, on]) => `${outputName(job)}=${on}\n`).join(''));
   return 0;
 }
 
 if (isMain(import.meta)) {
-  try { process.exitCode = main(process.argv.slice(2)); } catch (error) { console.error(error.message); process.exitCode = 2; }
+  try { process.exitCode = await main(process.argv.slice(2)); } catch (error) { console.error(error.message); process.exitCode = 2; }
 }

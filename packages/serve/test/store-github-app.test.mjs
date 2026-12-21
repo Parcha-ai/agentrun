@@ -138,7 +138,7 @@ test("a run in a workspace granted a github_app server's tools: its calls are re
   assert.equal(answer.isError, true);
   assert.equal(answer.content[0].text, `The MCP server gh's credential can't be used right now: ${IN_WORKSPACE}.`);
   const { registryListing } = await import("../dist/mcp-pin-first.js");
-  await assert.rejects(registryListing(store, KEY, { loopback: true, githubApp, appOrigin: new URL(fake.url).origin })("gh"), (error) => error.message === IN_WORKSPACE);
+  await assert.rejects(registryListing(store, KEY, { loopback: true, githubApp, appOrigin: new URL(fake.url).origin })("gh", []), (error) => error.message === IN_WORKSPACE);
   assert.deepEqual(github.asked, [], "GitHub was asked nothing");
 });
 
@@ -212,7 +212,9 @@ test("the GitHub API base has one way in, a test runner's option: no api_url (or
   // run-child-host.ts hands the spec deps' option to a run's own process in its loop's start message, and run-child-deps.ts
   // puts it back in that process's spec deps: the same option carried, never read from anywhere else.
   // pane-loop.ts (EXPERIMENTAL) reads the same spec deps for a pane's clone and its push_branch / open_pull_request.
-  assert.deepEqual(githubApi, ["runner/adapter-run-spec.ts", "runner/cli-run-spec.ts", "runner/github-app.ts", "runner/pane-loop.ts", "runner/pr-checkout.ts", "runner/run-child-deps.ts", "runner/run-child-host.ts", "server.ts"], "the spec deps (a test runner's option, which github-app.ts's doc names), carried to a run's process, the checkout's revoke beside the mint, a pane's clone and push, and the server's own test seam");
+  // operator-github.ts takes the same spec deps (OperatorGithubDeps, a Pick of them) for where a run's operator tokens are
+  // revoked at its claim's release: the option as the specs and the run-process host hand it, never read from anywhere else.
+  assert.deepEqual(githubApi, ["runner/adapter-run-spec.ts", "runner/cli-run-spec.ts", "runner/github-app.ts", "runner/operator-github.ts", "runner/pane-loop.ts", "runner/pr-checkout.ts", "runner/run-child-deps.ts", "runner/run-child-host.ts", "server.ts"], "the spec deps (a test runner's option, which github-app.ts's doc names), carried to a run's process, the checkout's revoke beside the mint, the operator tokens' revoke at release, a pane's clone and push, and the server's own test seam");
   // GitHub's site a run's pull request is fetched from (pr-checkout.ts), and a pane's repository is cloned from and pushed
   // to (pane-loop.ts), likewise: the spec deps' test option alone.
   const githubWeb = files.filter((f) => /\bgithubWeb\b/.test(text[f])).sort();

@@ -1,9 +1,9 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): the agentrun MCP server a pane's Codex session is given
 // (codex-attach.ts sessionConfig `[mcp_servers.agentrun]`), so the agent publishes its work without ever holding a GitHub
 // token, and reaches the web from the server. Its tools:
-//   - web_search {objective, queries?, query?, n?}: the run's own web_search (web-search.ts searchFor, the search providers the
-//     server's plane picks, on the claim's keys); Codex's own search never runs in a pane (a code-mode model's goes to a
-//     provider endpoint the run's model proxy does not serve), so this is the pane's one search;
+//   - web_search {objective, queries?, query?, n?, after?}: the run's own web_search (web-search.ts searchFor, the search
+//     providers the server's plane picks, on the claim's keys); Codex's own search never runs in a pane (a code-mode
+//     model's goes to a provider endpoint the run's model proxy does not serve), so this is the pane's one search;
 //   - web_fetch {url, offset?, max_chars?, objective?}: one public page read by the server, the run's own web_fetch
 //     (web-fetch.ts fetchFor, its public-host guard and providers, on the claim's keys), past the sandbox's egress allow
 //     list;
@@ -17,8 +17,8 @@
 //     whole by the server (workspace/desk-write.ts), where the pane is on a workspace disk: everything under /ws is
 //     read-only to the pane's commands, so this is how it writes there;
 //   - read, write, edit (and bash, when asked): the agent's sandbox's files and shell, for a CLI whose own file tools would
-//     run on the runner (Claude Code's, agy's): pi's own tool definitions (their schema, words and limits, as a pi pane's
-//     and a headless pi run's), each operation run in the sandbox through the pane's tool bridge (pane-bridge.ts). A path
+//     run on the runner (Claude Code's, agy's): pi's own tool definitions (their schema, words and limits, as a headless
+//     pi run's), each operation run in the sandbox through the pane's tool bridge (pane-bridge.ts). A path
 //     under the CLI's own working directory on the runner, when that is not /workspace, is read as the same path under
 //     /workspace. Never journaled here: they are the CLI's own tools, in its own conversation files.
 // It listens on this machine's loopback alone (app-server, its one client, is the runner's own child), on a port the

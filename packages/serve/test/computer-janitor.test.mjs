@@ -14,10 +14,13 @@ import { BrowserbaseProvider } from "@parcha/agentrun-computer/browserbase";
 import { KernelProvider } from "@parcha/agentrun-computer/kernel";
 import { RenderProvider } from "@parcha/agentrun-computer/render";
 import { openSqliteStore } from "../dist/store/index.js";
+import { launchBody } from "../dist/run-launch.js";
 import { SERVER_ID_KEY, serverIdOf } from "../dist/workspace/agent-computer.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
+import { releaseBoundMs } from "../dist/runner/loop-contract.js";
 import { keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
 import { runEndComputers } from "../dist/workspace/run-end-computers.js";
+import { archilControlFetch } from "./archil-control-fake.mjs";
 import { fauxLoops, until } from "./runner-support.mjs";
 import { withEnv } from "./support.mjs";
 import { memoryIntervals } from "./memory-intervals.mjs";
@@ -77,8 +80,11 @@ const hashOf = (run, server = SERVER, start = START) => runHashOf(run, server, S
 /** This server's runs: one ended (its computer left by a crashed runner); one held by a claim at epoch 3; one a crashed
  *  runner left parked under its name at epoch 2, its claim run out. `held` is what the store says of each claim now, by
  *  its own clock (runs.heldAt); the rows' claimedUntil, read on this process's clock, would say otherwise. */
+/** When run-mine ended: past its release's bound (releaseBoundMs, 35 s), so its release is over and the sweep may recover
+ *  its computers. */
+const ENDED = NOW - 10 * 60_000;
 const RUNS = {
-  "run-mine": { id: "run-mine", state: "ended", epoch: 1, endedAt: NOW, runner: null, claimedUntil: null, held: undefined, purgedAt: null, importedFrom: null, startedAt: START },
+  "run-mine": { id: "run-mine", state: "ended", epoch: 1, endedAt: ENDED, runner: null, claimedUntil: null, held: undefined, purgedAt: null, importedFrom: null, startedAt: START },
   "run-live": { id: "run-live", state: "running", epoch: 3, runner: "runner-b", claimedUntil: NOW - 60_000, held: 3, purgedAt: null, importedFrom: null, startedAt: START },
   "run-parked": { id: "run-parked", state: "parked", epoch: 2, runner: "runner-c", claimedUntil: NOW + 60_000, held: undefined, purgedAt: null, importedFrom: null, startedAt: START },
 };
@@ -161,6 +167,28 @@ test("server-scoped janitor leaves the other store's expired computer on a share
   await sweepServerComputers({ store: here, computers: configured, now: () => NOW });
   assert.deepEqual(account.released, [["local", "delete"]]);
   assert.deepEqual(account.computers.map((one) => one.name), ["foreign", "legacy"]);
+});
+
+test("the stand-alone Archil sweep finds an unparked box in the previous region after a change", async () => {
+  const { KINDS } = await import("./workspace-kinds-fixture.mjs");
+  const east = "aws-us-east-1", west = "aws-us-west-2";
+  const previous = provider("archil", [
+    { name: "left", labels: labels("run-mine", 1), deadline: AHEAD },
+    { name: "held", labels: labels("run-live", 3), deadline: AHEAD },
+  ]);
+  const current = provider("archil", []);
+  const made = [];
+  const env = { AGENTRUN_COMPUTER_ARCHIL_REGION: west, ARCHIL_API_KEY_AWS_US_EAST_1: "fake-east",
+    ARCHIL_API_KEY_AWS_US_WEST_2: "unused-west", ARCHIL_API_KEY_GCP_US_CENTRAL1: "unused-gcp" };
+  const result = await sweepServerComputers({ store: store(), now: () => NOW, env,
+    computers: { kinds: KINDS, keyOf: async () => "fake-default", providers: { archil: options => {
+      made.push([options.region, options.apiKey]);
+      return options.region === east ? previous.made : current.made;
+    } } },
+  });
+  assert.deepEqual(previous.released, [["left", "delete"]], JSON.stringify(result));
+  assert.deepEqual(made.sort(), [[east, "fake-east"], [west, "fake-default"]]);
+  assert.ok(result.every(entry => entry.swept.ok));
 });
 
 test("a sweep of unmarked computers needs no server identity without an agents store", async (t) => {
@@ -414,7 +442,7 @@ test("scoped recovery wraps past the lifetime window and visits a newly ended ru
   const row = (id, startedAt, endedAt) => ({ ...RUNS["run-mine"], id, startedAt, endedAt });
   const older = Array.from({ length: 120 }, (_, i) => row(`old-${i}`, cutoff - i - 1, cutoff - i - 1));
   const boundary = row("on-boundary", cutoff, cutoff);
-  const rows = [row("recent", NOW - 1, NOW - 1), boundary, ...older];
+  const rows = [row("recent", ENDED, ENDED), boundary, ...older];
   const db = store();
   db.runs.get = async (id) => rows.find((run) => run.id === id);
   db.runs.list = async ({ state, before, limit }) => rows.filter((run) => run.state === state && (!before || run.startedAt < before.startedAt)).slice(0, limit);
@@ -428,8 +456,8 @@ test("scoped recovery wraps past the lifetime window and visits a newly ended ru
   const cursor = { state: 0, before: {} };
   await sweepServerComputers(deps, undefined, cursor);
   assert.deepEqual(visits, ["recent", "on-boundary"]);
-  rows.unshift(row("fresh", NOW, NOW));
-  account.computers.push({ name: "fresh-session", labels: stamped("fresh", 1, HERE, NOW) });
+  rows.unshift(row("fresh", ENDED + 1, ENDED + 1));
+  account.computers.push({ name: "fresh-session", labels: stamped("fresh", 1, HERE, ENDED + 1) });
   for (let pass = 0; pass < 3 && account.released.length === 0; pass++) await sweepServerComputers(deps, undefined, cursor);
   assert.deepEqual(account.released, [["fresh-session", "delete"]], "the fresh session is found within three passes");
   assert.deepEqual(visits.filter((id) => id.startsWith("old-")), [], "no old run reaches the vendor");
@@ -507,7 +535,7 @@ test("a Kernel sweep uses at most four list pages, one release and seven confirm
   const second = { ...first, id: "run-second", startedAt: 1 };
   const db = store({ [first.id]: first, [second.id]: second });
   db.runs.list = async ({ state }) => state === "ended" ? [first, second] : [];
-  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { KERNEL_KEY: "fake" }) });
+  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { KERNEL_KEY: "fake" }), now: () => NOW });
   assert.deepEqual(calls, [
     ["GET", first.id, "0"], ["GET", first.id, "100"], ["GET", second.id, "0"], ["GET", second.id, "100"],
     ["DELETE", "/browsers/run-mine"], ...Array.from({ length: 7 }, () => ["GET", "/browsers/run-mine"]),
@@ -550,7 +578,7 @@ test("a Browserbase sweep uses at most four status reads, one release and seven 
   const second = { ...first, id: "run-second", startedAt: 1 };
   const db = store({ [first.id]: first, [second.id]: second });
   db.runs.list = async ({ state }) => state === "ended" ? [first, second] : [];
-  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { BROWSERBASE_KEY: "fake" }) });
+  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { BROWSERBASE_KEY: "fake" }), now: () => NOW });
   assert.deepEqual(calls, [
     ["GET", first.id, "PENDING"], ["GET", first.id, "RUNNING"], ["GET", second.id, "PENDING"], ["GET", second.id, "RUNNING"],
     ["POST", "/v1/sessions/run-mine"], ...Array.from({ length: 7 }, () => ["GET", "/v1/sessions/run-mine"]),
@@ -718,6 +746,261 @@ test("the vendor sweep leaves a replacement keep for the same computer untouched
   assert.equal(one.swept.ok, false);
   assert.deepEqual(daytona.released, []);
   assert.deepEqual(await real.settings.get(key), replacement);
+});
+
+const east = "aws-us-east-1", west = "aws-us-west-2";
+const eastKey = "fake-east", westKey = "fake-west";
+const diskEnv = { AGENTRUN_ARCHIL_PLACEMENT: `agent=${east}`, AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey };
+
+async function unusedDisk(settings, diskId, region = east, scope = { kind: "agent", id: "agent-1" }) {
+  const key = `archil.unused-disk.${region}.${diskId}`;
+  await settings.put(key, { diskId, region, scope });
+  return key;
+}
+
+test("without placement the janitor never scans unused Archil disks", async t => {
+  const db = await sweptStore(t);
+  const prefixes = [];
+  const settings = over(db.settings, { all: options => {
+    prefixes.push(options?.prefix);
+    return db.settings.all(options);
+  } });
+  const janitor = startJanitor({ store: { ...db, settings }, computers: computers([], {}),
+    env: { AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey }, log: assert.fail });
+  await janitor.first;
+  await janitor.close();
+  assert.ok(!prefixes.includes("archil.unused-disk."));
+});
+
+test("the janitor retries unused Archil disks in their own accounts and clears only confirmed deletes and 404s", async t => {
+  const db = await sweptStore(t);
+  const id = "dsk-1000000000000001", gone = "dsk-1000000000000002", published = "dsk-1000000000000003";
+  const agent = await unusedDisk(db.settings, id);
+  const workspace = await unusedDisk(db.settings, gone, west, { kind: "workspace", id: null });
+  await db.settings.put("archil.agent.agent-1", { diskId: published });
+  await db.settings.put("archil.workspace-disk", { diskId: published, region: east });
+  let refuse = true;
+  const old = archilControlFetch({ region: east, strict: true, disks: [{ id }], answer: () =>
+    refuse ? { status: 503, body: { error: "try later" } } : undefined });
+  const home = archilControlFetch({ region: west, strict: true });
+  const log = [];
+  const fetch = (url, init) => (new URL(url).host.includes("us-east-1") ? old : home).fetch(url, init);
+  const pass = async (env) => {
+    const janitor = startJanitor({ store: db, computers: computers([], {}), env, mountControl: { fetch }, log: line => log.push(line) });
+    await janitor.first;
+    await janitor.close();
+  };
+  await pass(diskEnv);
+  assert.equal(await db.settings.get(workspace), undefined, "404 is already gone");
+  assert.equal(home.requests[0].authorization, `Bearer ${westKey}`);
+  assert.equal((await db.settings.get(agent)).diskId, id, "503 is retried");
+  assert.match(log.join("\n"), /try later/);
+  refuse = false;
+  // Removing the placement rule leaves both accounts and their outstanding deletes.
+  const { AGENTRUN_ARCHIL_PLACEMENT, ...keysOnly } = diskEnv;
+  await pass(keysOnly);
+  assert.ok(!old.disks.has(id));
+  assert.equal(await db.settings.get(agent), undefined);
+  assert.deepEqual(old.requests.map(r => [r.method, r.authorization]), [["DELETE", `Bearer ${eastKey}`], ["DELETE", `Bearer ${eastKey}`]]);
+});
+
+test("the janitor leaves a published Archil disk alone and preserves a cleanup row replaced during delete", async t => {
+  const db = await sweptStore(t);
+  const published = "dsk-1000000000000001", other = "dsk-2000000000000002";
+  const obsolete = await unusedDisk(db.settings, published);
+  const key = await unusedDisk(db.settings, other);
+  await db.settings.put("archil.agent.agent-1", { diskId: published, pending: true });
+  const control = archilControlFetch({ region: east, strict: true, disks: [{ id: published }, { id: other }] });
+  const replacement = { diskId: other, region: east, scope: { kind: "agent", id: "another" } };
+  const fetch = async (url, init) => {
+    const result = await control.fetch(url, init);
+    if (url.endsWith(other)) await db.settings.put(key, replacement);
+    return result;
+  };
+  const janitor = startJanitor({ store: db, computers: computers([], {}), env: diskEnv, mountControl: { fetch }, log: () => {} });
+  await janitor.first;
+  await janitor.close();
+  assert.deepEqual([...control.disks.keys()], [published]);
+  assert.equal(await db.settings.get(obsolete), undefined, "a later publish cancels the stale cleanup");
+  assert.deepEqual(await db.settings.get(key), replacement);
+});
+
+test("the janitor cancels unused disk cleanup for a launch binding or a run that named the disk", async t => {
+  const db = await sweptStore(t);
+  const bound = "dsk-1000000000000001", named = "dsk-2000000000000002", purged = "dsk-3000000000000003";
+  const ids = [bound, named, purged];
+  await db.settings.put("archil.agent.agent-1", { diskId: "dsk-4000000000000004" });
+  for (const id of ids) await unusedDisk(db.settings, id);
+  await db.settings.put(`archil.launch.${bound}`, { workspace: "team-b" });
+  for (const [id, diskId] of [["using", named], ["past", purged]]) {
+    const body = launchBody({ input: { content: "Work." }, title: "t", place: { mode: "runner" }, archilDisk: { kind: "launch", diskId } });
+    await db.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body });
+  }
+  await db.runs.update(await db.claim("past", "runner-a"), { state: "ended", costUsd: 0 });
+  await db.runs.purge("past", { meters: null, spend: { usd: 0 }, learning: null });
+  const control = archilControlFetch({ region: east, strict: true, disks: ids.map(id => ({ id })) });
+  const janitor = startJanitor({ store: db, computers: computers([], {}), env: diskEnv, mountControl: { fetch: control.fetch }, log: () => {} });
+  await janitor.first;
+  await janitor.close();
+  assert.deepEqual([...control.disks.keys()], ids);
+  assert.deepEqual(control.requests, []);
+  assert.deepEqual(await db.settings.all({ prefix: "archil.unused-disk." }), []);
+  assert.deepEqual(await db.settings.get(`archil.launch.${bound}`), { workspace: "team-b" });
+});
+
+test("the janitor reports an error if an agent publishes the disk during its deletion", async t => {
+  const db = await sweptStore(t);
+  const id = "dsk-1000000000000001", other = "dsk-2000000000000002";
+  await db.settings.put("archil.agent.agent-1", { diskId: "dsk-3000000000000003" });
+  await unusedDisk(db.settings, id);
+  await unusedDisk(db.settings, other);
+  const control = archilControlFetch({ region: east, strict: true, disks: [{ id }, { id: other }] });
+  const fetch = async (url, init) => {
+    if (init.method === "DELETE" && url.endsWith(id)) await db.settings.put("archil.agent.agent-1", { diskId: id });
+    return control.fetch(url, init);
+  };
+  const log = [];
+  const janitor = startJanitor({ store: db, computers: computers([], {}), env: diskEnv, mountControl: { fetch }, log: line => log.push(line) });
+  await janitor.first;
+  await janitor.close();
+  assert.equal(control.disks.size, 0);
+  assert.deepEqual(await db.settings.get("archil.agent.agent-1"), { diskId: id });
+  assert.deepEqual(await db.settings.all({ prefix: "archil.unused-disk." }), []);
+  assert.deepEqual(log.map(line => line.replace(/^at=\S+ /, "")), [`event=archil_published_disk_deleted diskId=${id} region=${east} level=error`]);
+});
+
+test("a failed owner read after deletion is reported without scheduling the disk for deletion again", async t => {
+  const db = await sweptStore(t);
+  const id = "dsk-1000000000000001";
+  const key = await unusedDisk(db.settings, id);
+  await db.settings.put("archil.agent.agent-1", { diskId: "dsk-2000000000000002" });
+  const control = archilControlFetch({ region: east, strict: true, disks: [{ id }] });
+  const settings = over(db.settings, { get: async name => {
+    if (name === "archil.agent.agent-1" && !control.disks.has(id)) throw new Error("store offline");
+    return db.settings.get(name);
+  } });
+  const log = [];
+  const janitor = startJanitor({ store: over(db, { settings }), computers: computers([], {}), env: diskEnv,
+    mountControl: { fetch: control.fetch }, log: line => log.push(line) });
+  await janitor.first;
+  await janitor.close();
+  assert.equal(control.disks.size, 0);
+  assert.equal(await db.settings.get(key), undefined);
+  assert.deepEqual(log.map(line => line.replace(/^at=\S+ /, "")), [`event=archil_disk_delete_check_failed diskId=${id} region=${east} level=error`]);
+});
+
+test("a missing disk owner is logged once per key until the cleanup record expires after seven days", async t => {
+  const db = await sweptStore(t);
+  const ids = ["dsk-1000000000000001", "dsk-2000000000000002"];
+  const keys = [await unusedDisk(db.settings, ids[0]), await unusedDisk(db.settings, ids[1], east, { kind: "workspace", id: null })];
+  const rows = () => db.settings.all({ prefix: "archil.unused-disk." });
+  const expires = (await rows()).map(row => row.updatedAt + 7 * 24 * 60 * 60_000);
+  let now = Math.min(...expires) - 1, scans = 0;
+  const settings = over(db.settings, { all: async filter => {
+    if (filter.prefix === "archil.unused-disk.") scans++;
+    return db.settings.all(filter);
+  } });
+  const store = over(db, { settings, sealedKeys: over(db.sealedKeys, { clock: async () => now }) });
+  const control = archilControlFetch({ region: east, strict: true, disks: ids.map(id => ({ id })) });
+  const log = [];
+  const janitor = startJanitor({ store, computers: computers([], {}), env: diskEnv, mountControl: { fetch: control.fetch },
+    everyMs: 20, log: line => log.push(line) });
+  t.after(() => janitor.close());
+  await janitor.first;
+  await until(async () => scans >= 3, "two full sweeps with the same missing owners");
+  assert.equal((await rows()).length, 2);
+  for (const key of keys) assert.equal(log.filter(line => line.includes(key)).length, 1);
+  now = Math.max(...expires);
+  await until(async () => (await rows()).length === 0, "the expired cleanup records to go");
+  for (const key of keys) {
+    const lines = log.filter(line => line.includes(key));
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /owner row is missing/);
+    assert.match(lines[1], /7 days.*kept the disk/);
+  }
+  assert.deepEqual(control.requests, []);
+  assert.deepEqual([...control.disks.keys()], ids);
+});
+
+test("an already expired cleanup record with no owner is dropped once even with Archil off", async t => {
+  const db = await sweptStore(t);
+  const key = await unusedDisk(db.settings, "dsk-1000000000000001");
+  const now = (await db.sealedKeys.clock()) + 8 * 24 * 60 * 60_000;
+  const store = over(db, { sealedKeys: over(db.sealedKeys, { clock: async () => now }) });
+  const log = [];
+  const janitor = startJanitor({ store, computers: computers([], {}), env: { AGENTRUN_ARCHIL_PLACEMENT: `agent=${east}` }, log: line => log.push(line) });
+  await janitor.first;
+  await janitor.close();
+  assert.equal(await db.settings.get(key), undefined);
+  assert.equal(log.length, 1);
+  assert.ok(log[0].includes(key));
+  assert.match(log[0], /7 days.*kept the disk/);
+});
+
+test("expiry keeps cleanup records with a damaged owner or a concurrent replacement", async t => {
+  const db = await sweptStore(t);
+  const damaged = await unusedDisk(db.settings, "dsk-1000000000000001");
+  await db.settings.put("archil.agent.agent-1", { diskId: "unreadable" });
+  const diskId = "dsk-2000000000000002";
+  const key = await unusedDisk(db.settings, diskId, east, { kind: "workspace", id: null });
+  const replacement = { diskId, region: east, scope: { kind: "workspace", id: "other" } };
+  const settings = over(db.settings, { removeIf: async (name, value) => {
+    if (name === key) await db.settings.put(key, replacement);
+    return db.settings.removeIf(name, value);
+  } });
+  const now = (await db.sealedKeys.clock()) + 8 * 24 * 60 * 60_000;
+  const store = over(db, { settings, sealedKeys: over(db.sealedKeys, { clock: async () => now }) });
+  const control = archilControlFetch({ region: east, strict: true });
+  const log = [];
+  const janitor = startJanitor({ store, computers: computers([], {}), env: diskEnv, mountControl: { fetch: control.fetch }, log: line => log.push(line) });
+  await janitor.first;
+  await janitor.close();
+  assert.ok(await db.settings.get(damaged));
+  assert.deepEqual(await db.settings.get(key), replacement);
+  assert.deepEqual(control.requests, []);
+  assert.equal(log.length, 1);
+  assert.ok(log[0].includes(damaged));
+});
+
+test("the janitor limits unused disk retries and never substitutes a default key for a missing region", async t => {
+  const db = await sweptStore(t);
+  const missing = await unusedDisk(db.settings, "dsk-0000000000000000");
+  await db.settings.put("archil.agent.agent-1", { diskId: "dsk-9999999999999999" });
+  for (let i = 1; i <= 20; i++) await unusedDisk(db.settings, `dsk-${String(i).padStart(16, "0")}`, west);
+  const control = archilControlFetch({ region: west, strict: true });
+  const log = [];
+  const janitor = startJanitor({ store: db, computers: computers([], {}), env: { AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey, AGENTRUN_ARCHIL_PLACEMENT: `agent=${east}` },
+    mountControl: { fetch: control.fetch }, log: line => log.push(line) });
+  await janitor.first;
+  await janitor.close();
+  assert.match(log.join("\n"), /ARCHIL_API_KEY_AWS_US_EAST_1/);
+  assert.ok(await db.settings.get(missing));
+  assert.ok(control.requests.length > 0 && control.requests.length < 20);
+  assert.ok(!control.requests.some(r => r.path.endsWith("dsk-0000000000000000")));
+  assert.equal((await db.settings.all({ prefix: "archil.unused-disk." })).length, 21 - control.requests.length);
+});
+
+test("the janitor bounds unused Archil disk cleanup as a whole and starts after a stalled delete next time", { timeout: 10_000 }, async t => {
+  const db = await sweptStore(t);
+  const stuck = "dsk-1000000000000001", later = "dsk-2000000000000002";
+  const stalled = await unusedDisk(db.settings, stuck);
+  const next = await unusedDisk(db.settings, later);
+  await db.settings.put("archil.agent.agent-1", { diskId: "dsk-3000000000000003" });
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ url, signal: init.signal });
+    if (url.endsWith(stuck)) return new Promise(() => {});
+    return new Response(null, { status: 204 });
+  };
+  const janitor = startJanitor({ store: db, computers: computers([], {}), env: diskEnv, mountControl: { fetch },
+    deleteMs: 100, everyMs: 250, log: () => {} });
+  t.after(() => janitor.close());
+  await janitor.first;
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].signal.aborted);
+  await until(async () => await db.settings.get(next) === undefined, "the next sweep to pass the stalled row");
+  assert.ok(calls[1].url.endsWith(later));
+  assert.equal((await db.settings.get(stalled)).diskId, stuck);
 });
 
 test("the janitor sweeps at its start and then on its interval; a failing provider is said once and the others are swept", async (t) => {
@@ -1104,4 +1387,82 @@ test("the provider sweep marks a kept machine's row ending before it deletes the
       assert.match(swept[0].swept.ok ? "" : swept[0].swept.error.message, /kept-2: .*a claim is taking it back/, "said in the sweep's words");
     }
   }
+});
+
+test("Tensorlake: a sandbox another process made whose labels can't be read (suspended, or its file unreadable) is this server's by the run hash in its name, and swept: its run over, or its deadline past; never one a claim holds, another server's, one whose name has no run hash, or one whose hash doesn't parse (review)", async () => {
+  const { TensorlakeProvider } = await import("@parcha/agentrun-computer/tensorlake");
+  const { API_URL, KEY, fakeRest } = await import("../../computer/test/fake-tensorlake.mjs");
+  const rest = fakeRest();
+  const tensorlake = new TensorlakeProvider({ apiKey: KEY, ssh2: { Client: class {} }, fetch: rest.fetch, WebSocket: class {}, apiUrl: API_URL, timeouts: { pollMs: 1 } });
+  const past = Date.now() - 60_000;
+  const later = Date.now() + 3_600_000;
+  /** A sandbox made on the fake straight, as another server process made it, named as src/tensorlake.ts names one. */
+  const made = async (computer, { run, epoch = 1, deadline = later, status = "suspended", rawRun } = {}) => {
+    const runPart = rawRun ?? (run === undefined ? undefined : hashOf(run));
+    const name = `${computer}${runPart === undefined ? "" : `-r${runPart}`}-e${epoch.toString(36)}-d${deadline.toString(36)}`;
+    const answer = await rest.fetch(`${API_URL}/sandboxes`, { method: "POST", headers: { Authorization: `Bearer ${KEY}` }, body: JSON.stringify({ name, image: "tensorlake/ubuntu-minimal", wait: false }) });
+    const { sandbox_id: id } = await answer.json();
+    const one = rest.sandboxes.get(id);
+    one.sandbox.status = status;
+    one.file = JSON.stringify({ "agentrun.computer": "1", "agentrun.computer.name": computer, "agentrun.computer.deadline": new Date(deadline).toISOString(), "agentrun.epoch": String(epoch), ...(run === undefined ? {} : labels(run, epoch)) });
+    return { computer, id };
+  };
+  const sweptAway = [
+    await made("computer-0000000000a1", { run: "run-mine" }),
+    await made("computer-0000000000a2", { run: "run-mine", status: "running" }),
+    await made("computer-0000000000a3", { run: "run-parked", epoch: 2, deadline: past }),
+  ];
+  const left = [
+    await made("computer-0000000000b1", { run: "run-parked", epoch: 2 }),
+    await made("computer-0000000000b2", { run: "run-live", epoch: 3, deadline: past }),
+    await made("computer-0000000000b3", { run: "run-of-another-server", deadline: past }),
+    await made("computer-0000000000b7", { rawRun: hashOf("run-mine", ANOTHER_SERVER), deadline: past }),
+    await made("computer-0000000000b8", { rawRun: hashOf("run-mine", SERVER, EARLIER), deadline: past }),
+    await made("computer-0000000000b9", { rawRun: runHash("run-mine"), deadline: past }),
+    await made("computer-0000000000b4", { deadline: past }),
+    await made("computer-0000000000b5", { rawRun: "abcdefghijklmn0p", deadline: past }),
+    await made("computer-0000000000b6", { rawRun: `${runHash("run-mine")}a`, deadline: past }),
+  ];
+  const unreadable = sweptAway[1].id;
+  rest.proxy.script = (_body, one) => (one.sandbox.id === unreadable ? new Response("boom", { status: 500 }) : undefined);
+  const providers = { made: tensorlake };
+  const swept = await sweepServerComputers({ store: store(), computers: computers([providers], { TENSORLAKE_KEY: "k" }), now: () => Date.now() });
+  assert.equal(swept.length, 1);
+  assert.equal(swept[0].swept.ok, true, JSON.stringify(swept[0].swept.error));
+  assert.deepEqual([...swept[0].swept.value.deleted].sort(), sweptAway.map(({ computer }) => computer), "its run over (suspended, or its file unreadable), or its deadline past");
+  const status = ({ id }) => rest.sandboxes.get(id).sandbox.status;
+  assert.deepEqual(sweptAway.map(status), ["terminated", "terminated", "terminated"]);
+  assert.deepEqual(left.map(status), left.map(() => "suspended"), "before its deadline, held, another server's, no run hash, or a hash that doesn't parse: left");
+});
+
+// A run's end is written before its release lets its computers go: the release then makes a synced folder's final sync
+// and deletes the computer. A terminal run that ended within the release's bound may still be in that release, so the
+// vendor sweep leaves its computer; once the bound has passed, the sweep recovers it as before.
+for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep leaves a terminal run's computer while its release may still be under way`, async () => {
+  const ended = NOW - 1_000;
+  const run = { ...RUNS["run-mine"], endedAt: ended };
+  const account = provider("daytona", [{ name: "releasing", labels: stamped("run-mine", 1, HERE) }], { lifetime: "vendor", listing });
+  if (listing === "scoped") account.made.listForRecovery = account.made.list;
+  const db = store({ "run-mine": run });
+  db.runs.list = async ({ state } = {}) => (state && state !== run.state ? [] : [run]);
+  const at = { now: NOW };
+  const deps = { store: { ...db, settings: settingsFor(HERE) }, computers: computers([account], { DAYTONA_KEY: "k" }), now: () => at.now };
+  await sweepServerComputers(deps, undefined, { state: 0, before: {} });
+  assert.deepEqual(account.released, [], "a run that ended a second ago may still be syncing its folder: its computer is left");
+  at.now = ended + releaseBoundMs() + 1;
+  await sweepServerComputers(deps, undefined, { state: 0, before: {} });
+  assert.deepEqual(account.released, [["releasing", "delete"]], "past the release's bound the sweep recovers it");
+});
+
+// A terminal run with no end time has no release the grace could wait for: its computer is recovered as any terminal
+// run's, on either listing, never left for good.
+for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep recovers a terminal run's computer when the run has no end time`, async () => {
+  const run = { ...RUNS["run-mine"], endedAt: null };
+  const account = provider("daytona", [{ name: "unended", labels: stamped("run-mine", 1, HERE) }], { lifetime: "vendor", listing });
+  if (listing === "scoped") account.made.listForRecovery = account.made.list;
+  const db = store({ "run-mine": run });
+  db.runs.list = async ({ state } = {}) => (state && state !== run.state ? [] : [run]);
+  const deps = { store: { ...db, settings: settingsFor(HERE) }, computers: computers([account], { DAYTONA_KEY: "k" }), now: () => NOW };
+  await sweepServerComputers(deps, undefined, { state: 0, before: {} });
+  assert.deepEqual(account.released, [["unended", "delete"]], "recovered: no end time is no release under way");
 });

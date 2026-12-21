@@ -3,6 +3,8 @@
 // adapter webhook-out, webhooks.ts); the owner's API token (.token, the CLI reads it) and the sign-in session secret stay
 // beside the store (server-secrets.ts besideTheStore). The list is the one the server never shows (server.ts
 // serverSecrets): what a run shows, what learning keeps and what the server answers are cut of it.
+import { type AccountStore, openAccount } from "./email/account.js";
+import { addressForms, type CalendarStore, openCalendar } from "./calendar/address.js";
 import { sealedSettingsOverStore, type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { besideTheStore, type ServerSecrets } from "./server-secrets.js";
 import { SEAL_KEY_ENV, sealKeyIn } from "./tool-keys.js";
@@ -53,4 +55,23 @@ export async function openServerSecretsOverStore(
     secrets.add(`trigger-settings-pem:${adapter.id}`, () => adapterSettings.pemValues(), { whole: true });
   }
   return { secrets, settings };
+}
+
+/** Retain each value for this server's lifetime, including values replaced or deleted after startup. */
+export function retainedAccountSecrets(store: AccountStore & CalendarStore, sealKey: Buffer) {
+  // The email account's password (email/account.ts), and each one saved since this server started: cut from everything
+  // it shows, so a tool's error or a model's text that ever echoed it shows it nowhere.
+  const emailPasswords = new Set<string>();
+  const heldEmailPassword = async () => {
+    const password = (await openAccount(store, sealKey).catch(() => undefined))?.password;
+    if (password) emailPasswords.add(password);
+  };
+  // The calendar's iCal address (calendar/address.ts), in each of its forms, and each one saved since this server started:
+  // the address reads the calendar, so it is cut from everything the server shows, as a password is.
+  const calendarAddresses = new Set<string>();
+  const heldCalendar = async () => {
+    const url = (await openCalendar(store, sealKey).catch(() => undefined))?.url;
+    if (url) for (const form of addressForms(url)) calendarAddresses.add(form);
+  };
+  return { heldEmailPassword, heldCalendar, emailValues: () => [...emailPasswords], calendarValues: () => [...calendarAddresses] };
 }

@@ -104,6 +104,11 @@ export function inputPreview(args: Obj, max: number): string | null {
   return null;
 }
 
+/** Whether `tool` is a third-party catalog's tool, an MCP server's or monid's: by its catalog name (`mcp:<server>/<tool>`,
+ *  `monid:<provider>/<endpoint>`) or by the wire name a harness calls it (serve's catalog.ts wireName: `mcp__<server>__…`,
+ *  `monid__…`, a long one's hashed name keeping that head). A harness's own tools (`mcp__hands__…`) are not. */
+export const isCatalogTool = (tool: string): boolean => /^(?:mcp|monid)(?::|__)/.test(tool) && !tool.startsWith("mcp__hands__");
+
 /** Files a finished call put in the workspace. */
 export function savedPaths(tool: string, args: Obj, result: ToolResultView): string[] {
   if (tool === "write" || tool === "edit") {
@@ -164,6 +169,8 @@ const fetchOutcome: OutcomeFn = (result) => {
 };
 // web_fetch answers a page, `{ok, url, status, title, text, links, refused?, error?}`.
 registerLabel("web_fetch", fetchLabel, fetchFold, { name: "Fetch web pages" });
+// A media program's paid job, as its run's rows show it (serve store-reads/media-jobs.ts): its model alone, never its input.
+registerLabel("media.run", (a) => `Media job on ${cut(str(a.model) ?? "a model", 120)}`, { many: (n) => `Ran ${n} media jobs` }, { name: "Run media jobs" });
 registerOutcome("web_fetch", fetchOutcome);
 // web_save answers `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, path?, refused | error}` (web-save.ts):
 // the path it answered, else the one asked (a bare name under media/, as it saves one), and the host it was asked for.
@@ -359,6 +366,28 @@ registerLabel(
   { name: "Look at the computer", saysFailure: true },
 );
 registerLabel("computer_screenshot", (_a, result) => callWords({ method: "screen.shot", started_at: "", ms: 0, ok: result?.isError !== true }), { many: (n) => `Took ${n} screenshots` }, { name: "Take screenshots of the computer", saysFailure: true });
+registerLabel("computer_wasm_run", ({ tool }) => typeof tool === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/.test(tool) ? `Run ${tool} on the device` : "Run WebAssembly on the device",
+  { many: (n) => `Sent ${n} WebAssembly programs to the device` }, { name: "Run WebAssembly on the device" });
+registerOutcome("computer_wasm_run", (result) => {
+  const receipt = json(result.text);
+  const us = receipt?.runtimeUs;
+  const simulated = receipt?.simulated === true;
+  const timed = typeof us === "number" && Number.isSafeInteger(us) && us >= 0;
+  const timing = timed ? ` · ${us < 1000 ? `${us} us` : `${(us / 1000).toFixed(3)} ms`} ${simulated ? "in simulator" : "on device"}` : "";
+  const location = simulated && !timed ? " · in simulator" : timing;
+  if (receipt?.outcome === "rejected") {
+    const reason = str(receipt.reason);
+    const label = reason && reason.length <= 256 && !/[<>\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(reason) && reason.trim();
+    return { failed: true, text: `${label || "module stopped"}${location}` };
+  }
+  if (receipt?.outcome === "completed" && typeof receipt.result === "number") {
+    const effects = !Array.isArray(receipt.effects) || !receipt.effects.length ? location
+      : timing + (simulated ? " · simulated effects" : receipt.effectsApplied === true ? " · device confirmed effects" : " · effects unconfirmed");
+    return { failed: false, text: `returned ${receipt.result}${effects}` };
+  }
+  return undefined;
+});
+
 /** A computer_op's op as the computer's record names the call it makes (the surface's SURFACE_OPS). */
 const OP_METHODS: Readonly<Record<string, string>> = { "input.act": "input.actions", "apps.list": "apps.list", "apps.open": "apps.launch", "shell.run": "exec.run", "processes.start": "process.start", "files.read": "files.read", "files.write": "files.write", "files.list": "files.list", "files.stat": "files.stat" };
 // A script's computer op (computer.apps, .shell, .files, .input, .processes), said as the call it makes on the computer.

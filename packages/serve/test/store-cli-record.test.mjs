@@ -1,5 +1,5 @@
 // A CLI harness's run (claude-agent, codex, opencode: record "loop") viewed over the one store. The runner's adapter loop
-// writes the run's visible record as agentrun.message / agentrun.call.start / agentrun.call.end entries (adapter-loop.ts
+// writes the run's visible record as agentrun.message / agentrun.call.start / agentrun.call.end entries (runner/loop/cli-record.ts
 // openCliRecord), not pi's own entries. The store readers render that record as the pi-shaped entries the timeline renderer
 // reads, so the run reads the same rows, words and final answer as a pi run of the same conversation. These tests pin that
 // equivalence, the end status and output of a call, and that a pi run is untouched.
@@ -227,6 +227,28 @@ const paidSession = (convId, skId, reqId, turnId, { name = "mcp:fake/paid", call
   { type: "entry", value: { id: reqId, conversationId: convId, kind: "runner.request", data: { turn: 1, model: `paid:${name}`, call, heldUsd: usd, charged_by: chargedBy, ...(tool ? { tool } : {}) } } },
   { type: "entry", value: { id: turnId, conversationId: convId, kind: "runner.turn", data: { turn: 1, usd, ...turn } } },
 ];
+
+test("a CLI timeline counts one batch call with an independent cost for each job", async (t) => {
+  const { store } = await storeOn(t);
+  const claim = await claimed(store);
+  const j = store.journal(claim);
+  const tool = "fal.submit_jobs";
+  const name = "mcp:fal/submit_jobs";
+  const conversationId = await j.mintId();
+  await commitWrites(j, [
+    { type: "conversation", value: { id: ROOT } },
+    entry(await j.mintId(), "agentrun.call.start", { callId: "c1", tool: name, input: {} }),
+    entry(await j.mintId(), "agentrun.call.end", { callId: "c1", status: "done", output: "submitted" }),
+    ...paidSession(conversationId, await j.mintId(), await j.mintId(), await j.mintId(), { name, tool, chargedBy: "fal", usd: 0.03 }),
+    { type: "entry", value: { id: await j.mintId(), conversationId, kind: "runner.request", data: { turn: 2, model: "paid:" + name, call: "c1", tool, heldUsd: 3, charged_by: "fal" } } },
+    { type: "entry", value: { id: await j.mintId(), conversationId, kind: "runner.turn", data: { turn: 2, usd: null } } },
+  ], context);
+  const rows = await runTimeline(store, "run-1", context, { settled: true });
+  const usage = rows.find((row) => row.kind === "usage");
+  assert.match(usage.summary, /1 metered tool call\b/);
+  assert.equal(usage.usage.so_far_usd, 0.03);
+  assert.equal(usage.usage.unpriced, 2, "one unmetered CLI model and one unknown job");
+});
 
 test("a pi run's paid MCP charge renders a Tool cost row under its call, from the paid-tools session", async (t) => {
   const { store } = await storeOn(t);

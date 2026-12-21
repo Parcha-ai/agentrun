@@ -1,7 +1,7 @@
 // The Archil claim step: once per claim in Mode 2, before the run's loop starts, the claim's Archil disk is made from the
 // server's Archil settings (archil-settings.ts, the store's one settings row) on the run's own disk (run-disk.ts: the one
-// its launch names, else its agent's, made on its first run), and its keys come from the store's
-// sealed_keys rows under archil-settings.ts's names, opened with the runner's seal key. A saved exec image must be pinned
+// its launch names, else its agent's, made on its first run). Its account key comes from that region's environment
+// variable or, for the default account, the saved key. A saved exec image must be pinned
 // by digest (`<name>@sha256:<64 hex>`): any other refuses the claim before a key is read. With none saved, the exec runs
 // in DEFAULT_ARCHIL_EXEC_IMAGE, never Archil's own default (its git is older than a bash policy's floor).
 //
@@ -18,28 +18,22 @@
 // refused. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
-import { ARCHIL_API_KEY_ROW, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
+import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
-import type { SealedKeys, Settings } from "../store/store.js";
+import type { SealedKeys } from "../store/store.js";
 import { type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
 import { leaveMountRevoke } from "./mount-revoke-left.js";
 import { stderrLog } from "./computer-intervals.js";
-import { archilApiKey } from "./archil-key.js";
+import { archilAccount } from "./archil-key.js";
 import { type ArchilDisk, type ArchilDiskOptions, type ArchilImage, archilDisk, pinnedImage } from "./archil-disk.js";
 import { type ArchilMountCredentialOptions, type MountCredential, mintMountToken, nicknameOf, removeMountToken, removeOlderMountTokens, removeRunMountTokens } from "./archil-mount-credential.js";
 import { COMPUTER_LIFETIME_MS } from "./computer-deps.js";
-import type { LaunchDisk } from "../run-launch.js";
 import { heldOrThrow } from "../runner/held.js";
 import { piecedWorkspace } from "./pieced.js";
 import type { Workspace } from "./workspace.js";
 import { type RunDisk, type RunDiskOptions, runDiskOf } from "./run-disk.js";
 
-export { ARCHIL_API_KEY_ROW, type ArchilSettings };
-
-/** A claim this step refused, in words a person reads: no Archil call was made. */
-export class ArchilClaimRefused extends Error {
-  override name = "ArchilClaimRefused";
-}
+export { ARCHIL_API_KEY_ROW, ArchilClaimRefused, type ArchilSettings };
 
 /** The credential's safety net: no longer than its computer can live (COMPUTER_LIFETIME_MS). It's removed at the
  *  computer's release, the run's end, a lost claim and a reclaim; the ttl only ends one whose removal never ran (a
@@ -56,6 +50,8 @@ export interface ArchilClaimOptions {
   readonly sealKey: Buffer | undefined;
   /** The claim's signal: aborted when the claim is lost or the runner stops. */
   readonly signal: AbortSignal;
+  /** A prefetch may read the disk before the runner admits its use at inputs. */
+  readonly beforeDiskUse?: () => Promise<void>;
   /** Asked at the signal's abort: whether the claim's computer may be left running for its runner's next claim of the run
    *  (a computer a leave keeps, and the runner's word that it lost the claim while it goes on: LoopDeps.claimLost). Then
    *  the credential is not removed at the abort: that computer's mount carries it, and the next claim takes it on when it
@@ -76,7 +72,7 @@ export interface ArchilClaimOptions {
   /** The run whose disk the claim resolves (run-disk.ts runDiskOf): its agent, the disk its launch record names, and the
    *  store the agent's disk and the server's id are kept in, where a remove left for the janitor is written (leave), with
    *  the runs and agents a launch disk's workspace is read from. */
-  readonly run: { readonly agentId: string; readonly launch?: LaunchDisk; readonly store: Omit<RunDiskOptions["store"], "settings"> & { readonly settings: RunDiskOptions["store"]["settings"] & Pick<Settings, "replaceIf"> } };
+  readonly run: Pick<RunDiskOptions, "agentId" | "launch" | "store" | "claim">;
   /** Where a remove the claim's end could not leave for the janitor is said (its release's, a lost claim's). Default: the
    *  runner's stderr. */
   readonly log?: (line: string) => void;
@@ -85,10 +81,12 @@ export interface ArchilClaimOptions {
 export interface ArchilClaim {
   /** The claim's disk: its key is this step's, asked for on every call. */
   readonly disk: ArchilDisk;
-  /** Whose disk it is: the run's launch named it (a customer's), or it is the run's agent's. */
+  /** Whether the disk belongs to the caller, the agent or the workspace. */
   readonly diskKind: RunDisk["kind"];
   /** The disk's region (a computer's mount names it). */
   readonly region: string;
+  /** Only the runner's claim holds the provider key. The channel to a run carries the region alone. */
+  readonly providerKey?: () => string;
   /** The exec image, pinned by digest: the saved one, else DEFAULT_ARCHIL_EXEC_IMAGE. */
   readonly image: ArchilImage;
   /** The run's mount credential's token, minted the first time a mount asks (once per claim), held in memory only. */
@@ -118,6 +116,12 @@ export interface ArchilClaim {
   release(): void;
 }
 
+/** What the computer composer needs for an Archil mount. The account key stays in the runner,
+ *  behind the claim's lifetime check. Only the separately minted mount tokens reach a computer. */
+export function archilMount(claim: ArchilClaim) {
+  return { mountDisk: () => claim.disk.id, ...(claim.providerKey ? { mountRegion: claim.region, archilKey: claim.providerKey } : {}) };
+}
+
 const RELEASED = "the run's Archil keys were released (its loop ended or its claim was lost)";
 /** How long a revoke waits to read the users list again for a mint it never heard of: past Archil's list lag (mint-4). */
 const LOST_MINT_REREAD_MS = 2_000;
@@ -139,7 +143,9 @@ export async function archilWhereHeld(options: ArchilClaimOptions): Promise<Arch
   const claim = {
     get disk(): never { return none("disk"); },
     get diskKind(): never { return none("disk"); },
-    get region(): never { return none("region"); },
+    // A single-account runner sends the original handle. The run already has the server's
+    // settings for deciding whether its disk has exec.
+    get region(): string { return given.region ?? options.settings?.region ?? none("region"); },
     get image(): never { return none("image"); },
     token: async (): Promise<never> => none("mount credential"),
     revoke: () => given.revoke(),
@@ -156,28 +162,31 @@ export async function archilWhereHeld(options: ArchilClaimOptions): Promise<Arch
 }
 
 export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilClaim> {
-  const { settings, sealKey } = options;
-  if (settings === undefined) {
+  const { settings: defaults, sealKey, run, env } = options;
+  if (defaults === undefined) {
     throw new ArchilClaimRefused("This server's Archil disk is not set up (its key's region and S3 endpoint): Mode 2 keeps a run's folder on an Archil disk, so the run can't start.");
   }
   let image: ArchilImage;
   try {
-    image = pinnedImage({ baseImage: settings.image ?? DEFAULT_ARCHIL_EXEC_IMAGE });
+    image = pinnedImage({ baseImage: defaults.image ?? DEFAULT_ARCHIL_EXEC_IMAGE });
   } catch (error) {
-    throw new ArchilClaimRefused(`This server's Archil exec image ${JSON.stringify(settings.image)} can't be used: ${(error as Error).message}`, { cause: error });
+    throw new ArchilClaimRefused(`This server's Archil exec image ${JSON.stringify(defaults.image)} can't be used: ${(error as Error).message}`, { cause: error });
   }
-  // The account key by the one resolver (archil-key.ts): the server's ARCHIL_API_KEY variable first, else the sealed
-  // row, for the disk and for the run's mount credential alike.
+  const regional = archilRegionsEnabled(env);
+  const region = await runDiskRegion(run.store, run.agentId, run.launch, defaults, env);
+  const settings = await archilAccount(region, { defaults, store: { sealedKeys: options.keys }, env, sealKey, control: options.control });
   const held = new Set<string>();
   let released = false;
-  const apiKey = (await archilApiKey({ ...(options.env ? { env: options.env } : {}), keys: options.keys, sealKey })).value;
+  const { control } = settings;
+  const apiKey = control.key();
   held.add(apiKey);
   // The run's disk first (run-disk.ts): its launch's, else its agent's, made now when it has none; every call below is on
   // it alone, the run's mount credential minted, revoked and reclaimed there.
-  const control = { region: settings.region, key: () => apiKey, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}), ...(options.control?.fetch ? { fetch: options.control.fetch } : {}) };
   let chosen: RunDisk;
   try {
-    chosen = await runDiskOf({ store: options.run.store, agentId: options.run.agentId, ...(options.mount ? { runId: options.mount.runId } : {}), ...(options.run.launch ? { launch: options.run.launch } : {}), control, signal: options.signal });
+    const { claim, ...target } = run;
+    chosen = await runDiskOf({ ...target, defaultRegion: defaults.region, placement: archilPlacementEnabled(env),
+      ...(options.mount ? { runId: options.mount.runId } : {}), ...(regional && claim ? { claim } : {}), control, signal: options.signal, ...(options.beforeDiskUse ? { beforeDiskUse: options.beforeDiskUse } : {}) });
   } catch (error) {
     held.clear();
     throw error;
@@ -220,7 +229,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   const leave = (): Promise<void> => {
     const mount = options.mount;
     if (!owed || mount === undefined) return Promise.resolve();
-    const writing = (left ??= options.keys.clock().then((until) => leaveMountRevoke(options.run.store.settings, mount.runId, { epoch: mount.epoch, disk: chosen.diskId, until })));
+    const writing = (left ??= options.keys.clock().then((until) => leaveMountRevoke(options.run.store.settings, mount.runId, { epoch: mount.epoch, disk: chosen.diskId, ...(regional ? { region: settings.region } : {}), until })));
     void writing.catch(() => {
       if (left === writing) left = undefined;
     });
@@ -311,6 +320,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     disk,
     diskKind: chosen.kind,
     region: settings.region,
+    ...(regional ? { providerKey: takeOverControl.key } : {}),
     image,
     secrets: held,
     token: async () => {

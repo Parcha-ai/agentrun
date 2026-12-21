@@ -194,11 +194,11 @@ RUN node packages/serve/scripts/copy-page.mjs && test -f packages/serve/dist/con
 # claude-agent,codex; none by default, so the image ships no coding-agent CLI): each laid by the first use's own `npm ci`
 # from the lock serve ships, at its adapter's pin, every package held to its sha512, into /opt/harnesses (outside the
 # tree image-check.sh reads), root's and read-only, each sealed beside it (<id>@<version>-<platform>.seal.json: the
-# digest of its files and of its lock). The server links its data's harness folder to the one at its pin only while it
-# matches its seal, looked at again at every claim (AGENTRUN_BAKED_HARNESSES, below), and a run loads it from here, never
-# through that link; one here that no longer matches is refused, never replaced from npm. An API-only server fetches no
-# harness at run time: one this image lacks fails on first use, and OpenCode, which installs its plugin from npm each time
-# it starts, is off there. Each harness's programs (Codex and the programs it starts, the Claude CLI) are left 0711, so a
+# digest of its files and of its lock). Each claim verifies the install at the pin and loads it directly
+# from here (AGENTRUN_BAKED_HARNESSES, below), without a link from the data volume. A refused install cannot be
+# replaced from npm. An API-only server fetches no harness at run time. A missing harness fails on first use.
+# OpenCode installs its plugin from npm on each start and is off there.
+# Each harness's programs (Codex and the programs it starts, the Claude CLI) are left 0711, so a
 # process the server's user starts from one is not dumpable; the seal holds their sha256, mode and size, which the server
 # checks without reading them. Nothing after the seal adds read back: only group and other write come off.
 # npm's cache is a cache mount: a rebuild on a builder that keeps it fetches no package again, and npm checks each one
@@ -225,6 +225,7 @@ RUN --mount=type=cache,id=agentrun-npm-cache,target=/root/.npm,sharing=locked \
 # archives its verify job checked and the publish job uploads (--build-context packed=.release/packages), so a released
 # image runs the bytes npm serves.
 FROM build AS pack
+COPY connector connector
 COPY --from=computerd /src/packages/computer/dist/computerd-linux-amd64 /src/packages/computer/dist/computerd-linux-arm64 /src/packages/computer/dist/computerd.json packages/computer/dist/
 RUN node scripts/pack-packages.mjs /packed
 
@@ -343,6 +344,37 @@ RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64
  && cp LICENSE.md COPYING.GPLv2 /opt/ffmpeg/share/doc/ffmpeg/ \
  && cp /tmp/x/COPYING /opt/ffmpeg/share/doc/ffmpeg/COPYING.x264 && cp /tmp/z/LICENSE /opt/ffmpeg/share/doc/ffmpeg/LICENSE.zlib
 
+# The audio reader is a separate executable. Build the same pinned sources again
+# with no protocols and no CLI. Only the MOV demuxer and AAC decoder are linked.
+RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64-linux-gnu a=aarch64 ;; *) exit 1 ;; esac \
+ && mkdir /tmp/audio && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/audio --strip-components=1 && cd /tmp/audio \
+ && ./configure --enable-cross-compile --arch="$a" --target-os=linux --cross-prefix="$t-" \
+      --disable-everything --disable-autodetect --disable-doc --disable-debug --disable-network --disable-programs \
+      --disable-avdevice --disable-swresample --disable-swscale --disable-avfilter --disable-protocols \
+      --disable-x86asm --enable-demuxer=mov --enable-decoder=aac >/dev/null \
+ && make -j"$(nproc)" libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a >/dev/null \
+ && cp COPYING.LGPLv2.1 /opt/ffmpeg/share/doc/ffmpeg/
+COPY packages/serve/docker/audio-samples.c /tmp/audio/
+RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu ;; arm64) t=aarch64-linux-gnu ;; *) exit 1 ;; esac \
+ && cd /tmp/audio && "$t-gcc" -std=c17 -O2 -static -s -I. audio-samples.c \
+      libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a \
+      -lm -pthread -o /opt/ffmpeg/bin/agentrun-audio-samples \
+ && /usr/bin/test -s /opt/ffmpeg/bin/agentrun-audio-samples
+# A native build also checks the process limits and syscall allowlist at
+# the first input read. The instrumented executable stays in this stage.
+COPY packages/serve/docker/audio-samples-limits.c /tmp/audio/
+RUN if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
+      cd /tmp/audio && gcc -std=c17 -O2 -static -I. audio-samples.c audio-samples-limits.c \
+        -Wl,--wrap=setrlimit,--wrap=alarm,--wrap=av_max_alloc,--wrap=fread \
+        libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a \
+        -lm -pthread -o limits || exit 1; \
+      rc=0; ./limits </dev/null || rc=$?; test "$rc" = 73 || exit 1; \
+      if [ "$TARGETARCH" = amd64 ]; then \
+        rc=0; CHECK_COMPAT_ARCH=1 ./limits </dev/null || rc=$?; \
+        test "$rc" = 159; \
+      fi; \
+    fi
+
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 COPY --from=node /opt/node/ /usr/local/
 # Node's libatomic comes from Debian's libatomic1 below (apt), not copied: the image ships it, so it has a dpkg record and
@@ -372,10 +404,10 @@ RUN s=0 && while [ "$s" -lt 256 ]; do \
 # The build then checks that the libatomic Node loads is that package's file (dpkg -S on ldd's path), not another copy.
 # /data is the server's, and a run's process (another uid) crosses it to its own folders without listing it (0711).
 RUN apt-get update -qq \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin libatomic1 >/dev/null \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin libatomic1 openssh-client >/dev/null \
  && rm -rf /var/lib/apt/lists/* \
  && a="$(readlink -f "$(ldd /usr/local/bin/node | awk '/libatomic/{print $3}')")" \
- && dpkg -S "$a" | grep -q '^libatomic1:' && node --version >/dev/null \
+ && dpkg -S "$a" | grep -q '^libatomic1:' && node --version >/dev/null && ssh -V \
  && install -d -o node -g node -m 0711 /data
 RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40 \
  || { echo "git $v is older than 2.40" >&2; exit 1; }
@@ -393,7 +425,7 @@ RUN [ "$(dpkg --print-architecture)" != amd64 ] || [ "$(command -v adb)" = /usr/
 # The Docker client on PATH (the docker stage), the one docker in the image.
 COPY --from=docker /opt/docker/docker /usr/local/bin/docker
 RUN [ "$(command -v docker)" = /usr/local/bin/docker ] && docker --version | grep -qF 'Docker version 29.10.1, '
-# The recorder's ffmpeg on PATH, with its licence files (the ffmpeg stage). It is checked below, once the recorder is in.
+# The recorder and the protocol-free audio helper, with their respective GPL and LGPL licences.
 COPY --from=ffmpeg /opt/ffmpeg/ /usr/local/
 # The run helper (the runas stage): root:node 0750, so only the server's user starts it, with the file capabilities
 # it switches to a slot's uid by (setuid, setgid), empties the run's bounding set with (setpcap) and gives a run's folders
@@ -441,6 +473,7 @@ RUN ln -s /opt/agentrun/packages/serve/launcher/agentrun-serve /usr/local/bin/ag
 # The build fails unless the recorder, run on the ffmpeg above, turns PNG frames and then JPEG frames into H.264 files
 # (docker/ffmpeg-check.mjs).
 RUN [ "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg ] && node /opt/agentrun/packages/serve/docker/ffmpeg-check.mjs
+RUN node /opt/agentrun/packages/serve/docker/audio-samples-check.mjs
 # The programs that hold a secret while they run are root's and 0711: their users may execute them, not read them.
 # node is the server, its runner and each run's process; sh is the launcher and docker/start.sh; tini is PID 1, which
 # keeps the launcher's pipe; perl is the subreaper shim each run's process starts under where runs share the server's

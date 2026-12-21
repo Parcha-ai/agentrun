@@ -363,6 +363,33 @@ test("fails closed on its read-back: a cut pass that leaves a known format or a 
   await assert.rejects(build({ scrub: blind }), ExportFailed);
 });
 
+test("a share bundle requires a successful final check", async () => {
+  const { registerHooks } = await import("node:module");
+  const source = new URL("../dist/secret-cut.js", import.meta.url).href;
+  for (const blocked of [true, undefined, false]) {
+    const hook = registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier !== "./secret-cut.js" || !context.parentURL?.endsWith("run-export.js?check=" + blocked)) return next(specifier, context);
+        const module = `
+          export * from "${source}";
+          import { scrubWith as real } from "${source}";
+          export const scrubWith = (rules, text, options, limits) =>
+            options.mode === "count" && text.startsWith("{") && text.includes(${JSON.stringify(SHARE_FORMAT)})
+              ? { cuts: [], counts: {}, blocked: ${blocked} }
+              : real(rules, text, options, limits);
+        `;
+        return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(module) };
+      },
+    });
+    try {
+      const builder = await import("../dist/run-export.js?check=" + blocked);
+      const result = builder.exportBundle(inputOf({}));
+      if (blocked === false) assert.ok((await result).body);
+      else await assert.rejects(result, { name: "ExportFailed", why: "its read-back did not clear the bundle" });
+    } finally { hook.deregister(); }
+  }
+});
+
 test("a workflow run's graph is carried, every string in it cut", async () => {
   const graph = {
     read_at: "2026-11-23T11:00:00.000Z",
@@ -738,4 +765,26 @@ test("a runner's name is in no row of the bundle: the claim and takeover rows sa
   assert.ok(!body.includes(hex("runner", 8)) && !body.includes(hex("nonce", 8)) && !body.includes(":4242:"), "no part of the runner's name is in the bundle");
   assert.deepEqual(doc.rows.slice(0, 4).map((row) => row.summary), ["Run by a runner (agentrun 9.9.9-test)", "Resumed after its runner was lost", "Resumed after its runner was lost", "Resumed after a crash"]);
   assert.deepEqual(doc.rows.slice(4).map((row) => row.kind), rowsOf().map((row) => row.kind), "the run's other rows are carried, in order");
+});
+
+// A person's own `!command` (timeline.ts USER_SHELL) is cut as the model's identical call is: its call row carries its
+// command as a calls read's `tool_input`, so the export reads the call's context, and a credential file's or a dump
+// command's output is one dump cut. The share host's re-scan then finds nothing left to cut.
+test("LVI: a person's own !cat ~/.pgpass or !env is one dump cut in the export, as the model's identical call is, and the share host's re-scan passes it", async () => {
+  const { timelineOf, USER_SHELL } = await import("../dist/timeline/index.js");
+  const { screenShare } = await import("../dist/share-host.js");
+  for (const [command, output, rule] of [["cat ~/.pgpass", CTX_PGPASS, "credential-file"], ["env | sort", CTX_ENV, "env-dump"]]) {
+    const entries = [{ kind: USER_SHELL, id: 1, conversationId: 1, data: { command, output, exit_code: 0, duration_ms: 5, at: Date.parse(AT) } }];
+    const rows = timelineOf(entries);
+    const calls = timelineOf(entries, { calls: { result: 4_000 } });
+    assert.deepEqual(calls[0].tool_input, { command }, "the call's arguments, as the model's bash call's");
+    const { doc, body } = await exported(readsOf({ rows, calls }));
+    assert.equal(doc.rows[1].kind, "tool_result", command);
+    oneDump(doc, "/rows/1/tool_result_preview", rule);
+    assertNoPlanted(body, { pw: CTX_PW });
+    // The model's own call of the same command, as the export cuts it: the same rule.
+    const agents = await exported(readsOf(callRows("bash", { command }, output)));
+    oneDump(agents.doc, "/rows/1/tool_result_preview", rule);
+    await screenShare(body, []);
+  }
 });

@@ -387,7 +387,8 @@ export type LearningSpend = { readonly room_usd: number | null; readonly billabl
  *  excess is the host's as absorbed learning is, so the bill is at most the cap. Null when a part is unknown. */
 export function learningSpendOf(input: { readonly capUsd: number | null; readonly usd: number | null; readonly billableUsd?: number | null; readonly rate?: number; readonly lines: Readonly<Record<LearningSpendKind, number | null>> }): LearningSpend {
   const sum = (parts: readonly (number | null)[]): number | null => (parts.some((one) => one === null) ? null : noiseOff(parts.reduce<number>((total, one) => total + one!, 0)));
-  // A job whose `usd` is unknown or only a bound (passed as null) bills nothing known, whatever its billable figure says.
+  // The caller supplies the gross amount reserved against room. A hold on excluded lines
+  // still takes room even when the bill is exact. Null keeps the whole split unknown.
   const job = input.usd === null ? null : input.billableUsd === undefined ? input.usd : input.billableUsd;
   const billOf = (jobBill: number | null, learning: number | null): number | null => (jobBill === null || learning === null ? null : noiseOff(jobBill + learning));
   if (input.capUsd === null) {

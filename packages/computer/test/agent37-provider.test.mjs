@@ -180,17 +180,18 @@ test("create posts the template, type, region, name, labels as metadata, deny-al
 
 test("each named Agent37 size gives discovery and the vendor create the same disk capacity", async () => {
 	const entry = PROVIDERS.find(({ id }) => id === "agent37");
+	// Each size's price: Agent37's $0.80 a vCPU, $0.70 a GB of memory and $0.08 a GB of disk a month, over 730 hours.
 	const presets = [
-		["cpu-2x4", { cpu: 2, memory: 4, disk: 4 }],
-		["cpu-4x8", { cpu: 4, memory: 8, disk: 6 }],
-		["cpu-4x16", { cpu: 4, memory: 16, disk: 12 }],
-		["cpu-4x32", { cpu: 4, memory: 32, disk: 24 }],
+		["cpu-2x4", { cpu: 2, memory: 4, disk: 4 }, 0.006466],
+		["cpu-4x8", { cpu: 4, memory: 8, disk: 6 }, 0.012712],
+		["cpu-4x16", { cpu: 4, memory: 16, disk: 12 }, 0.021041],
+		["cpu-4x32", { cpu: 4, memory: 32, disk: 24 }, 0.037699],
 	];
 	for (const kind of ["sandbox", "desktop"]) {
 		assert.deepEqual(providerSizes(entry, kind).types.map(({ name }) => name), presets.map(([name]) => name));
-		for (const [name, expected] of presets) {
+		for (const [name, expected, usdPerHour] of presets) {
 			const { size } = offerOf({ kind, size: name }, entry);
-			assert.deepEqual(size, { via: "type", name, cpus: expected.cpu, memoryGb: expected.memory, diskGb: expected.disk });
+			assert.deepEqual(size, { via: "type", name, cpus: expected.cpu, memoryGb: expected.memory, diskGb: expected.disk, usdPerHour });
 			const { rest, host } = restOnly();
 			await host.create({ ...request(), cpus: size.cpus, memoryMb: size.memoryGb * 1024 }, CTX);
 			assert.deepEqual(rest.calls[0].body.resources, expected);

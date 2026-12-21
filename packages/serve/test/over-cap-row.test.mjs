@@ -35,3 +35,10 @@ test("the over-cap row says what was spent and by how much it is over, in cents:
   assert.equal(withOverCap(rows(0.5), 0.38020940000000003)[2].summary, "Spent $0.50, $0.12 over the run's cap of $0.38");
 });
 
+test("a cap under a cent is said to the decimals it takes, and so are what was spent and the overshoot: never three $0.01s", () => {
+  assert.equal(withOverCap(rows(0.012), 0.005)[2].summary, "Spent $0.012, $0.007 over the run's cap of $0.005");
+  // Past it by holds alone: at most, at the same decimals.
+  const held = [rows(0)[0], { ...usage(0.012), usage: { usd: 0.012, so_far_usd: 0.004, unpriced: 1, upper_bound: true, requests: 2 } }];
+  assert.equal(withOverCap(held, 0.005)[2].summary, "At most $0.012 spent, at most $0.007 over the run's cap of $0.005");
+});
+

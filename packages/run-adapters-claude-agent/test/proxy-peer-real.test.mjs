@@ -3,10 +3,10 @@
 // doesn't either. A turn with a host tool call, a follow-up turn, and two sessions at once each complete, and the proxy
 // logs no peer line: a refused request never reaches the provider. The provider is a local fake: no network.
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { claudeAgentAdapter, verifyClaudeAgent } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic } from '@parcha/agentrun-harness-claude/testing';
@@ -21,6 +21,7 @@ try { verifyClaudeAgent({}); } catch (error) { problem = `${error.name}: ${error
 const skip = (problem && !required ? problem : false) || (process.platform === 'linux' ? false : 'reads Linux /proc');
 const MODEL = 'claude-sonnet-5-5';
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-peer-real-'));
+after(() => rmSync(ROOT, { recursive: true, force: true }));
 /** Whether the request answers the tool call already: its last user message carries a tool result (the CLI's own system
  *  message may come after it). */
 const answered = (request) => JSON.stringify(request.messages?.findLast((message) => message.role === 'user') ?? {}).includes('tool_result');

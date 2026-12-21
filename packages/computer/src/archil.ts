@@ -12,7 +12,7 @@
 //
 // Live (12-03, aws-us-east-1): processes run as root; label values are 1 to 63 of letters, digits and ._- (so they are
 // packed); the sandbox id is the wire's sandbox_id.
-import { boxImageRef } from "./box-image.js";
+import { BOX_DEV_IMAGE, boxDevImageRef, boxImageRef } from "./box-image.js";
 import { ARCHIL } from "./descriptors/archil.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { daemonAt, HostedProvider, type HostedOptions, hostedDaemonPath } from "./hosted/provider.js";
@@ -54,6 +54,7 @@ interface SdkSandbox {
 	stop(): Promise<unknown>;
 	pause(): Promise<unknown>;
 	resume(): Promise<unknown>;
+	setTimeout(options: { timeoutSeconds: number; idleTtlSeconds: number }): Promise<unknown>;
 	delete(): Promise<unknown>;
 }
 
@@ -92,6 +93,9 @@ export interface ArchilProviderOptions extends Omit<HostedOptions, "kind" | "des
 	region: string;
 	/** The SDK's Archil class: the host's `disk` package's. */
 	Archil: ArchilClass;
+	/** "dev": its computers start from the dev box image (boxDevImageRef), the configuration `image: "dev"` selects
+	 *  (descriptors/archil.ts); absent, from the box image. */
+	box?: typeof BOX_DEV_IMAGE;
 }
 
 /** What create() takes: the provider's options, the SDK's Archil class optional (default the host's disk package's). */
@@ -121,6 +125,10 @@ const NAME_PREFIX = "computer-";
 /** A sandbox's longest maxTtlSeconds, and its shortest (T CreateSandboxRequest, the API's bounds). */
 const MAX_TTL_S = 86_400;
 const MIN_TTL_S = 60;
+function ttlSeconds(at: string): number {
+	const ttl = Math.ceil((Date.parse(at) - Date.now()) / 1000);
+	return Number.isFinite(ttl) ? Math.min(MAX_TTL_S, Math.max(MIN_TTL_S, ttl)) : MAX_TTL_S;
+}
 /** A sandbox's sizes (T CreateSandboxRequest): 1 to 32 vCPU, 256 to 65536 MiB. */
 const CPUS = { least: 1, most: 32 };
 const MEMORY_MIB = { least: 256, most: 65_536 };
@@ -261,6 +269,7 @@ export class ArchilHost implements MachineHost {
 		// deadline or the mount's JSON is neither, so the adapter packs the labels (hosted/values.ts packLabels).
 		labels: { count: LABEL_COUNT, packed: { valueBytes: LABEL_VALUE_BYTES } },
 		parks: "pause",
+		keeps: "pause",
 	};
 	readonly #client: SdkClient;
 	/** Each sandbox create or get gave, by id, for its calls: let go of at its delete. */
@@ -292,20 +301,19 @@ export class ArchilHost implements MachineHost {
 
 	/**
 	 * sandboxes.create, answering its id at once (wait false: the adapter waits for running). The backstop is Archil's
-	 * maxTtlSeconds, at which Archil deletes it (onTimeout delete: never a pause, which would read as a run's park and be
-	 * resumed by attach), and the idle timer is off, since a computer with no process attached is still in use. A request
+	 * maxTtlSeconds. Archil deletes a run's machine then and pauses an agent's own, a choice fixed at create.
+	 * The idle timer is off, since a computer with no process attached is still in use. A request
 	 * with no egress (network none and no Archil mount, whose helper needs Archil's endpoints) adds Archil's egress deny
 	 * under init's own. No native mount: the run's folder is the helper's (mount kind archil).
 	 */
 	async create(req: MachineRequest, _ctx: HostCall): Promise<{ id: string }> {
-		const ttl = Math.min(MAX_TTL_S, Math.max(MIN_TTL_S, Math.ceil((Date.parse(req.backstopAt) - Date.now()) / 1000)));
 		const sandbox = await this.#client.sandboxes.create(
 			{
 				name: req.name,
 				baseImage: req.image,
 				labels: req.labels,
-				maxTtlSeconds: Number.isFinite(ttl) ? ttl : MAX_TTL_S,
-				onTimeout: "delete",
+				maxTtlSeconds: ttlSeconds(req.backstopAt),
+				onTimeout: req.kept ? "pause" : "delete",
 				idleTtlSeconds: 0,
 				...(req.cpus === undefined ? {} : { vcpuCount: req.cpus }),
 				...(req.memoryMb === undefined ? {} : { memSizeMiB: req.memoryMb }),
@@ -433,6 +441,12 @@ export class ArchilHost implements MachineHost {
 		await (await this.#sandbox(id)).resume();
 	}
 
+	/** The pause timer bounds one stretch running, up to Archil's day. A pause may outlast all of it, so set it
+	 *  from now on every claimed attach, once the sandbox is running. A run's deadline never moves here. */
+	async backstop(id: string, at: string, _ctx: HostCall): Promise<void> {
+		await (await this.#sandbox(id)).setTimeout({ timeoutSeconds: ttlSeconds(at), idleTtlSeconds: 0 });
+	}
+
 	/** A sandbox as the adapter reads a machine; a deleted one is none. */
 	#machineOf(sandbox: SdkSandbox): Machine | undefined {
 		const state = STATES[sandbox.status];
@@ -491,17 +505,22 @@ const positive = (value: unknown): number | undefined => (typeof value === "numb
  * the shared Archil mount (mount kind archil) or a synced folder.
  */
 export class ArchilProvider extends HostedProvider {
-	/** The box image, public: Archil pulls it at create, so there is nothing to prepare ahead of it. */
+	readonly #box: typeof BOX_DEV_IMAGE | undefined;
+
+	/** The box image, or the dev box image for box "dev", public: Archil pulls it at create, so there is nothing to prepare
+	 *  ahead of it. */
 	async prepareImage(): Promise<Result<string>> {
-		return ok(boxImageRef());
+		return ok(this.#box === BOX_DEV_IMAGE ? boxDevImageRef() : boxImageRef());
 	}
 
 	constructor(options: ArchilProviderOptions) {
-		const { apiKey, region, Archil, ...rest } = options ?? ({} as ArchilProviderOptions);
+		const { apiKey, region, Archil, box, ...rest } = options ?? ({} as ArchilProviderOptions);
 		settingsProblem({ apiKey, region });
 		if (typeof Archil !== "function") throw new Error("options.Archil must be the disk SDK's Archil class");
+		if (box !== undefined && box !== BOX_DEV_IMAGE) throw new Error(`options.box is ${JSON.stringify(BOX_DEV_IMAGE)} (the dev box image) or absent (the box image), not ${JSON.stringify(box)}`);
 		const client = new (Archil as unknown as SdkArchil)({ apiKey, region });
 		super(new ArchilHost(client), { ...rest, kind: "linux" });
+		this.#box = box;
 		primeUpload(rest.daemonPath ?? hostedDaemonPath(this.host.facts.arch));
 	}
 }

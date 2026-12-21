@@ -107,7 +107,7 @@ def Node.declaredAs : Node → Option String
   | .code _ as => as
   | .gen _ _ _ as _ _ _ => as
   | .map _ _ _ as _ _ _ => some as
-  | .judge _ _ _ as _ => some as
+  | .judge _ _ _ as _ _ => some as
   | .pick _ _ _ _ _ as _ => some as
   | .sift _ _ _ _ _ _ as _ => some as
   | .route _ _ _ _ as _ | .routeValue _ _ _ _ as _ => as
@@ -180,6 +180,12 @@ def interpErrors (avail : Option (List String)) (refs : List Path) : List String
         if A.contains h then none else some s!"interpolates a path with no upstream producer ({h})"
     | _ => let h := headOf p
         if A.contains h then none else some s!"interpolates a path with no upstream producer ({h})"
+
+/-- A judge's `choicesFrom`: exactly one placeholder of a state path, which an upstream node or input key produces. -/
+def choicesFromErrors (avail : Option (List String)) : Option Tmpl → List String
+  | none => []
+  | some (.ref p) => interpErrors avail [p]
+  | some _ => ["choicesFrom must be exactly one placeholder of a state path"]
 
 /-- `checkRequires`: heads only, and only while reachability is knowable. -/
 def requiresErrors (avail : Option (List String)) (requires : List Path) : List String :=
@@ -255,8 +261,13 @@ def finishCore (h : Header) (root : Node) (r : VOut) : VOut :=
       | some last => if last.isTerminal then [] else ["root: the terminal node must be the LAST step of the root chain"]
       | none => ["root: the terminal node must be the LAST step of the root chain"]
     else []
+  -- `avail` is known only when the walk met no map, parallel, loop, route or code node, so `A` is the input keys and every
+  -- key a node wrote, and a head outside it is written by no node anywhere: the rule TypeScript keeps for a workflow that may
+  -- escalate too. Such a workflow whose nodes write no key (`declaredWrites` is empty) ends only by escalating: it stands down.
   let outputErrors := match r.avail, h.outputPath with
-    | some A, some p => if r.mayEscalate || A.contains (headOf p) then [] else ["output: path has no input or upstream producer"]
+    | some A, some p =>
+      if A.contains (headOf p) || (r.mayEscalate && (declaredWrites root).isEmpty) then []
+      else ["output: path has no input or upstream producer"]
     | _, _ => []
   { r with errors := headerErrors ++ r.errors ++ terminalErrors ++ outputErrors }
 
@@ -326,10 +337,10 @@ def walk : Node → Addr → VEnv → VOut
     { avail := env.avail, produced := env.produced, mayEscalate := true
       errors := dollarErrors n ++ predErrors w ++ interpErrors env.avail (predRefs w) ++
         (if kind.isEmpty || stage.isEmpty || summary.isEmpty then ["kind, stage, summary required"] else []) }
-  | n@(.judge _ st out as requires), addr, env =>
+  | n@(.judge _ st out as requires cf), addr, env =>
     { avail := addAvail env.avail [as, as ++ "$answers"], produced := env.produced
       errors := dollarErrors n ++ (if st.isNonemptyObj then [] else ["state must be a non-empty object map"]) ++
-        interpErrors env.avail (tmplRefs st) ++
+        interpErrors env.avail (tmplRefs st) ++ choicesFromErrors env.avail cf ++
         (if env.schemas.contains out then [] else ["out schema not in workflow.schemas"]) ++
         (if as.isEmpty then ["as required"] else []) ++ requiresErrors env.avail requires
       checked := checkedAt env.avail addr }

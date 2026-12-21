@@ -10,7 +10,7 @@
 // named module-level constant (RULE_PATTERNS) and every run it reads is bounded, so each rule reads a text in time linear
 // in its length (secret-scrub.test.mjs walks them).
 import { heldNeedles, MIN_SECRET } from "./redact/secrets.js";
-import { credentialSpans, cutSpans, FORMAT_SHAPES, type Shape, shapeSpans, type Span } from "./redact/match.js";
+import { credentialSpans, cutSpans, FORMAT_SHAPES, maybeIn, type Shape, shapeSpans, type Span } from "./redact/match.js";
 import { CREDENTIAL_FORMATS, DISPLAY_PREFIXES, SHARE_FORMATS } from "./redact/shapes.js";
 import { argWords, commandLimit, lex, lexCount, type Misses, type Word, wordFrom, wordText } from "./shell-lex.js";
 
@@ -1471,8 +1471,16 @@ export function heldSpans(text: string, values: readonly string[]): Span[] {
   return [...cutSpans(text, needles, []), ...blankSplitPlaces(text, needles.forms)];
 }
 
-const isBlankCode = (code: number): boolean =>
-  code === 32 || (code >= 9 && code <= 13) || code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
+/** The blanks a held form may stand split by: tab to carriage return, the space, and Unicode's other spaces, its line and
+ *  paragraph separators and the byte order mark. Both the test of one character and the pattern that takes them all out
+ *  are made of this one list. */
+const BLANK_RANGES: readonly (readonly [number, number])[] = [[9, 13], [32, 32], [0xa0, 0xa0], [0x1680, 0x1680], [0x2000, 0x200a], [0x2028, 0x2029], [0x202f, 0x202f], [0x205f, 0x205f], [0x3000, 0x3000], [0xfeff, 0xfeff]];
+const BLANK = new Uint8Array(0x10000);
+for (const [first, last] of BLANK_RANGES) BLANK.fill(1, first, last + 1);
+const isBlankCode = (code: number): boolean => BLANK[code] === 1;
+const escaped = (code: number): string => `\\u${code.toString(16).padStart(4, "0")}`;
+/** Every blank, each one UTF-16 unit (none is a surrogate), so a pattern without the u flag takes each out as one. */
+const EVERY_BLANK = new RegExp(`[${BLANK_RANGES.map(([first, last]) => (first === last ? escaped(first) : `${escaped(first)}-${escaped(last)}`)).join("")}]`, "g");
 
 /** How many runs of blanks stand in `text` from `start` to `last`. */
 function blankRuns(text: string, start: number, last: number): number {
@@ -1481,24 +1489,36 @@ function blankRuns(text: string, start: number, last: number): number {
   return runs;
 }
 
+/** The forms blankSplitPlaces looks for, by the forms array heldNeedles keeps for a set of values: those MIN_SECRET long
+ *  or more with no blank of their own, in their order. Kept by array, so maybeIn's table for them is made once too. */
+const SPLITTABLE = new WeakMap<readonly string[], readonly string[]>();
+const splittable = (forms: readonly string[]): readonly string[] => {
+  let kept = SPLITTABLE.get(forms);
+  if (!kept) SPLITTABLE.set(forms, (kept = forms.filter((form) => form.length >= MIN_SECRET && ![...form].some((c) => isBlankCode(c.charCodeAt(0))))));
+  return kept;
+};
+
 /** Every place a form (one MIN_SECRET long or more, with no blank of its own) stands in `text` split by one run
  *  of blanks (a line wrapped, a space typed into it; two runs are words, `alpha beta gamma`): the span from its
  *  first character to its last, the blanks between included, so a cut over it takes the form whole. Each blank's
  *  offset is kept, not a copy of the text's: an offset in the text with its blanks taken out maps back by a
- *  search over them. */
+ *  search over them.
+ *
+ *  A text costs a few reads whatever the number of forms: the blanks counted and placed, the text with them taken out
+ *  (one native replace), and one read of that by maybeIn for all the forms at once; only the forms that may stand in it
+ *  are then searched for one by one. A form split by blanks stands whole in the text with them taken out, so maybeIn,
+ *  which hands back every form that stands in what it reads, hands back each one this finds. Searched for one by one, a
+ *  runner holding thousands of values (forms are never dropped from its set) held its loop for tens of seconds over a
+ *  run's texts. */
 function blankSplitPlaces(text: string, forms: readonly string[]): Span[] {
-  const blanks: number[] = [];
-  const kept: string[] = [];
-  let from = 0;
-  for (let at = 0; at < text.length; at++) {
-    if (!isBlankCode(text.charCodeAt(at))) continue;
-    if (at > from) kept.push(text.slice(from, at));
-    blanks.push(at);
-    from = at + 1;
-  }
-  if (!blanks.length) return [];
-  kept.push(text.slice(from));
-  const squeezed = kept.join("");
+  const looked = splittable(forms);
+  if (!looked.length) return [];
+  let count = 0;
+  for (let at = 0; at < text.length; at++) if (isBlankCode(text.charCodeAt(at))) count++;
+  if (!count) return [];
+  const blanks = new Int32Array(count);
+  for (let at = 0, next = 0; at < text.length; at++) if (isBlankCode(text.charCodeAt(at))) blanks[next++] = at;
+  const squeezed = text.replace(EVERY_BLANK, "");
   // The text's offset of the squeezed text's `k`th character: k plus the blanks before it (blank i has blanks[i] - i
   // characters before it).
   const offsetOf = (k: number): number => {
@@ -1512,8 +1532,7 @@ function blankSplitPlaces(text: string, forms: readonly string[]): Span[] {
     return k + low;
   };
   const out: Span[] = [];
-  for (const form of forms) {
-    if (form.length < MIN_SECRET || [...form].some((c) => isBlankCode(c.charCodeAt(0)))) continue;
+  for (const form of maybeIn(squeezed, looked)) {
     for (const { start: at, end } of placesOf(squeezed, form)) {
       const start = offsetOf(at);
       const last = offsetOf(end - 1);
@@ -3019,7 +3038,7 @@ export const RULE_PATTERNS: Readonly<Record<string, RegExp>> = Object.freeze({
   ENV_LINE, ENV_COMMAND, PRINTENV_NAMES, ECHO_VARIABLE, COMMAND_QUOTES, COMMAND_SPLIT, COMMAND_BLANKS, REDIRECT_WORD, REDIRECT_ALONE, WORD_REDIRECT, ENV_TOKEN_BREAK, DOT_ENV_FILE, MEMBER_BREAK, ENV_WORD, VARIABLE_WORD, XTRACE_FLAG, HERE_INPUT, PRINT_FLAG, PS_ENV_OPTION, HEROKU_CONFIG, PROMPT_HEAD, FLAT_PROMPT, FLAT_WORD, NAME_RUN, READ_COMMAND, READ_TOOL, PATH_SEPARATOR, ENV_FILE_NAME, ENV_TEMPLATE, SSH_FILE,
   CREDENTIAL_FILE, FILE_VARIABLE, ENV_FILE_LINE, KEY_LINE, SSH_CONFIG, COMMENT_LINE, PEM_LINE, BASE64_LINE, PEM_HEADER_LINE, HOME_UNIX, HOME_WINDOWS, SEGMENT_AFTER,
   TRAILING_SLASHES, HOME_USER, CLAUDE_SLUG, CLAUDE_PROJECTS_BEFORE, SLUG_OFF_CHARS, SLUG_USER, BOT_TRAILER, DUMP_MARKER_LINE, EMAIL, EXAMPLE_DOMAIN, NO_REPLY_LOCAL, NO_REPLY_DOMAIN, FORGE_NO_REPLY, USER_ONLY_BEFORE, PORT_PASSWORD, HOST_SHAPED, IPV4, VERSION_BEFORE, PRE_RELEASE_AFTER,
-  BUILD_AFTER, RANGE_AFTER, IPV6, IPV6_GROUPS, ENV_PREFIX_BEFORE, ENV_PREFIX_AFTER, ENV_PREFIX_CHAIN, ENV_PREFIX_STATEMENT, ENV_FLAG, HELM_LIST_FLAG, HELM_SET, HELM_NAME, RESOURCE_NAME, SECRET_OBJECT_NAME, CONNECTION_PASSWORD, ADO_PAIR, CONNECTION_KEY_PAIR, BLANKS, LIBPQ_PAIR_AFTER, FORMAT_FIELD, PWD_PATH, QUERY_VALUE_STOP, QUERY_PASSWORD, ARGUMENT_TAIL, NEXT_ASSIGNMENT, ASSIGNMENT_BEFORE,
+  BUILD_AFTER, RANGE_AFTER, IPV6, IPV6_GROUPS, ENV_PREFIX_BEFORE, ENV_PREFIX_AFTER, ENV_PREFIX_CHAIN, ENV_PREFIX_STATEMENT, ENV_FLAG, HELM_LIST_FLAG, HELM_SET, HELM_NAME, RESOURCE_NAME, SECRET_OBJECT_NAME, CONNECTION_PASSWORD, ADO_PAIR, CONNECTION_KEY_PAIR, BLANKS, EVERY_BLANK, LIBPQ_PAIR_AFTER, FORMAT_FIELD, PWD_PATH, QUERY_VALUE_STOP, QUERY_PASSWORD, ARGUMENT_TAIL, NEXT_ASSIGNMENT, ASSIGNMENT_BEFORE,
   BASE64_PEM, BASE64_STD_BEFORE, BASE64_STD_AFTER, BASE64_WRAP_BREAK, BASE64_WRAP_INDENT, BASE64_WRAP_RUN, BASE64_PEM_SPAN, BASE64_BREAK_BEFORE, K8S_SECRET_KIND, YAML_DOC_START, K8S_DATA, K8S_ENTRY, BLOCK_SCALAR, QUOTED_WHOLE, K8S_SECRET_JSON, K8S_DATA_JSON, K8S_ENTRY_JSON, DIFF_EVIDENCE, DIFF_MARKER, DIFF_FILE_HEADER,
   KUBE_KEY_DATA, DOCKER_AUTH, DOCKER_CONFIG, COMMAND_WORD_SPLIT, OPTION_NAME, WORD_QUOTES, SENTENCE_MARKS, PROSE_WORDS, HUMPED_LETTERS, ONE_MARK, PROSE_AFTER,
 });

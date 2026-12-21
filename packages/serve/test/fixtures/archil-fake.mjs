@@ -11,7 +11,8 @@
 // - a ranged read takes the Range header itself ("bytes=a-b"): 206 with the slice, 416 past the end;
 // - an append takes at most 1 MiB a call (400 EntityTooLarge above it);
 // - a listing comes in pages of `pageSize` entries: one level under a "/" delimiter, or, recursive, every key flat,
-//   folders included as "<key>/" markers (as the live run showed: an exec's empty folders were listed);
+//   folders included as "<key>/" markers (as the live run showed: an exec's empty folders were listed); a first page
+//   with start-after holds the keys after it in byte order alone (S3's start-after);
 // - symbolic links (only an exec can make one), as the live run showed: a link lists as an object (a file), a GET of
 //   it answers 501 NotImplemented, a GET through a linked folder 404, a put or an append through one 409 ("an existing
 //   object blocks the path"), and nothing is listed under one; a DELETE of a link removes the link only;
@@ -35,6 +36,7 @@
 //   where the default makes the parents as the SDK's documentation says.
 // Every call is recorded in `calls`: { op, key | prefix | directory | mounts, ... }; every exec's materialized file keys
 // (per mount, relative to its folder) in `materialized`.
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -158,6 +160,8 @@ export class FakeArchilDisk {
   links = new ListingMap(this.#listingChanged);
   calls = [];
   pageSize = 2;
+  /** When set, a listing's start-after is ignored (every page from the first key), as a disk that does not take it would. */
+  ignoresStartAfter = false;
   /** While set, a put or an append waits on it before it is committed. */
   hold = undefined;
   /** When set ({ region, words }), the disk is gone at Archil: every call fails with ArchilDiskMissing. */
@@ -176,6 +180,9 @@ export class FakeArchilDisk {
   /** When set, the disk's region has no serverless exec (gcp-us-central1): every exec is recorded and refused, nothing
    *  run, as Archil there answers "Exec is not enabled". */
   noExec = false;
+  /** When set, an exec whose mount another exec holds waits for it, up to that mount's queueMs (its own in `queues`,
+   *  else the request's), as the service queues a mount; unset, it is refused at once. */
+  queueMounts = false;
   /** The paths each running exec holds. */
   #held = new Set();
   /** Each mount's write delegation (delegate): { path }, one per mount. */
@@ -430,16 +437,24 @@ export class FakeArchilDisk {
     return entries;
   }
 
-  async listPage(prefix, { recursive = false, token } = {}) {
-    this.#record({ op: "listPage", prefix, recursive, token });
+  async listPage(prefix, { recursive = false, token, startAfter } = {}) {
+    this.#record({ op: "listPage", prefix, recursive, token, ...(startAfter === undefined ? {} : { startAfter }) });
     const entries = this.#listingEntries(prefix, recursive);
-    const start = token === undefined ? 0 : Number(token);
+    // start-after (a first page's): the keys after it in byte order alone; a token is an index into the whole listing.
+    const past = (entry) => Buffer.compare(Buffer.from(entry.key ?? entry.prefix), Buffer.from(startAfter)) > 0;
+    const start = token !== undefined ? Number(token) : startAfter === undefined || this.ignoresStartAfter ? 0 : (() => {
+      const at = entries.findIndex(past);
+      return at === -1 ? entries.length : at;
+    })();
     const page = entries.slice(start, start + this.pageSize);
     const next = start + this.pageSize < entries.length ? String(start + this.pageSize) : undefined;
     return {
       objects: page.filter((e) => e.key !== undefined).map(({ key }) => {
         const size = this.files.get(key)?.length ?? this.links.get(key)?.length ?? 0;
-        return { key, size, ...(this.files.times.has(key) ? { mtimeMs: this.files.times.get(key) } : {}) };
+        // A file's etag is its MD5, as S3 gives an object put in one request.
+        const bytes = this.files.get(key);
+        const etag = bytes === undefined ? {} : { etag: createHash("md5").update(bytes).digest("hex") };
+        return { key, size, ...(this.files.times.has(key) ? { mtimeMs: this.files.times.get(key) } : {}), ...etag };
       }),
       commonPrefixes: page.filter((e) => e.prefix !== undefined).map((e) => e.prefix),
       ...(next === undefined ? {} : { next }),
@@ -448,13 +463,15 @@ export class FakeArchilDisk {
 
   async grep(request) {
     this.#record({ op: "grep", ...request });
-    const { directory, pattern, recursive, maxResults, maxDurationSeconds, globs } = request;
+    const { directory, within, pattern, recursive, maxResults, maxDurationSeconds, globs } = request;
     try {
       new RegExp(pattern);
     } catch (error) {
-      throw new FakeDiskError(400, "ValidationError", `bad pattern: ${error.message}`);
+      throw new seam.GrepPatternRefused(`bad pattern: ${error.message}`);
     }
-    const base = directory === "" ? "" : `${directory}/`;
+    // The folder searched: `within` the folder mounted, as the real seam's ripgrep searches ./<within>.
+    const searched = within === undefined || within === "" ? directory : `${directory}/${within}`;
+    const base = searched === "" ? "" : `${searched}/`;
     const files = [...this.files.entries()]
       .filter(([key]) => key.startsWith(base) && (recursive || !key.slice(base.length).includes("/")))
       .filter(([key]) => !globs?.length || globs.some((glob) => globMatches(glob, key.slice(base.length))))
@@ -516,7 +533,7 @@ export class FakeArchilDisk {
   }
 
   async exec(request) {
-    this.#record({ op: "exec", mounts: { ...request.mounts }, checkoutPaths: request.checkoutPaths, queueMs: request.queueMs, image: request.image, network: request.network, command: request.command });
+    this.#record({ op: "exec", mounts: { ...request.mounts }, checkoutPaths: request.checkoutPaths, queueMs: request.queueMs, ...(request.queues === undefined ? {} : { queues: { ...request.queues } }), image: request.image, network: request.network, command: request.command });
     if (this.noExec) throw new FakeDiskError(400, "BadRequest", "Exec is not enabled");
     if (request.network !== undefined && this.refuseNetwork !== undefined) {
       const { status, code, message, answered } = this.refuseNetwork;
@@ -525,9 +542,11 @@ export class FakeArchilDisk {
     }
     const mounts = Object.entries(request.mounts ?? {});
     if (mounts.length === 0) throw new FakeDiskError(400, "ValidationError", "an exec mounts at least one folder");
-    for (const [, sub] of mounts) {
+    for (const [name, sub] of mounts) {
       if (typeof sub !== "string" || sub === "") throw new FakeDiskError(400, "ValidationError", "this fake mounts a subdirectory only");
       if (!this.dirs.has(sub)) throw new FakeDiskError(400, "ValidationError", `mount of ${sub}: no such directory`);
+      const until = Date.now() + (this.queueMounts ? (request.queues?.[name] ?? request.queueMs ?? 0) : 0);
+      while (this.#isHeld(sub) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 50));
       if (this.#isHeld(sub)) throw new FakeDiskError(400, "ValidationError", `mount of ${sub}: delegation queue expired`);
     }
     for (const [, sub] of mounts) this.#held.add(sub);

@@ -16,10 +16,21 @@ import type { FailureCause } from "./failure-cause.js";
  *  one of a live pane (store-view.ts): working while busy, between turns once idle. */
 export const PANE_TURN = "agentrun.pane.turn";
 
+/** The workspace disk's instruction layers an open-egress pane started with (pane-loop.ts): `{workspace?, agent?}` as
+ *  its first claim read them (workspace/pane-folder.ts instructionLayers). Every later claim of that pane (a wake, a move)
+ *  is told these, never the disk's files again, so nothing written there after its start reaches it. */
+export const PANE_LAYERS = "agentrun.pane.layers";
+
+/** A claim of an open-egress pane whose start could not read a workspace disk instruction layer, or not in time, or
+ *  could not read a key granted to its agent to cut from them (pane-loop.ts): `{unread, keys?}`, the folders and the keys
+ *  it missed. The pane keeps no layers and starts no CLI on that claim; its count bounds the claims handed back so
+ *  (LAYER_READ_RETRIES). */
+export const PANE_LAYERS_UNREAD = "agentrun.pane.layers_unread";
+
 /** The session (sessions.ts journalSessions) a workflow run's call nodes log their effects on (KINDS.nodeEffect). */
 export const NODE_LOG_SESSION = "node-log";
 
-/** The phase row before a message a CLI run sends again (adapter-loop.ts CliRecord.sending): its runner was lost after
+/** The phase row before a message a CLI run sends again (runner/loop/cli-record.ts CliRecord.sending): its runner was lost after
  *  sending it, before the message was recorded, so the model may read it twice, and the turn it starts is paid like any
  *  other. */
 export const MESSAGE_SENT_AGAIN = "Your message was sent again after the runner restarted: it may have reached the model before, and this turn is paid again.";
@@ -212,6 +223,20 @@ export function ceilingNowOf(launchCeilingUsd: number | undefined, entries: read
   return figure(ceiling) ? ceiling : undefined;
 }
 
+/** A pane's runner and its run view restore the same funded cap. Only a launch can opt into a ceiling, and no
+ *  later entry can lift it, including a cap-only entry left by an older runner. */
+export function paneBudgetNowOf(launch: { readonly maxCostUsd?: number; readonly ceilingUsd?: number }, entries: readonly { readonly kind: string; readonly data?: unknown }[]) {
+  const capUsd = capNowOf(launch.maxCostUsd, entries);
+  let ceilingUsd = launch.ceilingUsd;
+  if (ceilingUsd === undefined) return { capUsd, ceilingUsd };
+  for (const entry of entries) {
+    if (!raisedEntry(entry)) continue;
+    const ceiling = (entry.data as RaiseData).ceilingUsd;
+    if (figure(ceiling)) ceilingUsd = Math.min(ceilingUsd, ceiling);
+  }
+  return { capUsd: capUsd === undefined ? undefined : Math.min(capUsd, ceilingUsd), ceilingUsd };
+}
+
 /** What the run's own model key holds from its journal: the newest raise whose host grew it (RaiseData.keyUsd), else none
  *  (its launch's figure holds). */
 export function keyNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): number | undefined {
@@ -240,7 +265,7 @@ export function capNowOf(launchCapUsd: number | undefined, entries: readonly { r
  *  still running, the least the refused request needs, the least cap that sends it and the raise offered, in the run's
  *  money units (dollars). */
 export interface BudgetData {
-  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number } };
+  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
   /** The cap's words, as the run row's summary says them. */
   readonly words: string;
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic
@@ -328,6 +353,11 @@ export interface TurnRecordData {
   /** "length" when its adapter's turn_end said the model's output limit cut the turn: kept here as well as on the turn's
    *  last model message, since a turn cut before it said anything has none. Absent otherwise. */
   readonly cut?: "length";
+  /** With `cut`: what the cut answer used, when its adapter's turn_end said, and the run's cap when the cap's output limit
+   *  made the cut (turn_end's capCut), kept here since a turn cut before it said anything has no model message to carry
+   *  them. Absent otherwise. */
+  readonly outputTokens?: number;
+  readonly capCut?: { readonly capUsd: number; readonly raiseToUsd: number };
 }
 
 export interface MessageData {
@@ -487,6 +517,10 @@ export function withdrawnAnswers(entries: readonly { readonly kind: string; read
 }
 
 export interface EndData {
+  /** Show the cancellation on the timeline if this end's committed outcome is cancelled, including a later
+   *  cancel of a stopped turn. Older ends keep their original timeline. */
+  readonly cancelPhase?: true;
+  readonly mediaFailure?: import("./media-failure.js").MediaFailure;
   /** Immutable moved-project candidate or explicit uncertainty, committed atomically with this run end. */
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
   readonly state: FinalRunState;

@@ -5,7 +5,8 @@
 // which are skipped — is the store's trigger side (store.triggers), not this policy; this says only which runs a
 // trigger may touch and what each refusal answers with.
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
-import { message, type MessageMode, modeNotExpected, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
+import { RUN_EGRESS_OPEN } from "./run-egress.js";
+import { heldEgressOf, message, type MessageMode, modeNotExpected, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
 import { type FiringHooked, type LaunchSealed, RunFinal, type Store } from "./store/index.js";
@@ -207,8 +208,13 @@ export type TriggerTargets = {
   runOf(key: string): Promise<{ run_id: string } | null>;
 };
 
+/** Why a trigger's firing messages no run whose computer has open egress (RunCreate `egress`). */
+const OPEN_RUN_TRIGGER = "This run's computer has open egress, which takes its messages from this server's token alone; a trigger's firing is not one. Message it from the host, or target a run held to this server's list.";
+
 /** The trigger target policy over `store`, with its reads and the run-start leaves injected. */
 export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps): TriggerTargets {
+  /** Whether run `runId`'s launch recorded open egress (heldEgressOf: a launch that cannot be read is a retryable 503). */
+  const openRunOf = async (runId: string): Promise<boolean> => (await heldEgressOf(store.runs, runId, `Run ${runId}'s launch could not be read just now, so whether its computer has open egress is unknown: send it again.`)) === RUN_EGRESS_OPEN;
   /** Under the run-keys setting, the 409 for a trigger whose firings could never bring the keys its runs owe (firingsOwe):
    *  at its create or move, and again at each message_run firing, since one made before the setting was on, or while this
    *  server held the key, would open a turn with none. */
@@ -290,6 +296,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         if (!run) return [{ field: "target.run_id", reason: "not_found", message: `no run ${target.run_id}` }];
         if (run.kind === "workflow") return [{ field: "target.run_id", reason: "not_allowed", message: "A workflow run takes no messages here." }];
         if (run.harness !== undefined && deps.planRecipe?.(run.harness)) return [{ field: "target.run_id", reason: "not_allowed", message: RECIPE_MESSAGE_PERSON_ONLY }];
+        // A run whose computer has open egress takes its messages from a server token alone: with no launch hook a firing
+        // is delivered as the trigger's own, which is none.
+        if (!deps.hooked && (await openRunOf(target.run_id))) return [{ field: "target.run_id", reason: "not_allowed", message: OPEN_RUN_TRIGGER }];
         return run.maxCostUsd === undefined ? [{ field: "target.run_id", reason: "not_allowed", message: NO_CAP }] : [];
       }
       const entry = await deps.getAgent(target.agent_id);
@@ -362,13 +371,16 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // Never a turn on a plan-billed recipe (its owner's own sign-in, a person's alone): checked again at each firing, as
       // the server may since have been started with that recipe; skipped in words, never queued.
       if (run.harness !== undefined && deps.planRecipe?.(run.harness)) return { skipped: RECIPE_MESSAGE_PERSON_ONLY };
+      // Checked again at each firing the host did not deliver (`handed`, a server token's): a trigger made before the run
+      // was known open, or moved onto it, never messages it.
+      if (!options?.handed && (await openRunOf(target.run_id))) return { skipped: OPEN_RUN_TRIGGER };
       // Never an uncapped turn, nor an answer to a person's question, an approval or a budget pause: a run that waits on its
       // person is told nothing by a trigger (skipped, never queued behind the person). A conversation's event is the
       // exception for a question alone: the conversation is the run's person, so its event answers the question.
       if (run.maxCostUsd === undefined) throw new ApiError("not_continuable", NO_CAP);
       const conversation = options?.conversation;
       if (run.waitsOnPerson && !(conversation !== undefined && run.awaitingAnswer && run.waitingApprovalId === undefined && !run.paused)) return { skipped: WAITS_ON_A_PERSON };
-      // A host's delivery (`handed`) brings its own keys: they are checked in its seal (server.ts messageSeal), against
+      // A host's delivery (`handed`) brings its own keys: they are checked in its seal (routes/run-launch-secrets.ts messageSeal), against
       // what it hands and what the run holds, in the message's own write. Only a delivery made here, which brings none,
       // is refused for the keys the run owes.
       const owes = options?.handed ? undefined : await targetRefusal(target);

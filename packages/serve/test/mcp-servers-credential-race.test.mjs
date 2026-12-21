@@ -54,7 +54,7 @@ const neverNew = (seen) => assert.ok(!seen.includes(`Bearer ${NEW_TOKEN}`), `the
 
 test("a pin listing sends the credential of the row it read: a save at another address meanwhile never sends its credential to the old one", async (t) => {
   const { registry, seen } = await raced(t);
-  await registry.pinListing("srv").catch(() => {});
+  await registry.pinListing("srv", []).catch(() => {});
   assert.ok(seen.length > 0, "the old address was listed");
   neverNew(seen);
 });

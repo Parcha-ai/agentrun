@@ -19,10 +19,10 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
 const { claudeBinOf } = await import("../dist/runner/claude-attach.js");
-const { startAgyAttach, agyCapWords, agyCapCutWords, agyJailed, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_PANE_BASE_INPUT_TOKENS, AGY_SETTINGS_DIR, AGY_TITLE } = await import("../dist/runner/agy-attach.js");
+const { startAgyAttach, agyCapWords, agyCapCutWords, agyJailed, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_LISTENS, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_PANE_BASE_INPUT_TOKENS, AGY_SETTINGS_DIR, AGY_TITLE } = await import("../dist/runner/agy-attach.js");
 const { agyDriver, agyCwd, AGY_STATE_PATHS, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
 const { runTops } = await import("../dist/runner/run-child-host.js");
-const { AGY_CLI, paneIssues, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
+const { AGY_CLI } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { fakeMaker } = await import("../dist/onepassword/fake.js");
@@ -34,8 +34,9 @@ const { onePasswordFixture } = await import("./fixtures/onepassword.mjs");
 const SANDBOX_TOOL = `mcp_${SANDBOX_MCP}_`;
 
 const MODEL = "gemini-4-neon";
-const required = process.env.AGENTRUN_AGY_REQUIRE_BINARY === "1";
+const requireTier = process.env.AGENTRUN_AGY_REQUIRE_TIER === "1";
 const binary = process.env.AGENTRUN_AGY_BINARY;
+const JAIL = process.env.AGENTRUN_PANE_JAIL;
 const pinned = pinnedRelease(AGY_PIN)?.binarySha256;
 const problem = (() => {
   if (!binary) return "AGENTRUN_AGY_BINARY names no pinned agy on this machine";
@@ -47,7 +48,8 @@ const problem = (() => {
     return error.message;
   }
 })();
-const skip = problem && !required ? problem : false;
+if (problem && (requireTier || process.env.AGENTRUN_AGY_REQUIRE_BINARY === "1")) throw new Error(problem);
+const skip = problem ?? false;
 
 /** The proxy's peer check enforced for test `t`, where it can be (Linux's /proc): whether it is. */
 function enforcePeers(t) {
@@ -80,11 +82,8 @@ function runTestPtyPane(t, run, options) {
   return run({ ...options, ended: over.promise });
 }
 
-test("an agy pane: its CLI's words, its driver, its agent file and its flags", () => {
+test("an agy pane: its driver, its agent file and its flags", () => {
   assert.equal(AGY_CLI, "agy");
-  assert.deepEqual(paneIssues({ pane: "agy" }, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" }), []);
-  assert.match(paneMessageRefusal("agy"), /agentrun agy --run/);
-  assert.match(paneCliRefusal("agy", "run-1", "pi"), /live pane is a agy session|live pane is an? agy session/);
   assert.equal(paneDriverOf("agy"), agyDriver);
   assert.equal(agyDriver.sessions, undefined, "no files it only appends to");
   assert.ok(AGY_STATE_PATHS.includes(".gemini/antigravity-cli/conversations"));
@@ -192,6 +191,7 @@ test("the pinned agy's bash asks for 1Password keys as its model wrote the comma
   const handed = [];
   const lines = [];
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-keys",
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
     home: join(base, "agy-home"),
@@ -274,10 +274,11 @@ test("-c finds the run's last conversation when the run wakes on a runner whose 
 });
 
 const STAND_IN_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
-test("a fresh claim's agy pane passes the jail's probe where a jail holds: every path the jail is given is there at the probe, the sandbox shell's folder too, and agy then runs without it", { skip }, async (t) => {
+test("a fresh claim's agy pane passes the jail's probe where a jail holds: every path the jail is given is there at the probe, the sandbox shell's folder too, and agy keeps its tier and both listeners", { skip: process.platform !== "linux" }, async (t) => {
   const base = scratch(t, "agy-pane-fresh");
   const dir = join(base, "private");
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-fresh",
     makeBox: async () => {
       throw new Error("no sandbox in this test");
@@ -288,19 +289,21 @@ test("a fresh claim's agy pane passes the jail's probe where a jail holds: every
     route: { provider: { origin: "http://127.0.0.1:9", credential: () => "provider-key", auth: "bearer" }, model: MODEL },
     hooks: { beforeRequest: async () => ({}), afterRequest: async () => undefined },
     hand: { put: async () => true, drop: async () => undefined },
-    binary,
+    // The probe only runs --version, so exercise startup even without the optional binary.
+    binary: process.execPath,
     path: process.env.PATH,
     // The stand-in refuses a --read or --write path that is missing, as the real jail does.
     jail: STAND_IN_JAIL,
     log: () => undefined,
   });
   t.after(() => session.stop());
-  // The probe held (a failed one would have thrown): the stand-in said tier B, and agy runs without the jail, saying so.
-  assert.equal(session.isolation.tier, "none");
-  assert.match(session.isolation.why ?? "", /the jail here would give tier B/, JSON.stringify(session.isolation));
-  // Its network stays open, in its own words: the network-only jail takes no listening socket either, so it is never
-  // probed for one.
-  assert.deepEqual(session.isolation.network, { held: false, why: "it listens, and the network-only jail takes no listening socket either" });
+  assert.deepEqual(session.isolation, { tier: "B" });
+  const probe = JSON.parse(readFileSync(join(dir, "jail-args.json"), "utf8"));
+  assert.equal(probe.networkOnly, false);
+  assert.ok(probe.read.includes(claudeBinOf(dir)));
+  assert.deepEqual(probe.read.filter((path) => path === "/etc" || path.startsWith("/etc/")), ["/etc/hosts"]);
+  assert.equal(probe.listens, AGY_LISTENS, "the probe asked for agy's listeners");
+  assert.ok(existsSync(join(claudeBinOf(dir), "pane-sh.mjs")));
   assert.ok(existsSync(join(claudeBinOf(dir), "pane-sh")), "the sandbox shell is in place before any terminal starts");
 });
 
@@ -320,6 +323,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   // pinned agy makes, its title's and its tool rater's among them, is still answered.
   const enforced = enforcePeers(t);
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
     home,
@@ -330,10 +334,20 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
     hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
     binary,
     path: process.env.PATH,
+    // The real jail where AGENTRUN_PANE_JAIL names one (set by hand: CI's pane-jail job runs the Codex rows alone); else
+    // the image's, missing here: none, its network open.
+    ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
   let stopped = false;
   t.after(() => (stopped ? undefined : session.stop()));
+  if (requireTier) assert.notEqual(session.isolation.tier, "none", JSON.stringify(session.isolation));
+  if (JAIL && session.isolation.tier !== "none") {
+    assert.ok(lines.includes(`agy-attach: pane_isolation: ${session.isolation.tier}`), lines.join("\n"));
+    t.diagnostic(`agy under tier ${session.isolation.tier}`);
+  } else if (JAIL && session.isolation.network?.held) {
+    assert.ok(lines.some((line) => /^agy-attach: pane_isolation: none \(.*; network: TCP to its own ports on loopback alone\)$/.test(line)), lines.join("\n"));
+  } else if (JAIL) t.diagnostic(`agy's network is open here: ${JSON.stringify(session.isolation)}`);
   assert.equal(handed.length, 1);
   assert.equal(handed[0].cli, "agy");
   assert.equal(session.host.terminals().length, 0, "no CLI runs until a person attaches");
@@ -356,6 +370,12 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   // agy's prompt: its input box, ready once the agent and its MCP servers are loaded.
   await until(() => session.host.terminals().length === 1 && term.written.length > 200, "agy's first screen", 60_000).catch((error) => { throw fail(error); });
   await new Promise((resolve) => setTimeout(resolve, 3000));
+  // Exercise the interactive shell as well as the model's MCP tools.
+  for (const ch of "!echo BANG-$(pwd)") term.type(ch);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  term.type("\r");
+  await until(() => term.written.includes(`BANG-${root}`), "the sandbox shell answer", 30_000).catch((error) => { throw fail(error); });
+  await new Promise((resolve) => setTimeout(resolve, 500));
   for (const ch of "RUN-IT please") term.type(ch);
   await new Promise((resolve) => setTimeout(resolve, 300));
   term.type("\r");
@@ -389,13 +409,17 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   // says so in numbers, never under what it billed.
   const boundLines = lines.filter((line) => line.includes("model proxy (agy-gemini): input bound"));
   assert.ok(boundLines.length >= turns.length, lines.join("\n"));
-  for (const line of boundLines) assert.match(line, /^agy-attach run run-agy-pane model: model proxy \(agy-gemini\): input bound \{"request":\d+,"bound":\d+,"by":"(bytes|earlier)","billed":\d+(,"thoughtBytes":\d+,"signatureBytes":\d+)?\}$/);
+  for (const line of boundLines) assert.match(line, /^agy-attach run run-agy-pane model: model proxy \(agy-gemini\): input bound \{"request":\d+,"bound":\d+,"by":"(bytes|earlier)","billed":\d+(,"thoughtBytes":\d+,"signatureBytes":\d+)?,"session":"run-agy-pane"\}$/);
   const bounds = boundLines.map((line) => JSON.parse(line.slice(line.indexOf("{"))));
   t.diagnostic(`input bounds: ${JSON.stringify(bounds)}`);
   assert.ok(bounds.filter((b) => b.by === "earlier").length >= 2, `the turn's later steps by the last bill: ${JSON.stringify(bounds)}`);
   for (const b of bounds) assert.ok(b.bound >= b.billed, `request ${b.request}: bound ${b.bound} under billed ${b.billed}`);
   assert.equal(session.host.terminals().length, 1);
-  const argsOf = (pid) => readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
+  // agy's own command line: the terminal's process, or under the jail, what the jail runs after its `--`.
+  const argsOf = (pid) => {
+    const args = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
+    return args[1] === "pane" ? args.slice(args.indexOf("--") + 1) : args;
+  };
   const first = session.host.terminals()[0];
   assert.deepEqual(argsOf(first.pid).slice(1, 5), ["--agent", "pane", "--model", `${MODEL}-high`]);
   assert.ok(!argsOf(first.pid).includes("--conversation"), "a new conversation: none yet to go on with");
@@ -426,6 +450,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   rmSync(cwd, { recursive: true, force: true });
   const reHanded = [];
   const woken = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-pane",
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
     home: restored,
@@ -436,9 +461,13 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
     hand: { put: async (handover) => (reHanded.push(handover), true), drop: async () => undefined },
     binary,
     path: process.env.PATH,
+    // The same jail as the claim before it: on the fresh runner, agy is held as it was.
+    ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
   t.after(() => woken.stop());
+  assert.equal(woken.isolation.tier, session.isolation.tier, "the same tier on the next claim");
+  assert.deepEqual(woken.isolation.network, session.isolation.network, "the same network mode on the next claim");
   const back = person();
   const wake = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${reHanded[0].port}`, token: reHanded[0].token, terminal: back, WebSocketImpl: WebSocket, pingMs: 200 });
   await shownClean(back, "the conversation shown after the redeploy");
@@ -466,8 +495,7 @@ test("an agy pane's side models: its title model (its tool rater's first look) a
   for (const side of [AGY_SIDE_MODEL, AGY_RATER_MODEL]) assert.ok(routes.includes(`/v1beta/models/${side}:streamGenerateContent -> /v1beta/models/${MODEL}:streamGenerateContent`), side);
 });
 
-// REQUIRED for every pane kind: the leak test. agy runs on the runner as the server's user (the pane's jail can't hold it:
-// its language server listens on loopback), so what it reads of the runner on a person's behalf must be nothing. A
+// Exercise a host with no jail, where the CLI runs as the server's user. A
 // marker file only the runner has (named by an @ path, read by a `!` line, and in context files above agy's working
 // folder) and a marker in the runner's environment never reach a model request, and the CLI's environment is its
 // setup's names alone.
@@ -492,7 +520,9 @@ test("an agy pane leaks nothing of the runner: a runner-only file and a runner e
   const handed = [];
   const lines = [];
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-leak",
+    jail: join(base, "missing-jail"),
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
     home,
     cwd,
@@ -505,7 +535,7 @@ test("an agy pane leaks nothing of the runner: a runner-only file and a runner e
     log: (line) => lines.push(line),
   });
   t.after(() => session.stop());
-  assert.equal(session.isolation.tier, "none", "agy runs without the jail, wherever it would hold");
+  assert.equal(session.isolation.tier, "none", "the fixture has no jail");
   assert.ok(lines.some((line) => /pane_isolation: none \(/.test(line)), lines.join("\n"));
 
   let input;
@@ -526,8 +556,7 @@ test("an agy pane leaks nothing of the runner: a runner-only file and a runner e
   const names = environ.map((entry) => entry.slice(0, entry.indexOf("=")));
   assert.ok(!environ.some((entry) => entry.includes(ENV_MARK)) && !names.includes("AGENTRUN_RUNNER_ONLY_MARK"), "no runner variable in the CLI's environment");
   assert.deepEqual(names.filter((name) => !/^(PATH|HOME|LANG|SHELL|TMPDIR|TERM|COLORTERM|PWD|GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL|AGY_CLI_DISABLE_AUTO_UPDATE|HTTPS?_PROXY|NO_PROXY|AGENTRUN_PANE_[A-Z_]+)$/.test(name)), [], `only the setup's names: ${names.join(" ")}`);
-  // Its $SHELL program sits beside the private folder, beneath none it may write, and on the jail's read list: it would
-  // still run the day agy runs jailed.
+  // Its $SHELL program sits beside the private folder on the jail's read list.
   const shell = environ.find((entry) => entry.startsWith("SHELL=")).slice("SHELL=".length);
   const bin = claudeBinOf(join(base, "private"));
   assert.equal(shell, join(bin, "pane-sh"));
@@ -602,6 +631,7 @@ test("the pinned agy on OpenRouter's route: its turn and its tool call through t
   const handed = [];
   const lines = [];
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-route",
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
     home: join(base2, "agy-home"),
@@ -722,6 +752,7 @@ test("the pinned agy shows a prompt the run's cap refuses in plain words, never 
   let capped = true;
   const refused = () => Object.assign(new Error(CAP_WORDS), { code: "spend_cap_reached", figures: { spentUsd: 0.44, heldUsd: 0, needsUsd: 0.63, leastCapUsd: 1.07 } });
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-cap",
     makeBox: async () => ({ client: realProcesses(fakeComputer(root), root).client, release: async () => undefined }),
     home: join(base, "agy-home"),
@@ -804,6 +835,7 @@ for (const [what, cutParts, before] of [
   const lines = [];
   let made = 0;
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-cap",
     makeBox: async () => ((made += 1), { client: realProcesses(fakeComputer(root), root).client, release: async () => undefined }),
     home: join(base, "agy-home"),
@@ -875,6 +907,7 @@ test("the pinned agy's title request, sent with the first prompt beside its turn
   const lines = [];
   const asked = [];
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-title",
     makeBox: async () => { throw new Error("no command runs here"); },
     home: join(base, "agy-home"),

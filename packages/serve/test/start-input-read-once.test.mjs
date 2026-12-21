@@ -63,12 +63,14 @@ test("a run's view counts each of its person's texts once: what is held of them 
   assert.equal(await personClean(store, "run-1", input, servedSince(store)), false);
   assert.equal(secretlintCalls.count, counted + 1, "the question and the input whole are counted once: no second scrub");
   counted = secretlintCalls.count;
+  assert.equal(await personClean(store, "run-1", input, servedSince(store)), false);
+  assert.equal(secretlintCalls.count, counted, "read again: the run's verdict is kept, nothing counted");
   const changed = { content: `${input.content}!` };
-  assert.equal(await personClean(store, "run-1", changed, servedSince(store)), false);
+  assert.equal(await personClean(store, "run-2", changed, servedSince(store)), false);
   assert.equal(secretlintCalls.count, counted + 1, "a question changed by one character is counted again, never read as the one before");
   assert.equal(forgetPersonText(store, "run-1"), true);
   counted = secretlintCalls.count;
-  assert.equal(await personClean(store, "run-2", input, servedSince(store)), false);
+  assert.equal(await personClean(store, "run-3", input, servedSince(store)), false);
   assert.equal(secretlintCalls.count, counted + 2, "a forget keeps no count: the name and the question are counted again");
 });
 
@@ -86,7 +88,7 @@ test("a held value in the question and in a workflow's title is served cut the s
   const server = await serve(t, { runner: false });
   assert.equal((await server.api("POST", "/agents", agent("plain"))).status, 201);
   assert.equal((await server.api("POST", "/agents", flowAgent("flow"))).status, 201);
-  // The 202 gives its caller back the input it sent (server.ts inputAsSent); the read serves none of an input a cut
+  // The 202 gives its caller back the input it sent (routes/run-create.ts inputAsSent); the read serves none of an input a cut
   // would change.
   const plainInput = { content: `Use ${KEY} for the call.` };
   assert.deepEqual(await servedOf(server, () => server.api("POST", "/agents/plain/runs", { input: plainInput })), {

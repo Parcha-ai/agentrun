@@ -23,7 +23,7 @@ import type { FutureResolution, MontySession, Snapshot } from "@pydantic/monty";
 
 import { CODEMODE } from "../meta-tool-names.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
-import { CODEMODE_CPU_SECONDS, CODEMODE_MEMORY_BYTES, CODEMODE_MS, coldWords, endedWith, ownDiskLine, readyWithin, RUN_BINDING, type ScriptAnswer, type ScriptBinding, scriptStart, scriptValue, shownOf, timeLeft, withOwnDisk } from "./meta-tools.js";
+import { CODEMODE_CPU_SECONDS, CODEMODE_MEMORY_BYTES, CODEMODE_MS, coldWords, endedWith, ownDiskLine, readyWithin, RUN_BINDING, type ScriptAnswer, type ScriptBinding, type ScriptErrorSink, scriptStart, scriptValue, shownOf, timeLeft, withOwnDisk } from "./meta-tools.js";
 import { EngineMissing, type Line, missetWords, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
 import { argumentsOf, imagesIn, plain, pythonName } from "./script-values.js";
 
@@ -72,7 +72,7 @@ const MISSING = `Python is opt-in, and this install lacks ${MONTY_PACKAGE} or it
 
 /** A Python script's output as both paths keep it: print()'s text and image()'s images in order, print() capped at
  *  HOST_RESULT_MAX_CHARS (past which `kill` ends the script), and the failure answers that show it. */
-function pythonOutput(ms: number, kill: () => void) {
+function pythonOutput(ms: number, kill: () => void, jsonResult = false) {
   const output: CodemodeOutputItem[] = [];
   const told: { name: string; result: NestedResult }[] = [];
   // The files it wrote on a computer the run's folder is not mounted in, told once it ends (ownDiskLine).
@@ -109,7 +109,7 @@ function pythonOutput(ms: number, kill: () => void) {
     const shown = shownOf(output, value);
     // The files it wrote on a computer's own disk, then what it showed.
     const text = withOwnDisk(shown.text, ownDisk);
-    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(value !== undefined ? { structured: withoutImageData(value) as JsonValue } : {}) };
+    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(value !== undefined ? { structured: (jsonResult ? value : withoutImageData(value)) as JsonValue } : {}) };
   };
   return { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish };
 }
@@ -118,11 +118,11 @@ function pythonOutput(ms: number, kill: () => void) {
  *  `ms` (CODEMODE_MS; a test's shorter one). `computer`: the run's desktop or phone as a script gets it bound, whose
  *  `apart` makes a script that ends tell each file it wrote there (ownDiskLine), as a JavaScript script does. `binding`:
  *  the module the tools are imported as (RUN_BINDING's `tools`). */
-export async function runPython(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { ms = CODEMODE_MS, until, computer, binding = RUN_BINDING }: { readonly ms?: number; readonly until?: number; readonly computer?: ScriptComputer; readonly binding?: ScriptBinding } = {}): Promise<ScriptAnswer> {
+export async function runPython(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { ms = CODEMODE_MS, until, computer, binding = RUN_BINDING, onScriptError }: { readonly ms?: number; readonly until?: number; readonly computer?: ScriptComputer; readonly binding?: ScriptBinding; readonly onScriptError?: ScriptErrorSink } = {}): Promise<ScriptAnswer> {
   // AGENTRUN_SCRIPT_JAIL=required: Monty's WebAssembly build runs in a jailed child (script-jail.ts), or nothing runs.
   const jail = scriptJailOf();
   if (jail.mode === "misset") return { text: missetWords(CODEMODE, jail.value), isError: true };
-  if (jail.mode === "required") return runPythonJailed(script, tools, nested, signal, jail.binary, ms, until, computer, binding.name);
+  if (jail.mode === "required") return runPythonJailed(script, tools, nested, signal, jail.binary, ms, until, computer, binding.name, binding.jsonResult, onScriptError);
   const module = binding.name;
   let lib: Monty;
   try {
@@ -146,7 +146,7 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
   const stop = AbortSignal.any([signal, deadline]);
   let session: MontySession | undefined;
   let kill = () => {};
-  const { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish } = pythonOutput(ms, () => kill());
+  const { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish } = pythonOutput(ms, () => kill(), binding.jsonResult);
   try {
     const { start, rerun, kept: offered } = await scriptStart(tools, nested);
     const byName = new Map(offered.map((tool) => [pythonName(tool.jsName), tool]));
@@ -243,6 +243,8 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
     if (state.overPrinted) return overPrint();
     const why = failureOf(lib, error);
     if (why === undefined) throw error;
+    // A Monty error is the script's own: its syntax, its exception, its types.
+    onScriptError?.({ message: why });
     return failed(why);
   } finally {
     stop.removeEventListener("abort", kill);
@@ -268,7 +270,7 @@ function imagesOf(value: unknown): { data: string; mimeType: string }[] | undefi
 /** runPython's script, run in a jailed child (script-host.js python, Monty's WebAssembly build) by the same rules: the
  *  child runs the interpreter and says each print, image and call; every decision stays here (which tool a call
  *  names, the gate, the journal, the call bound, the print bound, the deadline and the kill). */
-async function runPythonJailed(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, binary: string, ms: number, until: number | undefined, computer: ScriptComputer | undefined, module: string): Promise<ScriptAnswer> {
+async function runPythonJailed(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, binary: string, ms: number, until: number | undefined, computer: ScriptComputer | undefined, module: string, jsonResult = false, onScriptError?: ScriptErrorSink): Promise<ScriptAnswer> {
   let child: ScriptChild;
   try {
     child = await scriptChild(binary, "python", CODEMODE_CPU_SECONDS, signal, readyWithin(ms, until));
@@ -276,7 +278,7 @@ async function runPythonJailed(script: string, tools: readonly HostTool[], neste
     if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
     if (error instanceof EngineMissing) return { text: optInWords(MISSING), isError: true };
     if (timeLeft(ms, until) === 0) return { text: coldWords(ms), isError: true };
-    return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true };
+    return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true, jailUnavailable: true };
   }
   // The script's own time: what its child's start left of it (ScriptOptions' until).
   const budget = timeLeft(ms, until);
@@ -287,7 +289,7 @@ async function runPythonJailed(script: string, tools: readonly HostTool[], neste
   const deadline = AbortSignal.timeout(budget);
   const stop = AbortSignal.any([signal, deadline]);
   const kill = () => child.kill("its script was stopped");
-  const { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish } = pythonOutput(ms, kill);
+  const { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish } = pythonOutput(ms, kill, jsonResult);
   // The child's lines, one at a time in the order it sent them; its end once it is gone.
   const lines: Line[] = [];
   let gone: string | undefined;
@@ -373,7 +375,10 @@ async function runPythonJailed(script: string, tools: readonly HostTool[], neste
         if (deadline.aborted) return pastDeadline();
         if (state.overPrinted) return overPrint();
         if (line.ok === true) return finish(line.hasValue === true ? line.value : undefined);
-        if (typeof line.python === "string") return failed(line.python);
+        if (typeof line.python === "string") {
+          onScriptError?.({ message: line.python });
+          return failed(line.python);
+        }
         throw new Error(`the script's sandbox failed: ${typeof line.message === "string" ? line.message.slice(0, 2000) : "with no words"}`);
       }
       child.kill(PY_PROTOCOL("a line of no kind it has"));

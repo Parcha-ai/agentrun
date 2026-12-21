@@ -1,11 +1,13 @@
-import { type EditResult, placeholderNode, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { format, kindLabel, useLabels } from "../labels";
+import { type EditResult, placeholderNode, setField, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import { type CSSProperties, type KeyboardEvent, useEffect, useMemo, useRef } from "react";
 import { Button } from "../ui/button";
 import { tryEdit } from "../lib/canvas";
 import { cn } from "../lib/cn";
 import { asksOutQuestions, EMPTY_SCHEMA, giveOutSchema } from "../lib/nodeChoices";
 import { paletteOf } from "../lib/palette";
-import { addQuestion } from "../lib/questions";
+import { nodeAt } from "../lib/nodeFields";
+import { addQuestion, questionsOf } from "../lib/questions";
 
 export type Run = (doc: WorkflowDocument) => EditResult;
 
@@ -28,9 +30,14 @@ export const panelClass = "pointer-events-auto z-popover w-56 border border-bord
 export function withFirstQuestion(placed: EditResult): EditResult {
   const at = placed.added.find((path) => asksOutQuestions(placed.doc, path));
   if (at === undefined) return placed;
-  const given = giveOutSchema(placed.doc, at, addQuestion({ ...EMPTY_SCHEMA }));
+  const schema = addQuestion({ ...EMPTY_SCHEMA });
+  const given = giveOutSchema(placed.doc, at, schema);
+  const questions = questionsOf(schema);
+  // Only a palette insert creates a default rule. Loading or editing an existing sift never does.
+  const doc = nodeAt(given.doc, at)?.node === "sift" && questions?.length === 1 && questions[0]?.kind === "noul"
+    ? setField(given.doc, at, "keep", { path: questions[0].id, gte: 0.5 }).doc : given.doc;
   // The node is new: the schema written for it changes no node the document had before the insert.
-  return { ...placed, doc: given.doc, changed: [...new Set([...placed.changed, ...given.changed.filter((path) => !placed.added.includes(path))])] };
+  return { ...placed, doc, changed: [...new Set([...placed.changed, ...given.changed.filter((path) => !placed.added.includes(path))])] };
 }
 
 /** The node kinds to put at one place, in the vocabulary's groups: the ones the host's server runs (`kinds`), or all of
@@ -46,6 +53,7 @@ export function NodePalette({ doc, kinds, place, onPick, onClose, className, sty
   className?: string;
   style?: CSSProperties;
 }) {
+  const words = useLabels();
   const panel = useRef<HTMLDivElement>(null);
   const groups = useMemo(() => paletteOf(kinds).map((g) => ({
     ...g,
@@ -57,17 +65,17 @@ export function NodePalette({ doc, kinds, place, onPick, onClose, className, sty
   })), [doc, kinds, place]);
   useEffect(() => { panel.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus(); }, []);
   return (
-    <div ref={panel} role="dialog" aria-label="Node kinds" data-canvas-panel className={cn(panelClass, className)} style={style} onKeyDown={(e) => panelKeys(e, onClose)}>
+    <div ref={panel} role="dialog" aria-label={words.nodeKinds} data-canvas-panel className={cn(panelClass, className)} style={style} onKeyDown={(e) => panelKeys(e, onClose)}>
       {groups.map((g) => (
         <div key={g.group} className="py-1">
-          <p className="caps px-2 pb-1 text-micro text-muted-foreground">{g.group}</p>
+          <p className="caps px-2 pb-1 text-micro text-muted-foreground">{g.group === "Generative" ? words.generative : g.group === "Judgment" ? words.judgment : words.otherKinds}</p>
           {g.kinds.map(({ kind, run, refused }) => (
-            <Button key={kind} type="button" variant="ghost" size="xs" disabled={!!refused} title={refused ?? `Insert a ${kind} node`}
-              className="w-full justify-start" onClick={() => onPick(run)}>{kind}</Button>
+            <Button key={kind} type="button" variant="ghost" size="xs" disabled={!!refused} title={refused ?? format(words.insertKind, { kind: kindLabel(words, kind).toLowerCase() })}
+              className="w-full justify-start" onClick={() => onPick(run)}>{kindLabel(words, kind).toLowerCase()}</Button>
           ))}
         </div>
       ))}
-      {!groups.length && <p className="px-2 py-1.5 font-mono text-label text-muted-foreground">The server runs none of these kinds.</p>}
+      {!groups.length && <p className="px-2 py-1.5 font-mono text-label text-muted-foreground">{words.noKinds}</p>}
     </div>
   );
 }

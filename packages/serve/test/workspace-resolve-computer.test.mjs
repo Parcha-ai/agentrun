@@ -15,6 +15,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { mountsOf, readBackOf } from "@parcha/agentrun-computer";
 import { computerToolsFor } from "@parcha/agentrun-kernel/kernel";
 import { localWorkspace, resolveComputer, runShellOf, runTools } from "../dist/workspace/index.js";
+import { withPaired } from "../dist/workspace/attached-computers.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { GPU_ARCHIL_KINDS, KINDS, PROVIDERS } from "./workspace-kinds-fixture.mjs";
@@ -107,7 +108,7 @@ test("the module's own table takes archil mounts on Modal and E2B, not Daytona: 
 });
 
 test("a setting the registry does not give is refused in words that name the setting, the registry's own reasons in them", async () => {
-  assert.deepEqual(await resolve({ kind: "laptop", provider: "docker" }, 1), { refused: "This agent's computer: \"laptop\" is not a setting kind: none, sandbox, desktop, phone, browser. Set it in Settings → Computers." });
+  assert.deepEqual(await resolve({ kind: "laptop", provider: "docker" }, 1), { refused: "This agent's computer: \"laptop\" is not a setting kind: none, sandbox, desktop, phone, browser, embedded. Set it in Settings → Computers." });
   assert.deepEqual(await resolve({ kind: "desktop" }, 1), { refused: "A desktop computer needs a provider: pick one of Docker, Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd, Groundbox for this agent's computer in Settings → Computers." });
   assert.deepEqual(await resolve({ kind: "desktop", provider: "morph" }, 2), {
     refused: "Morph gives no desktop computer: kind desktop is a desktop machine, not a linux one; kind desktop needs groups screen, input.pointer, input.keys, which the provider does not declare. Pick one of Docker, Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd, Groundbox for this agent's computer in Settings → Computers.",
@@ -368,7 +369,7 @@ test("start: an unmounted desktop, a phone and a browser launch with no mount; t
   const root = scratch();
   for (const [setting, mode, tools] of [
     [{ kind: "desktop", provider: "e2b" }, 1, kindTools("desktop")],
-    [{ kind: "phone", provider: "phone-harness" }, 2, ["bash", ...kindTools("phone")]],
+    [{ kind: "phone", provider: "phone-harness" }, 2, ["grep", "bash", ...kindTools("phone")]],
   ]) {
     const side = claim(root);
     const started = await (await resolveComputer(setting, mode, KIND_REGISTRY, side)).start({ workspace: localWorkspace(root), check: { readBackOf } });
@@ -419,6 +420,9 @@ test("start: a Docker launch that fails where no daemon answers is refused in th
 test("runShellOf, read off the setting, is the shell runHands gives the run over the computer started, for every kind in both modes; a refused setting has none", async () => {
   // [setting, mode, where its shell is]: a computer that mounts the folder has it; with none, Mode 2 has Archil's exec
   // ("local", bash only) and Mode 1 none at all, the folder being one of this server's own.
+  const board = { kind: "embedded", provider: "cmp-abcdefghijklmnop" };
+  const hello = { protocol: "0.3", version: "0.3.0", os: "esp-idf", kind: board.kind, arch: "xtensa", groups: ["wasm"] };
+  const registry = withPaired(KIND_REGISTRY, [{ id: board.provider, name: "Board", hello }]);
   const table = [
     [{ kind: "none" }, 1, "none"],
     [{ kind: "none" }, 2, "local"],
@@ -432,6 +436,8 @@ test("runShellOf, read off the setting, is the shell runHands gives the run over
     [{ kind: "phone", provider: "phone-harness" }, 2, "local"],
     [{ kind: "browser", provider: "browserbase" }, 1, "none"],
     [{ kind: "browser", provider: "browserbase" }, 2, "local"],
+    [board, 1, "none"],
+    [board, 2, "local"],
     // exec false: the agent gets no shell and starts no program, whether or not its desktop mounts the folder.
     [{ kind: "desktop", provider: "docker", exec: false }, 1, "none"],
     [{ kind: "desktop", provider: "e2b", exec: false }, 2, "none"],
@@ -440,10 +446,17 @@ test("runShellOf, read off the setting, is the shell runHands gives the run over
   ];
   for (const [setting, mode, shell] of table) {
     const label = `${setting.kind} ${setting.provider ?? ""} in Mode ${mode}`;
-    assert.equal(runShellOf(setting, mode, KIND_REGISTRY), shell, `runShellOf: ${label}`);
+    assert.equal(runShellOf(setting, mode, registry), shell, `runShellOf: ${label}`);
     const root = scratch();
-    const started = await (await resolve(setting, mode, root)).start({ workspace: localWorkspace(root), check: { readBackOf } });
+    const side = claim(root);
+    if (setting.kind === "embedded") side.launch = async () => ({
+      id: board.provider, hello, groups: hello.groups, client: { call: assert.fail }, release: async () => {},
+    });
+    const resolved = await resolveComputer(setting, mode, registry, side);
+    if (setting.kind === "embedded") assert.deepEqual(shape(resolved), { ...board, mounts: false, ports: [] });
+    const started = await resolved.start({ workspace: localWorkspace(root), check: { readBackOf } });
     const run = await runHands(localWorkspace(root), started.computer, { mode, context: ctx });
+    if (setting.kind === "embedded") assert.deepEqual(run.kinds, ["embedded"]);
     assert.equal(run.shell, shell, `runHands: ${label}`);
     assert.equal(run.executors.bash === undefined, shell === "none", `a bash executor only with a shell: ${label}`);
     await started.release();
@@ -534,6 +547,19 @@ test("registryHere: Daytona mounts Archil only where DAYTONA_ARCHIL_EGRESS has a
   }
 });
 
+test("a Daytona GPU setting that names the operator's box snapshot is refused in the router's words; one that names no image, or Daytona's GPU snapshot, is taken", async () => {
+  const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
+  const { registryHere, resolveComputer: resolveHere } = await import("../dist/workspace/index.js");
+  const registry = await registryHere({ SETTING_KINDS, PROVIDERS: REAL, servingRefusals }, async (name) => ({ AGENTRUN_DAYTONA_SNAPSHOT: "my-snapshot" })[name]);
+  const side = { keysOf: async () => ({ DAYTONA_API_KEY: "fake-test-key" }), launch: async () => assert.fail("nothing starts") };
+  const h100 = { type: "H100", count: 1 };
+  const named = await resolveHere({ kind: "sandbox", provider: "daytona", image: "my-snapshot", gpu: h100 }, 2, registry, side);
+  assert.equal(named.refused, `A Daytona sandbox can't have this agent's GPUs: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot". Change the image or the provider for this agent's computer in Settings → Computers.`);
+  for (const setting of [{ kind: "sandbox", provider: "daytona", gpu: h100 }, { kind: "sandbox", provider: "daytona", image: "daytona-gpu", gpu: h100 }]) {
+    assert.equal((await resolveHere(setting, 2, registry, side)).refused, undefined, JSON.stringify(setting));
+  }
+});
+
 test("registryHere: with AGENTRUN_E2B_TEMPLATE set, an E2B computer.image that names that template is taken, as one that names none; another name is the caller's own template, whose sandbox syncs the run's folder (no Archil client in it); unset, the name is the caller's own too", async () => {
   const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
   const { registryHere, resolveComputer: resolveHere, runShellOf: shellOf } = await import("../dist/workspace/index.js");
@@ -598,4 +624,30 @@ test("registryHere: a connect setting no provider knows leaves that provider on 
   const registry = await registryHere({ SETTING_KINDS, PROVIDERS: REAL, servingRefusals }, async () => undefined, (id) => (id === either.id ? { connect: "dail" } : {}));
   assert.equal(registry.PROVIDERS.find((one) => one.id === either.id), either);
   assert.equal(registry.PROVIDERS.length, REAL.length);
+});
+
+test("Archil's image \"dev\" launches its dev configuration (the dev box image, which holds Archil's client, so the run's folder stays Archil's mount); another name is refused before anything starts, naming dev", async () => {
+  const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
+  const { runFolderOf } = await import("../dist/workspace/resolve-computer.js");
+  const real = { SETTING_KINDS, PROVIDERS: REAL, servingRefusals };
+  const root = scratch();
+  const archilClaim = () => ({ ...claim(root, { archil: { ARCHIL_API_KEY: "fake-test-key" } }), settings: { archilRegion: "aws-us-east-1" } });
+  const side = archilClaim();
+  const resolved = await resolveComputer({ kind: "sandbox", provider: "archil", image: "dev" }, 2, real, side);
+  assert.equal(resolved.refused, undefined, JSON.stringify(resolved));
+  assert.deepEqual([resolved.kind, resolved.provider, resolved.folder], ["sandbox", "archil", "archil"]);
+  assert.equal(runFolderOf({ kind: "sandbox", provider: "archil", image: "dev" }, 2, real), "archil", "the dev image is Archil's own, not the caller's");
+  const plain = await resolveComputer({ kind: "sandbox", provider: "archil" }, 2, real, side);
+  assert.equal(plain.refused, undefined, JSON.stringify(plain));
+  const launches = [];
+  const launching = { ...side, launch: async (entry, spec) => { launches.push(spec); throw new Error("stop at the launch"); } };
+  for (const image of ["dev", undefined]) {
+    await (await resolveComputer({ kind: "sandbox", provider: "archil", ...(image ? { image } : {}) }, 2, real, launching)).start({ workspace: localWorkspace(root), check: { readBackOf } }).catch(() => undefined);
+  }
+  assert.equal(launches.length, 2, "both reached the launch");
+  assert.deepEqual([launches[0].configuration.image, launches[0].configuration.options, launches[0].image], ["dev", { box: "dev" }, undefined], "dev: the dev configuration, no caller's image");
+  assert.deepEqual([launches[1].configuration.image, launches[1].configuration.options], [undefined, undefined], "none: the box image's configuration");
+  const refusing = archilClaim();
+  assert.deepEqual(await resolveComputer({ kind: "sandbox", provider: "archil", image: "devel" }, 2, real, refusing), { refused: 'Archil has no sandbox image "devel". It offers the sandbox image dev: pick one for this agent\'s computer in Settings → Computers.' });
+  assert.deepEqual(refusing.launched, [], "nothing was launched");
 });

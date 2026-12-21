@@ -6,6 +6,9 @@ import { SHAPE_ROWS } from "../redact/shapes.js";
 import type { Store } from "../store/store.js";
 import { NATIVE_OBSERVATION_HARNESSES, nativeObservationProtocol, type NativeObservationHarness } from "../native/runtimes.js";
 import { ObservationLearning, unboundLearning, type LearningAssociation, type LearningReport } from "./learning.js";
+import { refuse } from "./errors.js";
+export { ObservationError } from "./errors.js";
+import { MeasurementBatch, type MeasuredDayUsage, type Usage, checkMeasuredFields } from "./measurements.js";
 import { usageIdentityOf, type UsageIdentity } from "./usage-identity.js";
 
 const PREFIX = "observation.connector.";
@@ -41,13 +44,6 @@ type Selection = {
   external_session_id: string | null;
   include_future_sessions: boolean;
 };
-type Usage = {
-  model: string;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens?: number;
-  cache_write_tokens?: number;
-};
 type Event = {
   event_id: string;
   source_id: string;
@@ -60,6 +56,8 @@ type Event = {
   source_time?: string;
   initial_only?: boolean;
   usage?: Usage;
+  usage_id?: string;
+  usage_mode?: "cumulative_request";
 };
 type Session = {
   id: string;
@@ -79,7 +77,10 @@ type Session = {
   created_at: string;
   updated_at: string;
   usage_by_day: Record<string, Record<string, Usage>>;
+  measured_usage_by_day?: MeasuredDayUsage;
+  shared_measurement_days?: Record<string, true>;
 };
+export type ObservationConnector = Connector;
 type Receipt = { hash: string; occurred_at: string };
 type Connector = {
   id: string;
@@ -108,30 +109,13 @@ type Connector = {
   receipt_floor: number;
 };
 type ConnectorEdit<T> =
-  & { apply: (row: Connector) => T }
+  & { apply: (row: Connector, measurements: MeasurementBatch) => T | Promise<T> }
   & (
     | { kind: "re-enrol" | "rotate" | "revoke" }
     | { kind: "select"; request: Record<string, unknown> }
     | { kind: "heartbeat" | "ingest"; credential: string }
   );
 type ConnectorSweep = { kind: "sweep"; scanned: Connector };
-
-export class ObservationError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    readonly details: Record<string, unknown> = {},
-  ) {
-    super(code);
-  }
-}
-function refuse(
-  status: number,
-  code: string,
-  details: Record<string, unknown> = {},
-): never {
-  throw new ObservationError(status, code, details);
-}
 const hash = (v: string) => createHash("sha256").update(v).digest("hex");
 const canonical = (v: unknown): string =>
   Array.isArray(v)
@@ -205,7 +189,16 @@ const timestamp = (v: unknown): v is string =>
   /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(v) &&
   Number.isFinite(Date.parse(v));
 const key = (connectorId: string) => PREFIX + connectorId;
-const empty = () => ({
+const empty = (): {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  total_tokens: number;
+  cache_hit_rate: number | null;
+  overflow: boolean;
+  cost_usd?: number;
+} => ({
   input_tokens: 0,
   output_tokens: 0,
   cache_read_tokens: 0 as number | null,
@@ -222,6 +215,9 @@ function plus(total: ReturnType<typeof empty>, usage: Usage, exact = true) {
   for (const k of ["cache_read_tokens", "cache_write_tokens"] as const)
     total[k] =
       total[k] === null || usage[k] === undefined ? null : total[k] + usage[k]!;
+  if (usage.cost_usd !== undefined) {
+    total.cost_usd = Math.round(((total.cost_usd ?? 0) + usage.cost_usd) * 1e8) / 1e8;
+  }
   total.cache_hit_rate =
     total.input_tokens > 0 && total.cache_read_tokens !== null
       ? total.cache_read_tokens / total.input_tokens
@@ -286,12 +282,12 @@ function checkMode(
     refuse(403, "connector_source_denied");
   if (
     row.ingestion_mode === "otlp" &&
-    (sources.some((s) => s.mode !== "harness") ||
+    (sources.some((s) => s.mode !== "harness" || nativeObservationProtocol(s.harness)?.otlp !== true) ||
       new Set(sources.map((s) => s.harness)).size !== sources.length)
   )
     refuse(422, "connector_invalid");
 }
-export const observationCapabilities = () => ({
+export const observationCapabilities = (usageIds = false) => ({
   version: 1,
   session_labels: true,
   cli_learning: { session_association: true },
@@ -305,6 +301,8 @@ export const observationCapabilities = () => ({
   max_payload_bytes: MAX_OTLP_PAYLOAD_BYTES,
   token_usage: {
     polling: true,
+    cost_usd: true,
+    ...(usageIds ? { measurement_ids: true, cumulative_request: true } : {}),
     supported_harnesses: [...NATIVE_OBSERVATION_HARNESSES],
     model_attribute: "agentrun.model",
     count_attributes: COUNTS.map((k) => "agentrun." + k),
@@ -324,6 +322,7 @@ export class Observations {
     readonly now: () => number = Date.now,
     private readonly learning?: ObservationLearning,
   ) {}
+  private sweptMeasurementDay?: string;
   private stamp() {
     return new Date(this.now()).toISOString();
   }
@@ -373,10 +372,11 @@ export class Observations {
         refuse(409, "connector_reauthentication_required", { connector_id: connectorId });
       if (event.kind === "select" && event.request.selections_revision !== next.selections_revision)
         refuse(409, "connector_selection_revision_mismatch", { selections_revision: next.selections_revision });
-      const answer = event.kind === "sweep" ? pruneConnector(next, this.now()) : event.apply(next);
+      const measurements = new MeasurementBatch(this.store.settings, key, previous, next);
+      const answer = event.kind === "sweep" ? pruneConnector(next, this.now()) : await event.apply(next, measurements);
       if (event.kind === "sweep" && answer === false) return false;
       next.updated_at = this.stamp();
-      if (await this.store.settings.replaceIf(key(connectorId), previous, next))
+      if (await measurements.commit())
         return answer;
     }
     return refuse(503, "connector_busy");
@@ -433,7 +433,7 @@ export class Observations {
       !/^[A-Za-z0-9_.+\-]{1,64}$/.test(b.cli_version) ||
       !Array.isArray(b.adapters) ||
       b.adapters.length < 1 ||
-      b.adapters.length > 2 ||
+      b.adapters.length > NATIVE_OBSERVATION_HARNESSES.length ||
       !["polling", "otlp"].includes(b.ingestion_mode ?? "polling")
     )
       refuse(422, "connector_invalid");
@@ -587,7 +587,7 @@ export class Observations {
     const b = obj(input);
     exact(b, ["dropped_events"]);
     if (!safeInt(b.dropped_events ?? 0)) refuse(422, "connector_invalid");
-    return this.change(
+    const result = await this.change(
       connectorId,
       { kind: "heartbeat", credential, apply: (row) => {
         row.last_heartbeat_at = this.stamp();
@@ -603,6 +603,9 @@ export class Observations {
         };
       } },
     );
+    const usage_scope = await this.store.settings.get("observation.usage_scope")
+      ?? await this.store.settings.putIfAbsent("observation.usage_scope", randomBytes(32).toString("hex"));
+    return { ...result, usage_scope };
   }
   async events(connectorId: string, credential: string, input: unknown) {
     const b = obj(input);
@@ -625,6 +628,8 @@ export class Observations {
         "occurred_at",
         "metadata",
         "usage",
+        "usage_id",
+        "usage_mode",
       ]);
       const m = obj(e.metadata);
       exact(m, ["harness", "activity", "display_name", "project_name", "cli_learning"]);
@@ -655,18 +660,20 @@ export class Observations {
       }
       if (Object.hasOwn(e, "usage")) {
         const usage = obj(e.usage);
-        exact(usage, ["model", ...COUNTS]);
+        exact(usage, ["model", ...COUNTS, "cost_usd"]);
         if (
           typeof usage.model !== "string" ||
           !/^[A-Za-z0-9][A-Za-z0-9._:/+\-]{0,127}$/.test(usage.model) ||
           !safeInt(usage.input_tokens) ||
           !safeInt(usage.output_tokens) ||
           COUNTS.some((k) => Object.hasOwn(usage, k) && !safeInt(usage[k])) ||
+          (Object.hasOwn(usage, "cost_usd") && (typeof usage.cost_usd !== "number" || !Number.isFinite(usage.cost_usd) || usage.cost_usd < 0 || usage.cost_usd > 100_000)) ||
           (usage.cache_read_tokens ?? 0) + (usage.cache_write_tokens ?? 0) > usage.input_tokens ||
           !Number.isSafeInteger(usage.input_tokens + usage.output_tokens)
         )
           refuse(422, "connector_invalid");
       }
+      checkMeasuredFields(e, m.harness);
       return e as Event;
     });
     // Authenticate the observation scope before looking up any private CLI connection. A stale or forged
@@ -696,7 +703,7 @@ export class Observations {
   ) {
     return this.change(
       connectorId,
-      { kind: "ingest", credential, apply: (row) => {
+      { kind: "ingest", credential, apply: async (row, measurements) => {
         if (row.ingestion_mode !== mode)
           refuse(409, "connector_ingestion_mode_mismatch");
         if (row.selections_revision !== revision)
@@ -798,6 +805,8 @@ export class Observations {
               created_at: old?.created_at ?? at,
               updated_at: at,
               usage_by_day: old?.usage_by_day ?? {},
+              ...(old?.measured_usage_by_day ? { measured_usage_by_day: old.measured_usage_by_day } : {}),
+              ...(old?.shared_measurement_days ? { shared_measurement_days: old.shared_measurement_days } : {}),
             };
           }
           // An older, independently verified receipt can still establish historical identity
@@ -805,7 +814,10 @@ export class Observations {
           if (usage_identity) row.sessions[sessionId]!.usage_identity = usage_identity;
           // Polling reports durable counter deltas in sequence order. A new UUID must not
           // make a stale sequence count twice; native OTLP requests can legitimately arrive late.
-          if (e.usage && (mode === "otlp" || newer)) {
+          if (e.usage && e.usage_id) {
+            await measurements.record(e.usage_id, e.metadata.harness, e.usage, new Date(e.occurred_at).toISOString().slice(0, 10),
+              sessionId, this.measurementCutoff());
+          } else if (e.usage && (mode === "otlp" || newer)) {
             const session = row.sessions[sessionId]!;
             const date = mode === "polling"
               ? new Date(e.occurred_at).toISOString().slice(0, 10)
@@ -827,11 +839,16 @@ export class Observations {
               ...(next.cache_write_tokens === null
                 ? {}
                 : { cache_write_tokens: next.cache_write_tokens }),
+              ...(next.cost_usd === undefined ? {} : { cost_usd: next.cost_usd }),
             };
-            // Reject before committing if this connector's retained aggregates exceed exact integer accounting.
+          }
+        }
+        if (events.some(e => e.usage)) {
+          for (const owner of measurements.owners()) {
+            if (owner !== row) pruneConnector(owner, this.now());
             const total = empty();
-            for (const saved of Object.values(row.sessions))
-              for (const daily of Object.values(saved.usage_by_day))
+            for (const saved of Object.values(owner.sessions))
+              for (const daily of [...Object.values(saved.usage_by_day), ...Object.values(saved.measured_usage_by_day ?? {})])
                 for (const u of Object.values(daily)) plus(total, u);
           }
         }
@@ -961,9 +978,18 @@ export class Observations {
   }
   /** Remove expired persisted metadata even when a source is idle or revoked. CAS retries start from the
    * newest connector, so retention never restores a revoked credential or overwrites concurrent ingestion. */
+  private measurementCutoff() {
+    return new Date(this.now() - SESSION_WINDOW - 1).toISOString().slice(0, 10);
+  }
   async sweep() {
     let changed = 0;
-    for (const scanned of await this.rows()) {
+    const rows = await this.rows();
+    const cutoff = this.measurementCutoff();
+    if (this.sweptMeasurementDay !== cutoff) {
+      await this.store.settings.pruneObservationMeasurements(cutoff);
+      this.sweptMeasurementDay = cutoff;
+    }
+    for (const scanned of rows) {
       if (await this.change(scanned.id, { kind: "sweep", scanned })) changed++;
     }
     return { pruned_connectors: changed };
@@ -992,7 +1018,8 @@ export class Observations {
       for (const session of Object.values(row.sessions)) {
         if (sessionId && session.id !== sessionId) continue;
         const own = { usage: empty(), models: new Set<string>() };
-        for (const [date, dailyUsage] of Object.entries(session.usage_by_day))
+        const days = [...Object.entries(session.usage_by_day), ...Object.entries(session.measured_usage_by_day ?? {})];
+        for (const [date, dailyUsage] of days)
           for (const u of Object.values(dailyUsage)) {
             if (Date.parse(date) + DAY < this.now() - SESSION_WINDOW) continue;
             plus(own.usage, u);
@@ -1032,7 +1059,7 @@ export class Observations {
           this.now();
         const terminal = ["finished", "failed", "stopped"].includes(s.activity);
         const summary = summaries.get(s.id);
-        const { usage_by_day, ingestion_epoch, learning_association, usage_identity, ...shown } = s;
+        const { usage_by_day, measured_usage_by_day, shared_measurement_days, ingestion_epoch, learning_association, usage_identity, ...shown } = s;
         sessions.push({
           ...shown,
           connector_id: row.id,
@@ -1157,17 +1184,17 @@ function nativeUsage(
 }
 
 function readableTotals(total: ReturnType<typeof empty>) {
-  return total.overflow
-    ? {
-        ...total,
-        input_tokens: null,
-        output_tokens: null,
-        cache_read_tokens: null,
-        cache_write_tokens: null,
-        total_tokens: null,
-        cache_hit_rate: null,
-      }
-    : total;
+  if (!total.overflow) return total;
+  const { cost_usd: _cost, ...rest } = total;
+  return {
+    ...rest,
+    input_tokens: null,
+    output_tokens: null,
+    cache_read_tokens: null,
+    cache_write_tokens: null,
+    total_tokens: null,
+    cache_hit_rate: null,
+  };
 }
 
 /** The floor advances whenever metadata is removed, even if the wall clock subsequently moves backwards.
@@ -1187,15 +1214,19 @@ function pruneConnector(
     }
   }
   for (const [sessionId, session] of Object.entries(row.sessions)) {
-    for (const day of Object.keys(session.usage_by_day)) {
-      if (Date.parse(day) + DAY < now - SESSION_WINDOW) {
-        delete session.usage_by_day[day];
-        changed = true;
+    for (const buckets of [session.usage_by_day, session.measured_usage_by_day ?? {}, session.shared_measurement_days ?? {}]) {
+      for (const day of Object.keys(buckets)) {
+        if (Date.parse(day) + DAY < now - SESSION_WINDOW) {
+          delete buckets[day];
+          changed = true;
+        }
       }
     }
     if (
       Date.parse(session.received_at) < now - SESSION_WINDOW &&
-      Object.keys(session.usage_by_day).length === 0
+      Object.keys(session.usage_by_day).length === 0 &&
+      Object.keys(session.measured_usage_by_day ?? {}).length === 0 &&
+      Object.keys(session.shared_measurement_days ?? {}).length === 0
     ) {
       delete row.sessions[sessionId];
       changed = true;

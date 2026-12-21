@@ -28,12 +28,26 @@ async function cliWindow(s, id, input, output, { session = 'native-session', tur
     usage: { input_tokens: input, output_tokens: output, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: null } } });
   return claim;
 }
-async function observed(s, id, days, { native, connection, harness = 'codex', connector = id, received = Date.now() } = {}) {
+async function observed(s, id, days, { native, connection, harness = 'codex', connector = id, received = Date.now(), measured } = {}) {
   await s.store.settings.putIfAbsent(`observation.connector.${connector}`, { id: connector, sessions: {
     [id]: { id, harness, received_at: new Date(received).toISOString(), usage_by_day: days,
+      ...(measured ? { measured_usage_by_day: measured } : {}),
       ...(native ? { learning_association: { readiness: 'ready', native_session_hash: hash(native), connection_id: connection, generation: 'historic' } } : {}),
     },
   } });
+}
+for (const verified of [true, false]) {
+  test(`disjoint identified requests survive two collectors and an overlapping native run (verified=${verified})`, async t => {
+    const s = await serve(t, { runner: false });
+    await cliWindow(s, 'captured', 8, 2);
+    const day = date(today()), identity = verified ? { native: 'native-session', connection: 'connection' } : {};
+    const measured = (input, output) => ({ [day]: { model: usage(input, output, { cache_read_tokens: 0, cache_write_tokens: 0 }) } });
+    await observed(s, 'os_left', {}, { ...identity, measured: measured(13, 1) });
+    await observed(s, 'os_right', {}, { ...identity, measured: measured(17, 3) });
+    const usageTotals = await unifiedUsage(s.store);
+    assert.deepEqual([usageTotals.tokens, usageTotals.input, usageTotals.output], [34, 30, 4]);
+    assert.deepEqual(usageTotals.by_day, [{ day, tokens: 34 }]);
+  });
 }
 const read = async (s, query = '') => { const result = await s.api('GET', '/stats' + query); assert.equal(result.status, 200); return result.body.analytics; };
 

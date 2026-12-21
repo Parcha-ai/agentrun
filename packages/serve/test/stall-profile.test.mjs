@@ -71,9 +71,10 @@ test("a runner's watch names its lines for the runner: runner_stall_profile with
   assert.match((await lineWithin(off, 10_000)) ?? "no line", /event=runner_stall_profile_off runner=pod-1-r1 why=(?:ERR_)?MODULE_NOT_FOUND level=warn$/);
 });
 
-test("a runner's line says what its thread had open and its memory, both at the last beat before the hold and when the loop came back", { timeout: 60_000 }, async (t) => {
+test("a runner's line says what its thread had open, its memory and how many values it held, both at the last beat before the hold and when the loop came back", { timeout: 60_000 }, async (t) => {
   const lines = [];
-  const watch = startStallProfile({ write: (line) => lines.push(line), afterMs: 300, forMs: 1_000, everyMs: 60_000, event: "runner_stall_profile", fields: { runner: "pod-1-r1" }, snapshot: heldSnapshot });
+  let heldValues = 2;
+  const watch = startStallProfile({ write: (line) => lines.push(line), afterMs: 300, forMs: 1_000, everyMs: 60_000, event: "runner_stall_profile", fields: { runner: "pod-1-r1" }, snapshot: () => heldSnapshot(() => heldValues) });
   t.after(() => watch.stop());
   const sync = openStep("run_1", "computer.sync");
   t.after(() => sync.close());
@@ -82,9 +83,10 @@ test("a runner's line says what its thread had open and its memory, both at the 
   holdsTheLoop(1_500);
   // Taken while the loop was held: the last beat before it never saw these bytes, and the first one after it does.
   sync.bytes = 8_192;
+  heldValues = 3;
   const line = (await lineWithin(lines, 20_000)) ?? "no line";
   assert.match(line, /event=runner_stall_profile runner=pod-1-r1 started_after_ms=\d+ samples=\d+ top1="/);
-  assert.match(line, / held_ms=(\d+) before_steps=run_1:computer\.sync:4096 before_open=1 before_rss_mib=\d+ before_heap_mib=\d+ before_external_mib=\d+ after_steps=run_1:computer\.sync:8192 after_open=1 after_rss_mib=\d+ after_heap_mib=\d+ after_external_mib=\d+ level=warn$/);
+  assert.match(line, / held_ms=(\d+) before_steps=run_1:computer\.sync:4096 before_open=1 before_rss_mib=\d+ before_heap_mib=\d+ before_external_mib=\d+ before_held_values=2 after_steps=run_1:computer\.sync:8192 after_open=1 after_rss_mib=\d+ after_heap_mib=\d+ after_external_mib=\d+ after_held_values=3 level=warn$/);
   assert.ok(Number(/ held_ms=(\d+)/.exec(line)[1]) >= 1_500, "the hold's length");
 });
 
@@ -96,4 +98,20 @@ test("a server's line, with no snapshot to take, carries none", { timeout: 60_00
   holdsTheLoop(1_500);
   const line = (await lineWithin(lines, 20_000)) ?? "no line";
   assert.doesNotMatch(line, / (?:held_ms|before_\w+|after_\w+)=/);
+});
+
+test("a runner's held_values is how many values its redactor holds: each once, a short one not, and none of their text", async () => {
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const redact = heldRedactor((text) => text);
+  const keys = ["sk-held-value-one-0123456789", "sk-held-value-two-0123456789"];
+  assert.equal(redact.heldCount(), 0);
+  redact.hold(keys);
+  redact.hold([keys[0], "short"]);
+  redact.carry("run_1", ["sk-carried-value-0123456789"]);
+  redact.dropCarried("run_1");
+  const taken = heldSnapshot(redact.heldCount);
+  assert.equal(taken.held_values, 3, "a carried value stays held after its run lets go, and counts");
+  const said = JSON.stringify(taken);
+  for (const value of [...keys, "sk-carried-value-0123456789"]) assert.ok(!said.includes(value), said);
+  assert.equal(heldSnapshot().held_values, undefined, "a server's snapshot, given no redactor, has no count");
 });

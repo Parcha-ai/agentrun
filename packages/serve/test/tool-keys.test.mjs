@@ -63,26 +63,31 @@ async function meetsDocument(api, view) {
   assert.deepEqual(schemaProblems(doc, doc.paths["/settings/tool-keys"].get.responses["200"].content["application/json"].schema, view), [], JSON.stringify(view));
 }
 
-test("a tool key saved then removed in Settings: the refusal names Settings → API Keys first, then the variable, for Monid and for Parallel; the structured fields are unchanged", async (t) => {
+test("a tool key saved then removed in Settings: the run starts without the tool, and why it has none names Settings → API Keys first, then the variable, for Monid and for Parallel", async (t) => {
   withEnv(t, { AGENTRUN_SEAL_KEY: sealKey(), AGENTRUN_SERVE_CODEX_STANDIN: await codexStandIn(t) }, [...KEYS, ...HARNESS_VARS]);
   withMemory(t, ROOMY_MIB);
-  const { api } = await serve(t, { fauxMonid: FAUX_MONID });
+  const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
+  /** The run of `name` started, its launch's tools_left_out of the tools it names (the browser, on by default, is left out
+   *  for want of a key too); the run cancelled. */
+  const leftOut = async (name) => {
+    const run = await api("POST", `/agents/${name}/runs`, { input: { content: "hi" } });
+    assert.equal(run.status, 202, `${name}: a tool it can run without refuses nothing: ${JSON.stringify(run.body)}`);
+    const { body } = await store.runs.launch(run.body.run_id);
+    await api("POST", `/runs/${run.body.run_id}/cancel`, {});
+    return body.tools_left_out.filter((one) => one.tool !== "browser");
+  };
   // A monid endpoint is pinned at the save on the saved key (faux monid's); the key removed after, its run is refused.
   assert.equal((await api("PUT", "/settings/tool-keys/monid", { values: { MONID_API_KEY: MONID_KEY } })).status, 204);
   const saved = await api("POST", "/agents", agent("finder", { tools: ["monid:faux/person/enrich"] }));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
   assert.equal((await api("DELETE", "/settings/tool-keys/monid")).status, 204);
-  const monid = "monid:faux/person/enrich needs a Monid key: save one in Settings → API Keys (or set MONID_API_KEY where the server starts)";
-  const run = await api("POST", "/agents/finder/runs", { input: { content: "hi" } });
-  assert.equal(run.status, 409, JSON.stringify(run.body));
-  assert.ok(run.body.error.message.includes(monid), run.body.error.message);
-  assert.ok(!/environment does not set/.test(run.body.error.message), run.body.error.message);
-  assert.deepEqual(run.body.error.details.missing, { "monid:faux/person/enrich": ["MONID_API_KEY"] }, "the structured fields are unchanged");
+  assert.deepEqual(await leftOut("finder"), [{ tool: "monid:faux/person/enrich", why: "monid:faux/person/enrich is one of this agent's tools, and this run has none: it needs a Monid key: save one in Settings → API Keys (or set MONID_API_KEY where the server starts)" }]);
   assert.equal((await api("PUT", "/settings/tools", { web_search: { provider: "parallel" } })).status, 200);
-  assert.equal((await api("POST", "/agents", agent("searcher", { tools: ["web_search"] }))).status, 201);
-  const search = await api("POST", "/agents/searcher/runs", { input: { content: "hi" } });
-  assert.equal(search.status, 409, JSON.stringify(search.body));
-  assert.ok(search.body.error.message.includes("web_search does not run here on pi: parallel is picked, and it needs a Parallel key: save one in Settings → API Keys (or set PARALLEL_API_KEY where the server starts)"), search.body.error.message);
+  const searcher = await api("POST", "/agents", agent("searcher", { tools: ["web_search"] }));
+  assert.equal(searcher.status, 201, JSON.stringify(searcher.body));
+  const words = "parallel is picked, and it needs a Parallel key: save one in Settings → API Keys (or set PARALLEL_API_KEY where the server starts)";
+  assert.deepEqual(searcher.body.warnings?.map((warning) => warning.message), [`The tool web_search does not run here on pi: ${words}. A run starts without it.`], "the save warns of it, naming the tool and why");
+  assert.deepEqual(await leftOut("searcher"), [{ tool: "web_search", why: `web_search is one of this agent's tools, and this run has none: ${words}` }]);
 });
 
 test("a key saved by name is kept sealed over the store: GET says which fields are set and from where, never a value; PUT merges by field, DELETE forgets; the store holds no value", async (t) => {
@@ -405,7 +410,7 @@ test("a store sealed under one key refuses a server handed another, and one hand
 
 test("a key saved is read by name with no restart: capabilities lose the tool's missing names and name its key, and a run of it starts; deleted, it is missing again", { timeout: 60_000 }, async (t) => {
   withEnv(t, { AGENTRUN_SEAL_KEY: sealKey() }, KEYS);
-  const { api } = await serve(t, { fauxBrowser: FAUX_BROWSER });
+  const { api, store } = await serve(t, { fauxBrowser: FAUX_BROWSER });
   const values = { BROWSERBASE_API_KEY: made(), BROWSERBASE_PROJECT_ID: made() };
   const browser = async () => {
     const caps = (await api("GET", "/capabilities")).body;
@@ -413,19 +418,24 @@ test("a key saved is read by name with no restart: capabilities lose the tool's 
     const { summary: _, blurb: ____, providers: __, resolves, why: ___, ...tool } = caps.tools.find((entry) => entry.name === "browser");
     return { ...tool, resolves: resolves.pi };
   };
-  const refused = async () => {
+  /** A run of browse started, its status and why its launch has no browser; the run cancelled. */
+  const leftOut = async () => {
     const res = await api("POST", "/agents/browse/runs", { input: { content: "Browse the example page." } });
-    return [res.status, res.body.error?.code, res.body.error?.details?.missing];
+    const why = res.status === 202 ? (await store.runs.launch(res.body.run_id)).body.tools_left_out?.find((one) => one.tool === "browser")?.why : undefined;
+    if (res.status === 202) await api("POST", `/runs/${res.body.run_id}/cancel`, {});
+    return [res.status, why];
   };
   // The browser runs on either vendor's keys (tool-plane.ts): unavailable, its reason names both, and no one list is missing.
   // The plane keeps its own value (a run's meta stores it); only the words a person reads name Settings first.
   const STORED_NO_BROWSER_KEY = "unavailable: no browser key: set or save Browserbase's (BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID) or Kernel's (KERNEL_API_KEY)";
   const reason = "it needs a Browserbase key: save one in Settings → API Keys (or set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID where the server starts), or a Kernel key: save one in Settings → API Keys (or set KERNEL_API_KEY where the server starts)";
+  // Its run starts without the browser, saying why in the words a person reads.
+  const keyless = [202, `browser is one of this agent's tools, and this run has none: ${reason}`];
   const unset = { name: "browser", nodes: false, calls: false, effect: "write", by_default: true, available: false, reason, harnesses: ["pi", "claude-agent", "codex", "opencode"], provider: "auto", default_provider: "auto", permission: "allow", default_permission: "allow", permissions: ["allow", "deny"], resolves: STORED_NO_BROWSER_KEY, key: "browserbase" };
   assert.deepEqual(await browser(), unset);
   assert.deepEqual((await api("GET", "/capabilities")).body.tools.filter((tool) => tool.key).map((tool) => [tool.name, tool.key]), [["web_fetch", "firecrawl"], ["web_search", "firecrawl"], ["fal", "fal"], ["browser", "browserbase"]], "only a tool a key unlocks names one; the web tools name Firecrawl's, the first key their auto asks");
   assert.equal((await api("POST", "/agents", { definition: { id: "browse", name: "browse", instructions: "Browse.", tools: ["browser"] } })).status, 201);
-  assert.deepEqual(await refused(), [409, "agent_not_runnable", {}]);
+  assert.deepEqual(await leftOut(), keyless);
 
   assert.equal((await api("PUT", "/settings/tool-keys/browserbase", { values })).status, 204);
   assert.deepEqual(await browser(), { name: "browser", nodes: false, calls: false, effect: "write", by_default: true, available: true, harnesses: ["pi", "claude-agent", "codex", "opencode"], provider: "auto", default_provider: "auto", permission: "allow", default_permission: "allow", permissions: ["allow", "deny"], resolves: "browserbase", key: "browserbase" }, "no restart");
@@ -435,7 +445,7 @@ test("a key saved is read by name with no restart: capabilities lose the tool's 
 
   assert.equal((await api("DELETE", "/settings/tool-keys/browserbase")).status, 204);
   assert.deepEqual(await browser(), unset, "deleted, missing again");
-  assert.deepEqual(await refused(), [409, "agent_not_runnable", {}]);
+  assert.deepEqual(await leftOut(), keyless);
 });
 
 test("a browser key saved by name reaches the run's browser with no restart: its provider gets both fields, saved", { timeout: 60_000 }, async (t) => {

@@ -20,7 +20,8 @@
 // tools among them: host tools like any other); an MCP server's namespace of Codex's own (`mcp__<server>`) never passes.
 // A code-mode model's request carries Codex's own `exec` and `wait` in an `additional_tools` item; those pass, and nothing else in
 // the item does (the sub-agent and user-input tools it also lists are dropped), so the model is offered exactly the
-// host's tools, called from `exec` as nested ones.
+// host's tools, called from `exec` as nested ones. A session that runs Codex's sub-agents itself (`collaboration`: a pane,
+// whose every thread's tools run in its sandbox) also keeps the item's `collaboration` namespace, its recorded tools alone.
 //
 // Usage is read from the stream's `response.completed` (or `response.incomplete`, a paid response cut at its output
 // limit), each `data:` line parsed as JSON on its own, never matched as text. OpenAI counts cached and cache-write tokens
@@ -32,8 +33,9 @@
 // route: nothing is asked of OpenAI before a request. A later request of the session that only appends items to the last
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
 import type { IncomingHttpHeaders } from "node:http";
-import { PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { addResponsesNote, fitResponsesBody, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { catalogParameters } from "../schema.js";
+import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
+import { addResponsesNote, fitResponsesBody, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -115,6 +117,10 @@ export interface CodexPolicyOptions {
   tools: readonly string[];
   /** The most output tokens one request may ask for. Default 32 000. */
   maxOutputTokens?: number;
+  /** Codex's own sub-agents, run by the session itself: a code-mode request keeps its `collaboration` namespace
+   *  (COLLABORATION_TOOLS). Only where every thread's tools run where the parent's do (a pane's sandbox), never headless,
+   *  whose harness mirrors one thread alone. Default off: the namespace is dropped. */
+  collaboration?: boolean;
   /** Codex's own web search, live: the live search tool the pinned CLI sends passes, and a `tool_choice` naming it. Each
    *  response's usage then carries the searches it ran (`webSearches`), which `withWebSearches` prices. Default off. */
   webSearch?: "live";
@@ -147,6 +153,14 @@ const PLAN_DROPPED_KEYS = new Set(["max_output_tokens", "temperature", "top_p", 
 
 const isPlain = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
+// Responses can apply strict compilation when the client leaves strict unspecified.
+function catalogOffer(tool: unknown): unknown {
+  if (!isPlain(tool) || tool.type !== "function" || tool.strict === false ||
+      typeof tool.name !== "string" || !isCatalogWire(tool.name)) return tool;
+  const parameters = catalogParameters(tool.parameters);
+  return parameters === tool.parameters ? tool : { ...tool, parameters };
+}
+
 /** A list of tool definitions with no provider-hosted tool but the live web search when `search` is on, less any not the
  *  session's own (`allowed`, by name). */
 function ownTools(tools: unknown, allowed: ReadonlySet<string>, search = false): unknown[] {
@@ -170,7 +184,7 @@ function ownTools(tools: unknown, allowed: ReadonlySet<string>, search = false):
       continue;
     }
     if (type !== "function" && type !== "custom") throw new ProxyRefusal(403, "a provider-hosted or unknown kind of tool is not offered to this session's model");
-    if (allowed.has(name)) out.push(tool);
+    if (allowed.has(name)) out.push(catalogOffer(tool));
   }
   return out;
 }
@@ -340,18 +354,42 @@ function cellRunning(input: readonly unknown[]): boolean {
  *  namespace of an `additional_tools` item. Every other tool the item lists is dropped, and an item of any other shape is
  *  refused. Other input items pass as they are. */
 const CODE_MODE_TOOLS = new Map([["exec", "custom"], ["wait", "function"]]);
-function codeModeCarrier(item: unknown, offerExec: boolean): unknown {
+function codeModeCarrier(item: unknown, offerExec: boolean, collaboration = false): unknown {
   if (!isPlain(item) || item.type !== "additional_tools") return item;
   if (!Array.isArray(item.tools)) throw new ProxyRefusal(400, "an additional_tools item has no tools list");
   const kept: unknown[] = [];
   for (const namespace of item.tools) {
     if (!isPlain(namespace) || namespace.type !== "namespace" || !Array.isArray(namespace.tools)) throw new ProxyRefusal(400, "an additional_tools item holds something other than a namespace");
+    if (collaboration && namespace.name === "collaboration") {
+      kept.push({ ...namespace, tools: namespace.tools.filter((tool) => isPlain(tool) && tool.type === "function" && typeof tool.name === "string" && COLLABORATION_TOOLS.includes(tool.name)) });
+      continue;
+    }
     if (namespace.name !== "functions") continue;
     const own = namespace.tools.filter((tool) => isPlain(tool) && typeof tool.name === "string" && CODE_MODE_TOOLS.get(tool.name) === tool.type && (offerExec || tool.name !== "exec"));
     kept.push({ ...namespace, tools: own });
   }
   return { ...item, tools: kept };
 }
+
+/** Whether a request came from one of a session's sub-agents, as Codex's client says on each (x-openai-subagent, and
+ *  x-codex-parent-thread-id on a spawned thread's, as Codex 0.172 sends them). */
+export function subagentRequest(context: ProxyRequestContext | undefined): boolean {
+  const headers = context?.headers;
+  return headers !== undefined && (headers["x-openai-subagent"] !== undefined || headers["x-codex-parent-thread-id"] !== undefined);
+}
+
+/** The namespaces Codex offers its sub-agent tools in: a code-mode model's `collaboration`, a classic one's
+ *  `multi_agent_v1` (0.172). */
+const SUBAGENT_NAMESPACES: ReadonlySet<string> = new Set(["collaboration", "multi_agent_v1"]);
+
+/** Whether a request's tool is one that starts or steers a sub-agent: a namespace of them, or one by its own name. */
+const subagentTool = (tool: unknown): boolean =>
+  isPlain(tool) && typeof tool.name === "string" && ((tool.type === "namespace" && SUBAGENT_NAMESPACES.has(tool.name)) || (tool.type === "function" && (COLLABORATION_TOOLS as readonly string[]).includes(tool.name)));
+
+/** Codex's sub-agent tools in a code-mode request's `collaboration` namespace, as the pinned pane CLI (0.172.0) offers them
+ *  to a multi-agent V2 model with `[agents] enabled = true` (recorded with `codex debug prompt-input`), and the V1 names a
+ *  classic model's request carries as plain tools (test/tool-off.test.mjs). Kept only with `collaboration`. */
+export const COLLABORATION_TOOLS: readonly string[] = Object.freeze(["followup_task", "interrupt_agent", "list_agents", "send_message", "spawn_agent", "wait_agent", "send_input", "close_agent", "resume_agent"]);
 
 /** An event that is not whole by this many characters is not read: the answer is then reported as not watched. */
 const EVENT_CAP = 4 * 1024 * 1024;
@@ -441,6 +479,28 @@ export function planLimitOf(status: number, body: string): { message: string; co
   return named ? { message: PLAN_LIMIT_WORDS, code: PLAN_LIMIT_CODE } : undefined;
 }
 
+/**
+ * A stopped request's input as its provider counts it, asked at a LiteLLM gateway's Responses count
+ * (`/v1/responses/input_tokens`, the request's own path with `/input_tokens`), for a request sent at a path ending in
+ * `/responses` or `/chat/completions`. The count takes the request's model, its input (a Chat Completions request's
+ * messages, which the Responses input admits as items), its instructions and its tools. Its answer is read only when the
+ * provider itself counted (`litellm_count_source: "provider"`): the gateway's local estimate, or no source, is no
+ * count, and the stop keeps its bound.
+ */
+export const responsesStoppedCounter: StoppedInputCounter = {
+  path: (path) => {
+    const sent = /^(.*)\/(?:responses|chat\/completions)$/.exec(path);
+    return sent ? `${sent[1]}/responses/input_tokens` : undefined;
+  },
+  body: (body) => ({
+    ...(typeof body.model === "string" ? { model: body.model } : {}),
+    input: body.input ?? body.messages ?? [],
+    ...(typeof body.instructions === "string" ? { instructions: body.instructions } : {}),
+    ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
+  }),
+  tokensOf: (answer) => (isPlain(answer) && answer.litellm_count_source === "provider" && typeof answer.input_tokens === "number" ? answer.input_tokens : undefined),
+};
+
 export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
   const allowed = new Set(options.tools);
   const maxOutputTokens = options.maxOutputTokens ?? 32_000;
@@ -501,6 +561,8 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       inputAfter: responsesInputAfter,
       // What of it OpenAI is expected to read from its cache: the earlier request's whole input, in OpenAI's steps.
       cachedAfter: responsesCachedAfter,
+      // A stop behind a LiteLLM gateway, whose stream gives its input only at its end: its input as the provider counts it.
+      countStoppedInput: responsesStoppedCounter,
     }),
     // The content a web search feeds the model is billed as input, and neither it nor the searches one response runs has a
     // stated bound: a body that offers web search has no input bound (undefined), so its input is unmeasured (and never
@@ -535,11 +597,20 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     if (out.text !== undefined) out.text = textOptions(out.text);
     // Without the search now, its tool is dropped as a session without one drops it (DROPPED_TOOLS).
     if (out.tools !== undefined) out.tools = ownTools(out.tools, own, searchNow);
+    // A sub-agent's own request is offered no sub-agent tools, so a session's sub-agents go one level deep (the setting's
+    // one depth): Codex keeps that for a V1 model (max_depth) and not for a V2 one. Its client says so on every request of
+    // a sub-agent's thread (x-openai-subagent, with x-codex-parent-thread-id for a spawned one).
+    const child = options.collaboration === true && subagentRequest(context);
+    if (child && Array.isArray(out.tools)) out.tools = out.tools.filter((tool) => !subagentTool(tool));
     if (out.tool_choice !== undefined) out.tool_choice = toolChoice(out.tool_choice, own, searchNow);
+    if (Array.isArray(out.input)) {
+      out.input = out.input.map((item) => isPlain(item) && item.type === "tool_search_output" && Array.isArray(item.tools)
+        ? { ...item, tools: item.tools.map(catalogOffer) } : item);
+    }
     if (Array.isArray(out.input) && out.input.some((item) => isPlain(item) && item.type === "additional_tools")) {
       // While a script that yielded still runs, the model is offered `wait` and not `exec`: one script is live at a time.
       const offerExec = !cellRunning(out.input);
-      out.input = out.input.map((item) => codeModeCarrier(item, offerExec));
+      out.input = out.input.map((item) => codeModeCarrier(item, offerExec, options.collaboration === true && !child));
       // One `exec` is open at a time (the session's barrier for a code-mode call rests on it): a code-mode request that allows
       // parallel calls is refused, and one that says nothing is sent with them off. A classic request is as the CLI sent it.
       if (out.parallel_tool_calls !== undefined && typeof out.parallel_tool_calls !== "boolean") throw new ProxyRefusal(400, "parallel_tool_calls is not a boolean");

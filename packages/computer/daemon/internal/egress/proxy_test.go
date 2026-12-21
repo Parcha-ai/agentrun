@@ -248,6 +248,80 @@ func TestOpenRefusesMetadataPrivateLoopbackAndTheMachinesOwnAddress(t *testing.T
 	}
 }
 
+// Mail is refused by its port before any lookup, open or a list, over CONNECT, plain HTTP and SOCKS alike; 80 and 443
+// on the same host still reach it.
+func TestMailPortsAreRefusedBeforeAnyLookupOpenOrAList(t *testing.T) {
+	names := map[string][]string{"smtp.example.com": {"93.184.215.14"}}
+	allow, err := ParseAllow("smtp.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := newHarness(t, nil, names)
+	for _, target := range []string{"smtp.example.com:25", "smtp.example.com:465", "smtp.example.com:587", "smtp.example.com:2525", "93.184.215.14:25", "93.184.215.14:2525"} {
+		status, refused, _ := open.connect(t, target)
+		if !strings.HasPrefix(status, "403") || refused != "smtp" {
+			t.Errorf("open: CONNECT %s: %q refused %q; want 403 smtp", target, status, refused)
+		}
+	}
+	via, err := url.Parse("http://" + open.address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(via)}, Timeout: wait}
+	answer, err := client.Get("http://smtp.example.com:587/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = answer.Body.Close()
+	if answer.StatusCode != 403 || answer.Header.Get("x-egress-refused") != "smtp" {
+		t.Errorf("open: GET smtp.example.com:587: %d refused %q; want 403 smtp", answer.StatusCode, answer.Header.Get("x-egress-refused"))
+	}
+	for _, port := range []int{25, 2525} {
+		if code, _ := open.socksConnect(t, "smtp.example.com", port); code != 2 {
+			t.Errorf("open: socks CONNECT smtp.example.com:%d: reply %d; want 2, not allowed", port, code)
+		}
+	}
+	if !slices.Equal(SMTPPorts, []int{25, 465, 587, 2525}) {
+		t.Errorf("SMTPPorts %v; want 25, 465, 587 and 2525, as the Docker proxy's SMTP_PORTS", SMTPPorts)
+	}
+	if got := open.lookups(); len(got) != 0 {
+		t.Fatalf("open: looked up %q; want no lookup for a mail port", got)
+	}
+	if got := open.dials(); len(got) != 0 {
+		t.Fatalf("open: dialled %q; want no dial for a mail port", got)
+	}
+	if status, refused, _ := open.connect(t, "smtp.example.com:443"); !strings.HasPrefix(status, "200") || refused != "" {
+		t.Fatalf("open: CONNECT smtp.example.com:443: %q refused %q; want 200", status, refused)
+	}
+	listed := newHarness(t, &allow, names)
+	for _, target := range []string{"smtp.example.com:587", "smtp.example.com:2525"} {
+		// A listed host on a mail port is refused as mail (class smtp), not as off the list.
+		if status, refused, _ := listed.connect(t, target); !strings.HasPrefix(status, "403") || refused != "smtp" {
+			t.Errorf("list: CONNECT %s: %q refused %q; want 403 smtp", target, status, refused)
+		}
+	}
+	if got := listed.dials(); len(got) != 0 {
+		t.Fatalf("list: dialled %q; want none", got)
+	}
+}
+
+// An open proxy's default budget of connections in all is MaxOpenConnections, a list's MaxConnections.
+func TestTheConnectionBudgetIsLargerWhenOpen(t *testing.T) {
+	allow, err := ParseAllow("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ConnectionBudget(nil); got != MaxOpenConnections {
+		t.Errorf("open: budget %d; want %d", got, MaxOpenConnections)
+	}
+	if got := ConnectionBudget(&allow); got != MaxConnections {
+		t.Errorf("list: budget %d; want %d", got, MaxConnections)
+	}
+	if MaxOpenConnections <= MaxConnections {
+		t.Fatalf("MaxOpenConnections %d is not above MaxConnections %d", MaxOpenConnections, MaxConnections)
+	}
+}
+
 // Plain HTTP goes to the request URI's host, in origin form, with that host as its Host; a refused one never leaves.
 func TestOpenForwardsPlainHTTPInOriginFormAndRefusesMetadata(t *testing.T) {
 	h := newHarness(t, nil, map[string][]string{"example.com": {"93.184.215.14"}})
