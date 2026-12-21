@@ -11,7 +11,7 @@
 // machine through a copy at a path of the test's (WarmCopy's `path`), where files, links and FIFOs can be planted.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -70,8 +70,45 @@ const TOKEN = `ghs_${"W".repeat(36)}`;
 const AUTHORIZATION = `Basic ${Buffer.from(`x-access-token:${TOKEN}`).toString("base64")}`;
 const MINT = async () => ({ ok: true, token: TOKEN, expires_at: Date.now() + 3600_000 });
 
-/** The copy step's private folders (COPY_SCRIPT's /tmp/agentrun-warm-<claim>) on this machine now. */
-const privateFolders = () => readdirSync("/tmp").filter((name) => name.startsWith("agentrun-warm-"));
+/** The private folders a checkout of claim `claim` makes in /tmp (its script's $P, its copy step's $T) that are still
+ *  there: none once it is over. */
+const claimFolders = (claim) => [`/tmp/agentrun-checkout-${claim}`, `/tmp/agentrun-warm-${claim}`].filter((path) => existsSync(path));
+
+/** The claim of a landed checkout in `repo` (its .git/agentrun-complete). */
+const claimOf = (repo) => readFileSync(join(repo, ".git", "agentrun-complete"), "utf8").trim();
+
+/** `fn` with this process's temporary folder (os.tmpdir(): every mkdtemp of the checkout and its copy step) a folder of
+ *  the row's own, so what is left there is the row's alone; that folder's entries after. The rows of a file run one at
+ *  a time. */
+async function inOwnTmp(dir, fn) {
+  const own = join(dir, "tmp");
+  mkdirSync(own, { recursive: true });
+  const was = process.env.TMPDIR;
+  process.env.TMPDIR = own;
+  try {
+    return { value: await fn(), left: () => readdirSync(own) };
+  } finally {
+    if (was === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = was;
+  }
+}
+
+/** The claim of the checkout whose git is waiting on `url` now: its private folder ($P, /tmp/agentrun-checkout-<claim>) is
+ *  the waiting git's working folder. */
+function claimWaitingOn(url) {
+  for (const pid of readdirSync("/proc")) {
+    if (!/^\d+$/.test(pid)) continue;
+    let line = "";
+    let cwd = "";
+    try {
+      line = readFileSync(`/proc/${pid}/cmdline`, "latin1");
+      cwd = readlinkSync(`/proc/${pid}/cwd`);
+    } catch { continue; }
+    const claim = /^\/tmp\/agentrun-checkout-([0-9a-f-]{36})$/.exec(cwd)?.[1];
+    if (claim && line.includes(url)) return claim;
+  }
+  return undefined;
+}
 
 /** Processes whose command line names `text`. */
 const procsNaming = (text) => execFileSync("ps", ["-eo", "args="], { encoding: "utf8" }).split("\n").filter((line) => line.includes(text) && !line.includes("ps -eo"));
@@ -465,10 +502,10 @@ test("a stop (a lost claim) during the copy step ends every process of it, nothi
   const watch = setInterval(() => { if (stalled.length > 0) stop.abort(new Error("stopped")); }, 20);
   t.after(() => clearInterval(watch));
   const revoked = [];
-  const before = new Set(privateFolders());
   // The claim's hold on the checkout (the spec's holds): what its end runs when the claim is lost.
   let part;
-  const made = await repoCheckout({ workspace: localWorkspace(folder), repo: "acme/widgets", input: { content: "x" }, web, branch: "agentrun/r1", warm: () => ({ path: join(dir, "warm") }), mint: MINT, revoke: async (token) => { revoked.push(token); }, signal: stop.signal, held: (one) => { part = one; } }).then((value) => ({ value }), (error) => ({ error }));
+  const own = await inOwnTmp(dir, () => repoCheckout({ workspace: localWorkspace(folder), repo: "acme/widgets", input: { content: "x" }, web, branch: "agentrun/r1", warm: () => ({ path: join(dir, "warm") }), mint: MINT, revoke: async (token) => { revoked.push(token); }, signal: stop.signal, held: (one) => { part = one; } }).then((value) => ({ value }), (error) => ({ error })));
+  const made = own.value;
   assert.ok(stalled.length > 0, "the copy step reached its fetch");
   assert.ok(made.error, "the stop ends the call");
   // The claim lost during the copy step: its end leaves the landed checkout, which the run's next claim keeps.
@@ -479,7 +516,9 @@ test("a stop (a lost claim) during the copy step ends every process of it, nothi
   await new Promise((resolve) => setTimeout(resolve, 1500));
   const left = execFileSync("ps", ["-eo", "comm=,args="], { encoding: "utf8" }).split("\n").filter((line) => /^(git|git-remote-http|sh|sleep)\b/.test(line) && line.includes(web));
   assert.deepEqual(left, [], "no process of the copy step is left");
-  assert.deepEqual(privateFolders().filter((name) => !before.has(name)), [], "the copy step's private folder is gone");
+  // This claim's private folders alone: another run on the machine leaves its own.
+  assert.deepEqual(claimFolders(claimOf(join(folder, CHECKOUT_DIR))), [], "the checkout's and the copy step's private folders are gone");
+  assert.deepEqual(own.left(), [], "no temporary folder of the checkout or its copy step is left");
 });
 
 test("the token is revoked exactly once on every way out: a stop during the checkout's exec (Mode 1), an exec Archil refuses, a stop during the copy step on Archil (at once, while that exec runs on), and a run that lands", { timeout: 120_000 }, async (t) => {
@@ -500,8 +539,18 @@ test("the token is revoked exactly once on every way out: a stop during the chec
     const watch = setInterval(() => { if (proxy.stalled.length > 0) stop.abort(new Error("stopped")); }, 20);
     t.after(() => clearInterval(watch));
     const { revoked, ...keys } = once();
-    await assert.rejects(repoCheckout({ workspace: localWorkspace(folder), repo: "acme/widgets", input: { content: "x" }, web: proxy.url, branch: "agentrun/m1", ...keys, signal: stop.signal }), /stopped/);
+    let part;
+    let claim;
+    const watchClaim = setInterval(() => { claim ??= claimWaitingOn(proxy.url.replace("http://", "")); }, 20);
+    t.after(() => clearInterval(watchClaim));
+    const own = await inOwnTmp(dir, () => assert.rejects(repoCheckout({ workspace: localWorkspace(folder), repo: "acme/widgets", input: { content: "x" }, web: proxy.url, branch: "agentrun/m1", ...keys, signal: stop.signal, held: (one) => { part = one; } }), /stopped/));
+    clearInterval(watchClaim);
     assert.deepEqual(revoked, [TOKEN], "a stop during the checkout's exec");
+    // The claim's end (its release) takes what the killed exec left: its private folder and its temporary one.
+    assert.ok(claim, "the stopped checkout's claim was seen");
+    await part.end();
+    assert.deepEqual(claimFolders(claim), [], "the stopped checkout's private folder is gone after the claim's end");
+    assert.deepEqual(own.left(), [], "no temporary folder of the checkout is left");
   }
   // Mode 2, Archil refuses every exec (no exec in the disk's region): the checkout with the copy, then without it.
   {
@@ -697,6 +746,30 @@ test("a borrow that fails (GitHub never answering the borrowing fetch) costs the
   assert.deepEqual(quick.seen.map(({ script, mounted, timeoutMs }) => [script, mounted, script === "checkout" ? timeoutMs : "-"]), [["checkout", true, budget], ["checkout", false, budget], ["copy", true, "-"]], "the borrow, then the fallback in its own exec with the whole time, then the copy step");
   assert.deepEqual(quick.seen.map(({ landed }) => landed), [false, false, true], "the copy step runs only once the checkout has landed");
   assert.deepEqual(quick.revoked, [TOKEN], "one revoke over both checkout execs and the copy step");
+});
+
+test("a failed borrow's rerun (Mode 1 path): the first attempt's temporary folder goes, and the rerun fetches with a live token: the revoke comes after both execs", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const { base } = pullRepo(gh, "acme/widgets");
+  // A GitHub that takes the token until it is revoked, and refuses it after, as GitHub does.
+  let live = true;
+  const upstream = await gitHttp(t, gh, { authorization: (given) => live && given === AUTHORIZATION });
+  const warm = join(dir, "warm");
+  const first = await checkout(dir, "r1", { web: upstream.url, warm, mint: MINT, revoke: async () => {} });
+  assert.equal(first.made.copy, "built", first.made.note);
+  // The borrowing fetch (its "have" lines) is never answered: the borrow fails at its share, and the checkout runs again.
+  const proxy = await stallingProxy(t, upstream.url, (req, body) => req.method === "POST" && body.includes("have "));
+  const revoked = [];
+  const own = await inOwnTmp(dir, () => checkout(dir, "r2", { web: proxy.url, warm, timeoutMs: 8_000, mint: MINT, revoke: async (token) => { revoked.push(token); live = false; } }));
+  const two = own.value;
+  assert.ok(proxy.stalled.length > 0, "the borrowing fetch was sent");
+  assert.ok(existsSync(join(two.repo, ".git")), `the rerun lands with the token live: ${two.made.note}`);
+  assert.equal(git(two.repo, "rev-parse", "HEAD"), base);
+  assert.equal(two.made.warm, "none");
+  assert.deepEqual(revoked, [TOKEN], "revoked once, after both execs");
+  assert.deepEqual(own.left(), [], "neither attempt's temporary folder is left");
+  assert.deepEqual(claimFolders(claimOf(two.repo)), [], "no private folder of the claim is left");
 });
 
 test("the copy step enters the copy's real folder once (cd -P) and checks where it landed; a link at objects or objects/pack refuses a refresh: nothing is written through a link", { timeout: 120_000 }, async (t) => {
