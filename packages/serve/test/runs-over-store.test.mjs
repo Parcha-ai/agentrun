@@ -7,6 +7,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { serve } from "./support.mjs";
 
 const { openSqliteStore, RunFinal, StoreLaunchMissing } = await import("../dist/store/index.js");
 const { archiveRun, approve, cancel, message, pause, raiseCap, resume, startRun, stop, WAITS_ON_A_PERSON, modeNotExpected, takesAs } = await import("../dist/runs-over-store.js");
@@ -1316,5 +1319,98 @@ test("control launch reads propagate storage errors and write no command", async
       (error) => error === failure,
     );
     assert.deepEqual(await commandsOf(store, id), []);
+  }
+});
+
+
+test("a finishing computer hold refuses a steer while an active hold accepts it", async (t) => {
+  const { journalHeld } = await import("../dist/runner/held-run.js");
+  const { store, api } = await serve(t, { runner: false });
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
+  const id = "run-1";
+  await store.runs.create({ id, agentId: "a1", revisionId: "r1" }, { body: { input: { content: "Start." } } });
+  const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const root = 1;
+  const entry = async (kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: root, kind, data } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: root } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: root, kind: "pi.user", model: [{ role: "user", content: "Start." }] } },
+  ], BACKGROUND_CONTEXT);
+  let ended;
+  const endedCommitted = new Promise((resolve) => { ended = resolve; });
+  const commit = async (entries) => {
+    await commitWrites(journal, await Promise.all(entries.map(({ kind, data }) => entry(kind, data))), BACKGROUND_CONTEXT);
+    if (entries.some((e) => e.kind === "computer.held" && e.data.state === "ended")) ended();
+  };
+  const hold = journalHeld({ minutes: 1 }, commit);
+  await hold.up([]);
+  const start = hold.decide({ id: 10, kind: "computer_start", body: {} });
+  await start.write();
+  const active = await momentOverStore(store, id);
+  assert.equal(active.heldIdle, true);
+
+  let cut;
+  const stopped = new Promise((resolve) => { cut = resolve; });
+  const waiting = hold.heldAtEnd(stopped);
+  try {
+    while (hold.state() !== "ended") await new Promise((resolve) => setImmediate(resolve));
+    await endedCommitted;
+    const refused = await api("POST", `/runs/${id}/messages`, { content: "Check.", expect_mode: "steer" });
+    assert.deepEqual([refused.status, refused.body.error?.details], [412, { reason: "mode_not_expected", mode: "follow_up" }]);
+    assert.equal((await commandsOf(store, id)).length, 0);
+  } finally {
+    cut();
+    await waiting;
+  }
+  await commit([{ kind: "computer.held", data: { state: "started", minutes: 1, at: Date.now() } }]);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "Continue.", expect_mode: "steer" })).status, 202);
+});
+
+
+test("a desktop hand-back refuses a steer until a new computer comes up", async (t) => {
+  const { journalHold } = await import("../dist/runner/computer-journal.js");
+  const { computerHold } = await import("../dist/workspace/computer-hold.js");
+  const { store, api } = await serve(t, { runner: false });
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
+  const id = "run-1";
+  await store.runs.create({ id, agentId: "a1", revisionId: "r1" }, { body: { input: { content: "Start." } } });
+  const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const root = 1;
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: root } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: root, kind: "pi.user", model: [{ role: "user", content: "Start." }] } },
+  ], BACKGROUND_CONTEXT);
+  const commit = async (entries) => commitWrites(journal, await Promise.all(entries.map(async ({ kind, data }) => ({
+    type: "entry", value: { id: await journal.mintId(), conversationId: root, kind, data },
+  }))), BACKGROUND_CONTEXT);
+  const hold = computerHold();
+  const writer = journalHold(id, { kind: "desktop", hold }, commit);
+  await writer.up();
+  assert.equal(hold.take(), true);
+  await writer.settled();
+  let cut;
+  const waiting = writer.heldAtEnd(new Promise((resolve) => { cut = resolve; }));
+  try {
+    await writer.settled();
+    assert.equal(hold.state(), "person");
+    const refused = await api("POST", `/runs/${id}/messages`, { content: "Check.", expect_mode: "steer" });
+    assert.deepEqual([refused.status, refused.body.error?.details], [412, { reason: "mode_not_expected", mode: "follow_up" }]);
+    assert.deepEqual(await commandsOf(store, id), []);
+  } finally {
+    cut();
+    await waiting;
+    writer.detach();
+    hold.close();
+  }
+  const nextHold = computerHold();
+  const next = journalHold(id, { kind: "desktop", hold: nextHold }, commit);
+  try {
+    await next.up();
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "Continue.", expect_mode: "steer" })).status, 202);
+  } finally {
+    next.detach();
+    nextHold.close();
   }
 });
