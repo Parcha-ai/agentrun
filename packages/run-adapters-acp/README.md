@@ -39,8 +39,9 @@ entries.
   script's `{ "sha256" }`, the `{ "rest" }` a supervisor hands its child); a helper's child that no entry names is
   still the agent's own. A trip, a stop or the agent's exit ends every process below the agent (stopped first, so none
   it starts meanwhile is missed) and every process group one was seen in, the agent's own included: the group whole
-  while a process read in it is in it still and its session is one made below the agent (the agent's own, or one a
-  process below it leads), else each process read in it one by one.
+  while it holds a process, each in the session it was read in, and that session is one made below the agent (the
+  agent's own, or one a process below it leads), else each process read in it one by one. A group is kept from look to
+  look while it holds a process, so a child a supervisor leaves as it ends goes too.
 - A plan-billed agent (`billing: { kind: "plan", maxTurns, maxToolCalls }`) is stopped at the owner's limits with
   `ACP_TURN_LIMIT` or `ACP_TOOL_CALL_LIMIT`: the adapter counts `session/prompt` turns and tool calls itself.
 
