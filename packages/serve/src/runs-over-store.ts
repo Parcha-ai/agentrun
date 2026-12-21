@@ -42,7 +42,9 @@ import { uuidv7 } from "./ids.js";
 import { importedAgentId } from "./workspace/disk-import.js";
 import { redacted, redactedOutput, redactedOutputWhole } from "./key-refusal.js";
 import { chooseWorkflows, learnedSection, type LearningMode, learnsOf, RUN_LEARNING_USE, type Seed, type Shown } from "./learning.js";
-import { thinkingLevel } from "./model.js";
+import { MODEL_PROVIDER, thinkingLevel } from "./model.js";
+import { hostLoginModel, modelAccessOf, modelAccessRunIssues } from "./model-access.js";
+import { webModelSpends } from "./decisions.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
@@ -1604,6 +1606,16 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const ownRepo = (entry.revision?.body as { repo?: unknown } | undefined)?.repo;
   const picked = trigger ? {} : repoOf(await (deps.boundRepos?.(entry.agent.id, typeof ownRepo === "string" ? ownRepo : undefined) ?? { repos: [], open: false }), namedRepo, githubTargetOf(typeof input.content === "string" ? input.content : undefined) !== undefined);
   if (picked.refused) throw invalid([{ field: "repo", reason: "not_allowed", message: picked.refused }]);
+  // A model login its host supplies (RunCreate `model_access`, model-access.ts): its body's fields were checked with the
+  // rest; here what the run became, before anything is written. Its model is pinned to Anthropic's own Claude model, one
+  // the gateway names included, so no request of it is ever routed to the gateway (provider.ts providerFor).
+  const modelAccess = modelAccessOf(body.model_access);
+  if (modelAccess) {
+    const mode = native ? "native run" : trigger ? "trigger's run" : mediaProgram ? "media program" : agentless ? "computer held with no agent" : hold !== undefined ? "held run" : pane !== undefined ? "pane" : undefined;
+    const accessIssues = modelAccessRunIssues({ kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [], webSpends: webModelSpends(planeEnv, plane.jev === "off") }, MODEL_PROVIDER);
+    if (accessIssues.length) throw invalid(accessIssues);
+  }
+  const pinnedModel = modelAccess ? hostLoginModel(model, MODEL_PROVIDER) : model;
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
@@ -1653,7 +1665,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(trigger ? { trigger } : {}),
     ...caller,
     ...(from ? { inputOrigin: from } : {}),
-    ...(model ? { model } : {}),
+    ...(pinnedModel ? { model: pinnedModel } : {}),
+    ...(modelAccess ? { modelAccess } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     ...(pinWorkspace && checked?.paneDiskRegion && checked.paneDiskRegion !== archilDisk?.region ? { paneDiskRegion: checked.paneDiskRegion } : {}),
     // With no agent, refused in NO_AGENT's words whatever its model would say: its agent never starts (computer-held.ts).

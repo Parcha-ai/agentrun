@@ -188,6 +188,7 @@ import { runCutValues } from "./run-cut.js";
 import { mediaLaunch, readLaunchBody, type StartCheck } from "./run-launch.js";
 import { defaultTools, runTools } from "./default-tools.js";
 import { serverKeyMissing } from "./run-model-key.js";
+import { modelAccessBodyIssues, modelLoginServed } from "./model-access.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, runExport } from "./run-export.js";
@@ -1136,6 +1137,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  run is handed a GitHub installation token the launch hook's host gives for the run, in that command's environment
        *  alone. Only on a server with a launch hook, which its answer says (the capabilities route); false here. */
       github_operator: false as boolean,
+      /** A run's start takes `model_access` (modellogin/1, model-access.ts): its model requests go on a model login its host
+       *  supplies. Only on a server with a launch hook whose runs are each a user of their own, which its answer says (the
+       *  capabilities route); false here. */
+      model_login: false as boolean,
       /** A run's start and a message take `onepassword_token` (runonepassword/1, onepassword/run-token.ts): the run's own
        *  1Password service account token, sealed with its launch and handed to each of its shell commands as
        *  OP_SERVICE_ACCOUNT_TOKEN. The capabilities route answers it against the live runners' builds (runner/presence.ts
@@ -4021,6 +4026,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Its GitHub token from the launch hook's host (githuboperator/1): only where there is a host to ask.
     if (body.github !== undefined && body.github !== GITHUB_OPERATOR) issues.push({ field: "github", reason: "not_an_option", message: `github is "${GITHUB_OPERATOR}": each shell command of the run is handed a GitHub installation token the launch hook's host gives for the run. Absent: no command is handed one.` });
     else if (body.github === GITHUB_OPERATOR && !options.launchHook) issues.push({ field: "github", reason: "not_allowed", message: `github "${GITHUB_OPERATOR}" asks the launch hook's host for the run's GitHub token, and this server has no launch hook (${LAUNCH_HOOK_URL_ENV} and ${LAUNCH_HOOK_SECRET_ENV}).`, fix: `Remove github, or start the run on a server with a launch hook (capabilities.features.github_operator).` });
+    // A model login its host supplies (modellogin/1, model-access.ts): its shape, this server's host and isolation, and
+    // the body's own fields that would run it another way; who may send it is the route's check (run-create.ts).
+    issues.push(...modelAccessBodyIssues(body, { launchHook: options.launchHook !== undefined, isolation }));
     // Open egress for its computer (runegress/1): "open" alone; who may send it is the route's check (run-create.ts).
     issues.push(...runEgressIssues(body.egress));
     // Whether the run's harness may start sub-agents, over its revision's and the server's (subagents-setting.ts).
@@ -4314,7 +4322,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
       // One read of the computers' view: the kinds offered (computers.ts computerCapabilities) and the providers ready here.
       const computerView = await computersOf().view({ scoped: workspaceNow() !== undefined });
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: modelLoginServed({ launchHook: options.launchHook !== undefined, isolation }), message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)

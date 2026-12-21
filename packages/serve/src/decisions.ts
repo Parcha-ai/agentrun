@@ -98,6 +98,16 @@ export function jevRoute(env: NodeJS.ProcessEnv) {
   return jevKey(env)?.route ?? (jevGatewayBase(env) ? "gateway" : undefined);
 }
 
+/** For a run on a model login its host supplies (model-access.ts): whether its web tools would spend a model on a key of
+ *  the server's (`env`, the server's): Jev checks and ranks their pages on its own TypeSafe or OpenRouter key, or on its
+ *  operator's route, unless Jev is off for web tools (on the server, or in the run's plane: `jevOff`). Jev on the gateway
+ *  route spends a run's own model key alone, which such a run holds none of, so it spends nothing there. */
+export function webModelSpends(env: NodeJS.ProcessEnv, jevOff: boolean): boolean {
+  if (jevOff || webJevOff(env)) return false;
+  const route = jevRoute(env);
+  return route !== undefined && route !== "gateway";
+}
+
 export function pageGuardStatus(env: NodeJS.ProcessEnv) {
   const { mode } = pageGuardFrom(env);
   const hosted = hostedJev(env);
