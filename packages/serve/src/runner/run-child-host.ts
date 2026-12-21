@@ -147,8 +147,8 @@ import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
 import { runnerSendDay } from "../browser-sends.js";
 import { launchOnItsDisk, personStarted, readLaunchBody, type RunLaunch } from "../run-launch.js";
-import { claimRefusal, MODEL_ACCESS_CODES } from "../model-access.js";
-import { runnerModelLogin } from "./host-model-login.js";
+import { claimRefusal, MODEL_ACCESS_CODES, MODEL_LOGIN_FAILURES } from "../model-access.js";
+import { HostModelLoginRefused, runnerModelLogin } from "./host-model-login.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, RunRow, Store } from "../store/store.js";
 import type { MonidPinBody } from "../store/index.js";
@@ -2084,8 +2084,10 @@ export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data"
       // says it has a hook to ask (its learning_judge row's relay); a row that can't be read is none.
       source: await readLearningJudge(deps.store.settings).then((row) => row !== "unreadable" && row?.relay === true, () => false),
     });
-    // Its login missing is the sign-in its harness needs (failure harness_signin); any other is the run refused here.
-    if (refusal) throw new ClaimRefused(refusal.words, { failure: refusal.code === MODEL_ACCESS_CODES.noSource ? "harness_signin" : "refused" });
+    // Its login missing is the sign-in its harness needs: typed as every failure of the hand-off is (model_login_no_host,
+    // failure harness_signin), so a caller tells it by its code. Any other is the run refused here.
+    if (refusal?.code === MODEL_ACCESS_CODES.noSource) throw new HostModelLoginRefused(MODEL_LOGIN_FAILURES.noHost, "its server has no launch hook to fetch it from");
+    if (refusal) throw new ClaimRefused(refusal.words, { failure: "refused" });
     // A process of its own, on no login of this machine's and no key: its login comes from its host alone, per ask.
     return OFF_LOGIN;
   }

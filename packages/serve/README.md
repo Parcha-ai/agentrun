@@ -6523,7 +6523,7 @@ The server, the store's relay and the runner carry ciphertext alone.
 1. **Where.** Only on a runner whose runs are each a user of their own (`run_isolation` `uid`): the run's own process
    (its worker) makes a new X25519 key pair at each claim and keeps the private key in memory, never on disk or in an
    argument. A claim anywhere else is refused (`claim-refused`, cause `refused`), and one on a server with no launch
-   hook is refused with cause `harness_signin`.
+   hook is refused with cause `harness_signin` and code `model_login_no_host`.
 2. **The ask.** Before the run's Claude Code CLI starts, and again after Anthropic refused the token it holds, the
    runner POSTs to the hook, signed as every hook ask is (`user-agent: agentrun-serve-model-login/1`), and waits at most
    10 s:

@@ -200,7 +200,15 @@ test("per-run process (run-child-host staysInRunner): a run on its host's login 
   });
   await refused("plain", { kind: "process", why: "test" }, CODES.isolation);
   await refused("keyed", users, CODES.modelKey);
-  await refused("plain", users, CODES.noSource);
+  // No hook to ask is the run's model login missing, typed as every other failure of the hand-off is
+  // (model_login_no_host, failure harness_signin), so a caller tells it apart by its code.
+  await assert.rejects(staysInRunner(deps, "claude-agent", launch, "plain", users), (error) => {
+    assert.equal(error.name, "HostModelLoginRefused");
+    assert.equal(error.code, "model_login_no_host");
+    assert.equal(error.failure, "harness_signin");
+    assert.ok(error.message.startsWith("model_login_no_host: this run is on a model login its host supplies, and "), error.message);
+    return true;
+  });
   // The server says it has a launch hook to ask (its learning_judge row's relay): the claim is a process of its own,
   // handed no login of this machine's (the login comes from its host, per ask).
   const { writeLearningJudge } = await import("../dist/learning-judge.js");
