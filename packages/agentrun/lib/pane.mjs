@@ -187,8 +187,9 @@ export async function checkPaneAgent({ cli, target, io, say, agent, harness = "c
 /** The agent `repo` is, for the CLI `name`: the first made of those bound to it on `harness`, whichever CLI made it,
  *  else one made now. Agents bound to it on other harnesses alone refuse the start, in words, before any run: a run of
  *  one runs its own harness, which the CLI's client never attaches to. A new one runs `harness` on a sandbox with the repo bound (the pane checks it out in its workspace),
- *  on the computer and model of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is
- *  a sandbox (a pane needs both), else an E2B sandbox and `model` (none: the server's). Its id is the repo's name, made unique
+ *  on the computer of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is a sandbox
+ *  (a pane needs one), else an E2B sandbox; on that agent's model when it names one, whatever its computer, else `model`
+ *  (none: the server's). Its id is the repo's name, made unique
  *  (agentIdOf); an id taken meanwhile (by an archived agent, or another pane CLI in the same checkout) reads the list
  *  again, which may now hold the repo's agent, before the next is tried. `pane`, the pane the start asks for (--pane):
  *  a name other than main is checked against the server before an agent is made (namedPaneCheck), so a start the server
@@ -212,7 +213,7 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
       if (refused) throw cli.fail(REFUSED, `${say}: ${refused}`);
       // Bound with no checkout: its runs start with no copy of the repository in their workspace.
       if (bound.definition?.checkout === undefined) io.stderr.write(`${say}: agent ${printable(bound.agent_id)} has no checkout, so its run starts with no copy of ${repo}; set "checkout": "repository" in its definition to have each run check it out\n`);
-      io.stderr.write(`agentrun ${name}: agent ${bound.agent_id}, bound to ${repo}${others.length ? ` (also bound to it: ${others.map((agent) => agent.agent_id).join(", ")}; --agent picks another)` : ""}\n`);
+      io.stderr.write(`agentrun ${name}: agent ${printable(bound.agent_id)}, bound to ${repo}${others.length ? ` (also bound to it: ${others.map((agent) => printable(agent.agent_id)).join(", ")}; --agent picks another)` : ""}\n`);
       return bound.agent_id;
     }
     for (const agent of agents) if (typeof agent?.agent_id === "string") taken.add(agent.agent_id);
@@ -234,7 +235,7 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
       taken.add(id);
       continue;
     }
-    if (made.refused) throw cli.fail(1, `No agent was made for ${repo}: ${made.refused.code}: ${made.refused.message} Name one with --agent AGENT_ID.`);
+    if (made.refused) throw cli.fail(1, `No agent was made for ${repo}: ${spoken(made.refused.code)}: ${spoken(made.refused.message)} Name one with --agent AGENT_ID.`);
     io.stderr.write(`agentrun ${name}: made agent ${id} for ${repo}\n`);
     return id;
   }
@@ -550,7 +551,7 @@ export async function startPane({ cli, target, io, say, agent, body, missing }) 
   if (unread) throw paneReadFailed({ cli, say, name: body.pane_name, refused: unread, missing });
   const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, body);
   if (made.refused) {
-    const words = `${made.refused.code}: ${made.refused.message}`;
+    const words = `${spoken(made.refused.code)}: ${spoken(made.refused.message)}`;
     // A workspace out of credits (402 insufficient_credits): where to add funds, from the refusal.
     const funds = fundsLine(made.refused, consoleOf(target.base));
     const extra = missing && made.refused.code === "not_found" ? missing : funds;
@@ -702,6 +703,13 @@ const REFUSAL_MAX = 16 * 1024;
 const REFUSAL_READ_MS = 2_000;
 /** The most of a server's refusal message printed. */
 const REFUSAL_CHARS = 300;
+/** The marks printable leaves that change how a line reads, unseen (as pi-tui.mjs inert cuts them): the Arabic letter mark,
+ *  zero-width spaces and joiners, the left-to-right and right-to-left marks, and the byte-order mark. */
+const MARKS = /[\u061c\u200b-\u200f\ufeff]/g;
+/** A server's words as these commands print them: on one line with no control character (printable), none of the
+ *  invisible marks (MARKS) either, and at most `max` characters, so a word the server sends can't move the cursor,
+ *  retitle the terminal, write its clipboard or reorder the line it is on. */
+export const spoken = (words, max = REFUSAL_CHARS) => printable(String(words ?? "").replace(MARKS, "")).slice(0, max);
 
 /** A refused handshake's answer `raw` (its bytes as latin1 text: one character a byte) read as HTTP reads it: its body,
  *  de-chunked when it came `Transfer-Encoding: chunked` (as an edge re-frames an origin's answer, keeping the connection
@@ -745,7 +753,7 @@ export function refusalMessage(raw) {
   } catch {
     return undefined;
   }
-  const shown = typeof said === "string" ? printable(said).slice(0, REFUSAL_CHARS) : "";
+  const shown = typeof said === "string" ? spoken(said) : "";
   return shown || undefined;
 }
 
@@ -829,7 +837,7 @@ export const attachPath = (target, runId, cli) => `${new URL(target.base).pathna
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
  *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
  *  returns), as an attached TUI ends with the run, instead of a failure. */
-export async function paneUp({ cli, target, io, runId, path, name, label, say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403 }) {
+export async function paneUp({ cli, target, io, runId, path, name, label, say = (phase) => io.stderr.write(`agentrun ${name}: ${spoken(phase)}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403 }) {
   const base = new URL(target.base);
   const until = Date.now() + READY_MS;
   let said = "";
@@ -868,13 +876,13 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
     // 404: no run of that id the caller may see; the route's 404 meanwhile is a session not up yet.
     if (read.refused?.status === 404) throw cli.fail(1, `Run ${runId} was not found.`);
     // 503: a server still starting (its store opening), waited for like a session not yet up.
-    if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${read.refused.code}: ${read.refused.message}`);
+    if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${spoken(read.refused.code)}: ${spoken(read.refused.message)}`);
     const run = read.answer ?? {};
     const over = endOf(run);
     if (over) {
       if (ended) return ended(over);
       // Why it ended, where its read says (a failed run's error), so the person sees the reason, not only the end.
-      const why = typeof run.error?.message === "string" && run.error.message ? `: ${run.error.message}` : ".";
+      const why = typeof run.error?.message === "string" && run.error.message ? `: ${spoken(run.error.message)}` : ".";
       throw cli.fail(1, `Run ${runId} ended (${over}) before its ${label} came up${why}`);
     }
     const phase = read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "";

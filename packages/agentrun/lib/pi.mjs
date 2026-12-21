@@ -80,8 +80,9 @@ export const PI = {
     } catch (error) {
       await ownRun?.("its terminal never attached");
       starting?.off();
-      // A failure said by the code the TUI commands share (a refused start, a refused attach) holds the server's words.
-      throw Number.isInteger(error?.code) && typeof error.message === "string" ? cli.fail(error.code, inert(error.message)) : error;
+      // A failure said by the code the TUI commands share (a refused start, a refused attach) holds the server's words, each
+      // cut where it was read (pane.mjs spoken); the line as a whole is printed on one line, inert, as the server's words are.
+      throw Number.isInteger(error?.code) && typeof error.message === "string" ? cli.fail(error.code, printable(inert(error.message))) : error;
     }
     if (over !== undefined) {
       starting?.off();
