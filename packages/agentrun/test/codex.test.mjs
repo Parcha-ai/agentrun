@@ -1199,9 +1199,11 @@ const A_ID = memberId("team-1", TOKEN);
 const A_AGENT = `wabc-${A_ID}`;
 const B_AGENT = `wabc-${memberId("team-1", TOKEN_B)}`;
 /** The agent `agentrun codex` makes for member A on cloud, on `place`. */
-const cloudCodex = (place) => ({ id: A_ID, name: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace.", harness: "codex", place, approvals: "never", tools: OWN_TOOLS });
+const cloudCodex = (place) => ({ id: A_ID, name: "codex", instructions: TODAY, harness: "codex", place, approvals: "never", tools: OWN_TOOLS });
 const TOOLS_BEFORE = ["read", "write", "bash"];
-const OWN_TOOLS = [...TOOLS_BEFORE, "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"];
+const BEFORE = "You are Codex, run by agentrun codex: you work in /workspace.";
+const TODAY = `${BEFORE} A repository's own rules are not loaded for you: before you work in one, read the CLAUDE.md or AGENTS.md at its root, and in the folders you change, and follow them.`;
+const OWN_TOOLS = ["read", "write", "edit", "bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"];
 const CLOUD = { prefix: "wabc-" };
 
 test("on AgentRun cloud in a GitHub checkout, agentrun codex with no --agent makes the caller's own codex agent (no repo bound, the server's model) and reuses it after", { timeout: 60_000 }, async (t) => {
@@ -1427,7 +1429,7 @@ test("the caller's own pane agent: its id an HMAC keyed by the key's secret over
   assert.match(A_ID, /^codex-[0-9a-f]{12}$/);
   const own = ownInstructions("codex", "Codex");
   const agent = (agent_id, name = "codex", harness = "codex", instructions = own) => ({ agent_id, definition: { name, harness, instructions } });
-  const of = (agents) => ownAgentOf(agents, A_ID, "codex", "codex", own);
+  const of = (agents) => ownAgentOf(agents, A_ID, "codex", "codex", [own]);
   assert.equal(of([agent(`wabc-${A_ID}`), agent(A_ID)]), A_ID);
   assert.equal(of([agent(`wb-${A_ID}`), agent(`wa-${A_ID}`)]), `wa-${A_ID}`, "the list is newest first");
   assert.equal(of([agent("wabc-codex"), agent(B_AGENT), agent(`wabc-${A_ID}`, "hc"), agent(`wabc-${A_ID}`, "codex", "pi"), agent(`wabc-${A_ID}x`), agent(`wabc-${A_ID}`, "codex", "codex", "Review pull requests.")]), undefined, "another member's, the workspace's shared id, or another agent under the id: none the caller's");
@@ -1437,7 +1439,7 @@ test("the caller's own pane agent: its id an HMAC keyed by the key's secret over
 // The background tools on the caller's own agent.
 
 /** Member A's agent as a CLI before the background tools left it, with `changed` over it: a computer of its own, a model. */
-const madeBefore = (changed = {}) => ({ agent_id: A_AGENT, definition: { id: A_AGENT, version: 1, name: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace.", harness: "codex", place: { mode: "sandbox", box: "archil" }, computer: { kind: "sandbox", provider: "archil", cpus: 1, memory_mb: 2048 }, model: "a-model", approvals: "never", tools: TOOLS_BEFORE, ...changed } });
+const madeBefore = (changed = {}) => ({ agent_id: A_AGENT, definition: { id: A_AGENT, version: 1, name: "codex", instructions: BEFORE, harness: "codex", place: { mode: "sandbox", box: "archil" }, computer: { kind: "sandbox", provider: "archil", cpus: 1, memory_mb: 2048 }, model: "a-model", approvals: "never", tools: TOOLS_BEFORE, ...changed } });
 
 /** A cloud server holding `agents`, and member A's `agentrun codex` on it. */
 async function cloudWith(t, name, options) {
@@ -1448,54 +1450,56 @@ async function cloudWith(t, name, options) {
   return { seen, base, env, dir, run: () => cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") }) };
 }
 
-test("the caller's agent made with read, write and bash is given the background tools once, its tools alone changed, on the revision read", { timeout: 60_000 }, async (t) => {
+test("the caller's agent still as made before is given edit, the background tools and the rules line once, nothing else changed, on the revision read", { timeout: 60_000 }, async (t) => {
   const before = madeBefore();
   const { seen, run } = await cloudWith(t, "codex-tools-upgrade", { agents: [before] });
   const first = await run();
   assert.equal(first.code, 0, first.err);
   const { version: _version, ...kept } = before.definition;
-  assert.deepEqual(seen.puts, [{ agent: A_AGENT, ifMatch: '"rev-1"', body: { definition: { ...kept, tools: OWN_TOOLS }, note: "agentrun codex: the background tools" } }]);
-  assert.ok(first.err.includes(`agentrun codex: agent ${A_AGENT} now has the background tools (its tools alone changed)\n`), first.err);
+  assert.deepEqual(seen.puts, [{ agent: A_AGENT, ifMatch: '"rev-1"', body: { definition: { ...kept, instructions: TODAY, tools: OWN_TOOLS }, note: "agentrun codex: tools and instructions" } }]);
+  assert.ok(first.err.includes(`agentrun codex: agent ${A_AGENT} now has today's tools and instructions (nothing else changed)\n`), first.err);
   const again = await run();
   assert.equal(again.code, 0, again.err);
-  assert.equal(seen.puts.length, 1, "nothing saved again");
-  assert.doesNotMatch(again.err, /background tools/);
+  assert.equal(seen.puts.length, 1, "a second start makes no new version");
+  assert.doesNotMatch(again.err, /updated|today's/);
   assert.equal(seen.runs.length, 2);
   assert.deepEqual(seen.agents, [], "none made");
 });
 
 test("an agent whose tools a person changed is never touched, nor read to be", { timeout: 60_000 }, async (t) => {
-  for (const [at, tools] of [["read"], ["read", "write"], [...TOOLS_BEFORE, "web_search"], ["bash", "write", "read"], [...TOOLS_BEFORE, "bash_background"], [], undefined].entries()) {
+  for (const [at, tools] of [["read"], ["read", "write"], [...TOOLS_BEFORE, "web_search"], ["bash", "write", "read"], [...TOOLS_BEFORE, "bash_background"], ["read", "write", "edit", "bash"], [], undefined].entries()) {
     const { seen, run } = await cloudWith(t, `codex-tools-changed-${at}`, { agents: [madeBefore({ tools })] });
     const out = await run();
     assert.equal(out.code, 0, out.err);
     assert.deepEqual(seen.puts, [], String(tools));
     assert.equal(seen.requests.filter((one) => one === `GET /v2/agents/${A_AGENT}`).length, 1, "read once, as every agent before its run");
-    assert.doesNotMatch(out.err, /background tools/);
+    assert.doesNotMatch(out.err, /updated|today's/);
   }
 });
 
-test("tools changed between the list and the read are not saved over", { timeout: 60_000 }, async (t) => {
-  const { seen, run } = await cloudWith(t, "codex-tools-raced-edit", { agents: [madeBefore()], readAs: { tools: ["read"] } });
-  const out = await run();
-  assert.equal(out.code, 0, out.err);
-  assert.deepEqual(seen.puts, []);
-  assert.equal(seen.runs.length, 1);
+test("tools or instructions changed between the list and the read are not saved over", { timeout: 60_000 }, async (t) => {
+  for (const [at, readAs] of [{ tools: ["read"] }, { instructions: "Mine." }].entries()) {
+    const { seen, run } = await cloudWith(t, `codex-tools-raced-edit-${at}`, { agents: [madeBefore()], readAs });
+    const out = await run();
+    assert.equal(out.code, 0, out.err);
+    assert.deepEqual(seen.puts, []);
+    assert.equal(seen.runs.length, 1);
+  }
 });
 
 test("a save of the tools that is refused, unanswered or without a revision is said in one line, and the run still starts", { timeout: 90_000 }, async (t) => {
   const cases = {
-    refused: [{ putRefused: { status: 422, code: "input_invalid", message: "no such size" } }, /was not given the background tools: input_invalid: no such size\n/],
-    forbidden: [{ putRefused: { status: 403, code: "role_denied", message: "not your role" } }, /was not given the background tools: role_denied: not your role\n/],
-    dropped: [{ putRefused: "reset" }, /was not given the background tools: [^\n]+\n/],
-    "no-revision": [{ noEtag: true }, /was not given the background tools: the server gave no revision to save it on\n/],
+    refused: [{ putRefused: { status: 422, code: "input_invalid", message: "no such size" } }, /was not updated: input_invalid: no such size\n/],
+    forbidden: [{ putRefused: { status: 403, code: "role_denied", message: "not your role" } }, /was not updated: role_denied: not your role\n/],
+    dropped: [{ putRefused: "reset" }, /was not updated: [^\n]+\n/],
+    "no-revision": [{ noEtag: true }, /was not updated: the server gave no revision to save it on\n/],
   };
   for (const [name, [options, said]] of Object.entries(cases)) {
     const { seen, run } = await cloudWith(t, `codex-tools-${name}`, { agents: [madeBefore()], ...options });
     const out = await run();
     assert.equal(out.code, 0, out.err);
     assert.match(out.err, said);
-    assert.equal(out.err.match(/background tools/g).length, 1, out.err);
+    assert.equal(out.err.match(/was not updated/g).length, 1, out.err);
     assert.deepEqual(seen.runs.map((one) => one.agent), [A_AGENT], name);
   }
 });
@@ -1505,30 +1509,34 @@ test("two terminals that upgrade at once save it once: the second's save is refu
   const [a, b] = await Promise.all([run(), run()]);
   assert.deepEqual([a.code, b.code], [0, 0], a.err + b.err);
   assert.deepEqual(seen.puts.map((put) => put.ifMatch), ['"rev-1"', '"rev-1"']);
-  const said = [a.err, b.err].map((err) => (/now has the background tools/.test(err) ? "saved" : /was not given the background tools: precondition_failed/.test(err) ? "refused" : err)).sort();
+  const said = [a.err, b.err].map((err) => (/now has today's tools/.test(err) ? "saved" : /was not updated: precondition_failed/.test(err) ? "refused" : err)).sort();
   assert.deepEqual(said, ["refused", "saved"]);
   assert.equal(seen.runs.length, 2);
 });
 
-test("the caller's agent whose instructions were edited, or one another terminal made meanwhile, is given the tools too", { timeout: 60_000 }, async (t) => {
-  const edited = await cloudWith(t, "codex-tools-edited", { agents: [madeBefore({ instructions: "Mine." })] });
-  const out = await edited.run();
-  assert.equal(out.code, 0, out.err);
-  assert.deepEqual(edited.seen.puts.map((put) => [put.body.definition.instructions, put.body.definition.tools]), [["Mine.", OWN_TOOLS]]);
+test("the caller's agent whose instructions a person edited is left as it is; one another terminal made meanwhile, still as made before, is updated", { timeout: 60_000 }, async (t) => {
+  for (const [at, instructions] of ["Mine.", `${BEFORE} Mine.`, `${TODAY} Mine.`].entries()) {
+    const edited = await cloudWith(t, `codex-tools-edited-${at}`, { agents: [madeBefore({ instructions })] });
+    const out = await edited.run();
+    assert.equal(out.code, 0, out.err);
+    assert.match(out.err, /made for you \(its instructions edited\)/);
+    assert.deepEqual(edited.seen.puts, [], instructions);
+    assert.equal(edited.seen.runs.length, 1);
+  }
   const meanwhile = await cloudWith(t, "codex-tools-meanwhile", { appears: madeBefore() });
   const made = await meanwhile.run();
   assert.equal(made.code, 0, made.err);
-  assert.deepEqual(meanwhile.seen.puts.map((put) => put.body.definition.tools), [OWN_TOOLS]);
+  assert.deepEqual(meanwhile.seen.puts.map((put) => [put.body.definition.instructions, put.body.definition.tools]), [[TODAY, OWN_TOOLS]]);
 });
 
-test("a server that refuses the background tools makes the agent with read, write and bash, under its own key", { timeout: 60_000 }, async (t) => {
+test("a server that refuses the background tools makes the agent as it was made before, under its own key", { timeout: 60_000 }, async (t) => {
   const refuse = (definition) => (definition.tools.includes("bash_background") ? { status: 422, code: "input_invalid", message: "bash_background is not a tool here", details: { issues: [{ field: "definition.tools[3]" }] } } : undefined);
   const { seen, run } = await cloudWith(t, "codex-tools-older", { createRefused: refuse });
   const out = await run();
   assert.equal(out.code, 0, out.err);
-  assert.deepEqual(seen.agents.map((made) => made.definition.tools), [OWN_TOOLS, TOOLS_BEFORE]);
+  assert.deepEqual(seen.agents.map((made) => [made.definition.instructions, made.definition.tools]), [[TODAY, OWN_TOOLS], [BEFORE, TOOLS_BEFORE]]);
   assert.notEqual(seen.keys[0], seen.keys[1]);
-  assert.ok(out.err.includes("agentrun codex: this server refused the background tools, so the Codex agent made for you has none\n"), out.err);
+  assert.ok(out.err.includes("agentrun codex: this server refused the background tools, so the Codex agent made for you has read, write and bash\n"), out.err);
   assert.equal(seen.runs.length, 1);
 });
 
@@ -1545,7 +1553,7 @@ test("agentrun claude's own agent is made with the background tools too", { time
   writeFileSync(claude, '#!/bin/sh\necho "2.1.286 (Claude Code)"\n');
   chmodSync(claude, 0o755);
   const out = await cli(env, ["claude", "--base-url", base, "--claude", claude], { cwd: join(dir, "plain") });
-  assert.deepEqual(seen.agents.map((made) => [made.definition.name, made.definition.harness, made.definition.tools]), [["claude", "claude-agent", OWN_TOOLS]], out.err);
+  assert.deepEqual(seen.agents.map((made) => [made.definition.name, made.definition.harness, made.definition.tools, made.definition.instructions]), [["claude", "claude-agent", OWN_TOOLS, TODAY.replaceAll("Codex", "Claude Code").replace("agentrun codex", "agentrun claude")]], out.err);
 });
 
 // The Codex the TUI runs: the person's own when it is the session's version, else the pinned one.
