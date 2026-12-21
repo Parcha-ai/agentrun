@@ -3612,10 +3612,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await parked;
             return await parkClaim(harness, gate, "refusal");
           }
-          else if (outcome.status !== "completed" && refused) {
+          else if ((outcome.status !== "completed" || pausedAtRefusal) && refused) {
             // A turn the host's check refused: what that does to the run is the cap's rule (parkOf), as on main. A refusal a
             // raise could fix parks the run on a raise; one no raise could fix (or a check with no cap) fails it, in the
-            // check's own words, never as a run with no answer.
+            // check's own words, never as a run with no answer. A turn whose pause already landed parks whatever its harness
+            // says of it: an ACP agent (agy) writes the refused request's error as its text and ends its turn completed, and
+            // a continue sent now would only be refused by the closed park, its error taken for the run's answer.
             const park = spec.cap?.park(refusalOf(refused), raisedCapUsd ?? spec.cap.capUsd);
             // Its pause and the run parked landed before pi heard of the refusal.
             if (park?.outcome === "parked" && pausedAtRefusal) return await parkClaim(harness, gate, "refusal");

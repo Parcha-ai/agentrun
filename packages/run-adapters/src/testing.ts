@@ -61,9 +61,10 @@ export function memorySessionStore(options: { scope?: string } = {}): SessionSto
 /** `onRefused: "next"`: a request its host refuses (its admission throws) is not the turn's end: the client goes on to its
  *  next action, as a CLI whose request the proxy refused sends another. `onRefused: { say }`: the client writes `say` as
  *  its own assistant message and ends the turn failed in those words, as Claude Code writes a refused request ("API Error:
- *  400 …"): no model said it. `effort`: the reasoning effort its body names, as
+ *  400 …"): no model said it. With `ends: "completed"`, the turn ends completed instead, as agy writes its executor's error
+ *  for a refused request as its answer and ends its turn of its own accord. `effort`: the reasoning effort its body names, as
  *  the proxy tells it beside its least (ProviderPolicy.effortOf). */
-export type FauxRequest = { onRefused?: "next" | { say: string }; tokens?: { input: number; output: number; cacheRead?: number; cacheWrite?: number }; inputTokensMax?: number; outputTokensAsked?: number; outputTokensLeast?: number; effort?: string; until?: string; bookWhen?: string; sideAfterNote?: { usd: number }; sideDuring?: { usd: number }; sideFirst?: { usd: number; say: string } };
+export type FauxRequest = { onRefused?: "next" | { say: string; ends?: "completed" }; tokens?: { input: number; output: number; cacheRead?: number; cacheWrite?: number }; inputTokensMax?: number; outputTokensAsked?: number; outputTokensLeast?: number; effort?: string; until?: string; bookWhen?: string; sideAfterNote?: { usd: number }; sideDuring?: { usd: number }; sideFirst?: { usd: number; say: string } };
 
 /** One model request of the faux harness, and what its reply does. */
 export type FauxAction =
@@ -302,10 +303,10 @@ export function fauxAdapter(options: FauxOptions): FauxAdapter {
             try {
               ticket = await admit();
             } catch (error) {
-              const written = "onRefused" in action && typeof action.onRefused === "object" ? action.onRefused.say : undefined;
+              const written = "onRefused" in action && typeof action.onRefused === "object" ? action.onRefused : undefined;
               if (written !== undefined) {
-                io.onEvent({ type: "text", delta: written });
-                return await end("failed", written);
+                io.onEvent({ type: "text", delta: written.say });
+                return written.ends === "completed" ? await end("completed") : await end("failed", written.say);
               }
               if (!("onRefused" in action && action.onRefused === "next")) throw error;
               cursor += 1;
