@@ -1,15 +1,24 @@
 // The processes an agent started, read from Linux's /proc: what ownTools "refused" watches for (recipe.ts). Each task's
 // `children` file lists the processes that task forked; their own children are walked in turn. Written for AgentRun.
-import { readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { join } from "node:path";
 
+/** A file by its device and inode: which file it is, wherever it is named. */
+export interface FileId {
+  readonly dev: number;
+  readonly ino: number;
+}
+
 /** One process the agent started (a child, or a child's child): its pid, its parent's, the file it runs
- *  (/proc/<pid>/exe), its arguments, and whether what it runs cannot be read yet (`pending`). A process that ended
- *  while it was read is left out. */
+ *  (/proc/<pid>/exe) by path and by device and inode, its arguments, and whether what it runs cannot be read yet
+ *  (`pending`), all read in one pass. A process that ended while it was read is left out. */
 export interface OwnProcess {
   readonly pid: number;
   readonly parent: number;
   readonly exe: string | undefined;
+  /** The file it runs, by device and inode (a stat of /proc/<pid>/exe, read right after `exe`); undefined when it could
+   *  not be read. */
+  readonly file?: FileId | undefined;
   readonly argv: readonly string[];
   /** What it runs cannot be read yet: forked and not yet exec'd (the kernel's PF_FORKNOEXEC), so its exe and arguments
    *  are still its parent's, or in its exec with no arguments set yet. Optional: a process read without it is taken
@@ -33,8 +42,8 @@ const USER_HZ = 100;
  *  execs, and works on its own, is found. */
 export const EXEC_GRACE_MS = 1_000;
 
-/** /proc/<pid>/stat's flags, process group and start time; undefined when it cannot be read. */
-const statOf = (read: (path: string) => string, proc: string, pid: number): { forked: boolean; group: number; start: number } | undefined => {
+/** /proc/<pid>/stat's state, flags, process group and start time; undefined when it cannot be read. */
+const statOf = (read: (path: string) => string, proc: string, pid: number): { state: string; forked: boolean; group: number; start: number } | undefined => {
   let stat: string;
   try {
     stat = read(join(proc, String(pid), "stat"));
@@ -44,7 +53,7 @@ const statOf = (read: (path: string) => string, proc: string, pid: number): { fo
   // The name (field 2) is in parentheses and may hold spaces or parentheses: the fields after the last ")" are 3 on.
   const fields = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
   const flags = Number(fields[6]);
-  return { forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, group: Number(fields[2]), start: Number(fields[19]) };
+  return { state: fields[0] ?? "", forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, group: Number(fields[2]), start: Number(fields[19]) };
 };
 
 const uptimeMs = (read: (path: string) => string, proc: string): number | undefined => {
@@ -58,6 +67,18 @@ const uptimeMs = (read: (path: string) => string, proc: string): number | undefi
 
 const readText = (path: string) => readFileSync(path, "utf8");
 
+/** When `pid` started, in clock ticks since boot (/proc/<pid>/stat's field 22): with its pid, which process it is.
+ *  Undefined when it cannot be read. */
+export const startOf = (pid: number, proc = "/proc", read = readText): number | undefined => statOf(read, proc, pid)?.start;
+
+/** Whether the process read as started at `start` has ended since: gone, its pid another's, or a zombie its parent has
+ *  not reaped. False when `start` was not read: then it cannot be told. */
+export const endedSince = (pid: number, start: number | undefined, proc = "/proc", read = readText): boolean => {
+  if (start === undefined) return false;
+  const now = statOf(read, proc, pid);
+  return now === undefined || now.start !== start || now.state === "Z" || now.state === "X";
+};
+
 /** Whether this host's /proc lists a process's children (Linux with CONFIG_PROC_CHILDREN): only then are an agent's
  *  processes read. */
 export function childrenListed(proc = "/proc"): boolean {
@@ -67,6 +88,35 @@ export function childrenListed(proc = "/proc"): boolean {
   } catch {
     return false;
   }
+}
+
+/** The file `pid` runs, by path and by device and inode, and its arguments, read now in that order. */
+const filesOf = (proc: string, pid: number): { exe: string | undefined; file: FileId | undefined } => {
+  let exe: string | undefined;
+  let file: FileId | undefined;
+  try {
+    exe = readlinkSync(join(proc, String(pid), "exe"));
+    const { dev, ino } = statSync(join(proc, String(pid), "exe"));
+    file = { dev, ino };
+  } catch {
+    // Ended, or not ours to read: what was read stands, the rest is undefined.
+  }
+  return { exe, file };
+};
+const argvIn = (text: string) => text.split("\0").filter((arg, i, all) => i < all.length - 1 || arg !== "");
+
+/** What the process at `pid` that started at `start` runs, read again now (its file by path and by device and inode,
+ *  and its arguments); undefined when its arguments cannot be read or are none, or when `pid` is not that process once
+ *  read (its start another, or unread): then what was read may be another's. */
+export function readAgain(pid: number, start: number | undefined, proc = "/proc", read = readText): { exe: string | undefined; file: FileId | undefined; argv: string[] } | undefined {
+  const { exe, file } = filesOf(proc, pid);
+  let argv: string[];
+  try {
+    argv = argvIn(read(join(proc, String(pid), "cmdline")));
+  } catch {
+    return undefined;
+  }
+  return argv.length && start !== undefined && statOf(read, proc, pid)?.start === start ? { exe, file, argv } : undefined;
 }
 
 const childrenOf = (proc: string, pid: number): number[] => {
@@ -102,15 +152,10 @@ export function ownProcesses(pid: number, { proc = "/proc", cap = 256, read = re
     // Its flags are read before and after its file and arguments: a process that exec'd between those reads, read
     // with only one of them, would pair its parent's arguments with a cleared fork flag.
     const before = statOf(read, proc, child);
-    let exe: string | undefined;
-    try {
-      exe = readlinkSync(join(proc, String(child), "exe"));
-    } catch {
-      exe = undefined;
-    }
+    const { exe, file } = filesOf(proc, child);
     let argv: string[] = [];
     try {
-      argv = read(join(proc, String(child), "cmdline")).split("\0").filter((arg, i, all) => i < all.length - 1 || arg !== "");
+      argv = argvIn(read(join(proc, String(child), "cmdline")));
     } catch {
       continue;
     }
@@ -119,7 +164,7 @@ export function ownProcesses(pid: number, { proc = "/proc", cap = 256, read = re
     const start = after?.start ?? before?.start;
     const group = after?.group ?? before?.group;
     const ageMs = now !== undefined && start !== undefined && Number.isFinite(start) ? Math.max(0, now - (start * 1000) / USER_HZ) : undefined;
-    out.push({ pid: child, parent, exe, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
+    out.push({ pid: child, parent, exe, file, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
     queue.push(...childrenOf(proc, child).map((grandchild): [number, number] => [grandchild, child]));
   }
   return out;
@@ -175,26 +220,98 @@ export function strayOf(below: readonly OwnProcess[], way: ReadonlySet<number>, 
   return below.find((p) => !way.has(p.pid) && !(p.pending && p.ageMs !== undefined && p.ageMs < graceMs) && !allowed(p));
 }
 
-/** The process groups led by a process below the launch (one that called setsid or setpgid: a helper's supervisor, or a
- *  process of the agent's own), each by its id and its leader's start: what a trip or a stop ends with the agent's own
- *  group, which they left. Added to as each look reads them. */
-export function groupsLed(below: readonly OwnProcess[], groups: Map<number, number>): void {
-  for (const p of below) if (p.group === p.pid && p.start !== undefined) groups.set(p.pid, p.start);
+/** The process groups seen below the launch, by id, each with the processes read in it: pid to start. */
+export type SeenGroups = Map<number, Map<number, number>>;
+
+type Signal = (pid: number, signal: NodeJS.Signals) => void;
+type EndOptions = { proc?: string; read?: (path: string) => string; kill?: Signal; list?: () => number[] };
+const killProcess: Signal = (pid, signal) => void process.kill(pid, signal);
+const pidsIn = (proc: string) => () => readdirSync(proc).filter((name) => /^\d+$/.test(name)).map(Number);
+
+/** Adds each group a look's processes (`below`) are in to `groups`, each process as a member with its start: what a trip
+ *  or a stop ends (endGroups), the agent's own group among them. A member that this look did not reach is kept while it
+ *  is still the process read (a helper whose parent ended, which no walk reaches), and dropped once it has ended; a
+ *  group with no member left goes. */
+export function groupsSeen(below: readonly OwnProcess[], groups: SeenGroups, { proc = "/proc", read = readText }: { proc?: string; read?: (path: string) => string } = {}): void {
+  const reached = new Set(below.map((p) => p.pid));
+  for (const [group, members] of groups) {
+    for (const [pid, start] of members) if (!reached.has(pid) && statOf(read, proc, pid)?.start !== start) members.delete(pid);
+    if (members.size === 0) groups.delete(group);
+  }
+  for (const p of below) {
+    if (p.group === undefined || p.start === undefined) continue;
+    const members = groups.get(p.group) ?? new Map<number, number>();
+    members.set(p.pid, p.start);
+    groups.set(p.group, members);
+  }
 }
 
-/** End every group in `groups` (groupsLed) with SIGKILL, and forget it. One whose leader is not the process read (its
- *  start differs: the id was freed and taken again) is left alone; one whose leader has ended is ended all the same,
- *  since the kernel holds a group's id while any process of it lives. */
-export function endGroups(groups: Map<number, number>, { proc = "/proc", read = readText, kill = (pid: number, signal: NodeJS.Signals) => void process.kill(pid, signal) }: { proc?: string; read?: (path: string) => string; kill?: (pid: number, signal: NodeJS.Signals) => void } = {}): void {
-  for (const [group, start] of groups) {
+/** Signal `pid` only if it is still the process read as started at `start` (read again as it is signalled: a pid that
+ *  ended and was taken again is another's). Whether it was signalled. A signal that fails (ended, not ours) is let be. */
+function signalIfStill(pid: number, start: number | undefined, signal: NodeJS.Signals, { proc, read, kill }: { proc: string; read: (path: string) => string; kill: Signal }): boolean {
+  if (start === undefined || pid <= 1 || pid === process.pid || statOf(read, proc, pid)?.start !== start) return false;
+  try {
+    kill(pid, signal);
+  } catch {
+    // Ended already, or not ours to signal.
+  }
+  return true;
+}
+
+/** End every group in `groups` (groupsSeen) with SIGKILL, and forget it. Every process on the host is read once, by the
+ *  group it is in now. A group is ended whole (one SIGKILL to its id) only when each process in it now is one read in it
+ *  below the launch, by pid and start: its id is still its own and holds nothing else. Else (its id taken by another
+ *  group once the processes read in it ended, or a process in it never read below the launch) each member read in it
+ *  that is still that process is ended on its own, and nothing else. */
+export function endGroups(groups: SeenGroups, { proc = "/proc", read = readText, kill = killProcess, list = pidsIn(proc) }: EndOptions = {}): void {
+  const now = new Map<number, { pid: number; start: number }[]>();
+  for (const pid of list()) {
+    const stat = statOf(read, proc, pid);
+    if (stat !== undefined && groups.has(stat.group)) now.set(stat.group, [...(now.get(stat.group) ?? []), { pid, start: stat.start }]);
+  }
+  for (const [group, members] of groups) {
     groups.delete(group);
     if (!Number.isInteger(group) || group <= 1 || group === process.pid) continue;
-    const leader = statOf(read, proc, group);
-    if (leader !== undefined && leader.start !== start) continue;
+    const there = now.get(group) ?? [];
+    if (there.length > 0 && there.every((p) => members.get(p.pid) === p.start)) {
+      try {
+        kill(-group, "SIGKILL");
+      } catch {
+        // Ended already.
+      }
+    } else for (const [pid, start] of members) signalIfStill(pid, start, "SIGKILL", { proc, read, kill });
+  }
+}
+
+/** The most walks the last look below the launch takes (endBelow) before it ends what it stopped. */
+const LAST_WALKS = 8;
+
+/** The last look below the launch, at a trip, a stop or the agent's exit, and the end of all it finds. `root` (if it is
+ *  still the process that started at `rootStart`) and each process below it are stopped where they stand (SIGSTOP),
+ *  and the walk is taken again until it finds none it has not stopped, at most LAST_WALKS times: a stopped process starts
+ *  nothing, so a helper started, or gone to a group of its own, since the watch's last look is still found. Their groups
+ *  join `groups`; then each group is ended (endGroups), and each process stopped with SIGKILL. Each signal goes only to
+ *  a pid that is still the process read (its start read again as it is signalled). Whatever fails on the way, every
+ *  process stopped is killed: none is left stopped. */
+export function endBelow(root: number, rootStart: number | undefined, groups: SeenGroups, { proc = "/proc", read = readText, kill = killProcess, list = pidsIn(proc) }: EndOptions = {}): void {
+  const stopped = new Map<number, number>();
+  const stop = (pid: number, start: number | undefined) => {
+    if (start !== undefined && !stopped.has(pid) && signalIfStill(pid, start, "SIGSTOP", { proc, read, kill })) stopped.set(pid, start);
+  };
+  try {
+    stop(root, rootStart);
+    for (let walk = 0; stopped.has(root) && walk < LAST_WALKS; walk += 1) {
+      const below = ownProcesses(root, { proc, read });
+      groupsSeen(below, groups, { proc, read });
+      const fresh = below.filter((p) => p.start !== undefined && !stopped.has(p.pid));
+      if (fresh.length === 0) break;
+      for (const p of fresh) stop(p.pid, p.start);
+    }
+  } finally {
     try {
-      kill(-group, "SIGKILL");
-    } catch {
-      // Ended already.
+      endGroups(groups, { proc, read, kill, list });
+    } finally {
+      for (const [pid, start] of stopped) signalIfStill(pid, start, "SIGKILL", { proc, read, kill });
     }
   }
 }

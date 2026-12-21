@@ -35,10 +35,11 @@ entries.
 - Under `ownTools: "refused"` the agent's own permission requests are answered `reject_once` at once, and on Linux a
   watch reads the processes it starts every 100 ms: any but the stdio bridge ends the run with `ACP_OWN_TOOL_RAN`. A
   recipe's `helpers` name the programs the agent starts to do its own work (a daemon, the shell that supervises it), each
-  by what starts it, the real file it runs and its exact arguments (literals, `{home}`, `{agent}`, `{int}`, `{hex:N}`, a
+  by what starts it, the real file it runs (its path, device and inode) and its exact arguments (literals, `{home}`, `{agent}`, `{int}`, `{hex:N}`, a
   script's `{ "sha256" }`, the `{ "rest" }` a supervisor hands its child); a helper's child that no entry names is
-  still the agent's own. A trip or a stop ends every process group a process below the agent leads, not only the
-  agent's.
+  still the agent's own. A trip, a stop or the agent's exit ends every process below the agent (stopped first, so none
+  it starts meanwhile is missed) and every process group one was seen in, the agent's own included: the group whole
+  only while each process in it was read in it, else each process read in it one by one.
 - A plan-billed agent (`billing: { kind: "plan", maxTurns, maxToolCalls }`) is stopped at the owner's limits with
   `ACP_TURN_LIMIT` or `ACP_TOOL_CALL_LIMIT`: the adapter counts `session/prompt` turns and tool calls itself.
 

@@ -31,7 +31,7 @@ import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
-import { agentWay, argvOf, childrenListed, endGroups, groupsLed, ownProcesses, strayOf } from "./host/own-processes.js";
+import { agentWay, argvOf, childrenListed, endBelow, groupsSeen, ownProcesses, startOf, strayOf, type SeenGroups } from "./host/own-processes.js";
 import { helpersAmong, resolveHelpers, type ResolvedHelper } from "./host/own-helpers.js";
 
 /** The agent's session id, one record each time a new agent session is opened. */
@@ -228,7 +228,8 @@ interface Runtime {
   ownWay?: ReadonlySet<number>;
   ownLook?: () => void;
   ownFind?: () => void;
-  /** Ends every process group a process below the launch leads (groupsLed): with the agent's own group on a trip. */
+  /** The last look below the launch and the end of all it finds (endBelow): every process below it, and every group
+   *  one was seen in, the launch's own among them. On a trip, a stop, an abort and the agent's exit. */
   ownEnd?: () => void;
   ownIds: Set<string>;
   /** The calls an update named under another server than ours, by the recipe's server field (otherServer): the server
@@ -418,8 +419,9 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
   /** Under ownTools "refused", why the agent ran something of its own (ACP_CODES.ownToolRan), once it has: the run ends,
    *  and this harness starts no agent again. */
   let tripped: string | undefined;
-  /** The agent ran something of its own under ownTools "refused": the turn fails in `words`, the agent's process group
-   *  ends with every group a process below it leads, and the run is halted. Said once; a second sighting changes nothing. */
+  /** The agent ran something of its own under ownTools "refused": the turn fails in `words`, everything below the launch
+   *  ends with every group one was seen in (rt.ownEnd, run by the agent's kill before it kills, and again for an agent
+   *  that has exited), and the run is halted. Said once; a second sighting changes nothing. */
   const trip = (rt: Runtime, words: string, fields: Record<string, unknown>) => {
     if (tripped) return;
     tripped = `${ACP_CODES.ownToolRan}: ${words}; the run ends here and the agent is not started again`;
@@ -904,6 +906,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         keys: Object.values(keyEnv),
         ...(hushed ? { stderr: "none" as const } : {}),
         signal,
+        beforeKill: () => rt.ownEnd?.(),
         onUpdate: (notification) => onUpdate(rt, notification),
         onPermission: (request, connection) => onPermission(rt, request, connection),
       });
@@ -931,12 +934,14 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           // or the start is refused (below).
           const own = [recipe.command, ...(recipe.args ?? [])];
           const layers = agent.layers;
-          // The groups processes below the launch lead, which left the agent's own (a helper that calls setsid): a trip
-          // or a stop ends them with it.
-          const groups = new Map<number, number>();
+          // The groups processes below the launch were seen in, each with its members (a helper that calls setsid leaves
+          // the agent's): a trip or a stop ends them. The launch's own group among them, for an agent that ends first and
+          // leaves a helper in it.
+          const rootStart = startOf(pid);
+          const groups: SeenGroups = new Map(rootStart === undefined ? [] : [[pid, new Map([[pid, rootStart]])]]);
           const look = () => {
             const below = ownProcesses(pid);
-            groupsLed(below, groups);
+            groupsSeen(below, groups);
             // Kept only once the start has found it (rt.ownFind, after initialize): until then it is read afresh on
             // each look. A launcher script read before it execs another program (`/bin/sh launch.sh`) has the shape of
             // an agent run by its #! line, and a way kept from that look would let what it runs pass for the agent.
@@ -952,13 +957,22 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           rt.ownFind = () => {
             rt.ownWay = agentWay(pid, argvOf(pid), ownProcesses(pid), layers, own);
           };
-          rt.ownEnd = () => endGroups(groups);
+          // A read or a signal that fails part way still leaves nothing stopped (endBelow); it is said, never thrown into
+          // a trip or an abort.
+          rt.ownEnd = () => {
+            try {
+              endBelow(pid, rootStart, groups);
+            } catch (error) {
+              log("acp: the last look below the agent failed part way; each process it stopped was killed", { error: said(error) });
+            }
+          };
           const watch = setInterval(look, OWN_WATCH_MS);
           watch.unref();
-          // The agent's end, or the drive's: what it started in groups of their own goes with it.
+          // The agent's end, or the drive's: what it started goes with it, in whatever group (an abort's kill ran the
+          // last look already, before it killed).
           const stop = () => {
             clearInterval(watch);
-            endGroups(groups);
+            rt.ownEnd?.();
           };
           signal.addEventListener("abort", stop, { once: true });
           void agent.exited.then(stop, stop);
