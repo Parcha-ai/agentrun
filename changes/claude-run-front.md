@@ -7,5 +7,5 @@ A `claude-agent` run takes the stock Claude Code terminal UI as a client of its 
 - A turn the server fails on is refused to its terminal in plain words; the server's own refusals keep theirs. So is a stop that fails, a `!command`'s check that fails, and a turn or check a run's own process could not carry to its runner.
 - A message that comes while a run holds for its terminals is the run's next turn on every harness, never a steer into the idle session.
 - A message that comes while a turn's end reads the run's cap, before any hold, is the run's next turn (or its steer's answer is waited on, a steer still being placed included), on every harness: never left for the run's end to refuse, nor a turn the end does not wait on. A stop or a lost claim meanwhile ends the run, and no turn is sent after the stop.
-- An Esc sent while its own turn is still held back stops that turn once it is taken, and only then: when the run refuses the turn, no second stop goes out to a turn another terminal started meanwhile.
+- An Esc sent while its own turn is still held back stops that turn once it is taken, and only then: when the run refuses the turn, no second stop goes out to a turn another terminal started meanwhile. A failure after which the turn may still have reached the run is no refusal: its second stop goes.
 - A run's `pane` still takes `codex` alone.

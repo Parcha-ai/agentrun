@@ -116,6 +116,23 @@ async function dialClaude(t, front, headers = {}) {
   return { ws, got, send: (frame) => ws.send(JSON.stringify(frame)) };
 }
 
+test("an Esc while the door holds a Claude client's turn goes again once the door fails that turn in words that say it may have reached the run; never after a refusal", async (t) => {
+  for (const [failure, again] of [[new Error(DOOR_FAILED), true], [new Error("agentrun: the run was cancelled"), false]]) {
+    let fail;
+    const failed = new Promise((resolve) => (fail = resolve));
+    const { front, turns, stops } = await claudeFront(t, { submit: async () => (await failed, Promise.reject(failure)) });
+    const client = await dialClaude(t, front);
+    client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text: "go" }] } }, ack: "a1" });
+    await until(() => turns.length === 1, "at the door, held there");
+    client.send({ event: { type: "control_request", request_id: "r1", request: { subtype: "interrupt" } } });
+    await until(() => stops() === 1, "the stop at once");
+    fail();
+    await until(() => client.got.some((f) => f.ack === "a1"), "the turn answered");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(stops(), again ? 2 : 1, failure.message);
+  }
+});
+
 test("a Claude client's turn goes through the run's door as the person its attach named, answered under its ack; the run's messages reach it redacted; Esc is the run's stop; any other request is refused in words", async (t) => {
   const { hub, front, turns, stops } = await claudeFront(t);
   const caller = "token:t1/user:alice";

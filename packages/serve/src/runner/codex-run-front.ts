@@ -423,7 +423,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   function joinClaude(ws: WebSocket, caller: AttachCaller | undefined): void {
     const client = claudeClient({
       session: opts.session,
-      door: caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: () => opts.door.interrupt() },
+      door: { submit: (text, id) => unsure(caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller)), interrupt: () => opts.door.interrupt() },
       redact: opts.redact,
       askedMax: ATTACH_ASKED_MAX,
       withheld: WITHHELD_ANSWER,
@@ -765,6 +765,14 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
 // a client told to send it again would send a second turn.
 export const DOOR_FAILED = "agentrun: the server failed on the message, which may still have reached the run: check the conversation before you send it again";
 export const CHECK_FAILED = "agentrun: the server failed on its check: send it again";
+/** A Claude client's turn as its hub takes it: a failure told as DOOR_FAILED, after which the turn may still have reached
+ *  the run, is marked `mayHaveReached`, so a stop sent while the door held it still goes to it (the hub's join). Marked by
+ *  its words, which are all that crosses a run's channel (heldDoor). */
+function unsure(turn: Promise<void>): Promise<void> {
+  return turn.catch((error: unknown) => {
+    throw error instanceof Error && error.message === DOOR_FAILED ? Object.assign(error, { mayHaveReached: true }) : error;
+  });
+}
 async function toldClient(error: unknown, line: string): Promise<unknown> {
   const [{ ApiError }, { ClaimRefused }] = await Promise.all([import("../errors.js"), import("./loop-contract.js")]);
   if (error instanceof ApiError || error instanceof ClaimRefused || (error as { envelope?: unknown } | null)?.envelope !== undefined) return error;

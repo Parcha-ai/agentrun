@@ -27,7 +27,9 @@ export interface AttachClient {
 /** The host's door for a client: the run's own ways in, the same a console's message and stop take. */
 export interface AttachDoor {
   /** A client's turn: queue `text` as the run's next message under `id`. Resolves once queued; a rejection is the
-   *  client's answer (its `error`, and the host's error envelope as `envelope` when it has one). */
+   *  client's answer (its `error`, and the host's error envelope as `envelope` when it has one). A rejection marked
+   *  `mayHaveReached: true` is a failure after which the turn may still have reached the run: a stop sent while the
+   *  door held it goes to it as to a taken one. */
   submit(text: string, id: string): Promise<void>;
   /** A client's stop: the run's turn stopped, as a person's stop-turn does. */
   interrupt(): Promise<void>;
@@ -223,7 +225,8 @@ export class ClaudeAttachHub implements AttachTap {
     // A client's turns go to the door one after another, in the order it sent them. Its stop goes at once: a door may take
     // a turn only once the running one ends, and the stop must reach that one. The turns it sent before the stop that the
     // door has not taken yet are stopped too, once taken: it stops what it typed. If the door refuses them all, that
-    // second stop is not sent: the turn running then may be another client's, started after this stop. The turns it
+    // second stop is not sent: the turn running then may be another client's, started after this stop. A failure that
+    // may still have reached the run (`mayHaveReached`) is no refusal: its stop still goes. The turns it
     // sends after the stop wait for it: a door refuses a turn while a stop winds the running one down.
     let turns: Promise<void> = Promise.resolve();
     let waiting = 0;
@@ -286,7 +289,8 @@ export class ClaudeAttachHub implements AttachTap {
   }
 
   /** A frame receive() let in: its ack, when it has one, a client id, and its event an object. */
-  /** Answers one frame of a client's; true when it was a turn the door took. */
+  /** Answers one frame of a client's; true when it was a turn the door took, or one it failed that may still have
+   *  reached the run. */
   private async answer(client: AttachClient, door: AttachDoor, frame: Frame): Promise<boolean> {
     const ack = frame.ack as string | undefined;
     const event = frame.event as Frame;
@@ -307,8 +311,8 @@ export class ClaudeAttachHub implements AttachTap {
         return true;
       } catch (error) {
         done(error);
+        return (error as { mayHaveReached?: unknown } | null)?.mayHaveReached === true;
       }
-      return false;
     }
     if (event.type === 'control_request') {
       const requestId = event.request_id;

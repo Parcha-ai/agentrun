@@ -398,6 +398,29 @@ test('a stop sent while the door holds a turn back is not sent again when the do
   assert.deepEqual(calls, ['alice submit go', 'alice interrupt', 'bob submit mine'], 'one stop, at once: none after the refusal, so Bob\'s turn runs on');
 });
 
+test('a stop sent while the door holds a turn back still goes again when the door fails the turn unsure: it may have reached the run', async () => {
+  const hub = hubOn();
+  let fail;
+  const failed = new Promise((resolve) => (fail = resolve));
+  const calls = [];
+  const attached = hub.join(client(), {
+    submit: async (text) => {
+      calls.push(`submit ${text}`);
+      await failed;
+      throw Object.assign(new Error('agentrun: the server failed on the message, which may still have reached the run'), { mayHaveReached: true });
+    },
+    interrupt: async () => void calls.push('interrupt'),
+  });
+  await tick();
+  attached.receive({ event: { type: 'user', uuid: '44444444-4444-4444-8444-444444444444', message: { content: 'go' } } });
+  await tick();
+  attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
+  await tick();
+  fail();
+  for (let i = 0; i < 10; i++) await tick();
+  assert.deepEqual(calls, ['submit go', 'interrupt', 'interrupt'], 'stopped at once, then again: the turn may be running');
+});
+
 test('a stop with a bad ack is dropped whole: it stops nothing, not even the turn held back before it', async () => {
   const hub = hubOn();
   let take;
