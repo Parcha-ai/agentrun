@@ -1232,3 +1232,116 @@ test("a failed count of a stopped request's input fails no turn: only a generati
   await watched('https://gateway.invalid/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse', { method: 'POST', body });
   assert.equal(halts.length, 1, "the turn's own request that answered 404 still fails the turn");
 });
+
+test('geminiPolicy disables proxy SSE keepalives and geminiProxy strips upstream SSE comments and control lines', async (t) => {
+  const { stripSseCommentResponses } = await import('@parcha/agentrun-harness-acp');
+  assert.equal(geminiPolicy({ model: MODEL }).keepAlive, false);
+  assert.equal(geminiPolicy({ model: MODEL, auth: 'x-goog-api-key' }).keepAlive, false);
+
+  const chunks = [
+    ': keepalive\n\n',
+    ': OPENROUTER ',
+    'PROCESSING\r\n\r\n',
+    'event: message\nid: 1\nretry: 1000\n',
+    'data:{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}\n\n',
+    ': mid-stream comment\n',
+    'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"!"}]},"finishReason":"STOP"}]}\n\n',
+  ];
+  const upstream = async () => new Response(new ReadableStream({
+    start(controller) {
+      for (const piece of chunks) controller.enqueue(new TextEncoder().encode(piece));
+      controller.close();
+    },
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+
+  const stripped = stripSseCommentResponses(upstream);
+  const text = await (await stripped('https://gateway.invalid/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse')).text();
+  assert.ok(!text.includes(': keepalive'), text);
+  assert.ok(!text.includes('OPENROUTER'), text);
+  assert.ok(!text.includes('event:'), text);
+  assert.ok(!text.includes('id:'), text);
+  assert.ok(!text.includes('retry:'), text);
+  assert.equal(
+    text,
+    'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}\n\n'
+      + 'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"!"}]},"finishReason":"STOP"}]}\n\n',
+  );
+
+  // Through geminiProxy itself, upstream SSE comments are stripped before reaching agy.
+  const factory = geminiProxy({
+    model: MODEL,
+    provider: { origin: 'https://gateway.invalid', credential: () => 'provider-secret' },
+    price,
+    log: () => {},
+    fetch: upstream,
+  });
+  const proxy = await factory({
+    models: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    tools: ['echo'],
+  });
+  t.after(() => proxy.close());
+  const reply = await fetch(`${proxy.env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': proxy.env.GEMINI_API_KEY },
+    body: JSON.stringify(agyBody()),
+  });
+  assert.equal(reply.status, 200);
+  const proxiedText = await reply.text();
+  assert.ok(!proxiedText.includes(': keepalive'), proxiedText);
+  assert.ok(!proxiedText.includes('OPENROUTER'), proxiedText);
+  for (const line of proxiedText.split(/\r?\n/)) {
+    if (line === '') continue;
+    assert.ok(line.startsWith('data: '), `unexpected non-data SSE line: ${JSON.stringify(line)}`);
+  }
+});
+
+test('watchTurnFailures halts the turn after 9 consecutive premature stream aborts, and resets on a completed candidate', async () => {
+  const { AGY_TRIES, watchTurnFailures } = await import('@parcha/agentrun-harness-acp');
+  const halts = [];
+  let mode = 'abort';
+  const base = async () => new Response(new ReadableStream({
+    start(controller) {
+      if (mode === 'abort') {
+        controller.enqueue(new TextEncoder().encode('data: {"candidates":[{"content":{"role":"model","parts":[{"text":"thinking","thought":true}]}}]}\n\n'));
+      } else if (mode === 'finish-then-cancel') {
+        controller.enqueue(new TextEncoder().encode('data: {"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]}\n\n'));
+      } else {
+        controller.enqueue(new TextEncoder().encode('data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n'));
+        controller.close();
+      }
+    },
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+
+  const watched = watchTurnFailures((reason) => halts.push(reason.message), base);
+  const url = `https://gateway.invalid/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`;
+  const init = { method: 'POST', body: JSON.stringify(agyBody()) };
+
+  // 8 premature reader cancellations do not halt, and a completed candidate resets the streak.
+  for (let i = 0; i < AGY_TRIES - 1; i++) {
+    const res = await watched(url, init);
+    const reader = res.body.getReader();
+    await reader.read();
+    await reader.cancel();
+  }
+  assert.deepEqual(halts, []);
+
+  mode = 'finish-then-cancel';
+  {
+    const res = await watched(url, init);
+    const reader = res.body.getReader();
+    await reader.read();
+    await reader.cancel();
+  }
+  assert.deepEqual(halts, [], 'a client cancel after finishReason resets the failure streak');
+
+  // 9 consecutive premature cancellations halt the run as model_request_failed.
+  mode = 'abort';
+  for (let i = 0; i < AGY_TRIES; i++) {
+    const res = await watched(url, init);
+    const reader = res.body.getReader();
+    await reader.read();
+    await reader.cancel();
+  }
+  assert.equal(halts.length, 1);
+  assert.match(halts[0], /model_request_failed/);
+});

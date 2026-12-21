@@ -49,7 +49,7 @@ async function until(ready, what) {
 /** A proxy over a provider each request of which the test drives: `answers[i]` is the i-th request's, with `head()` to
  *  send its headers, `piece(text)` to send a piece, `end()` to close it, and `aborted` once the proxy stopped it before
  *  it ended. */
-async function drivenProxy(t, { onFinal, stallMs, watch } = {}) {
+async function drivenProxy(t, { onFinal, stallMs, watch, keepAlive } = {}) {
   const answers = [];
   const booked = [];
   const finals = [];
@@ -79,7 +79,7 @@ async function drivenProxy(t, { onFinal, stallMs, watch } = {}) {
     afterRequest: async (usage, _ticket, ended) => void booked.push({ usage, ended }),
   };
   const p = await startModelProxy({
-    policy: watch ? { ...policy, watch } : policy,
+    policy: { ...policy, ...(watch ? { watch } : {}), ...(keepAlive === undefined ? {} : { keepAlive }) },
     model: 'main-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, fetch,
     ...(stallMs === undefined ? {} : { stallMs }),
     ...(onFinal ? { onFinal: (message, code) => void finals.push({ message, code }) } : {}),
@@ -498,4 +498,27 @@ test('the bound and the keepalive hold no process open: a host that closed its p
   assert.equal(out.trim(), 'closed', 'the host closed its proxy');
   assert.equal(signal, null, 'the host was still running 30 s after it started, its proxy closed');
   assert.equal(code, 0);
+});
+
+test('a policy with keepAlive: false writes no SSE comment keepalives while silent past KEEPALIVE_MS, and still enforces the stall bound', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const LONG_MS = 4 * KEEPALIVE_MS;
+  const { answers, booked, finals, send } = await drivenProxy(t, { onFinal: true, stallMs: LONG_MS, keepAlive: false });
+  const got = send();
+  await until(() => answers.length === 1, 'the request reached the provider');
+  answers[0].head();
+  answers[0].piece(FIRST_EVENT);
+  await until(() => got.body.includes('message_start'), 'the client has the first event');
+  for (let n = 0; n < 3; n++) {
+    t.mock.timers.tick(KEEPALIVE_MS);
+    await until(() => true, 'a turn');
+  }
+  assert.equal(keepalivesOf(got.body), 0, 'no SSE comment keepalives written when policy.keepAlive is false');
+  assert.equal(answers[0].aborted, false, 'the request is still active before the stall bound');
+  t.mock.timers.tick(KEEPALIVE_MS);
+  await until(() => got.ended || got.failed, 'the stall bound still stops a silent provider');
+  assert.equal(answers[0].aborted, true);
+  assert.equal(keepalivesOf(got.body), 0);
+  await until(() => booked.length === 1, 'the request was booked');
+  assert.deepEqual(finals.map((final) => final.code), [MODEL_STALLED]);
 });
