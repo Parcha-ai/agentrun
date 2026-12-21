@@ -715,6 +715,7 @@
         "DefinitionInput.max_cost_usd",
         "DefinitionInput.input_schema",
         "DefinitionInput.output_schema",
+        "Run.result",
         "RunResult.output",
         "DefinitionInput.instructions",
         "DefinitionInput.workflow",
@@ -70162,7 +70163,8 @@
                 "type": "null"
               }
             ],
-            "description": "Set when `completed`."
+            "description": "Set when `completed`.",
+            "x-agentrun-serve-note": "Also set on a run that is `working` and `idle` while a terminal attached to it keeps it open between turns, once a turn has ended: `output` is null and `final_answer` is that turn's answer, as a completed run's is. It is null again once the next turn starts, and when no runner holds the run. `agentrun runs wait` returns on it."
           },
           "error": {
             "oneOf": [

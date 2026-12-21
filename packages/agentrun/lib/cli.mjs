@@ -104,7 +104,8 @@ const HELP = ({ keep = () => true, note } = {}) => {
     "refused, or the config file, the server's record or its token file was refused, 5 the server does not offer the",
     "command here (501, unsupported_here; the error says why). runs wait, runs start --wait and runs message --wait",
     "print the run once it ends or waits on a person (runs message --wait and runs wait --message MESSAGE_ID once the",
-    "message's own turn does): 0 completed, 1 failed, cancelled or --timeout passed (it goes on),",
+    "message's own turn does), or once a turn ends on a run a terminal attached to it keeps open: 0 completed or that",
+    "turn ended, 1 failed, cancelled or --timeout passed (it goes on),",
     "8 it waits on a person (a question, its spend cap, a stopped turn, a paused workflow). runs timeline --follow prints",
     "the timeline's pages as they come, one JSON object per line, until the run ends: 0 completed, 1 failed or cancelled.",
   ].join("\n");

@@ -282,7 +282,7 @@ async function startOne(cli, target, io, agent, body, key, timeout, prefix, othe
 async function followOne(cli, target, io, runId, timeout, prefix) {
   const { client, kept, flush } = lineClient(cli, target, io, prefix);
   try {
-    const code = await waitRun(client, runId, timeout);
+    const code = await waitRun(client, runId, timeout, undefined, undefined, { turnEnd: false });
     flush();
     return { code, run: kept.run, said: kept.said };
   } catch (error) {
@@ -509,7 +509,7 @@ export const TEAM_RUN = {
     if (reduced) {
       io.stderr.write(`${values.reduce}: run ${reduced.run_id} of these results is there already: ${values.wait ? "followed" : "shown"}, not started again.\n`);
       const client = { ...cli.clientOf(target, reduceIo), ...print };
-      if (values.wait) code = await waitRun(client, reduced.run_id, timeout);
+      if (values.wait) code = await waitRun(client, reduced.run_id, timeout, undefined, undefined, { turnEnd: false });
       else {
         const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(reduced.run_id)}`);
         if (read.refused) io.stderr.write(`GET /runs/${reduced.run_id}: ${read.refused.code}: ${read.refused.message}\n`);

@@ -105,7 +105,7 @@ const RECIPES = (commands) => [
   '# exit 0 completed, as in recipe 2',
   '```',
   '',
-  '`runs message --wait` waits for the turn of the message it sent, never the turn before it, which a server can go on answering for a few seconds after it takes a message. To wait for a message sent earlier, `agentrun runs wait RUN_ID --message MESSAGE_ID`, with the `message_id` `runs message` answered.',
+  '`runs message --wait` waits for the turn of the message it sent, never the turn before it, which a server can go on answering for a few seconds after it takes a message. A Codex or Claude Code terminal attached to a run keeps it open between turns (`working`, `idle`): a wait returns there, exit 0, with the turn\'s answer as the run\'s `result`. To wait for a message sent earlier, `agentrun runs wait RUN_ID --message MESSAGE_ID`, with the `message_id` `runs message` answered.',
   '',
   '### 4. Read what it wrote and what it cost',
   '',
