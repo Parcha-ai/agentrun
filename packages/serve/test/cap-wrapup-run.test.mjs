@@ -16,14 +16,16 @@ import { journalRecords } from "../dist/runner/journal-reader.js";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
+// What every budget note ends with (kernel BUDGET_NOT_A_REASON), spelled out.
+const BUDGET_TAIL = "Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add.";
 const WRAPUP = new URL("./fixtures/faux-wrapup.mjs", import.meta.url).pathname;
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 /** The tests' faux model priced on output only, $100 a million: what the faux harness's requests are held at. */
 const OUTPUT_PRICED = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
 /** The wrap-up's words with `left` of the cap (cap.ts wrapUpWords). */
-const WRAP_UP = (left) => `About ${left} left of this run's budget: finish now with your answer.`;
+const WRAP_UP = (left) => `About ${left} left of this run's budget: finish now with your answer. ${BUDGET_TAIL}`;
 /** The same with no priced request yet: its typical cost the next request's expected cost (step 0). */
-const WRAP_UP_FIRST = (left) => `This run's budget is about ${left}, enough for little work: answer as soon as you can.`;
+const WRAP_UP_FIRST = (left) => `This run's budget is about ${left}, enough for little work: answer as soon as you can. ${BUDGET_TAIL}`;
 /** What every note the model is told begins with: the row of the server's says the words after it. */
 const LABEL = "AgentRun server note: ";
 /** A note's words after its label, which it must begin with. */
@@ -44,7 +46,7 @@ const noteRequests = async (store, runId) => {
 };
 /** The run's messages in order: the person's and the server's own rows. */
 const said = (rows) => rows.filter((row) => row.kind === "user_message" || (row.kind === "phase" && row.summary?.startsWith("AgentRun:"))).map((row) => row.text);
-const WORDS = /^AgentRun: (?:About \$\d+(?:\.\d\d)? left of this run's budget: finish now with your answer|This run's budget is about \$\d+(?:\.\d\d)?, enough for little work: answer as soon as you can)\.$/;
+const WORDS = /^AgentRun: (?:About \$\d+(?:\.\d\d)? left of this run's budget: finish now with your answer|This run's budget is about \$\d+(?:\.\d\d)?, enough for little work: answer as soon as you can)\. Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add\.$/;
 const rowsOf = async (api, runId) => (await api("GET", `/runs/${runId}/timeline`)).body.rows.filter((row) => row.kind === "phase" && WORDS.test(row.summary ?? ""));
 /** The run's journal entries, from the one store (a runner writes them as it goes: nothing to let go first). */
 const journalOf = async (store, runId) => (await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT)).entries;
@@ -105,7 +107,7 @@ test("pi on a large cap: the note tells the model what is left no later than its
   assert.deepEqual([run.status, run.result?.final_answer], ["completed", "Wrapping up: the pages so far are the answer."], JSON.stringify(run.pending ?? run.error));
   const rows = await rowsOf(api, runId);
   assert.equal(rows.length, 1, `one row: ${JSON.stringify(rows.map((r) => r.summary))}`);
-  const left = Number(/^About \$(\d+\.\d\d) left of this run's budget: finish now with your answer\.$/.exec(rows[0].text)?.[1]);
+  const left = Number(/^About \$(\d+\.\d\d) left of this run's budget: finish now with your answer\. Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add\.$/.exec(rows[0].text)?.[1]);
   assert.ok(left > 0.1 && left < 0.3, `told with about what it keeps back left ($0.20), well past 75% of $2: ${rows[0].text}`);
   // Told no later than its tools stopped: the model answered on the note, so at most the one write before it was refused.
   const timeline = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
@@ -299,7 +301,7 @@ test("claude-agent on Sonnet 5.5 under $0.30, Codex-shaped requests that each ne
   // $0.11: 10,240 x $10 a million, and its input), so without the least the cap refuses it untold. The cap is $0.30 so
   // that the refusal comes inside the sixty calls ($0.005 each).
   assert.equal(rows.length, 1, `one row before the refusal: ${JSON.stringify(rows.map((row) => row.text))}; the run: ${JSON.stringify(run.pending ?? run.error ?? run.status)}`);
-  assert.match(rows[0].text, /^About \$0\.\d\d left of this run's budget: finish now with your answer\.$/);
+  assert.match(rows[0].text, /^About \$0\.\d\d left of this run's budget: finish now with your answer\. Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add\.$/);
   await released(store, runId);
   assert.deepEqual(await notesOf(store, runId), [rows[0].text]);
 });

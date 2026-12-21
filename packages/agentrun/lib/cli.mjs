@@ -26,7 +26,7 @@ import { apiBase, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
 
 /** Names of removed commands. An older CLI installed agentrun-NAME programs for them, so PATH is never searched for these.
  *  They stay CLI words, so a launcher flag before one (--base-url URL pi) still gets the CLI's unknown-command refusal. */
-const RETIRED = new Set(["pi", "claude", "agy"]);
+const RETIRED = new Set(["pi", "agy"]);
 export const NOUNS = new Set(["api", "help", ...RETIRED, ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
 const DEFAULT_BASE_URL = "http://127.0.0.1:7340/v2"; // key-gate: loopback-rule the default address of the server started on this machine
 const START = "start it with `npx @parcha/agentrun`, or pass --base-url (or set AGENTRUN_BASE_URL) to the address the server printed";

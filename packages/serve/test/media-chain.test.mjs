@@ -17,7 +17,7 @@ import { journalEntries } from "../dist/runner/journal-reader.js";
 import { heldRedactor, keepText } from "../dist/runner/redact.js";
 import { storeOn } from "./store-helpers.mjs";
 import { mediaEffects } from "../dist/runner/media-effects.js";
-import { mediaRunError } from "../dist/runner/media-failure.js";
+import { mediaFailureCause, mediaRunError } from "../dist/runner/media-failure.js";
 import { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } from "../dist/runner/script-jail.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import web, { PNG } from "./fixtures/faux-web-files.mjs";
@@ -800,11 +800,14 @@ for (const [why, unset] of [["no key", (gateway) => { gateway.key = () => undefi
 }
 
 // A 404 that does not say fal does not serve the model (a gateway without the submit route) is the server's, never the
-// model's: it is not named as one the caller should change.
+// model's: it is not named as one the caller should change. It ends as this server's refusal (gateway_refused), of the
+// class `platform`, and says its status on the runner's log.
 test("a bare 404 to the submit stays the server's refusal, not the model's", async () => {
   const f = named({ catalog: misses["holds no row for it"], submit: () => new Response("Not Found", { status: 404 }) });
   await assert.rejects(f.claim(staged), (error) => {
-    assert.equal(error.reason, undefined, error.message);
+    assert.deepEqual(error.reason, { kind: "gateway_refused" }, error.message);
+    assert.equal(mediaFailureCause(error.reason), "platform");
+    assert.equal(error.refusedAs, "The gateway refused the media submission (404). No job was made.");
     assert.match(error.message, /^Media submission refused/);
     return true;
   });

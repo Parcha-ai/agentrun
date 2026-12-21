@@ -108,7 +108,11 @@ const runNode = createHarnessRunner(
   The session keeps one Codex thread, and a client never gets its own connection. Its `turn/start` and `turn/steer`
   go through the host's `door.submit(text, id)` (the run's own message queue), under the client's message id. The
   drive places each one and starts the Codex turn itself, so a client's turn is journaled, recovered and booked like
-  any other. `turn/interrupt` is `door.interrupt()`. `thread/start` and `thread/fork` are refused. `thread/resume`,
+  any other. A message mid-turn is the run's steer (`AdapterSession.steer`): the session writes it to its log, and the
+  turn in flight places it once its tool calls in flight are in and sends Codex `turn/steer` before their results go
+  back, so the model has it at its next step, in the same turn (in code mode, at the script's yield). One Codex refuses
+  because its turn had just ended runs before the session's turn ends; one that comes between turns is a turn of its
+  own; a stop drops one still unplaced. `turn/interrupt` is `door.interrupt()`. `thread/start` and `thread/fork` are refused. `thread/resume`,
   `thread/read` and `thread/list` name the run's thread (a list of sub-agents is empty), so `codex resume --last`
   finds it. `hooks/list` and `plugin/installed` are answered with none: the run's hooks and plugins are the
   session's. A few read-only methods pass, and every other method is refused. A client that has resumed the thread
