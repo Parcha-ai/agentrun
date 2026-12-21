@@ -35,6 +35,13 @@ const GEMINI_HELIUM_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.082
 const GEMINI_HELIUM_CONTEXT = 1_048_576;
 const GEMINI_HELIUM_OUTPUT = 65_536;
 
+/** Anthropic's prices of Claude Opus 5.6 and Claude Sonnet 5.6 (released 2026-12-21), USD per million tokens: input,
+ *  output, cache reads and 5-minute cache writes (https://platform.claude.com/docs/en/about-claude/pricing and each
+ *  model's page, read 2026-12-21). Opus 5.6 is Opus 5.5's price: $4, $20, $0.20, $5. Sonnet 5.6 is $2, $10, $2.50 a
+ *  write, and $0.10 a cache read (0.05x input). Both have a 1M-token context and 128K tokens of output. */
+const CLAUDE_OPUS_5_6_PRICE = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 };
+const CLAUDE_SONNET_5_6_PRICE = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 };
+
 /** Vertex's cache-write price of the Gemini models it lists one for, USD per million tokens, on its non-global endpoints
  *  (the dearer, as serve's google-vertex rows carry): 1.25x the non-global input price. Vertex's Gemini pricing page marks
  *  each "Pricing for cache write effective January 12, 2027" (read 2026-12-18, 12-20 and 12-21): Gemini Helium and Gemini
@@ -199,6 +206,12 @@ const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  it takes the higher of the two (model.ts listedPrice), what a gateway calling Vertex off `global` is billed. Its rows
  *  are `unreleased` until a run on each harness has proved its route: priced, and offered in no Model picker.
  *
+ *  Claude Opus 5.6 and Claude Sonnet 5.6 on Anthropic's provider, which pi-ai 1.8.0 does not list: the model gateway
+ *  serves them, so without a price a capped run on one is refused at launch. Each is a copy of its 5.5 sibling (wire,
+ *  adaptive thinking, thinking levels) at Anthropic's price and limits (CLAUDE_OPUS_5_6_PRICE), on Anthropic's provider
+ *  and on OpenRouter's (`anthropic/claude-opus-5.6`, a copy of its 5.5 entry there). OpenRouter lists
+ *  both at Anthropic's price (openrouter.ai/api/v1/models, read 2026-12-21). Both are offered in the Model picker (model-form.ts FEATURED), as 5.5 is.
+ *
  *  DeepSeek V4.1 Flash 1214 on Fireworks' provider, which pi-ai 1.8.0 does not list: a copy of the 1017 release's entry at
  *  its own price (FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE), so a capped run on a gateway's
  *  `fireworks/deepseek-v4.1-flash-1214` is not refused for having none. `unreleased`, as every row for a model not offered.
@@ -220,6 +233,11 @@ export const ADDED_MODELS: readonly { readonly provider: string; readonly id: st
   { provider: "google", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false, unreleased: true },
   { provider: "google-vertex", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_VERTEX_PRICE, mustReason: false, unreleased: true },
   { provider: "openrouter", id: "google/gemini-helium", like: "google/gemini-4-hydrogen", name: "Google: Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false, unreleased: true },
+  // Claude Opus 5.6 and Sonnet 5.6: each a copy of its 5.5 sibling on Anthropic's provider. See CLAUDE_OPUS_5_6_PRICE.
+  { provider: "anthropic", id: "claude-opus-5-6", like: "claude-opus-5-5", name: "Claude Opus 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_OPUS_5_6_PRICE, mustReason: false },
+  { provider: "anthropic", id: "claude-sonnet-5-6", like: "claude-sonnet-5-5", name: "Claude Sonnet 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_SONNET_5_6_PRICE, mustReason: false },
+  { provider: "openrouter", id: "anthropic/claude-opus-5.6", like: "anthropic/claude-opus-5.5", name: "Anthropic: Claude Opus 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_OPUS_5_6_PRICE, mustReason: false },
+  { provider: "openrouter", id: "anthropic/claude-sonnet-5.6", like: "anthropic/claude-sonnet-5.5", name: "Anthropic: Claude Sonnet 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_SONNET_5_6_PRICE, mustReason: false },
   { provider: "fireworks", id: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214, like: "accounts/fireworks/models/deepseek-v4p1-flash-1017", name: "DeepSeek V4.1 Flash 1214", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 384_000, cost: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE, mustReason: false, unreleased: true },
 ];
 
