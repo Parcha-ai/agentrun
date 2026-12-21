@@ -645,26 +645,58 @@ test("the borrow costs the checkout only what it really takes: its command keeps
   assert.ok(copy.timeoutMs >= (Math.min(120, Math.floor((left - 2) / 2)) + 2) * 1000, `the copy step's time is half of what was really left: ${copy.timeoutMs} ms of ${left} s`);
 });
 
-test("a borrow that eats its whole share of the checkout's time (GitHub never answering the borrowing fetch) still lands the checkout by the one-deep fetch with no copy, in the rest of its time", { timeout: 120_000 }, async (t) => {
+test("a borrow that fails (GitHub never answering the borrowing fetch) costs the checkout nothing: the one-deep fetch with no copy runs in an exec of its own with the checkout's whole time, so one that needs more than the rest of it still lands; one revoke; the copy step only after the landed checkout", { timeout: 180_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   const { base } = pullRepo(gh, "acme/widgets");
-  const upstream = await gitHttp(t, gh);
-  const warm = join(dir, "warm");
-  assert.equal((await checkout(dir, "r1", { web: upstream.url, warm })).made.copy, "built");
-  // The borrowing fetch (its "have" lines) is never answered; every other fetch of objects takes 2 s, so the checkout
-  // needs a real part of its time after the borrow's share.
-  const proxy = await stallingProxy(t, upstream.url, (req, body) => req.method === "POST" && body.includes("have "), (req, body) => (req.method === "POST" && body.includes("command=fetch") ? 2_000 : 0));
-  const budget = 16_000;
-  const at = Date.now();
-  const two = await checkout(dir, "r2", { web: proxy.url, warm, timeoutMs: budget });
-  const took = Date.now() - at;
-  assert.ok(proxy.stalled.length > 0, "the borrowing fetch was sent");
-  assert.ok(existsSync(join(two.repo, ".git")), `the checkout landed: ${two.made.note}`);
-  assert.equal(git(two.repo, "rev-parse", "HEAD"), base, two.made.note);
-  assert.equal(two.made.warm, "none", two.made.note);
-  assert.ok(took < budget, `within the checkout's time: ${took} ms`);
-  assert.ok(BORROW_SHARE <= 0.25, "the borrow's share leaves the plain fetch most of the checkout's time");
+  const upstream = await gitHttp(t, gh, { authorization: AUTHORIZATION });
+  const disk = new FakeArchilDisk();
+  const key = "repos/acme/widgets.warm";
+  const ws = (run) => archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${run}/work`);
+  const budget = 20_000;
+  /** Run `run`'s checkout through a GitHub that never answers the borrowing fetch (its "have" lines) and answers every
+   *  other fetch of objects after `slowMs`, its execs seen: what each was, when, its time and whether the checkout had
+   *  landed by then. */
+  const borrowFails = async (run, slowMs) => {
+    const proxy = await stallingProxy(t, upstream.url, (req, body) => req.method === "POST" && body.includes("have "), (req, body) => (req.method === "POST" && body.includes("command=fetch") ? slowMs : 0));
+    const base = ws(run);
+    const seen = [];
+    const workspace = new Proxy(base, {
+      get(target, prop) {
+        if (prop === "exec") {
+          return async (argv, options) => {
+            const landed = await target.read(`${CHECKOUT_DIR}/.git/agentrun-complete`).then(() => true, () => false);
+            seen.push({ script: argv[2] === COPY_SCRIPT ? "copy" : "checkout", mounted: options.mounts?.warm !== undefined, timeoutMs: options.timeoutMs, landed });
+            return target.exec(argv, options);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const revoked = [];
+    const made = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: proxy.url, branch: `agentrun/${run}`, warm: () => ({ key }), timeoutMs: budget, mint: MINT, revoke: async (token) => { revoked.push(token); } });
+    const head = await base.read(`${CHECKOUT_DIR}/.git/HEAD`).then((bytes) => Buffer.from(bytes).toString(), () => undefined);
+    const main = await base.read(`${CHECKOUT_DIR}/main.txt`).then((bytes) => Buffer.from(bytes).toString(), () => undefined);
+    assert.ok(proxy.stalled.length > 0, "the borrowing fetch was sent");
+    proxy.release();
+    return { made, seen, revoked, head, main };
+  };
+  const first = await repoCheckout({ workspace: ws("r1"), repo: "acme/widgets", input: { content: "x" }, web: upstream.url, branch: "agentrun/r1", warm: () => ({ key }), mint: MINT });
+  assert.equal(first.copy, "built", first.note);
+  // A GitHub so slow the one-deep fetch needs more than three quarters of the checkout's time (BORROW_SHARE's rest): it
+  // still lands, with the checkout's whole time again.
+  const slowMs = Math.ceil(budget * (1 - BORROW_SHARE)) + 1_000;
+  const slow = await borrowFails("r3", slowMs);
+  assert.deepEqual([slow.head, slow.main, slow.made.warm], ["ref: refs/heads/agentrun/r3\n", "base 1\n", "none"], slow.made.note);
+  assert.deepEqual(slow.seen.filter(({ script }) => script === "checkout").map(({ mounted, timeoutMs }) => [mounted, timeoutMs]), [[true, budget], [false, budget]], "the fallback exec's time is the checkout's whole time");
+  assert.deepEqual(slow.revoked, [TOKEN]);
+  // GitHub quick once the borrow is dropped: the checkout lands with no copy, then the copy step builds the copy again.
+  const quick = await borrowFails("r2", 0);
+  assert.deepEqual([quick.head, quick.main, quick.made.warm, quick.made.copy], ["ref: refs/heads/agentrun/r2\n", "base 1\n", "none", "built"], quick.made.note);
+  assert.deepEqual(quick.seen.map(({ script, mounted, timeoutMs }) => [script, mounted, script === "checkout" ? timeoutMs : "-"]), [["checkout", true, budget], ["checkout", false, budget], ["copy", true, "-"]], "the borrow, then the fallback in its own exec with the whole time, then the copy step");
+  assert.deepEqual(quick.seen.map(({ landed }) => landed), [false, false, true], "the copy step runs only once the checkout has landed");
+  assert.deepEqual(quick.revoked, [TOKEN], "one revoke over both checkout execs and the copy step");
 });
 
 test("the copy step enters the copy's real folder once (cd -P) and checks where it landed; a link at objects or objects/pack refuses a refresh: nothing is written through a link", { timeout: 120_000 }, async (t) => {

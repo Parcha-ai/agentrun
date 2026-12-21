@@ -5307,8 +5307,8 @@ later run on the same repository fetches only what is new; with runs' folders on
 repository of its own. An Archil exec holds the folders it mounts, so another run's checkout or copy step can hold the
 copy: a run's checkout waits for it 5 s at most and then checks out with no copy, its command keeping the checkout's
 whole time either way, and a copy step waits 2 s and leaves the copy as it is. The borrowing fetch from GitHub gets a
-quarter of the checkout's time at most; past it, or if the copy fails its check, the checkout fetches one deep with no
-copy in the rest. A copy step that runs out of its time marks the copy, so runs with no more time skip it for a week;
+quarter of the checkout's time at most; past it, or if the copy fails its check, the checkout runs again with no copy in
+an exec of its own, given the checkout's whole time again (its start later by at most that quarter). A copy step that runs out of its time marks the copy, so runs with no more time skip it for a week;
 one whose fetch fails does not. The token is revoked once the checkout ends, whichever way
 it ends (a stop included).
 
