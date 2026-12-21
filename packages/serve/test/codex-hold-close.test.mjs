@@ -306,3 +306,79 @@ test("a message while the run holds for its clients is the run's next turn on a 
   assert.deepEqual(steers, [], "nothing steered into the idle session");
   assert.deepEqual(sends[0], { text: "from the client", id: "11111111-2222-4333-8444-555555555555" }, "its first turn, the client's, under its id");
 });
+
+/** A run with a client attached whose turn says nothing, twice: the continue is asked once, and the second silent turn's
+ *  end reads the run's cap (atCap: the wrap-up's read of what was spent beside it, runCap.beside) before it holds. A
+ *  message delivered inside that read, the run reading idle since its turn's end, comes in with no hold to take it. */
+async function lateMessageRun(t, { steers }) {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const sends = [];
+  const steered = [];
+  let looks = 0;
+  let loop;
+  let fired = false;
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      let state = "new";
+      return {
+        get state() { return state; },
+        async send(text) {
+          sends.push(text);
+          state = "idle";
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        ...(steers ? { async steer(text, requestId) { steered.push({ text, requestId }); } } : {}),
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: {
+      capUsd: () => 5, modelOf() {},
+      // The second silent turn's read (the input's and the continue's turns sent): the client's message comes in inside it.
+      beside: async () => {
+        if (sends.length === 2 && !fired) {
+          fired = true;
+          const row = await store.command("run-1", { kind: "steer", body: { text: "from the client", message_id: "11111111-2222-4333-8444-555555555555" } });
+          void loop.command(row).catch(() => {});
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        return 0;
+      },
+    },
+    attached: { held: () => (looks += 1, false), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  await loop.start(claim);
+  return { sends, steered, looks, fired };
+}
+
+test("a client's message that comes while a turn's end reads the run's cap, before the hold, is the run's next turn: never left for the run's end", { timeout: 30_000 }, async (t) => {
+  const { sends, looks, fired } = await lateMessageRun(t, { steers: false });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.equal(sends.length, 3, `the input's turn, the continue, and the client's: ${JSON.stringify(sends)}`);
+  assert.equal(sends[2], "from the client");
+  assert.ok(looks >= 1, "the run holds for its clients after the client's turn");
+});
+
+test("on a harness that steers too (claude-agent's), a message steered into the session while a turn's end reads the cap is waited on before the hold, never a turn the run's end leaves running", { timeout: 30_000 }, async (t) => {
+  const { sends, steered, looks, fired } = await lateMessageRun(t, { steers: true });
+  assert.ok(fired, "the message came inside the cap's read");
+  // Placed in the session, the run reading idle; placed again under its one request id while the model has not taken it
+  // (cliSteerAnswered: the session writes it once).
+  assert.ok(steered.length >= 1, "placed in the session");
+  assert.deepEqual([...new Set(steered.map((one) => `${one.text}/${one.requestId}`))], [`from the client/${steered[0].requestId}`]);
+  assert.equal(sends.length, 2, JSON.stringify(sends));
+  assert.ok(looks >= 1, "its answer waited on, the run then holds for its clients, never ending past it");
+});

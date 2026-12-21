@@ -6,4 +6,5 @@ A `claude-agent` run takes the stock Claude Code terminal UI as a client of its 
 - A terminal is sent the conversation and each live message, each one redacted whole by the run's redactor before any is put beside another; never a system message or a stream event. One the redactor leaves unreadable goes in its shape with its words withheld.
 - A turn the server fails on is refused to its terminal in plain words; the server's own refusals keep theirs.
 - A message that comes while a run holds for its terminals is the run's next turn on every harness, never a steer into the idle session.
+- A message that comes while a turn's end reads the run's cap, before any hold, is the run's next turn (or its steer's answer is waited on), on every harness: never left for the run's end to refuse, nor a turn the end does not wait on.
 - A run's `pane` still takes `codex` alone.
