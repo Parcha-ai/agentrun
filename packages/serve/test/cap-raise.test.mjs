@@ -11,6 +11,8 @@ import { agent, follow, serve, startInProcessRunner } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 /** The tests' faux model priced on output only, $100 a million: a request's least (1,024 tokens) is $0.1024. */
+// What every budget note ends with (kernel BUDGET_NOT_A_REASON), spelled out.
+const BUDGET_TAIL = "Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add.";
 const OUTPUT_PRICED = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
 const SETTLED = ["input_required", "completed", "failed", "cancelled"];
 const view = async (api, runId) => (await api("GET", `/runs/${runId}`)).body;
@@ -19,7 +21,7 @@ const raise = (api, runId, body) => api("PATCH", `/runs/${runId}`, body);
  *  has none, so its raised follow-up is told in these words, on pi in that request, on a faux CLI in the next (its proxy
  *  places the note before the guard has priced anything), in the same words: the note came due at step 0. Under a $2
  *  raise none is due at step 0 (the typical request is its input and a 4,096-token answer, $0.41, not its hold). */
-const WRAP_UP_FIRST = (left) => `This run's budget is about ${left}, enough for little work: answer as soon as you can.`;
+const WRAP_UP_FIRST = (left) => `This run's budget is about ${left}, enough for little work: answer as soon as you can. ${BUDGET_TAIL}`;
 /** The same as the model is told it: labelled as the server's note (the row says the words after the label). */
 const TOLD = (words) => `AgentRun server note: ${words}`;
 

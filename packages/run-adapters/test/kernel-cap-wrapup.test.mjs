@@ -22,6 +22,9 @@ async function answered(cap, request, cost) {
   return note;
 }
 
+// What every budget note ends with (BUDGET_NOT_A_REASON), spelled out: a short answer, never a refusal over the budget.
+const TAIL = " Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add.";
+
 test("the typical cost: the next's own figure with none priced, the one, then the median after the first; unknown or $0 is no priced request", () => {
   assert.equal(typicalCost([], 0.06), 0.06);
   assert.equal(typicalCost([0.2], 0.06), 0.2);
@@ -37,13 +40,13 @@ test("due under three times the typical, not at or above", () => {
 });
 
 test("the words, the amount to the cent, labelled as the server's note", () => {
-  assert.equal(wrapUpWords(0.2349), "AgentRun server note: About $0.23 left of this run's budget: finish now with your answer.");
+  assert.equal(wrapUpWords(0.2349), `AgentRun server note: About $0.23 left of this run's budget: finish now with your answer.${TAIL}`);
 });
 
 test("with no priced request the words say the budget, not a finish, at step 0", async () => {
   const { cap } = capWith(0.1);
   const note = cap.note(modelRequest(SONNET45, 10_000, 32_000));
-  assert.equal(note?.words, "AgentRun server note: This run's budget is about $0.10, enough for little work: answer as soon as you can.");
+  assert.equal(note?.words, `AgentRun server note: This run's budget is about $0.10, enough for little work: answer as soon as you can.${TAIL}`);
 });
 
 test("Sonnet 4.5 under $1: no wrap-up at step 0; nothing priced yet, the typical request is its input and a 4,096-token answer, never its whole allowance", () => {
@@ -69,13 +72,13 @@ test("under $0.10, a $0.04 first request: the measured typical makes it due, and
   const { cap } = capWith(0.1);
   assert.equal(await answered(cap, modelRequest(SONNET45, 1_000, 1_000), 0.04), undefined, "not due at step 0 on a small first request");
   const second = await answered(cap, modelRequest(SONNET45, 1_000, 1_000), 0.01);
-  assert.equal(second?.words, "AgentRun server note: About $0.06 left of this run's budget: finish now with your answer.");
+  assert.equal(second?.words, `AgentRun server note: About $0.06 left of this run's budget: finish now with your answer.${TAIL}`);
 });
 
 test("a note taken after the first request was priced is worded by the run's spend", async () => {
   const { cap } = capWith(0.5);
   await answered(cap, modelRequest(SONNET45, 1_000, 1_000), 0.4);
-  assert.equal(cap.note(modelRequest(SONNET45, 1_000, 1_000))?.words, "AgentRun server note: About $0.10 left of this run's budget: finish now with your answer.");
+  assert.equal(cap.note(modelRequest(SONNET45, 1_000, 1_000))?.words, `AgentRun server note: About $0.10 left of this run's budget: finish now with your answer.${TAIL}`);
 });
 
 test("Codex-shaped requests that each need 10,240 output tokens and cost half a cent: the wrap-up comes before the cap refuses the next", async () => {
@@ -221,4 +224,16 @@ test("parked and raised, the first request after the raise is told when it alone
   await assert.rejects(cap.admit(modelRequest(SONNET45, 10_000, 4_096)));
   capUsd = 0.1;
   assert.ok(cap.note(modelRequest(SONNET45, 10_000, 4_096)), "due by its least alone under the raised cap");
+});
+
+test("the budget note rules out the budget alone as a reason to decline: a short answer, and what a larger budget adds; a refusal for any other reason stands", async () => {
+  const { BUDGET_NOT_A_REASON, wrapUpWords: words } = await import("../dist/kernel/cap/index.js");
+  assert.equal(` ${BUDGET_NOT_A_REASON}`, TAIL);
+  // The qualifier is the budget's alone: never a bare "don't decline", which could override a refusal that is right.
+  assert.match(BUDGET_NOT_A_REASON, /^Don't decline the task because of the budget: /);
+  assert.doesNotMatch(BUDGET_NOT_A_REASON, /Don't decline the task\./);
+  assert.match(BUDGET_NOT_A_REASON, /most useful short answer/);
+  assert.match(BUDGET_NOT_A_REASON, /what raising the run's budget would add/);
+  // Both dollar-budget notes end with it, before any priced request and after.
+  for (const told of [words(0.5, true), words(0.5)]) assert.ok(told.endsWith(TAIL), told);
 });
