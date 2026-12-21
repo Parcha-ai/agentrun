@@ -342,7 +342,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
           const refusal = key && keyNeeds !== undefined && keyLeast !== undefined && keyLeast > atCap.figures.leastCapUsd
             ? { text: `${CAP_REFUSAL_CODE}Not sent: the run's budget for model requests (${money(key.capUsd)}) has ${money(Math.max(0, keyLeft))} left, and the next step needs ${leastMoney(keyNeeds)} of it to be sent whole. Raise the cap to at least $${keyLeast.toFixed(2)} to continue.`, figures: { ...atCap.figures, needsUsd: keyNeeds * toTurn, leastCapUsd: keyLeast } }
             : atCap;
-          return options.keyGrows!(refusal.figures.leastCapUsd) ? new CapRefused(refusal.text, { forGood: false, spentUsd, figures: refusal.figures }) : undefined;
+          return options.keyGrows!(refusal.figures.leastCapUsd) ? new CapRefused(refusal.text, { forGood: false, spentUsd, figures: { ...refusal.figures, wholeAsk: true } }) : undefined;
         };
         let judged: ReturnType<typeof capRule.judge>;
         try {
@@ -424,12 +424,16 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     };
     // A request carrying the wrap-up's note is judged as its client sent it first (inputTokensMaxWithoutNote): refused so,
     // it is refused in those words; admitted so, it goes with the note when the note's bytes fit too, and otherwise
-    // without it (withoutNote), the note left for another request. The note never refuses what fits.
+    // without it (withoutNote), the note left for another request. The note never refuses what fits. One its note would
+    // send with less output, refused only to park for the cap that sends it whole with the note (its host's ceiling
+    // reaches that cap), parks for that cap rather than go without the note: with no ceiling it goes with the note at
+    // that less output.
     if (request.noted && typeof request.inputTokensMaxWithoutNote === "number") {
       const plain = judge(request.inputTokensMaxWithoutNote);
       if ("refuse" in plain) return plain;
       const full = judge(request.inputTokensMax);
-      return "refuse" in full ? { ...plain, withoutNote: true as const } : full;
+      if (!("refuse" in full)) return full;
+      return full.figures?.wholeAsk && !("refuse" in judgeAt(request.inputTokensMax, false)) ? full : { ...plain, withoutNote: true as const };
     }
     return judge(request.inputTokensMax);
   };

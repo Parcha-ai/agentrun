@@ -256,3 +256,43 @@ test("a request under its least output whose whole ask is past the ceiling is re
   assert.equal(room.forGood, false, JSON.stringify(room));
   assert.equal(room.figures.leastCapUsd, 1.04);
 });
+
+/** A model whose whole ask is mostly output: $30 a million output tokens, input free, a 70,000-token ceiling. */
+const WIDE = Object.freeze({ id: "wide", api: "openai-responses", price: { input: 0, output: 30, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 70_000 });
+
+test("the raise a park under a ceiling suggests sends the whole ask: never below its least cap", async () => {
+  // $100 cap, its key $0.05, nothing spent: the whole ask ($2.10) needs the key grown by $2.05, a $102.05 cap. The
+  // suggestion by its need alone would be $101, which leaves the key short and parks the run again.
+  const request = { ...asked, model: WIDE.id, inputTokensMax: 1_000, outputTokensAsked: 70_000, outputTokensLeast: 1_024, spentUsd: 0 };
+  const room = await beforeRequestOf({ capUsd: () => 100, modelOf: () => WIDE, modelKeyUsd: () => 0.05, keyGrows: () => true })(request);
+  assert.equal(room.forGood, false, JSON.stringify(room));
+  const park = parkOf({ message: room.refuse, forGood: room.forGood, figures: room.figures }, 100);
+  assert.equal(park.pending.least_cap_usd, 102.05);
+  assert.ok(park.pending.suggested_cap_usd >= park.pending.least_cap_usd, JSON.stringify(park.pending));
+  assert.equal(park.pending.whole_ask, true, "the park says its least cap sends a cut request whole");
+});
+
+test("a park with no ceiling suggests the raise it always did", async () => {
+  // A run with allowances parked at its least, no ceiling: its suggestion is the need's alone, as before this change.
+  const options = { capUsd: () => 100, modelOf: () => NEON, allowances: () => [{ provider: "computer", usd: 99.5 }] };
+  const room = await beforeRequestOf(options)({ ...asked, spentUsd: 0.45 });
+  const park = parkOf({ message: room.refuse, forGood: room.forGood, figures: room.figures }, 100);
+  const { suggestedRaise } = await import("../dist/kernel/cap/index.js");
+  assert.equal(park.pending.suggested_cap_usd, suggestedRaise(100, room.figures.spentUsd + (room.figures.heldUsd ?? 0), room.figures.needsUsd));
+  assert.equal("whole_ask" in park.pending, false);
+});
+
+test("a host note that would cut a request that fits whole without it parks for the cap that sends both whole, under a ceiling that reaches it", async () => {
+  // $1 cap, $0.40 spent: the request alone ($0.594) fits whole; with a host note's 3,000 tokens ($0.604) it would be cut.
+  const noted = { ...asked, spentUsd: 0.4, noted: true, inputTokensMaxWithoutNote: 20_000, inputTokensMax: 23_000 };
+  const options = (ceiling) => (cap) => ({ capUsd: () => cap, modelOf: () => NEON, keyGrows: (least) => least === undefined || least <= ceiling });
+  const park = await parksOnce(options(2), 1, noted);
+  assert.equal(park.pending.least_cap_usd, 1.01);
+  const raised = await beforeRequestOf(options(2)(1.01))(noted);
+  assert.ok(!raised.withoutNote, `raised, sent whole with its note: ${JSON.stringify(raised)}`);
+  // A ceiling that cannot reach it: the note is kept at a shortened output, as with no ceiling.
+  const plain = await beforeRequestOf({ capUsd: () => 1, modelOf: () => NEON })(noted);
+  const under = await beforeRequestOf(options(1.005)(1))(noted);
+  assert.ok(!plain.withoutNote && plain.outputTokensMax < asked.outputTokensAsked, JSON.stringify(plain));
+  assert.deepEqual(JSON.parse(JSON.stringify(under)), JSON.parse(JSON.stringify(plain)), "the same request as with no ceiling");
+});

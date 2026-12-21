@@ -27,3 +27,15 @@ test("on a run with allowances, the budget card says what the refused step could
   assert.deepEqual(card.allowance, allowance);
   assert.equal("allowance" in budgetOf([park({ spent_usd: 0, needs_usd: 0.06 })], run), false, "a park without it shows none");
 });
+
+test("a park under a ceiling for the cap that sends a cut request whole offers a raise at least that cap", () => {
+  // $100 cap, nothing spent, a $2.10 whole ask its model key lacked $2.05 for: the least cap is $102.05. The need's raise
+  // alone would be $101, which leaves the key short and parks the run again.
+  const parked = { ...run, meta: { max_cost_usd: 100 } };
+  const figures = { cap_usd: 100, spent_usd: 0, needs_usd: 2.1, least_cap_usd: 102.05 };
+  const card = budgetOf([park({ ...figures, whole_ask: true })], parked);
+  assert.ok(card.suggested_cap_usd >= 102.05, JSON.stringify(card));
+  assert.equal("whole_ask" in card, false, "the mark is the park's, never the card's");
+  // Any other park offers the need's raise alone, as before.
+  assert.equal(budgetOf([park(figures)], parked).suggested_cap_usd, 101);
+});
