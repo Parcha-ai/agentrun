@@ -251,12 +251,23 @@ async function boxCodex(client: ComputerClient, version: string, integrity: Read
   return unb64(r.stdout).trim();
 }
 
-/** A sandbox the session holds now, with its Codex, and the variables every model command in it is given (boxEnv). */
+/** A sandbox the session holds now, with its Codex, and the variables every model command in it is given: its services'
+ *  (devServices) and the run's git identity (gitIdentity). */
 type Held = { readonly client: ComputerClient; readonly codex: string; readonly env?: Readonly<Record<string, string>> };
 
 /** The dev box image's services' variables a model command is given: where its PostgreSQL and Valkey (Redis's protocol)
  *  answer, as `agentrun-dev-services start` prints them. */
 export const DEV_SERVICES_ENV: readonly string[] = Object.freeze(["DATABASE_URL", "REDIS_URL", "PGHOST", "PGPORT", "PGUSER"]);
+/** Who a commit made in the box is by, unless the command names its own (`git commit --author`): the run, in a neutral
+ *  name and an address no one receives mail at (.invalid), never a name the model makes up for itself. The person who
+ *  attached is not known here: a run's caller is a credential's id. */
+export function gitIdentity(runId: string): Record<string, string> {
+  const id = runId.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 64);
+  const name = `AgentRun run ${id}`;
+  const email = `run-${id}@agentrun.invalid`;
+  return { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email };
+}
+
 /** How long the services' start may take: a first start makes the cluster. */
 export const DEV_SERVICES_MS = 90_000;
 
@@ -942,7 +953,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         log?.(`codex-attach: Codex ${version} in the sandbox at ${found}`);
         const services = await longCall((signal) => devServices(made.client, signal, log));
         if (lost || endingBridge.aborted) throw new Error("the sandbox is no longer held");
-        self = { client: made.client, codex: found, env: services, release: () => made.release() };
+        self = { client: made.client, codex: found, env: { ...services, ...gitIdentity(opts.runId) }, release: () => made.release() };
         return self;
       } catch (error) {
         await made.release().catch(() => undefined);

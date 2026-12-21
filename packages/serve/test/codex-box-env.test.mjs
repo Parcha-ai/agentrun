@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import { activityClock } from "../dist/runner/activity-clock.js";
-import { bridgeConnection, devServices, devServicesEnv } from "../dist/runner/codex-attach.js";
+import { bridgeConnection, devServices, devServicesEnv, gitIdentity } from "../dist/runner/codex-attach.js";
 
 const b64 = (text) => Buffer.from(text, "utf8").toString("base64");
 const PRINTED = "export DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres\nexport REDIS_URL=redis://127.0.0.1:6379/0\nexport PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres\n";
@@ -60,4 +60,9 @@ test("exec-server starts with the box's variables, and each model command's list
   assert.deepEqual(frame.params.envPolicy.includeOnly, ["PATH", ...Object.keys(SERVICES)]);
   ws.close();
   reading.resolve({ ok: true, value: { data: "", nextOffset: 0, exited: true } });
+});
+
+test("a commit made in the box is the run's, in a neutral name at an address no one receives mail at, never a name the model makes up", () => {
+  assert.deepEqual(gitIdentity("01a297b1-d08d"), { GIT_AUTHOR_NAME: "AgentRun run 01a297b1-d08d", GIT_AUTHOR_EMAIL: "run-01a297b1-d08d@agentrun.invalid", GIT_COMMITTER_NAME: "AgentRun run 01a297b1-d08d", GIT_COMMITTER_EMAIL: "run-01a297b1-d08d@agentrun.invalid" });
+  assert.equal(gitIdentity("a b@c").GIT_AUTHOR_EMAIL, "run-a-b-c@agentrun.invalid");
 });
