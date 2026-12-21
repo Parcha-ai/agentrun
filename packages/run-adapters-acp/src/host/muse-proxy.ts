@@ -19,8 +19,11 @@
 // `store` is always false, `include` asks for the encrypted reasoning alone, and `max_output_tokens` is clamped. Of Muse's
 // headers only `accept` goes on: its session, thread and role headers stay here.
 //
-// The answer is read as it streams (watch): a call of anything but a tool of ours, or any provider-run call, ends the run
-// before Muse has that piece. Usage is read from the stream's terminal response (`response.completed`, or
+// The answer is read as it streams (watch), each piece before it is written to Muse: an output item that is not a
+// message, a reasoning item or a call of one of our tools ends the run. The proxy does not hold that piece back (the run
+// ends after it is written), so it is not what keeps Muse from running such a call: Muse's toolset holds our tools alone,
+// so it has no such tool to run, and in its default mode it asks before each call, which its adapter refuses for a call
+// not ours. Usage is read from the stream's terminal response (`response.completed`, or
 // `response.incomplete` at the output limit), each `data:` line parsed on its own; cached tokens are counted inside
 // `input_tokens` and booked apart. The proxy asks the session's booking (`AcpProxySession.models`) before each request it
 // sends and books it once it answers, priced by the host's `price`, as every proxy-billed harness's proxy does.
@@ -38,7 +41,7 @@ const NAMESPACE_KEYS: ReadonlySet<string> = new Set(["type", "name", "descriptio
 const FUNCTION_KEYS: ReadonlySet<string> = new Set(["type", "name", "description", "parameters", "strict"]);
 /** The input items Muse's steps carry: messages, its model's calls of our tools and their results, its reasoning. */
 const INPUT_ITEMS: ReadonlySet<string> = new Set(["message", "function_call", "function_call_output", "reasoning"]);
-/** The output items a model's answer may hold that run nothing. A call of ours is a `function_call` (museToolName). */
+/** The output items a model's answer may hold, and nothing else: a `function_call` only of one of ours (museToolName). */
 const ANSWER_ITEMS: ReadonlySet<string> = new Set(["message", "reasoning", "function_call"]);
 
 /** The header Muse names a request's role in: `main` for its turn's steps, `judge` and `reminder:<name>` for its side
@@ -81,7 +84,8 @@ export interface MusePolicyOptions {
   maxOutputTokens?: number;
   /** The context limit the models list names. Default MUSE_CONTEXT_LIMIT. */
   contextLimit?: number;
-  /** Told, before Muse has that piece of an answer, that the answer calls something not ours (straySaid's words). */
+  /** Told, as the watcher reads a piece of an answer (before the piece is written to Muse, though the run ends after it
+   *  is), that the answer holds an output item not Muse's to have (straySaid's words). */
   onStray?: (words: string) => void;
 }
 
@@ -156,13 +160,14 @@ export function museRefusedWords(refusal: { status: number; message: string }): 
   return `model_request_refused: the runner refused Muse's request before it was sent (${refusal.status}): ${refusal.message.slice(0, 200)}`;
 }
 
-/** Why an output item is not Muse's to run: a call of a tool not ours, or a call the provider makes; undefined for a
+/** Why an output item is not Muse's to have: a call of a tool not ours, or any item of a type ANSWER_ITEMS does not name
+ *  (a call the provider runs, an approval request, a custom tool's call, a type the API adds later); undefined for a
  *  message, a reasoning item or a call of ours. */
 function straySaid(item: unknown, ours: ReadonlySet<string>): string | undefined {
-  if (!isPlain(item) || typeof item.type !== "string") return undefined;
-  if (item.type === "function_call") return typeof item.name === "string" && ours.has(item.name) ? undefined : "the model called a tool this session does not have";
-  if (ANSWER_ITEMS.has(item.type) || !item.type.endsWith("_call")) return undefined;
-  return "the model's answer holds a call the provider runs";
+  const type = isPlain(item) && typeof item.type === "string" ? item.type : null;
+  if (isPlain(item) && type === "function_call") return typeof item.name === "string" && ours.has(item.name) ? undefined : "the model called a tool this session does not have";
+  if (type !== null && ANSWER_ITEMS.has(type)) return undefined;
+  return `the model's answer holds an output item of type ${JSON.stringify(type).slice(0, 80)}, none of message, reasoning or a call of ours`;
 }
 
 /** An event that is not whole by this many characters is not read: the answer then ends the run, unread. */
@@ -170,7 +175,8 @@ const EVENT_CAP = 4 * 1024 * 1024;
 
 /** Reads an answer's server-sent events as they pass (each line ends in LF or CRLF; an event is its `data:` lines, ended
  *  by a blank line): each output item an event names (`response.output_item.added` and `.done`, and the terminal
- *  response's output) is checked, and the first stray one is told once. */
+ *  response's output) is checked, and the first stray one is told once. Every event is parsed: an item type is never
+ *  guessed from the event's text. */
 function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): { chunk(text: string): void } {
   let line = "";
   let data: string[] = [];
@@ -179,13 +185,12 @@ function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): {
   const stray = (why: string) => {
     if (done) return;
     done = true;
-    told(`tool_refused: ${why}; the run ends before Muse can run it.`);
+    told(`tool_refused: ${why}; the run ends.`);
   };
   const dispatch = () => {
     const text = data.join("\n");
     data = [];
     size = 0;
-    if (!text.includes("_call")) return;
     let event: unknown;
     try {
       event = JSON.parse(text);
@@ -193,7 +198,7 @@ function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): {
       return;
     }
     if (!isPlain(event)) return;
-    const items = isPlain(event.item) ? [event.item] : isPlain(event.response) && Array.isArray(event.response.output) ? event.response.output : [];
+    const items = "item" in event ? [event.item] : isPlain(event.response) && Array.isArray(event.response.output) ? event.response.output : [];
     for (const item of items) {
       const why = straySaid(item, ours);
       if (why) return stray(why);

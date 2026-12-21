@@ -123,15 +123,19 @@ test('what a step may not carry is refused before the provider is asked, and end
   assert.equal(key.length > 0, true);
 });
 
-test('an answer that calls a tool not ours, or holds a call the provider runs, ends the run before Muse has it; one that calls ours does not', async (t) => {
+test('an answer that calls a tool not ours, or holds any output item but a message, reasoning or a call of ours, ends the run as the watcher reads it; one that calls ours does not', async (t) => {
   const calls = ['mcp__agentrun.echo', 'muse.read_file', 'mcp__other.echo', 'echo'];
   const { post, halted, booking } = await started(t, { step: (_body, n) => ({ call: calls[n - 1], args: { text: 'x' } }) });
   for (let n = 0; n < calls.length; n++) assert.equal((await post(recorded('mainFirst'))).status, 200);
-  assert.deepEqual(halted, Array(3).fill('tool_refused: the model called a tool this session does not have; the run ends before Muse can run it.'));
+  assert.deepEqual(halted, Array(3).fill('tool_refused: the model called a tool this session does not have; the run ends.'));
   assert.equal(booking.turns(), calls.length, 'each answer the provider sent is booked');
-  const hosted = await started(t, { step: () => ({ events: answerEvents('h', { text: 'x' }).map((e) => (e.item ? { ...e, item: { id: 'ws_1', type: 'web_search_call', status: 'completed' } } : e)) }) });
-  assert.equal((await hosted.post(recorded('mainFirst'))).status, 200);
-  assert.deepEqual(hosted.halted, ['tool_refused: the model\'s answer holds a call the provider runs; the run ends before Muse can run it.']);
+  // A call the provider runs, an approval request, a custom tool's call, a type the API might add, an item with no type:
+  // none is on the list, so each ends the run.
+  for (const type of ['web_search_call', 'mcp_approval_request', 'custom_tool_call', 'some_later_item', undefined]) {
+    const other = await started(t, { step: () => ({ events: answerEvents('h', { text: 'x' }).map((e) => (e.item ? { ...e, item: { id: 'x_1', type, status: 'completed' } } : e)) }) });
+    assert.equal((await other.post(recorded('mainFirst'))).status, 200);
+    assert.deepEqual(other.halted, [`tool_refused: the model's answer holds an output item of type ${JSON.stringify(type ?? null)}, none of message, reasoning or a call of ours; the run ends.`]);
+  }
 });
 
 test('under a cap, a step is sent with its output limited to what is left, and one past the cap is refused unsent and unbooked', async (t) => {
