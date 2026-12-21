@@ -119,6 +119,8 @@ test('what a step may not carry is refused before the provider is asked, and end
     [{ ...step, body: { ...step.body, input: [...step.body.input, { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/a.png' }] }] } }, 403],
     ...[{ type: 'input_audio', input_audio: { data: 'AAAA', format: 'wav' } }, { type: 'input_text', text: 'x', file_url: 'https://example.com/a.pdf' }, { type: 'some_later_part', text: 'x' }]
       .map((part) => [{ ...step, body: { ...step.body, input: [...step.body.input, { type: 'message', role: 'user', content: [part] }] } }, 403]),
+    ...[[{ type: 'input_image', image_url: 'https://example.com/a.png' }], [{ type: 'summary_text', text: 'x', file_url: 'https://example.com/a.pdf' }]]
+      .map((summary) => [{ ...step, body: { ...step.body, input: [...step.body.input, { type: 'reasoning', id: 'rs_1', summary, encrypted_content: 'e' }] } }, 403]),
     [{ ...step, body: { ...step.body, stream: false } }, 403],
     [{ ...step, body: Object.fromEntries(Object.entries(step.body).filter(([key]) => key !== 'stream')) }, 403],
     [{ ...step, headers: { ...step.headers, 'x-tbh-agent-role': 'planner' } }, 403],
@@ -155,6 +157,20 @@ test('an answer that calls a tool not ours, or holds any output item but a messa
     const other = await started(t, { step: () => ({ raw }) });
     assert.equal((await other.post(recorded('mainFirst'))).status, 200);
     assert.equal(other.halted.length, 1, JSON.stringify(raw.slice(-80)));
+  }
+});
+
+test('the watcher reads an event whose CRLF is split between two pieces, the CR in one and the LF in the next, as one event: a stray item halts once, a message none', () => {
+  const event = (item) => `event: response.output_item.done\r\ndata: {"type":"response.output_item.done","output_index":0,\r\ndata: "item":${JSON.stringify(item)}}\r\n\r\n`;
+  for (const [item, halts] of [[{ id: 'x_1', type: 'mcp_approval_request' }, 1], [{ id: 'msg_1', type: 'message', role: 'assistant', content: [] }, 0]]) {
+    const told = [];
+    const watcher = musePolicy({ model: MODEL, tools: ['echo'], onStray: (words) => told.push(words) }).watch();
+    const text = event(item);
+    const at = text.indexOf('\r\ndata: "item"') + 1;
+    watcher.chunk(text.slice(0, at));
+    watcher.chunk(text.slice(at));
+    watcher.end();
+    assert.equal(told.length, halts, `${item.type}: ${told.join(' | ')}`);
   }
 });
 
