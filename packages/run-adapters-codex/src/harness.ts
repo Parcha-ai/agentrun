@@ -30,6 +30,7 @@ import {
   settleAbandonedModelSteps,
   type ToolResult,
   toolBridges,
+  unstartedCalls,
   toolKey,
   transcriptOf,
   type TranscriptEntry,
@@ -964,6 +965,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         try {
           await bound(tail!.sync());
           mirror(true);
+          await bound(journal.flush());
+          // A host call whose line Codex wrote before the stop, never asked of the host (no intent in the log): the person
+          // stopped it. Answered as not run in the thread the next drive resumes, so that drive never runs it (as it runs a
+          // call a crash left unstarted: resumeUnstartedCalls). A crash runs no final mirror, and keeps that.
+          let rollout = (await bound(journal.read<string>(stream))).map((record) => record.data);
+          for (const call of unstartedCalls(ctx, danglingCalls(rollout))) {
+            rollout = settleCall(rollout, call.callId, { text: STOPPED_CALL, isError: true });
+            journal.append(stream, rollout.at(-1));
+          }
           await bound(journal.flush());
         } catch (err) {
           log("codex: a stopped drive's last rollout lines could not be kept", { error: String((err as Error)?.message ?? err).slice(0, 200) });
@@ -1998,5 +2008,8 @@ const quote = (t: string) =>
     .map((l) => `> ${l}`)
     .join('\n');
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** What Codex is told of a host call its turn's stop came before: the call was never run. */
+export const STOPPED_CALL = 'agentrun: not run: the turn was stopped before this call ran';
+
 /** How long a halted drive's final mirror may take for each of its reads and writes (finalMirror). */
 const FINAL_MIRROR_MS = 2_000;

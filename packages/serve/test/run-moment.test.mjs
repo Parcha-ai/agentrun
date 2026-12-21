@@ -101,3 +101,15 @@ test("an agentic run whose newest turn ended interrupted waits on its person onc
   assert.deepEqual(said({ held: true }), { status: "working", state: "idle" }, "its runner holds it for its clients: between turns");
   assert.deepEqual(statusOf(run({ harness: "codex", rows: [user("0:3")], turns: interrupted, held: true }), facts({ budgetWaiting: () => true })), { status: "input_required", state: "waiting" }, "a cap pause waits for a raise, held or not");
 });
+
+test("a run is held for its clients only when its loop said so for its newest turn: a live claim alone, or a hold from an earlier turn, is none", async () => {
+  const { heldForClients } = await import("../dist/store-view.js");
+  const { HELD_FOR_CLIENTS, KINDS } = await import("../dist/runner/journal-kinds.js");
+  const start = { kind: KINDS.turnStart, data: {} };
+  const end = { kind: KINDS.turnEnd, data: { status: "interrupted" } };
+  const hold = { kind: "agentrun.phase", data: { summary: HELD_FOR_CLIENTS } };
+  assert.equal(heldForClients([start, end]), false, "an unattached run's interrupted turn, its loop ending it: no hold");
+  assert.equal(heldForClients([start, hold, end]), true, "said before that turn's end: held from it on");
+  assert.equal(heldForClients([start, hold, end, start]), false, "a later turn: that hold is over");
+  assert.equal(heldForClients([start, { kind: "agentrun.phase", data: { summary: "another step" } }, end]), false);
+});

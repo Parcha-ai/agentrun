@@ -572,12 +572,13 @@ async function runTurn(turnId, clientId, text) {
       last = `Searched for ${second ?? first}.`;
       await say(turnId, last);
     }
-  } else if (/^idle(?:\s+ran)?(?:\s+(?:after|dropped)\s+[\w-]+)?(?:\s+deaf)?$/.test(trimmed)) {
+  } else if (/^idle(?:\s+ran)?(?:\s+(?:after|dropped|called)\s+[\w-]+)?(?:\s+deaf)?$/.test(trimmed)) {
     // Codex stopped mid-turn: it says a word (and with `after <tool>` calls the tool and writes its output first, the
     // result in hand), then makes no request, sends no notification and writes no line. On `turn/interrupt` it ends the
     // turn interrupted, unless `deaf`: then it never ends it. `dropped <tool>`: the tool's answer is lost on the way, as
     // Codex drops a message it cannot read, so its call's item is never completed.
-    const [, ran, how, tool] = /^idle(\s+ran)?(?:\s+(after|dropped)\s+([\w-]+))?/.exec(trimmed);
+    // `called <tool>`: the call's line written and its item started, the host never asked: a stop that came first.
+    const [, ran, how, tool] = /^idle(\s+ran)?(?:\s+(after|dropped|called)\s+([\w-]+))?/.exec(trimmed);
     await say(turnId, 'Working on it.');
     if (ran) {
       // `ran`: a command ran to its end first (its item started and completed), before anything else.
@@ -589,7 +590,7 @@ async function runTurn(turnId, clientId, text) {
       const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
       write('response_item', { type: 'function_call', name: tool, arguments: '{}', call_id: callId });
       notify('item/started', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool } });
-      const result = await request('item/tool/call', { threadId: thread.id, turnId, callId, namespace: null, tool, arguments: {} });
+      const result = how === 'called' ? undefined : await request('item/tool/call', { threadId: thread.id, turnId, callId, namespace: null, tool, arguments: {} });
       if (how === 'after') {
         write('response_item', { type: 'function_call_output', call_id: callId, output: result.contentItems?.map((c) => c.text).join('') ?? '' });
         notify('item/completed', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool, status: result.success ? 'completed' : 'failed' } });

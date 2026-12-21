@@ -242,12 +242,13 @@ test("a kernel fault that closes the session while the run holds after a client'
     hooks: { beforeIntent: async () => {}, beforeResult: async () => { if (!faulted) { faulted = true; throw new Error("the kernel's fault"); } } },
     session: { key: "root", label: "root", system: [], tools: [lookup], context: "fresh" },
     runCap: { capUsd: () => undefined, modelOf: () => undefined },
-    // A client attached after its interrupt: at the first look, a call of the session's faults and the session closes.
+    // A client attached after its interrupt: at the hold's first look (the second: the first is the loop's, before the turn's
+    // end, that its clients hold it), a call of the session's faults and the session closes.
     attached: {
       held: () => {
         looks += 1;
-        if (looks === 1) void tools.find((tool) => tool.name === "lookup").call({}, { callId: "call-1", signal: new AbortController().signal }).catch(() => {}).then(() => closed.resolve());
-        return looks <= 3;
+        if (looks === 2) void tools.find((tool) => tool.name === "lookup").call({}, { callId: "call-1", signal: new AbortController().signal }).catch(() => {}).then(() => closed.resolve());
+        return looks <= 4;
       },
       used: () => {},
     },
