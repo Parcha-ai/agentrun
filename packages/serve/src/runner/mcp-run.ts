@@ -22,7 +22,7 @@ import type { HostTool } from "@parcha/agentrun-kernel";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { wireName } from "../catalog.js";
-import { connectorResultCheckOf } from "../learning-judge.js";
+import { type AskStore, connectorResultCheckOf, LEARNING_JUDGE_KEY, readLearningJudge } from "../learning-judge.js";
 import { resultGuardFrom, webJevOff } from "../env-switch.js";
 import { errLine } from "../line-out.js";
 import { JEV_KEY_ENV } from "../decisions.js";
@@ -219,13 +219,32 @@ async function workspaceServer(store: { mcp: Pick<Store["mcp"], "server"> }, wor
   return (await store.mcp.server(mcpRowKey(name, workspace))) !== undefined || (await store.mcp.server(name)) === undefined;
 }
 
+type ResultGuardClaim = Pick<McpForClaimOptions, "media" | "store" | "data" | "claim" | "sealKey">;
+
+/** resultGuardForClaim for a claim's monid calls, which are paid: a server row that can't be read throws here, where
+ *  resultGuardForClaim would answer a check with no verdict for every result, so nothing is sent and the next call reads
+ *  the row again (monid-run.ts checkedAnswers). */
+export async function monidResultGuardForClaim(options: ResultGuardClaim): Promise<McpGatewayOptions["resultGuard"]> {
+  if (resultGuardFrom(options.media?.env ?? {}) === "off") return undefined;
+  const settings = options.store.settings;
+  const row = await readLearningJudge(settings);
+  if (row === "unreadable") throw new Error("whether this server checks tool results could not be read, so nothing was sent");
+  // The setup decides on this read, never on a second one that could fail.
+  return resultGuardForClaim(options, {
+    get: async (key) => (key === LEARNING_JUDGE_KEY ? row : settings.get(key)),
+    putIfAbsent: (...args) => settings.putIfAbsent(...args),
+    removeIf: (...args) => settings.removeIf(...args),
+    replaceIf: (...args) => settings.replaceIf(...args),
+  });
+}
+
 /** All gateways, including the one held by the runner for a child, and the claim's monid calls (monid-run.ts) use the
  *  runner's identity and operator judge. */
-export async function resultGuardForClaim(options: Pick<McpForClaimOptions, "media" | "store" | "data" | "claim" | "sealKey">): Promise<McpGatewayOptions["resultGuard"]> {
+export async function resultGuardForClaim(options: ResultGuardClaim, settings: AskStore = options.store.settings): Promise<McpGatewayOptions["resultGuard"]> {
   const env = options.media?.env ?? {};
   const mode = resultGuardFrom(env);
   if (mode === "off") return undefined;
-  const check = await connectorResultCheckOf(options.store.settings, options.data);
+  const check = await connectorResultCheckOf(settings, options.data);
   if (!check) return undefined;
   const runId = options.claim.runId;
   const run = await options.store.runs.get(runId);

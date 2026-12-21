@@ -23,7 +23,7 @@
 // handed it (run-child-host.ts): its runner makes each call for it (monidCaller, over held.ts monidCall) on the runner's
 // own read of the pin, and the run's process files the answer (monidWhereHeld).
 import type { McpGatewayOptions } from "../mcp-gateway.js";
-import { guardResult, type ResultGuardMode } from "../result-guard.js";
+import { guardResult, RESULT_CHECK_MS, type ResultGuardMode } from "../result-guard.js";
 import { errLine } from "../line-out.js";
 import { logLine } from "../print.js";
 import { Fenced } from "../store/index.js";
@@ -339,13 +339,13 @@ const SENT = new WeakSet<MonidAnswer>();
 const noted = (answer: MonidAnswer): MonidAnswer => (SENT.add(answer), answer);
 
 /** What a claim's monid answers are checked with, as its MCP results are: `guard` the claim's result moderation
- *  (mcp-run.ts resultGuardForClaim; undefined when off), `mode` its mode, known before it is set up, `redact` the run's
+ *  (mcp-run.ts monidResultGuardForClaim; undefined when off), `mode` its mode, known before it is set up, `redact` the run's
  *  redactor, so the check reads no held value. */
 export type MonidCheck = { readonly mode: ResultGuardMode; readonly guard: () => Promise<McpGatewayOptions["resultGuard"]>; readonly redact: (text: string) => string };
 
 /** `call`, with each sent answer, an error too, through result moderation before anything reads or files it. A withheld
  *  one is answered as an error holding the notice alone. The call is paid and never sent twice: with no verdict the held
- *  answer is checked once more, and a notice then says not to call again. A delivered answer is left whole, so the part
+ *  answer is checked once more (unless the first check waited its whole time), and a notice then says not to call again. A delivered answer is left whole, so the part
  *  past what the check reads is filed as any long answer is. */
 function checkedAnswers(call: MonidCall, check: MonidCheck, runId: string | undefined): MonidCall {
   let made: ReturnType<MonidCheck["guard"]> | undefined;
@@ -369,8 +369,10 @@ function checkedAnswers(call: MonidCall, check: MonidCheck, runId: string | unde
     if (!guard || !SENT.has(answer)) return answer;
     const ask = { surface: "mcp" as const, server: MONID_PROVIDER, tool: name, arguments: args ?? {}, text: check.redact(JSON.stringify(answer)), runId: guard.runId, agentId: guard.agentId, labels: guard.labels };
     const deps = { ...guard, ...(guard.mode === "gate" && context.signal ? { signal: context.signal } : {}) };
+    const started = Date.now();
     let checked = await guardResult(ask, deps);
-    if (checked.action === "withhold" && checked.retryable) checked = await guardResult(ask, deps);
+    // A check that waited its whole time (a full pool, a host that does not answer) is not waited for twice.
+    if (checked.action === "withhold" && checked.retryable && Date.now() - started < RESULT_CHECK_MS - 5_000) checked = await guardResult(ask, deps);
     // Shadow answers "deliver" at once, so it never gets further.
     if (checked.action !== "withhold") return answer;
     const charge = chargeOf(answer);
@@ -378,7 +380,9 @@ function checkedAnswers(call: MonidCall, check: MonidCheck, runId: string | unde
     const error = checked.retryable
       ? `this tool result was withheld: result moderation gave no verdict on it. The call itself ${paid}. It is not retryable: do not call it again for this result ${name}`
       : checked.text;
-    return { error, ...(typeof answer.unavailable_until === "string" ? { unavailable_until: answer.unavailable_until } : {}) };
+    // Written again from the date it names, so no other text of the answer's passes in it.
+    const until = typeof answer.unavailable_until === "string" ? Date.parse(answer.unavailable_until) : NaN;
+    return { error, ...(Number.isNaN(until) ? {} : { unavailable_until: isoSecond(until) }) };
   };
 }
 

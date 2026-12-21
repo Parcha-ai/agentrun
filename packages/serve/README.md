@@ -3461,8 +3461,9 @@ An invalid `AGENTRUN_WEB_RESULT_GUARD` or `AGENTRUN_RESULT_GUARD` value selects 
 one warning per setting per process.
 
 A monid endpoint's answer, a provider's error included, is checked as an MCP result is, before it is
-filed or read. With no verdict in `gate` the held answer is checked once more, never calling the endpoint
-again, then withheld for good. A delivered answer is not shortened, so a long one's filed copy and a
+filed or read. With no verdict in `gate` the held answer is checked once more (not when the first check
+waited its whole time), never calling the endpoint again, then withheld for good. While the server's row
+for the check can't be read, `gate` sends no monid call and `shadow` sends it unchecked. A delivered answer is not shortened, so a long one's filed copy and a
 script's value hold text past what the check read.
 
 Set `AGENTRUN_WEB_RESULT_GUARD` on the server and any separate runners. The default `shadow` delivers

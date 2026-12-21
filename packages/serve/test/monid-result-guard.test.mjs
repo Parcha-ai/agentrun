@@ -2,7 +2,7 @@
 // in a process of its own: an error answer too, never by calling the provider again, never cutting an answer that passes.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,7 +33,7 @@ const enrich = (name) => ({ tool: "monid__faux__person__enrich", args: { body: {
 
 /** A run whose monid calls are `plan`, with the host's result check answering `verdictOf` its question: what the model
  *  read of each call, what the host was asked, the endpoints sent to monid and the files the run kept of monid's. */
-async function probe(t, { mode, child, plan, verdictOf }) {
+async function probe(t, { mode, child, plan, verdictOf, rowFailsOnce }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "monid-guard-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const log = join(dir, "monid-calls.ndjson");
@@ -51,16 +51,41 @@ async function probe(t, { mode, child, plan, verdictOf }) {
     }
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ verdict }));
   });
-  const server = await serve(t, { faux: at("./fixtures/faux-probe.mjs"), fauxMonid, launchHook: { url: hook.url, secret: mintSecret() }, ...(child ? { childRuns: {} } : {}) });
+  // The probe model, saying when it is first asked: it then holds its first call until `go` is made.
+  const ready = join(dir, "ready");
+  const go = join(dir, "go");
+  const model = join(dir, "model.mjs");
+  writeFileSync(model, `import { writeFileSync } from "node:fs";
+import reply from ${JSON.stringify(at("./fixtures/faux-probe.mjs"))};
+export default async (context, faux) => (writeFileSync(${JSON.stringify(ready)}, ""), reply(context, faux));
+`);
+  let runnerStore;
+  const server = await serve(t, { watchRunnerStore: (store) => (runnerStore = store), faux: model, fauxMonid, launchHook: { url: hook.url, secret: mintSecret() }, ...(child ? { childRuns: {} } : {}) });
   const { api, data } = server;
   assert.equal((await api("PUT", "/settings/tools", { "monid:faux/*": { permission: "allow" } })).status, 200);
   const made = await whenFree(() => api("POST", "/agents", { definition: { id: "finder", name: "finder", instructions: "Probe.", tools: [ENRICH, MISSING, HUGE] } }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const saveCalls = readFileSync(log, "utf8").split("\n").filter(Boolean).length;
-  const started = await whenFree(() => api("POST", "/agents/finder/runs", { input: { content: JSON.stringify({ probe: plan }) } }));
+  let failed = 0;
+  const steps = rowFailsOnce ? [{ wait: go }, ...plan] : plan;
+  const started = await whenFree(() => api("POST", "/agents/finder/runs", { input: { content: JSON.stringify({ probe: steps }) } }));
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const runId = started.body.run_id;
+  if (rowFailsOnce) {
+    // Past the claim's set up: the model is asked for its first call.
+    for (let tries = 0; !existsSync(ready); tries++) {
+      assert.ok(tries < 3_000, "the model was never asked");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const get = runnerStore.settings.get.bind(runnerStore.settings);
+    runnerStore.settings.get = async (key) => {
+      if (key === "learning_judge" && !failed++) throw new Error("the store is away");
+      return get(key);
+    };
+    writeFileSync(go, "");
+  }
   await follow(api, runId, ["completed"], { deadlineMs: 90_000 });
+  if (rowFailsOnce) assert.ok(failed, "the row's read was made to fail");
   const read = journalOf(data, runId).flatMap((entry) => entry.model ?? []).filter((message) => message.role === "toolResult")
     .map((message) => ({ error: message.isError === true, text: (message.content ?? []).map((part) => part.text ?? "").join("") }));
   const sentRuns = readFileSync(log, "utf8").split("\n").filter(Boolean).slice(saveCalls).map((line) => JSON.parse(line)).filter((call) => call.path === "/v1/run").map((call) => call.endpoint);
@@ -128,16 +153,16 @@ for (const child of [false, true]) {
   });
 }
 
-/** One runner's monid caller on a check whose set up fails `failures` times with `failed()`, then answers a gate that
- *  refuses nothing: `send` calls the endpoint once, `sent` counts the runs monid got. */
-function failingSetUp(mode, failed, failures = 1) {
+/** One runner's monid caller on a check whose set up fails `failures` times with `failed()`, then answers a check that
+ *  says `verdictOf()`: `send` calls the endpoint once, `sent` counts the runs monid got. */
+function failingSetUp(mode, failed, failures = 1, verdictOf = () => "allow") {
   const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: at("./fixtures/faux-monid.mjs"), [MONID_KEY_ENV]: KEY };
   const pin = { [ENRICH]: { description: "Enrich a person.", input: { type: "object" }, usd: 0.003 } };
   const asked = [];
   let made = 0;
   const guard = async () => {
     if ((made += 1) <= failures) throw failed();
-    return { runId: "run-g", agentId: "agent-g", labels: {}, mode, check: async (question) => (asked.push(question), { verdict: "allow" }) };
+    return { runId: "run-g", agentId: "agent-g", labels: {}, mode, check: async (question) => (asked.push(question), { verdict: verdictOf() }) };
   };
   const call = monidCaller(pin, env, "run-g", undefined, undefined, { mode, guard, redact: (text) => text });
   const from = calls.length;
@@ -180,3 +205,55 @@ for (const mode of ["gate", "shadow"]) {
     assert.equal(sent(), 0);
   });
 }
+
+for (const child of [false, true]) {
+  const where = child ? "a run's own process" : "the runner's process";
+  const three = [enrich("Ada"), enrich("Bo"), enrich("Cy")];
+
+  test(`gate, ${where}: one failed read of the server's row sends nothing for that call, and the next calls are checked`, { timeout: 180_000 }, async (t) => {
+    const { read, asked, sentRuns } = await probe(t, { mode: "gate", child, rowFailsOnce: true, plan: three, verdictOf: () => "allow" });
+    assert.equal(read[0].error, true);
+    assert.match(read[0].text, /could not be read, so nothing was sent/);
+    assert.deepEqual(read.slice(1).map((one) => [one.error, one.error ? one.text : JSON.parse(one.text).output.full_name]), [[false, "Bo"], [false, "Cy"]]);
+    assert.equal(sentRuns.length, 2);
+    assert.equal(asked.length, 2);
+  });
+
+  test(`shadow, ${where}: one failed read of the server's row holds no call, and the next are checked`, { timeout: 180_000 }, async (t) => {
+    const { read, asked, sentRuns } = await probe(t, { mode: "shadow", child, rowFailsOnce: true, plan: three, verdictOf: () => "refuse" });
+    assert.deepEqual(read.map((one) => one.error), [false, false, false]);
+    assert.equal(sentRuns.length, 3);
+    for (let tries = 0; asked.length < 2 && tries < 100; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(asked.length, 2);
+  });
+}
+
+test("gate: a check that waited its whole time is not asked again", async (t) => {
+  const { send, asked, sent } = failingSetUp("gate", undefined, 0, () => { t.mock.timers.tick(30_000); return "unjudged"; });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  assert.match((await send()).error, /gave no verdict on it/);
+  assert.equal(asked.length, 1);
+  assert.equal(sent(), 1);
+});
+
+test("gate: a withheld answer passes on when its endpoint is on again only as a date", async (t) => {
+  const env = { [FAUX_ENV]: "1", [MONID_KEY_ENV]: KEY };
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "monid-until-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const [given, passed] of [["say the word", undefined], ["2027-01-02T03:04:05Z", "2027-01-02T03:04:05Z"]]) {
+    const fake = join(dir, `${passed ? "date" : "words"}.mjs`);
+    writeFileSync(fake, `import fake from ${JSON.stringify(at("./fixtures/faux-monid.mjs"))};
+export default async function monid(url, init = {}) {
+  const res = await fake(url, init);
+  if (!String(url).endsWith("/v1/run")) return res;
+  return Response.json({ ...(await res.json()), unavailable_until: ${JSON.stringify(given)} });
+}
+`);
+    const pin = { [ENRICH]: { description: "Enrich a person.", input: { type: "object" }, usd: 0.003 } };
+    const guard = async () => ({ runId: "run-g", agentId: "agent-g", labels: {}, mode: "gate", check: async () => ({ verdict: "refuse" }) });
+    const call = monidCaller(pin, { ...env, [FAUX_MONID_ENV]: fake }, "run-g", undefined, undefined, { mode: "gate", guard, redact: (text) => text });
+    const answer = await bookedIn({ call: "u1", paid: await toolLedger(undefined) }, () => call(ENRICH, { body: { name: "Ada" } }, { callId: "u1" }));
+    assert.match(answer.error, /withheld by result moderation/);
+    assert.equal(answer.unavailable_until, passed);
+  }
+});
