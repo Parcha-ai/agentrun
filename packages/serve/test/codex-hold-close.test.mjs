@@ -242,12 +242,13 @@ test("a kernel fault that closes the session while the run holds after a client'
     hooks: { beforeIntent: async () => {}, beforeResult: async () => { if (!faulted) { faulted = true; throw new Error("the kernel's fault"); } } },
     session: { key: "root", label: "root", system: [], tools: [lookup], context: "fresh" },
     runCap: { capUsd: () => undefined, modelOf: () => undefined },
-    // A client attached after its interrupt: at the first look, a call of the session's faults and the session closes.
+    // A client attached after its interrupt: at the hold's first look (the second: the first is the loop's, before the turn's
+    // end, that its clients hold it), a call of the session's faults and the session closes.
     attached: {
       held: () => {
         looks += 1;
-        if (looks === 1) void tools.find((tool) => tool.name === "lookup").call({}, { callId: "call-1", signal: new AbortController().signal }).catch(() => {}).then(() => closed.resolve());
-        return looks <= 3;
+        if (looks === 2) void tools.find((tool) => tool.name === "lookup").call({}, { callId: "call-1", signal: new AbortController().signal }).catch(() => {}).then(() => closed.resolve());
+        return looks <= 4;
       },
       used: () => {},
     },
@@ -467,4 +468,40 @@ test("a person's stop that comes while a steer is still being placed, nothing qu
   assert.equal(sends.length, 2, JSON.stringify(sends));
   assert.deepEqual(ended, { state: "stopped" });
   assert.ok(events.includes("end-of-run failed cut stopped"), `the step told the stop cut the run: ${JSON.stringify(events)}`);
+});
+
+test("a client that attaches after an interrupted turn's end was read still gets its hold said: the hold's row is written at its first look", { timeout: 30_000 }, async (t) => {
+  const { HELD_FOR_CLIENTS } = await import("../dist/runner/journal-kinds.js");
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      return {
+        state: "new",
+        async send() { io.onEvent({ type: "turn_end", status: "interrupted" }); },
+        async turnEnd() { return { status: "interrupted" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  let looks = 0;
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", input: "Job", agentId: "agent-1", hooks,
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    // None held as the turn's end is read (the first look); a client attached right after: the hold's looks find it.
+    attached: { held: () => ((looks += 1), looks >= 2 && looks <= 3), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => store.journal(claim), signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  await loop.start(claim);
+  const row = await store.runs.get("run-1");
+  const { entries } = await journalRecords(store.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+  const end = entries.findLastIndex((entry) => entry.kind === KINDS.turnEnd);
+  const held = entries.findIndex((entry) => entry.kind === "agentrun.phase" && entry.data?.summary === HELD_FOR_CLIENTS);
+  assert.ok(end >= 0 && held > end, `the hold's row after the turn's end: ${JSON.stringify(entries.map((entry) => entry.kind))}`);
 });

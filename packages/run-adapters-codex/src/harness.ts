@@ -30,6 +30,7 @@ import {
   settleAbandonedModelSteps,
   type ToolResult,
   toolBridges,
+  unstartedCalls,
   toolKey,
   transcriptOf,
   type TranscriptEntry,
@@ -799,6 +800,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     let proc: SessionProcess | undefined;
     let tail: MachineTail | undefined;
     let tailBroken = false;
+    /** The host calls Codex asked of this drive (item/tool/call): never settled as a stop's (finalMirror). */
+    const askedOfHost = new Set<string>();
+    /** A halted drive's last rollout lines kept (set once the tail is up): nothing before then. */
+    let finalMirror: () => Promise<void> = async () => {};
     let poll: ReturnType<typeof setInterval> | undefined;
     let builtins: BuiltinCalls | undefined;
     /** This drive's app-server, as the session's attach point has it (from its thread's start to the drive's end). */
@@ -937,8 +942,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // The rollout, mirrored line by line: every 2 s while lines arrive
       // (group commit keeps that to a batch or so), and at every barrier
       // (a tool call, a turn's end), where it is drained (`SYNC`) and flushed.
-      const mirror = () => {
-        if (!tail || tailBroken || journal.poisoned || ctx.signal.aborted) return;
+      /** What Codex wrote to its rollout since the last read, into the journal. `closing`: a drive a stop halted keeps its
+       *  last lines on the session's close checkpoint (finalMirror), where the drive's own writes are over. */
+      const mirror = (closing = false) => {
+        if (!tail || tailBroken || journal.poisoned || (ctx.signal.aborted && !closing)) return;
         let fresh: string[];
         try {
           fresh = tail.read();
@@ -953,6 +960,31 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           const id = callIdOf(line);
           if (id) logged.add(id);
           if (endsTurn(line)) turnEnds++;
+        }
+      };
+      /** A halted drive's last rollout lines (mirror's `closing`), each step bounded by FINAL_MIRROR_MS: never more than that
+       *  holds the stop. Lines it can't keep are said, and left as before (the next drive resumes from what is kept). */
+      finalMirror = async () => {
+        const bound = <T>(p: Promise<T>) => Promise.race([p, sleep(FINAL_MIRROR_MS).then(() => { throw new Error(`not within ${FINAL_MIRROR_MS} ms`); })]);
+        journal.checkpointOnClose({ signal: AbortSignal.timeout(2 * FINAL_MIRROR_MS), deadline: Date.now() + 2 * FINAL_MIRROR_MS });
+        try {
+          await bound(tail!.sync());
+          mirror(true);
+          await bound(journal.flush());
+          // A host call whose line Codex wrote before the stop, never asked of the host (no intent in the log): the person
+          // stopped it. Answered as not run in the thread the next drive resumes, so that drive never runs it (as it runs a
+          // call a crash left unstarted: resumeUnstartedCalls). A crash runs no final mirror, and keeps that.
+          let rollout = (await bound(journal.read<string>(stream))).map((record) => record.data);
+          // Only a call Codex never asked of the host: one it asked is the host's, whatever came of it (the gate parked it for a
+          // person's approval: theirs to answer, left for the reopen after it, where it runs once approved and the gate
+          // refuses it once denied).
+          for (const call of unstartedCalls(ctx, danglingCalls(rollout)).filter((one) => !askedOfHost.has(one.callId))) {
+            rollout = settleCall(rollout, call.callId, { text: STOPPED_CALL, isError: true });
+            journal.append(stream, rollout.at(-1));
+          }
+          await bound(journal.flush());
+        } catch (err) {
+          log("codex: a stopped drive's last rollout lines could not be kept", { error: String((err as Error)?.message ?? err).slice(0, 200) });
         }
       };
       /** Drain the tail to the end of the file (`SYNC`), then mirror what came. */
@@ -1382,6 +1414,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         switch (req.method) {
           case 'item/tool/call': {
             const callId = String(p.callId ?? '');
+            askedOfHost.add(callId);
             const tool = bridge.get(String(p.tool));
             // A `never` tool's call: its own line in the log first (the barrier), else it is declined, never run. With the
             // host's gate, every fresh call's line goes in first too: a park seals the run's log, and a resume settles a
@@ -1565,7 +1598,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         tail = await machine.tail('codex-home', path, { offset: 0 });
       }
       stream = rolloutStream(threadId);
-      poll = setInterval(mirror, 2000);
+      poll = setInterval(() => mirror(), 2000);
       mirror();
       if (options.attach) {
         // A thread with no turn yet has no rollout, and a client can't resume a thread with none: it is given one now, an
@@ -1841,7 +1874,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         await live(journal.flush());
       }
     } finally {
-      if (linked) options.attach?.unlink(linked);
+      // A drive a stop halted (an attached client's Esc, a person's stop): what Codex wrote since the mirror last read it
+      // (every 2 s) is kept, bounded, on the session's close checkpoint, so the next drive resumes the thread as it stood.
+      // Otherwise an Esc in a thread's first seconds leaves it no line kept, and the next message starts a new thread.
+      if (ctx.signal.aborted && tail && !tailBroken && !machine.signal.aborted) await finalMirror();
+      if (linked) options.attach?.unlink(linked, ctx.signal);
       for (const off of unlisten) off();
       if (poll) clearInterval(poll);
       for (const t of clamps.values()) clearTimeout(t);
@@ -1996,3 +2033,8 @@ const quote = (t: string) =>
     .map((l) => `> ${l}`)
     .join('\n');
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** What Codex is told of a host call its turn's stop came before: the call was never run. */
+export const STOPPED_CALL = 'agentrun: not run: the turn was stopped before this call ran';
+
+/** How long a halted drive's final mirror may take for each of its reads and writes (finalMirror). */
+const FINAL_MIRROR_MS = 2_000;
