@@ -112,8 +112,7 @@ export async function call(cli, target, io, method, path, value, { signal, heade
       const answer = parsed(bytes);
       // The error's other fields kept beside them (a 402's next_action, its details), for the words a refusal adds.
       const error = answer?.error !== null && typeof answer?.error === "object" && !Array.isArray(answer.error) ? answer.error : {};
-      // `json`: the body was JSON, a server's own answer, not a proxy's page (noRoute).
-      said = { ...error, status: response.status, code: answer?.error?.code ?? `http_${response.status}`, message: answer?.error?.message ?? `HTTP ${response.status}`, json: answer !== undefined };
+      said = { ...error, status: response.status, code: error.code ?? `http_${response.status}`, message: error.message ?? `HTTP ${response.status}` };
       return 1;
     },
   };
@@ -470,11 +469,18 @@ export const againCommand = (say, values, runId, agent = values.agent) => {
   return `${say}${agent !== undefined ? ` --agent ${shellWord(agent)}` : ""} --pane ${shellWord(values.pane)}${cap}${effort}${targetFlags(values)}`;
 };
 
-/** Whether a refusal (call's `refused`) is the server having no such route at all, an older server's: 405, 501, or a 404
- *  whose body is not JSON (a proxy's page) or is serve's router's "no route". A JSON 404 otherwise is the server's own
- *  answer about an agent or a pane it does not have. */
-export const noRoute = (refused) =>
-  refused.status === 405 || refused.status === 501 || (refused.status === 404 && (refused.json !== true || /^no route /.test(String(refused.message))));
+/** Whether a refusal (call's `refused`) says the server has no such route, as an older one's does: 405, 501, or its
+ *  router's own "no route" 404. Any other 404 is not: a proxy's says nothing of the server behind it. */
+export const noRoute = ({ status, code, message }) =>
+  status === 405 || status === 501 || (status === 404 && code === "not_found" && typeof message === "string" && message.startsWith("no route "));
+
+/** A pane's field or refusal made printable, the joiners U+200C and U+200D gone too: a name is compared by eye, and two
+ *  that differ only by a joiner would look the same. */
+export const panePrintable = (text) => printable(String(text).replace(/[\u200c\u200d]+/g, " "));
+
+/** A refusal in words: its code and message, printable, or "unexpected response" for a 404 with no server error in it. */
+export const paneRefusalWords = ({ status, code, message }) =>
+  status === 404 && code === "http_404" ? "unexpected response (HTTP 404)" : `${panePrintable(code)}: ${panePrintable(message)}`;
 
 /** The panes of `agent` (GET /agents/{agent_id}/panes): `{ panes, max }` (`max` null for no maximum), `{ unsupported }`
  *  when the server has no such route (noRoute), or `{ refused }`. */
@@ -502,7 +508,7 @@ async function namedPaneCheck({ cli, target, io, say, agent, name }) {
  *  named panes off says: the server's words, printable, exit 4 for a token refused (401, 403), else 1; `missing`, said
  *  after them when the server has no such agent (not_found), as the start would. */
 const paneReadFailed = ({ cli, say, name, refused, missing }) => {
-  const words = `${printable(refused.code)}: ${printable(refused.message)}`;
+  const words = paneRefusalWords(refused);
   const next = missing && refused.code === "not_found" ? `${/[.!?]$/.test(words) ? "" : "."} ${missing}` : "";
   return cli.fail(refusalExit(refused.status), `${say}: --pane ${name}: the server's panes were not read: ${words}${next}`);
 };
