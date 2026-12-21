@@ -436,10 +436,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
           : false;
         // Its person is told, once, that it is there for every reader of the run: this client's line alone.
         const person = caller?.caller ?? "";
-        if (onTimeline && !toldTimeline.has(person)) {
-          toldTimeline.add(person);
-          toClient({ method: "warning", params: { threadId, message: SHELL_TIMELINE_NOTICE }, emittedAtMs: Date.now() });
-        }
+        // Told only once a client of theirs was sent it: one gone before its row landed tells them at their next.
+        if (onTimeline && !toldTimeline.has(person) && toClient({ method: "warning", params: { threadId, message: SHELL_TIMELINE_NOTICE }, emittedAtMs: Date.now() })) toldTimeline.add(person);
       }
       opts.log?.(ran ? `codex-run-front: a person's command ran in the computer (exit ${exitCode === undefined ? "unknown" : (exitCode ?? "signal")}, ${completedAt - startedAt} ms)` : "codex-run-front: a person's command was not run");
     }

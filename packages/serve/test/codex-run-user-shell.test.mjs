@@ -155,6 +155,39 @@ test("a !command that is not on the run's timeline tells nothing: one refused, o
   assert.equal(rows.length, 1);
 });
 
+test("a person whose client left before their !command's row landed is told at their next one, on the client they come back with, and once", async (t) => {
+  const { SHELL_TIMELINE_NOTICE } = await import("../dist/runner/codex-run-front.js");
+  let land;
+  const landing = new Promise((resolve) => (land = resolve));
+  let first = true;
+  const rows = [];
+  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 0, output: "out\n", timedOut: false }) };
+  const { opened, ws, send } = await front(t, { shell, check: async (text) => text, shellRow: async (row) => {
+    if (first) (first = false), await landing;
+    rows.push(row);
+  } });
+  send("thread/shellCommand", { threadId: "th-1", command: "echo first" });
+  // The client goes before the row lands: it is sent nothing more.
+  await until(() => !first, "the first row waits");
+  ws.close();
+  await new Promise((resolve) => ws.once("close", resolve));
+  land();
+  await until(() => rows.length === 1, "the first row landed");
+  // The person comes back on a new client.
+  const again = new WebSocket(`ws://127.0.0.1:${opened.port}`, { headers: { authorization: `Bearer ${opened.token}` } });
+  t.after(() => again.terminate());
+  await new Promise((resolve, reject) => (again.once("open", resolve), again.once("error", reject)));
+  const got = [];
+  again.on("message", (raw) => got.push(JSON.parse(String(raw))));
+  const ask = (command, n) => again.send(JSON.stringify({ id: `r${n}`, method: "thread/shellCommand", params: { threadId: "th-1", command } }));
+  ask("echo second", 1);
+  await until(() => rows.length === 2 && got.some((m) => m.method === "warning"), "told on the client they came back with");
+  ask("echo third", 2);
+  await until(() => rows.length === 3 && got.filter((m) => m.method === "turn/completed").length === 2, "the third command ends");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.deepEqual(got.filter((m) => m.method === "warning").map((m) => m.params.message), [SHELL_TIMELINE_NOTICE], "once");
+});
+
 test("a held value the command prints is cut on the client's screen and in the thread's record", async (t) => {
   const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 0, output: `token ${SECRET}\n`, timedOut: false }) };
   const { got, send, records } = await front(t, { shell, check: async (text) => text });

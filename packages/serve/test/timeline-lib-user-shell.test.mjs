@@ -44,7 +44,9 @@ test("a !command that ran shows as a call and its result, the person's, in order
     ["final_answer", null, "A heading."],
   ]);
   const [use, done, failedUse, failed] = mine(rows);
-  assert.deepEqual([use.tool_name, use.tool_input_preview, use.tool_use_id, use.timestamp], ["bash", "cat README.md", done.tool_use_id, iso(4)]);
+  // Its entry is written as it ended: the call row at its start (duration_ms, 40, before), the result at its end.
+  assert.deepEqual([use.tool_name, use.tool_input_preview, use.tool_use_id, use.timestamp], ["bash", "cat README.md", done.tool_use_id, new Date(T0 + 4000 - 40).toISOString()]);
+  assert.equal(Date.parse(done.timestamp) - Date.parse(use.timestamp), 40, "a client reads how long it ran");
   assert.deepEqual([done.tool_status, done.tool_result_preview, done.tool_result_size_bytes, done.timestamp], ["success", "# hello\n", 8, iso(4)]);
   assert.deepEqual([failed.tool_status, failed.tool_result_preview, failed.tool_use_id], ["failed", null, failedUse.tool_use_id]);
   assert.notEqual(use.tool_use_id, failedUse.tool_use_id, "each command its own pair");
@@ -96,4 +98,20 @@ test("read with its calls, a !command's rows carry the command as the call's inp
   // Read without its calls, neither carries them.
   const plain = mine(timelineOf(entries, { redact }));
   assert.ok(plain.every((row) => row.tool_input === undefined && row.tool_result_text === undefined));
+});
+
+test("a !command after the turn ended on the run's question leaves it ended there: the turn's end is still the ask (the loop waits for the person), and the run still waits on its question, a message its answer", async () => {
+  const { momentOf, pendingOf, withAsks } = await import("../dist/run-view.js");
+  const { endedOnTurnEndingTool } = await import("../dist/timeline/index.js");
+  const asked = [user("tidy the repo", 0), assistant([call("a1", "ask_person", { question: "Which folder?" })], 1), result("a1", "ask_person", "asked", 2)];
+  const then = [...asked, shell({ command: "ls", output: "src\n", exit_code: 0 }, 3)];
+  assert.equal(endedOnTurnEndingTool(asked), "a1");
+  assert.equal(endedOnTurnEndingTool(then), "a1", "the !command is no step of the turn's");
+  const { turnEndedOnAsk } = await import("../dist/store-reads/journal.js");
+  assert.equal(turnEndedOnAsk(then), "a1", "as the run's loop reads it before it waits for the person");
+  const rows = withAsks(timelineOf(then, { settled: true }));
+  assert.equal(pendingOf(rows)?.question, "Which folder?", "still the person's question");
+  const run = { id: "r1", agentId: "a1", harness: "codex", kind: "agentic", cancel: false, working: false, submitted: 0, updatedAt: iso(3), rows, turns: { end: () => undefined, open: 0 }, meta: {} };
+  const moment = momentOf(run, { budgetWaiting: () => false, paused: () => false, browserAsk: () => undefined }, true);
+  assert.equal(moment.awaitingAnswer, true, "a message answers it");
 });

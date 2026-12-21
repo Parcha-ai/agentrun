@@ -1,7 +1,7 @@
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
-import { BESIDE_SUFFIX, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
+import { BESIDE_SUFFIX, isPersonShellRow, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
 import { moveRequestUsage, usageRead, type Clamp, type RequestCostEvent, type RequestPrice, type RequestUsageState, type Tokens, type UsageRead } from "./request-usage.js";
@@ -1411,7 +1411,13 @@ function createProjector(options: TimelineOptions) {
         // (share-context.ts callContexts), so a credential file's or a dump command's output is cut as one dump, as the
         // model's own call of it is.
         const args = { command };
+        // Its entry is written as it ended (`at`): the call row shows when it started (`duration_ms` before), its result when
+        // it ended, so a client reads how long it ran.
+        const ended = stamp;
+        const ms = typeof data?.duration_ms === "number" && Number.isFinite(data.duration_ms) && data.duration_ms >= 0 ? data.duration_ms : 0;
+        stamp = ended - ms;
         add(make("tool_use", conv, base, { summary: ran, tool_name: "bash", tool_use_id: callId, tool_input_preview: command, source: "user_shell", ...inputOf(args, args) }));
+        stamp = ended;
         add(make("tool_result", conv, `${base}:result`, {
           summary: exit === 0 ? ran : `${ran}: ${exit === null ? "ended by a signal" : exit === undefined ? "its end is not known" : `exit ${exit}`}`,
           tool_name: "bash", tool_use_id: callId, tool_status: exit === 0 ? "success" : "failed",
@@ -1631,7 +1637,9 @@ export async function timelineOfYielding(entries: readonly EntryLike[], options:
  *  runner's loop parks on exactly the turn ends the view would call waiting, and the two can never disagree; the id is the
  *  call the park entry names. Truthy when it waits, undefined when it does not. */
 export function endedOnTurnEndingTool(entries: readonly EntryLike[]): string | undefined {
-  const last = timelineOf(entries, { settled: true }).findLast((row) => row.kind !== "usage" && row.kind !== "phase");
+  // A person's own command (isPersonShellRow) is no step of the turn's: one run after the turn ended on a person's
+  // question leaves it ended there, its question still the person's to answer.
+  const last = timelineOf(entries, { settled: true }).findLast((row) => row.kind !== "usage" && row.kind !== "phase" && !isPersonShellRow(row));
   if (last?.kind !== "tool_result" || last.tool_name === null || last.tool_status !== "success" || !endsTurn(last.tool_name)) return undefined;
   return last.tool_use_id ?? undefined;
 }
