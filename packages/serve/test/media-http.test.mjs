@@ -15,7 +15,7 @@ import { agent, answered, follow, scratch, serve, withEnv } from "./support.mjs"
 // that names none, so the job is held at the operator's price and nothing leaves the test.
 mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
-async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1, prices } = {}) {
+async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1, prices, fal } = {}) {
   const launcher = join(await scratch(t), "launch");
   await writeFile(launcher, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o700 });
   withEnv(t, {
@@ -33,7 +33,7 @@ async function start(t, code, options = {}, { price = 0.125, status = "completed
     assert.ok(Date.now() < deadline, "the runner reports a ready script host");
     await wait(100);
   }
-  await answered(api("POST", "/agents", agent("frames", { tools: ["fal"], learning: true })), 201);
+  await answered(api("POST", "/agents", agent("frames", { tools: ["fal"], learning: true, ...(fal ? { tool_settings: { fal } } : {}) })), 201);
   const { body } = await answered(api("POST", "/agents/frames/runs", {
     input: { content: "Count frames." },
     media_program: { version: 1, language: "javascript", code },
@@ -93,7 +93,9 @@ for (const max of [0.5, 1]) {
     assert.equal(run.cost.usd, 0);
     assert.equal(run.error.code, "media_failed");
     assert.equal(run.error.limit, undefined);
-    assert.equal(run.error.message, `Media submission refused. This step needs a $1.20 hold and has $${max.toFixed(2)} available. No job was submitted for this step.`);
+    // The run's own budget refused it: the caller's limit, which says how to make room.
+    assert.equal(run.error.message, `Media submission refused. This step needs a $1.20 hold and has $${max.toFixed(2)} available. No job was submitted for this step. Raise the run's cost cap (max_cost_usd) to make room for it, and run it again. Media calls the program made before this one keep their charges, and running the program again makes them again.`);
+    assert.deepEqual(run.error.details, { reason: "limit" });
   });
 }
 
@@ -113,6 +115,8 @@ for (const [path, status] of [["private/result.png", "failed"], ["media/clips/re
     if (status === "completed") assert.equal(run.result.output.path, path);
     else {
       assert.equal(run.error.code, "output_invalid");
+      // A path the program gave is its own: the class says so, so a host does not page on it.
+      assert.deepEqual(run.error.details, { reason: "refused" });
       assert.match(run.error.message, /bare filename or a path such as media\//);
       assert.doesNotMatch(run.error.message, /private|example\.png|fal\.media/);
     }
@@ -225,7 +229,7 @@ const REFUSALS = [
   {
     // Its catalog has no row for it, so it is sent all the same, and the gateway's answer (404 fal_not_served) names it:
     // no job, no charge.
-    name: "an unknown fal model", kind: "fal does not serve this model", usd: 0, private: "nope-private", ends: true,
+    name: "an unknown fal model", kind: "fal does not serve this model", usd: 0, private: "nope-private", ends: true, cause: "platform",
     code: 'return await media.run({model:"demo/nope-private",input:{prompt:"private"}})',
     fal: (pathname) => pathname === "/fal-models" ? Response.json({ models: [], loading: false })
       : pathname === "/fal-submit/demo/nope-private"
@@ -259,8 +263,8 @@ const REFUSALS = [
   },
 ];
 
-for (const { name, kind, usd, private: secret, code, fal, ends } of REFUSALS) {
-  test(`${name} fails as the caller's own, in the host's words, at the cost it had`, async (t) => {
+for (const { name, kind, usd, private: secret, code, fal, ends, cause = "refused" } of REFUSALS) {
+  test(`${name} fails in the host's words, of its class (${cause}), at the cost it had`, async (t) => {
     const original = globalThis.fetch;
     const asked = [];
     t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
@@ -286,11 +290,13 @@ for (const { name, kind, usd, private: secret, code, fal, ends } of REFUSALS) {
     assert.deepEqual(jobsOf(rows), jobs[name] ?? []);
     assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
     assert.ok(run.error.message.includes(kind), run.error.message);
-    assert.equal(run.error.details, undefined);
+    // Its class is served beside its code, so a host tells the caller's own refusal from this server's failure. fal's
+    // answer that it does not serve a model our catalog had no row for is ours: either catalog may be the stale one.
+    assert.deepEqual(run.error.details, { reason: cause });
     assert.equal(run.error.message.includes("does not continue past a refused one"), !!ends, run.error.message);
     assert.equal(run.result, null);
     assert.doesNotMatch(JSON.stringify(run.error), new RegExp(`${secret}|on our side|data:|clips/|request-1|field required`));
-    assert.equal(end?.cause, "refused", JSON.stringify(end));
+    assert.equal(end?.cause, cause, JSON.stringify(end));
     assert.ok(end?.mediaFailure?.kind, JSON.stringify(end));
     assert.equal(run.cost.usd, usd, `${name}: ${JSON.stringify(run.cost)} after ${asked.join(", ")}`);
   });
@@ -316,8 +322,8 @@ test("the run's model key named as a job's model is never sent, and no row says 
 });
 
 // A submit refused for this server's or the gateway's own reasons (its prices, its key, its caps) is ours: it fails as it
-// did before refusals of the caller's input were named, a run_failed in the host's own words. Only an invalid input is
-// the program's.
+// did before refusals of the caller's input were named, a run_failed in the host's own words, of the class `platform`,
+// never `refused`. Only an invalid input is the program's.
 const listed = (pathname) => pathname === "/fal-models" ? Response.json({ models: [{ id: "demo/edit" }] }) : undefined;
 const submitAnswers = (status, body) => (pathname) =>
   pathname === "/fal-submit/demo/edit" ? Response.json(body, { status }) : listed(pathname);
@@ -348,10 +354,10 @@ for (const { name, prices, fal } of OURS) {
       code: "run_failed",
       message: "Media submission refused. No job was made for that step.",
       retryable: false,
-      details: { reason: "refused" },
+      details: { reason: "platform" },
     });
-    assert.equal(end?.cause, "refused", JSON.stringify(end));
-    assert.equal(end?.mediaFailure, undefined);
+    assert.equal(end?.cause, "platform", JSON.stringify(end));
+    assert.deepEqual(end?.mediaFailure, { kind: "gateway_refused" });
     assert.equal(run.cost.usd, 0);
   });
 }
@@ -375,9 +381,56 @@ for (const { name, status, body } of INPUT_REJECTED) {
     assert.deepEqual(job, { index: 1, model: "demo/edit", status: "refused", reason: "submission", meter: "metered", runner_metered_usd: 0 });
     assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
     assert.ok(run.error.message.startsWith("Media submission refused."), run.error.message);
+    assert.deepEqual(run.error.details, { reason: "refused" });
     assert.doesNotMatch(JSON.stringify(run.error), /private|field required|on our side/);
     assert.equal(end?.cause, "refused", JSON.stringify(end));
-    assert.equal(end?.mediaFailure?.kind, "submission", JSON.stringify(end));
+    assert.deepEqual(end?.mediaFailure, { kind: "submission" });
+    assert.equal(run.cost.usd, 0);
+  });
+}
+
+// A model the agent does not list, on an agent held to its listed models (only_listed), and input fields the model's
+// schema does not take: the caller's own, named by kind and by the model id the program gave, so the caller sees which
+// model to change. Neither the input's fields nor its values reach the error, the end or the rows.
+for (const { name, kind, says, code, fal, inputFor } of [
+  {
+    name: "a model the agent does not list", kind: "model_not_listed",
+    says: "The fal model demo/other is not one of this agent's fal models, and the agent is held to the models it lists.",
+    code: 'return await media.run({model:"demo/other",input:{prompt:"private"}})',
+    fal: { models: ["demo/edit"], only_listed: true },
+    inputFor: async () => ({ fields: [], open: true }),
+  },
+  {
+    name: "an input field the model's schema does not take", kind: "input_fields",
+    says: 'The fal model demo/edit does not take this input: a field its input schema does not name, or a required field left out. Nothing was sent or charged for this call: check its fields with media.search({ id: "demo/edit" }) and run again.',
+    code: 'return await media.run({model:"demo/edit",input:{prompt:"a cat",private_field:"private"}})',
+    inputFor: async () => ({ fields: [{ name: "prompt", required: true, type: "string" }], open: false }),
+  },
+]) {
+  test(`${name} fails as the caller's own (${kind}), naming the model, with nothing sent`, async (t) => {
+    const original = globalThis.fetch;
+    const asked = [];
+    t.mock.method(FAL_LENGTH_RULES, "inputFor", inputFor);
+    t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+      const { pathname } = new URL(url);
+      asked.push(pathname);
+      return pathname === "/fal-models" ? Response.json({ models: [{ id: "demo/edit" }, { id: "demo/other" }] }) : new Response(null, { status: 404 });
+    });
+    const { run, end, rows } = await start(t, code, {}, { status: "failed", ...(fal ? { fal } : {}) });
+    assert.deepEqual(asked.filter((path) => path.startsWith("/fal-submit")), [], "nothing was submitted");
+    const model = kind === "model_not_listed" ? "demo/other" : "demo/edit";
+    assert.deepEqual(jobsOf(rows), [{ index: 1, model, status: "refused", reason: kind, meter: "none" }]);
+    assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
+    assert.equal(run.error.retryable, false);
+    assert.ok(run.error.message.startsWith(says), run.error.message);
+    assert.match(run.error.message, /does not continue past a refused one/);
+    assert.deepEqual(run.error.details, { reason: "refused" });
+    assert.doesNotMatch(JSON.stringify(run.error), /private/);
+    assert.equal(end?.cause, "refused", JSON.stringify(end));
+    assert.deepEqual(end?.mediaFailure, { kind, model });
+    assert.doesNotMatch(JSON.stringify(end), /private/);
     assert.equal(run.cost.usd, 0);
   });
 }
@@ -443,6 +496,8 @@ for (const { name, code, answer, kind, says, retryable = true } of [
     const { run, end } = await start(t, code, {}, { status: "failed" });
     assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
     assert.equal(run.error.retryable, retryable, JSON.stringify(run.error));
+    // The catalog's own failure, or the program's query of it: never the caller's when the catalog failed.
+    assert.deepEqual(run.error.details, { reason: kind === "catalog_query" ? "refused" : "platform" });
     assert.match(run.error.message, says);
     assert.match(run.error.message, /nothing was sent or charged for this call/i);
     if (retryable) {
