@@ -6,6 +6,9 @@ import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { heldRedactor } from "../dist/runner/redact.js";
+import { journalRecords } from "../dist/runner/journal-reader.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -310,7 +313,7 @@ test("a message while the run holds for its clients is the run's next turn on a 
 /** A run with a client attached whose turn says nothing, twice: the continue is asked once, and the second silent turn's
  *  end reads the run's cap (atCap: the wrap-up's read of what was spent beside it, runCap.beside) before it holds. A
  *  message delivered inside that read, the run reading idle since its turn's end, comes in with no hold to take it. */
-async function lateMessageRun(t, { steers, steerMs = 0, stopSettleMs, heldUntilPlaced = false }) {
+async function lateMessageRun(t, { steers, steerMs = 0, stopSettleMs, heldUntilPlaced = false, followUp = false, stopAtMs, abortAtMs }) {
   const { store } = await storeOn(t);
   await queued(store);
   const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
@@ -321,6 +324,7 @@ async function lateMessageRun(t, { steers, steerMs = 0, stopSettleMs, heldUntilP
   let looks = 0;
   let loop;
   let fired = false;
+  const claimSignal = new AbortController();
   const adapter = {
     id: "held-cli", check: () => [],
     async open(_spec, io) {
@@ -354,6 +358,14 @@ async function lateMessageRun(t, { steers, steerMs = 0, stopSettleMs, heldUntilP
           fired = true;
           const row = await store.command("run-1", { kind: "steer", body: { text: "from the client", message_id: "11111111-2222-4333-8444-555555555555" } });
           void loop.command(row).catch(() => {});
+          // A follow-up that waits for the turn's end (answers: false), a person's stop, or the claim lost, as asked.
+          if (followUp) void loop.command(await store.command("run-1", { kind: "steer", body: { text: "a follow-up", answers: false } })).catch(() => {});
+          if (stopAtMs !== undefined) setTimeout(async () => {
+            const { id } = await store.command("run-1", { kind: "stop", body: {} });
+            events.push("stop");
+            void loop.stop({ kind: "command", commandId: id }).catch(() => {});
+          }, stopAtMs);
+          if (abortAtMs !== undefined) setTimeout(() => (events.push("abort"), claimSignal.abort()), abortAtMs);
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
         return 0;
@@ -363,12 +375,12 @@ async function lateMessageRun(t, { steers, steerMs = 0, stopSettleMs, heldUntilP
     endPatch: async () => ({ costUsd: 0, metrics: {} }),
     ...(stopSettleMs !== undefined ? { stopSettleMs } : {}),
   }), { now: () => T0 })({
-    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    journal: () => journal, signal: claimSignal.signal, delivered: Promise.resolve(),
     flush: () => store.flush(), redact: heldRedactor((text) => text),
   });
   t.mock.method(console, "warn", () => {});
-  await loop.start(claim);
-  return { sends, steered, looks, fired, events };
+  const ended = await loop.start(claim).catch((error) => events.push(`threw ${error?.name ?? error}`));
+  return { sends, steered, looks, fired, events, ended, store };
 }
 
 test("a client's message that comes while a turn's end reads the run's cap, before the hold, is the run's next turn: never left for the run's end", { timeout: 30_000 }, async (t) => {
@@ -416,4 +428,28 @@ test("a steer whose placing outlasts that bound and lands while the run holds en
   const placedAt = events.indexOf("placed");
   assert.ok(placedAt > events.indexOf("hold"), `it lands during the first hold: ${JSON.stringify(events)}`);
   assert.ok(events.indexOf("hold", placedAt) > placedAt, `a hold after its answer, never the run's end under it: ${JSON.stringify(events)}`);
+});
+
+test("a person's stop that comes while a steer is still being placed, with a follow-up waiting for the turn's end, ends the run stopped: no turn is sent after the stop", { timeout: 30_000 }, async (t) => {
+  const { sends, events, ended, fired, store } = await lateMessageRun(t, { steers: true, steerMs: 1_500, stopSettleMs: 10_000, followUp: true, stopAtMs: 300 });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.ok(events.includes("stop"), `the stop came during the placement: ${JSON.stringify(events)}`);
+  assert.deepEqual(sends.length, 2, `the input's turn and the continue, never the follow-up after the stop: ${JSON.stringify(sends)}`);
+  // Never begun either: a send of it would first mark it as being sent (sendAfterTurn), and then race the run's end to the
+  // session, which a real harness can lose (a turn after the stop).
+  const row = await store.runs.get("run-1");
+  const { entries } = await journalRecords(store.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+  assert.ok(entries.some((entry) => entry.kind === KINDS.message), "the record read");
+  assert.deepEqual(entries.filter((entry) => entry.kind === KINDS.messageSending), [], "no send of the follow-up begun");
+  assert.deepEqual(ended, { state: "stopped" }, "the run ends stopped, its follow-up left for the run's end to refuse");
+});
+
+test("a lost claim ends the wait for a steer that is never placed at once, never at the wait's bound", { timeout: 30_000 }, async (t) => {
+  const started = Date.now();
+  const { sends, events, fired, ended } = await lateMessageRun(t, { steers: true, steerMs: Infinity, stopSettleMs: 60_000, abortAtMs: 300 });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.ok(events.includes("abort"), JSON.stringify(events));
+  assert.ok(Date.now() - started < 10_000, `ended ${Date.now() - started} ms in, not at the 60 s bound`);
+  assert.equal(sends.length, 2, JSON.stringify(sends));
+  assert.deepEqual(ended, { state: "interrupted" }, "left for the next claim");
 });

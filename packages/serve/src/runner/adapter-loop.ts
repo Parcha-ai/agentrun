@@ -1268,11 +1268,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return placement;
   };
   const settlePlacing = async (): Promise<void> => {
-    // A stop or an abort ends the wait: the loop reads either right after, as it reads them after a hold. Bounded as a
-    // stop's settle is (stopSettleMs): a placement that never resolves leaves the run to go on to its hold and its end,
-    // never a claim held for good.
+    // A stop or a lost claim (its signal's abort) ends the wait at once: the loop reads either right after, before it
+    // sends anything. Bounded as a stop's settle is (stopSettleMs): a placement that never resolves leaves the run to go
+    // on to its hold and its end, never a claim held for good. The abort's listener goes with the wait.
     const settling = (async () => {
-      while (placing.size > 0 && !loopStop.snapshot.reason && !deps.signal.aborted) await Promise.race([Promise.allSettled([...placing]), stopping]);
+      let lost = (): void => undefined;
+      const claimLost = new Promise<void>((resolve) => (lost = () => resolve()));
+      deps.signal.addEventListener("abort", lost, { once: true });
+      try {
+        while (placing.size > 0 && !loopStop.snapshot.reason && !deps.signal.aborted) await Promise.race([Promise.allSettled([...placing]), stopping, claimLost]);
+      } finally {
+        deps.signal.removeEventListener("abort", lost);
+      }
       return true;
     })();
     const { race, timer } = settleRace(settling, specNow?.stopSettleMs ?? STOP_SETTLE_MS);
@@ -3766,6 +3773,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // run's next turn, or its steer's answer waited on, as at the turn's end above. Never left for the run's end to
             // refuse after its 202, nor a steer's turn the end does not wait on. A steer still being placed is waited for.
             if (!cut && placing.size > 0) await settlePlacing();
+            // A stop or a lost claim that came during those awaits, with a message to go on with: the run ends as at the
+            // delivery above, and no turn is sent after the stop. Read past the narrowing TypeScript did before them.
+            if (!cut && (afterTurn.length > 0 || steeredIn.length > 0)) {
+              const cutBy = loopStop.snapshot.reason as StopReason | undefined;
+              if (cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
+              if (cutBy || deps.signal.aborted) return await interrupted(cutBy?.kind ?? "its claim's signal aborted");
+            }
             const late = cut ? undefined : afterTurn.shift();
             if (late) {
               turn = sendAfterTurn(gate, late);
