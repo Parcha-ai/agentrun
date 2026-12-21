@@ -42,9 +42,11 @@ const DIM = (text) => `\x1b[2m${text}\x1b[22m`;
 const RED = (text) => `\x1b[31m${text}\x1b[39m`;
 const YELLOW = (text) => `\x1b[33m${text}\x1b[39m`;
 
-/** C0 and C1 control characters but newline and tab (ESC, BEL, CR, CSI, DEL and the rest of Unicode's Cc). */
-// eslint-disable-next-line no-control-regex
-const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
+/** C0 and C1 control characters but newline and tab (ESC, BEL, CR, CSI, DEL and the rest of Unicode's Cc), and the
+ *  invisible ones that change how a line reads: bidi marks (U+061C, U+200E-200F), embeddings, overrides and isolates
+ *  (U+202A-202E, U+2066-2069), zero-width spaces and joiners (U+200B-200D) and the byte-order mark (U+FEFF). */
+// eslint-disable-next-line no-control-regex, no-misleading-character-class
+const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 
 /** `value` with every string in it (a key or a value, at any depth) cut of its control characters, newline and tab kept.
  *  pi's components write a message's text to the terminal as it is, so a model's `ESC [2J` would clear the person's
@@ -121,7 +123,8 @@ const resultText = (result) => (result?.content ?? []).filter((part) => part.typ
 function webAnswer(text) {
   const [head, ...rest] = text.split("\n");
   try {
-    const json = JSON.parse(head);
+    // The JSON's own escapes (\u001b, \u0007) are control characters once parsed: cut again, as a frame is.
+    const json = inert(JSON.parse(head));
     return json && typeof json === "object" ? { json, notes: rest.filter((line) => line.trim()) } : undefined;
   } catch {
     return undefined;
@@ -236,6 +239,10 @@ export class PiScreen {
     this.quit = quit;
     this.keys = new T.KeybindingsManager({ ...T.TUI_KEYBINDINGS, ...APP_KEYS });
     T.setKeybindings(this.keys);
+    // No OSC 8 hyperlinks: a link's target is the model's, and a terminal that draws them hides it behind the text
+    // (`[https://docs](vscode://...)`), one click from a handler of this machine's. Off, pi draws a link's target beside
+    // its text whenever they differ, and a tool's path as text, never as a file:// link.
+    T.setCapabilityOverrides({ hyperlinks: false });
     this.ui = new T.TuiMainScreen(terminal);
     this.md = P.getMarkdownTheme();
     this.definitions = toolDefinitions();

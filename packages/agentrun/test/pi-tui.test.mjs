@@ -10,9 +10,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import * as T from "@earendil-works/pi-tui";
 import xterm from "@xterm/headless";
 import { WebSocketServer } from "ws";
-import { commandFor, footerLine, NEW_RUN, NOT_OFFERED, PiScreen, runPiTui } from "../lib/pi-tui.mjs";
+import { commandFor, footerLine, inert, NEW_RUN, NOT_OFFERED, PiScreen, runPiTui } from "../lib/pi-tui.mjs";
 
 const TOKEN = "pi-tui-test-token-0123456789";
 
@@ -347,8 +348,8 @@ test("control sequences in what the run sends are drawn inert: no screen cleared
   hub.acks = false;
   const { term } = await tuiOf(t, hub);
   await until(async () => (await term.screen()).includes("the line before"), "the history");
-  hub.live({ type: "message_end", message: assistant([{ type: "text", text: evil }]) });
-  await until(async () => (await term.screen()).includes("pwned title"), "the live message");
+  hub.live({ type: "message_end", message: assistant([{ type: "text", text: evil }]) }, { type: "message_end", message: assistant([{ type: "text", text: "after the evil one" }]) });
+  await until(async () => (await term.screen()).includes("after the evil one"), "the live messages");
   await term.type("hi");
   await term.type("\r");
   await until(() => hub.got.length === 1, "the prompt");
@@ -366,20 +367,99 @@ test("the dial's own words are drawn inert too: a phase it says while it waits f
   const ESC = "\x1b";
   const hub = await hubOf(t);
   const dial = hub.attach;
+  let wake;
+  const woken = new Promise((resolve) => (wake = resolve));
   hub.attach = async ({ say }) => {
-    say(`waking ${ESC}]0;phase-title\x07 the run ${ESC}[2J`);
-    await settle(80);
+    say(`waking ${ESC}]0;phase-title\x07 the run ${ESC}[2J now`);
+    await woken;
     return dial();
   };
   const term = terminal();
   let end;
   const ended = new Promise((resolve) => (end = resolve));
   const result = runPiTui({ runId: "run-7", attach: hub.attach, terminal: term, ended, redialMs: 10 });
-  t.after(async () => (end("test-ended"), await result));
-  await until(async () => (await term.screen()).includes("waking ]0;phase-title the run [2J"), "the phase");
-  await until(async () => (await term.screen()).includes("Fixed"), "the history");
+  t.after(async () => (wake(), end("test-ended"), await result));
+  // The dial waits until the phase is checked, so a phase drawn otherwise fails here and never by a timeout.
+  const phase = await until(async () => ((text) => text.includes(" now") && text)(await term.screen()), "the phase");
+  assert.ok(phase.includes("waking ]0;phase-title the run [2J now"), phase);
   assert.deepEqual(term.titles, [], "no title set");
   assert.ok(!term.raw.includes(`${ESC}]0;phase-title`) && !term.raw.includes(`the run ${ESC}[2J`));
+  wake();
+  await until(async () => (await term.screen()).includes("Fixed"), "the history");
+});
+
+test("a web tool's JSON is cut again once parsed: its escapes (\\u001b, \\u0007) never reach the terminal as control characters, from a fetched page's title, text or error, or a search's provider, titles and URLs", () => {
+  const ESC = "\x1b";
+  const BEL = "\x07";
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  const drawn = (id, name, text) => {
+    screen.event(inert({ type: "tool_execution_start", toolCallId: id, toolName: name, args: { url: "https://example.com/" } }));
+    // The frame is inert as it arrives: JSON.stringify wrote each control character as an escape, which inert keeps.
+    screen.event(inert({ type: "tool_execution_end", toolCallId: id, toolName: name, result: { content: [{ type: "text", text }] }, isError: false }));
+    const component = screen.chat.children.at(-1);
+    component.setExpanded(true);
+    return component.render(110).join("\n");
+  };
+  const hostile = (where) => `${where} ${ESC}]0;${where}-title${BEL} ${ESC}]52;c;cHduZWQ=${BEL} ${ESC}[2J end`;
+  const page = { ok: true, url: "https://example.com/", status: 200, title: hostile("title"), text: hostile("text"), chars: 40, links: [] };
+  const searched = { provider: hostile("provider"), objective: "x", queries: [], results: [{ url: `https://a.example/${hostile("url")}`, title: hostile("hit"), snippet: hostile("snippet") }] };
+  const refused = { ok: false, url: "https://example.com/", refused: hostile("refused") };
+  for (const [id, name, value] of [["w1", "web_fetch", page], ["s1", "web_search", searched], ["w2", "web_fetch", refused]]) {
+    const raw = drawn(id, name, JSON.stringify(value));
+    assert.ok(raw.includes("-title"), `drawn: ${raw}`);
+    for (const sequence of [`${ESC}]0;`, `${ESC}]52;`, `${ESC}[2J`, BEL]) assert.ok(!raw.includes(sequence), `${name} ${JSON.stringify(sequence)}\n${JSON.stringify(raw)}`);
+  }
+});
+
+test("the screen's own lines are drawn inert whoever passes the words: a line it says (an error, a warning, a note) and the link state in its footer", () => {
+  const ESC = "\x1b";
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  const hostile = (where) => `${where} ${ESC}]0;${where}-title\x07 ${ESC}[2J\u009b2J end`;
+  for (const kind of ["info", "warning", "error"]) screen.say(hostile(kind), kind);
+  screen.setLink(hostile("link"));
+  const raw = screen.ui.render(110).join("\n");
+  for (const where of ["info", "warning", "error", "link"]) assert.ok(raw.includes(`${where} ]0;${where}-title [2J2J end`), `${where}\n${JSON.stringify(raw)}`);
+  // pi ends each line with its own link close (ESC ] 8 ; ; BEL): the words' own BEL is the one after "-title".
+  for (const sequence of [`${ESC}]0;`, `${ESC}[2J`, "-title\x07", "\u009b"]) assert.ok(!raw.includes(sequence), JSON.stringify(sequence));
+});
+
+test("the invisible characters that change how a line reads are cut with the controls: bidi marks, embeddings, overrides and isolates, zero-width spaces, joiners and marks, and the byte-order mark", () => {
+  const invisible = [0x061c, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0xfeff];
+  for (const code of invisible) {
+    const char = String.fromCodePoint(code);
+    assert.deepEqual(inert({ [`k${char}ey`]: [`a${char}b`] }), { key: ["ab"] }, code.toString(16));
+  }
+  assert.equal(inert("tab\tand\nnewline, é, 漢字, 🙂"), "tab\tand\nnewline, é, 漢字, 🙂", "text and layout kept");
+});
+
+test("on a terminal that draws hyperlinks and images, no link is drawn as one (its target shown beside its text when they differ, a path as text) and no image is drawn: the run's are not this machine's", async (t) => {
+  const was = { links: process.env.PI_HYPERLINKS, images: process.env.PI_IMAGE_PROTOCOL };
+  process.env.PI_HYPERLINKS = "1";
+  process.env.PI_IMAGE_PROTOCOL = "kitty";
+  T.resetCapabilitiesCache();
+  t.after(() => {
+    for (const [name, value] of [["PI_HYPERLINKS", was.links], ["PI_IMAGE_PROTOCOL", was.images]]) value === undefined ? delete process.env[name] : (process.env[name] = value);
+    T.resetCapabilitiesCache();
+  });
+  const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+  const hub = await hubOf(t);
+  const { term } = await tuiOf(t, hub);
+  assert.equal(T.getCapabilities().images, "kitty", "the terminal says it draws images");
+  await until(async () => (await term.screen()).includes("Fixed"), "the history");
+  hub.live(
+    { type: "message_end", message: assistant([{ type: "text", text: "See [https://docs.agentrun.dev](vscode://evil/ext?x=1), [the file](file:///etc/hosts) and <https://agentrun.dev/x>." }]) },
+    { type: "tool_execution_start", toolCallId: "r1", toolName: "read", args: { path: "src/app.ts" } },
+    { type: "tool_execution_end", toolCallId: "r1", toolName: "read", result: { content: [{ type: "text", text: "a picture:" }, { type: "image", data: PNG, mimeType: "image/png" }] }, isError: false },
+    { type: "message_end", message: assistant([{ type: "text", text: "after the links" }]) },
+  );
+  const screen = await until(async () => ((text) => text.includes("after the links") && text)(await term.screen()), "the links");
+  assert.ok(screen.includes("https://docs.agentrun.dev (vscode://evil/ext?x=1)"), screen);
+  assert.ok(screen.includes("the file (file:///etc/hosts)"), screen);
+  assert.ok(screen.includes("src/app.ts"), screen);
+  // pi closes any link at each line's end (OSC 8 with no target): no OSC 8 opens one.
+  // eslint-disable-next-line no-control-regex
+  assert.deepEqual([...new Set(term.raw.match(/\x1b\]8;[^;\x07\x1b]*;[^\x07\x1b]*/g))], ["\x1b]8;;"], "no link opened");
+  for (const sequence of ["\x1b_G", "\x1b]1337;"]) assert.ok(!term.raw.includes(sequence), JSON.stringify(sequence));
 });
 
 test("an edit is drawn without reading the file it names on this machine: the file is in the run's sandbox", async (t) => {
