@@ -76,7 +76,8 @@ export class SpecHolds {
   /** Everything held let go, once: the tools' end (background processes ended, scratch swept while the claim holds),
    *  the pull request's checkout removed, the computer, the Archil mount credential (idempotent: the computer's release
    *  revokes it too), the Workspace's end, the CLI's scratch, then the claim's keys where they are held. A second call
-   *  waits for the first and does nothing more. At a park (`parked`, its cause), a computer that keeps (a desktop, a
+   *  waits for the first and does nothing more. At a park (`parked`, its cause: a runner's shutdown is one, the run going
+   *  to another runner's claim, loop/release.ts), a computer that keeps (a desktop, a
    *  phone or a sandbox) is kept for the resume first: the tools' end is left out (the processes they started and their
    *  output live on it) and so is the revoke (its mount writes on); a keep that fails lets it go as above, as does a park
    *  of a computer this claim's gate turned off (computerOff). A claim the runner lost while it goes on claiming (`lost`)

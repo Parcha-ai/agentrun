@@ -425,6 +425,7 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
   refusal: "a raise of its cap",
   workflow: "a person's approval of a tool call",
   delivery: "a fal job's output",
+  shutdown: "another runner's claim",
 };
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
@@ -818,6 +819,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get settled(): Promise<LoopEnd> | undefined { return loopStop.snapshot.settled; },
     get specNow() { return specNow; },
     get parked() { return parkedNow; },
+    // Read at the release, once the stop control below is made.
+    get shutDown() { return stopControl.loopStop.snapshot.reason?.kind === "shutdown"; },
     clearParked() { parkedNow = undefined; },
     get hostReleased() { return hostReleased; },
   });

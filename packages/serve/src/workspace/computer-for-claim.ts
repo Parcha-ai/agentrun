@@ -391,7 +391,8 @@ export interface ClaimComputer {
    *  its live view closed with the park's cause and the keep's time (ParkedEnd) and its hold ended, but the machine left
    *  running and its mount credential left in place, and true is answered; any other is released as `release` does, and
    *  false. A synced folder's delta lands first: one that does not keeps nothing, and the park throws as `release` does.
-   *  Idempotent with `release`. */
+   *  A shutdown's (`shutdown`) keeps it for another runner's claim, so one only this runner reaches (pinnedOf) is
+   *  released as `release` does. Idempotent with `release`. */
   park?(cause: ParkCause): Promise<boolean>;
   /** The claim's release at a claim its runner lost while it goes on claiming (LoopDeps.claimLost): a computer it `keeps`
    *  is left running for LEFT_MS for the same runner's next claim of the run (computer-left.ts), its live view and hold
@@ -2308,7 +2309,10 @@ export async function computerForClaim(
         const { os, osVersion, arch } = again.hello;
         deps.onConnected?.({ provider: entry.label, kind: record.kind, hello: { os, ...(osVersion ? { osVersion } : {}), arch }, kept: true });
         return { ...again, epoch: record.epoch };
-      } catch {
+      } catch (error) {
+        // A claim the run moved past (its take refused by its fence) makes nothing and lets nothing go: the kept machine is
+        // the newest claim's to take back, never deleted here as an older claim's.
+        if (error instanceof Fenced) throw error;
         // Taken off its row, and not reached here: lost to this claim where it was pinned to another runner, its row given
         // back while that runner is there, said so. Never taken (its clock read or its take threw): who is there was never
         // read, so the new one says neither.
@@ -2736,6 +2740,11 @@ export async function computerForClaim(
       return true;
     },
     async park(cause: ParkCause): Promise<boolean> {
+      // A shutdown hands the run to another runner: a computer only this one reaches is no use to that claim.
+      if (cause === "shutdown" && closing.available(keepsNow())?.pinned) {
+        await release();
+        return false;
+      }
       // The row keepRow wrote before the run's timeline said the keep, or written here now. None (nothing to keep, a
       // delta that did not land, no clock read, a row this park may not write over): nothing to find it by, so it goes as
       // at the run's end.

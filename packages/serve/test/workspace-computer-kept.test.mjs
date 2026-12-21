@@ -1619,6 +1619,72 @@ test("a sandbox's park hold words and timeout words", () => {
 const RUNNER_A = { runner: "runner-a", incarnation: "inc-a" };
 const RUNNER_B = { runner: "runner-b", incarnation: "inc-b" };
 
+// A runner's shutdown keeps the run's computer for the next claim, as a park does (ParkCause "shutdown"): the run is handed
+// back at once and another runner takes it, so only a computer any runner reaches is kept (pinnedOf); one only this runner
+// reaches goes as at the run's end.
+test("a sandbox its runner's shutdown keeps is taken back by another runner's next claim with what runs on it: the row names no runner, no create, nothing let go, said to be the same sandbox", async () => {
+  // A Daytona sandbox (syncedServer): a vendor's, which any runner reaches.
+  const one = await syncedServer();
+  const first = await one.claim(3, {}, { holder: RUNNER_A });
+  assert.equal(first.keeps, "sandbox");
+  // A process the run started in the box before the shutdown (a dev server, a test suite), as the vendor's machine holds it.
+  one.account.computers.get("c1").running = ["postgres"];
+  assert.equal(await first.park("shutdown"), true, "kept for the next claim");
+  assert.deepEqual(one.account.calls.filter(([verb, id]) => verb === "release" && id === "c1"), [], "neither deleted nor paused");
+  assert.equal(one.mounts.revoked, 0, "its mount credential kept");
+  const row = await readKept(one.store.settings, "run-1");
+  assert.deepEqual([row?.provider, row?.id, row?.epoch, row?.until], ["daytona", "c1", 3, T0 + KEEP_MS]);
+  assert.deepEqual([row.runner, row.incarnation], [undefined, undefined], "pinned to no runner: any runner's claim takes it");
+
+  one.clock.now = T0 + 5_000;
+  const said = [];
+  const resumed = await one.claim(5, { hadComputer: async () => true, onConnected: (words) => void said.push(words) }, { holder: RUNNER_B });
+  assert.deepEqual(creates(one.account), ["c1"], "no create");
+  assert.deepEqual([resumed.replaced, resumed.keeps], [undefined, "sandbox"]);
+  assert.deepEqual(one.account.computers.get("c1").running, ["postgres"], "the process started before the shutdown still runs");
+  assert.equal(said.length, 1);
+  assert.match(computerReadyWords(said[0]), /It's the same sandbox, as the wait left it\.$/);
+  await resumed.release();
+  assert.deepEqual(deletes(one.account), ["c1"], "the run's end lets it go");
+});
+
+test("a pinned box isn't moved at its runner's shutdown: a Docker sandbox, on that runner's engine alone, goes as at the run's end, no row written, and the next claim makes its own", async () => {
+  const one = await server(SANDBOX);
+  const first = await one.claim(3, {}, { holder: RUNNER_A });
+  assert.equal(first.keeps, "sandbox", "a park would keep it, pinned to runner-a");
+  assert.equal(await first.park("shutdown"), false, "the shutdown keeps nothing");
+  assert.deepEqual(deletes(one.account), ["c1"], "let go as at the run's end");
+  assert.equal(await one.store.settings.get(keptKeyOf("run-1")), undefined, "no row");
+  one.clock.now = T0 + 5_000;
+  const resumed = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
+  assert.deepEqual(creates(one.account), ["c1", "c2"], "a new sandbox");
+  await resumed.release();
+});
+
+test("a box kept at a shutdown is driven by the newest claim alone: the shutting claim's connection closes at the keep and its late release lets nothing go, and a claim the run moved past before its take-back never attaches it", async () => {
+  const key = keptKeyOf("run-1");
+  const one = await syncedServer();
+  const first = await one.claim(3, {}, { holder: RUNNER_A });
+  assert.equal(await first.park("shutdown"), true);
+  assert.ok(one.account.calls.some(([verb, id]) => verb === "close" && id === "c1"), "the shutting claim's connection closed at the keep");
+  const written = await one.store.settings.get(key);
+  one.clock.now = T0 + 5_000;
+  // A claim at epoch 5 starts; before it marks the row, the run is claimed again at epoch 6 (its lease ran out).
+  const stale = one.claim(5, { hadComputer: async () => true });
+  one.store.runs.take("run-1", 6);
+  await assert.rejects(stale, Fenced, "the claim the run moved past ends at its refused take");
+  assert.equal(JSON.stringify(await one.store.settings.get(key)), JSON.stringify(written), "the row as the keep wrote it");
+  assert.deepEqual(one.account.calls.filter(([verb, id]) => (verb === "attach" || verb === "release") && id === "c1"), [], "never attached nor let go by the claim the run moved past");
+  assert.deepEqual(creates(one.account), ["c1"], "nor did it make one");
+  const newest = await one.claim(6, { hadComputer: async () => true }, { holder: RUNNER_B });
+  assert.equal(newest.replaced, undefined, "the newest claim took it back");
+  assert.ok(one.account.calls.some(([verb, id]) => verb === "attach" && id === "c1"));
+  await first.release();
+  assert.deepEqual(deletes(one.account).filter((id) => id === "c1"), [], "the shutting claim's late release lets nothing go");
+  await newest.release();
+  assert.deepEqual(deletes(one.account).filter((id) => id === "c1"), ["c1"], "the newest claim's end does");
+});
+
 test("leak (b): another runner's janitor leaves a kept row pinned to a runner still there, whatever its time; that runner's own janitor ends it, and once it is gone any janitor does", async () => {
   const one = await server(SANDBOX);
   await (await one.claim(3, {}, { holder: RUNNER_A })).park("approval");
