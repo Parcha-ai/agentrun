@@ -2279,6 +2279,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   /** The run this loop's start claimed. */
   let claimed: string | undefined;
   let keeps = false;
+  /** Whether the run's process was handed a front (a TUI's session): the run holds for its clients (heldForClients). */
+  let fronted = false;
   let latest: HeldState | undefined;
   let started: Promise<LoopEnd> | undefined;
   /** Resolved once the run's process has its channel (or its start failed first): a command or a stop handed over
@@ -2602,6 +2604,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const viewer = await openRunViewer(deps, claim.runId, log);
         // A codex or claude-agent run's front's, the same way (fd 6): the one address its hand-over names.
         const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string })) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
+        fronted = front !== undefined;
         mark("runner.viewer", at);
         const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
@@ -2999,6 +3002,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     },
     keepsComputer(reason: StopReason): boolean {
       return reason.kind === "command" && reason.cancel !== true && keeps;
+    },
+    heldForClients(): boolean {
+      return fronted;
     },
     // The run's processes are the ones its kill ends: the tree under its process (process isolation), or every process of
     // its slot's uid while it holds the slot, its hold not settled (uid isolation). None before its process starts or once

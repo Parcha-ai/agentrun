@@ -19,7 +19,7 @@ const settled = () => new Promise((resolve) => setImmediate(() => setImmediate(r
 
 /** Loops whose one turn is held until `finishTurn()`: then it answers, its end (ended) in its commit. A stop ends it as a
  *  loop does: a person's stop row stopped (the row taken in that end), a shutdown or a lost claim interrupted. */
-function heldTurns() {
+function heldTurns({ clients = false } = {}) {
   const loops = [];
   const createLoop = (deps) => {
     let finishTurn;
@@ -58,6 +58,8 @@ function heldTurns() {
         loop.stopCalls.push(reason);
         stopNow();
       },
+      // A run held for clients (a TUI's session, run-child-host.ts): it ends only when they let it go.
+      ...(clients ? { heldForClients: () => true } : {}),
     };
     loops.push(loop);
     return loop;
@@ -66,10 +68,10 @@ function heldTurns() {
 }
 
 /** A runner over its own store with run-1 queued and claimed, its loop's turn in flight. */
-async function holding(t, drainMs) {
+async function holding(t, drainMs, { clients } = {}) {
   const { server, runners: [store] } = await stores();
   await queue(server, "run-1");
-  const turns = heldTurns();
+  const turns = heldTurns({ clients });
   const events = [];
   const runner = startRunner({ store: observed(store, recorder()), createLoop: turns.createLoop, name: "runner-a", onEvent: (event) => events.push(event), drainMs, ...TIMING });
   t.after(() => {
@@ -144,4 +146,15 @@ test("a person's stop sent while the runner drains reaches its run at once: the 
   await within(closing, 20_000, "the close resolved once the stopped run ended");
   assert.deepEqual(events.filter((event) => event.type === "released").map((event) => event.end), ["stopped"]);
   assert.equal((await server.runs.get("run-1")).state, "stopped");
+});
+
+test("a run held for clients (a TUI's session) is stopped for a shutdown at once when its runner closes, never drained to the bound: released still running for the next claim, its clients' to reconnect to", async (t) => {
+  const { server, runner, loop, events } = await holding(t, 600_000, { clients: true });
+  await within(runner.close(), 20_000, "the close resolved at once, not at the drain's 10 minute bound");
+  assert.deepEqual(loop.stopCalls.map((reason) => reason.kind), ["shutdown"], "stopped for a shutdown, once");
+  assert.deepEqual(events.filter((event) => event.type === "released").map((event) => event.end), ["interrupted"]);
+  assert.deepEqual(events.filter((event) => event.type === "handed-back").map(({ cause }) => cause), ["drain"], "handed back by the close");
+  assert.deepEqual(events.filter((event) => event.type === "drained"), [], "nothing was drained");
+  const row = await server.runs.get("run-1");
+  assert.deepEqual([row.state, row.runner], ["running", null], "released still running, for the next claim to resume");
 });

@@ -2678,16 +2678,22 @@ export function startRunner(options: RunnerOptions): Runner {
       // them), its claims renewed, for up to drainMs from the close's start; a turn in flight then finishes, never cut
       // and paid again on the resume. Whatever is still going at the bound is stopped below, for a shutdown, where it can
       // resume.
+      // A run held for clients (a TUI's session) ends only when they let it go, so a drain would hold it to its bound and
+      // its clients on a runner going away: it is stopped for the shutdown now instead, its computer kept for the next
+      // claim (spec-holds.ts), which its clients reconnect to. A turn in flight is cut and resumed there.
       const going = [...runs.values()].filter((held) => !held.fence.state.lost && !held.fence.state.ending);
+      const handedOn = shutdown.draining ? going.filter((held) => !held.fence.state.stopping && held.loop.heldForClients?.() === true) : [];
+      for (const held of handedOn) stopLoop(held, { kind: "shutdown" });
+      const drained = going.filter((held) => !handedOn.includes(held));
       const drainFrom = Date.now();
-      if (shutdown.draining && going.length > 0) {
+      if (shutdown.draining && drained.length > 0) {
         let bound: NodeJS.Timeout | undefined;
-        await Promise.race([Promise.all(going.map((held) => held.done)), new Promise<void>((resolve) => (bound = setTimeout(resolve, drainMs)))]);
+        await Promise.race([Promise.all(drained.map((held) => held.done)), new Promise<void>((resolve) => (bound = setTimeout(resolve, drainMs)))]);
         clearTimeout(bound);
       }
       shutdown.endDrain();
       // How long the drain took, and what it left for the shutdown to hand back (the runner's metrics: runner-metrics.ts).
-      if (going.length > 0) emit({ type: "drained", ms: Date.now() - drainFrom, held: going.length, left: going.filter((held) => !held.fence.state.ending && !held.fence.state.lost).length });
+      if (drained.length > 0) emit({ type: "drained", ms: Date.now() - drainFrom, held: drained.length, left: drained.filter((held) => !held.fence.state.ending && !held.fence.state.lost).length });
       clearTimeout(commandTimer);
       const live = [...runs.values()].filter((held) => !held.fence.state.lost);
       // One window for the stop after the drain, the one runnerCloseBoundMs counts (runnerStopBy): the read below and

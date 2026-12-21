@@ -288,6 +288,10 @@ export interface Loop {
    *  computer-held.ts): the runner then goes on handing it rows (the owner's calls and release) until it ends. Absent:
    *  never. */
   keepsComputer?(reason: StopReason): boolean;
+  /** Whether the run holds for clients (a TUI's front, codex-run-front.ts): it ends only when they let it go, so a
+   *  runner's close never drains it but stops it at once for its shutdown, its computer kept for the next claim. Absent:
+   *  never. */
+  heldForClients?(): boolean;
   /** Where this run's own processes are, the ones its kill ends (run-child-host.ts: the tree under its process, or every
    *  process of its slot's uid while it holds the slot): what its runner sums for the run's memory (memory-pressure.ts
    *  memoryEnder). Undefined while it has none (not started, or exited). Absent from a loop that runs in the runner's own
