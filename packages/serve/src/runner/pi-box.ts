@@ -1,4 +1,4 @@
-// EXPERIMENTAL (a pi pane, pi-attach.ts): the operations of pi's own read, write, edit and bash tools
+// EXPERIMENTAL (pane-bridge.ts): the operations of pi's own read, write, edit and bash tools
 // (pi-pane-extension.ts), run in the pane's sandbox over the computer protocol's process calls alone
 // (process.start/read/write/signal/wait), which the claim's computer (the pane loop's claimBox, computerForClaim)
 // answers as any computerd does. Each operation is one program in the sandbox, run as the sandbox runs every program (its tool user, its minimal

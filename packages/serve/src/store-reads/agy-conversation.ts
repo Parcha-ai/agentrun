@@ -25,7 +25,7 @@ const TOOL = 132;
 
 /** A call of the session's own sandbox server as agy names it, `mcp_<server>_<tool>` of runner/pty-pane.ts SANDBOX_MCP
  *  (`agentrun_files`). Its tools are pi's own (runner/pane-mcp.ts: read, write, edit and bash, run in the sandbox), so the
- *  timeline names the call as pi's pane does, and draws it the same: bash as "Ran `…`", not "Using tool: mcp_…". */
+ *  timeline names the call by its tool, as a pi run's calls are named, and draws it the same: bash as "Ran `…`", not "Using tool: mcp_…". */
 const SANDBOX_CALL = /^mcp_agentrun_files_([a-z][a-z0-9_]*)$/;
 
 /** A tool's name as the timeline says it: a sandbox call by its own tool's name, any other as agy named it. */

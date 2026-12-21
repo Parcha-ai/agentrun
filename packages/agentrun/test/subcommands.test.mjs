@@ -136,9 +136,9 @@ test("external on Windows: a batch file is refused before anything runs, exit 12
 
 test("agentrun NAME: a built-in is never shadowed, and a name that is no plain word, one found only on a relative PATH entry, or none at all is today's unknown command", async () => {
   const { dir, env } = scratch();
-  const shadows = bin(join(dir, "shadows"), Object.fromEntries(["login", "logout", "agents", "help", "api", "runs", "doctor"].map((name) => [`agentrun-${name}`, "echo shadowed; exit 9"])));
+  const shadows = bin(join(dir, "shadows"), Object.fromEntries(["login", "logout", "agents", "help", "api", "runs", "doctor", "claude"].map((name) => [`agentrun-${name}`, "echo shadowed; exit 9"])));
   const path = { ...env, PATH: `${shadows}${delimiter}${env.PATH}` };
-  for (const args of [["help"], ["agents", "--help"], ["login", "--help"], ["api", "--help"], ["runs"], ["logout"], ["doctor", "--help"]]) {
+  for (const args of [["help"], ["agents", "--help"], ["login", "--help"], ["api", "--help"], ["runs"], ["logout"], ["doctor", "--help"], ["claude", "--help"]]) {
     const result = await cli(path, args);
     assert.notEqual(result.code, 9, `${args.join(" ")}: ${result.out}`);
     assert.doesNotMatch(result.out + result.err, /shadowed/, args.join(" "));
@@ -158,8 +158,8 @@ test("agentrun NAME: a built-in is never shadowed, and a name that is no plain w
   assert.equal(relative.code, 2, relative.out);
   assert.match(relative.err, /agentrun has no command hello\./);
   // A removed command's name is never looked up on PATH, where an older CLI's agentrun-NAME program may still be.
-  const retired = bin(join(dir, "retired"), Object.fromEntries(["pi", "PI", "claude", "agy"].map((name) => [`agentrun-${name}`, "echo retired; exit 9"])));
-  for (const args of [["pi"], ["pi", "--help"], ["PI"], ["claude"], ["claude", "--help"], ["agy"], ["agy", "--help"]]) {
+  const retired = bin(join(dir, "retired"), Object.fromEntries(["pi", "PI", "agy"].map((name) => [`agentrun-${name}`, "echo retired; exit 9"])));
+  for (const args of [["pi"], ["pi", "--help"], ["PI"], ["agy"], ["agy", "--help"]]) {
     const result = await cli({ ...env, PATH: `${retired}${delimiter}${env.PATH}` }, args);
     assert.equal(result.code, 2, result.out);
     assert.doesNotMatch(result.out + result.err, /retired/, args.join(" "));
