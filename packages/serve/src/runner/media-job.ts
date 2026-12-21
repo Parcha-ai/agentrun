@@ -19,6 +19,11 @@ type Intent = { turn_id?: string; decision_id?: string; step: string; index: num
  *  evidence at $0 (FalJobDeps.receiptUnpriced), freeing its unpriced hold on the cap. Never read from a gateway's receipt
  *  lookup: a recovered submit's receipt has no mark and stays unknown. */
 export type MediaReceipt = Intent & { request_id: string; usd: number | null; app?: string; unpricedSubmit?: true };
+
+/** The most media jobs of one run whose unpriced hold a completed result may free (unpricedSubmit): past them, each new
+ *  unpriced job keeps its hold on the cap as before, so the run's cap still bounds its unpriced media work (at most this
+ *  many holds of FAL_UNPRICED_HOLD_USD freed, then the cap). */
+export const MEDIA_UNPRICED_MARKS = 5;
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
 type JobResult = { state: "parked"; wakeAt: number } | { state: "complete"; receipt: MediaReceipt; answer: Collected };
@@ -48,6 +53,9 @@ export interface MediaJob {
   capUsd?: number;
   signal: AbortSignal;
   prior?: MediaJobState;
+  /** How many more of the run's jobs may be marked unpricedSubmit (MEDIA_UNPRICED_MARKS less the run's answered jobs that
+   *  carry the mark). Undefined or 0: this job is never marked, and its unpriced hold stays on the cap. */
+  unpricedMarksLeft?: number;
   /** A fenced journal commit and flush. A failure stops this claim. */
   persist(state: MediaJobState): Promise<void>;
 }
@@ -258,7 +266,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
         : new Error("Media submission refused. No job was made for that step."));
     }
     receipt = !answer.ok && "pending" in answer
-      ? { ...receiptOf(intent, { ...answer, step }), ...(submittedUnpriced(answer) ? { unpricedSubmit: true as const } : {}) }
+      ? { ...receiptOf(intent, { ...answer, step }), ...(submittedUnpriced(answer) && job.unpricedMarksLeft !== undefined && job.unpricedMarksLeft > 0 ? { unpricedSubmit: true as const } : {}) }
       : await reconcile(job, intent);
     // A cut submit can still give a charge in its headers. Otherwise only reconciliation may know the job id.
     if (receipt.usd === null && settlement) {

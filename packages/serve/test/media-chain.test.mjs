@@ -396,7 +396,8 @@ test("losing a claim before parked release preserves its wake, receipt and cumul
 
 // Unpriced gateway jobs in a media program: each is held at the unpriced hold ($3) and sent, and the gateway states no
 // charge for it (it absorbs a job it can't price). The job's own submit marks its receipt (unpricedSubmit), and its
-// collection books a completed result with no price evidence at $0, as an unpriced tool job's, so its hold leaves the cap.
+// collection books a completed result with no price evidence at $0, as an unpriced tool job's, so its hold leaves the cap:
+// for the run's first MEDIA_UNPRICED_MARKS (5) such jobs; later ones keep their hold, so the cap still bounds the run.
 // Before, a media step's receipt stayed unknown for good: ten such jobs held the run's whole cap, and the eleventh step
 // was refused with "$0.00 available" on a run that had spent nothing.
 const ELEVEN = `
@@ -413,18 +414,36 @@ async function drive(f, most = 60) {
   throw new Error("the run did not end");
 }
 
-test("eleven unpriced media jobs on a $28.60 cap with a $25.79 fal allowance all run: each completed job frees its hold", async (t) => {
+test("eleven unpriced media jobs on a $28.60 cap with a $25.79 fal allowance all run: the first five free their holds", async (t) => {
   const limits = { timeUsd: 0, otherUsd: 2.805434, allowances: [{ provider: "fal", usd: 25.791849 }] };
   const f = await durable(t, 28.597283, { unpriced: true, charge: 0, limits, code: ELEVEN });
   const end = await drive(f);
   assert.equal(end.state, "ended", JSON.stringify(end));
   assert.equal(f.steps.length, 11, "every step was admitted and sent");
   assert.equal(new Set(f.steps).size, 11);
-  // Booked at $0, what the gateway billed: no unknown charge is left holding the cap.
-  assert.equal((await f.row()).costUsd, 0);
-  const receipts = (await f.entries()).filter((e) => e.kind === "agentrun.media" && e.data.receipt);
-  assert.ok(receipts.length >= 11, JSON.stringify(receipts.length));
-  assert.ok(receipts.every((e) => e.data.receipt.unpricedSubmit === true), "each receipt carries its submit's mark");
+  // The first five are booked at $0, what the gateway billed, and free their holds; the six after them keep theirs
+  // ($18 of the $28.60 cap), so the run fits.
+  const answered = (await f.entries()).filter((e) => e.kind === "agentrun.media" && e.data.type === "answer" && e.data.receipt);
+  assert.equal(answered.length, 11);
+  assert.deepEqual(answered.map((e) => e.data.receipt.unpricedSubmit === true), [true, true, true, true, true, false, false, false, false, false, false]);
+});
+
+// Past the run's five marks, the cap bounds unpriced media work as before: on a $10 cap, five jobs free their holds, the
+// next three hold $9, the ninth is admitted at the $1 left, and the tenth is refused at the cap.
+test("past its five marks, a run's unpriced media jobs are bounded by its cap", async (t) => {
+  const code = `
+    let r = await media.run({model:"demo/edit",input:{prompt:"one"}})
+    for (let i = 1; i < 12; i++) r = await media.run({model:"demo/edit",input:{prompt:r.data.text}})
+    return { done: r.data.text }
+  `;
+  const f = await durable(t, 10, { unpriced: true, charge: 0, code });
+  const end = await drive(f);
+  assert.equal(end.state, "failed", JSON.stringify(end));
+  assert.equal(end.error.cause, "limit", JSON.stringify(end));
+  assert.match(end.error.message, /^Media submission refused\. This step needs a \$0\.01 hold and has \$0\.00 available\./);
+  assert.equal(f.steps.length, 9, "five freed, three at $3, the ninth at the $1 left");
+  const answered = (await f.entries()).filter((e) => e.kind === "agentrun.media" && e.data.type === "answer" && e.data.receipt);
+  assert.equal(answered.filter((e) => e.data.receipt.unpricedSubmit === true).length, 5);
 });
 
 test("an unpriced media job whose submit answer was lost keeps its receipt unknown: the gateway's lookup is no mark", async (t) => {
