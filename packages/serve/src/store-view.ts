@@ -790,10 +790,11 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     turns,
     ...(approvals.size ? { approvals } : {}),
     // The cap pause's words, so the moment reads paused for a store budget park (the write half's raiseCap/sendMessage read
-    // moment.paused/pausedWords); the file path's turns-based pausedAt gives nothing over the store.
-    ...(budget?.kind === "budget" ? { pausedWords: budget.said } : {}),
+    // moment.paused/pausedWords); the file path's turns-based pausedAt gives nothing over the store. A stopped run is not
+    // paused: a raise is refused until a message opens it again, so that message must not be refused for the cap.
+    ...(budget?.kind === "budget" && runRow.state !== "stopped" ? { pausedWords: budget.said } : {}),
     // The park's own id: a raise's answer names the follow-up the runner sends for this pause (raiseFollowUpId).
-    ...(budget?.kind === "budget" && budgetPause !== undefined ? { pause: budgetPause } : {}),
+    ...(budget?.kind === "budget" && budgetPause !== undefined && runRow.state !== "stopped" ? { pause: budgetPause } : {}),
     ...(idlePaused(stored) ? { idlePaused: true } : {}),
     ...(launch?.pane ? { pane: stored.state === "parked" ? ("parked" as const) : live ? ("live" as const) : ("waiting" as const) } : {}),
     // A live pane's turn, as its loop told it last (PANE_TURN): busy, it works; idle or untold, it is between turns.

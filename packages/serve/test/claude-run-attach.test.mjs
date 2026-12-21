@@ -17,6 +17,7 @@ import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-har
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
@@ -605,3 +606,55 @@ test("a claude-agent run with a background command running does not pause until 
   await until(() => existsSync(join(run.folder, "watcher-done")), "the command ends", 60_000);
   await run.paused();
 });
+
+for (const late of [false, true]) {
+  test(`a claude-agent run parked for a raise and stopped takes a message with a new model_key, ${late ? "parks again with nothing spent until the raise" : "then a raise"}, and the kept message reaches the model once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const usage = { input: 1000, output: 119_500 }; // the first turn takes all but a few tenths of a cent of the $1.20, at $10 a million out
+    const gw = await startFauxGateway({ usage, text: "Claude answered." });
+    t.after(() => gw.close());
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: "claude-sonnet-5-5", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, attachGraceMs: 2_000, attachIdleMs: IDLE }) }, ["AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const data = join(await scratch(t), "agents");
+    const server = await serve(t, { faux: undefined, data, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) });
+    const { api, url, token, store } = server;
+    assert.equal((await api("POST", "/agents", agent("claude-gw", { harness: "claude-agent" }))).status, 201);
+    const [first, second] = [`not-a-secret-${"first"}`, `not-a-secret-${"second"}`];
+    const made = await api("POST", "/agents/claude-gw/runs", { input: { content: "" }, max_cost_usd: 1.2, raises: "never", model_key: first });
+    assert.equal(made.status, 202, JSON.stringify(made.body));
+    const id = made.body.run_id;
+    const read = async () => (await api("GET", `/runs/${id}`)).body;
+    const posts = () => gw.requests.filter((request) => request.method === "POST" && request.path.endsWith("/v1/messages"));
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const tui = await attachClaude(t, url, token, id);
+    tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text: "first words" }] } }, ack: randomUUID() });
+    await until(() => results(tui) >= 1, "its turn", 120_000);
+    usage.output = 100;
+    await until(async () => (await store.runs.get(id)).state === "parked" && (await read()).claim === null, "the run paused", 90_000);
+    const parked = () => until(async () => (await read()).pending?.kind === "budget" && (await store.runs.get(id)).state === "parked", "parked for a raise", 90_000);
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words" })).status, 202);
+    await parked();
+    const spent = (await read()).cost.usd;
+    assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
+    await until(async () => (await store.runs.get(id)).state === "stopped", "the stop taken", 60_000);
+    const refused = await api("PATCH", `/runs/${id}`, { max_cost_usd: 5 });
+    assert.deepEqual([refused.status, refused.body.error?.code, posts().length], [409, "not_continuable", 1], "a raise before the message is refused as before");
+    const sent = await api("POST", `/runs/${id}/messages`, { content: "The cap was raised. Continue with the last message.", model_key: second });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    if (late) {
+      await parked();
+      await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
+      assert.deepEqual([(await read()).status, (await read()).cost.usd, posts().length], ["input_required", spent, 1], "nothing sent past the cap");
+    }
+    assert.equal((await api("PATCH", `/runs/${id}`, { max_cost_usd: 5 })).status, 200);
+    await until(async () => attachClaude(t, url, token, id).then(() => true, () => false), "attached again", 60_000);
+    await until(() => posts().length > 1, "a model request once raised", 90_000);
+    await new Promise((resolve) => setTimeout(resolve, IDLE));
+    const after = posts().slice(1);
+    assert.deepEqual([...new Set(after.map((request) => request.headers.authorization))], [`Bearer ${second}`], "every later request on the new key");
+    const said = JSON.stringify(after.at(-1).body.messages.filter((message) => message.role === "user"));
+    const [kept, followUp] = ["no room words", "Continue with the last message."].map((words) => [said.indexOf(words), said.lastIndexOf(words)]);
+    console.log("turns", late, after.length, said.slice(0, 1500));
+    assert.ok(kept[0] >= 0 && kept[0] === kept[1] && followUp[0] === followUp[1] && kept[0] < followUp[0], said);
+    assert.ok(after.length <= 2, `the message's turn and at most the raise's own: ${after.length}`);
+    assert.ok((await read()).cost.usd < 5);
+  });
+}

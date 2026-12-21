@@ -775,7 +775,7 @@ async function gateway(t, said = "Codex answered.", inputTokens = () => 1000) {
     if (stranger(req, res, { own: (path) => path.startsWith("/v1/") })) return;
     let body = "";
     for await (const chunk of req) body += chunk;
-    seen.push({ path: req.url, body: JSON.parse(body || "{}") });
+    seen.push({ path: req.url, auth: req.headers.authorization, body: JSON.parse(body || "{}") });
     const events = [{ type: "response.output_text.delta", delta: typeof said === "function" ? said() : said }, { type: "response.completed", response: { usage: { input_tokens: inputTokens(), output_tokens: 100 } } }];
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`);
@@ -1423,6 +1423,9 @@ test("a message that wakes a run with no room left for its model step parks it f
   const parked = await read(api, id);
   assert.deepEqual([parked.status, parked.ended_at, askedWith(gw, "no room words")], ["input_required", null, 0], JSON.stringify(parked));
   assert.equal((await store.runs.get(id)).state, "parked");
+  // Not stopped, it is paused at its cap still: a message is refused and only a raise goes on.
+  const second = await api("POST", `/runs/${id}/messages`, { content: "while it waits" });
+  assert.deepEqual([second.status, second.body.error?.code, gw.seen.length], [409, "budget_reached", 1], JSON.stringify(second.body));
   assert.match(JSON.stringify((await api("GET", `/runs/${id}/timeline`)).body.rows), /no room words/);
   assert.equal((await api("PATCH", `/runs/${id}`, { max_cost_usd: 5 })).status, 200);
   // Raised, the run goes on with the conversation the message is in.
@@ -1432,3 +1435,49 @@ test("a message that wakes a run with no room left for its model step parks it f
   await until(async () => (tui = await dial(t, server, id)) !== undefined, "attached again", 40_000);
   assert.match(JSON.stringify(tui.resumed.result), /no room words/);
 });
+
+// A host that cannot raise a parked run as it is (ending its turn revoked the run's key) stops it, sends a message with a
+// new model_key, and raises. The raise may come at once, or only after the run has parked again.
+for (const late of [false, true]) {
+  test(`a run parked for a raise and stopped takes a message with a new model_key, ${late ? "parks again with nothing spent until the raise" : "then a raise"}, and the kept message reaches the model once`, { timeout: 240_000 }, async (t) => {
+    let tokens = 1_199_500;
+    const server = await codexServe(t, {}, { attachIdleMs: IDLE }, undefined, { FAKE_CODEX_MODEL: "responses" }, () => tokens);
+    const { api, gw, store } = server;
+    const [first, second] = [`not-a-secret-${"first"}`, `not-a-secret-${"second"}`];
+    const made = await api("POST", "/agents/coder/runs", { input: { content: "" }, max_cost_usd: 1.2, raises: "never", model_key: first });
+    assert.equal(made.status, 202, JSON.stringify(made.body));
+    const { id } = await talked(t, server, "first words", made.body.run_id);
+    tokens = 1000;
+    await pausedSoon(server, id);
+    const parked = () => until(async () => (await read(api, id)).pending?.kind === "budget" && (await store.runs.get(id)).state === "parked", "parked for a raise", 40_000);
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words" })).status, 202);
+    await parked();
+    const spent = (await read(api, id)).cost.usd;
+    assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
+    await until(async () => (await store.runs.get(id)).state === "stopped", "the stop taken", 60_000);
+    const refused = await api("PATCH", `/runs/${id}`, { max_cost_usd: 5 });
+    assert.deepEqual([refused.status, refused.body.error?.code, gw.seen.length], [409, "not_continuable", 1], "a raise before the message is refused as before");
+    const sent = await api("POST", `/runs/${id}/messages`, { content: "The cap was raised. Continue with the last message.", model_key: second });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    if (late) {
+      await parked();
+      await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
+      assert.deepEqual([(await read(api, id)).status, (await read(api, id)).cost.usd, gw.seen.length], ["input_required", spent, 1], "nothing sent past the cap");
+    }
+    assert.equal((await api("PATCH", `/runs/${id}`, { max_cost_usd: 5 })).status, 200);
+    let tui;
+    await until(async () => (tui = await dial(t, server, id)) !== undefined, "attached again", 40_000);
+    assert.match(JSON.stringify(tui.resumed.result), /no room words/);
+    await until(() => gw.seen.length > 1, "a model request once raised", 60_000);
+    await new Promise((resolve) => setTimeout(resolve, IDLE));
+    const after = gw.seen.slice(1);
+    assert.deepEqual([...new Set(after.map((request) => request.auth))], [`Bearer ${second}`], "every later request on the new key");
+    const users = after.at(-1).body.input.filter((item) => item.role === "user").map((item) => item.content.map((part) => part.text).join(""));
+    const kept = users.indexOf("no room words");
+    const followUp = users.indexOf("The cap was raised. Continue with the last message.");
+    assert.ok(kept >= 0 && kept < followUp && users.lastIndexOf("no room words") === kept && users.lastIndexOf("The cap was raised. Continue with the last message.") === followUp, JSON.stringify(users));
+    assert.ok(after.length <= 2, `the message's turn and at most the raise's own: ${after.length}`);
+    console.log("turns", late, after.length, JSON.stringify(users));
+    assert.ok((await read(api, id)).cost.usd < 5);
+  });
+}
