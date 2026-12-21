@@ -341,6 +341,22 @@ test('groupsSeen: a group whose members read have all ended is kept while a proc
   assert.deepEqual(killed, [], 'and left alone');
 });
 
+test('ownProcesses: a process whose arguments cannot be read is left out; strict, a read that fails for want of a file or memory throws, and one of a process that ended does not', { skip: !LINUX && 'reads /proc (Linux)' }, (t) => {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30_000)']);
+  t.after(() => child.kill('SIGKILL'));
+  const reading = (code) => (path) => {
+    if (path === `/proc/${child.pid}/cmdline` && code) throw Object.assign(new Error(code), { code });
+    return readFileSync(path, 'utf8');
+  };
+  const found = (code, strict) => ownProcesses(process.pid, { read: reading(code), strict }).some((p) => p.pid === child.pid);
+  assert.equal(found(undefined, true), true, 'read: there');
+  for (const code of ['EMFILE', 'ENFILE', 'ENOMEM']) {
+    assert.equal(found(code, false), false, `${code}: left out`);
+    assert.throws(() => found(code, true), { code }, `${code}, strict: thrown`);
+  }
+  for (const code of ['ENOENT', 'ESRCH']) assert.equal(found(code, true), false, `${code}, strict: ended, left out`);
+});
+
 test('groupsSeen: a read of the host that fails (EMFILE, ENFILE), whole or for one process, keeps each group kept, and the next read 2 s on that succeeds forgets an empty one; a member whose stat cannot be read is kept', () => {
   const proc = scratch();
   const failing = (code) => () => { throw Object.assign(new Error(code), { code }); };

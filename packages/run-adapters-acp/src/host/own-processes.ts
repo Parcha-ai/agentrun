@@ -62,6 +62,13 @@ const goneBy = (error: unknown): boolean => {
   return code === "ENOENT" || code === "ESRCH";
 };
 
+/** Whether a read failed for want of a file to open or of memory, here or on the host (EMFILE, ENFILE, ENOMEM): what was
+ *  read then is not all that runs. */
+const unseen = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EMFILE" || code === "ENFILE" || code === "ENOMEM";
+};
+
 /** statRead, undefined when it cannot be read. */
 const statOf = (read: (path: string) => string, proc: string, pid: number): Stat | undefined => {
   try {
@@ -140,11 +147,12 @@ export function readAgain(pid: number, start: number | undefined, proc = "/proc"
   return argv.length && start !== undefined && statOf(read, proc, pid)?.start === start ? { exe, file, argv } : undefined;
 }
 
-const childrenOf = (proc: string, pid: number): number[] => {
+const childrenOf = (proc: string, pid: number, strict: boolean): number[] => {
   let tasks: string[];
   try {
     tasks = readdirSync(join(proc, String(pid), "task"));
-  } catch {
+  } catch (error) {
+    if (strict && unseen(error)) throw error;
     return [];
   }
   const out: number[] = [];
@@ -152,7 +160,8 @@ const childrenOf = (proc: string, pid: number): number[] => {
     let listed = "";
     try {
       listed = readFileSync(join(proc, String(pid), "task", task, "children"), "utf8");
-    } catch {
+    } catch (error) {
+      if (strict && unseen(error)) throw error;
       continue;
     }
     for (const each of listed.split(/\s+/)) if (/^\d+$/.test(each)) out.push(Number(each));
@@ -160,10 +169,12 @@ const childrenOf = (proc: string, pid: number): number[] => {
   return out;
 };
 
-/** Every process below `pid` (its children, theirs, and so on; not `pid` itself), at most `cap` of them. */
-export function ownProcesses(pid: number, { proc = "/proc", cap = 256, read = readText }: { proc?: string; cap?: number; read?: (path: string) => string } = {}): OwnProcess[] {
+/** Every process below `pid` (its children, theirs, and so on; not `pid` itself), at most `cap` of them. One that cannot
+ *  be read is left out; `strict`, a read that fails for want of a file or memory (unseen) throws instead, so a watch
+ *  never takes what it could not read for nothing there. */
+export function ownProcesses(pid: number, { proc = "/proc", cap = 256, read = readText, strict = false }: { proc?: string; cap?: number; read?: (path: string) => string; strict?: boolean } = {}): OwnProcess[] {
   const seen = new Set<number>([pid]);
-  const queue: [number, number][] = childrenOf(proc, pid).map((child) => [child, pid]);
+  const queue: [number, number][] = childrenOf(proc, pid, strict).map((child) => [child, pid]);
   const out: OwnProcess[] = [];
   const now = uptimeMs(read, proc);
   while (queue.length && out.length < cap) {
@@ -177,7 +188,8 @@ export function ownProcesses(pid: number, { proc = "/proc", cap = 256, read = re
     let argv: string[] = [];
     try {
       argv = argvIn(read(join(proc, String(child), "cmdline")));
-    } catch {
+    } catch (error) {
+      if (strict && unseen(error)) throw error;
       continue;
     }
     const after = statOf(read, proc, child);
@@ -187,7 +199,7 @@ export function ownProcesses(pid: number, { proc = "/proc", cap = 256, read = re
     const session = after?.session ?? before?.session;
     const ageMs = now !== undefined && start !== undefined && Number.isFinite(start) ? Math.max(0, now - (start * 1000) / USER_HZ) : undefined;
     out.push({ pid: child, parent, exe, file, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(Number.isInteger(session) ? { session } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
-    queue.push(...childrenOf(proc, child).map((grandchild): [number, number] => [grandchild, child]));
+    queue.push(...childrenOf(proc, child, strict).map((grandchild): [number, number] => [grandchild, child]));
   }
   return out;
 }

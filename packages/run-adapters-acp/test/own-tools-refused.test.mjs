@@ -8,7 +8,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -404,6 +405,34 @@ test('(ownTools refused) a watch refusal during the session write is kept for th
   assert.ok(!fakeEvents(recipe).some((event) => event.type === 'hang'), 'the agent did not receive a prompt');
   assert.deepEqual((await transcript(store)).at(-1), { type: 'turn', status: 'failed', error: end.error });
 });
+
+for (const [what, call, path] of [
+  ['its tasks', 'readdirSync', /^\/proc\/\d+\/task$/],
+  ["a task's children", 'readFileSync', /^\/proc\/\d+\/task\/\d+\/children$/],
+]) {
+  test(`(ownTools refused) a look with no file left to open (EMFILE reading ${what}) ends the run, never the process that runs it`, { skip: !LINUX && 'reads /proc (Linux)' }, async (t) => {
+    const recipe = fakeRecipe(scratch(), { script: [{ hang: true }], style: 'antigravity' }, REFUSED);
+    const { session } = await openSession(t, recipe, {});
+    await session.send('go');
+    await until(() => fakeEvents(recipe).some((event) => event.type === 'hang'), 'the turn to run');
+    const real = fs[call];
+    const restore = () => {
+      fs[call] = real;
+      syncBuiltinESMExports();
+    };
+    t.after(restore);
+    fs[call] = (at, ...rest) => {
+      if (path.test(String(at))) throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+      return real(at, ...rest);
+    };
+    syncBuiltinESMExports();
+    // The model never answers: only the watch ends the turn. A throw out of its timer would fail this file instead.
+    const end = await ended(session);
+    restore();
+    assert.equal(end.status, 'failed');
+    assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}: the watch of the processes below .* failed \\(EMFILE: too many open files\\), so what it starts cannot be judged`));
+  });
+}
 
 for (const [how, make] of [
   ['a link to a directory', (base) => {

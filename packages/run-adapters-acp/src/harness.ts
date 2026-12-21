@@ -941,7 +941,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           const { start: rootStart, seen } = launchSeen(pid);
           // Run by a timer: a throw from any read in it (EMFILE, ENFILE) trips this run (watchedLook), never the runner.
           const look = watchedLook(() => {
-            const below = ownProcesses(pid);
+            const below = ownProcesses(pid, { strict: true });
             groupsSeen(below, seen);
             // Kept only once the start has found it (rt.ownFind, after initialize): until then it is read afresh on
             // each look. A launcher script read before it execs another program (`/bin/sh launch.sh`) has the shape of
