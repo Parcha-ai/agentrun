@@ -48,7 +48,7 @@ import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { agentJevOff, DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
-import { pageGuardFrom, webJevOff } from "../env-switch.js";
+import { pageGuardFrom, resultGuardFrom, webJevOff } from "../env-switch.js";
 import { learningEndOfRun, processRoomReads, type RoomReads } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
@@ -1529,7 +1529,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       if (modelRefused) throw refusedSpend();
       const pinOf = () => (monidPin ??= store.agents.revision(run.revisionId).then((read) => read?.monidPin ?? undefined));
       const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid,
-        { guard: () => resultGuardForClaim({ claim, store, sealKey, data: deps.data, media: { env: bindJev(copyEnv(deps.env), jev.host) } }), redact: cut }))());
+        { mode: resultGuardFrom(deps.env), guard: () => resultGuardForClaim({ claim, store, sealKey, data: deps.data, media: { env: bindJev(copyEnv(deps.env), jev.host) } }), redact: cut }))());
       if (!call) throw new ClaimRefused("this run's revision grants no monid endpoint");
       const ask = isObject(context) ? context : {};
       // Held to the run's tool settings here, as each MCP call is (held-mcp-gate.ts): a deny refuses it unsent, and an

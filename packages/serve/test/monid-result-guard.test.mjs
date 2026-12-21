@@ -7,9 +7,14 @@ import { readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { FAUX_ENV } from "../dist/model.js";
+import { FAUX_MONID_ENV, MONID_KEY_ENV } from "../dist/monid.js";
+import { bookedIn } from "../dist/paid-calls.js";
+import { monidCaller } from "../dist/runner/monid-run.js";
+import { Fenced } from "../dist/store/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { KEY } from "./fixtures/faux-monid.mjs";
-import { follow, journalOf, serve, whenFree, withEnv } from "./support.mjs";
+import { calls, KEY } from "./fixtures/faux-monid.mjs";
+import { follow, journalOf, serve, serverLog, toolLedger, whenFree, withEnv } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 
 const at = (path) => new URL(path, import.meta.url).pathname;
@@ -120,5 +125,58 @@ for (const child of [false, true]) {
     // Shadow checks beside the run, so one may still be out when it ends.
     for (let tries = 0; asked.length < 2 && tries < 100; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(asked.length, 2, "the host is still asked");
+  });
+}
+
+/** One runner's monid caller on a check whose set up fails `failures` times with `failed()`, then answers a gate that
+ *  refuses nothing: `send` calls the endpoint once, `sent` counts the runs monid got. */
+function failingSetUp(mode, failed, failures = 1) {
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: at("./fixtures/faux-monid.mjs"), [MONID_KEY_ENV]: KEY };
+  const pin = { [ENRICH]: { description: "Enrich a person.", input: { type: "object" }, usd: 0.003 } };
+  const asked = [];
+  let made = 0;
+  const guard = async () => {
+    if ((made += 1) <= failures) throw failed();
+    return { runId: "run-g", agentId: "agent-g", labels: {}, mode, check: async (question) => (asked.push(question), { verdict: "allow" }) };
+  };
+  const call = monidCaller(pin, env, "run-g", undefined, undefined, { mode, guard, redact: (text) => text });
+  const from = calls.length;
+  let ids = 0;
+  const send = async () => {
+    const callId = `g${(ids += 1)}`;
+    return bookedIn({ call: callId, paid: await toolLedger(undefined) }, () => call(ENRICH, { body: { name: "Ada" } }, { callId }));
+  };
+  return { send, asked, sent: () => calls.slice(from).filter((one) => one.path === "/v1/run").length };
+}
+
+test("gate: a check that can't be set up sends nothing, and the next call sets it up again", async () => {
+  const { send, asked, sent } = failingSetUp("gate", () => new Error("the store is away"));
+  await assert.rejects(send(), /the store is away/);
+  assert.equal(sent(), 0);
+  assert.equal((await send()).status, "COMPLETED");
+  assert.equal(sent(), 1);
+  assert.equal(asked.length, 1);
+});
+
+test("shadow: a check that can't be set up lets the call go unchecked with one log line, and the next call is checked", async (t) => {
+  const log = serverLog(t);
+  const { send, asked, sent } = failingSetUp("shadow", () => new Error("the store is away"));
+  assert.equal((await send()).status, "COMPLETED");
+  assert.equal(sent(), 1);
+  assert.equal(asked.length, 0);
+  const lines = log.text().split("\n").filter((line) => line.includes("event=result_guard_unavailable"));
+  assert.equal(lines.length, 1, log.text());
+  assert.match(lines[0], /mode=shadow surface=agentrun_mcp .*tool=monid:faux\/person\/enrich run_id=run-g action=deliver/);
+  assert.doesNotMatch(lines[0], /the store is away/);
+  assert.equal((await send()).status, "COMPLETED");
+  for (let tries = 0; !asked.length && tries < 100; tries++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(asked.length, 1);
+});
+
+for (const mode of ["gate", "shadow"]) {
+  test(`${mode}: a lost claim found setting the check up stops the call`, async () => {
+    const { send, sent } = failingSetUp(mode, () => new Fenced("run-g", 1));
+    await assert.rejects(send(), Fenced);
+    assert.equal(sent(), 0);
   });
 }

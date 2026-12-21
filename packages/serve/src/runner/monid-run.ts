@@ -23,7 +23,10 @@
 // handed it (run-child-host.ts): its runner makes each call for it (monidCaller, over held.ts monidCall) on the runner's
 // own read of the pin, and the run's process files the answer (monidWhereHeld).
 import type { McpGatewayOptions } from "../mcp-gateway.js";
-import { guardResult } from "../result-guard.js";
+import { guardResult, type ResultGuardMode } from "../result-guard.js";
+import { errLine } from "../line-out.js";
+import { logLine } from "../print.js";
+import { Fenced } from "../store/index.js";
 import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
@@ -327,7 +330,7 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     }
     return paid.result;
   });
-  return check ? checkedAnswers(call, check) : call;
+  return check ? checkedAnswers(call, check, runId) : call;
 }
 
 /** The answers to runs sent to monid, the only kind that carries a provider's words: a refusal of ours, never sent, has
@@ -336,18 +339,32 @@ const SENT = new WeakSet<MonidAnswer>();
 const noted = (answer: MonidAnswer): MonidAnswer => (SENT.add(answer), answer);
 
 /** What a claim's monid answers are checked with, as its MCP results are: `guard` the claim's result moderation
- *  (mcp-run.ts resultGuardForClaim; undefined when off), `redact` the run's redactor, so the check reads no held value. */
-export type MonidCheck = { readonly guard: () => Promise<McpGatewayOptions["resultGuard"]>; readonly redact: (text: string) => string };
+ *  (mcp-run.ts resultGuardForClaim; undefined when off), `mode` its mode, known before it is set up, `redact` the run's
+ *  redactor, so the check reads no held value. */
+export type MonidCheck = { readonly mode: ResultGuardMode; readonly guard: () => Promise<McpGatewayOptions["resultGuard"]>; readonly redact: (text: string) => string };
 
 /** `call`, with each sent answer, an error too, through result moderation before anything reads or files it. A withheld
  *  one is answered as an error holding the notice alone. The call is paid and never sent twice: with no verdict the held
  *  answer is checked once more, and a notice then says not to call again. A delivered answer is left whole, so the part
  *  past what the check reads is filed as any long answer is. */
-function checkedAnswers(call: MonidCall, check: MonidCheck): MonidCall {
+function checkedAnswers(call: MonidCall, check: MonidCheck, runId: string | undefined): MonidCall {
   let made: ReturnType<MonidCheck["guard"]> | undefined;
+  // Kept once set up; a failed one (a store read) is forgotten, so the next call tries again.
+  const setUp = () => {
+    const making = (made ??= check.guard());
+    making.catch(() => { if (made === making) made = undefined; });
+    return making;
+  };
   return async (name, args, context) => {
-    // Made before the call, so a check that can't be set up sends and charges nothing.
-    const guard = await (made ??= check.guard());
+    // Set up before the call, so in gate a check that can't be sends and charges nothing. Shadow never holds a call: it
+    // goes unchecked, unless the claim is lost.
+    let guard: McpGatewayOptions["resultGuard"];
+    try {
+      guard = await setUp();
+    } catch (error) {
+      if (check.mode !== "shadow" || error instanceof Fenced) throw error;
+      errLine(logLine("result_guard_unavailable", { mode: check.mode, surface: "agentrun_mcp", server: MONID_PROVIDER, tool: name, ...(runId ? { run_id: runId } : {}), action: "deliver" }), "info", runId);
+    }
     const answer = await call(name, args, context);
     if (!guard || !SENT.has(answer)) return answer;
     const ask = { surface: "mcp" as const, server: MONID_PROVIDER, tool: name, arguments: args ?? {}, text: check.redact(JSON.stringify(answer)), runId: guard.runId, agentId: guard.agentId, labels: guard.labels };
