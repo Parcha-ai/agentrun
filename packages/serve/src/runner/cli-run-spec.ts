@@ -939,8 +939,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const zone = seam ? await seam.runZone() : await runZone(deps.store, launch.inputOrigin);
   const adapterAt = stepNow();
   // In a run's own process, the seed of Codex's state databases its runner holds is asked for over its channel (codexOf
-  // asks; the runner answers a Codex claim alone).
-  const built = await entry.adapter(env, { zone, model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
+  // asks; the runner answers a Codex claim alone). The harness's own log lines are cut by the run's redactor and the
+  // runner's own, as everything a client of its front is sent (openFront): in the runner they go to its stderr.
+  const built = await entry.adapter(env, { zone, redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
   mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
@@ -964,7 +965,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       deps,
       redact,
       held: () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])],
-      hold,
+      // Held by both redactors, and carried for the run as its 1Password token is: the run's record is kept as the
+      // run wrote it, and a read of it cuts the server's secrets alone, so a token the run prints is cut as the record
+      // is written.
+      hold: (values) => { hold(values); run.redact.carry(claim.runId, values); },
       endedByPerson: () => (run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined)?.kind === "command" : false),
       options: {
         // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as

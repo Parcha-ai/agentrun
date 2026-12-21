@@ -8,18 +8,21 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { connect } from "node:net";
+import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { agent, follow, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
 import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
+import { runFolder } from "../dist/workspace/index.js";
 
 const until = async (check, what, ms = 30_000) => {
   for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (await check()) return;
@@ -480,3 +483,47 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     assert.ok(JSON.stringify(rows).includes("check the dates too"), "the steer on the timeline");
   });
 }
+
+// A person's `!command` is a Codex run's alone (cli-run-spec.ts: the shell and its row are offered where the run has a
+// computer and bash, and never to Claude's screen, whose TUI refuses a `!command` itself). A claude-agent run with both
+// still gives its clients none: whatever a client sends for one runs nothing in the computer and writes no row, while the
+// model's own bash runs there.
+test("a claude-agent run with a computer and bash granted gives its clients no !command shell: a Codex shell command, a control request naming a command, and a typed !command each run nothing; the model's bash runs", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  // The model's turn: a bash call of its own when the person asks for one, else words.
+  const asked = (request) => JSON.stringify(request.messages.findLast((message) => message.role === "user")?.content ?? "");
+  const fake = await fakeAnthropic({ reply: (request) => (Object.keys(request.results).length ? { text: "Ran it." } : asked(request).includes("use your bash") ? { tool: { name: "mcp__hands__bash", input: { command: "touch model-ran" } } } : { text: "Claude answered." }) });
+  t.after(() => fake.close());
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+  const data = join(await scratch(t), "agents");
+  const { api, url, token, store } = await serve(t, { faux: undefined, data, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) });
+  // Its revision and run written as the store keeps them (a start's own check asks a server box for bash, which a test
+  // server has none of): on the runner's place, its claim handed the test's sandbox, so bash runs in that computer.
+  await store.agents.create({ id: "claude", name: "claude" }, { id: "rev-cshell", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash"] } });
+  const id = `run-cshell-${randomBytes(4).toString("hex")}`;
+  await store.runs.create({ id, agentId: "claude", revisionId: "rev-cshell" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
+  const folder = runFolder(data, "claude", id);
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000).catch(async (error) => assert.fail(`${error.message}: ${JSON.stringify((await api("GET", `/runs/${id}`)).body).slice(0, 1500)}`));
+  const tui = await attachClaude(t, url, token, id);
+  // A `!command` as Codex's TUI sends one, as a control request that names one, and as typed words.
+  const ran = ["codex-ran", "control-ran", "typed-ran"];
+  tui.ws.send(JSON.stringify({ id: "s1", method: "thread/shellCommand", params: { threadId: "any", command: `touch ${ran[0]}` } }));
+  tui.send({ event: { type: "control_request", request_id: "r1", request: { subtype: "bash", command: `touch ${ran[1]}` } } });
+  tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text: `!touch ${ran[2]}` }] } }, ack: "u1" });
+  const answered = () => tui.got.some((f) => f.message?.response?.request_id === "r1") && tui.got.some((f) => f.ack === "u1") && results(tui) >= 1;
+  await until(() => answered() || ran.some((name) => existsSync(join(folder, name))), "each one answered", 120_000);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.deepEqual(ran.filter((name) => existsSync(join(folder, name))), [], "a person's command ran in the computer");
+  assert.ok(Array.isArray(tui.got[0]?.history), "Claude's screen: its history first");
+  assert.ok(!tui.got.some((f) => f.id === "s1" || f.method !== undefined), `the Codex shell command was answered: ${JSON.stringify(tui.got).slice(0, 1500)}`);
+  const control = tui.got.find((f) => f.message?.response?.request_id === "r1").message.response;
+  assert.deepEqual([control.subtype, control.error], ["error", CLAUDE_ATTACH_NOT_OFFERED], "the control request refused in words");
+  assert.equal(tui.got.find((f) => f.ack === "u1").error, undefined, "the typed words taken as the run's message");
+  assert.ok(asked(fake.messages().at(-1)).includes(`!touch ${ran[2]}`), "the model read them as words");
+  // The run has the computer and bash a person's command would have needed: the model is offered bash, and it runs there.
+  assert.ok(fake.messages().at(-1).tools.includes("mcp__hands__bash"), "the model is offered bash");
+  tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text: "use your bash" }] } }, ack: "u2" });
+  await until(() => results(tui) >= 2, "the model's turn ends", 120_000);
+  assert.ok(existsSync(join(folder, "model-ran")), "the model's bash ran in the computer");
+  const rows = (await api("GET", `/runs/${id}/timeline`)).body.rows ?? [];
+  assert.deepEqual(rows.filter((row) => row.source === "user_shell"), [], "a person's command on the run's timeline");
+});
