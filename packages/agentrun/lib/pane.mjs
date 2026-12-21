@@ -264,71 +264,6 @@ export const CAPABILITIES_READ_MS = 5_000;
 /** The box a pane CLI's own agent is placed in where the server gives a new agent no sandbox of its own
  *  (capabilities.places.default_place null, or the runner, as cloud's): the box a pane's workspace disk mounts in. */
 const PANE_BOX = "archil";
-/** The image a pane CLI's own agent's box starts from where its box is PANE_BOX: the dev box image (compilers, Go, uv,
- *  pnpm, PostgreSQL and Valkey). A server that offers it no agent refuses it (422 at definition.computer.image): the box's
- *  own image then, said in one line. */
-const PANE_IMAGE = "dev";
-/** Whether a refusal is the server's of the computer's image. */
-const imageRefused = (refused) => refused?.status === 422 && JSON.stringify(refused).includes("definition.computer.image");
-/** The box sizes a pane CLI's own agent asks for on PANE_BOX, largest first: a server whose tier allows less refuses
- *  the size (422 at definition.computer.cpus or memory_mb), and the next is asked; past the last, the server's own. */
-const PANE_SIZES = [{ cpus: 4, memory_mb: 8192 }, { cpus: 2, memory_mb: 4096 }];
-const sizeRefused = (refused) => refused?.status === 422 && /definition\.computer\.(?:cpus|memory_mb)/.test(JSON.stringify(refused));
-/** `computer` at the size after its own in PANE_SIZES (none named past the last: the server's own), and the words. */
-function smallerBox(computer) {
-  const { cpus: _cpus, memory_mb: _memory, ...rest } = computer;
-  const next = PANE_SIZES[PANE_SIZES.findIndex((size) => size.cpus === computer.cpus) + 1];
-  return next ? { computer: { ...rest, ...next }, words: `a box of ${next.cpus} vCPU and ${next.memory_mb / 1024} GiB` } : { computer: rest, words: "the server's own box size" };
-}
-
-/** The computer to ask for after the server refused `computer` (`refused`), with the words that say why, or undefined:
- *  the refusal is none of its computer's. The image refused (a server that offers no dev image): the same size on the box's
- *  own image. A size refused: the next smaller (smallerBox). Any other refusal of the computer: none. */
-function nextComputer(computer, refused) {
-  if (refused?.status !== 422 || !JSON.stringify(refused).includes("definition.computer")) return undefined;
-  if (computer.image !== undefined && imageRefused(refused)) {
-    const { image: _image, ...rest } = computer;
-    return { computer: rest, words: `this server offers no ${PANE_IMAGE} box image, so it uses the box's own` };
-  }
-  if (computer.cpus !== undefined && sizeRefused(refused)) {
-    const next = smallerBox(computer);
-    return { computer: next.computer, words: `this server allows it ${next.words} at most` };
-  }
-  return { computer: undefined, words: "this server takes no box setting for it, so it keeps the server's own" };
-}
-
-/** The computer a hosted server fills into a pane box agent's definition at its save when it names none: its default size
- *  on the box's own image, and nothing else. An agent whose computer is exactly this one chose none. */
-const SERVER_FILL = Object.freeze({ kind: "sandbox", provider: PANE_BOX, cpus: 1, memory_mb: 2048 });
-/** Whether an agent's computer is one its person never chose: none, or exactly the server's fill (SERVER_FILL). */
-const unchosen = (computer) =>
-  computer === undefined || (computer !== null && typeof computer === "object" && Object.keys(computer).length === Object.keys(SERVER_FILL).length && Object.entries(SERVER_FILL).every(([key, value]) => computer[key] === value));
-
-/** The caller's own agent `listed` (in `agents`) given `computer` (PANE_IMAGE's, at PANE_SIZES' first), when its definition
- *  names no computer, or exactly the one the server filled in at its save (unchosen): an agent made before its CLI named
- *  one. Any other computer is a person's choice (an image taken off, a size changed), and never touched. The agent's current definition is read (GET /agents/{id}) and saved again whole
- *  with its computer the one field changed, on the revision read (If-Match: its home_etag), so nothing else in it changes
- *  and a revision saved in between is never overwritten. A refusal of the image or the size asks the next (nextComputer);
- *  each step, and the outcome, said in one line. The start goes on whatever the server answers. */
-async function toPaneComputer({ cli, target, io, say, agents, listed, computer }) {
-  if (!unchosen(agents.find((agent) => agent?.agent_id === listed)?.definition?.computer)) return;
-  const path = `/agents/${encodeURIComponent(listed)}`;
-  const read = await call(cli, target, io, "GET", path);
-  const current = read.answer?.definition;
-  const etag = read.answer?.home_etag;
-  if (read.refused || current === null || typeof current !== "object" || !unchosen(current.computer)) return;
-  if (typeof etag !== "string" || etag === "") return void io.stderr.write(`${say}: agent ${listed} was not moved to the ${PANE_IMAGE} box image: the server gave no revision to save it on\n`);
-  const { version: _version, ...kept } = current;
-  for (let want = computer; want; ) {
-    const moved = await call(cli, target, io, "PUT", `${path}/definition`, { definition: { ...kept, computer: want }, note: `${say}: the box's ${PANE_IMAGE} image` }, { headers: { "If-Match": etag } });
-    if (!moved.refused) return void io.stderr.write(`${say}: agent ${listed} now starts its box from the ${want.image ?? "box's own"} image${want.cpus ? ` with ${want.cpus} vCPU and ${want.memory_mb / 1024} GiB` : ""} (its computer alone changed)\n`);
-    const next = nextComputer(want, moved.refused);
-    if (!next) return void io.stderr.write(`${say}: agent ${listed} was not moved to the ${PANE_IMAGE} box image: ${printable(moved.refused.code)}: ${printable(moved.refused.message)}\n`);
-    io.stderr.write(`${say}: ${next.words}, for agent ${listed}\n`);
-    // Nothing left to add but the box the place already names: the agent stays as it is.
-    want = next.computer && (next.computer.image !== undefined || next.computer.cpus !== undefined) ? next.computer : undefined;
-  }
-}
 /** The wait before a create another terminal is making under the same key (409 idempotency_in_progress) is sent again,
  *  when the refusal names none; and how long such a create is waited for in all. */
 const IN_FLIGHT_MS = 500;
@@ -362,9 +297,8 @@ export const ownAgentId = (name, workspace, secret) => `${name}-${createHmac("sh
  *  live pane joins it. Its id is ownAgentId's, from the CLI's key and GET /caller's workspace; a refused read of the
  *  caller is the command's failure, exit 4 for a credential refused (401, 403). The one listed (ownAgentOf), else one
  *  made now with `harness` (labelled `label`), on the box the server gives a new agent (capabilities.places.default_place)
- *  where it is a sandbox, else on PANE_BOX with its box started from PANE_IMAGE (the box's own image where the server
- *  refuses that one; an agent of the caller's made before with no computer is given it on its next start, toPaneComputer), the server's model for
- *  the harness (no model named), unattended, with read, write and bash. Its create carries an Idempotency-Key of its definition (the caller's id in it), so two of the
+ *  where it is a sandbox, else on PANE_BOX, the server's model for the harness (no model named), unattended, with read,
+ *  write and bash. Its create carries an Idempotency-Key of its definition (the caller's id in it), so two of the
  *  caller's terminals that race make one agent: the second is answered the first's, at once or once the first is made
  *  (idempotency_in_progress, waited out). The id taken with none listed: the caller's agent with its instructions edited
  *  since, when it is the one listed under the id; none under it in either list (a removed agent holds it), said so; else
@@ -379,18 +313,14 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
   const own = ownAgentId(name, typeof workspace === "string" ? workspace : "", target.token);
   const given = capabilities?.places?.default_place;
   const place = given?.mode === "sandbox" && typeof given.box === "string" ? { mode: "sandbox", box: given.box } : { mode: "sandbox", box: PANE_BOX };
-  const computer = place.box === PANE_BOX ? { kind: "sandbox", provider: PANE_BOX, image: PANE_IMAGE, ...PANE_SIZES[0] } : undefined;
-  const base = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };
-  let definition = computer ? { ...base, computer } : base;
-  const keyOf = (made) => `agentrun-${name}-${createHash("sha256").update(JSON.stringify(made)).digest("hex").slice(0, 32)}`;
-  let key = keyOf(definition);
+  const definition = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };
+  const key = `agentrun-${name}-${createHash("sha256").update(JSON.stringify(definition)).digest("hex").slice(0, 32)}`;
   let archived;
   for (const until = Date.now() + IN_FLIGHT_BUDGET_MS; ; ) {
     const agents = await agentsOf(cli, target, io);
     const listed = ownAgentOf(agents, own, name, harness, definition.instructions);
     if (listed) {
       io.stderr.write(`${say}: agent ${listed}, made for you\n`);
-      if (definition.computer) await toPaneComputer({ cli, target, io, say, agents, listed, computer: definition.computer });
       return listed;
     }
     // The caller's agent archived (the list leaves it out): its id is held, and a create under the key would answer it
@@ -406,15 +336,6 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
       io.stderr.write(`${say}: made agent ${id} for you\n`);
       return id;
     }
-    // A computer the server refuses (no dev box image, a box larger than it allows the caller, or none of this kind): the
-    // next asked (nextComputer), its size kept on the box's own image, each step said once.
-    const next = definition.computer ? nextComputer(definition.computer, made.refused) : undefined;
-    if (next) {
-      io.stderr.write(`${say}: ${next.words}, for the ${label} agent made for you\n`);
-      definition = next.computer ? { ...base, computer: next.computer } : base;
-      key = keyOf(definition);
-      continue;
-    }
     if (made.refused?.code === "idempotency_in_progress" && Date.now() < until) {
       const ms = made.refused.retry_after_ms;
       await sleep(Number.isFinite(ms) && ms > 0 ? Math.min(ms, 5_000) : IN_FLIGHT_MS);
@@ -427,7 +348,6 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
       const listedNow = ownAgentOf(again, own, name, harness, definition.instructions);
       if (listedNow) {
         io.stderr.write(`${say}: agent ${listedNow}, made for you\n`);
-        if (definition.computer) await toPaneComputer({ cli, target, io, say, agents: again, listed: listedNow, computer: definition.computer });
         return listedNow;
       }
       // Still taken, with none listed as made: the CLI's agent whose instructions were edited since, when it is the one
@@ -435,8 +355,6 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
       const edited = ownCandidates(again, own, name, harness);
       if (edited.length === 1 && AGENT_ID.test(edited[0])) {
         io.stderr.write(`${say}: agent ${edited[0]}, made for you (its instructions edited)\n`);
-        // Its instructions are the person's, its computer still the CLI's to upgrade when no one chose one (toPaneComputer).
-        if (definition.computer) await toPaneComputer({ cli, target, io, say, agents: again, listed: edited[0], computer: definition.computer });
         return edited[0];
       }
       // No agent under the id in either list: one removed (archived, then purged) still holds it, and no create under it

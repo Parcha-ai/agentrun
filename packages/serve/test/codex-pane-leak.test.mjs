@@ -26,7 +26,7 @@ import { fakeMaker } from "../dist/onepassword/fake.js";
 import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
-import { gitIdentity, PANE_COMMAND_ENV, runnerCodex, startCodexAttach } from "../dist/runner/codex-attach.js";
+import { PANE_COMMAND_ENV, runnerCodex, startCodexAttach } from "../dist/runner/codex-attach.js";
 import { SHELL_ENVIRONMENT_POLICY } from "@parcha/agentrun-harness-codex/facts";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { appServerSurface } from "./fixtures/codex-app-server-surface.mjs";
@@ -410,8 +410,8 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     // The policy Codex read from the session's config (codex-attach.ts sessionConfig), the one it built the command's
     // environment from and the one exec-server applies to the box's: cut to the list, less the headless harness's
     // patterns and the model proxy's key, first (Codex adds excluded names of its own after them).
-    // This box has no image env to read and no dev services, so the list is the 18 names and the run's git identity's.
-    const policy = ["all", [...PANE_COMMAND_ENV, ...Object.keys(gitIdentity("run-leak"))], [...SHELL_ENVIRONMENT_POLICY.exclude, "AGENTRUN_SESSION_MODEL_KEY"]];
+    // This box has no image env to read, so the list is the 18 names alone.
+    const policy = ["all", [...PANE_COMMAND_ENV], [...SHELL_ENVIRONMENT_POLICY.exclude, "AGENTRUN_SESSION_MODEL_KEY"]];
     for (const started of boxStarts.filter((one) => one.method === "process/start")) {
       assert.deepEqual([started.envPolicy?.inherit, started.envPolicy?.includeOnly, started.envPolicy?.exclude?.slice(0, policy[2].length)], policy, "Codex sends exec-server the session config's shell_environment_policy");
     }
