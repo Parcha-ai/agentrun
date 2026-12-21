@@ -1,0 +1,193 @@
+// Muse Code's model proxy, driven with the requests Muse Code 1.5.1 sent behind a recording origin (fixtures/
+// muse-requests.json: their headers and bodies, its long texts cut to a placeholder), on the kernel's booking: what
+// reaches the provider, what is answered here, what is refused, which answers end the run, and how each request it sends
+// is booked and capped. No binary, no model: the provider is a scripted Responses origin.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { applyMuse, MUSE_SIDE_REFUSED, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
+import { answerEvents, fakeResponses, sse } from './fake-responses.mjs';
+
+// Every request here comes from this test's own process, never Muse's: the peer check (PEER_CHECK_ENV), which enforces by
+// default, is off in this file.
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
+
+const MODEL = 'muse-spark-1.3';
+const PROVIDER_KEY = 'fake-provider-key-the-agent-never-holds';
+/** Made-up rates, per million tokens. */
+const RATES = { input: 1.25, output: 10, cacheRead: 0.125 };
+const price = (_model, u) => (u.input * RATES.input + u.output * RATES.output + (u.cacheRead ?? 0) * RATES.cacheRead) / 1e6;
+const RECORDED = JSON.parse(readFileSync(new URL('./fixtures/muse-requests.json', import.meta.url), 'utf8'));
+const recorded = (name) => structuredClone(RECORDED[name]);
+
+/** A proxy from the factory, on a booking of the session's own records, its origin the fake. */
+async function started(t, { cap, usage, step, tools = ['echo'], server } = {}) {
+  const origin = await fakeResponses({ ...(usage ? { usage } : {}), ...(step ? { step } : {}) });
+  t.after(() => origin.close());
+  const writer = await memorySessionStore().open('s1');
+  const ends = [];
+  const booking = await modelPortFor(writer, {
+    key: 's1',
+    ...(cap === undefined ? {} : { beforeRequest: beforeRequestOf({ capUsd: () => cap, modelOf: (id) => ({ id, api: 'openai-responses', price: RATES, outputCeiling: 128_000, reasoning: true }) }) }),
+    onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); },
+  });
+  const halted = [];
+  const factory = museProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price });
+  const proxy = await factory({ models: booking.models, tools, ...(server ? { server } : {}), halt: (reason) => halted.push(String(reason?.message ?? reason)) });
+  t.after(() => proxy.close());
+  const key = proxy.env.META_API_KEY;
+  /** A recorded request (or `{ headers, body }`), sent as Muse sends it, with the session's key. */
+  const post = ({ headers, body }, as = key) => fetch(`${proxy.baseUrl}/responses`, { method: 'POST', headers: { ...headers, authorization: `Bearer ${as}` }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, text: await r.text() }));
+  return { origin, writer, booking, ends, halted, proxy, key, post };
+}
+
+test('each Muse process gets the proxy\'s own key in META_API_KEY and a loopback base URL for its settings, never the provider\'s key', async (t) => {
+  const { proxy, key } = await started(t);
+  assert.deepEqual(Object.keys(proxy.env), ['META_API_KEY']);
+  assert.match(proxy.baseUrl, /^http:\/\/127\.0\.0\.1:\d+\/v1$/);
+  assert.notEqual(key, PROVIDER_KEY);
+  assert.ok(key.length >= 32);
+});
+
+test('GET /muse-code/models is answered here with the run\'s model alone, to the session\'s key only, and never reaches the provider or the booking', async (t) => {
+  const { origin, proxy, key, booking } = await started(t);
+  const url = `${proxy.baseUrl.replace(/\/v1$/, '')}/muse-code/models`;
+  const listed = await fetch(url, { headers: { authorization: `Bearer ${key}`, accept: '*/*' } });
+  assert.equal(listed.status, 200);
+  const body = await listed.json();
+  assert.deepEqual(body.models.map((m) => [m.model_id, m.is_default]), [[MODEL, true]]);
+  assert.equal(body.provider_id, 'meta');
+  for (const headers of [{}, { authorization: 'Bearer wrong' }, { authorization: `Bearer ${PROVIDER_KEY}` }]) assert.equal((await fetch(url, { headers })).status, 401);
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+});
+
+test('a step of Muse\'s turn as recorded reaches the provider with its credential and `accept` alone, store off, its output clamped, and is booked once at the host\'s price', async (t) => {
+  const { origin, post, booking, ends, writer, halted } = await started(t);
+  const answer = await post(recorded('mainFirst'));
+  assert.equal(answer.status, 200, answer.text);
+  assert.match(answer.text, /PLAIN_REPLY/);
+  const [sent] = origin.responses();
+  assert.equal(sent.headers.authorization, `Bearer ${PROVIDER_KEY}`);
+  assert.equal(sent.headers.accept, 'text/event-stream');
+  for (const name of Object.keys(sent.headers)) assert.doesNotMatch(name, /^x-(?:tbh|meta)-|^traceparent$|^x-client-id$/, `${name} stays here`);
+  assert.equal(sent.body.store, false);
+  assert.equal(sent.body.model, MODEL);
+  assert.equal(sent.body.max_output_tokens, 128000);
+  assert.deepEqual(sent.body.tools, recorded('mainFirst').body.tools, 'our namespace goes on as Muse sent it');
+  assert.equal(booking.turns(), 1);
+  assert.deepEqual([ends[0].input, ends[0].output], [1000, 100]);
+  assert.equal(ends[0].usd, price(MODEL, ends[0]));
+  assert.equal((await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).length, 1);
+  assert.equal(booking.spentUsd(), ends[0].usd);
+  assert.deepEqual(halted, []);
+});
+
+test('Muse\'s side calls as recorded (its approval judge, its goal reminder) are answered 400 here, never sent, never booked, and the run goes on', async (t) => {
+  const { origin, post, booking, halted } = await started(t);
+  for (const name of ['judge', 'goalReminder']) {
+    const answer = await post(recorded(name));
+    assert.equal(answer.status, 400, name);
+    assert.equal(JSON.parse(answer.text).error.message, MUSE_SIDE_REFUSED);
+  }
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+  assert.deepEqual(halted, []);
+});
+
+test('what a step may not carry is refused before the provider is asked, and ends the run: Muse\'s own tools as recorded, a tool beside ours, another model, a key Muse does not send, a role it does not send, a sub-agent\'s step', async (t) => {
+  const { origin, post, key, booking, halted } = await started(t);
+  const step = recorded('mainFirst');
+  const ours = step.body.tools[0];
+  const refused = [
+    [recorded('mainOwnTools'), 403],
+    [{ ...step, body: { ...step.body, tools: [{ ...ours, tools: [...ours.tools, { type: 'function', name: 'bash', parameters: {} }] }] } }, 403],
+    [{ ...step, body: { ...step.body, tools: [ours, { type: 'web_search' }] } }, 403],
+    [{ ...step, body: { ...step.body, model: 'muse-ember-1.1' } }, 403],
+    [{ ...step, body: { ...step.body, previous_response_id: 'resp_1' } }, 403],
+    [{ ...step, body: { ...step.body, include: ['web_search_call.action.sources'] } }, 403],
+    [{ ...step, body: { ...step.body, input: [...step.body.input, { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/a.png' }] }] } }, 403],
+    [{ ...step, headers: { ...step.headers, 'x-tbh-agent-role': 'planner' } }, 403],
+    [{ ...step, headers: { ...step.headers, 'x-tbh-parent-thread-id': step.headers['x-tbh-thread-id'] } }, 403],
+  ];
+  for (const [request, status] of refused) assert.equal((await post(request)).status, status, JSON.stringify(request).slice(0, 160));
+  assert.equal(halted.length, refused.length, 'each refused step ends the run');
+  for (const words of halted) assert.match(words, /^model_request_refused: the runner refused Muse's request before it was sent \(403\)/);
+  assert.match(halted[0], /Muse's own tools must stay off/);
+  assert.equal((await post(step, PROVIDER_KEY)).status, 401);
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+  assert.equal(key.length > 0, true);
+});
+
+test('an answer that calls a tool not ours, or holds a call the provider runs, ends the run before Muse has it; one that calls ours does not', async (t) => {
+  const calls = ['mcp__agentrun.echo', 'muse.read_file', 'mcp__other.echo', 'echo'];
+  const { post, halted, booking } = await started(t, { step: (_body, n) => ({ call: calls[n - 1], args: { text: 'x' } }) });
+  for (let n = 0; n < calls.length; n++) assert.equal((await post(recorded('mainFirst'))).status, 200);
+  assert.deepEqual(halted, Array(3).fill('tool_refused: the model called a tool this session does not have; the run ends before Muse can run it.'));
+  assert.equal(booking.turns(), calls.length, 'each answer the provider sent is booked');
+  const hosted = await started(t, { step: () => ({ events: answerEvents('h', { text: 'x' }).map((e) => (e.item ? { ...e, item: { id: 'ws_1', type: 'web_search_call', status: 'completed' } } : e)) }) });
+  assert.equal((await hosted.post(recorded('mainFirst'))).status, 200);
+  assert.deepEqual(hosted.halted, ['tool_refused: the model\'s answer holds a call the provider runs; the run ends before Muse can run it.']);
+});
+
+test('under a cap, a step is sent with its output limited to what is left, and one past the cap is refused unsent and unbooked', async (t) => {
+  // Each answer reports 20,000 output tokens: about $0.20 a step at these rates. The cap is $0.30, and a step at effort
+  // high needs room for 17,408 output tokens at least ($0.17).
+  const { origin, post, booking, ends, halted } = await started(t, { cap: 0.3, usage: { input_tokens: 1000, output_tokens: 20000 } });
+  const first = await post(recorded('mainFirst'));
+  assert.equal(first.status, 200, first.text);
+  const sent = origin.responses()[0].body;
+  assert.ok(sent.max_output_tokens < 128000 && sent.max_output_tokens >= 17408, `the cap limited the output to ${sent.max_output_tokens}`);
+  const second = await post(recorded('mainAfterTool'));
+  assert.equal(second.status, 400, 'a status Muse takes as the request refused');
+  assert.match(second.text, /spend_cap_reached/);
+  assert.equal(origin.responses().length, 1, 'the refused step never reached the provider');
+  assert.equal(ends.length, 1);
+  assert.equal(booking.spentUsd(), ends[0].usd);
+  assert.deepEqual(halted, [], 'the cap ends the turn in its own words, not the policy\'s');
+});
+
+test('the policy: recorded steps pass whole (a tool\'s result, a resumed history), and its usage, cut, filter, note and limit are read as the API writes them', () => {
+  const policy = musePolicy({ model: MODEL, tools: ['echo'], maxOutputTokens: 64000 });
+  assert.deepEqual(policy.routes.map((r) => `${r.method} ${r.path}${r.local ? ` (here, ${r.local})` : ''}`), ['GET /muse-code/models (here, 200)', 'POST /v1/responses']);
+  assert.deepEqual(policy.routes[1].headers, ['accept']);
+  for (const name of ['mainFirst', 'mainAfterTool', 'mainAfterResume']) {
+    const { headers, body } = recorded(name);
+    const out = policy.apply(body, policy.routes[1], { headers });
+    assert.deepEqual({ ...out, max_output_tokens: 128000 }, body, `${name} goes on as Muse sent it`);
+    assert.equal(out.max_output_tokens, 64000);
+  }
+  assert.equal(policy.keyOf({ authorization: 'Bearer k' }), 'k');
+  assert.deepEqual(policy.authHeaders('c'), { authorization: 'Bearer c' });
+  const { headers, body } = recorded('mainFirst');
+  const out = policy.apply(body, policy.routes[1], { headers });
+  assert.equal(policy.outputAsked(out), 64000);
+  assert.equal(policy.effortOf(out), 'high');
+  assert.equal(policy.limitOutput(out, 2000).max_output_tokens, 2000);
+  assert.deepEqual(policy.addNote(out, 'wrap up').input.at(-1), { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'wrap up' }] });
+  const usage = { input_tokens: 1200, output_tokens: 300, input_tokens_details: { cached_tokens: 1000 }, output_tokens_details: { reasoning_tokens: 120 } };
+  const stream = sse(answerEvents('1', { text: 'hi' }, { usage }));
+  assert.deepEqual(museUsage(stream), { input: 200, output: 300, cacheRead: 1000, reasoning: 120 });
+  assert.equal(museUsage(stream.split('event: response.completed')[0]), undefined, 'a stream that never ended reports no usage');
+  // The terminal event's line longer than the proxy keeps: its usage is read from the end kept.
+  assert.deepEqual(museUsage(stream.split('\n').filter((line) => line.includes('response.completed')).at(-1).slice(40)), { input: 200, output: 300, cacheRead: 1000, reasoning: 120 });
+  assert.deepEqual(policy.cut(sse(answerEvents('2', { text: 'hi' }, { usage, status: 'incomplete' })), []), { outputTokens: 300 });
+  assert.equal(policy.cut(stream, []), undefined);
+  assert.equal(policy.filtered(stream, []), false);
+});
+
+test('the tools are our namespace under the start\'s server name, holding only the session\'s tools; a step that offers none passes', () => {
+  const step = recorded('mainFirst');
+  const named = (server) => ({ ...step.body, tools: [{ ...step.body.tools[0], name: `mcp__${server}` }] });
+  assert.doesNotThrow(() => applyMuse(named('ar3f12ab'), { model: MODEL, tools: ['echo'], server: 'ar3f12ab' }, step));
+  assert.throws(() => applyMuse(named('agentrun'), { model: MODEL, tools: ['echo'], server: 'ar3f12ab' }, step), /a tool this session does not have/);
+  assert.throws(() => applyMuse(step.body, { model: MODEL, tools: ['look_up'] }, step), /a tool this session does not have/);
+  assert.doesNotThrow(() => applyMuse({ ...step.body, tools: [] }, { model: MODEL, tools: [] }, step));
+  assert.equal(museToolName('echo', 'ar3f12ab'), 'mcp__ar3f12ab.echo');
+  assert.equal(museRefusedWords({ status: 400, message: MUSE_SIDE_REFUSED }), undefined);
+  assert.throws(() => applyMuse(step.body, { model: MODEL, tools: ['echo'] }, {}), (e) => e.status === 403);
+});
