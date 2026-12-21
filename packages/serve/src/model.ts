@@ -5,7 +5,7 @@
 // on Anthropic's Messages API and any other on OpenAI's Responses API (gatewayWire); otherwise pi-ai's providers serve
 // it, each with its keys from the server's secrets (PROVIDER_KEYS): the
 // launcher hands the server every one, and a run's process those of its model's provider, never in an environment.
-import { GATEWAY_PRICE_IDS, gatewayToolsAs, isRouter, withLocalModels } from "./local-models.js";
+import { GATEWAY_OUTPUTS, GATEWAY_PRICE_IDS, gatewayToolsAs, isRouter, withLocalModels } from "./local-models.js";
 import { pathToFileURL } from "node:url";
 import type { ModelCost, Provider, ProviderStreams } from "@earendil-works/pi-ai";
 import type { Wire } from "@parcha/agentrun-kernel";
@@ -1068,8 +1068,7 @@ export function catalogWindow(catalog: ReadonlyMap<string, readonly Listed[]>, i
   return Math.min(entry.contextWindow, ...tiers);
 }
 
-/** The output ceiling of a gateway model the catalog lists no output max for (gatewayOutputCeiling), and the least any
- *  gateway model is registered with: the figure every gateway model had before the catalog's was read. */
+/** The output ceiling of a gateway model nothing lists an output max for (gatewayOutputCeiling). */
 export const GATEWAY_OUTPUT = 32_000;
 
 /** Default upper bound for gateway output (gatewayOutputCeiling). A
@@ -1099,12 +1098,13 @@ export function gatewayOutputCeiling(catalog: ReadonlyMap<string, readonly Liste
     const backup = catalog.get("particle-ai/particle-1")?.find((item) => item.provider === "openrouter");
     return Math.min(entry.maxTokens, entry.contextWindow, backup?.maxTokens ?? GATEWAY_OUTPUT_MOST);
   }
-  const listed = catalogOutput(catalog, id, named);
-  return listed === undefined ? GATEWAY_OUTPUT : Math.max(GATEWAY_OUTPUT, Math.min(listed, GATEWAY_OUTPUT_MOST));
+  const own = id.split("/").at(-1)!;
+  const listed = GATEWAY_OUTPUTS.find((row) => row.id.test(own))?.maxTokens ?? catalogOutput(catalog, id, named);
+  return listed === undefined ? GATEWAY_OUTPUT : Math.min(listed, GATEWAY_OUTPUT_MOST);
 }
 
 /** The base ceiling (the kernel's CapModel.baseCeiling) of a model on `provider` whose cap ceiling is `ceiling`: for a
- *  gateway model (MODEL_PROVIDER) raised past GATEWAY_OUTPUT, GATEWAY_OUTPUT, the ceiling every gateway model had. A
+ *  gateway model (MODEL_PROVIDER) raised past GATEWAY_OUTPUT, GATEWAY_OUTPUT. A
  *  request on it that reports no usage is booked at its input and at most that many output tokens, as before the raise.
  *  Undefined for any other. */
 export function gatewayBaseCeiling(provider: string, ceiling: number | null | undefined): number | undefined {

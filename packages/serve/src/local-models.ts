@@ -104,6 +104,22 @@ export const GATEWAY_PRICE_IDS: readonly { readonly provider: string; readonly i
   { provider: "fireworks", id: "qwen4-max", of: "accounts/fireworks/models/qwen4-max" },
 ];
 
+/** The output a gateway model is asked for in place of what the catalog says of its id (model.ts gatewayOutputCeiling),
+ *  where catalogOutput reads it wrong: no row under the id, or a row of a provider the gateway does not call. `id`
+ *  matches a gateway id's last segment. A gateway can fail over between providers, so each figure is one all of them
+ *  serve. The gateway alone reads it: a provider called directly keeps its own catalog entry.
+ *
+ *  Qwen3.8 27B: Groq serves at most 16,384 output tokens (https://console.groq.com/docs/model/qwen/qwen3.8-27b, read
+ *  2026-12-21) and refuses a request that asks more; Cerebras serves 40,960.
+ *
+ *  Kimi K2.7 Code: the least entry under its bare id is a token plan's 16,384, that plan's own limit. Moonshot lists
+ *  262,144 and Fireworks states no output limit below its context (https://fireworks.ai/models/fireworks/kimi-k2p7-code,
+ *  read 2026-12-21), so it keeps 32,000. */
+export const GATEWAY_OUTPUTS: readonly { readonly id: RegExp; readonly maxTokens: number }[] = [
+  { id: /^qwen-?3[.-]8-27b$/i, maxTokens: 16_384 },
+  { id: /^kimi-k2[.p-]7-code$/i, maxTokens: 32_000 },
+];
+
 /** `list` with each overridden model's price in place of the catalog's, whole: a field of the catalog's cost the override
  *  does not name (its price `tiers`, which pi-ai's calculateCost prices a request at once its input passes one) never
  *  survives, so a later catalog's promotional tier cannot price a hold below the list price. An override's `toolsAs` and
