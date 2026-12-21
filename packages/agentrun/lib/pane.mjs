@@ -258,6 +258,25 @@ export const CAPABILITIES_READ_MS = 5_000;
 /** The box a pane CLI's own agent is placed in where the server gives a new agent no sandbox of its own
  *  (capabilities.places.default_place null, or the runner, as cloud's): the box a pane's workspace disk mounts in. */
 const PANE_BOX = "archil";
+/** The image a pane CLI's own agent's box starts from where its box is PANE_BOX: the dev box image (compilers, Go, uv,
+ *  pnpm, PostgreSQL and Valkey). A server that offers it no agent refuses it (422 at definition.computer.image): the box's
+ *  own image then, said in one line. */
+const PANE_IMAGE = "dev";
+/** Whether a refusal is the server's of the computer's image. */
+const imageRefused = (refused) => refused?.status === 422 && JSON.stringify(refused).includes("definition.computer.image");
+
+/** The caller's own agent `listed` (in `agents`) moved to `computer` (PANE_IMAGE's), the one field changed, when its box
+ *  is PANE_BOX and names no image: an agent made before its CLI named one. Said in one line, whatever the server
+ *  answers; a refusal leaves the agent as it is and the start goes on. */
+async function toPaneImage({ cli, target, io, say, agents, listed, computer }) {
+  const had = agents.find((agent) => agent?.agent_id === listed)?.definition?.computer;
+  const fits = had === undefined || (had !== null && typeof had === "object" && had.kind === computer.kind && had.provider === computer.provider && had.image === undefined);
+  if (!fits) return;
+  const moved = await call(cli, target, io, "PUT", `/agents/${encodeURIComponent(listed)}/definition`, { definition: { computer: { ...had, ...computer } }, note: `${say}: the box's ${PANE_IMAGE} image` });
+  if (!moved.refused) io.stderr.write(`${say}: agent ${listed} now starts its box from the ${PANE_IMAGE} image (its computer's image, nothing else changed)\n`);
+  else if (imageRefused(moved.refused)) io.stderr.write(`${say}: this server offers no ${PANE_IMAGE} box image, so agent ${listed} keeps the box's own\n`);
+  else io.stderr.write(`${say}: agent ${listed} was not moved to the ${PANE_IMAGE} box image: ${printable(moved.refused.code)}: ${printable(moved.refused.message)}\n`);
+}
 /** The wait before a create another terminal is making under the same key (409 idempotency_in_progress) is sent again,
  *  when the refusal names none; and how long such a create is waited for in all. */
 const IN_FLIGHT_MS = 500;
@@ -291,8 +310,9 @@ export const ownAgentId = (name, workspace, secret) => `${name}-${createHmac("sh
  *  live pane joins it. Its id is ownAgentId's, from the CLI's key and GET /caller's workspace; a refused read of the
  *  caller is the command's failure, exit 4 for a credential refused (401, 403). The one listed (ownAgentOf), else one
  *  made now with `harness` (labelled `label`), on the box the server gives a new agent (capabilities.places.default_place)
- *  where it is a sandbox, else on PANE_BOX, the server's model for the harness (no model named), unattended, with read,
- *  write and bash. Its create carries an Idempotency-Key of its definition (the caller's id in it), so two of the
+ *  where it is a sandbox, else on PANE_BOX with its box started from PANE_IMAGE (the box's own image where the server
+ *  refuses that one; an agent of the caller's made before names it on its next start, toPaneImage), the server's model for
+ *  the harness (no model named), unattended, with read, write and bash. Its create carries an Idempotency-Key of its definition (the caller's id in it), so two of the
  *  caller's terminals that race make one agent: the second is answered the first's, at once or once the first is made
  *  (idempotency_in_progress, waited out). The id taken with none listed: the caller's agent with its instructions edited
  *  since, when it is the one listed under the id; none under it in either list (a removed agent holds it), said so; else
@@ -307,14 +327,18 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
   const own = ownAgentId(name, typeof workspace === "string" ? workspace : "", target.token);
   const given = capabilities?.places?.default_place;
   const place = given?.mode === "sandbox" && typeof given.box === "string" ? { mode: "sandbox", box: given.box } : { mode: "sandbox", box: PANE_BOX };
-  const definition = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };
-  const key = `agentrun-${name}-${createHash("sha256").update(JSON.stringify(definition)).digest("hex").slice(0, 32)}`;
+  const computer = place.box === PANE_BOX ? { kind: "sandbox", provider: PANE_BOX, image: PANE_IMAGE } : undefined;
+  const base = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };
+  let definition = computer ? { ...base, computer } : base;
+  const keyOf = (made) => `agentrun-${name}-${createHash("sha256").update(JSON.stringify(made)).digest("hex").slice(0, 32)}`;
+  let key = keyOf(definition);
   let archived;
   for (const until = Date.now() + IN_FLIGHT_BUDGET_MS; ; ) {
     const agents = await agentsOf(cli, target, io);
     const listed = ownAgentOf(agents, own, name, harness, definition.instructions);
     if (listed) {
       io.stderr.write(`${say}: agent ${listed}, made for you\n`);
+      if (definition.computer) await toPaneImage({ cli, target, io, say, agents, listed, computer: definition.computer });
       return listed;
     }
     // The caller's agent archived (the list leaves it out): its id is held, and a create under the key would answer it
@@ -329,6 +353,13 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     if (typeof id === "string" && AGENT_ID.test(id)) {
       io.stderr.write(`${say}: made agent ${id} for you\n`);
       return id;
+    }
+    // A server that offers no dev box image: the agent made on the box's own image, said once.
+    if (definition.computer && imageRefused(made.refused)) {
+      io.stderr.write(`${say}: this server offers no ${PANE_IMAGE} box image, so the ${label} agent made for you uses the box's own\n`);
+      definition = base;
+      key = keyOf(definition);
+      continue;
     }
     if (made.refused?.code === "idempotency_in_progress" && Date.now() < until) {
       const ms = made.refused.retry_after_ms;

@@ -892,8 +892,11 @@ const CLOUD_CAPABILITIES = { backend: "hosted", hosted: true, places: { modes: [
  *  Idempotency-Key (`seen.keys`) answers a create made under it again (409 idempotency_in_progress while it is made, which
  *  takes `hosted.createMs`), and a start of an agent not listed is 403, as an id of another workspace's is. `seen.created`:
  *  the agents a create made. */
-async function projectServer(t, { agents = [], page = 2, taken = [], missing = [], cap, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused } = {}) {
-  const seen = { requests: [], agents: [], runs: [], capabilities: 0, keys: [], created: [], callers: 0, starts: [], attaches: [] };
+async function projectServer(t, { agents = [], page = 2, taken = [], missing = [], cap, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused, noDevImage } = {}) {
+  const seen = { requests: [], agents: [], runs: [], capabilities: 0, keys: [], created: [], callers: 0, starts: [], attaches: [], updates: [] };
+  // A server that offers no dev box image (`noDevImage`) refuses it as the hosted API does: 422 at its field.
+  const devRefused = (definition) => noDevImage && definition?.computer?.image === "dev";
+  const DEV_REFUSAL = { error: { code: "input_invalid", message: "That computer image isn't offered here.", fields: [{ field: "definition.computer.image", reason: "not_allowed" }] } };
   let runs = 0;
   const listed = [...agents];
   const kept = new Map();
@@ -920,6 +923,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
     if (req.method === "POST" && url.pathname === "/v2/agents") {
       const made = JSON.parse(body);
       seen.agents.push(made);
+      if (devRefused(made.definition)) return json(422, DEV_REFUSAL);
       if (createRefused) return json(createRefused.status, { error: { code: createRefused.code, message: createRefused.message, ...(createRefused.details ? { details: createRefused.details } : {}) } });
       if (hosted) {
         const key = req.headers["idempotency-key"];
@@ -940,6 +944,15 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
       if (taken.includes(made.definition.id)) return json(409, { error: { code: "agent_exists", message: `an agent ${made.definition.id} exists here` } });
       listed.unshift({ agent_id: made.definition.id, definition: made.definition });
       return json(201, { agent_id: made.definition.id, definition: made.definition });
+    }
+    const definitionOf = /^\/v2\/agents\/([^/]+)\/definition$/.exec(url.pathname);
+    if (req.method === "PUT" && definitionOf) {
+      const edit = JSON.parse(body);
+      seen.updates.push({ agent: decodeURIComponent(definitionOf[1]), body: edit });
+      if (devRefused(edit.definition)) return json(422, DEV_REFUSAL);
+      const agent = listed.find((one) => one.agent_id === decodeURIComponent(definitionOf[1]));
+      if (agent) agent.definition = { ...agent.definition, ...edit.definition };
+      return json(200, agent ?? {});
     }
     const one = /^\/v2\/agents\/([^/]+)$/.exec(url.pathname);
     if (req.method === "GET" && one) {
@@ -1167,7 +1180,8 @@ const A_ID = memberId("team-1", TOKEN);
 const A_AGENT = `wabc-${A_ID}`;
 const B_AGENT = `wabc-${memberId("team-1", TOKEN_B)}`;
 /** The agent `agentrun codex` makes for member A on cloud, on `place`. */
-const cloudCodex = (place) => ({ id: A_ID, name: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace.", harness: "codex", place, approvals: "never", tools: ["read", "write", "bash"] });
+const cloudCodex = (place, computer = place.box === "archil" ? DEV_COMPUTER : undefined) => ({ id: A_ID, name: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace.", harness: "codex", place, approvals: "never", tools: ["read", "write", "bash"], ...(computer ? { computer } : {}) });
+const DEV_COMPUTER = { kind: "sandbox", provider: "archil", image: "dev" };
 const CLOUD = { prefix: "wabc-" };
 
 test("on AgentRun cloud in a GitHub checkout, agentrun codex with no --agent makes the caller's own codex agent (no repo bound, the server's model) and reuses it after", { timeout: 60_000 }, async (t) => {
@@ -1337,6 +1351,40 @@ test("on AgentRun cloud, the caller's own agent archived: said, with how to unar
   assert.ok(out.err.includes(`agentrun codex: the Codex agent made for you, ${A_AGENT}, is archived. A workspace admin can unarchive it with \`agentrun agents unarchive ${A_AGENT} --base-url ${base}\`, or name another with --agent AGENT_ID.`), out.err);
   assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&archived=true"], "nothing posted");
   assert.deepEqual(seen.agents, []);
+});
+
+test("on AgentRun cloud, the caller's own agent's box starts from the dev image: one made before gets that one field on its next start, said; a server that offers no dev image keeps the box's own, said in one line", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-cloud-dev-image");
+  mkdirSync(join(dir, "plain"));
+  const { codex, env } = codexIn(dir, base0);
+  const start = (base) => cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
+  // Made before the CLI named an image, its box sized by the server: the image added, its size and the rest kept.
+  const sized = { kind: "sandbox", provider: "archil", cpus: 1, memory_mb: 2048 };
+  const before = { ...cloudCodex({ mode: "sandbox", box: "archil" }, sized), id: A_AGENT };
+  const old = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [{ agent_id: A_AGENT, definition: before }] });
+  const moved = await start(old.base);
+  assert.equal(moved.code, 0, moved.err);
+  assert.deepEqual(old.seen.updates, [{ agent: A_AGENT, body: { definition: { computer: { ...sized, image: "dev" } }, note: "agentrun codex: the box's dev image" } }], "one field");
+  assert.ok(moved.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the dev image (its computer's image, nothing else changed)\n`), moved.err);
+  assert.deepEqual(old.seen.runs.map(({ agent }) => agent), [A_AGENT]);
+  const again = await start(old.base);
+  assert.equal(again.code, 0, again.err);
+  assert.equal(old.seen.updates.length, 1, "named once: the next start changes nothing");
+
+  // A server that offers no dev image (one with no pane region): made on the box's own image, and an old one left as it is.
+  const none = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, noDevImage: true });
+  const made = await start(none.base);
+  assert.equal(made.code, 0, made.err);
+  assert.deepEqual(none.seen.agents, [{ definition: cloudCodex({ mode: "sandbox", box: "archil" }) }, { definition: cloudCodex({ mode: "sandbox", box: "archil" }, null) }], "the dev image asked, then none");
+  assert.deepEqual(none.seen.created, [A_AGENT]);
+  assert.equal(made.err.split("\n").filter((line) => line.includes("dev box image")).length, 1, made.err);
+  assert.ok(made.err.includes("agentrun codex: this server offers no dev box image, so the Codex agent made for you uses the box's own\n"), made.err);
+  const kept = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, noDevImage: true, agents: [{ agent_id: A_AGENT, definition: before }] });
+  const left = await start(kept.base);
+  assert.equal(left.code, 0, left.err);
+  assert.equal(kept.seen.updates.length, 1);
+  assert.ok(left.err.includes(`agentrun codex: this server offers no dev box image, so agent ${A_AGENT} keeps the box's own\n`), left.err);
+  assert.deepEqual(kept.seen.runs.map(({ agent }) => agent), [A_AGENT], "the start goes on");
 });
 
 test("on AgentRun cloud, two agentrun codex the same member starts at once make one agent: the second create, under the same key, is answered the first's", { timeout: 60_000 }, async (t) => {
