@@ -28,6 +28,7 @@ import type { HostVerdict } from "../learning-judge.js";
 /** What the runner hands the run's process at the start (run-child-host.ts): the claim, the data directory, the claim's
  *  abort and the options of the runner's own deps. */
 export interface ChildInit {
+  readonly testModelLoginBaseUrl?: string;
   readonly claim: Claim;
   readonly data: string;
   readonly signal: AbortSignal;
@@ -247,6 +248,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     ...(init.read ? { claimRead: { run: init.read.run, revision: init.read.revision } } : {}),
     ...(init.githubApi ? { githubApi: init.githubApi } : {}),
     ...(init.githubWeb ? { githubWeb: init.githubWeb } : {}),
+    ...(init.testModelLoginBaseUrl ? { testModelLoginBaseUrl: init.testModelLoginBaseUrl } : {}),
     ...(init.githubMcpOrigin ? { githubMcpOrigin: init.githubMcpOrigin } : {}),
     ...(init.composioMcpOrigin ? { composioMcpOrigin: init.composioMcpOrigin } : {}),
     ...(init.mcpLoopback ? { mcpLoopback: true, mcpOwn: init.mcpOwn ?? [] } : {}),

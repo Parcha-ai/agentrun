@@ -1232,3 +1232,28 @@ test("a failed count of a stopped request's input fails no turn: only a generati
   await watched('https://gateway.invalid/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse', { method: 'POST', body });
   assert.equal(halts.length, 1, "the turn's own request that answered 404 still fails the turn");
 });
+
+// A turn's request the cap refuses for room reaches the host as the turn's own answering request (no `side`, no
+// `unanswered`, no `host`): the run's loop parks a turn whose own request was refused, whatever agy says of the turn
+// after it (it writes the refusal as its answer and ends end_turn). Sized to the output share all the same, which is a
+// mark of its own; agy's title, no answer of the turn, is `unanswered`.
+test("a turn's request the cap refuses reaches the host as the turn's own answering request, its title as no answer", async (t) => {
+  for (const [body, own] of [[agyBody(), true], [agyBody({ ours: [] }), true], [compactBody(), true], [sideBody(), false]]) {
+    const asks = [];
+    const { post, turn, origin } = await started(t, { asks, before: async (request) => {
+      // As the runner's port: a refusal for room is thrown with its code and figures.
+      const answer = await capped(1)({ ...request, spentUsd: 0.99 });
+      if ('refuse' in answer) throw Object.assign(new Error(answer.refuse), { code: answer.code, figures: answer.figures });
+      return answer;
+    } });
+    const answer = await post(turn, body);
+    // A turn's request needs its least (17,408 tokens at HIGH): refused, nothing sent. The title's few hundred fit.
+    if (own) {
+      assert.notEqual(answer.status, 200, `refused: ${answer.text}`);
+      assert.equal(origin.requests.length, 0, 'nothing was sent');
+    }
+    const [asked] = asks;
+    assert.deepEqual([asked.side, asked.host, asked.unanswered === true], [undefined, undefined, !own], JSON.stringify({ side: asked.side, host: asked.host, unanswered: asked.unanswered }));
+    assert.ok(asked.outputShare, 'sized to its share either way');
+  }
+});

@@ -1558,8 +1558,11 @@ const ROUNDING_USD = 0.0001;
  *  ("1920x1080 ... is generated as 1920x1072"); one the table names is held at its row. Any other, and "auto" (the
  *  model picks), is held at 2880x2880, the largest square its sizes allow (at most 3840 a side and 8,294,400 pixels),
  *  whose row GPT Image 2.6's page states: square sizes take the most tokens, and 2.5's image tokens are 2.6's at high
- *  and above and fewer at low and medium. Its prompt is held at promptTokens. Its output reports no usage: booked at
+ *  and above and fewer at low and medium. Its prompt is held at promptTokens, a token a byte, for a prompt of at most
+ *  GPT_IMAGE_25_PROMPT_BYTES (2,048) bytes: English runs about 4 bytes a token, so a longer prompt's hold would bill up
+ *  to 2.65 times its cost (at fal's 32,000 characters), and it is left unpriced. Its output reports no usage: booked at
  *  its hold. */
+const GPT_IMAGE_25_PROMPT_BYTES = 2048;
 const GPT_IMAGE_QUALITY = ["low", "medium", "high", "xhigh", "max"];
 const GPT_IMAGE_25: Readonly<Record<string, readonly number[]>> = {
   "1024x768": [0.00402, 0.00903, 0.03612, 0.0642, 0.14445],
@@ -1579,6 +1582,7 @@ const GPT_IMAGE_25_TEXT: Bound = byDollars(TOKEN_UNIT, 1, (input) => {
   if ("why" in count) return count;
   const prompt = promptTokens(input, "prompt");
   if ("why" in prompt) return prompt;
+  if (prompt.n - PROMPT_FRAMING > GPT_IMAGE_25_PROMPT_BYTES) return { why: `is priced here for a prompt of at most ${GPT_IMAGE_25_PROMPT_BYTES} bytes, held at a token a byte: a longer one would bill well over its cost` };
   const size = input.image_size ?? "landscape_4_3";
   const left = input.image_size === undefined ? ", its default" : "";
   let row: readonly number[] | undefined;

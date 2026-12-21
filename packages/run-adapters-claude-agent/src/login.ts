@@ -57,6 +57,8 @@ export interface ClaudeAgentLogin {
  *  the host reads it now, or throws in words that say what to do. The CLI gets it as CLAUDE_CODE_OAUTH_TOKEN, with no
  *  refresh token and no login directory. */
 export interface ClaudeLoginToken {
+  /** A loopback fake under node --test only. */
+  readonly testBaseUrl?: string;
   token(): Promise<string>;
   /** Told, before `token()` is asked again, that Anthropic refused `sent` (the CLI's 401): a host that renews the login
    *  renews it at that ask unless it already holds another token. */

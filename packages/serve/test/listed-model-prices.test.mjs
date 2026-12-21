@@ -5,8 +5,14 @@
 // No network: runModels only builds the models, with dummy keys.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { VERTEX_GEMINI_WRITES_FROM } from "../dist/local-models.js";
 import { FEATURED } from "../dist/model-form.js";
 import { runModels } from "../dist/model.js";
+
+// Vertex bills a cache write on Gemini Helium, 4 Hydrogen and 4 Neon from VERTEX_GEMINI_WRITES_FROM, and a hold
+// prices fresh input at that rate from then. These rows pin the prices before that date (node:test mocks Date);
+// vertex-gemini-cache-writes.test.mjs checks both sides of it.
+const BEFORE_WRITES = VERTEX_GEMINI_WRITES_FROM - 86_400_000;
 
 const KEYS = { ANTHROPIC_API_KEY: `not-a-secret-${"a"}`, OPENAI_API_KEY: `not-a-secret-${"o"}`, PARTICLE_API_KEY: `not-a-secret-${"p"}`, OPENROUTER_API_KEY: `not-a-secret-${"r"}`,
   GEMINI_API_KEY: `not-a-secret-${"g"}`, XAI_API_KEY: `not-a-secret-${"x"}`, DEEPSEEK_API_KEY: `not-a-secret-${"d"}` };
@@ -65,7 +71,8 @@ const costOf = async (env, ref) => {
   return unpriced.size ? "unpriced" : models.getModel(model.provider, model.modelId)?.cost;
 };
 
-test("every listed model is priced at its pinned list price, on its vendor's key, on OpenRouter's, and bare through the gateway", async () => {
+test("every listed model is priced at its pinned list price, on its vendor's key, on OpenRouter's, and bare through the gateway", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const byId = FEATURED.filter((p) => !PRICED_BY_REF.includes(p.vendor));
   assert.deepEqual(byId.flatMap((p) => p.ids).sort(), Object.keys(BY_ID).sort(), "a pinned price for every featured model");
   const got = {};

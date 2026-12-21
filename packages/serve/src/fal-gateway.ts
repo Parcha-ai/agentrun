@@ -174,6 +174,11 @@ export type FalJobDeps = {
   receiptApp?: string;
   /** Original durable submit step, on a collection. */
   receiptStep?: string;
+  /** With `receiptStep`: the media step's own submit made this job unpriced, and the gateway stated no charge for it
+   *  (submittedUnpriced, journaled with its receipt at submit). Its completed result that states no price evidence is
+   *  then booked at $0, as an unpriced tool job's is (unstatedOnGateway). A receipt without the mark (one a recovered
+   *  submit wrote) stays unknown. */
+  receiptUnpriced?: true;
   now?: () => number;
   /** (tests) fal's OpenAPI readings a job's length rule, an unsized job's default image size and a job's worst case are
    *  read from; FAL_LENGTH_RULES by default. */
@@ -339,6 +344,15 @@ function budgetSpent(status: number, text: string): boolean {
  *  the job now (`fal_pricer_unavailable`, a 503) or at all (`fal_unpriceable`, a 422). Such a refusal made no job, so
  *  it charges nothing, though a 503 would otherwise be read as a job that may have been made. */
 const GATEWAY_REFUSED_UNSENT: ReadonlySet<string> = new Set(["fal_pricer_unavailable", "fal_unpriceable"]);
+
+/** A media step's submits that were unpriced here and stated no charge by the gateway (falJob): kept beside the answer,
+ *  never on it, so the answer reads as before. */
+const UNPRICED_SUBMITS = new WeakSet<FalAnswer>();
+
+/** Whether `answer` is a media step's own unpriced submit the gateway stated no charge for (UNPRICED_SUBMITS). */
+export function submittedUnpriced(answer: FalAnswer): boolean {
+  return UNPRICED_SUBMITS.has(answer);
+}
 
 /** Whether a gateway's answer `text` is its fal pricer's refusal of the job before sending it (GATEWAY_REFUSED_UNSENT):
  *  its error's type, read from LiteLLM's error shape or a `detail` object. */
@@ -1041,7 +1055,13 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   const id = requestOf(submitted.text);
   if (id === undefined) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
   if (deps.route === "gateway") falVoicesFor(deps.work)?.submitted(model, id);
-  if (step !== undefined) return { ok: false, pending: true, ...queuedApp(submitted.text, id), model, request_id: id, usd: charge, status: "SUBMITTED", words: "Collect this job by request_id." };
+  if (step !== undefined) {
+    const pending: FalAnswer = { ok: false, pending: true, ...queuedApp(submitted.text, id), model, request_id: id, usd: charge, status: "SUBMITTED", words: "Collect this job by request_id." };
+    // This submit's own job, unpriced here and stated no charge by the gateway (takenAt: unknown): its receipt is the one
+    // a completed result with no price evidence books at $0 (receiptUnpriced). Not an estimated job, whose limits price it.
+    if (unpriced && charge === null && !estimatedLength) UNPRICED_SUBMITS.add(pending);
+    return pending;
+  }
   // Priced by the operator's flat entry with no units from fal's quote before admission (it failed or ran past its
   // bound): the quote is read again for its units alone, and only once its result states the units fal billed (collect).
   // One quoted before admission has its rate on its receipt, and no second read.
@@ -1062,7 +1082,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
  *  (takenAt). A media step's receipt (`receiptStep`) may be one a recovered submit wrote with no figure, priced or not
  *  (runner/media-job.ts recoverMediaTurn): its provenance is unknown, so it stays unknown. */
 function unstatedOnGateway(deps: FalJobDeps, answered: { status: number; billableUnits: number | null; unitsSaid?: true }, result: unknown): number | undefined {
-  if (deps.route === "direct" || deps.receiptStep !== undefined || answered.status !== 200 || answered.billableUnits !== null || answered.unitsSaid) return undefined;
+  if (deps.route === "direct" || (deps.receiptStep !== undefined && deps.receiptUnpriced !== true) || answered.status !== 200 || answered.billableUnits !== null || answered.unitsSaid) return undefined;
   if (result === null || typeof result !== "object" || Array.isArray(result)) return undefined;
   const { usage, status } = result as { usage?: unknown; status?: unknown };
   if (Object.hasOwn(result, "status") && status !== "COMPLETED") return undefined;

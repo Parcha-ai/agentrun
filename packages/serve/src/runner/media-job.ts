@@ -2,7 +2,7 @@
 // Even if we die immediately after that write we can only ask the gateway for a receipt.
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
-import { falChargeKey, falJob, falResultStatus, inputRefusalOf, isQueueApp, refusedAsUnserved, refusedForEmptyPrompt, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falChargeKey, falJob, falResultStatus, inputRefusalOf, isQueueApp, refusedAsUnserved, refusedForEmptyPrompt, submittedUnpriced, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { falModelIdIssue } from "../fal-gateway-models.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type LedgerRefusal, type PaidBooking, roomOf } from "../paid-calls.js";
@@ -15,7 +15,16 @@ import { MediaProblem } from "./media-failure.js";
  *  again); `saveFailures`: its collections whose outputs could not be saved and were made again, at most 3 in all
  *  (media-effects.ts), kept through every park. Two counts, so neither spends the other's. */
 type Intent = { turn_id?: string; decision_id?: string; step: string; index: number; digest: string; model: string; failures?: number; saveFailures?: number; unsaved?: readonly string[] };
-export type MediaReceipt = Intent & { request_id: string; usd: number | null; app?: string };
+/** `unpricedSubmit`: this step's own submit made the job unpriced and the gateway stated no charge for it
+ *  (submittedUnpriced), journaled with the receipt this claim wrote: its collection books a completed result with no price
+ *  evidence at $0 (FalJobDeps.receiptUnpriced), freeing its unpriced hold on the cap. Never read from a gateway's receipt
+ *  lookup: a recovered submit's receipt has no mark and stays unknown. */
+export type MediaReceipt = Intent & { request_id: string; usd: number | null; app?: string; unpricedSubmit?: true };
+
+/** The most media jobs of one run whose unpriced hold a completed result may free (unpricedSubmit): past them, each new
+ *  unpriced job keeps its hold on the cap as before, so the run's cap still bounds its unpriced media work (at most this
+ *  many holds of FAL_UNPRICED_HOLD_USD freed, then the cap). */
+export const MEDIA_UNPRICED_MARKS = 5;
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
 type JobResult = { state: "parked"; wakeAt: number } | { state: "complete"; receipt: MediaReceipt; answer: Collected };
@@ -84,6 +93,9 @@ export interface MediaJob {
   capUsd?: number;
   signal: AbortSignal;
   prior?: MediaJobState;
+  /** How many more of the run's jobs may be marked unpricedSubmit (MEDIA_UNPRICED_MARKS less the run's answered jobs that
+   *  carry the mark). Undefined or 0: this job is never marked, and its unpriced hold stays on the cap. */
+  unpricedMarksLeft?: number;
   /** A fenced journal commit and flush. A failure stops this claim. */
   persist(state: MediaJobState): Promise<void>;
 }
@@ -207,13 +219,15 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
         return undefined;
       }
     };
-    const receipt = job.tools ? await refresh() : receiptOf(intent, prior);
+    // The mark comes from this run's own journal (prior), never from the gateway's receipt lookup (reconcile).
+    const receipt = job.tools ? await refresh() : { ...receiptOf(intent, prior), ...(prior.unpricedSubmit === true ? { unpricedSubmit: true as const } : {}) };
     if (!receipt) return park(prior, prior.polls + 1);
     if (receipt.request_id !== prior.request_id) throw new Error("Media receipt changed.");
     if (prior.wakeAt > now()) return { state: "parked", wakeAt: prior.wakeAt };
     const answer = await bookedIn({ call: `media-${step}`, paid: job.paid }, () =>
       falJob({ model, request_id: receipt.request_id }, {
         ...gateway, signal, deadlineMs: 0, receiptStep: step, ...(receipt.app ? { receiptApp: receipt.app } : {}),
+        ...(receipt.unpricedSubmit ? { receiptUnpriced: true as const } : {}),
       }));
     signal.throwIfAborted();
     // The result read can itself publish metering. Reconcile that evidence
@@ -287,7 +301,9 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
       if (answer.gate) throw new MediaProblem({ kind: "submission", gate: answer.gate });
       throw budget ?? refusalOf(answer, model, gateway.key?.());
     }
-    receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
+    receipt = !answer.ok && "pending" in answer
+      ? { ...receiptOf(intent, { ...answer, step }), ...(submittedUnpriced(answer) && job.unpricedMarksLeft !== undefined && job.unpricedMarksLeft > 0 ? { unpricedSubmit: true as const } : {}) }
+      : await reconcile(job, intent);
     // A cut submit can still give a charge in its headers. Otherwise only reconciliation may know the job id.
     if (receipt.usd === null && settlement) {
       receipt.usd = settlement[1];

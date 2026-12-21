@@ -4090,6 +4090,7 @@ export interface operations {
         basis: "reported" | "estimate" | "unpriced";
         provider_micros: number | null;
         model?: string | null;
+        billing?: "plan";
         tokens?: {
           input: number;
           output: number;
@@ -4715,6 +4716,7 @@ export interface operations {
         model: string | null;
         provider: string | null;
         charged_by: string | null;
+        billing?: "plan";
         charged_by_fallback?: true;
         quantity: number | null;
         unit: "token" | "call" | "second" | "vcpu_second" | "gib_second" | "gpu_second" | "gb_month";

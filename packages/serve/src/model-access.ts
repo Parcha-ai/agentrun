@@ -12,9 +12,11 @@
 // that wrote it.
 //
 // Only a server token sets it (routes/run-create.ts), and only where the server has a launch hook (its host) and runs each
-// run as a user of its own (run isolation `uid`): capabilities.features.model_login. The login itself reaches a run
-// through its own carrier on the claim's model env (withHostModelLogin), never the local login's (claude-login.ts), so
-// switching this machine's Claude Code login off never touches it, and it never falls back to the local one.
+// run as a user of its own (run isolation `uid`): capabilities.features.model_login. The login itself is asked of the
+// launch hook's host by the run's own process, sealed to a key pair it makes for its claim (runner/host-model-login.ts,
+// model-login-envelope.ts), and reaches the run's model routes through its own carrier on the claim's model env
+// (withHostModelLogin), never the local login's (claude-login.ts), so switching this machine's Claude Code login off never
+// touches it, and it never falls back to the local one.
 import type { ClaudeLoginToken } from "@parcha/agentrun-harness-claude";
 import type { InputIssue } from "./errors.js";
 import type { Json } from "./validate.js";
@@ -58,6 +60,34 @@ export const MODEL_ACCESS_CODES = {
   paidTool: "model_access_paid_tool",
   webModel: "model_access_web_model",
   noSource: "model_login_unavailable",
+} as const;
+
+/** Why a turn on its host's login got no token (runner/host-model-login.ts, learning-judge.ts modelLoginOf): each a
+ *  claim's typed refusal (failure `harness_signin`), its code the first words of its message. Never a fall to a key,
+ *  never a retry later on none. */
+export const MODEL_LOGIN_FAILURES = {
+  /** The server has no launch hook to ask, or its row can't be read. */
+  noHost: "model_login_no_host",
+  /** The host does not know the `model_login` kind (it answered `unknown_kind`): an earlier host. */
+  hostUnsupported: "model_login_host_unsupported",
+  /** The host refused, under a code of its own (`host`). */
+  refused: "model_login_refused",
+  /** No answer in time, an answer not in its shape, or one the server did not seal for this ask. */
+  unanswered: "model_login_unanswered",
+  /** The envelope does not open for this run's ask: sealed for another run, claim, turn, connection, generation or key,
+   *  or changed on its way. */
+  unopened: "model_login_unopened",
+  /** The answer's expiry has passed, or comes too soon to start on. */
+  expired: "model_login_expired",
+  /** The host answered with the very token the provider refused. */
+  tokenRefused: "model_login_token_refused",
+  /** What opened is not a token in its shape. */
+  malformed: "model_login_malformed",
+  /** The runner was asked for a run that is not on its host's login, or with a key not in its shape, or for a claim
+   *  that names no turn. */
+  notOnRun: "model_login_not_on_run",
+  askInvalid: "model_login_ask_invalid",
+  noTurn: "model_login_no_turn",
 } as const;
 
 /** The model access `value` names (a create body's or a launch's, snake_case), or undefined where it is not one. */
@@ -168,7 +198,7 @@ export interface ModelAccessClaim {
   readonly model?: { readonly provider: string; readonly modelId: string } | undefined;
   /** The run holds a model key of its own. */
   readonly modelKey: boolean;
-  /** This runner can fetch the run's login from its host. */
+  /** This runner can fetch the run's login from its host: its server has a launch hook (its learning_judge row's relay). */
   readonly source: boolean;
 }
 
@@ -183,7 +213,7 @@ export function claimRefusal(claim: ModelAccessClaim): { readonly code: string; 
   if (claim.learns) return refuse(MODEL_ACCESS_CODES.learning, "it learns, which spends on a key.");
   if (claim.subagents) return refuse(MODEL_ACCESS_CODES.subagents, "it starts sub-agents.");
   if (!hostLoginModel(claim.model)) return refuse(MODEL_ACCESS_CODES.model, "its model is not Anthropic's own Claude model.");
-  if (!claim.source) return refuse(MODEL_ACCESS_CODES.noSource, "this runner has no way to fetch it from its host.");
+  if (!claim.source) return refuse(MODEL_ACCESS_CODES.noSource, "its server has no launch hook to fetch it from.");
   return undefined;
 }
 

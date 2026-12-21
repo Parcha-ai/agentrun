@@ -3,8 +3,8 @@
 // hook), runs not each a user of their own, a model key beside it (which would otherwise win), another harness or model,
 // another way of running, learning, sub-agents, the fal tool and web tools that spend a model on the server's key. A
 // gateway server that holds no key never asks such a run for one, and its model is pinned to Anthropic's own before any
-// gateway routing. A claim checks the same again and, with no way yet to fetch the login from its host, refuses it rather
-// than run it on a key. The login reaches a run's model routes through its own carrier, never this machine's own login's.
+// gateway routing. A claim checks the same again and, where its server has no launch hook to fetch the login from,
+// refuses it rather than run it on a key (host-model-login.test.mjs: the fetch itself). The login reaches a run's model routes through its own carrier, never this machine's own login's.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -176,7 +176,7 @@ test("a claim checks a run on its host's login again: each refusal in order, and
   assert.equal(claimRefusal({ ...ok, isolation: "process", modelKey: true, source: false }).code, CODES.isolation, "the first in order is the one named");
 });
 
-test("per-run process (run-child-host staysInRunner): a run on its host's login is refused at its claim, under one user, with a model key, and on this runner, which cannot fetch its login yet; a run without it is not", async (t) => {
+test("per-run process (run-child-host staysInRunner): a run on its host's login is refused at its claim, under one user, with a model key, and where its server has no launch hook to fetch it from; with one, it is a process of its own on no login of this machine's; a run without it is not refused", async (t) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "model-access-claim-"));
   const store = await openSqliteStore({ dataDir: dir, role: "server" });
   t.after(async () => {
@@ -200,7 +200,21 @@ test("per-run process (run-child-host staysInRunner): a run on its host's login 
   });
   await refused("plain", { kind: "process", why: "test" }, CODES.isolation);
   await refused("keyed", users, CODES.modelKey);
-  await refused("plain", users, CODES.noSource);
+  // No hook to ask is the run's model login missing, typed as every other failure of the hand-off is
+  // (model_login_no_host, failure harness_signin), so a caller tells it apart by its code.
+  await assert.rejects(staysInRunner(deps, "claude-agent", launch, "plain", users), (error) => {
+    assert.equal(error.name, "HostModelLoginRefused");
+    assert.equal(error.code, "model_login_no_host");
+    assert.equal(error.failure, "harness_signin");
+    assert.ok(error.message.startsWith("model_login_no_host: this run is on a model login its host supplies, and "), error.message);
+    return true;
+  });
+  // The server says it has a launch hook to ask (its learning_judge row's relay): the claim is a process of its own,
+  // handed no login of this machine's (the login comes from its host, per ask).
+  const { writeLearningJudge } = await import("../dist/learning-judge.js");
+  await writeLearningJudge(store.settings, { judged: false, relay: true });
+  assert.deepEqual(await staysInRunner(deps, "claude-agent", launch, "plain", users), { stays: false, login: undefined });
+  await refused("keyed", users, CODES.modelKey);
   const { modelAccess: _, ...without } = launch;
   assert.deepEqual(await staysInRunner(deps, "claude-agent", without, "plain", users), { stays: false, login: undefined }, "a run on a key is a process of its own, as before");
 });
@@ -243,6 +257,9 @@ test("a runner of an earlier build would run model_access on a key: a start with
   assert.deepEqual((await api("GET", "/agents/coder/runs")).body.runs, [], "nothing was written");
   assert.equal((await api("POST", "/agents", agent("writer"))).status, 201);
   assert.equal((await api("POST", "/agents/writer/runs", { input: { content: "hi" } })).status, 202, "a start without it is taken");
+  // This runner can ask for the login but refuses the pinned SDK's OAuth refresh marker at CLI startup.
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1124" });
+  assert.equal(await modelLoginKnown(store.runners), false);
   // The runner rolled to the floor: the start is checked as any other (this test's server refuses it for its one user).
   await store.runners.put({ ...runner, version: MODEL_LOGIN_FLOOR });
   assert.equal(await modelLoginKnown(store.runners), true);
