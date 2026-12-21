@@ -800,6 +800,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     let proc: SessionProcess | undefined;
     let tail: MachineTail | undefined;
     let tailBroken = false;
+    /** The host calls Codex asked of this drive (item/tool/call): never settled as a stop's (finalMirror). */
+    const askedOfHost = new Set<string>();
     /** A halted drive's last rollout lines kept (set once the tail is up): nothing before then. */
     let finalMirror: () => Promise<void> = async () => {};
     let poll: ReturnType<typeof setInterval> | undefined;
@@ -970,7 +972,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           // stopped it. Answered as not run in the thread the next drive resumes, so that drive never runs it (as it runs a
           // call a crash left unstarted: resumeUnstartedCalls). A crash runs no final mirror, and keeps that.
           let rollout = (await bound(journal.read<string>(stream))).map((record) => record.data);
-          for (const call of unstartedCalls(ctx, danglingCalls(rollout))) {
+          // Only a call Codex never asked of the host: one it asked is the host's, whatever came of it (the gate parked it for a
+          // person's approval: theirs to answer, left for the reopen after it, where it runs once approved and the gate
+          // refuses it once denied).
+          for (const call of unstartedCalls(ctx, danglingCalls(rollout)).filter((one) => !askedOfHost.has(one.callId))) {
             rollout = settleCall(rollout, call.callId, { text: STOPPED_CALL, isError: true });
             journal.append(stream, rollout.at(-1));
           }
@@ -1406,6 +1411,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         switch (req.method) {
           case 'item/tool/call': {
             const callId = String(p.callId ?? '');
+            askedOfHost.add(callId);
             const tool = bridge.get(String(p.tool));
             // A `never` tool's call: its own line in the log first (the barrier), else it is declined, never run. With the
             // host's gate, every fresh call's line goes in first too: a park seals the run's log, and a resume settles a
