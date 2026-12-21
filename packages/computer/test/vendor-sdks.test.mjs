@@ -133,7 +133,7 @@ test("each SDK a provider loads is pinned exactly at the version the lockfile ho
 });
 
 test("the built provider modules import no vendor SDK at load, and the published types name none", () => {
-	for (const file of ["../dist/e2b.js", "../dist/modal.js", "../dist/boxd.js", "../dist/agent37.js", "../dist/morph.js", "../dist/instabox.js", "../dist/archil.js", "../dist/conformance/archil.js", "../dist/conformance/archil-sandbox.js"]) {
+	for (const file of ["../dist/e2b.js", "../dist/anona.js", "../dist/modal.js", "../dist/boxd.js", "../dist/agent37.js", "../dist/morph.js", "../dist/instabox.js", "../dist/archil.js", "../dist/conformance/archil.js", "../dist/conformance/archil-sandbox.js"]) {
 		const code = readFileSync(here(file), "utf8");
 		assert.doesNotMatch(code, /^import .* from ["'](e2b|modal|@boxd-sh\/sdk|ssh2|disk)["']/m, `${file} has no static import of an SDK`);
 		assert.doesNotMatch(code, /require\(/, `${file} has no require`);
@@ -182,6 +182,7 @@ test("with no SDK installed, each provider's create refuses naming its SDK and t
 			await surface.call("wasm.run", { wat: "(module)" });
 		}],
 		["E2B", "e2b", async () => (await load("e2b.js")).create({ apiKey: KEY })],
+		["Anona Compute", "e2b", async () => (await load("anona.js")).create({ apiKey: KEY })],
 		["Modal", "modal", async () => (await load("modal.js")).create({ tokenId: KEY, tokenSecret: KEY, app: "agentrun" })],
 		["boxd", "@boxd-sh/sdk", async () => (await load("boxd.js")).create({ apiKey: KEY })],
 		["Agent37", "ssh2", async () => (await load("agent37.js")).create({ apiKey: KEY, sshKey: KEY })],

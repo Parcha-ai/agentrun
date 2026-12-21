@@ -53,14 +53,16 @@ function staticImports(path) {
 
 /**
  * Every provider file under src/: one that declares a class implementing ComputerProvider, with the id it reports, or a
- * MachineHost (a vendor on the shared adapter, src/host.ts), with its descriptor's id.
+ * MachineHost (a vendor on the shared adapter, src/host.ts), with its descriptor's id; or one that extends E2BProvider, with
+ * the id it declares (a cloud that speaks E2B's API).
  */
 function providerFiles() {
 	const found = [];
 	for (const name of readdirSync(SRC)) {
 		if (!name.endsWith(".ts")) continue;
 		const source = readFileSync(new URL(name, SRC), "utf8");
-		if (!/\bclass\s+\w+\s+implements\s+(ComputerProvider|MachineHost)\b/.test(source)) continue;
+		// Or a provider that configures another's host (class AnonaProvider extends E2BProvider: E2B's host, as its descriptor says).
+		if (!/\bclass\s+\w+\s+implements\s+(ComputerProvider|MachineHost)\b|\bclass\s+\w+\s+extends\s+E2BProvider\b/.test(source)) continue;
 		const id = /\breadonly id = "([^"]+)"/.exec(source)?.[1] ?? descriptorIdOf(source);
 		found.push({ file: name.replace(/\.ts$/, ""), id });
 	}
@@ -203,7 +205,7 @@ test("every provider's descriptor declares network beside mounts: the network fo
 	// its egress proxy, and the hosted computers whose init starts one (Daytona, Modal, E2B, Agent37, Morph, Cloudflare,
 	// Fly Machines, Render, smol cloud, Groundbox, Vercel, Fly Sprites, InstaBox, Northflank, Maritime, Freestyle, Archil, Tensorlake);
 	// Orgo's adapter starts none, so Orgo declares none alone.
-	assert.deepEqual(lists, ["docker", "daytona", "modal", "e2b", "agent37", "lambda", "morph", "cloudflare", "fly", "render", "local-chrome", "smolcloud", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil", "tensorlake"]);
+	assert.deepEqual(lists, ["docker", "daytona", "modal", "e2b", "agent37", "lambda", "morph", "cloudflare", "fly", "render", "local-chrome", "smolcloud", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil", "tensorlake", "anona"]);
 	assert.deepEqual(index.descriptorOf("orgo").network, ["none"]);
 });
 
