@@ -58,8 +58,9 @@ export function ratedTurn(cut: PinnedUsageCut, limits: RunLimits | undefined) {
   }
   for (const one of cut.unmatched) add(one.turnId, one.charged_by ?? one.provider, one.reservedProviderMicros, true, one.meter);
   if (cut.reservations) {
+    // Zero when the projection bridged only an absorbed model request (run-usage.ts boundedJournal), which holds nothing.
     const { reserved } = cut.reservations;
-    if (!Number.isSafeInteger(reserved) || reserved <= 0) throw new UsageCutUnavailable(cut.runId);
+    if (!Number.isSafeInteger(reserved) || reserved < 0) throw new UsageCutUnavailable(cut.runId);
     held += BigInt(reserved) * scale;
   }
   const ceiling = (amount: bigint) => Number((amount + scale - 1n) / scale);
