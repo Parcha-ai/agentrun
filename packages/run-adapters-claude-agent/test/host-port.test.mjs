@@ -3,11 +3,11 @@
 // the host lets the session go (its signal), and a port asked for after that is refused, never started again. An open
 // that fails leaves none.
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
 import { fakeSdk } from '@parcha/agentrun-harness-claude/testing';
@@ -22,11 +22,13 @@ const listening = (url) => new Promise((resolve) => {
 });
 
 /** The TCP listeners this process holds (a host port is one). */
+const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-host-port-'));
+after(() => rmSync(ROOT, { recursive: true, force: true }));
 const servers = () => process.getActiveResourcesInfo().filter((resource) => resource === 'TCPServerWrap').length;
 
 for (const how of ['close', 'signal']) {
   test(`a claude-agent session's host port is up from its open, for side keys only, and gone once ${how === 'close' ? 'the session closes' : 'the host lets it go'}: a port asked for after is refused, never started again`, async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'agentrun-claude-host-'));
+    const dir = mkdtempSync(join(ROOT, 't-'));
     const adapter = claudeAgentAdapter({ model: 'claude-test', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: join(dir, 'sessions'), standIn: { command: process.execPath }, sdk: fakeSdk() });
     const store = memorySessionStore();
     const spec = { key: 'run:r', label: 'r', system: [], tools: [], context: 'fresh' };
@@ -45,7 +47,7 @@ for (const how of ['close', 'signal']) {
 }
 
 test("a claude-agent open that fails once its host port is up (the session's records cannot be read) leaves no listener behind", async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agentrun-claude-host-'));
+  const dir = mkdtempSync(join(ROOT, 't-'));
   const adapter = claudeAgentAdapter({ model: 'claude-test', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: join(dir, 'sessions'), standIn: { command: process.execPath }, sdk: fakeSdk() });
   const spec = { key: 'run:r', label: 'r', system: [], tools: [], context: 'fresh' };
   const writer = await memorySessionStore().open(spec.key);
