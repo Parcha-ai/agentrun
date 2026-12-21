@@ -29,19 +29,27 @@ const runnable = (file) => {
   }
 };
 
-/** Whether `path` is this user's alone: owned by this user, no link, and no one else may write it. */
-function ownedAlone(path) {
+/** The mode of `path` when it is this user's own and no link, else undefined. */
+function ownMode(path) {
   const uid = process.getuid?.();
   try {
     const stat = lstatSync(path);
-    return !stat.isSymbolicLink() && (uid === undefined || stat.uid === uid) && (stat.mode & 0o022) === 0;
+    return !stat.isSymbolicLink() && (uid === undefined || stat.uid === uid) ? stat.mode : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-/** Whether `file`, and each folder from `top` down to it, is this user's alone (ownedAlone), and runnable. A cached
- *  program was checked when it was fetched, so it is run only while nothing else could have changed it since. */
+/** Whether `path` is this user's alone: owned by this user, no link, and no one else may write it. */
+function ownedAlone(path) {
+  const mode = ownMode(path);
+  return mode !== undefined && (mode & 0o022) === 0;
+}
+
+/** Whether `file`, and each folder from `top` down to it, is this user's own, no link, and out of anyone else's reach to
+ *  change, and `file` runnable. Out of reach: no one else may write it, or it is under a folder (from `top`) no one else
+ *  may enter, as the copies an older CLI unpacked under umask 002 are. A cached program was checked when it was fetched,
+ *  so it is run only while nothing else could have changed it since. */
 function ownedFrom(top, file) {
   const chain = [file];
   for (let path = file; path !== top; ) {
@@ -49,7 +57,13 @@ function ownedFrom(top, file) {
     if (up === path) return false;
     chain.push((path = up));
   }
-  return chain.every(ownedAlone) && runnable(file);
+  let shut = false;
+  for (const path of chain.reverse()) {
+    const mode = ownMode(path);
+    if (mode === undefined || (!shut && (mode & 0o022) !== 0)) return false;
+    shut ||= (mode & 0o077) === 0;
+  }
+  return runnable(file);
 }
 
 /** The first `name` this user may run in PATH's folders, in order, or undefined. A relative or empty entry means the
