@@ -100,6 +100,25 @@ export interface RunFront {
   close(end?: SessionEnd): Promise<void>;
 }
 
+/** A line told once per claim across the fronts its passes open (RunFrontOptions.notice): `say(words)` sets it and tells
+ *  the front open now, if any; `notice` is what each front is opened with; `bind(front)` names the front open now (none
+ *  once it closes). Once one client was sent it, no front of the claim sends it again. */
+export function onceNotice(): { readonly notice: NonNullable<RunFrontOptions["notice"]>; say(words: string): void; bind(front: RunFront | undefined): void } {
+  let words: string | undefined;
+  let told = false;
+  let open: RunFront | undefined;
+  return {
+    notice: { words: () => (told ? undefined : words), told: () => void (told = true) },
+    say(next) {
+      words = next;
+      open?.tell();
+    },
+    bind(front) {
+      open = front;
+    },
+  };
+}
+
 export interface RunFrontOptions {
   readonly session: AttachableSession;
   readonly door: AttachDoor;

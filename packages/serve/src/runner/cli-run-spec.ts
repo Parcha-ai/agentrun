@@ -30,7 +30,7 @@ import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { CLAUDE_CLI, runAttachCliOf } from "../attach-clis.js";
-import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, type RunFront, type RunShell } from "./codex-run-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, onceNotice, type RunFront, type RunShell } from "./codex-run-front.js";
 import { openRunFront } from "./run-front-open.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
@@ -758,7 +758,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const offAlready = await computerTurnedOff(deps.journal(claim), context);
   // What a TUI's client is told once on its attach (RunFrontOptions.notice) when this claim's computer is the one kept for
   // it or a new one in place of an earlier claim's: its ready words, set as it connects, and told to the front open then.
-  const computerLine: { words?: string; told?: true; tell?: () => void } = {};
+  const computerLine = onceNotice();
   // Made only before a held computer's lifetime cap, and cut at it while still coming up (held-run.ts startWithinCap).
   const computer = await startWithinCap(launch.hold?.cap, claimSignal, (startSignal) => deps.computerForClaim(
     // The runner holding the claim, as the pi spec hands it: a computer kept that only it can reach again is pinned to it.
@@ -777,8 +777,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}), onConnected: (said) => {
       run.phase?.(computerReadyWords(said));
       if (!said.kept && !said.replaced) return;
-      computerLine.words = computerReadyWords(said);
-      computerLine.tell?.();
+      computerLine.say(computerReadyWords(said));
     } },
   ));
   holds.hold({ computer });
@@ -978,15 +977,15 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
         ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
         ...(bounds?.attachIdleMs ? { idleMs: bounds.attachIdleMs } : {}),
-        notice: { words: () => (computerLine.told ? undefined : computerLine.words), told: () => void (computerLine.told = true) },
+        notice: computerLine.notice,
       },
       log,
     });
     front = opened.front;
-    computerLine.tell = () => opened.front?.tell();
+    computerLine.bind(opened.front);
     return async () => {
       front = undefined;
-      computerLine.tell = undefined;
+      computerLine.bind(undefined);
       await opened.close();
     };
   };

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { WebSocket } from "ws";
-import { startRunFront } from "../dist/runner/codex-run-front.js";
+import { onceNotice, startRunFront } from "../dist/runner/codex-run-front.js";
 
 const KEPT = "The sandbox is ready: Linux (amd64), from Daytona. It's the same sandbox, as the wait left it.";
 
@@ -52,21 +52,18 @@ const until = async (check, what, ms = 10_000) => {
   }
 };
 
-/** Words told once, as the CLI spec keeps them (cli-run-spec.ts computerLine). */
-function once(words) {
-  const line = { words, told: false };
-  return { line, notice: { words: () => (line.told ? undefined : line.words), told: () => void (line.told = true) } };
-}
 
 test("a TUI attached after its claim took the kept computer back is told so once, on its thread, right after the answer that opened it; never again, to it or another client", async (t) => {
-  const { line, notice } = once(KEPT);
-  const opened = await front(t, notice);
+  const line = onceNotice();
+  line.say(KEPT);
+  const opened = await front(t, line.notice);
+  line.bind(opened);
   const first = await client(t, opened);
   await first.ask("thread/resume");
   const at = first.got.findIndex((one) => one.method === "warning");
   assert.ok(at > 0 && first.got[at - 1].result?.thread?.id === "th-1", `the warning follows the thread's answer: ${JSON.stringify(first.got)}`);
   assert.deepEqual(first.warnings().map((one) => one.params), [{ threadId: "th-1", message: KEPT }]);
-  assert.equal(line.told, true);
+  assert.equal(line.notice.words(), undefined, "told");
   await first.ask("thread/resume");
   opened.tell();
   const second = await client(t, opened);
@@ -76,13 +73,13 @@ test("a TUI attached after its claim took the kept computer back is told so once
 });
 
 test("words that come once a client's thread is open (the computer connected after the attach) are told it then, once", async (t) => {
-  const { line, notice } = once(undefined);
-  const opened = await front(t, notice);
+  const line = onceNotice();
+  const opened = await front(t, line.notice);
+  line.bind(opened);
   const tui = await client(t, opened);
   await tui.ask("thread/start");
   assert.deepEqual(tui.warnings(), [], "nothing to say yet");
-  line.words = KEPT;
-  opened.tell();
+  line.say(KEPT);
   await until(() => tui.warnings().length === 1, "told when the words came");
   opened.tell();
   await new Promise((resolve) => setTimeout(resolve, 50));
@@ -90,11 +87,31 @@ test("words that come once a client's thread is open (the computer connected aft
 });
 
 test("a front with no notice, or none to say, tells a client nothing", async (t) => {
-  for (const notice of [undefined, once(undefined).notice]) {
+  for (const notice of [undefined, onceNotice().notice]) {
     const opened = await front(t, notice);
     const tui = await client(t, opened);
     await tui.ask("thread/resume");
     opened.tell();
     assert.deepEqual(tui.warnings(), []);
   }
+});
+
+// The claim's notice (cli-run-spec.ts computerLine) outlives each front: a pass opened again (a session reopened after a
+// fault) opens a new front with the same notice, and a client of it is never told again.
+test("the notice is told once per claim across its fronts: a client of the front a later pass opens is not told again", async (t) => {
+  const line = onceNotice();
+  line.say(KEPT);
+  const first = await front(t, line.notice);
+  line.bind(first);
+  const tui = await client(t, first);
+  await tui.ask("thread/resume");
+  assert.equal(tui.warnings().length, 1);
+  await first.close();
+  line.bind(undefined);
+  const again = await front(t, line.notice);
+  line.bind(again);
+  line.say(KEPT);
+  const back = await client(t, again);
+  await back.ask("thread/resume");
+  assert.deepEqual(back.warnings(), [], "told once in the claim");
 });

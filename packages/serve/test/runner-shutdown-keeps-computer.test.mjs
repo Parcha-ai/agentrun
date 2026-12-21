@@ -24,6 +24,7 @@ const { claimComputer } = await import("../dist/workspace/index.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { keptKeyOf, readKept } = await import("../dist/workspace/computer-kept.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -91,7 +92,9 @@ function fauxVendor() {
 const creates = (vendor) => vendor.calls.filter(([verb]) => verb === "create").map(([, id]) => id);
 const releases = (vendor) => vendor.calls.filter(([verb]) => verb === "release");
 
-test("a runner's shutdown mid-turn keeps the run's desktop, nothing on it ended, and the next runner's claim takes it back with what runs on it: no create, said to be the same desktop, let go at the run's end", { timeout: 120_000 }, async (t) => {
+/** run-1, a desktop run on the pi spec, and its runners: runner-a's model request is in flight until its stop cuts it;
+ *  a later runner's answers. `wrapLoop`: each loop as the runner gets it. */
+async function rig(t, { wrapLoop } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-shutdown-keeps-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -105,13 +108,11 @@ test("a runner's shutdown mid-turn keeps the run's desktop, nothing on it ended,
   await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computer: DESKTOP, tools: ["read"] } });
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } } });
   await server.flush?.();
-  // runner-a's request is in flight until its shutdown cuts it; runner-b's resume answers.
-  const requests = [];
-  const answer = scriptedOrigin([{ say: "done" }], requests);
-  let inFlight;
+  const answer = scriptedOrigin([{ say: "done" }], []);
+  const state = { inFlight: false };
   const fetch = (url, init) => {
     if (runners.length > 1) return answer(url, init);
-    inFlight = true;
+    state.inFlight = true;
     return new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")), { once: true }));
   };
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch, price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
@@ -119,16 +120,18 @@ test("a runner's shutdown mid-turn keeps the run's desktop, nothing on it ended,
   const computerDeps = { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open" }), check: { readBackOf } };
   const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
   const runner = (name) => {
-    const one = startRunner({
-      store, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, drainMs: 0,
-      createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
-    });
+    const inner = createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) });
+    const one = startRunner({ store, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, drainMs: 0, createLoop: (made) => (wrapLoop ? wrapLoop(inner(made)) : inner(made)) });
     runners.push(one);
     return one;
   };
+  return { server, vendor, state, runner, runners };
+}
 
+test("a runner's shutdown mid-turn keeps the run's desktop, nothing on it ended, and the next runner's claim takes it back with what runs on it: no create, said to be the same desktop, let go at the run's end", { timeout: 120_000 }, async (t) => {
+  const { server, vendor, state, runner } = await rig(t);
   const a = runner("runner-a");
-  await until(() => inFlight && creates(vendor).length === 1, "runner-a's turn in flight on its desktop");
+  await until(() => state.inFlight && creates(vendor).length === 1, "runner-a's turn in flight on its desktop");
   // What the run started on the desktop before the shutdown (a dev server), as the vendor's machine holds it.
   vendor.computers.get("d1").running.push("dev-server");
   await a.close();
@@ -150,4 +153,31 @@ test("a runner's shutdown mid-turn keeps the run's desktop, nothing on it ended,
   const said = (await runTimeline(server, RUN, ctx)).map((entry) => entry.summary ?? "");
   assert.equal(said.filter((summary) => summary.endsWith(SAME)).length, 1, `the resume said it is the same one: ${JSON.stringify(said)}`);
   assert.equal(await server.settings.get(keptKeyOf(RUN)), undefined, "the keep taken");
+});
+
+// A person's stop is the run's end: a shutdown that comes after it, to the same loop, keeps nothing (the release window's
+// cause reads the loop's first stop, never its later one).
+test("a person's stop, then a shutdown stop of the same loop: nothing kept, the desktop deleted as at the run's end", { timeout: 120_000 }, async (t) => {
+  const stops = [];
+  const { server, vendor, state, runner } = await rig(t, { wrapLoop: (loop) => {
+    const stop = loop.stop.bind(loop);
+    loop.stop = (reason) => {
+      stops.push(reason.kind);
+      const stopped = stop(reason);
+      if (reason.kind === "command") {
+        stops.push("shutdown");
+        void stop({ kind: "shutdown" });
+      }
+      return stopped;
+    };
+    return loop;
+  } });
+  runner("runner-a");
+  await until(() => state.inFlight && creates(vendor).length === 1, "runner-a's turn in flight");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(() => stops.includes("shutdown"), "both stops reached the loop");
+  await until(async () => (await server.runs.get(RUN)).runner === null, "the claim let go", 20_000);
+  await until(() => releases(vendor).length > 0, "the desktop let go", 10_000);
+  assert.equal(await server.settings.get(keptKeyOf(RUN)), undefined, "no keep");
+  assert.deepEqual(releases(vendor).map(([, id, how]) => [id, how]), [["d1", "delete"]], "deleted, never kept");
 });

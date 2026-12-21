@@ -1685,6 +1685,35 @@ test("a box kept at a shutdown is driven by the newest claim alone: the shutting
   assert.deepEqual(deletes(one.account).filter((id) => id === "c1"), ["c1"], "the newest claim's end does");
 });
 
+// The race's other order: the newest claim has taken the kept box back (its row gone) before a claim the run moved past
+// starts. That claim finds no row, and its release of the older claims' computers would read the box (still labelled with
+// the keeping claim's epoch, below its own) as one: each such release asks the store first (fencedReleases), so it is
+// refused (Fenced) and lets nothing go, at a shutdown's keep and a park's alike.
+for (const cause of ["shutdown", "approval"]) {
+  test(`a claim the run moved past, started after the newest claim took the ${cause} keep's box back, neither attaches nor deletes it, nor makes one: only the newest claim's end lets the box go`, async () => {
+    const one = await syncedServer();
+    const first = await one.claim(3, {}, { holder: RUNNER_A });
+    assert.equal(await first.park(cause), true);
+    one.clock.now = T0 + 5_000;
+    const newest = await one.claim(6, { hadComputer: async () => true }, { holder: RUNNER_B });
+    assert.equal(newest.replaced, undefined, "the newest claim took c1 back");
+    const attached = one.account.calls.filter(([verb, id]) => verb === "attach" && id === "c1").length;
+    // A claim at epoch 5, the store's run already at 6: its take of the run is the stale one, so the run is left as it is.
+    const take = one.store.runs.take;
+    one.store.runs.take = () => {};
+    // Its sandbox's first make (the claim's first call of it) is refused there, before any create.
+    await assert.rejects(one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_A }));
+    one.store.runs.take = take;
+    assert.equal(one.account.calls.filter(([verb, id]) => verb === "attach" && id === "c1").length, attached, "never attached by the claim the run moved past");
+    assert.deepEqual(deletes(one.account), [], "nothing deleted: c1 is the newest claim's");
+    assert.deepEqual(creates(one.account), ["c1"], "nor anything made");
+    await first.release();
+    assert.deepEqual(deletes(one.account), [], "nor by the keeping claim's late release");
+    await newest.release();
+    assert.deepEqual(deletes(one.account), ["c1"], "only the newest claim's end lets it go");
+  });
+}
+
 test("leak (b): another runner's janitor leaves a kept row pinned to a runner still there, whatever its time; that runner's own janitor ends it, and once it is gone any janitor does", async () => {
   const one = await server(SANDBOX);
   await (await one.claim(3, {}, { holder: RUNNER_A })).park("approval");
