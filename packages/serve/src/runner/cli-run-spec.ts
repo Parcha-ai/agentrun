@@ -945,7 +945,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       deps,
       redact,
       held: () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])],
-      hold,
+      // Held by both redactors, and carried for the run as its 1Password token is: the run's record is kept as the
+      // run wrote it, and a read of it cuts the server's secrets alone, so a token the run prints is cut as the record
+      // is written.
+      hold: (values) => { hold(values); run.redact.carry(claim.runId, values); },
       endedByPerson: () => (run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined)?.kind === "command" : false),
       options: {
         // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as

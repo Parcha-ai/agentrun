@@ -874,13 +874,14 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
   });
 }
 
-// The front's token is a secret of the run's: held in the run's redactor and the runner's own as the front opens
-// (cli-run-spec.ts hold), and in a run's own process in its runner's cut of what that process writes as well
-// (run-child-host.ts codexAttachPut). A run that prints it (a model that learned it, a line of the CLI's own) sends it to
-// no client: every frame is cut by both of the run's redactors. In a run's own process, a line of the CLI's own reaches
-// its runner's log through its runner's cut alone.
+// The front's token is a secret of the run's: held in the run's redactor and the runner's own as the front opens, and
+// carried for the run, so its record is cut of it as written (cli-run-spec.ts openRunFront's hold); in a run's own
+// process, carried in its runner's cut of what that process writes as well (run-child-host.ts codexAttachPut). A run
+// that prints it (a model that learned it, a line of the CLI's own) shows it to no one: every frame a client is sent is
+// cut by both of the run's redactors, its timeline and result are read from a record cut as written, and in a run's own
+// process a line of the CLI's own reaches its runner's log through its runner's cut alone.
 for (const [where, child] of [["in the runner", false], ["in a run's own process", true]]) {
-  test(`${where}: a front's token the run prints reaches its TUI cut${child ? ", and its runner's log cut" : ""}`, { timeout: 240_000 }, async (t) => {
+  test(`${where}: a front's token the run prints is cut from its TUI's frames, its timeline and its result${child ? ", and its runner's log" : ""}`, { timeout: 240_000 }, async (t) => {
     const logged = [];
     const script = join(await scratch(t), "script");
     let front;
@@ -902,12 +903,18 @@ for (const [where, child] of [["in the runner", false], ["in a run's own process
     assert.equal(typeof turn.result?.turn?.id, "string", JSON.stringify(turn));
     await until(() => completed(tui) >= 1, "the TUI hears its turn end", 60_000);
     await tui.close();
-    await follow(api, id, ["completed"], { deadlineMs: 90_000 });
+    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 90_000 });
     assert.ok(!JSON.stringify(tui.got).includes(front), "the TUI was sent the token");
     const streamed = tui.got.filter((m) => m.method === "item/agentMessage/delta").map((m) => m.params.delta).join("");
     assert.equal(streamed, "streamed: the front's token is [redacted]", "the model's streamed words, the token cut");
     const ended = tui.got.find((m) => m.method === "item/completed" && m.params.item.type === "agentMessage")?.params.item.text;
     assert.equal(ended, "echo: noise the front's token is [redacted]", "the run's words as the CLI ended its item, the token cut");
+    // The run's record: its answer (the model's words) on its timeline and in its result.
+    assert.ok(!JSON.stringify(rows).includes(front), "the run's timeline serves the token");
+    assert.equal(rows.findLast((row) => row.kind === "final_answer")?.text, "streamed: the front's token is [redacted]", "the run's answer on its timeline, the token cut");
+    const read = (await api("GET", `/runs/${id}`)).body;
+    assert.ok(!JSON.stringify(read).includes(front), "the run's read serves the token");
+    assert.equal(read.result?.final_answer, "streamed: the front's token is [redacted]", "the run's result, the token cut");
     if (!child) return;
     const log = logged.join("\n");
     assert.ok(!log.includes(front), "the runner's log carries the token");
