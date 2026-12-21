@@ -226,3 +226,33 @@ test("a request its client asks again with more input parks for the cap that sen
   assert.ok(!("refuse" in sent), `under a $1.25 ceiling the larger ask is never sent whole: sent cut, never parked at $1.20: ${JSON.stringify(sent)}`);
   assert.ok(sent.outputTokensMax < asked.outputTokensAsked && sent.capCut, JSON.stringify(sent));
 });
+
+for (const keyLeft of [0.1, 0.05]) test(`a keep-back judged at the key's least cap, where it fits, parks once (key left $${keyLeft})`, async () => {
+  // $1 cap, $0.60 spent, a $0.60 keep-back; the key (grown by what each raise adds) has $${keyLeft} left. The key needs a
+  // $1.50 cap (or more) for the whole ask, and there the keep-back fits beside the least output, so the rule keeps it
+  // free: the least cap holds the whole ask and the keep-back, $1.80, never $1.50 and then $1.80.
+  const options = (cap) => ({ capUsd: () => cap, modelOf: () => NEON, modelKeyUsd: () => 0.6 + keyLeft + (cap - 1), keyGrows: () => true, keepBackUsd: () => 0.6 });
+  const park = await parksOnce(options, 1, { ...asked, spentUsd: 0.6 });
+  assert.equal(park.pending.least_cap_usd, 1.8);
+});
+
+test("a request under its least output parks once, for the cap that sends its whole ask, never first for its least", async () => {
+  // $1 cap, $0.95 spent: $0.05 is less than the least output ($0.083). Refused for the least alone ($1.04), it would be
+  // cut there and parked again for its whole ask ($1.55).
+  const park = await parksOnce((cap) => ({ capUsd: () => cap, modelOf: () => NEON, keyGrows: () => true }), 1, { ...asked, spentUsd: 0.95 });
+  assert.equal(park.pending.least_cap_usd, 1.55);
+});
+
+test("a request under its least output on the model key parks once, for the cap that gives the key the whole ask", async () => {
+  // $3 cap, $1 spent, the key (grown by what each raise adds) $1.05: $0.05 left, less than the least output.
+  const options = (cap) => ({ capUsd: () => cap, modelOf: () => NEON, modelKeyUsd: () => 1.05 + (cap - 3), keyGrows: () => true });
+  const park = await parksOnce(options, 3, { ...asked, spentUsd: 1 });
+  assert.equal(park.pending.least_cap_usd, 3.55);
+});
+
+test("a request under its least output whose whole ask is past the ceiling is refused for its least, as before", async () => {
+  // $1 cap, $0.95 spent, a $1.20 ceiling: the whole ask needs $1.55, so the refusal names the least's $1.04.
+  const room = await beforeRequestOf({ capUsd: () => 1, modelOf: () => NEON, keyGrows: (least) => least === undefined || least <= 1.2 })({ ...asked, spentUsd: 0.95 });
+  assert.equal(room.forGood, false, JSON.stringify(room));
+  assert.equal(room.figures.leastCapUsd, 1.04);
+});
