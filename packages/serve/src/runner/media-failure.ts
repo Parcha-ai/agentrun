@@ -17,7 +17,7 @@ export type MediaFailure =
   // on a server that holds it to its listed models (model_not_listed), and input fields the model's schema does not take,
   // or a required one left out (input_fields). The id is the only caller text either carries, and it is served only when
   // it reads as a model id (falModelIdIssue), checked again on read.
-  | { kind: "model_not_listed" | "input_fields"; model: string }
+  | { kind: "model_not_listed" | "input_fields"; model?: string }
   // This server's or its model gateway's own refusal of a submit (its prices, its key, its route, the gateway's checks):
   // never the caller's program, so its class is `platform`. Its error stays the run_failed it was, in the host's words.
   | { kind: "gateway_refused" }

@@ -31,10 +31,12 @@ export function refusalOf(answer: Extract<FalAnswer, { refused: string }>, model
   const input = inputRefusalOf(answer);
   if (input) {
     // The id is named only where it reads as one: a malformed id is the caller's text, not a model's name.
-    const id = falModelIdIssue(model) === undefined && !(key && model.includes(key)) ? model : undefined;
+    const valid = falModelIdIssue(model) === undefined;
+    // A valid id that holds the run's key keeps its kind, and its guidance, but is not named.
+    const id = valid && !(key && model.includes(key)) ? model : undefined;
     const said = `input=${input.kind}${input.status !== undefined ? ` status=${input.status}` : ""}${id ? ` model=${id}` : ""}`;
     if (refusedForEmptyPrompt(answer)) return new MediaProblem({ kind: "prompt_empty" }, undefined, said);
-    if (id && (input.kind === "model_not_listed" || input.kind === "input_fields")) return new MediaProblem({ kind: input.kind, model: id }, undefined, said);
+    if (valid && (input.kind === "model_not_listed" || input.kind === "input_fields")) return new MediaProblem({ kind: input.kind, ...(id ? { model: id } : {}) }, undefined, said);
     return new MediaProblem({ kind: "submission" }, undefined, said);
   }
   if (refusedAsUnserved(answer)) return new MediaProblem({ kind: "model_unserved" });
@@ -45,12 +47,16 @@ export function refusalOf(answer: Extract<FalAnswer, { refused: string }>, model
  *  run with allowances, its provider's allowance and the pool (roomLeftUsd) where that is less. `by: "allowance"` where it
  *  is less: the rest of the run's budget is held in another provider's allowance, so the split refused the step, not the
  *  run's own budget. */
-export function budgetRoom(capUsd: number, figures: { spentUsd: number; heldUsd?: number; allowance?: Parameters<typeof roomLeftUsd>[0] }): { available: number; by?: "allowance" } {
+export function budgetRoom(capUsd: number, figures: { spentUsd: number; heldUsd?: number; allowance?: Parameters<typeof roomLeftUsd>[0]; step?: { holdUsd: number } }): { available: number; by?: "allowance" } {
   const left = capUsd - figures.spentUsd - (figures.heldUsd ?? 0);
   const room = figures.allowance ? roomLeftUsd(figures.allowance) : Infinity;
-  // Compared in whole micro-dollars, the ledger's unit: a float sum one ulp under what the run has left is no split.
-  const less = Math.round(room * 1e6) < Math.round(left * 1e6);
-  return { available: Math.max(0, Math.min(left, room)), ...(less ? { by: "allowance" as const } : {}) };
+  // Compared in whole micro-dollars, the ledger's unit: a float sum one ulp under what the run has left is no split. The
+  // split refused the step only where the run's own budget would have held it: a hold past what the run has left is the
+  // run's own limit, whatever the split, and its words say to raise the cap.
+  const micros = (usd: number) => Math.round(usd * 1e6);
+  const hold = figures.step?.holdUsd;
+  const split = micros(room) < micros(left) && (hold === undefined || micros(hold) <= micros(left));
+  return { available: Math.max(0, Math.min(left, room)), ...(split ? { by: "allowance" as const } : {}) };
 }
 
 /** A local admission refusal, before any submit. Only this typed outcome

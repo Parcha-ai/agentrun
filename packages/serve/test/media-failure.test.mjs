@@ -133,7 +133,9 @@ test("the run's model key never reaches a refusal's log words or its end", async
   const KEY = "sk-run-key-1";
   const notListed = await job({ model: `demo/${KEY}`, input: { prompt: "private" } });
   const end = refusalOf(notListed, `demo/${KEY}`, KEY);
-  assert.deepEqual(end.reason, { kind: "submission" });
+  // Its kind, and the guidance its sentence gives, are kept; only the id is not named.
+  assert.deepEqual(end.reason, { kind: "model_not_listed" });
+  assert.match(mediaRunError(end.reason).message, /^This fal model is not one of this agent's fal models/);
   assert.equal(end.refusedAs, "input=model_not_listed");
   assert.doesNotMatch(mediaFailureLine("run-6", "refused", end), new RegExp(KEY));
   const ours = refusalOf({ ok: false, model: "demo/edit", refused: `refused: the gateway named ${KEY} in its answer` }, "demo/edit", KEY);
@@ -167,6 +169,11 @@ test("a budget refusal tells the run's own budget spent from its split across al
   // One provider's allowance and the pool summing a float ulp under what the run has left ($0.2 + $0.7 is
   // 0.8999999999999999 against $0.9): no other allowance holds budget, so it is the run's own budget, never a split.
   assert.deepEqual(budgetRoom(1, { spentUsd: 0.1, allowance: { provider: "fal", allowanceLeftUsd: 0.2, poolLeftUsd: 0.7 } }), { available: 0.8999999999999999 });
+  // A hold past what the run has left is its own limit, even where the split is short too: $4 left of a $30 cap, a $5
+  // hold, no fal allowance or pool left. A $3 hold that fits the $4 is the split's.
+  const short = { spentUsd: 26, allowance: { provider: "fal", allowanceLeftUsd: 0, poolLeftUsd: 0 } };
+  assert.deepEqual(budgetRoom(30, { ...short, step: { holdUsd: 5 } }), { available: 0 });
+  assert.deepEqual(budgetRoom(30, { ...short, step: { holdUsd: 3 } }), { available: 0, by: "allowance" });
   // Room left in the allowance: whichever is less, and the split only where it bounds.
   assert.deepEqual(budgetRoom(30, { spentUsd: 10, allowance: { provider: "fal", allowanceLeftUsd: 5, poolLeftUsd: 1 } }), { available: 6, by: "allowance" });
 
