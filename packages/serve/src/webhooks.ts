@@ -34,6 +34,7 @@ import { restartToAllow, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js
 import { isObject, unknownFields } from "./validate.js";
 import { BODY_FIELDS } from "./body-fields.js";
 import type { ChannelOutcome } from "./store/store.js";
+import { isPersonShellRow } from "./timeline/origin.js";
 
 /** A run's two notices, which the server's run-change follower tells. */
 export const RUN_EVENTS = ["run.needs_input", "run.ended"] as const;
@@ -202,12 +203,13 @@ export { signatureOf } from "./standard-webhooks.js";
  *  row for an ask: a run read between the person's answer and its runner's take of it shows the answer last, and a
  *  marker from that row would tell the same ask twice, under two ids. Undefined when there is none. */
 export function waitMarkerOf(
-  rows: readonly { id: string; kind: string; agent_label?: string | null }[],
+  rows: readonly { id: string; kind: string; agent_label?: string | null; source?: string }[],
   pending: { kind?: unknown; id?: unknown; at?: unknown; asked_at?: unknown; cap_usd?: unknown } | null | undefined,
   waiting: boolean,
   learningLabel: string,
 ): string | undefined {
-  const last = () => rows.findLast((r) => r.kind !== "usage" && r.kind !== "phase" && r.agent_label !== learningLabel)?.id;
+  // A person's own command's rows (isPersonShellRow) are no step of the run's: a stop's mark never moves for them.
+  const last = () => rows.findLast((r) => r.kind !== "usage" && r.kind !== "phase" && r.agent_label !== learningLabel && !isPersonShellRow(r))?.id;
   if (!waiting) return last();
   const kind = pending?.kind;
   if (kind === "approval" && typeof pending?.id === "string") return `approval:${pending.id}`;

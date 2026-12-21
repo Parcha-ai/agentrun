@@ -7,7 +7,7 @@
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
 import { overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
@@ -442,7 +442,9 @@ export type ComputerAsk = { readonly computer?: "desktop" | "phone"; readonly in
 
 /** Read only on a run's `rows`, which hold no QUIET row (take). */
 const shows = (r: TimelineEvent) => r.kind !== "usage" && r.kind !== "phase";
-export const meaningful = (rows: readonly TimelineEvent[]) => rows.findLast((r) => shows(r) && r.agent_label !== LEARNING_LABEL);
+/** The run's newest row that says where it stands: a person's own command (isPersonShellRow) never does, so one run while
+ *  the run waits on its question leaves it waiting. */
+export const meaningful = (rows: readonly TimelineEvent[]) => rows.findLast((r) => shows(r) && r.agent_label !== LEARNING_LABEL && !isPersonShellRow(r));
 
 // A run's messages are its message rows (isMessageRow): a person's, and those the server wrote, the message its turn took.
 export const usersOf = (rows: readonly TimelineEvent[]) => rows.filter(isMessageRow).length;

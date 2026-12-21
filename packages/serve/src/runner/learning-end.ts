@@ -26,7 +26,7 @@
 import type { RunLedger } from "./adapter-loop.js";
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type EntryLike, isMessageRow, rootAnswerRow, type TimelineEvent } from "../timeline/index.js";
+import { type EntryLike, isMessageRow, isPersonShellRow, rootAnswerRow, type TimelineEvent } from "../timeline/index.js";
 import { shownMessage } from "../timeline/timeline.js";
 import type { McpPin } from "../mcp-gateway.js";
 import type { AgentLearning } from "../learn/rows.js";
@@ -653,7 +653,8 @@ export function modelsOwn(rows: readonly TimelineEvent[]): (row: TimelineEvent) 
  *  answering; no tool result failed or was refused; no error, approval or wait; and one message, its first, came in.
  *  Read on the job's turns (withoutFeedbackRounds): a grade's feedback round is no message of the job's. */
 export function onlyLearnedWorkflows(rows: readonly TimelineEvent[]): boolean {
-  const own = withoutFeedbackRounds(rows).filter((row) => row.agent_label !== LEARNING_LABEL);
+  // A person's own command (isPersonShellRow) is neither a call of the job's nor anything it gave.
+  const own = withoutFeedbackRounds(rows).filter((row) => row.agent_label !== LEARNING_LABEL && !isPersonShellRow(row));
   if (own.some((row) => row.kind === "error" || row.kind === "tool_approval_requested" || row.kind === "waiting")) return false;
   if (own.filter(isMessageRow).length !== 1) return false;
   const models = modelsOwn(own);
@@ -909,7 +910,8 @@ export async function traceOf(store: Store, runId: string, refuse: readonly stri
  *  shape. A person's message is read as ownerWords reads it (`taken`, messagesOf over the run's commands): its `said`
  *  when sent with one, else its whole text; one sent with `learn: false` is left out. */
 export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly string[], taken: readonly TakenMessage[] = []): CompileTrace {
-  const rows = withoutFeedbackRounds(timeline).filter((row) => row.agent_label !== LEARNING_LABEL);
+  // A person's own command (isPersonShellRow) is no call the job made: never the compile turn's to learn from.
+  const rows = withoutFeedbackRounds(timeline).filter((row) => row.agent_label !== LEARNING_LABEL && !isPersonShellRow(row));
   const shown = { text: (text: string) => redactSecrets(text, refuse, Number.POSITIVE_INFINITY).replace(/\s+/g, " ").trim() };
   const cut = (text: string | null | undefined) => excerptShown(String(text ?? ""), shown, TRACE_TEXT);
   // A subagent's rows (parent_tool_use_id, its spawning call) are its own: its task prompt is the model's, never the
