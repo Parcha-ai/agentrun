@@ -38,11 +38,21 @@ export function refusalOf(answer: Extract<FalAnswer, { refused: string }>, model
   return new MediaProblem({ kind: "gateway_refused" }, undefined, answer.refused);
 }
 
+/** What a refused step had available under cap `capUsd` (its spent and held `figures`): what the run has left, or, on a
+ *  run with allowances, its provider's allowance and the pool (roomLeftUsd) where that is less. `by: "allowance"` where it
+ *  is less: the rest of the run's budget is held in another provider's allowance, so the split refused the step, not the
+ *  run's own budget. */
+export function budgetRoom(capUsd: number, figures: { spentUsd: number; heldUsd?: number; allowance?: Parameters<typeof roomLeftUsd>[0] }): { available: number; by?: "allowance" } {
+  const left = capUsd - figures.spentUsd - (figures.heldUsd ?? 0);
+  const room = figures.allowance ? roomLeftUsd(figures.allowance) : Infinity;
+  return { available: Math.max(0, Math.min(left, room)), ...(room < left ? { by: "allowance" as const } : {}) };
+}
+
 /** A local admission refusal, before any submit. Only this typed outcome
  * allows a protected run to park and try the intent after a raise. */
 export class MediaBudget extends MediaProblem {
-  constructor(readonly step: string, readonly refusal: LedgerRefusal, hold: number, available: number) {
-    super({ kind: "budget", hold, available });
+  constructor(readonly step: string, readonly refusal: LedgerRefusal, hold: number, available: number, by?: "allowance") {
+    super({ kind: "budget", hold, available, ...(by ? { by } : {}) });
   }
 }
 
@@ -248,9 +258,8 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
         const refusal = roomOf(error);
         const figures = refusal?.figures;
         if (figures?.step && job.capUsd !== undefined) {
-          const left = job.capUsd - figures.spentUsd - (figures.heldUsd ?? 0);
-          const available = Math.max(0, figures.allowance ? Math.min(left, roomLeftUsd(figures.allowance)) : left);
-          budget = new MediaBudget(step, refusal!, figures.step.holdUsd, available);
+          const { available, by } = budgetRoom(job.capUsd, figures);
+          budget = new MediaBudget(step, refusal!, figures.step.holdUsd, available, by);
         }
         throw error;
       }

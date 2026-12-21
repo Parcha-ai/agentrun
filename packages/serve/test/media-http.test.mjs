@@ -93,7 +93,9 @@ for (const max of [0.5, 1]) {
     assert.equal(run.cost.usd, 0);
     assert.equal(run.error.code, "media_failed");
     assert.equal(run.error.limit, undefined);
-    assert.equal(run.error.message, `Media submission refused. This step needs a $1.20 hold and has $${max.toFixed(2)} available. No job was submitted for this step.`);
+    // The run's own budget refused it: the caller's limit, which says how to make room.
+    assert.equal(run.error.message, `Media submission refused. This step needs a $1.20 hold and has $${max.toFixed(2)} available. No job was submitted for this step. Raise the run's cost cap (max_cost_usd) to make room for it, and run it again. Media calls the program made before this one keep their charges, and running the program again makes them again.`);
+    assert.deepEqual(run.error.details, { reason: "limit" });
   });
 }
 
@@ -113,6 +115,8 @@ for (const [path, status] of [["private/result.png", "failed"], ["media/clips/re
     if (status === "completed") assert.equal(run.result.output.path, path);
     else {
       assert.equal(run.error.code, "output_invalid");
+      // A path the program gave is its own: the class says so, so a host does not page on it.
+      assert.deepEqual(run.error.details, { reason: "refused" });
       assert.match(run.error.message, /bare filename or a path such as media\//);
       assert.doesNotMatch(run.error.message, /private|example\.png|fal\.media/);
     }
@@ -225,7 +229,7 @@ const REFUSALS = [
   {
     // Its catalog has no row for it, so it is sent all the same, and the gateway's answer (404 fal_not_served) names it:
     // no job, no charge.
-    name: "an unknown fal model", kind: "fal does not serve this model", usd: 0, private: "nope-private", ends: true,
+    name: "an unknown fal model", kind: "fal does not serve this model", usd: 0, private: "nope-private", ends: true, cause: "platform",
     code: 'return await media.run({model:"demo/nope-private",input:{prompt:"private"}})',
     fal: (pathname) => pathname === "/fal-models" ? Response.json({ models: [], loading: false })
       : pathname === "/fal-submit/demo/nope-private"
@@ -259,8 +263,8 @@ const REFUSALS = [
   },
 ];
 
-for (const { name, kind, usd, private: secret, code, fal, ends } of REFUSALS) {
-  test(`${name} fails as the caller's own, in the host's words, at the cost it had`, async (t) => {
+for (const { name, kind, usd, private: secret, code, fal, ends, cause = "refused" } of REFUSALS) {
+  test(`${name} fails in the host's words, of its class (${cause}), at the cost it had`, async (t) => {
     const original = globalThis.fetch;
     const asked = [];
     t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
@@ -286,12 +290,13 @@ for (const { name, kind, usd, private: secret, code, fal, ends } of REFUSALS) {
     assert.deepEqual(jobsOf(rows), jobs[name] ?? []);
     assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
     assert.ok(run.error.message.includes(kind), run.error.message);
-    // Its class is served beside its code, so a host tells the caller's own refusal from this server's failure.
-    assert.deepEqual(run.error.details, { reason: "refused" });
+    // Its class is served beside its code, so a host tells the caller's own refusal from this server's failure. fal's
+    // answer that it does not serve a model our catalog had no row for is ours: either catalog may be the stale one.
+    assert.deepEqual(run.error.details, { reason: cause });
     assert.equal(run.error.message.includes("does not continue past a refused one"), !!ends, run.error.message);
     assert.equal(run.result, null);
     assert.doesNotMatch(JSON.stringify(run.error), new RegExp(`${secret}|on our side|data:|clips/|request-1|field required`));
-    assert.equal(end?.cause, "refused", JSON.stringify(end));
+    assert.equal(end?.cause, cause, JSON.stringify(end));
     assert.ok(end?.mediaFailure?.kind, JSON.stringify(end));
     assert.equal(run.cost.usd, usd, `${name}: ${JSON.stringify(run.cost)} after ${asked.join(", ")}`);
   });

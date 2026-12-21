@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MediaProblem, mediaFailureCause, mediaRunError, GATEWAY_REFUSED_WORDS } from "../dist/runner/media-failure.js";
 import { mediaFailureLine } from "../dist/runner/media-loop.js";
-import { refusalOf } from "../dist/runner/media-job.js";
+import { budgetRoom, refusalOf } from "../dist/runner/media-job.js";
 import { falJob, inputRefusalOf } from "../dist/fal-gateway.js";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { bookedIn } from "../dist/paid-calls.js";
@@ -34,27 +34,42 @@ test("the runner's log line names which refusal a refused submit was, and never 
 // Each kind's class, which a host reads as details.reason to tell the caller's own refusal from this server's failure.
 test("a media failure's class is the caller's for its program or input, and ours for the catalog, an output or a refused submit", () => {
   const refused = [
-    { kind: "program" }, { kind: "arguments" }, { kind: "model_unknown" }, { kind: "model_input" }, { kind: "prompt_empty" },
-    { kind: "model_unserved" }, { kind: "catalog_query" }, { kind: "submission" }, { kind: "submission", gate: "input_media_unreadable" },
-    { kind: "submission", gate: "moderation_blocked" }, { kind: "model_not_listed", model: "demo/x" }, { kind: "input_fields", model: "demo/x" },
+    { kind: "program" }, { kind: "sequential" }, { kind: "inline_data" }, { kind: "arguments" }, { kind: "disk_path" },
+    { kind: "model_unknown" }, { kind: "model_input" }, { kind: "prompt_empty" }, { kind: "catalog_query" },
+    { kind: "submission" }, { kind: "submission", gate: "input_media_unreadable" }, { kind: "submission", gate: "moderation_blocked" },
+    { kind: "model_not_listed", model: "demo/x" }, { kind: "input_fields", model: "demo/x" },
+    { kind: "save_path" }, { kind: "save_extension" }, { kind: "save_exists" },
   ];
   for (const reason of refused) assert.equal(mediaFailureCause(reason), "refused", JSON.stringify(reason));
   const platform = [
     { kind: "output_unsaved" }, { kind: "catalog_unavailable" }, { kind: "catalog_loading" }, { kind: "catalog_refused" },
     { kind: "model_schema" }, { kind: "gateway_refused" }, { kind: "submission", gate: "moderation_unavailable" },
+    // fal does not serve a model our catalog had no row for: our catalog or the gateway's may be the stale one.
+    { kind: "model_unserved" },
+    // A kind added later is ours until it is named the caller's: it fails closed, and pages.
+    { kind: "some_kind_added_later" },
   ];
   for (const reason of platform) assert.equal(mediaFailureCause(reason), "platform", JSON.stringify(reason));
   assert.equal(mediaFailureCause({ kind: "budget", hold: 1, available: 0 }), "limit");
+  // A step its provider's allowance and the pool could not cover while another provider's allowance held budget: the
+  // split refused it, which is ours to look at, so it pages.
+  assert.equal(mediaFailureCause({ kind: "budget", hold: 1, available: 0, by: "allowance" }), "platform");
   assert.equal(mediaFailureCause({ kind: "jail" }), "setup");
 });
 
 test("a media_failed error serves its class as details.reason, and a moderation block serves none", () => {
-  assert.deepEqual(mediaRunError({ kind: "model_unserved" }).details, { reason: "refused" });
+  assert.deepEqual(mediaRunError({ kind: "model_unknown" }).details, { reason: "refused" });
+  assert.deepEqual(mediaRunError({ kind: "model_unserved" }).details, { reason: "platform" });
+  assert.deepEqual(mediaRunError({ kind: "sequential" }).details, { reason: "refused" });
   assert.deepEqual(mediaRunError({ kind: "catalog_unavailable" }).details, { reason: "platform" });
   assert.deepEqual(mediaRunError({ kind: "budget", hold: 1.2, available: 0.5 }).details, { reason: "limit" });
   assert.equal(mediaRunError({ kind: "submission", gate: "moderation_blocked" }).details, undefined);
-  // A code other than media_failed keeps its own shape.
-  assert.deepEqual(mediaRunError({ kind: "save_exists" }), { code: "output_invalid", retryable: false, message: "Media path is already in use. Save to a new filename." });
+  // A media output's path or name the program gave is its own: output_invalid, with its class.
+  assert.deepEqual(mediaRunError({ kind: "save_exists" }), { code: "output_invalid", retryable: false, message: "Media path is already in use. Save to a new filename.", details: { reason: "refused" } });
+  assert.deepEqual(mediaRunError({ kind: "save_path" }).details, { reason: "refused" });
+  // A runner without the script jail keeps its own code and shape.
+  assert.equal(mediaRunError({ kind: "jail" }).code, "runner_refused");
+  assert.equal(mediaRunError({ kind: "jail" }).details, undefined);
   // This server's or its gateway's refusal keeps the run_failed it was: no media error of its own.
   assert.equal(mediaRunError({ kind: "gateway_refused" }), undefined);
   assert.equal(new MediaProblem({ kind: "gateway_refused" }).message, GATEWAY_REFUSED_WORDS);
@@ -123,4 +138,26 @@ test("a durable submit the gateway refused for its own reasons is ours: its stat
   // An error type that is not a plain name is left out: only the status is said.
   const odd = await job({ model: "demo/edit", input: { prompt: "private" } }, { step: STEP, submit: () => answer(429, { error: { type: "Slow Down <private>" } }) });
   assert.equal(odd.refused, "The gateway refused the media submission (429). No job was made.");
+});
+
+// A budget refusal says whose budget refused the step: the run's own (the caller's limit, worded to raise the cap), or
+// its split (the step's provider allowance and the pool spent while another provider's allowance held budget), which
+// pages.
+test("a budget refusal tells the run's own budget spent from its split across allowances", () => {
+  // No allowances: what the run has left.
+  assert.deepEqual(budgetRoom(1, { spentUsd: 0.6, heldUsd: 0.4 }), { available: 0 });
+  // The fal allowance and the pool spent, and the run spent too: its own budget.
+  assert.deepEqual(budgetRoom(30, { spentUsd: 30, allowance: { provider: "fal", allowanceLeftUsd: 0, poolLeftUsd: 0 } }), { available: 0 });
+  // The fal allowance and the pool spent while $4 sits in another provider's allowance: the split.
+  assert.deepEqual(budgetRoom(30, { spentUsd: 26, allowance: { provider: "fal", allowanceLeftUsd: 0, poolLeftUsd: 0 } }), { available: 0, by: "allowance" });
+  // Room left in the allowance: whichever is less, and the split only where it bounds.
+  assert.deepEqual(budgetRoom(30, { spentUsd: 10, allowance: { provider: "fal", allowanceLeftUsd: 5, poolLeftUsd: 1 } }), { available: 6, by: "allowance" });
+
+  const own = mediaRunError({ kind: "budget", hold: 0.01, available: 0 });
+  assert.deepEqual(own.details, { reason: "limit" });
+  assert.match(own.message, /Raise the run's cost cap \(max_cost_usd\) to make room for it, and run it again\./);
+  const split = mediaRunError({ kind: "budget", hold: 0.01, available: 0, by: "allowance" });
+  assert.deepEqual(split.details, { reason: "platform" });
+  assert.match(split.message, /another provider's allowance on this run still holds budget/);
+  assert.doesNotMatch(split.message, /Raise the run's cost cap/);
 });

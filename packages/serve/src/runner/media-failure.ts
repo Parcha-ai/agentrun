@@ -6,7 +6,9 @@ import { falModelIdIssue } from "../fal-gateway-models.js";
 export const MEDIA_FAILED = "media_failed";
 export type MediaFailure =
   | { kind: "jail" | "save_path" | "save_extension" | "save_exists" }
-  | { kind: "budget"; hold: number; available: number }
+  // The cap's room for a step: the run's own budget spent (`by` absent), or the step's provider allowance and the run's
+  // pool spent while another provider's allowance still holds budget (`by: "allowance"`), how the run's budget was split.
+  | { kind: "budget"; hold: number; available: number; by?: "allowance" }
   // The caller's own program or input, each named by its kind alone: no script text, file reference, inline data or fal
   // answer crosses into the sentence.
   | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "prompt_empty" }
@@ -55,41 +57,49 @@ const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "U
 /** The runner's sentence for a submit this server or its gateway refused (gateway_refused), kept as the run's words. */
 export const GATEWAY_REFUSED_WORDS = "Media submission refused. No job was made for that step.";
 
+/** The kinds that are the caller's own program or input, each by name: an error in its own code, a second media call
+ *  before the first finished, inline data, invalid arguments, a disk path, a malformed or retired model id or one its
+ *  catalog row says fal does not have (model_unknown), fal's refusal of its input (model_input), an empty prompt, a
+ *  catalog query it made wrong, a model the agent does not list, input fields its schema does not take, and an output
+ *  path or name it gave that is reserved, does not match or is taken. A kind not named here is never the caller's. */
+const CALLER_KINDS: ReadonlySet<MediaFailure["kind"]> = new Set<MediaFailure["kind"]>([
+  "program", "sequential", "inline_data", "arguments", "disk_path", "model_unknown", "model_input", "prompt_empty",
+  "catalog_query", "model_not_listed", "input_fields", "save_path", "save_extension", "save_exists",
+]);
+
 /** The class of a media run's failure (failure-cause.ts), from its kind alone: `setup` for a runner without the script
- *  jail; `limit` for the cap's room; `platform` for this server's, its gateway's or the catalog's own failure (an output
- *  it could not save, a catalog that did not answer, is loading, states no schema or refused the run's access, an input
- *  moderation could not check, a submit it refused); and `refused` for the caller's own program or input. A moderation
- *  block is the caller's input too, but its class is `refused` with no `details.reason` served (mediaRunError), so a host
- *  that pages on its own moderation keeps doing so. */
+ *  jail; `limit` for the cap's room; `refused` for the caller's own program or input (CALLER_KINDS, and a submission its
+ *  input was refused for, a moderation block included); and `platform` for every other kind: this server's, its
+ *  gateway's or the catalog's own failure (an output it could not save, a catalog that did not answer, is loading,
+ *  states no schema or refused the run's access, an input moderation could not check, a submit it refused), the gateway's
+ *  answer that fal does not serve a model our catalog had no row for (model_unserved: our catalog or the gateway's may
+ *  be the stale one), and any kind added later until it is named here. So a new kind fails closed: it pages until it is
+ *  named the caller's. A moderation block is `refused` but serves no `details.reason` (mediaRunError), so a host that
+ *  pages on its own moderation keeps doing so. */
 export function mediaFailureCause(reason: MediaFailure): "setup" | "limit" | "platform" | "refused" {
   switch (reason.kind) {
     case "jail":
       return "setup";
     case "budget":
-      return "limit";
-    case "output_unsaved":
-    case "catalog_unavailable":
-    case "catalog_loading":
-    case "catalog_refused":
-    case "model_schema":
-    case "gateway_refused":
-      return "platform";
+      // The run's own budget spent is the caller's limit; one held in another provider's allowance is how it was split.
+      return reason.by === "allowance" ? "platform" : "limit";
     case "submission":
       return reason.gate === "moderation_unavailable" ? "platform" : "refused";
     default:
-      return "refused";
+      return CALLER_KINDS.has(reason.kind) ? "refused" : "platform";
   }
 }
 
 /** A stored model id as its sentence names it: the id where it reads as one, else none. */
 const modelNamed = (model: unknown): string | undefined => typeof model === "string" && falModelIdIssue(model) === undefined ? model : undefined;
 
-/** A media run's error from its kind: its code and sentence (mediaSentence), and, for a `media_failed`, the class of the
- *  failure as `details.reason` (mediaFailureCause), so a host tells the caller's own refusal from this server's failure
- *  without reading the words. A moderation block names none (mediaFailureCause). */
+/** A media run's error from its kind: its code and sentence (mediaSentence), and, for a `media_failed` or a media
+ *  output's `output_invalid` (a path or name the program gave), the class of the failure as `details.reason`
+ *  (mediaFailureCause), so a host tells the caller's own refusal from this server's failure without reading the words. A
+ *  moderation block names none (mediaFailureCause); a runner without the script jail (`runner_refused`) keeps its own. */
 export function mediaRunError(reason: MediaFailure | undefined) {
   const error = reason && mediaSentence(reason);
-  if (!error || error.code !== MEDIA_FAILED) return error;
+  if (!error || (error.code !== MEDIA_FAILED && error.code !== "output_invalid")) return error;
   if (reason.kind === "submission" && reason.gate === "moderation_blocked") return error;
   return { ...error, details: { reason: mediaFailureCause(reason) } };
 }
@@ -99,10 +109,13 @@ function mediaSentence(reason: MediaFailure): { code: string; retryable: boolean
     case "budget": {
       const { hold, available } = reason;
       if (!Number.isFinite(hold) || hold < 0 || !Number.isFinite(available) || available < 0) return undefined;
+      const needs = `Media submission refused. This step needs a ${dollars.format(hold)} hold and has ${dollars.format(available)} available.`;
       return {
         // An unsent step is a media failure. It must not signal a run-level cap stop.
         code: MEDIA_FAILED, retryable: false,
-        message: `Media submission refused. This step needs a ${dollars.format(hold)} hold and has ${dollars.format(available)} available. No job was submitted for this step.`,
+        message: reason.by === "allowance"
+          ? `${needs} Its provider's allowance and the run's remaining budget are spent, while another provider's allowance on this run still holds budget. No job was submitted for this step.`
+          : `${needs} No job was submitted for this step. Raise the run's cost cap (max_cost_usd) to make room for it, and run it again.${RERUN}`,
       };
     }
     case "jail":
