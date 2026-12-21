@@ -40,9 +40,10 @@ export interface GrokPin {
   readonly releases: Readonly<Partial<Record<AcpPlatform, GrokRelease>>>;
 }
 
-/** Grok Build 2.0.25, downloaded on `readAt` from the release URLs below. The x86_64 binary was run to unpack its runtime
- *  and measured; the aarch64 binary is pinned by its digest alone, its runtime not yet measured, so an install there is
- *  refused. */
+/** Grok Build 2.0.25, downloaded on `readAt` from the release URLs below. Each binary holds its runtime as a zstd tar
+ *  after the strings `unpacked the agent-host runtime<hash>.unpacked`. The x86_64 binary was run to unpack it and
+ *  measured, and the same tree taken out of the binary without running it digests the same. The aarch64 runtime was
+ *  taken out that way, not run: no arm64 host was at hand. Its supervisor and watchdog scripts are the same bytes. */
 export const GROK_PIN: GrokPin = Object.freeze({
   id: "grok",
   version: "2.0.25",
@@ -59,6 +60,8 @@ export const GROK_PIN: GrokPin = Object.freeze({
       url: "https://x.ai/cli/unified/agent-host-2.0.25-linux-aarch64",
       size: 305945920,
       sha256: "c44083e5302bb9eae96ab6d2a8b6509d26e871dec356832dd3e60c4cbf7f4f0e",
+      // Extracted, not run.
+      runtime: Object.freeze({ hash: "aa217650a6d4f10b097bec5c3c4fb4818537b093d972833365a4f70987521fa6", treeSha256: "a69efee778b99c2cb22cb3660c6bc8115e5795b698200caf9dd4ecfce939671c", nodeSha256: "bb05bfc371b58d75b514b5d1566b493009a9e45da1158d41a4ca4a00d5795c9e" }),
     }),
   }),
 });

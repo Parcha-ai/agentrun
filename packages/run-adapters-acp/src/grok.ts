@@ -32,7 +32,7 @@ import { acpPlatform, unpinned, verifyPinnedBinary, verifyPinnedBinaryAsync } fr
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
 
 /** The variables grok.ts and the proxy set: the recipe file never names them. */
-const SET_ELSEWHERE: ReadonlySet<string> = new Set([GROK_PROXY_ENV.url, GROK_PROXY_ENV.key, "GROK_AGENT_HOST_RUNTIME_DIR", "GROK_HOME"]);
+const SET_ELSEWHERE: ReadonlySet<string> = new Set([GROK_PROXY_ENV.url, GROK_PROXY_ENV.key, "GROK_AGENT_HOST_RUNTIME_DIR", "GROK_HOME", "GROK_FOLDER_TRUST"]);
 /** The model table's name in Grok's config: its agent host is started with it (`--model-id`). */
 const MODEL_KEY = "agentrun";
 /** A model name as a gateway gives one, safe inside a TOML string. */
@@ -129,7 +129,10 @@ export function grokRecipe(options: GrokRecipeOptions): AcpRecipe {
   const recipe: AcpRecipe = {
     ...file,
     command: options.command,
-    env: { ...file.env, GROK_AGENT_HOST_RUNTIME_DIR: runtime },
+    // Folder trust on, over any config.toml (only an administrator's requirements.toml outranks the variable): the work
+    // folder is never trusted (not HOME, not a root, no `--trust`, no grant in a HOME emptied at each start), so its
+    // `.grok/` (MCP servers, hooks, agents, plugins) and `AGENTS.md` load nothing.
+    env: { ...file.env, GROK_AGENT_HOST_RUNTIME_DIR: runtime, GROK_FOLDER_TRUST: "1" },
     files: { ...file.files, ".grok/config.toml": grokConfig(options.model, options.contextWindow ?? 200_000) },
     helpers: grokHelpers(join(runtime, release.runtime.hash)),
   };

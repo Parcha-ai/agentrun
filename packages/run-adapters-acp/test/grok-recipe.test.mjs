@@ -25,6 +25,7 @@ test("a run's recipe: Grok's file with the runtime, a model table on the proxy's
   assert.equal(recipe.env.GROK_AGENT, 'agentrun');
   assert.equal(recipe.env.GROK_WORKFLOWS, '0');
   assert.equal(recipe.env.GROK_HOME, undefined, 'its config and sessions are in the private HOME');
+  assert.equal(recipe.env.GROK_FOLDER_TRUST, '1', 'folder trust on: the work folder is never trusted');
   assert.match(recipe.files['.grok/agents/agentrun.md'], /^tools: use_tool, search_tool$/m);
   const config = recipe.files['.grok/config.toml'];
   assert.equal(config, grokConfig('grok-4.7', 200000));
@@ -37,7 +38,10 @@ test("a run's recipe: Grok's file with the runtime, a model table on the proxy's
   assert.ok(recipe.helpers.length <= 32);
   assert.ok(recipe.helpers.every((h) => !JSON.stringify(h).includes('..')));
   for (const model of ['grok"\n[x]', '', 'a b']) assert.throws(() => grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model, release: RELEASE }), /not a model name/);
-  assert.throws(() => grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: GROK_PIN.releases['linux-aarch64'] }), /ACP_BINARY_UNPINNED/);
+  // A release with no runtime pinned is refused; aarch64's runtime is pinned (taken out of its binary, not run).
+  assert.throws(() => grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: { ...GROK_PIN.releases['linux-aarch64'], runtime: undefined } }), /ACP_BINARY_UNPINNED/);
+  const arm = grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: GROK_PIN.releases['linux-aarch64'] });
+  assert.ok(arm.helpers.some((helper) => helper.program === `/x/runtime/${GROK_PIN.releases['linux-aarch64'].runtime.hash}/node/bin/node`));
 });
 
 test("the facts: Grok on Anthropic's Messages API through its proxy, our tools by their name under any start's server", () => {
@@ -79,7 +83,7 @@ test("anything else below Grok trips: a shell under its agent host, its agent ho
   assert.equal(strayIn([...TREE.processes, { pid: 4200, parent: host.pid, exe: '/usr/bin/bash', argv: ['bash', '-ilc', 'touch x'] }])?.pid, 4200);
   assert.equal(strayIn([...TREE.processes, { pid: 4200, parent: TREE.agent, exe: `${RT}/node/bin/node`, argv: [`${RT}/node/bin/node`, '-e', 'require("child_process")'] }])?.pid, 4200);
   assert.equal(strayIn(TREE.processes.map((p) => (p.pid === watchdog.pid ? { ...p, argv: ['/bin/sh', '-c', 'cat; sh'] } : p)))?.pid, watchdog.pid);
-  const elsewhere = helped(TREE.processes, '/srv/run/s2/home');
+  const elsewhere = helped(TREE.processes, '/srv/run/s2/grok-home');
   assert.equal(elsewhere.has(host.pid), false, "an agent host on another start's HOME is not this one's");
 });
 
