@@ -12,6 +12,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { calculateCost } from "@earendil-works/pi-ai";
 import { catalogPrice, catalogPrices, MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
+import { VERTEX_GEMINI_WRITES_FROM } from "../dist/local-models.js";
+
+/** Vertex bills a write on these rows from 2027-01-12 (local-models.ts VERTEX_GEMINI_WRITES): the catalog carries it from then. */
+const WRITES_ON = Date.now() >= VERTEX_GEMINI_WRITES_FROM;
 
 const ON_GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" };
 const GEMINI_4_ARGON = { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 0 };
@@ -21,11 +25,11 @@ const PRICES = {
   "fireworks/qwen4-max": { input: 1.5, output: 4.5, cacheRead: 0.075, cacheWrite: 1.5 },
   "gemini-4-argon": GEMINI_4_ARGON,
   "gemini-4-carbon": GEMINI_4_ARGON,
-  "gemini-4-neon": { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: 0 },
-  "gemini-4-hydrogen": { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 },
+  "gemini-4-neon": { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: WRITES_ON ? 4.125 : 0 },
+  "gemini-4-hydrogen": { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: WRITES_ON ? 2.0625 : 0 },
   // Gemini Helium, Hydrogen's successor, at Hydrogen's prices (https://ai.google.dev/gemini-api/docs/pricing, read
   // 2026-12-18): serve's own catalog row (local-models.ts ADDED_MODELS), as pi-ai 1.8.0 does not list it.
-  "gemini-helium": { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 },
+  "gemini-helium": { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: WRITES_ON ? 2.0625 : 0 },
 };
 
 test("each route, bare or under the gateway's own name, is priced at its provider's bill", async () => {

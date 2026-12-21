@@ -7,11 +7,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
-import { withLocalModels } from "../dist/local-models.js";
+import { VERTEX_GEMINI_WRITES_FROM, withLocalModels } from "../dist/local-models.js";
 import { MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { freePort } from "./fixtures/ports.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
+
+/** Vertex bills a write on these rows from 2027-01-12 (local-models.ts VERTEX_GEMINI_WRITES): the catalog carries it from then. */
+const WRITES_ON = Date.now() >= VERTEX_GEMINI_WRITES_FROM;
 
 const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" };
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY"];
@@ -22,10 +25,10 @@ const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
  *  endpoint's (https://aistudio.google.com/docs/pricing); `vertex` is Vertex's on any other endpoint, 10% over it
  *  (https://cloud.google.com/vertex-ai/generative-ai/pricing, "Non-global"). Argon and Carbon from 2026-12-01. */
 const PRICES = {
-  "gemini-4-neon": { list: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 }, vertex: { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: 0 } },
+  "gemini-4-neon": { list: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 }, vertex: { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: WRITES_ON ? 4.125 : 0 } },
   "gemini-4-argon": { list: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 }, vertex: { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 0 } },
   "gemini-4-carbon": { list: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 }, vertex: { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 0 } },
-  "gemini-4-hydrogen": { list: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 }, vertex: { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 } },
+  "gemini-4-hydrogen": { list: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 }, vertex: { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: WRITES_ON ? 2.0625 : 0 } },
 };
 /** Each id as a run names it: bare (the host's AGENT_MODEL), and under the gateway's prefix (a revision's model). */
 const FORMS = Object.keys(PRICES).flatMap((id) => [{ id, env: { AGENT_MODEL: id }, ref: undefined }, { id, env: {}, ref: `${MODEL_PROVIDER}/${id}` }]);

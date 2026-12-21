@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
-import { isUnreleased, withLocalModels } from "../dist/local-models.js";
+import { isUnreleased, VERTEX_GEMINI_WRITES_FROM, withLocalModels } from "../dist/local-models.js";
 import { pickerCandidates } from "../dist/model-form.js";
 import { MODEL_KEYS, MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -25,7 +25,9 @@ const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
  *  (https://ai.google.dev/gemini-api/docs/pricing, section gemini-helium, read 2026-12-18), which OpenRouter bills too;
  *  `vertex` is Vertex's on any endpoint other than `global`, 10% over it. Gemini 4 Hydrogen's prices exactly. */
 const LIST = { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 };
-const VERTEX = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 };
+/** Vertex bills a write on these rows from 2027-01-12 (local-models.ts VERTEX_GEMINI_WRITES): the catalog carries it from then. */
+const WRITES_ON = Date.now() >= VERTEX_GEMINI_WRITES_FROM;
+const VERTEX = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: WRITES_ON ? 2.0625 : 0 };
 /** The id as a run names it: bare (the host's AGENT_MODEL), and under the gateway's prefix (a revision's model). */
 const FORMS = [{ env: { AGENT_MODEL: ID }, ref: undefined }, { env: {}, ref: `${MODEL_PROVIDER}/${ID}` }];
 
