@@ -183,8 +183,9 @@ export interface Held {
   /** A browser session's viewer handed over, and taken back (browser-live.ts). */
   liveViewerPut(handover: ViewerPublication): Promise<boolean>;
   liveViewerDrop(receipt: ViewerReceipt): Promise<void>;
-  /** The claim's Codex session's front handed over for the attach route (codex-run-front.ts), and taken back: its token
-   *  alone, on the listener its runner made and handed the process. */
+  /** The claim's session's front handed over for the attach route (codex-run-front.ts), and taken back: its token alone,
+   *  on the listener its runner made and handed the process, under the CLI its runner reads from the claim's harness
+   *  (Codex's, or Claude Code's on a claude-agent run). */
   codexAttachPut(token: string): Promise<boolean>;
   codexAttachDrop(): Promise<void>;
   /** A client's turn on the claim's Codex session: the run's next message, as a console's (codex-run-front.ts attachMessage),

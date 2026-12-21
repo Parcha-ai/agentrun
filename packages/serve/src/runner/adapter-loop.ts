@@ -246,7 +246,8 @@ export interface AdapterRunSpec {
     readonly raises?: "never";
   };
   /** How long a person's stop waits for the turn to settle before the run is failed in words (a tool call that ignores
-   *  its abort). Default STOP_SETTLE_MS. */
+   *  its abort); and how long a turn's end waits for a steer still being placed before it goes on (settlePlacing).
+   *  Default STOP_SETTLE_MS. */
   readonly stopSettleMs?: number;
   /** How long a park waits for the calls pi started beside the parked one (siblingsSettled) before it seals. Default
    *  PARK_SIBLINGS_MS. */
@@ -1260,6 +1261,40 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  or no turn for a named idle bound, codex-run-front.ts). True when a message waits to be sent. */
   /** Whether the last hold ended because the harness closed under it (holdForClients). */
   let heldClosed = false;
+  /** The run holds for its clients (holdForClients): no turn is in flight, so a message is the run's next turn (afterTurn),
+   *  never a steer, on a harness that steers too (claude-agent's): the hold ends on it, and it is sent as that turn. */
+  let holding = false;
+  /** Steers being placed: a session's steer resolves before its id is in steeredIn (placeSteer, steerCli). Waited for
+   *  before the hold (settlePlacing), so a steer placed as a turn's end read the cap is in steeredIn by then; one that
+   *  lands later, during the hold, ends it, and the hold's end takes it from steeredIn. */
+  const placing = new Set<Promise<unknown>>();
+  const placed = <T>(placement: Promise<T>): Promise<T> => {
+    placing.add(placement);
+    void placement.finally(() => placing.delete(placement)).catch(() => undefined);
+    return placement;
+  };
+  const settlePlacing = async (): Promise<void> => {
+    // A stop or a lost claim (its signal's abort) ends the wait at once: the loop reads either right after, before it
+    // sends anything. Bounded as a stop's settle is (stopSettleMs): a placement that never resolves leaves the run to go
+    // on to its hold and its end, never a claim held for good. The abort's listener goes with the wait.
+    const settling = (async () => {
+      let lost = (): void => undefined;
+      const claimLost = new Promise<void>((resolve) => (lost = () => resolve()));
+      deps.signal.addEventListener("abort", lost, { once: true });
+      try {
+        while (placing.size > 0 && !loopStop.snapshot.reason && !deps.signal.aborted) await Promise.race([Promise.allSettled([...placing]), stopping, claimLost]);
+      } finally {
+        deps.signal.removeEventListener("abort", lost);
+      }
+      return true;
+    })();
+    const { race, timer } = settleRace(settling, specNow?.stopSettleMs ?? STOP_SETTLE_MS);
+    try {
+      await race;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   const holdForClients = async (closed: Promise<unknown>): Promise<boolean> => {
     const attached = specNow?.attached;
     if (!attached) return false;
@@ -1268,7 +1303,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // message is sent on it. A close is said in heldClosed, for the caller to end as any close of its session ends.
     heldClosed = false;
     const shut = closed.then(() => void (heldClosed = true), () => void (heldClosed = true));
-    const ended = await holdWhile(() => attached.held() && afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed, [stopping, shut]);
+    holding = true;
+    let ended: boolean;
+    try {
+      ended = await holdWhile(() => attached.held() && afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed, [stopping, shut]);
+    } finally {
+      holding = false;
+    }
     return !ended && afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted;
   };
 
@@ -1392,14 +1433,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // is the commit of its submission, once sent. A trigger's message is never pi's own follow-up: pi runs one as soon as
     // its turn would end, before this loop reads that end, so one that met a turn ending on ask_person ran in place of the
     // person's answer and the run ended with its question unasked. Held here, that turn's end parks on the question first,
-    // and the row, untaken, runs as a turn of its own after the answer.
-    if (!session.steer || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
+    // and the row, untaken, runs as a turn of its own after the answer. So is any message while the run holds for its
+    // clients (holding): no turn is in flight to steer.
+    if (!session.steer || holding || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
       if (turnsOver) return deferUntilRunEnd();
       const clientId = clientIdOf(command);
       afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(origin ? { origin } : {}) });
       return { taken: true };
     }
-    if (cliRecord) return steerCli(session, cliRecord, gate, command.id, text, requestId, origin);
+    if (cliRecord) return placed(steerCli(session, cliRecord, gate, command.id, text, requestId, origin));
     // The claim's last turn has ended and nothing more is sent (turnsOver): a steer placed now would start a turn the run's
     // end then cuts, so it waits for the run's end, as a CLI's message does.
     if (turnsOver && !askedLast) return deferUntilRunEnd();
@@ -1415,14 +1457,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A person's message (never a trigger's) answering the question the last turn ended on, placed so: kept, so the wait
     // on that question, starting next, takes it as its answer. Any other idle steer is no answer to a wait.
     if (askedLast && !followUp) rememberIdle(requestId, steering);
+    // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
+    const placedIn = placed(steering.then(() => void (!askedLast && steeredIn.push(requestId))));
     try {
-      await steering;
+      await placedIn;
     } catch (error) {
       // Sealed while it was placed (the run parked meanwhile): left for the resume, as above.
       return steerFailure(theGate, error);
     }
-    // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
-    if (!askedLast) steeredIn.push(requestId);
     await taken.catch(() => {});
     return { taken: true };
   };
@@ -3420,7 +3462,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // The workflow answered, or handed back and its handback is the turn; the follow-up is the turn this claim runs,
           // or there is none.
         } else if (session!.state === "new" && firstFromClient) {
-          // Started with no input (`agentrun codex`): its first turn is its first client's message (below).
+          // Started with no input (`agentrun codex`, `agentrun claude`): its first turn is its first client's message (below).
         } else if (session!.state === "new") {
           // A trigger's first input is its origin's (the launch's), never written as the person's.
           const inputAt = stepNow();
@@ -3733,6 +3775,27 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               turn = sendOutputRetry(miss);
               continue;
             }
+            // A message that came while the cap's reads above were awaited (the run reads idle from its turn's end on): the
+            // run's next turn, or its steer's answer waited on, as at the turn's end above. Never left for the run's end to
+            // refuse after its 202, nor a steer's turn the end does not wait on. A steer still being placed is waited for.
+            if (!cut && placing.size > 0) await settlePlacing();
+            // A stop or a lost claim that came during those awaits, with a message to go on with: the run ends as at the
+            // delivery above, and no turn is sent after the stop. Read past the narrowing TypeScript did before them.
+            if (!cut && (afterTurn.length > 0 || steeredIn.length > 0)) {
+              const cutBy = loopStop.snapshot.reason as StopReason | undefined;
+              if (cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
+              if (cutBy || deps.signal.aborted) return await interrupted(cutBy?.kind ?? "its claim's signal aborted");
+            }
+            const late = cut ? undefined : afterTurn.shift();
+            if (late) {
+              turn = sendAfterTurn(gate, late);
+              continue;
+            }
+            const steeredLate = cut ? undefined : steeredIn.shift();
+            if (steeredLate !== undefined) {
+              turn = record ? cliSteerAnswered(session!, steeredLate) : turnOfRequest(harness, root, steeredLate);
+              continue;
+            }
             // Clients attached to the session: the run holds for their next message before it ends, once its turn is truly
             // done: after any corrective turn above (a continuation past the output limit, a turn that said nothing, a
             // missed output schema), so a client never waits on one. A stop meanwhile ends it stopped, as above; a message
@@ -3751,6 +3814,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               const held = afterTurn.shift();
               if (held) {
                 turn = sendAfterTurn(gate, held);
+                continue;
+              }
+              // A steer whose placing outlasted the wait before the hold (settlePlacing's bound) and landed in it: it ended the
+              // hold, and is waited on as the turn's end waits on one.
+              const steeredHeld = steeredIn.shift();
+              if (steeredHeld !== undefined) {
+                turn = record ? cliSteerAnswered(session!, steeredHeld) : turnOfRequest(harness, root, steeredHeld);
                 continue;
               }
             }

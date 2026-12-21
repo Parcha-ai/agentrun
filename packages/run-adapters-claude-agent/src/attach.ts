@@ -27,7 +27,9 @@ export interface AttachClient {
 /** The host's door for a client: the run's own ways in, the same a console's message and stop take. */
 export interface AttachDoor {
   /** A client's turn: queue `text` as the run's next message under `id`. Resolves once queued; a rejection is the
-   *  client's answer (its `error`, and the host's error envelope as `envelope` when it has one). */
+   *  client's answer (its `error`, and the host's error envelope as `envelope` when it has one). A rejection marked
+   *  `mayHaveReached: true` is a failure after which the turn may still have reached the run: a stop sent while the
+   *  door held it goes to it as to a taken one. */
   submit(text: string, id: string): Promise<void>;
   /** A client's stop: the run's turn stopped, as a person's stop-turn does. */
   interrupt(): Promise<void>;
@@ -64,8 +66,8 @@ const RECENT_MAX = 1 << 20;
 /** The SDK message types a client is sent. */
 const SHOWN = new Set(['user', 'assistant', 'result']);
 
-export const NOT_OFFERED = 'agentrun: an attached client cannot ask that: the run decides it';
-export const TEXT_ONLY = 'agentrun: a turn of an attached session takes text only';
+export const NOT_OFFERED = 'agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc';
+export const TEXT_ONLY = 'agentrun: the run takes text alone from a terminal: no image or file is sent';
 
 /** The session's side of the hub: its transcript as the journal holds it, whether a turn runs, and the ids it holds. */
 export interface AttachSource {
@@ -222,10 +224,13 @@ export class ClaudeAttachHub implements AttachTap {
     let open = true;
     // A client's turns go to the door one after another, in the order it sent them. Its stop goes at once: a door may take
     // a turn only once the running one ends, and the stop must reach that one. The turns it sent before the stop that the
-    // door has not taken yet are stopped too, once taken: it stops what it typed. The turns it sends after the stop wait
-    // for it: a door refuses a turn while a stop winds the running one down.
+    // door has not taken yet are stopped too, once taken: it stops what it typed. If the door refuses them all, that
+    // second stop is not sent: the turn running then may be another client's, started after this stop. A failure that
+    // may still have reached the run (`mayHaveReached`) is no refusal: its stop still goes. The turns it
+    // sends after the stop wait for it: a door refuses a turn while a stop winds the running one down.
     let turns: Promise<void> = Promise.resolve();
     let waiting = 0;
+    let taken = 0;
     const logged = (done: Promise<void>) => done.catch((error) => this.source.log?.('claude attach: a client event failed', { error: String((error as Error)?.message ?? error).slice(0, 200) }));
     // The latest messages sent live go too unless the history holds them: the journal may not have them yet.
     this.joining.set(client, this.recent.map((one) => ({ message: one.message })));
@@ -248,13 +253,14 @@ export class ClaudeAttachHub implements AttachTap {
         if (!event || typeof event !== 'object' || Array.isArray(event)) return;
         if (event.type === 'user') {
           waiting += 1;
-          turns = logged(turns.then(() => this.answer(client, door, frame)).finally(() => void (waiting -= 1)));
+          turns = logged(turns.then(() => this.answer(client, door, frame)).then((took) => void (took && (taken += 1))).finally(() => void (waiting -= 1)));
           return;
         }
-        const answered = logged(this.answer(client, door, frame));
+        const answered = logged(this.answer(client, door, frame).then(() => undefined));
         const request = event.type === 'control_request' ? (event as { request_id?: unknown; request?: { subtype?: unknown } }) : undefined;
         if (request?.request?.subtype !== 'interrupt' || typeof request.request_id !== 'string' || !CLIENT_ID.test(request.request_id)) return;
-        const held = waiting > 0 ? logged(turns.then(() => door.interrupt())) : turns;
+        const before = taken;
+        const held = waiting > 0 ? logged(turns.then(() => (taken > before ? door.interrupt() : undefined))) : turns;
         turns = Promise.all([held, answered]).then(() => undefined);
       },
       close: () => {
@@ -283,7 +289,9 @@ export class ClaudeAttachHub implements AttachTap {
   }
 
   /** A frame receive() let in: its ack, when it has one, a client id, and its event an object. */
-  private async answer(client: AttachClient, door: AttachDoor, frame: Frame): Promise<void> {
+  /** Answers one frame of a client's; true when it was a turn the door took, or one it failed that may still have
+   *  reached the run. */
+  private async answer(client: AttachClient, door: AttachDoor, frame: Frame): Promise<boolean> {
     const ack = frame.ack as string | undefined;
     const event = frame.event as Frame;
     const done = (error?: unknown) => {
@@ -300,17 +308,18 @@ export class ClaudeAttachHub implements AttachTap {
         this.take(id);
         await door.submit(text, id);
         done();
+        return true;
       } catch (error) {
         done(error);
+        return (error as { mayHaveReached?: unknown } | null)?.mayHaveReached === true;
       }
-      return;
     }
     if (event.type === 'control_request') {
       const requestId = event.request_id;
-      if (typeof requestId !== 'string' || !CLIENT_ID.test(requestId)) return;
+      if (typeof requestId !== 'string' || !CLIENT_ID.test(requestId)) return false;
       const subtype = (event.request as { subtype?: unknown } | undefined)?.subtype;
       const reply = (error?: string) => this.reply(client, { message: { type: 'control_response', response: error === undefined ? { subtype: 'success', request_id: requestId } : { subtype: 'error', request_id: requestId, error } } });
-      if (subtype !== 'interrupt') return void (reply(NOT_OFFERED), done());
+      if (subtype !== 'interrupt') return (reply(NOT_OFFERED), done(), false);
       try {
         await door.interrupt();
         reply();
@@ -321,5 +330,6 @@ export class ClaudeAttachHub implements AttachTap {
       }
     }
     // A control_response (an answer to a run's ask) is for a later version: dropped, as any other frame is.
+    return false;
   }
 }

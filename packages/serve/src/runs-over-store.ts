@@ -33,7 +33,7 @@ import { deniesNotHeld, paneDeniesRefusal, runToolSettingsOf } from "./run-tool-
 import type { BrowserSendLimits } from "./browser-sends.js";
 import type { AgentlessStart } from "./in-process.js";
 import { heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
-import { type AttachCli, CODEX_CLI, paneCliRefusal, paneHarnessOf, paneMessageRefusal, paneOf } from "./attach-clis.js";
+import { type AttachCli, paneCliRefusal, paneMessageRefusal, paneOf, runAttachCliOf } from "./attach-clis.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
@@ -1450,10 +1450,12 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     : await deps.inputIssuesOf(revision, input);
   if (wrong.length) throw deps.told(invalid(await deps.explainRun(wrong, body, revision)));
   // A run a caller starts with an input that says nothing and no file has no message to work on (blankInputIssue): refused
-  // before anything is held or launched. A trigger's firing adds its own line to its content, and a pane, or a run on
-  // Codex's harness (whose first turn its first client's message is, runner/codex-run-front.ts), is a session a person
-  // types into. A server-built media run already has its program, so even an empty input object is useful.
-  const typedInto = body.pane !== undefined || harnessOfBody(revision.body as { harness?: string }) === paneHarnessOf(CODEX_CLI);
+  // before anything is held or launched. A trigger's firing adds its own line to its content, and a pane, or a run on a
+  // harness whose sessions take a TUI (Codex's, claude-agent's: RUN_ATTACH_CLIS, whose first turn its first client's
+  // message is, runner/codex-run-front.ts), is a session a person types into; a native job on one of them is not (its
+  // source's own session runs it, native-loop, with no front a terminal attaches to). A server-built media run already
+  // has its program, so even an empty input object is useful.
+  const typedInto = body.pane !== undefined || (!native && runAttachCliOf(harnessOfBody(revision.body as { harness?: string })) !== undefined);
   const blank = !inlineMedia && revision.kind === "agentic" && trigger === undefined && !typedInto && fileIds.length === 0 ? blankInputIssue(input) : undefined;
   if (blank) throw deps.told(invalid([blank]));
   // The tool keys the run carries (run-keys.ts), by name: each one a tool of its revision reads, or its template declared.

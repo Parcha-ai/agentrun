@@ -30,8 +30,8 @@ import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { putAgentAttach } from "../agent-attach.js";
-import { CODEX_CLI } from "../attach-clis.js";
-import { ATTACH_FIRST_MS, type AttachableSession, attachable, attachCheck, attachMessage, handedAttachFd, keptOutput, type RunFront, type RunShell, startRunFront } from "./codex-run-front.js";
+import { CLAUDE_CLI, runAttachCliOf } from "../attach-clis.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachable, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, keptOutput, type RunFront, type RunShell, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
@@ -931,10 +931,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // lay chose the workflows, below): each on a proxy of its own beside the CLI session's (openTierProxies, pi's), on the
   // session's booking, reached through the session's port with a `tier`. The CLI never sees them.
   const tierRoutes = new Map<Tier, ModelRoute>();
-  // The Codex TUI on the run's session (codex-run-front.ts): its front, once the session is open, and the hold it gives the
-  // loop between turns. One front a session; a session closed takes its front and hand-over with it.
+  // The Codex TUI on a codex run's session, or Claude Code's on a claude-agent run's (codex-run-front.ts, RUN_ATTACH_CLIS):
+  // its front, once the session is open, and the hold it gives the loop between turns. One front a session; a session
+  // closed takes its front and hand-over with it.
   let front: RunFront | undefined;
-  const attached = name === CODEX_CLI ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used() } : undefined;
+  const attachCli = runAttachCliOf(name);
+  const attached = attachCli ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used() } : undefined;
   const openFront = async (session: AttachableSession, interrupt: () => Promise<void>): Promise<() => Promise<void>> => {
     const sealKey = deps.sealKey;
     const redact = (text: string) => run.redact(cut(text));
@@ -954,15 +956,17 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       door: {
         // A client's words are cut of what the run holds, as a console message's are, before they are written.
         // The person the server named at the client's attach (caller) is whom the turn is checked for (message-check.ts).
-        submit: (text, id, caller) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller)),
+        submit: (text, id, caller) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller), DOOR_FAILED)),
         // A person's `!command`, held to the checks a turn of theirs is (the message check for the person named at its
         // attach among them), cut as its words would be, before it runs.
-        check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller)),
+        check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),
         interrupt,
       },
       // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as
       // the model's bash call goes: asked as `bash` with its command, counted with the journal's calls of it.
-      ...(tools.shell === "computer" && granted.includes("bash")
+      // Claude Code's TUI refuses a `!command` itself: its screen takes none.
+      ...(attachCli === CLAUDE_CLI ? { screen: "claude" as const } : {}),
+      ...(attachCli !== CLAUDE_CLI && tools.shell === "computer" && granted.includes("bash")
         ? {
             shell: computerShell(tools.hands, tools.cwd, async (command) => {
               const callId = `user-shell-${randomUUID()}`;
@@ -989,7 +993,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     hold([opened.token]);
     try {
       const handed = sealKey
-        ? await putAgentAttach(deps.store, sealKey, claim, { cli: CODEX_CLI, port: opened.port, token: opened.token, ...(live?.host !== undefined ? { host: live.host } : {}) })
+        ? await putAgentAttach(deps.store, sealKey, claim, { cli: attachCli!, port: opened.port, token: opened.token, ...(live?.host !== undefined ? { host: live.host } : {}) })
         : await heldOrThrow("a Codex session's hand-over").codexAttachPut(opened.token);
       if (!handed) log("codex-run-front: the claim is stale: no hand-over");
     } catch (error) {
@@ -999,7 +1003,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     front = opened;
     return async () => {
       front = undefined;
-      await (sealKey ? deps.store.agentAttaches.drop(claim, CODEX_CLI) : heldOrThrow("a Codex session's hand-over").codexAttachDrop()).catch(() => undefined);
+      await (sealKey ? deps.store.agentAttaches.drop(claim, attachCli!) : heldOrThrow("a Codex session's hand-over").codexAttachDrop()).catch(() => undefined);
       // A person's stop or cancel ends the run: its clients are told so (RUN_ENDED), and leave. Any other close (a pass
       // again, the runner's shutdown, a lost claim) leaves the run to go on: they are told the session stopped, and may
       // attach again.

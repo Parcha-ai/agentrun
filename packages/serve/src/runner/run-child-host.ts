@@ -90,7 +90,7 @@ import { githubPullOf, githubTargetOf } from "../github.js";
 import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
 import { putAgentAttach } from "../agent-attach.js";
-import { CODEX_CLI } from "../attach-clis.js";
+import { runAttachCliOf } from "../attach-clis.js";
 import { ATTACH_FD_ENV, attachCheck, attachMessage } from "./codex-run-front.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
@@ -1025,8 +1025,9 @@ interface ClaimReads {
   /** The listener this runner made for the run's browser viewer and handed its process (openRunViewer): where every
    *  hand-over of the claim says its viewer answers, whatever the process names. None: no viewer is handed over. */
   readonly viewer?: ViewerListener;
-  /** The listener this runner made for a Codex-harness run's front (codex-run-front.ts) and handed its process: where its
-   *  hand-over says the front answers, whatever the process names. None: no front is handed over. */
+  /** The listener this runner made for the front (codex-run-front.ts) of a run whose harness takes a TUI as a client
+   *  (RUN_ATTACH_CLIS: codex, claude-agent) and handed its process: where its hand-over says the front answers, whatever
+   *  the process names. None: no front is handed over. */
   readonly front?: ViewerListener;
   /** The uid this runner starts the claim's process as through its run-as helper (slotId of its slot), told the process
    *  on its seam with the harness look (HarnessLook.slotUid), never in its environment. None: a process of the runner's
@@ -1095,7 +1096,8 @@ export type RunnerCut = HeldRedact;
 
 /** The descriptor a run's process is handed its viewer's listening socket on (VIEWER_FD_ENV names it there). */
 const VIEWER_FD = 5;
-/** The descriptor a Codex-harness run's process is handed its front's listening socket on (ATTACH_FD_ENV names it there). */
+/** The descriptor a codex or claude-agent run's process is handed its front's listening socket on (ATTACH_FD_ENV names it
+ *  there). */
 const ATTACH_FD = 6;
 
 /** The listening socket for run `runId`'s browser viewer: made by this runner on its live address (live-reach.ts
@@ -1147,6 +1149,8 @@ export function isolatedHeldFor(...args: Parameters<typeof heldFor>) {
 export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; roomReads: RoomReads; jev: ReturnType<typeof heldJev>; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, revision, claimed } = reads;
   const launch = deps.claimedPlane ? { ...reads.launch, plane: deps.claimedPlane } : reads.launch;
+  /** The CLI whose TUI the claim's run takes as a client, by its harness (RUN_ATTACH_CLIS), or undefined. */
+  const frontCli = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }));
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
   const binding = hostedJev(claimed);
@@ -1643,13 +1647,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     liveViewerDrop: async (receipt) => {
       if (isObject(receipt) && typeof receipt.tag === "string" && typeof receipt.id === "string") await viewers.drop(receipt);
     },
-    // The claim's own run and Codex's own row, on the listener this runner made: the process names the token alone.
+    // The claim's own run and its harness's own row (the CLI its harness takes, read here), on the listener this runner
+    // made: the process names the token alone.
     codexAttachPut: async (token) => {
-      if (!reads.front || typeof token !== "string") return false;
+      if (!reads.front || !frontCli || typeof token !== "string") return false;
       cut.hold([token]);
-      return putAgentAttach(store, sealKey, claim, { cli: CODEX_CLI, port: reads.front.port, token, ...(reads.front.host !== undefined ? { host: reads.front.host } : {}) });
+      return putAgentAttach(store, sealKey, claim, { cli: frontCli, port: reads.front.port, token, ...(reads.front.host !== undefined ? { host: reads.front.host } : {}) });
     },
-    codexAttachDrop: async () => void (await store.agentAttaches.drop(claim, CODEX_CLI)),
+    codexAttachDrop: async () => void (frontCli && (await store.agentAttaches.drop(claim, frontCli))),
     // The claim's own run: the message's checks and row are the console's (attachMessage).
     // The person the process hands on is taken only with the server's proof for this claim's run (attachMessage,
     // run-caller.ts provenCaller): the process never names one of its own.
@@ -2595,8 +2600,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // The run's browser viewer's listening socket, made here and handed to its process (fd 5): the one address any
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
-        // A Codex-harness run's front's, the same way (fd 6): the one address its hand-over names.
-        const front = (launch.harness ?? (revision.body as { harness?: string }).harness) === CODEX_CLI ? await openRunViewer(deps, claim.runId, log, "Codex front") : undefined;
+        // A codex or claude-agent run's front's, the same way (fd 6): the one address its hand-over names.
+        const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string })) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
         const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
