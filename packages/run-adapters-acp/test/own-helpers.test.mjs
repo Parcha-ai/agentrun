@@ -268,7 +268,7 @@ const seenOf = (groups, sessions) => ({ groups: new Map(Object.entries(groups).m
 /** `seen`'s groups as [id, session, [pid, start] pairs]. */
 const groupsIn = (seen) => [...seen.groups].map(([id, group]) => [id, group.session, [...group.members]]);
 
-test('endGroups: a group is ended whole while it holds a process, each in the session it was read in, one made below the launch; else each member still itself, one by one', () => {
+test('endGroups: a group is ended whole while it holds a process, each in the session it was read in, one made below the launch; and each member still itself, one by one, either way', () => {
   const proc = scratch();
   // Group 50 as seen: in session 50, made below the launch; 50 (started at 700) and 51 (started at 710) read in it.
   const ended = (now, seen = seenOf({ 50: [50, [[50, 700], [51, 710]]] }, [50])) => {
@@ -277,9 +277,10 @@ test('endGroups: a group is ended whole while it holds a process, each in the se
     assert.equal(seen.groups.size, 0, 'each once');
     return killed;
   };
-  assert.deepEqual(ended({ 50: [50, 700], 51: [50, 710] }), [[-50, 'SIGKILL']], 'both run, in it still');
-  assert.deepEqual(ended({ 51: [50, 710] }), [[-50, 'SIGKILL']], 'its leader ended, a member in it still');
-  assert.deepEqual(ended({ 50: [50, 700], 51: [50, 710], 60: [50, 950] }), [[-50, 'SIGKILL']], 'a process in its session never read (forked twice, its parent gone): the launch\'s, the group whole');
+  assert.deepEqual(ended({ 50: [50, 700], 51: [50, 710] }), [[-50, 'SIGKILL'], [50, 'SIGKILL'], [51, 'SIGKILL']], 'both run, in it still');
+  assert.deepEqual(ended({ 51: [50, 710] }), [[-50, 'SIGKILL'], [51, 'SIGKILL']], 'its leader ended, a member in it still');
+  assert.deepEqual(ended({ 50: [50, 700], 51: [50, 710], 60: [50, 950] }), [[-50, 'SIGKILL'], [50, 'SIGKILL'], [51, 'SIGKILL']], 'a process in its session never read (forked twice, its parent gone): the launch\'s, the group whole');
+  assert.deepEqual(ended({ 50: [50, 700], 51: [70, 710, 50] }), [[-50, 'SIGKILL'], [50, 'SIGKILL'], [51, 'SIGKILL']], 'a member gone to a group of its own in the same session (its parent ended, so the group no longer reaches it): it too, by its pid');
   assert.deepEqual(ended({ 60: [50, 950] }), [[-50, 'SIGKILL']], 'its members ended, a child they left in it: the group whole');
   assert.deepEqual(ended({ 50: [50, 900, 77], 60: [50, 950, 77] }), [], 'the id another session\'s now: left alone');
   assert.deepEqual(ended({ 50: [50, 700, 77], 51: [50, 710, 77] }), [[50, 'SIGKILL'], [51, 'SIGKILL']], 'read in another session than the group was: each member, never the group');
@@ -305,30 +306,34 @@ test('endGroups: a group is ended whole while it holds a process, each in the se
   assert.deepEqual([...at(4).seen.sessions], [], 'a session it does not lead is the runner\'s');
 });
 
-test('groupsSeen: a group whose members read have all ended is kept while a process stays in it, in its session, look to look; the first look that finds it empty forgets it', () => {
+test('groupsSeen: a group whose members read have all ended is kept while a process stays in it, in its session, from one read of the host to the next, at most one each 2 s; the first read that finds it empty forgets it', () => {
   const proc = scratch();
-  // Group 80, in session 80: its supervisor (started at 5) read in it.
+  // Group 80, in session 80: its supervisor (started at 5) read in it. Each look at `ms` on the clock.
   let scans = 0;
-  const look = (seen, now) => {
+  const look = (seen, now, ms = 0) => {
     const at = procAt(proc, now);
-    groupsSeen([], seen, { ...at, list: () => ((scans += 1), at.list()) });
+    groupsSeen([], seen, { ...at, list: () => ((scans += 1), at.list()), clock: () => ms });
   };
   const seen = seenOf({ 80: [80, [[80, 5]]] }, [80]);
-  look(seen, { 80: [80, 5] });
+  look(seen, { 80: [80, 5] }, 0);
   assert.equal(scans, 0, 'no read of the host while each group kept has a member read running');
   // The supervisor ended; the sleep it started between two looks (90) is still in its group, its parent gone.
-  look(seen, { 90: [80, 9] });
+  look(seen, { 90: [80, 9] }, 100);
   assert.deepEqual([groupsIn(seen), scans], [[[80, 80, []]], 1], 'kept, with one read of the host');
-  look(seen, { 90: [80, 9] });
-  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, []]], 2], 'kept from look to look');
-  look(seen, {});
-  assert.deepEqual(groupsIn(seen), [], 'the first look that finds it empty forgets it');
+  for (const ms of [200, 600, 1100, 1600, 2099]) look(seen, { 90: [80, 9] }, ms);
+  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, []]], 1], 'five looks within 2 s of that read: the host not read again');
+  look(seen, { 90: [80, 9] }, 2100);
+  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, []]], 2], 'a look 2 s past it reads the host again: kept');
+  look(seen, {}, 2200);
+  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, []]], 2], 'empty within 2 s of that read: kept until the next');
+  look(seen, {}, 4100);
+  assert.deepEqual([groupsIn(seen), scans], [[], 3], 'the first read that finds it empty forgets it');
   // Forgotten, its id is left alone once another process holds it (the id taken again).
   const killed = [];
   const kill = (pid, signal) => killed.push([pid, signal]);
   endGroups(seen, { ...procAt(proc, { 80: [80, 50], 81: [80, 51] }), kill });
   assert.deepEqual(killed, [], 'its id taken again once it was empty: left alone');
-  // A look that finds its id held only by another session's process forgets it too, and nothing of it is ended.
+  // A read that finds its id held only by another session's process forgets it too, and nothing of it is ended.
   const other = seenOf({ 80: [80, [[80, 5]]] }, [80]);
   look(other, { 90: [80, 9, 77] });
   assert.deepEqual(groupsIn(other), [], 'its id held by a process of another session: forgotten');
@@ -358,7 +363,7 @@ test('endBelow: each process below is stopped and killed, its start read as it i
   };
   const { sent, kills } = run();
   assert.deepEqual(sent.filter(([, s]) => s === 'SIGSTOP').map(([pid]) => pid), [100, 101, 102, 103], 'the launch first, then each below');
-  assert.deepEqual(kills, [-100, 100, 101, 102, 103], 'the group whole, then each stopped, 102\'s failure aside');
+  assert.deepEqual(kills, [-100, 100, 101, 102, 103, 100, 101, 102, 103], 'the group whole and each member by its pid, then each stopped, 102\'s failure aside');
   // endGroups throws (the pid list cannot be read): every process stopped is killed all the same.
   const failed = run({ list: () => { throw new Error('EIO'); } });
   assert.match(String(failed.thrown), /EIO/);

@@ -236,14 +236,22 @@ export interface SeenGroup {
 }
 
 /** What the watch saw below the launch: each process group by id (SeenGroup), and each session made below the launch
- *  (one the launch leads, or one a process read below it leads), by id. */
+ *  (one the launch leads, or one a process read below it leads), by id. `heldReadAt`: when groupsSeen last read the
+ *  host's processes for a group kept with no member running (its clock, in ms). */
 export interface Seen {
   readonly groups: Map<number, SeenGroup>;
   readonly sessions: Set<number>;
+  heldReadAt?: number;
 }
+
+/** The least time between two reads of the host's processes for the groups kept with no member running (groupsSeen):
+ *  each reads every process's stat, so one each look would cost the runner a share of each look that grows with the
+ *  host's processes. */
+const HELD_READ_EVERY_MS = 2_000;
 
 type Signal = (pid: number, signal: NodeJS.Signals) => void;
 type Reads = { proc?: string; read?: (path: string) => string; list?: () => number[] };
+type Looks = Reads & { clock?: () => number };
 type EndOptions = Reads & { kill?: Signal };
 const killProcess: Signal = (pid, signal) => void process.kill(pid, signal);
 const pidsIn = (proc: string) => () => readdirSync(proc).filter((name) => /^\d+$/.test(name)).map(Number);
@@ -265,10 +273,12 @@ export function launchSeen(root: number, { proc = "/proc", read = readText }: { 
  *  group among them. A member that this look did not reach is kept while it is still the process read (a helper whose
  *  parent ended, which no walk reaches), and dropped once it has ended. A group with no member left is kept while a
  *  process is in it still, in its session (a child a supervisor left as it ended, its parent gone, that no walk
- *  reaches): Linux gives a group's id to no other group while one process is in it, so a group that holds one from look
- *  to look is the same group. The first look that finds it empty forgets it. One read of the host's processes (`list`)
- *  tells, taken only while such a group is kept, and done once each is found. */
-export function groupsSeen(below: readonly OwnProcess[], seen: Seen, { proc = "/proc", read = readText, list = pidsIn(proc) }: Reads = {}): void {
+ *  reaches): Linux gives a group's id to no other group while one process is in it, so a group that holds one from read
+ *  to read is the same group. The first read that finds it empty forgets it. One read of the host's processes (`list`)
+ *  tells, taken only while such a group is kept, at most once each HELD_READ_EVERY_MS (by `clock`), and done once each
+ *  is found; between two reads such a group is kept. Linux gives out pids in turn, so its id could go to another group
+ *  in that time only if the host's pids wrapped round in full within it. */
+export function groupsSeen(below: readonly OwnProcess[], seen: Seen, { proc = "/proc", read = readText, list = pidsIn(proc), clock = () => performance.now() }: Looks = {}): void {
   for (const p of below) {
     if (p.session === p.pid) seen.sessions.add(p.pid);
     if (p.group === undefined || p.session === undefined || p.start === undefined) continue;
@@ -280,6 +290,9 @@ export function groupsSeen(below: readonly OwnProcess[], seen: Seen, { proc = "/
   for (const { members } of seen.groups.values()) for (const [pid, start] of members) if (!reached.has(pid) && statOf(read, proc, pid)?.start !== start) members.delete(pid);
   const emptied = new Set([...seen.groups].filter(([, group]) => group.members.size === 0).map(([id]) => id));
   if (emptied.size === 0) return;
+  const at = clock();
+  if (seen.heldReadAt !== undefined && at - seen.heldReadAt < HELD_READ_EVERY_MS) return;
+  seen.heldReadAt = at;
   const held = new Set<number>();
   for (const pid of list()) {
     const stat = statOf(read, proc, pid);
@@ -315,11 +328,12 @@ function signalIfStill(pid: number, start: number | undefined, signal: NodeJS.Si
 /** End every group in `seen` (groupsSeen) with SIGKILL, and forget it. Every process on the host is read once, by the
  *  group and session it is in now. A group is ended whole (one SIGKILL to its id) when a process is in it still, each in
  *  the session the group was read in, and that session is one made below the launch (seen.sessions). A group is kept
- *  in `seen` only while it holds a process from one look to the next (groupsSeen); Linux lets no process into a group of
- *  another session (setpgid); and all of a session's processes descend from its leader: each process in such a group
- *  is the launch's, read or not (one forked twice, or a child a supervisor left as it ended, its parent gone, that no
- *  walk reaches). Else (another session in it, or a session not made below the launch) each member read in it that is
- *  still that process is ended on its own, and nothing else. */
+ *  in `seen` only while it holds a process from one read of the host to the next (groupsSeen); Linux lets no process
+ *  into a group of another session (setpgid); and all of a session's processes descend from its leader: each process in
+ *  such a group is the launch's, read or not (one forked twice, or a child a supervisor left as it ended, its parent
+ *  gone, that no walk reaches). Else (another session in it, or a session not made below the launch) nothing is sent to
+ *  its id. Either way each member read in it that is still that process is ended on its own too: one that left for a
+ *  group of its own in the same session (setpgid) is in no group ended whole. */
 export function endGroups(seen: Seen, { proc = "/proc", read = readText, kill = killProcess, list = pidsIn(proc) }: EndOptions = {}): void {
   const now = new Map<number, number[]>();
   for (const pid of list()) {
@@ -336,14 +350,15 @@ export function endGroups(seen: Seen, { proc = "/proc", read = readText, kill = 
       } catch {
         // Ended already.
       }
-    } else for (const [pid, start] of group.members) signalIfStill(pid, start, "SIGKILL", { proc, read, kill });
+    }
+    for (const [pid, start] of group.members) signalIfStill(pid, start, "SIGKILL", { proc, read, kill });
   }
 }
 
 /** The most walks the last look below the launch takes (endBelow) before it ends what it stopped. */
 const LAST_WALKS = 8;
-/** The most processes each walk of the last look reads: past what one look of the watch reads, since each it stops
- *  starts nothing more, and bounded so that a stop still ends under a fork bomb. */
+/** The most processes each walk of the last look reads before it stops what it read: past what one look of the watch
+ *  reads, since a process stopped starts nothing more, and bounded so that a stop still ends under a fork bomb. */
 const LAST_LOOK_MOST = 4096;
 
 /** The last look below the launch, at a trip, a stop or the agent's exit, and the end of all it finds. `root` (if it is

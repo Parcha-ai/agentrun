@@ -40,8 +40,9 @@ entries.
   still the agent's own. A trip, a stop or the agent's exit ends every process below the agent (stopped first, so none
   it starts meanwhile is missed) and every process group one was seen in, the agent's own included: the group whole
   while it holds a process, each in the session it was read in, and that session is one made below the agent (the
-  agent's own, or one a process below it leads), else each process read in it one by one. A group is kept from look to
-  look while it holds a process, so a child a supervisor leaves as it ends goes too.
+  agent's own, or one a process below it leads), and each process read in it one by one either way. A group is kept
+  while it holds a process (the host is read for that at most every 2 seconds), so a child a supervisor leaves as it
+  ends goes too.
 - A plan-billed agent (`billing: { kind: "plan", maxTurns, maxToolCalls }`) is stopped at the owner's limits with
   `ACP_TURN_LIMIT` or `ACP_TOOL_CALL_LIMIT`: the adapter counts `session/prompt` turns and tool calls itself.
 
