@@ -948,6 +948,75 @@ test("Mode 2: a stop while the copy's mount folder is looked up sends no command
   assert.deepEqual(revoked, [TOKEN], "revoked once");
 });
 
+test("a completed mounted checkout survives a lost exec output", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const disk = new FakeArchilDisk();
+  const base = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/lost/work");
+  let calls = 0;
+  let held;
+  const workspace = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "exec") return async (argv, options) => {
+        calls++;
+        if (calls > 1) throw new Error("unexpected retry");
+        await target.exec(argv, options);
+        throw new Error("output could not be read back");
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const made = await repoCheckout({ workspace, repo: "acme/widgets", web: `file://${gh}`, branch: "agentrun/lost", warm: () => ({ key: "repos/acme/widgets.warm" }), held: (part) => { held = part; } });
+  await held.end();
+  assert.equal(calls, 1);
+  assert.match(made.note, /checked out/);
+  assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), "ref: refs/heads/agentrun/lost\n");
+  assert.equal(Buffer.from(await base.read("repo/main.txt")).toString(), "base 1\n");
+});
+
+test("a timed out warm attempt retries the plain checkout", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const disk = new FakeArchilDisk();
+  const base = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/timeout/work");
+  const calls = [];
+  const workspace = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "exec") return async (argv, options) => {
+        calls.push(options.mounts?.warm ?? "plain");
+        if (calls.length === 1) return { stdout: Buffer.alloc(0), stderr: "", code: null, signal: "SIGTERM", timedOut: true, truncated: false };
+        return target.exec(argv, options);
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const made = await repoCheckout({ workspace, repo: "acme/widgets", web: `file://${gh}`, branch: "agentrun/timeout", warm: () => ({ key: "repos/acme/widgets.warm" }) });
+  assert.deepEqual(calls.slice(0, 2), ["repos/acme/widgets.warm", "plain"]);
+  assert.equal(made.warm, "none", made.note);
+  assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), "ref: refs/heads/agentrun/timeout\n");
+});
+
+test("a refresh removes temporary packs from interrupted refreshes", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const warm = join(dir, "warm");
+  const web = `file://${gh}`;
+  assert.equal((await checkout(dir, "first", { web, warm })).made.copy, "built");
+  const pack = join(warm, "objects", "pack");
+  writeFileSync(join(pack, ".pack-123.pack.Abc123"), "partial");
+  writeFileSync(join(pack, ".pack-123.idx.Abc123"), "partial");
+  writeFileSync(join(pack, "unrelated"), "keep");
+  assert.equal((await checkout(dir, "second", { web, warm })).made.copy, "refreshed");
+  assert.equal(existsSync(join(pack, ".pack-123.pack.Abc123")), false);
+  assert.equal(existsSync(join(pack, ".pack-123.idx.Abc123")), false);
+  assert.equal(readFileSync(join(pack, "unrelated"), "utf8"), "keep");
+});
+
 test("warmCopyOf: a folder of the run's Archil disk; none for a run folder of this machine (Mode 1), nor for a name the server never builds a path from", () => {
   const disk = new FakeArchilDisk();
   const archil = archilWorkspace(disk, "agents/a-0123456789abcdef/runs/r1/work");

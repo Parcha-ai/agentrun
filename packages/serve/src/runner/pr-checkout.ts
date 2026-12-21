@@ -578,6 +578,7 @@ rm -rf "$T" && mkdir -m 700 "$T" || say failed
 W=$T/w B=$T/borrow
 g init -q --template= "$W" >/dev/null 2>&1 && g --git-dir="$W/.git" remote add origin "$url" || say failed
 if [ "$how" = refresh ]; then
+  rm -f objects/pack/.pack-*.pack.?????? objects/pack/.pack-*.idx.?????? || say failed
   have=$(rd ${WARM_TIP})
   mkdir -p "$B/pack" || say failed
   for f in objects/pack/*.pack; do
@@ -825,13 +826,21 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
   let deadline = Date.now() + budget;
   const warm = options.warm?.(repo);
   let sha = "", count = "", branch = "", used = "", fetched = "", copy: string | undefined;
+  const landed = async (): Promise<boolean | undefined> => workspace.read(`${CHECKOUT_DIR}/.git/${COMPLETE_FILE}`).then(
+    (bytes) => Buffer.from(bytes).toString("utf8").trim() === claim,
+    (error: unknown) => isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT" ? false : undefined,
+  );
+  const keepLanded = (): RepoCheckout => {
+    options.held?.({ end: async () => {} });
+    return { note: `The repository ${repo} was checked out in ${CHECKOUT_DIR}/, but its checkout output could not be read.`, end: async () => {} };
+  };
   try {
     // The checkout's exec, its command given the checkout's whole time, the copy or none: on Archil with the copy
     // mounted, and an exec holds what it mounts, so another run's checkout or copy step can hold it. The exec waits for
     // it BORROW_WAIT_MS at most, and only what it really waits is spent. A copy not had (the mount), or a borrow that
     // failed (its share of the time spent, or the copy's check failed: 13), costs the run's checkout nothing: it runs
     // again with no copy, in an exec of its own given the checkout's whole time again (the start then later by what the
-    // borrow took, BORROW_SHARE of the time at most), and the checkout's time counts from there.
+    // borrow took; a timed-out attempt can take the whole budget), and the checkout's time counts from there.
     const run = (lend: WarmCopy | undefined) => where.run(
       ["sh", "-c", REPO_SCRIPT, "sh", `${web}/${repo}.git`, CHECKOUT_DIR, `${web}/`, claim, lend === undefined ? "" : "path" in lend ? lend.path : `/mnt/archil/${WARM_MOUNT}`, options.branch ?? "", String(borrowCap(budget))],
       { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), secretStdin: true, timeoutMs: budget, ...(lend !== undefined && "key" in lend ? { mounts: { [WARM_MOUNT]: lend.key }, mountsQueueMs: BORROW_WAIT_MS } : {}), ...(options.signal ? { signal: options.signal } : {}) },
@@ -844,6 +853,12 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
     } catch (error) {
       if (options.signal?.aborted) throw error;
       if (!mounted) return failed(`the fetch could not run: ${tail(String((error as Error)?.message ?? error), secrets)}`);
+      const complete = await landed();
+      if (complete === true) return keepLanded();
+      if (complete === undefined) {
+        options.held?.({ end: async () => {} });
+        return noCheckout(`The repository checkout could not be confirmed; ${CHECKOUT_DIR}/ was left as it is.`);
+      }
       lent = undefined;
       deadline = Date.now() + budget;
       try {
@@ -853,7 +868,15 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
         return failed(`the fetch could not run: ${tail(String((again as Error)?.message ?? again), secrets)}`);
       }
     }
-    if (lent !== undefined && !result.timedOut && result.code === 13) {
+    if (lent !== undefined && (result.timedOut || result.code === 13)) {
+      if (result.timedOut && mounted) {
+        const complete = await landed();
+        if (complete === true) return keepLanded();
+        if (complete === undefined) {
+          options.held?.({ end: async () => {} });
+          return noCheckout(`The repository checkout could not be confirmed; ${CHECKOUT_DIR}/ was left as it is.`);
+        }
+      }
       deadline = Date.now() + budget;
       try {
         result = await run(undefined);
