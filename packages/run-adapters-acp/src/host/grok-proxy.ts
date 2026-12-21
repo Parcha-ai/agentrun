@@ -199,9 +199,17 @@ const written = (event: Record<string, unknown>): string => `event: ${String(eve
 const cut = (value: unknown): string => String(value).slice(0, 64);
 /** A line's end in an event stream: CRLF, a bare CR or LF, as the format has them and the proxy reads them. */
 const LINE_END = /\r\n|\r|\n/g;
-/** What goes to Grok in place of a provider's piece that gave no event before its message_start: a comment line alone, no
- *  mark and no text of the provider's, so the proxy's stall bound reads the provider's pace from its first byte. */
+/** What goes to Grok in place of a provider's piece that gave no event before its message_start or after a terminal
+ *  event: a comment line alone, no data, no mark and no text of the provider's, so the proxy's stall bound reads the
+ *  provider's pace from its first byte to its last. */
 const KEEP = ":\n\n";
+
+/** Whether an event carries data as the proxy reads one for the answer's error (streamErrorOf, which reads the last such
+ *  event): data that is neither empty nor `[DONE]`. */
+function carriesData(text: string): boolean {
+  const data = text.split("\n").filter((each) => each.startsWith("data:")).map((each) => each.slice(5).replace(/^ /, "")).join("\n").trim();
+  return data !== "" && data !== "[DONE]";
+}
 type Held = { block: Record<string, unknown>; json: string; bad: boolean; size: number };
 
 /** A text or thinking block's start as Grok gets it, from the fields that block holds; undefined for any other block. */
@@ -260,7 +268,11 @@ const NO_EVENT = "acp: a model answer sent bytes but no event the check could re
  *    event it read, which passed on would read as an answer of nothing;
  *  - each piece the provider sends gives one at least (a ping once the answer began, a bare comment line before), so the
  *    proxy's stall bound reads the provider's pace: the check writes only as a piece comes, so it never makes a silent
- *    provider look alive. */
+ *    provider look alive;
+ *  - once a terminal event went on (the provider's error, or message_stop), the check writes a data event only for an
+ *    event of the provider's that carries data (as itself, or a ping in its place when it is dropped), and a piece that
+ *    brings none gives a bare comment line: the answer's last data event, which the proxy reads for the provider's error,
+ *    is the one the provider's own stream ends in. */
 export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall) => void): TransformStream<Uint8Array, Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
@@ -289,6 +301,8 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
   let came = false;
   let looked = false;
   let read = false;
+  /** Whether a terminal event (the provider's error, or message_stop) went on to Grok. */
+  let ended = false;
   let holding = 0;
   const release = (call: Held): string[] => {
     holding -= call.size;
@@ -340,8 +354,10 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
       // Its usage so far read as the proxy reads it (grokUsage, of the start and last delta passed on): real, the error
       // passes, and the answer is booked at what the provider reported, as its own stream would be.
       if (began && !told && grokUsage(opened + lastDelta + erred) === undefined) throw new Unreadable(ERRED_ON_HELD);
+      ended = true;
       return [erred];
     }
+    if (event.type === "message_stop") ended = true;
     if (event.type === "message_stop" || event.type === "ping") return [written({ type: event.type })];
     const index = event.index;
     if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) return instead();
@@ -441,7 +457,11 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     let pieces = 0;
     try {
       for (const text of texts()) {
-        for (const out of onEvent(text)) {
+        const outs = onEvent(text);
+        // Past a terminal event, an event of the provider's with data goes on, as a ping when it gives nothing: its own
+        // stream has a data event there, so the last one is the provider's error in both or in neither.
+        if (ended && outs.length === 0 && carriesData(text)) outs.push(PING);
+        for (const out of outs) {
           controller.enqueue(encoder.encode(out));
           pieces++;
         }
@@ -463,9 +483,9 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
       }
       const pieces = each(controller, () => frame(text));
       // A piece that gave none (it ended no event, or only events dropped with nothing streamed) gives a ping once the
-      // answer began, and a bare comment line before, so the proxy's stall bound never reads a provider that sends as
-      // silent.
-      if (!failed && pieces === 0 && chunk.length > 0) controller.enqueue(encoder.encode(started ? PING : KEEP));
+      // answer began, and a bare comment line before it and after a terminal event (no data event past one), so the
+      // proxy's stall bound never reads a provider that sends as silent.
+      if (!failed && pieces === 0 && chunk.length > 0) controller.enqueue(encoder.encode(started && !ended ? PING : KEEP));
     },
     flush(controller) {
       if (failed) return;

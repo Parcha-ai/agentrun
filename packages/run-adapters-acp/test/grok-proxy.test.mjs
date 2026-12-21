@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
-import { startModelProxy } from '@parcha/agentrun-kernel/host';
+import { startModelProxy, streamErrorOf } from '@parcha/agentrun-kernel/host';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { applyGrok, checkGrokCalls, goosePolicy, GROK_BUILTINS, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
@@ -459,6 +459,47 @@ test("through the proxy, the provider's framing and pace are read as the proxy r
   }
 });
 
+/** The check's output after its last terminal event (the provider's error, or message_stop). */
+const afterEnd = (text) => text.slice(Math.max(text.lastIndexOf('event: error\n'), text.lastIndexOf('event: message_stop\n'))).split('\n\n').slice(1).join('\n\n');
+
+test("through the proxy, an answer's end reads as the provider's own stream does, however its last line ends are split: an error whose CRLF is split, the same after message_stop, bare CR and LF bytes after an error, every event's CRLF split, and the provider's own data after its error", async (t) => {
+  const [noUsage] = GATEWAY.noUsage.events;
+  const real = USAGES.real.start;
+  const crlf = (events) => events.map((event) => `event: ${event.type}\r\ndata: ${JSON.stringify(event)}\r\n\r\n`);
+  // Each event's last LF sent as the next piece's first byte.
+  const split = (events) => crlf(events).join('').split(/(?<=\r\n\r)(?=\n)/);
+  const words = [{ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Done.' } }, { type: 'content_block_stop', index: 0 }];
+  const end = (usage) => [{ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage }, { type: 'message_stop' }];
+  const cases = {
+    // The provider's refusal before any output (0/0), its error's last LF in a piece of its own: refused at nothing.
+    'an error before output, its CRLF split, 0/0': { pieces: split([noUsage, ERRED]), ends: 'nothing:refused' },
+    'an answer, its message_stop\'s CRLF split, usage real': { pieces: [...crlf([real, ...words, ...end({ output_tokens: 40 })]).join('').split(/(?=\n$)/)], ends: 'answered' },
+    'an error before output, then bare LF and CR bytes, 0/0': { pieces: [crlf([noUsage, ERRED]).join(''), '\n', '\r', '\r\n', 20, '\n'], ends: 'nothing:refused' },
+    'every event of an answer with its CRLF split, 0/0': { pieces: split([noUsage, ...words, ...end({ input_tokens: 0, output_tokens: 0 })]) },
+    'every event of an answer with its CRLF split, usage real': { pieces: split([real, ...words, ...end({ output_tokens: 40 })]), ends: 'answered' },
+    // The provider's own data after its error: its last data event is not the error, in its stream or through the check.
+    "an error before output, then the provider's ping": { pieces: [...split([noUsage, ERRED]), 'event: ping\r\ndata: {"type":"ping"}\r\n\r\n'], data: true },
+    'an error before output, then data the check drops': { pieces: [...split([noUsage, ERRED]), 'data: not an event\n\n'], data: true },
+    'an error before output, then [DONE]': { pieces: [...split([noUsage, ERRED]), 'data: [DONE]\n\n'], ends: 'nothing:refused' },
+  };
+  const list = Object.entries(cases);
+  const step = (_body, n) => ({ pieces: list[n - 1][1].pieces });
+  const checkedProxy = await started(t, { cap: 1000, step, stallMs: 400 });
+  const rawProxy = await started(t, { cap: 1000, step, stallMs: 400, raw: true });
+  for (const [name, c] of list) {
+    const checked = await answerOnce(checkedProxy);
+    const raw = await answerOnce(rawProxy);
+    const seen = `${name}: checked ${JSON.stringify(checked)} raw ${JSON.stringify({ ...raw, text: undefined })}`;
+    assert.deepEqual([checked.outcome, checked.ended.end, checked.ended.label, checked.ended.streamedTokens, checked.usage], [raw.outcome, raw.ended.end, raw.ended.label, raw.ended.streamedTokens, raw.usage], seen);
+    assert.ok(Object.is(checked.booked, raw.booked) || Math.abs(checked.booked - raw.booked) < 1e-12, seen);
+    if (c.ends) assert.equal([checked.ended.end, checked.ended.label].filter(Boolean).join(':'), c.ends, seen);
+    if (c.ends === 'nothing:refused') assert.equal(checked.booked, 0, seen);
+    t.diagnostic(`${name}: checked ${checked.booked} raw ${raw.booked} (${[checked.ended.end, checked.ended.label].filter(Boolean).join(':')})`);
+    // Nothing of the check's own with data after the end, unless the provider sent data there.
+    if (!c.data) assert.ok(!/^data:/m.test(afterEnd(checked.text)), seen);
+  }
+});
+
 test('through the proxy under a cap, answers the provider ends in an error once a call began are each booked at their hold: asking again stops at the cap', async (t) => {
   const events = [GATEWAY.noUsage.events[0], ...WITHHELD['a call held'], ERRED];
   const s = await started(t, { cap: 5, step: () => ({ events }) });
@@ -687,6 +728,37 @@ test("the proxy's stall bound reads the provider's pace through the check: each 
   const next = await Promise.race([reader.read().then(() => 'a piece'), new Promise((resolve) => setTimeout(() => resolve('nothing'), 300))]);
   assert.equal(next, 'nothing');
   await reader.cancel();
+});
+
+test("after a terminal event (the provider's error, or message_stop) the check writes no data event of its own: a piece with no data of the provider's gives a bare comment line, and one with data gives it, or a ping in its place, so the proxy reads the error the provider's stream ends in", async () => {
+  const start = sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 0, output_tokens: 0 } } });
+  const terminals = { error: sse(ERRED), message_stop: sse({ type: 'message_stop' }) };
+  // Pieces with no data: a split line end, bare CR and LF, a comment, an event with no data line, empty data, [DONE].
+  const empty = ['\n', '\r', '\r\n', ': still here\n\n', 'event: ping\n\n', 'data:\n\n', 'data: [DONE]\n\n'];
+  // Pieces with data: the provider's ping, data that is no event, an event outside the Messages set, a delta with text at
+  // an index never started (its mark), a call's start (held), a second message_start.
+  const full = [sse({ type: 'ping' }), 'data: not an event\n\n', sse({ type: 'content_block_note', note: 'x' }), sse({ type: 'content_block_delta', index: 5, delta: { type: 'text_delta', text: 'late' } }), sse({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 't', name: 'CallMcpTool', input: {} } }), start];
+  for (const [name, terminal] of Object.entries(terminals)) {
+    for (const piece of empty) {
+      // The terminal event's last LF in the piece after it, as one provider sends it, and as a whole event.
+      for (const pieces of [[start, terminal.slice(0, -1), terminal.slice(-1), piece], [start, terminal, piece]]) {
+        const { text } = await checked(pieces);
+        const seen = `${name}, then ${JSON.stringify(piece)}: ${JSON.stringify(afterEnd(text))}`;
+        assert.match(afterEnd(text), /^(:\n\n)*$/, seen);
+        assert.ok(afterEnd(text).length > 0, seen);
+        assert.deepEqual(streamErrorOf(text), streamErrorOf(pieces.join('')), seen);
+      }
+    }
+    for (const piece of full) {
+      const pieces = [start, terminal, piece];
+      const { text } = await checked(pieces);
+      const seen = `${name}, then ${JSON.stringify(piece)}: ${JSON.stringify(afterEnd(text))}`;
+      assert.equal((afterEnd(text).match(/^data:/gm) ?? []).length, 1, seen);
+      assert.deepEqual(streamErrorOf(text), streamErrorOf(pieces.join('')), seen);
+    }
+  }
+  // The error is what the proxy reads as the end, with the provider's [DONE] after it: as its own stream.
+  assert.deepEqual(streamErrorOf((await checked([start, terminals.error, 'data: [DONE]\n\n'])).text), { words: 'Overloaded', rateLimit: false });
 });
 
 test('the stream check frames events as the proxy does: a line ends at CRLF, a bare CR or LF, a CR at the end of a piece waits for the next piece\'s first byte, and a blank line ends an event', async () => {
