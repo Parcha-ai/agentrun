@@ -24,10 +24,12 @@
 // message, a reasoning item or a call of one of our tools ends the run. The proxy does not hold that piece back (the run
 // ends after it is written), so it is not what keeps Muse from running such a call: Muse's toolset holds our tools alone,
 // so it has no such tool to run, and in its default mode it asks before each call, which its adapter refuses for a call
-// not ours. Usage is read from the stream's terminal response (`response.completed`, or
-// `response.incomplete` at the output limit), each `data:` line parsed on its own; cached tokens are counted inside
-// `input_tokens` and booked apart. The proxy asks the session's booking (`AcpProxySession.models`) before each request it
-// sends and books it once it answers, priced by the host's `price`, as every proxy-billed harness's proxy does.
+// not ours. Usage is read from the stream's terminal response (`response.completed`, or `response.incomplete` at the
+// output limit), each `data:` line parsed on its own; cached tokens are counted inside `input_tokens` and booked apart.
+// A usage that reads no input is not the answer's own (every answered request reads its input), so it books an unknown
+// cost, never $0. Its lines may end in CRLF, LF or a bare CR: each is read as LF before the kernel's readers split it.
+// The proxy asks the session's booking (`AcpProxySession.models`) before each request it sends and books it once it
+// answers, priced by the host's `price`, as every proxy-billed harness's proxy does.
 import { randomBytes } from "node:crypto";
 import { addResponsesNote, lastObjectOf, limitResponsesOutput, peerModeOf, ProxyRefusal, responsesContentBytes, responsesEffort, responsesEnd, responsesFiltered, responsesInputAfter, responsesInputOverhead, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import type { AcpProxySession } from "../adapter.js";
@@ -248,13 +250,20 @@ function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): {
 
 const tokenCount = (value: unknown): number | undefined => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined);
 
+/** `text` with each line ended by LF, as the kernel's readers split it (responsesEnd, responsesFiltered): an answer may
+ *  end its lines in CRLF, LF or a bare CR, as server-sent events allow. */
+const lf = (text: string): string => text.replace(/\r\n?/g, "\n");
+/** The kernel's kept line starts, each split as `lf` splits the text: a start of a bare-CR answer holds several lines. */
+const lfStarts = (starts: readonly string[]): string[] => starts.flatMap((start) => lf(start).split("\n"));
+
 /** A Responses `usage` object as the proxy books it: its cached tokens out of `input_tokens`, and its reasoning tokens
- *  (inside `output_tokens`) said beside it. */
+ *  (inside `output_tokens`) said beside it. None for one that reads no input: every answered request reads its input,
+ *  so a zero one is not this answer's (lastObjectOf may find one echoed elsewhere, in a tool's schema, say). */
 function usageFrom(usage: unknown): ProxyUsage | undefined {
   if (!isPlain(usage)) return undefined;
   const input = tokenCount(usage.input_tokens);
   const output = tokenCount(usage.output_tokens);
-  if (input === undefined || output === undefined) return undefined;
+  if (input === undefined || output === undefined || input === 0) return undefined;
   const cacheRead = Math.min(tokenCount(isPlain(usage.input_tokens_details) ? usage.input_tokens_details.cached_tokens : undefined) ?? 0, input);
   const reasoning = tokenCount(isPlain(usage.output_tokens_details) ? usage.output_tokens_details.reasoning_tokens : undefined);
   return { input: input - cacheRead, output, cacheRead, ...(reasoning === undefined ? {} : { reasoning }) };
@@ -262,14 +271,15 @@ function usageFrom(usage: unknown): ProxyUsage | undefined {
 
 /** The usage a Responses answer reports at its end: its terminal response's, or, where that line was longer than the
  *  proxy keeps, the last `"usage": {` in the text kept (lastObjectOf). None: an unknown cost. */
-export function museUsage(text: string): ProxyUsage | undefined {
+export function museUsage(answer: string): ProxyUsage | undefined {
+  const text = lf(answer);
   const end = responsesEnd(text, [], false);
   return usageFrom(isPlain(end) ? end.usage : lastObjectOf(text, "usage"));
 }
 
 /** Whether the provider cut the answer at its output limit (`incomplete`, `max_output_tokens`), with the output it said. */
 function cut(text: string, lineStarts: readonly string[] = []): { outputTokens?: number } | undefined {
-  const end = responsesEnd(text, lineStarts, false);
+  const end = responsesEnd(lf(text), lfStarts(lineStarts), false);
   if (!(isPlain(end) && end.status === "incomplete" && isPlain(end.incomplete_details) && end.incomplete_details.reason === "max_output_tokens")) return undefined;
   const output = isPlain(end.usage) ? tokenCount(end.usage.output_tokens) : undefined;
   return output === undefined ? {} : { outputTokens: output };
@@ -289,7 +299,7 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     authHeaders: (credential) => ({ authorization: `Bearer ${credential}` }),
     apply: (body, _route, context) => applyMuse(body, options, context),
     usageOf: museUsage,
-    filtered: responsesFiltered,
+    filtered: (text, lineStarts) => responsesFiltered(lf(text), lfStarts(lineStarts)),
     cut,
     watch: options.onStray ? () => watchCalls(ours, options.onStray!) : undefined,
     // A byte-level BPE token covers at least a byte: the body's bytes bound its input, less the escapes JSON adds to the

@@ -218,6 +218,39 @@ test('the policy: recorded steps pass whole (a tool\'s result, a resumed history
   assert.deepEqual(policy.cut(sse(answerEvents('2', { text: 'hi' }, { usage, status: 'incomplete' })), []), { outputTokens: 300 });
   assert.equal(policy.cut(stream, []), undefined);
   assert.equal(policy.filtered(stream, []), false);
+  // Lines ended by a bare CR, as server-sent events allow: the usage, a cut and a filter's stop are read alike.
+  const cr = (text) => text.replaceAll('\n', '\r');
+  assert.deepEqual(museUsage(cr(stream)), { input: 200, output: 300, cacheRead: 1000, reasoning: 120 });
+  // Its terminal response is read whole, so a `usage` after its own (in an annotation of its output) is never taken.
+  const later = answerEvents('4', { text: 'hi' }, { usage });
+  const { usage: own, output, ...rest } = later.at(-1).response;
+  later.at(-1).response = { ...rest, usage: own, output: [{ ...output[0], content: [{ type: 'output_text', text: 'hi', annotations: [{ type: 'note', usage: { input_tokens: 7, output_tokens: 7 } }] }] }] };
+  assert.deepEqual(museUsage(cr(sse(later))), { input: 200, output: 300, cacheRead: 1000, reasoning: 120 });
+  assert.deepEqual(policy.cut(cr(sse(answerEvents('2', { text: 'hi' }, { usage, status: 'incomplete' }))), []), { outputTokens: 300 });
+  const stopped = answerEvents('3', { text: 'hi' }, { usage, status: 'incomplete' });
+  stopped.at(-1).response.incomplete_details = { reason: 'content_filter' };
+  assert.equal(policy.filtered(cr(sse(stopped)), []), true);
+});
+
+test('an answer in bare-CR lines that the provider stopped on its content filter ends the run through onFiltered', async (t) => {
+  const events = answerEvents('f', { text: 'x' }, { status: 'incomplete' });
+  events.at(-1).response.incomplete_details = { reason: 'content_filter' };
+  const { post, halted } = await started(t, { step: () => ({ raw: sse(events).replaceAll('\n', '\r') }) });
+  assert.equal((await post(recorded('mainFirst'))).status, 200);
+  assert.deepEqual(halted, ['content_filter: the model provider stopped this answer']);
+});
+
+test('an answer whose only usage is a zero one echoed in its tools, or whose end reads no input, is booked at an unknown cost, never $0; one that reads its input books its counts', async (t) => {
+  // Cut short before its end: its one `usage` is a zero one, in a tool's schema response.created echoes.
+  const created = { type: 'response.created', response: { id: 'resp_z', object: 'response', status: 'in_progress', output: [], tools: [{ type: 'function', name: 'x', parameters: { type: 'object', properties: {}, usage: { input_tokens: 0, output_tokens: 0 } } }] } };
+  const interrupted = sse([created]);
+  assert.equal(museUsage(interrupted), undefined);
+  assert.equal(museUsage(sse(answerEvents('z', { text: 'x' }, { usage: { input_tokens: 0, output_tokens: 5 } }))), undefined);
+  assert.deepEqual(museUsage(sse(answerEvents('n', { text: 'x' }, { usage: { input_tokens: 10, output_tokens: 5 } }))), { input: 10, output: 5, cacheRead: 0 });
+  const { post, ends } = await started(t, { step: () => ({ raw: interrupted }) });
+  assert.equal((await post(recorded('mainFirst'))).status, 200);
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].usd, null, 'an unknown cost');
 });
 
 test('the tools are our namespace under the start\'s server name, holding only the session\'s tools; a step that offers none passes', () => {
