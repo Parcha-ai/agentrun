@@ -1603,9 +1603,12 @@ const GPT_IMAGE_25_TEXT: Bound = byDollars(TOKEN_UNIT, 1, (input) => {
  *  1M output, "rounded up to the closest hundredth of a cent ($0.0001)". Its output reports no usage, so a job is booked
  *  at its quote, which is meant to sit close to fal's bill:
  *  - its images at GPT Image 2.5's table (GPT_IMAGE_25), as 2.5's image tokens are 2.6's at high and above (2.6's page,
- *    read 2026-12-10), at a size the table names (landscape_4_3, its default, is 1024x768) and quality high, xhigh or
+ *    read 2026-12-10), at a size the table names exactly (whole multiples of 16, as fal generates them; landscape_4_3,
+ *    its default, is 1024x768), or 1920x1080, which the page says is generated as 1920x1072, and quality high, xhigh or
  *    max, times num_images (1 to 10);
- *  - its prompt at promptTokens, at $5 per 1M;
+ *  - its prompt at promptTokens, at $5 per 1M, for a prompt of at most GPT_IMAGE_26_PROMPT_BYTES (2,048) bytes: held at
+ *    a token a byte, a longer one would bill up to 2.65 times its cost (about 4 bytes a token in English), so it is left
+ *    unpriced;
  *  - its reasoning at GPT_IMAGE_26_REASONING_TOKENS, a stated allowance at $10 per 1M: no input caps it, and reasoning
  *    past it is fal's to bill and this quote's to miss (the job is not refused for it). 41 jobs at the default (high,
  *    landscape_4_3, one image) billed at most $0.0363 against the table's $0.03612, so its reasoning was near nothing;
@@ -1616,6 +1619,7 @@ const GPT_IMAGE_25_TEXT: Bound = byDollars(TOKEN_UNIT, 1, (input) => {
  *  would bill up to five times its cost); and gif and svg output (gif renders 2 to 16 frames, and svg is written by
  *  another model, svg_model). */
 const GPT_IMAGE_26_REASONING_TOKENS = 500;
+const GPT_IMAGE_26_PROMPT_BYTES = 2048;
 const GPT_IMAGE_26_FORMATS = ["png", "jpeg", "webp"];
 const GPT_IMAGE_26_SUNBURST_TEXT: Bound = byDollars(TOKEN_UNIT, 1, (input) => {
   const quality = settingOf(input, "quality", ["high", "xhigh", "max"], "high");
@@ -1627,14 +1631,18 @@ const GPT_IMAGE_26_SUNBURST_TEXT: Bound = byDollars(TOKEN_UNIT, 1, (input) => {
   if ("why" in count) return count;
   const prompt = promptTokens(input, "prompt");
   if ("why" in prompt) return prompt;
+  if (prompt.n - PROMPT_FRAMING > GPT_IMAGE_26_PROMPT_BYTES) return { why: `is priced here for a prompt of at most ${GPT_IMAGE_26_PROMPT_BYTES} bytes, held at a token a byte: a longer one would bill well over its cost` };
   const size = input.image_size ?? "landscape_4_3";
   const left = input.image_size === undefined ? ", its default" : "";
   if (size === "auto") return { why: `is priced here at a size its table names, and image_size "auto" is the model's pick` };
   const sized = sizeOf(size, GPT_IMAGE_SIDE);
   if ("why" in sized) return sized;
-  const [width, height] = sized.pixels.map((side) => Math.floor(side / 16) * 16);
+  // Only a size the table names exactly, or 1920x1080, which the page says is generated as 1920x1072: how fal rounds any
+  // other size onto a row is not stated.
+  const [shownWidth, shownHeight] = sized.pixels;
+  const [width, height] = shownWidth === 1920 && shownHeight === 1080 ? [1920, 1072] : [shownWidth, shownHeight];
   const row = GPT_IMAGE_25[`${width}x${height}`];
-  if (!row) return { why: `is priced here at a size its table names, and ${sized.words} (generated at ${width}x${height}) is not one of them` };
+  if (!row) return { why: `is priced here at a size its table names, and ${sized.words} (${shownWidth}x${shownHeight}) is not one of them` };
   const image = row[column]!;
   const reasoning = GPT_IMAGE_26_REASONING_TOKENS * 10e-6;
   const usd = image * count.n + prompt.n * 5e-6 + reasoning + ROUNDING_USD;

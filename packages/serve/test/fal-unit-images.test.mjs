@@ -284,10 +284,14 @@ test("a Nano Banana Lite prompt is held at a token per UTF-8 byte, up to the mod
 // the most seen, at the 1024x768 row's $0.03612 plus its prompt and its 500 reasoning tokens, never a multiple of it.
 test("GPT Image 2.6 Sunburst is booked at its quote, which sits just above what fal billed its jobs", async () => {
   const { falMeter } = await load();
-  const metered = await falMeter().quote("run_model", { endpoint_id: "openai/gpt-image-2.6/sunburst/text-to-image", input: { prompt: "a red windmill at dusk, oil painting" } }, pricing(1, "units"), signal);
+  const prompt = "a red windmill at dusk, oil painting";
+  assert.equal(Buffer.byteLength(prompt), 36);
+  const metered = await falMeter().quote("run_model", { endpoint_id: "openai/gpt-image-2.6/sunburst/text-to-image", input: { prompt } }, pricing(1, "units"), signal);
   const quote = metered.holdUsd;
+  // The 1024x768 row, 136 prompt tokens, 500 reasoning tokens and the rounding: $0.0419.
+  assert.equal(usd(quote), usd(0.03612 + gptText(36) + 0.005));
   assert.ok(quote >= 0.0363, `at least the most a job billed: ${quote}`);
-  assert.ok(quote <= 0.0323 * 1.3, `at most 1.3x the mean a job billed: ${quote}`);
+  assert.ok(quote <= 0.0323 * 1.35, `at most 1.35x the mean a job billed: ${quote}`);
   assert.equal(metered.chargeOf(done({ images: [{ url: A }] })), quote, "no usage reported: booked at its quote");
 });
 
@@ -302,4 +306,13 @@ test("GPT Image 2.6 Sunburst is left unpriced by name where its table names no p
   for (const image_size of ["auto", "portrait_4_3", "square", { width: 1536, height: 1536 }]) assert.match((await at({ image_size })).unpriceable, /a size its table names/, JSON.stringify(image_size));
   for (const output_format of ["gif", "svg"]) assert.match((await at({ output_format })).unpriceable, /png, jpeg and webp/, output_format);
   assert.ok("usd" in (await at({ output_format: "png", quality: "max", image_size: "landscape_4_3" })));
+  // A prompt is held at a token a byte: at most 2,048 bytes priced, a longer one left unpriced.
+  assert.equal(usd((await at({ prompt: "x".repeat(2048) })).usd), usd(0.03612 + gptText(2048) + 0.005));
+  assert.match((await at({ prompt: "x".repeat(2049) })).unpriceable, /at most 2048 bytes/);
+  // Only a size the table names exactly, or 1920x1080 (generated as 1920x1072): no other size is rounded onto a row.
+  assert.equal(usd((await at({ image_size: { width: 1920, height: 1080 } })).usd), usd(0.03945 + gptText(5) + 0.005));
+  assert.equal(usd((await at({ image_size: { width: 2560, height: 1440 } })).usd), usd(0.05529 + gptText(5) + 0.005));
+  for (const image_size of [{ width: 2575, height: 1455 }, { width: 1928, height: 1080 }, { width: 1024, height: 770 }]) {
+    assert.match((await at({ image_size })).unpriceable, /a size its table names/, JSON.stringify(image_size));
+  }
 });
