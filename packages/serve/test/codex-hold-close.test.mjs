@@ -310,13 +310,14 @@ test("a message while the run holds for its clients is the run's next turn on a 
 /** A run with a client attached whose turn says nothing, twice: the continue is asked once, and the second silent turn's
  *  end reads the run's cap (atCap: the wrap-up's read of what was spent beside it, runCap.beside) before it holds. A
  *  message delivered inside that read, the run reading idle since its turn's end, comes in with no hold to take it. */
-async function lateMessageRun(t, { steers }) {
+async function lateMessageRun(t, { steers, steerMs = 0 }) {
   const { store } = await storeOn(t);
   await queued(store);
   const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
   const journal = store.journal(claim);
   const sends = [];
   const steered = [];
+  const events = [];
   let looks = 0;
   let loop;
   let fired = false;
@@ -331,7 +332,11 @@ async function lateMessageRun(t, { steers }) {
           state = "idle";
           io.onEvent({ type: "turn_end", status: "completed" });
         },
-        ...(steers ? { async steer(text, requestId) { steered.push({ text, requestId }); } } : {}),
+        ...(steers ? { async steer(text, requestId) {
+          steered.push({ text, requestId });
+          if (steerMs) await new Promise((resolve) => setTimeout(resolve, steerMs));
+          events.push("placed");
+        } } : {}),
         async turnEnd() { return { status: "completed" }; },
         async interrupt() {}, async close() {},
       };
@@ -353,7 +358,7 @@ async function lateMessageRun(t, { steers }) {
         return 0;
       },
     },
-    attached: { held: () => (looks += 1, false), used: () => {} },
+    attached: { held: () => (looks += 1, events.push("look"), false), used: () => {} },
     endPatch: async () => ({ costUsd: 0, metrics: {} }),
   }), { now: () => T0 })({
     journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
@@ -361,7 +366,7 @@ async function lateMessageRun(t, { steers }) {
   });
   t.mock.method(console, "warn", () => {});
   await loop.start(claim);
-  return { sends, steered, looks, fired };
+  return { sends, steered, looks, fired, events };
 }
 
 test("a client's message that comes while a turn's end reads the run's cap, before the hold, is the run's next turn: never left for the run's end", { timeout: 30_000 }, async (t) => {
@@ -381,4 +386,14 @@ test("on a harness that steers too (claude-agent's), a message steered into the 
   assert.deepEqual([...new Set(steered.map((one) => `${one.text}/${one.requestId}`))], [`from the client/${steered[0].requestId}`]);
   assert.equal(sends.length, 2, JSON.stringify(sends));
   assert.ok(looks >= 1, "its answer waited on, the run then holds for its clients, never ending past it");
+});
+
+test("a steer whose placing began inside the cap's read and ends after it is waited for: its answer before the hold, never a hold that ends the run under it", { timeout: 30_000 }, async (t) => {
+  // Placed in 200 ms: the cap's read is over 50 ms after the message came in, so its steer is still being placed then.
+  const { steered, events, fired } = await lateMessageRun(t, { steers: true, steerMs: 200 });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.ok(steered.length >= 1, "placed in the session");
+  const placedAt = events.indexOf("placed");
+  assert.ok(placedAt !== -1, JSON.stringify(events));
+  assert.ok(events.lastIndexOf("look") > placedAt, `the run holds after the steer is placed and answered, not before: ${JSON.stringify(events)}`);
 });

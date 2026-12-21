@@ -1257,6 +1257,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The run holds for its clients (holdForClients): no turn is in flight, so a message is the run's next turn (afterTurn),
    *  never a steer, on a harness that steers too (claude-agent's): the hold ends on it, and it is sent as that turn. */
   let holding = false;
+  /** Steers being placed: a session's steer resolves before its id is in steeredIn (placeSteer, steerCli). Waited for
+   *  before a hold's checks of steeredIn (settlePlacing), so a steer placed as a turn's end read the cap is there by then. */
+  const placing = new Set<Promise<unknown>>();
+  const placed = <T>(placement: Promise<T>): Promise<T> => {
+    placing.add(placement);
+    void placement.finally(() => placing.delete(placement)).catch(() => undefined);
+    return placement;
+  };
+  const settlePlacing = async (): Promise<void> => {
+    // A stop or an abort ends the wait: the loop reads either right after, as it reads them after a hold.
+    while (placing.size > 0 && !loopStop.snapshot.reason && !deps.signal.aborted) await Promise.race([Promise.allSettled([...placing]), stopping]);
+  };
   const holdForClients = async (closed: Promise<unknown>): Promise<boolean> => {
     const attached = specNow?.attached;
     if (!attached) return false;
@@ -1403,7 +1415,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(origin ? { origin } : {}) });
       return { taken: true };
     }
-    if (cliRecord) return steerCli(session, cliRecord, gate, command.id, text, requestId, origin);
+    if (cliRecord) return placed(steerCli(session, cliRecord, gate, command.id, text, requestId, origin));
     // The claim's last turn has ended and nothing more is sent (turnsOver): a steer placed now would start a turn the run's
     // end then cuts, so it waits for the run's end, as a CLI's message does.
     if (turnsOver && !askedLast) return deferUntilRunEnd();
@@ -1419,14 +1431,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A person's message (never a trigger's) answering the question the last turn ended on, placed so: kept, so the wait
     // on that question, starting next, takes it as its answer. Any other idle steer is no answer to a wait.
     if (askedLast && !followUp) rememberIdle(requestId, steering);
+    // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
+    const placedIn = placed(steering.then(() => void (!askedLast && steeredIn.push(requestId))));
     try {
-      await steering;
+      await placedIn;
     } catch (error) {
       // Sealed while it was placed (the run parked meanwhile): left for the resume, as above.
       return steerFailure(theGate, error);
     }
-    // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
-    if (!askedLast) steeredIn.push(requestId);
     await taken.catch(() => {});
     return { taken: true };
   };
@@ -3739,7 +3751,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
             // A message that came while the cap's reads above were awaited (the run reads idle from its turn's end on): the
             // run's next turn, or its steer's answer waited on, as at the turn's end above. Never left for the run's end to
-            // refuse after its 202, nor a steer's turn the end does not wait on.
+            // refuse after its 202, nor a steer's turn the end does not wait on. A steer still being placed is waited for.
+            if (!cut && placing.size > 0) await settlePlacing();
             const late = cut ? undefined : afterTurn.shift();
             if (late) {
               turn = sendAfterTurn(gate, late);
@@ -3765,9 +3778,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 await closeSession();
                 continue passes;
               }
+              // A steer placed as the hold began (placing): it ended the hold, and is waited on as the turn's end waits on one.
+              if (placing.size > 0) await settlePlacing();
               const held = afterTurn.shift();
               if (held) {
                 turn = sendAfterTurn(gate, held);
+                continue;
+              }
+              const steeredHeld = steeredIn.shift();
+              if (steeredHeld !== undefined) {
+                turn = record ? cliSteerAnswered(session!, steeredHeld) : turnOfRequest(harness, root, steeredHeld);
                 continue;
               }
             }

@@ -17,7 +17,8 @@ import { agent, follow, serve, withEnv } from "./support.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
-import { ATTACH_ASKED_MAX, attachMessage, DOOR_FAILED, startRunFront, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
 
 const until = async (check, what, ms = 30_000) => {
@@ -33,13 +34,18 @@ const redact = (text) => text.replaceAll("hold-me", "[redacted]");
 test("out: each message is redacted whole, apart from the others; a history a held value runs across is withheld whole, never sent joined", () => {
   const said = (text) => ({ type: "assistant", uuid: randomUUID(), message: { role: "assistant", content: [{ type: "text", text }] } });
   const history = JSON.parse(claudeFrameOut({ history: [said("the key is hold-me"), said("fine"), { type: "system", cwd: "/data/runs/x" }], open: false }, redact, WITHHELD_ANSWER));
+  // Its shape first: two assistant messages, each with its text where the TUI reads it.
+  assert.ok(Array.isArray(history.history) && history.history.length === 2, JSON.stringify(history));
+  for (const one of history.history) assert.ok(one?.type === "assistant" && typeof one.message?.content?.[0]?.text === "string", JSON.stringify(one));
   assert.deepEqual(history.history.map((m) => m.message.content[0].text), ["the key is [redacted]", "fine"], "redacted, and the system line dropped");
   assert.equal(history.open, false);
   // A redactor that finds a value only once two messages are side by side: the history goes as no history.
   const across = (text) => (text.includes("left-half") && text.includes("right-half") ? text.replace(/left-half[\s\S]*right-half/, "[redacted]") : text);
   assert.deepEqual(JSON.parse(claudeFrameOut({ history: [said("left-half"), said("right-half")], open: true }, across, WITHHELD_ANSWER)), { history: [], open: true, error: HISTORY_WITHHELD });
   // Live: only what a TUI draws; never a system message, a stream event, or the hub's object as it is.
-  assert.equal(JSON.parse(claudeFrameOut({ message: said("hold-me twice: hold-me") }, redact, WITHHELD_ANSWER)).message.message.content[0].text, "[redacted] twice: [redacted]");
+  const live = JSON.parse(claudeFrameOut({ message: said("hold-me twice: hold-me") }, redact, WITHHELD_ANSWER));
+  assert.ok(live?.message?.type === "assistant" && typeof live.message.message?.content?.[0]?.text === "string", JSON.stringify(live));
+  assert.equal(live.message.message.content[0].text, "[redacted] twice: [redacted]");
   for (const type of ["system", "stream_event", "tool_progress"]) assert.equal(claudeFrameOut({ message: { type, cwd: "/data" } }, redact, WITHHELD_ANSWER), undefined, type);
   assert.equal(claudeFrameOut({ other: 1 }, redact, WITHHELD_ANSWER), undefined);
 });
@@ -75,13 +81,13 @@ test("in: a client's {event, ack} alone, its event a turn with an ack or a contr
 
 // The front, with Claude's screen, on the hub as the harness makes it.
 
-async function claudeFront(t, { submit = async () => {}, history = [], liveness, graceMs } = {}) {
+async function claudeFront(t, { submit = async () => {}, interrupt = async () => {}, history = [], liveness, graceMs } = {}) {
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: history, submissionOf: () => undefined }), open: () => false, used: () => false });
   const turns = [];
   let stops = 0;
   const front = await startRunFront({
     session: { attach: (client, door) => hub.join(client, door) },
-    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => void (stops += 1) },
+    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, await interrupt()) },
     listen: { bind: "127.0.0.1" },
     redact,
     screen: "claude",
@@ -169,6 +175,62 @@ test("a turn the server fails on (its store, its network) is refused in plain wo
   });
   // Its own refusals go as they are: written for a client.
   await assert.rejects(attachMessage(broken, Buffer.alloc(32, 9), "run-1", "hello", "not a client id"), /^Error: agentrun: a turn's id is not a client's$/);
+  // A person's `!command`'s check (Codex's), the same way, in its own words.
+  await assert.rejects(attachCheck(broken, Buffer.alloc(32, 9), "run-1", "ls", async () => {}), (error) => {
+    assert.equal(error.message, CHECK_FAILED);
+    assert.match(String(error.cause?.message), /db-primary/);
+    return true;
+  });
+  await assert.rejects(attachCheck(broken, Buffer.alloc(32, 9), "run-1", "  ", async () => {}), /^Error: agentrun: a command needs some text$/);
+});
+
+test("a door call a run's own process makes through its runner: the channel's own failure, or no runner to ask, in plain words; a refusal the runner sent back as it is", async () => {
+  const internal = "the channel's socket failed: connect ECONNREFUSED 10.9.9.9:443";
+  for (const failure of [new ChannelClosed(internal), new ChannelBroken(internal), new ChannelRefused(internal), Object.assign(new Error(internal), { name: "ChannelClosed" })]) {
+    await assert.rejects(heldDoor(async () => { throw failure; }, DOOR_FAILED), (error) => {
+      assert.equal(error.message, DOOR_FAILED, failure.name);
+      assert.equal(error.cause, failure);
+      return true;
+    });
+  }
+  // No runner to ask (heldOrThrow throws at once).
+  await assert.rejects(heldDoor(() => { throw new Error("a Codex client's turn needs the server's seal key, and this process has neither it nor a runner to ask"); }, CHECK_FAILED), (error) => error.message === CHECK_FAILED);
+  // The runner's refusal, worded there (attachMessage), crosses the channel as a plain Error: as it is.
+  const refusal = new Error("The run is paused at its $1.00 cap: raise the cap first.");
+  await assert.rejects(heldDoor(async () => { throw refusal; }, DOOR_FAILED), (error) => error === refusal);
+  assert.equal(await heldDoor(async () => "ls", CHECK_FAILED), "ls");
+});
+
+test("two Claude clients of one front, attached as two people, and a third as none: each turn goes through the door as its own client's person", async (t) => {
+  const { front, turns } = await claudeFront(t);
+  const key = Buffer.alloc(32, 9);
+  const as = (caller) => ({ "agentrun-caller": caller, "agentrun-caller-proof": callerProof(key, "run-1", caller) });
+  const alice = await dialClaude(t, front, as("token:t1/user:alice"));
+  const bob = await dialClaude(t, front, as("token:t2/user:bob"));
+  const none = await dialClaude(t, front);
+  const turn = async (client, ack, text) => {
+    client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text }] } }, ack });
+    await until(() => client.got.some((f) => f.ack === ack), `${text}'s ack`);
+  };
+  // Interleaved: bob first, then alice, then the one named none, then bob again.
+  await turn(bob, "b1", "from bob");
+  await turn(alice, "a1", "from alice");
+  await turn(none, "n1", "from no one named");
+  await turn(bob, "b2", "from bob again");
+  const by = Object.fromEntries(turns.map((one) => [one.text, one.caller?.caller ?? null]));
+  assert.deepEqual(by, { "from bob": "token:t2/user:bob", "from alice": "token:t1/user:alice", "from no one named": null, "from bob again": "token:t2/user:bob" });
+  for (const one of turns.filter((each) => each.caller)) assert.equal(one.caller.proof, callerProof(key, "run-1", one.caller.caller), one.text);
+});
+
+test("a stop of the run's turn that fails is told the client in plain words, the failure never sent", async (t) => {
+  const { front, stops } = await claudeFront(t, { interrupt: async () => { throw new Error("agentrun: connect ECONNREFUSED 10.9.9.9:443"); } });
+  const client = await dialClaude(t, front);
+  client.send({ event: { type: "control_request", request_id: "r1", request: { subtype: "interrupt" } } });
+  await until(() => client.got.some((f) => f.message?.type === "control_response"), "its answer");
+  assert.equal(stops(), 1);
+  const response = client.got.find((f) => f.message?.type === "control_response").message.response;
+  assert.deepEqual([response.subtype, response.error], ["error", STOP_FAILED]);
+  assert.doesNotMatch(JSON.stringify(client.got), /10\.9\.9\.9|ECONNREFUSED/);
 });
 
 // The route, on a server with no runner: a loopback session handed over in the run's runner's place.
