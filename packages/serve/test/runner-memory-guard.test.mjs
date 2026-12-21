@@ -280,23 +280,71 @@ async function withRunner(runner, body) {
   }
 }
 
-test("a failed test waits for its runner to close before cleanup", async () => {
-  let finishClose;
-  const closeDone = new Promise((resolve) => { finishClose = resolve; });
-  let closing = false;
-  let settled = false;
+test("a failed test waits for a real runner's input write before removing its data", { timeout: 90_000 }, async (t) => {
+  const { rm, readFile, stat } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { agent, serve } = await import("./support.mjs");
+  const { runnerBeside } = await import("../dist/runner/beside.js");
+  const { localWorkspace, localFolderOf } = await import("../dist/workspace/local.js");
+  const { within } = await import("./runner-support.mjs");
+  const server = await serve(t, { runner: false });
+  assert.equal((await server.api("POST", "/agents", agent("coder"))).status, 201);
+
+  let releaseWrite;
+  let startedWrite;
+  const held = new Promise((resolve) => { releaseWrite = resolve; });
+  const started = new Promise((resolve) => { startedWrite = resolve; });
+  let inputFolder;
+  let writeFinished = false;
+  const prototype = Object.getPrototypeOf(localWorkspace(server.data));
+  const write = prototype.write;
+  const spy = t.mock.method(prototype, "write", async function (path, ...args) {
+    const folder = localFolderOf(this);
+    if (path === "inputs/message.md" && folder?.startsWith(`${server.data}/`)) {
+      inputFolder = folder;
+      startedWrite();
+      await held;
+      await write.call(this, path, ...args);
+      writeFinished = true;
+      return;
+    }
+    return write.call(this, path, ...args);
+  });
+  const runner = await runnerBeside(server.data, { env: process.env, drainMs: 0, readMemory: () => undefined, onLine: () => {} });
+  let closing;
+  const close = () => (closing ??= runner.close());
+  let bodyEnded = false;
   const failure = new Error("test failure");
-  const result = withRunner({ close: async () => { closing = true; await closeDone; } }, async () => { throw failure; });
-  const observed = result.then(() => { settled = true; }, () => { settled = true; });
+  const result = withRunner({ close }, async () => {
+    const launched = await server.api("POST", "/agents/coder/runs", { input: { content: "Input to save." } });
+    assert.equal(launched.status, 202);
+    await within(started, "the input write starts", 30_000);
+    bodyEnded = true;
+    throw failure;
+  });
+  // Observe rejection immediately, including if an earlier assertion fails.
+  let bodySettled = false;
+  const observed = result.then(() => { bodySettled = true; }, (error) => { bodySettled = true; return error; });
   try {
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(closing, true);
-    assert.equal(settled, false, "failure waits for the runner's in-flight work");
+    await until(() => bodyEnded && closing !== undefined, "runner shutdown begins", 30_000);
+    let closed = false;
+    void closing.then(() => { closed = true; }, () => { closed = true; });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(writeFinished, false, "the actual input write is held");
+    assert.equal(closed, false, "shutdown waits for the in-flight input write");
+    assert.equal(bodySettled, false, "the test cannot finish and start fixture cleanup yet");
   } finally {
-    finishClose();
+    releaseWrite();
+    await observed;
+    await close();
+    spy.mock.restore();
   }
-  await assert.rejects(result, (error) => error === failure);
-  await observed;
+  assert.equal(await observed, failure, "the test failure returns after shutdown");
+  assert.equal(writeFinished, true, "the write finishes before shutdown returns");
+  assert.equal(await readFile(join(inputFolder, "inputs", "message.md"), "utf8"), "Input to save.");
+  await server.stop();
+  await rm(server.data, { recursive: true });
+  await assert.rejects(stat(server.data), { code: "ENOENT" });
 });
 
 test("the runner beside a server (the CLI's start) pauses on its container's memory as the runner subcommand does: its run waits, a launch is taken, and below 80% it claims", { timeout: 90_000 }, async (t) => {
