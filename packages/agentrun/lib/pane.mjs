@@ -165,7 +165,8 @@ const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definit
 
 /** Agent `agent`, read before a run of it is started (`say`), and refused in words unless its definition passes
  *  paneAgentRefusal for `harness`. Fails closed: any read that is not a 2xx with a definition refuses, and no run is
- *  started. A 404 says what a start's 404 says (`missing`, the next step when the agent was the default one). */
+ *  started. A 404 says what a start's 404 says (`missing`, the next step when the agent was the default one). Answers
+ *  the agent as read. */
 export async function checkPaneAgent({ cli, target, io, say, agent, harness = "codex", missing }) {
   const read = await call(cli, target, io, "GET", `/agents/${encodeURIComponent(agent)}`);
   const what = PANE_HARNESSES[harness].sandbox ? "its harness and sandbox" : "its harness";
@@ -178,6 +179,7 @@ export async function checkPaneAgent({ cli, target, io, say, agent, harness = "c
   }
   const refused = paneAgentRefusal(agent, read.answer?.definition, harness);
   if (refused) throw cli.fail(REFUSED, `${say}: ${refused}`);
+  return read.answer;
 }
 
 /** The agent `repo` is, for the CLI `name`: the first made of those bound to it on `harness`, whichever CLI made it,
@@ -277,34 +279,62 @@ const asMadeBefore = (definition, before) => definition?.instructions === before
 
 /** How long bringing an agent to today's tools may take in all, its read and its save: the start never waits on it longer. */
 const UPDATE_MS = 10_000;
+const UPDATE_LATE = `the server did not answer in ${UPDATE_MS / 1000} s`;
+
+/** `change` saved over agent `agent`'s definition as `read` (GET /agents/{id}'s answer), nothing else changed, on the
+ *  revision read (If-Match: its home_etag), so a revision saved in between is never overwritten: `{ saved }`, the
+ *  server's answer, else `{ not }`, why it was not, in words (`refused`, the server's refusal, when it was one). */
+async function savedWith({ cli, target, io, agent, read, change, note, signal }) {
+  if (typeof read.home_etag !== "string" || read.home_etag === "") return { not: "the server gave no revision to save it on" };
+  const { version: _version, ...kept } = read.definition;
+  const { answer: saved, refused } = await call(cli, target, io, "PUT", `/agents/${encodeURIComponent(agent)}/definition`, { definition: { ...kept, ...change }, note }, { signal, headers: { "If-Match": read.home_etag } });
+  if (refused) return { refused, not: `${refused.code}: ${refused.message}` };
+  return saved === undefined ? { not: `${UPDATE_LATE}: it may still take the change` } : { saved };
+}
 
 /** The caller's own agent `listed` (in `agents`) given `instructions` and OWN_TOOLS, when it is still as made before
  *  them (asMadeBefore): one a person changed, in either field, is never touched. The current definition is read
- *  (GET /agents/{id}) and saved again whole with those two fields changed, on the revision read (If-Match: its
- *  home_etag), so a revision saved in between is never overwritten. A save that fails, is refused or is not answered in
- *  UPDATE_MS is said in one line, and the start goes on with the agent as it is. */
+ *  (GET /agents/{id}) and those two fields saved over it (savedWith). A save that fails, is refused or is not answered
+ *  in UPDATE_MS is said in one line, and the start goes on with the agent as it is. */
 async function broughtToToday({ cli, target, io, say, agents, listed, before, instructions }) {
   if (!asMadeBefore(agents.find((agent) => agent?.agent_id === listed)?.definition, before)) return;
-  const path = `/agents/${encodeURIComponent(listed)}`;
   const not = (why) => void io.stderr.write(`${say}: agent ${listed} was not updated: ${printable(why)}\n`);
   const signal = AbortSignal.timeout(UPDATE_MS);
-  const late = `the server did not answer in ${UPDATE_MS / 1000} s`;
   try {
-    const read = await call(cli, target, io, "GET", path, undefined, { signal });
-    if (read.answer === undefined && !read.refused) return not(late);
-    if (read.refused) return not(`${read.refused.code}: ${read.refused.message}`);
-    const current = read.answer?.definition;
-    const etag = read.answer?.home_etag;
-    if (!asMadeBefore(current, before)) return;
-    if (typeof etag !== "string" || etag === "") return not("the server gave no revision to save it on");
-    const { version: _version, ...kept } = current;
-    const saved = await call(cli, target, io, "PUT", `${path}/definition`, { definition: { ...kept, instructions, tools: OWN_TOOLS }, note: `${say}: tools and instructions` }, { signal, headers: { "If-Match": etag } });
-    if (saved.answer === undefined && !saved.refused) return not(`${late}: it may still take the change`);
-    if (saved.refused) return not(`${saved.refused.code}: ${saved.refused.message}`);
+    const { answer: read, refused } = await call(cli, target, io, "GET", `/agents/${encodeURIComponent(listed)}`, undefined, { signal });
+    if (read === undefined) return not(refused ? `${refused.code}: ${refused.message}` : UPDATE_LATE);
+    if (!asMadeBefore(read.definition, before)) return;
+    const { not: why } = await savedWith({ cli, target, io, agent: listed, read, change: { instructions, tools: OWN_TOOLS }, note: `${say}: tools and instructions`, signal });
+    if (why) return not(why);
     io.stderr.write(`${say}: agent ${listed} now has today's tools and instructions (nothing else changed)\n`);
   } catch (error) {
     not(error.message);
   }
+}
+
+/** The caller's own agent `agent`, as just `read`, put on `model`, the one their own `label` settings name (an id, or a
+ *  short name the server reads), under the server's gateway: so the run about to start, and each after it, is on it. One
+ *  line says the model changed, or that it did not and why, with the model the run is on; the start goes on in each case.
+ *  An agent saved since it was read (another terminal's start at the same moment) is read again, once. */
+async function onOwnModel({ cli, target, io, say, label, harness, capabilities, agent, read, model }) {
+  const gateway = capabilities.models?.route_prefix;
+  const asked = model.includes("/") || typeof gateway !== "string" ? model : `${gateway}/${model}`;
+  const signal = AbortSignal.timeout(UPDATE_MS);
+  // The model under another provider too (the person's own route to it): the agent is on it already.
+  const save = () => (`/${read.definition.model}`.endsWith(`/${model}`) ? { saved: read } : savedWith({ cli, target, io, agent, read, change: { model: asked }, note: `${say}: model`, signal }).catch((error) => ({ not: error.message })));
+  let done = await save();
+  if (done.refused?.status === 412) {
+    const now = (await call(cli, target, io, "GET", `/agents/${encodeURIComponent(agent)}`, undefined, { signal }).catch(() => undefined))?.answer;
+    if (now?.definition) (read = now), (done = await save());
+  }
+  const was = read.definition.model;
+  const { saved, refused, not } = done;
+  // A short name the server reads as the model the agent is on already: nothing changed, nothing said.
+  if (saved) return void (saved.definition?.model !== was && io.stderr.write(`${say}: agent ${agent} is now on ${printable(String(saved.definition?.model ?? asked))}, your ${label} model\n`));
+  const standard = Array.isArray(capabilities.harnesses) ? capabilities.harnesses.find((one) => one?.id === harness)?.default_model : undefined;
+  const on = `so this run is on ${printable(String(was ?? standard ?? "the server's default"))}`;
+  const unknown = refused?.status === 422 && JSON.stringify(refused).includes("definition.model");
+  io.stderr.write(`${say}: your ${label} model, ${printable(model)}, ${unknown ? `is not offered here, ${on}` : `was not set on agent ${agent}, ${on}: ${printable(not)}`}\n`);
 }
 
 /** The wait before a create another terminal is making under the same key (409 idempotency_in_progress) is sent again,
@@ -545,11 +575,12 @@ export async function startPane({ cli, target, io, say, agent, body, missing }) 
  *  bound to this checkout's GitHub repo (repoAgent); else `variable`, else the agent named `name`. On AgentRun cloud, which
  *  binds no repo and scopes ids to the workspace: `variable`, else the caller's own (ownAgent). Every agent but the repo's
  *  (which repoAgent checked from the list it read) is read before any run, the caller's own on AgentRun cloud too, and
- *  refused in words unless it suits the TUI (checkPaneAgent). A read that fails refuses: no run starts unchecked. A regular
+ *  refused in words unless it suits the TUI (checkPaneAgent). A read that fails refuses: no run starts unchecked. The
+ *  caller's own is put on `model`, the one their own settings name, if any (onOwnModel); no other agent is changed. A regular
  *  run, a new one at each start: its input --task, else none (its first turn the TUI's first message, which the run waits
  *  for), and `extra` in its body. The repo's agent's run names the checkout's repository (launch.repo): a GitHub URL in the
  *  task never picks another. */
-export async function startPaneRun({ cli, target, io, values, env, name, harness, label, variable, extra = {} }) {
+export async function startPaneRun({ cli, target, io, values, env, name, harness, label, variable, model, extra = {} }) {
   const say = `agentrun ${name}`;
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env[variable] || name;
@@ -559,7 +590,8 @@ export async function startPaneRun({ cli, target, io, values, env, name, harness
   // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
   const missing = values.agent === undefined && !repo && !hosted ? noAgentHint(name, variable) : undefined;
   const repoChecked = values.agent === undefined && !hosted && Boolean(repo);
-  if (!repoChecked) await checkPaneAgent({ cli, target, io, say, agent, harness, missing });
+  const read = repoChecked ? undefined : await checkPaneAgent({ cli, target, io, say, agent, harness, missing });
+  if (model && hosted && !env[variable]) await onOwnModel({ cli, target, io, say, label, harness, capabilities: hosted, agent, read, model });
   const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
   const body = { input: { content: values.task ?? "" }, ...(repoChecked ? { repo } : {}), ...extra, ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   const started = await startPane({ cli, target, io, say, agent, body, missing });

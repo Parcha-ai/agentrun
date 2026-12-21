@@ -11,6 +11,8 @@
 // (pane.mjs startPaneRun), on the claude-agent harness.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
@@ -45,6 +47,19 @@ export async function pinnedClaude({ env, io, platform = `${process.platform}-${
 export async function claudeToRun({ given, env, io, platform = `${process.platform}-${process.arch}`, get = fetch }) {
   const cached = CLAUDE_INTEGRITY[platform] ? join(pinnedDir(env, platform), "package", "claude") : undefined;
   return programToRun({ given, env, io, name: "claude", variable: "CLAUDE_BIN", version: CLAUDE_VERSION, peer: "the run's harness", platform, cached, pinned: () => pinnedClaude({ env, io, platform, get }) });
+}
+
+/** The model a plain `claude` of this person's starts on, as Claude Code reads it: ANTHROPIC_MODEL, else `model` in their
+ *  user settings, its long-context mark (`[1m]`) off. Undefined for none, or `default`. */
+export function ownModel(env) {
+  let model = env.ANTHROPIC_MODEL;
+  try {
+    model ||= JSON.parse(readFileSync(join(env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "settings.json"), "utf8")).model;
+  } catch {
+    // No settings, or none that read: none named.
+  }
+  const id = typeof model === "string" ? model.replace(/\[1m\]$/i, "").trim() : "";
+  return id && id !== "default" ? id : undefined;
 }
 
 /** How many times attachOf tries a passing failure, and the first wait between tries (doubled at each). */
@@ -123,7 +138,7 @@ export const CLAUDE = {
   summary: "The Claude Code TUI, pinned and unmodified, as a client of a new run on the claude-agent harness (its loop and tools run in AgentRun)",
   route: "POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/claude",
   help: [
-    ["--agent AGENT_ID", "the agent to start a run of, on the claude-agent harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude; on AgentRun cloud, AGENTRUN_CLAUDE_AGENT, else the claude agent made for you in the workspace, made when there is none)"],
+    ["--agent AGENT_ID", "the agent to start a run of, on the claude-agent harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude; on AgentRun cloud, AGENTRUN_CLAUDE_AGENT, else the claude agent made for you in the workspace, made when there is none, on the model your Claude Code settings name when the server offers it)"],
     ["--run RUN_ID", "attach to a run on the claude-agent harness that is still going, at its conversation"],
     ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message)"],
     ["--max-cost-usd USD", "the run's cap"],
@@ -149,7 +164,7 @@ export const CLAUDE = {
     if (values.run !== undefined && values.task !== undefined) io.stderr.write(`${say}: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n`);
     let agent;
     let made = false;
-    if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT" }));
+    if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT", model: ownModel(env) }));
     const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
     const path = attachPath(target, runId, "claude");
     // A run this command started whose TUI never comes to it is cancelled while it holds no work but this command's (as

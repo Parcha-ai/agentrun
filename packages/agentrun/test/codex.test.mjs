@@ -809,6 +809,8 @@ test("a run's effort from the person's Codex config: minimal is low and xhigh hi
   assert.deepEqual(["minimal", "low", "medium", "high", "xhigh"].map((level) => ownEffort(`model_reasoning_effort = "${level}"\n`)), ["low", "low", "medium", "high", "high"]);
   assert.equal(ownEffort('[profiles.fast]\nmodel_reasoning_effort = "low"\n'), undefined);
   assert.equal(ownEffort(undefined), undefined);
+  const { ownModel } = await import("../lib/codex.mjs");
+  assert.deepEqual(['model = "gpt-x"\n', "model_provider = \"openai\"\n  model='gpt-x' # mine\n", '[profiles.fast]\nmodel = "gpt-x"\n', '# model = "gpt-x"\n', undefined].map(ownModel), ["gpt-x", "gpt-x", undefined, undefined, undefined]);
 });
 
 test("the run's end while the TUI is attached closes the TUI, which would only try to reconnect, and says why", { timeout: 60_000 }, async (t) => {
@@ -903,7 +905,7 @@ const CLOUD_CAPABILITIES = { backend: "hosted", hosted: true, places: { modes: [
  *  unanswered, or "hang", never answered; `readAs: "hang"` leaves the agent's first read so.
  *  `putBarrier`: saves held until that many have come. `readAs`: the definition an agent's read answers, as one changed
  *  since the list was. `appears`: an agent listed from the first create on, as one another terminal made. */
-async function projectServer(t, { agents = [], page = 2, taken = [], missing = [], cap, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused, putRefused, putBarrier = 1, readAs, appears, noEtag } = {}) {
+async function projectServer(t, { agents = [], page = 2, taken = [], missing = [], cap, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused, putRefused, putBarrier = 1, readAs, appears, noEtag, servedAs = {}, editedBeforePut } = {}) {
   const seen = { requests: [], agents: [], runs: [], capabilities: 0, keys: [], refusedKeys: [], created: [], callers: 0, starts: [], attaches: [], puts: [] };
   const revisions = new Map();
   const etagOf = (id) => `"rev-${revisions.get(id) ?? 1}"`;
@@ -974,13 +976,20 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
       seen.puts.push({ agent: id, ifMatch: req.headers["if-match"] ?? null, body: sent });
       if (seen.puts.length < putBarrier) await new Promise((resolve) => waiting.push(resolve));
       else waiting.splice(0).forEach((resolve) => resolve());
+      // `editedBeforePut`: the agent saved by someone else just before the first save here.
+      if (editedBeforePut && seen.puts.length === 1) {
+        const mine = listed.find((agent) => agent.agent_id === id);
+        mine.definition = { ...mine.definition, ...editedBeforePut };
+        revisions.set(id, (revisions.get(id) ?? 1) + 1);
+      }
       if (putRefused === "reset") return void req.socket.destroy();
       if (putRefused === "hang") return void hung.push(res);
       if (putRefused) return json(putRefused.status, { error: { code: putRefused.code, message: putRefused.message } });
       if (req.headers["if-match"] !== etagOf(id)) return json(412, { error: { code: "precondition_failed", message: "the agent changed since it was read" } });
       revisions.set(id, (revisions.get(id) ?? 1) + 1);
       const at = listed.findIndex((agent) => agent.agent_id === id);
-      listed[at] = { agent_id: id, definition: sent.definition };
+      // `servedAs`: a short model name saved as the id it names, as AgentRun cloud saves one.
+      listed[at] = { agent_id: id, definition: { ...sent.definition, ...(servedAs[sent.definition.model] ? { model: servedAs[sent.definition.model] } : {}) } };
       return json(200, listed[at]);
     }
     const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(url.pathname);
@@ -1516,6 +1525,108 @@ test("a save of the tools that is refused, unanswered or without a revision is s
     assert.match(out.err, said);
     assert.equal(out.err.match(/was not updated/g).length, 1, out.err);
     assert.deepEqual(seen.runs.map((one) => one.agent), [A_AGENT], name);
+  }
+});
+
+/** AgentRun cloud with a model gateway, member A's agent on today's tools (`model` its own, or none), and a start of
+ *  `agentrun codex` with `config` as the person's Codex config. */
+async function modelStart(t, name, { config = 'model = "gpt-x"\n', model, flags = [], env: more = {}, ...options } = {}) {
+  const agent = madeBefore({ instructions: TODAY, tools: OWN_TOOLS, model });
+  if (model === undefined) delete agent.definition.model;
+  const capabilities = { ...CLOUD_CAPABILITIES, models: { route_prefix: "gateway" }, harnesses: [{ id: "codex", default_model: "gateway/standard" }] };
+  const { seen, base, env, dir } = await cloudWith(t, name, { agents: [agent], capabilities, ...options });
+  mkdirSync(join(dir, ".codex"), { recursive: true });
+  writeFileSync(join(dir, ".codex", "config.toml"), config);
+  const start = () => cli({ ...env, ...more }, ["codex", "--base-url", base, "--codex", join(dir, "codex"), ...flags], { cwd: join(dir, "plain") });
+  return { seen, agent, start };
+}
+
+test("a plain start puts the caller's own agent on the model their Codex config names, nothing else changed, before its run; a second start saves nothing", { timeout: 60_000 }, async (t) => {
+  for (const [at, model] of ["gateway/other", undefined].entries()) {
+    const { seen, agent, start } = await modelStart(t, `codex-model-${at}`, { model });
+    const first = await start();
+    assert.equal(first.code, 0, first.err);
+    const { version: _version, ...kept } = agent.definition;
+    assert.deepEqual(seen.puts, [{ agent: A_AGENT, ifMatch: '"rev-1"', body: { definition: { ...kept, model: "gateway/gpt-x" }, note: "agentrun codex: model" } }]);
+    assert.deepEqual(seen.requests.slice(-2), [`PUT /v2/agents/${A_AGENT}/definition`, `POST /v2/agents/${A_AGENT}/runs`], "saved before the run starts");
+    assert.ok(first.err.includes(`agentrun codex: agent ${A_AGENT} is now on gateway/gpt-x, your Codex model\n`), first.err);
+    const again = await start();
+    assert.equal(again.code, 0, again.err);
+    assert.equal(seen.puts.length, 1);
+    assert.doesNotMatch(again.err, /your Codex model/);
+  }
+  const made = await modelStart(t, "codex-model-new", { agents: [] });
+  const out = await made.start();
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(made.seen.puts.map((put) => put.body.definition.model), ["gateway/gpt-x"], "an agent made by this start too");
+});
+
+test("a model the server does not offer is said in one line with the model the run is on, and the run starts", { timeout: 60_000 }, async (t) => {
+  const putRefused = { status: 422, code: "input_invalid", message: 'definition.model "gateway/gpt-x" is not a model agent runs are served on. Use one of: gateway/a, gateway/b.' };
+  for (const [model, on] of [["gateway/other", "gateway/other"], [undefined, "gateway/standard"]]) {
+    const { seen, start } = await modelStart(t, `codex-model-refused-${on.slice(8)}`, { model, putRefused });
+    const out = await start();
+    assert.equal(out.code, 0, out.err);
+    assert.ok(out.err.includes(`agentrun codex: your Codex model, gpt-x, is not offered here, so this run is on ${on}\n`), out.err);
+    assert.doesNotMatch(out.err, /Use one of/, "the server's long list left out");
+    assert.equal(seen.runs.length, 1);
+  }
+});
+
+test("a model not saved for another reason is said in one line, and the run starts", { timeout: 60_000 }, async (t) => {
+  const cases = {
+    role: [{ putRefused: { status: 403, code: "role_denied", message: "not your role" } }, "role_denied: not your role"],
+    tools: [{ putRefused: { status: 422, code: "input_invalid", message: "definition.tools[0] is no tool" } }, "input_invalid: definition.tools[0] is no tool"],
+    dropped: [{ putRefused: "reset" }, ""],
+    unanswered: [{ putRefused: "hang" }, "the server did not answer in 10 s: it may still take the change"],
+    "no-revision": [{ noEtag: true }, "the server gave no revision to save it on"],
+  };
+  for (const [name, [options, why]] of Object.entries(cases)) {
+    const { seen, start } = await modelStart(t, `codex-model-${name}`, options);
+    const out = await start();
+    assert.equal(out.code, 0, out.err);
+    assert.ok(out.err.includes(`agentrun codex: your Codex model, gpt-x, was not set on agent ${A_AGENT}, so this run is on gateway/standard: ${why}`), out.err);
+    assert.equal(seen.runs.length, 1, name);
+  }
+});
+
+test("two plain starts at the same moment: one saves the model, the other finds it there, neither overwrites a change, and both start", { timeout: 60_000 }, async (t) => {
+  const { seen, start } = await modelStart(t, "codex-model-two", { putBarrier: 2 });
+  const [a, b] = await Promise.all([start(), start()]);
+  assert.deepEqual([a.code, b.code], [0, 0], a.err + b.err);
+  assert.deepEqual(seen.puts.map((put) => put.ifMatch), ['"rev-1"', '"rev-1"'], "the second read it again and had nothing to save");
+  assert.deepEqual([a.err, b.err].map((err) => /is now on gateway\/gpt-x/.test(err)).sort(), [false, true]);
+  assert.doesNotMatch(a.err + b.err, /was not set/);
+  assert.equal(seen.runs.length, 2);
+  // Something else saved between the read and the save: kept, the model saved over the newer revision.
+  const edited = await modelStart(t, "codex-model-edited", { editedBeforePut: { instructions: `${TODAY} Mine.` } });
+  const out = await edited.start();
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(edited.seen.puts.map((put) => [put.ifMatch, put.body.definition.instructions]), [['"rev-1"', TODAY], ['"rev-2"', `${TODAY} Mine.`]]);
+  assert.match(out.err, /is now on gateway\/gpt-x/);
+});
+
+test("a short model name the server reads as the model the agent is on already changes and says nothing", { timeout: 60_000 }, async (t) => {
+  const { start } = await modelStart(t, "codex-model-short", { config: 'model = "x"\n', model: "gateway/gpt-x", servedAs: { "gateway/x": "gateway/gpt-x" } });
+  const out = await start();
+  assert.equal(out.code, 0, out.err);
+  assert.doesNotMatch(out.err, /your Codex model/);
+});
+
+test("the model already there under another provider, no model in the config, an agent the person named, or a server of their own: no agent's model is changed", { timeout: 60_000 }, async (t) => {
+  const cases = {
+    already: { model: "openai/gpt-x" },
+    none: { config: 'model_reasoning_effort = "low"\n[profiles.fast]\nmodel = "gpt-x"\n' },
+    flag: { flags: ["--agent", A_AGENT] },
+    variable: { env: { AGENTRUN_CODEX_AGENT: A_AGENT } },
+    local: { capabilities: LOCAL_CAPABILITIES, hosted: undefined },
+  };
+  for (const [name, options] of Object.entries(cases)) {
+    const { seen, start } = await modelStart(t, `codex-model-left-${name}`, options);
+    const out = await start();
+    assert.equal(out.code, 0, out.err);
+    assert.deepEqual(seen.puts, [], name);
+    assert.equal(seen.runs.length, 1, name);
   }
 });
 
