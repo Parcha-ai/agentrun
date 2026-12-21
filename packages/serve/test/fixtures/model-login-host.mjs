@@ -54,6 +54,8 @@ const fingerprint = (token) => `sha256:${createHash("sha256").update(token, "utf
 const later = () => new Date(Date.now() + 3_600_000).toISOString();
 
 const server = createServer((req, res) => {
+  // No ask: a machine's own port watcher may GET every port that opens.
+  if (req.method !== "POST") return void res.writeHead(404).end();
   const chunks = [];
   req.on("data", (chunk) => chunks.push(chunk));
   req.on("end", () => {

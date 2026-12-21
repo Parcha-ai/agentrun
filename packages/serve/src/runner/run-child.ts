@@ -20,10 +20,10 @@ import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import { type Claim, type Command, type HeldState, type Journal, type Loop, type LoopDeps, recoveriesDone, type StopReason } from "./loop-contract.js";
 import { monotonicAt } from "./process-close.js";
-import { runProcessRedactor } from "./redact.js";
+import { cutCarriedWrites, runProcessRedactor, type Redact } from "./redact.js";
 import { commitWithin, journalReaderOf as readerOf, ReadsBusy, startAnswer } from "./big-reads.js";
 import { Channel, TurnTooLarge } from "./run-channel.js";
-import { childDeps, type ChildInit } from "./run-child-deps.js";
+import { childDeps, cutAnswers, type ChildInit } from "./run-child-deps.js";
 import { liveTick } from "./run-child-live.js";
 import { registerRunErrors } from "./run-errors.js";
 import { surviveClosedPipes } from "../closed-pipes.js";
@@ -97,18 +97,27 @@ const refused = (error: unknown): never => {
   throw error;
 };
 
+/** The cut of what the run carries, once its start made it. A model login its host supplied is held in this process alone,
+ *  so what leaves it is cut here, read at each use: its runner never holds the login. */
+let carried: () => Redact | undefined = () => undefined;
+
 /** The run's journal, the runner's of the claim: every write and read made there, under its fence. */
 function remoteJournal(claim: Claim): Journal {
+  // With nothing carried the write goes as it is.
+  const cutOf = <T>(given: T): T => {
+    const cut = carried();
+    return cut ? cutCarriedWrites(given, cut) : given;
+  };
   return {
     ...readerOf(claim.runId, (read, args) => channel.call("journal", read, args).catch(refused)),
     async commit(batches, receive) {
-      const { result, seqs } = (await commitWithin(() => channel.call("journal", "commit", [batches])).catch(refused)) as { result: Awaited<ReturnType<Journal["commit"]>>; seqs: [number, never][] };
+      const { result, seqs } = (await commitWithin(() => channel.call("journal", "commit", [cutOf(batches)])).catch(refused)) as { result: Awaited<ReturnType<Journal["commit"]>>; seqs: [number, never][] };
       for (const [index, seq] of seqs) receive(index, seq);
       return result;
     },
     publishing: (publish) => publish(),
     // Posted, in order before the commit it rides with; a refusal of it fails that commit (run-child-host.ts).
-    stage: (staged) => channel.post("journal", "stage", [staged]),
+    stage: (staged) => channel.post("journal", "stage", [cutOf(staged)]),
     mintId: () => channel.call("journal", "mintId", []) as Promise<never>,
   } as Journal;
 }
@@ -125,7 +134,7 @@ let made!: (loop: Loop) => void;
 const loopMade = new Promise<Loop>((resolve) => (made = resolve));
 
 /** The loop target the runner calls: the claim's start, then its commands and its stop. */
-channel.expose("loop", async (method, args) => {
+const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
   switch (method) {
     case "start": {
       if (loop) throw new Error("the run's process runs one claim");
@@ -136,15 +145,16 @@ channel.expose("loop", async (method, args) => {
       // Store.readJournal answers at once (a reader, its reads asynchronous): the process's own reader, each read one call.
       const readJournal = (runId: string) => readerOf(runId, (read, args) => channel.call("store", "readJournal", [runId, read, args]));
       const store = channel.remote<Store>("store", { where: init.where, readJournal });
+      const own = runProcessRedactor(init.claim.runId);
+      carried = () => own.redact.carried(init.claim.runId);
       const journal = remoteJournal(init.claim);
-      const deps = childDeps(init, store, journal, held, channel);
+      const deps = childDeps(init, store, journal, held, channel, carried);
       // The process's start to its first line (step-marks.ts), ended when its imports were: posted to its runner's log.
       const importedAt = Math.round(performance.timeOrigin + importedMs);
       deps.log?.(stepLine(init.claim.runId, "child.import", importedAt - Math.round(performance.timeOrigin), {}, importedAt));
       let read: (() => HeldState | undefined) | undefined;
       // Every secret this process holds, and the run's own tool keys carried as its runner carries them, read from what its
       // pipe handed it: its native journals cut them before they name a record.
-      const own = runProcessRedactor(init.claim.runId);
       const loopDeps: LoopDeps = {
         journal: () => journal,
         flush: () => channel.call("runner", "flush", []) as Promise<void>,
@@ -182,7 +192,7 @@ channel.expose("loop", async (method, args) => {
       made(loop);
       // The loop's held state and whether a plain stop keeps its computer, posted when either moved.
       const poll = setInterval(
-        liveTick(channel, () => read?.(), () => loop?.keepsComputer?.({ kind: "command", commandId: 0 }) === true),
+        liveTick(channel, () => read?.(), () => loop?.keepsComputer?.({ kind: "command", commandId: 0 }) === true, carried),
         LIVE_POLL_MS,
       );
       try {
@@ -212,4 +222,5 @@ channel.expose("loop", async (method, args) => {
     default:
       throw new Error(`a run's loop has no ${method}`);
   }
-});
+};
+channel.expose("loop", cutAnswers(loopCall, () => carried()));
