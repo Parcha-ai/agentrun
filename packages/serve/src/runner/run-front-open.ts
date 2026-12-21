@@ -25,8 +25,8 @@ export interface RunFrontOpen {
   /** Whether a person's stop or cancel ended the run: its clients are told the run ended (RUN_ENDED), else that the
    *  session stopped and they may attach again (SESSION_GONE). */
   readonly endedByPerson: () => boolean;
-  /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds. */
-  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs">;
+  /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds, its notice. */
+  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "notice">;
   readonly log: (line: string) => void;
 }
 

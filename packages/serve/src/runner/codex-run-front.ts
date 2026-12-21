@@ -95,6 +95,8 @@ export interface RunFront {
   held(now?: number): boolean;
   /** A turn: a named idle bound counts from now. */
   used(now?: number): void;
+  /** The notice (RunFrontOptions.notice), read now and sent to a client whose thread was answered, if one is attached. */
+  tell(): void;
   close(end?: SessionEnd): Promise<void>;
 }
 
@@ -114,6 +116,10 @@ export interface RunFrontOptions {
   readonly graceMs?: number;
   /** None by default: a caller (a test) that names one ends the hold that long after a turn, clients attached or not. */
   readonly idleMs?: number;
+  /** A line the run's clients are told once, such as that its computer is the one kept for it: a `warning` on the thread
+   *  of the first Codex client whose thread is answered once there are words (`words`, undefined while there are none or
+   *  once told), then `told`. Claude Code's screen is told none. */
+  readonly notice?: { words(): string | undefined; told(): void };
   /** A client's liveness (a test's): pinged every `heartbeatMs`, dropped after `silentMs` with nothing heard, or with
    *  more than `sendMax` bytes sent it still unsent. */
   readonly liveness?: { readonly heartbeatMs: number; readonly silentMs: number; readonly sendMax?: number };
@@ -225,6 +231,13 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   /** The session's own folder on the runner, as its thread names it (sessionFolderOf): shown to every client as the run's
    *  folder (RUN_FOLDER), never as the runner's path. */
   let sessionFolder: string | undefined;
+  /** How each Codex client whose thread was answered is told the notice: a `warning` on that thread. */
+  const noticed = new Map<WebSocket, (words: string) => boolean>();
+  const tellNotice = (): void => {
+    const words = opts.notice?.words();
+    if (words === undefined) return;
+    for (const say of noticed.values()) if (say(words)) return opts.notice!.told();
+  };
   const openedAt = Date.now();
   let joined = false;
   let leftAt = -Infinity;
@@ -299,11 +312,18 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     const attached = opts.session.attach({ send: (message) => {
       // Learned from the session's own answers about its thread alone, read before screenOut frees the id: a later one
       // corrects it. A list's entries (hooks/list's are the client's own folders) never set it.
-      sessionFolder = sessionFolderOf(message, message.method === undefined ? asked.get(message.id) : undefined) ?? sessionFolder;
+      const answers = message.method === undefined ? asked.get(message.id) : undefined;
+      sessionFolder = sessionFolderOf(message, answers) ?? sessionFolder;
       const screened = screenOut(message, asked, folders);
       if (!screened) return;
       // An item streams to this client only once its start was sent to it (clientStreams' sent).
       for (const one of streams ? streams(screened) : [screened]) if (toClient(one)) streams?.sent(one);
+      // Its thread answered: the notice goes on that thread, after the answer.
+      const threadId = answers === "thread/start" || answers === "thread/resume" ? (message.result as { thread?: { id?: unknown } } | undefined)?.thread?.id : undefined;
+      if (typeof threadId === "string") {
+        noticed.set(ws, (words) => toClient({ method: "warning", params: { threadId, message: words }, emittedAtMs: Date.now() }));
+        tellNotice();
+      }
     } }, caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: () => opts.door.interrupt() });
     let gone = false;
     const leave = () => {
@@ -311,6 +331,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       gone = true;
       clients.delete(ws);
       heard.delete(ws);
+      noticed.delete(ws);
       if (clients.size === 0) leftAt = Date.now();
       attached.close();
     };
@@ -505,6 +526,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     token,
     held: (now = Date.now()) => now - usedAt < idleMs && (clients.size > 0 || now - leftAt < graceMs || (!joined && now - openedAt < (opts.firstMs ?? 0))),
     used: (now = Date.now()) => void (usedAt = now),
+    tell: tellNotice,
     close: async (end = SESSION_GONE) => {
       clearInterval(beat);
       for (const stop of shells.values()) stop.abort();
