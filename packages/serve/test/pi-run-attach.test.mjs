@@ -6,8 +6,11 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
@@ -21,7 +24,10 @@ import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
 import { MAX_MESSAGE } from "../dist/routes/run-commands.js";
 import { runFolder } from "../dist/workspace/index.js";
-import { ATTACH_ASKED_MAX, startRunFront, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { SECRETS_FD_ENV } from "../dist/secrets.js";
+import { heldRedactor } from "../dist/runner/redact.js";
+import { heldFor } from "../dist/runner/run-child-host.js";
+import { ATTACH_ASKED_MAX, ATTACH_FD_ENV, startRunFront, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { CLAUDE_FRAME_MAX, HISTORY_WITHHELD } from "../dist/runner/claude-run-screen.js";
 import { PI_TURN_MAX, piFrameIn, piFrameOut, TOO_LONG } from "../dist/runner/pi-run-screen.js";
 import { NEW_RUN, NOT_OFFERED, TEXT_ONLY } from "../dist/runner/adapters/pi-attach.js";
@@ -414,6 +420,9 @@ for (const [where, more] of MODES) {
     await until(() => transcript(tui).includes("user: Slowly, please."), "the slow turn going", 60_000);
     tui.send({ event: { type: "abort" }, ack: "a2" });
     await until(() => events(tui, "agent_settled").some((event) => event.aborted), "the stopped turn's end", 60_000);
+    // The stop's answer comes once the door's stop returns, the turn's end once the conversation's watch sees it: either
+    // may reach the client first.
+    await until(() => tui.answer("a2"), "the stop answered", 60_000);
     assert.deepEqual(tui.answer("a2"), { ack: "a2" });
     assert.ok(!transcript(tui).includes("assistant: Done slowly."));
     assert.ok(!["completed", "failed", "cancelled", "stopped"].includes((await api("GET", `/runs/${id}`)).body.status), "the run holds");
@@ -441,23 +450,120 @@ test("the value a run holds is cut from every frame a terminal is sent, live and
   await follow(api, id, ["completed"], { deadlineMs: 120_000 });
 });
 
-test("a pi run on no sandbox takes no terminal: its blank start is refused 422 at input.content, it opens no front, and its attach is answered as a missing run's", { timeout: 120_000 }, async (t) => {
-  const { api, store, port, token } = await sandboxServe(t);
-  const blank = await api("POST", "/agents/plain/runs", { input: { content: "" } });
-  assert.equal(blank.status, 422, JSON.stringify(blank.body));
-  assert.deepEqual(blank.body.error.fields.map((f) => [f.field, f.reason]), [["input.content", "missing"]]);
-  const run = await api("POST", "/agents/plain/runs", { input: { content: "Say hi." } });
-  assert.equal(run.status, 202, JSON.stringify(run.body));
-  const id = run.body.run_id;
-  await follow(api, id, ["completed"], { deadlineMs: 60_000 });
-  assert.deepEqual(await store.agentAttaches.of(id), [], "no front handed over");
-  const answer = (runId) => new Promise((resolve, reject) => {
-    const socket = connect(port, "127.0.0.1");
-    const chunks = [];
-    socket.on("data", (chunk) => chunks.push(chunk)).once("error", reject);
-    socket.once("close", () => resolve(Buffer.concat(chunks).toString("latin1")));
-    socket.write([`GET /v2/runs/${runId}/attach/pi HTTP/1.1`, `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
-    setTimeout(() => socket.destroy(), 5_000).unref();
+/** The processes this test's own process started, at any depth (a run's own process among them, and what that starts),
+ *  each with the environment it started with, by pid: Linux's /proc. A process gone while it is read is left out. */
+async function descendants() {
+  const parent = new Map();
+  for (const name of await readdir("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    const stat = await readFile(`/proc/${name}/stat`, "utf8").catch(() => undefined);
+    // The parent's pid is the field after the state, which follows the command's name in parentheses (a name may hold
+    // spaces and parentheses of its own).
+    const ppid = stat === undefined ? undefined : Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+    if (ppid) parent.set(Number(name), ppid);
+  }
+  const ours = (pid) => {
+    for (let at = parent.get(pid); at !== undefined; at = parent.get(at)) if (at === process.pid) return true;
+    return false;
+  };
+  const found = new Map();
+  for (const pid of parent.keys()) {
+    const environ = ours(pid) ? await readFile(`/proc/${pid}/environ`, "utf8").catch(() => undefined) : undefined;
+    if (environ !== undefined) found.set(pid, environ.split("\0"));
+  }
+  return found;
+}
+
+// The rule read where the runner decides, checked while the run works: its spec opens no front (no hand-over is written
+// as its session opens), and in a run's own process its runner hands the process no front's listening socket (fd 6, named
+// by ATTACH_FD_ENV) and the process opens none. Its runner's side of the hand-over (heldFor) is the next test's.
+for (const [where, more] of MODES) {
+  test(`${where}: a pi run on no sandbox takes no terminal: its blank start is refused 422 at input.content; while it works it has no front, no hand-over and no front's socket handed to its process, and its attach is answered as a missing run's`, { timeout: 120_000 }, async (t) => {
+    const lines = [];
+    const { api, store, port, token, data } = await sandboxServe(t, more.childRuns ? { childRuns: { ...more.childRuns, log: (line) => lines.push(line) } } : more);
+    const blank = await api("POST", "/agents/plain/runs", { input: { content: "" } });
+    assert.equal(blank.status, 422, JSON.stringify(blank.body));
+    assert.deepEqual(blank.body.error.fields.map((f) => [f.field, f.reason]), [["input.content", "missing"]]);
+    const answer = (runId) => new Promise((resolve, reject) => {
+      const socket = connect(port, "127.0.0.1");
+      const chunks = [];
+      socket.on("data", (chunk) => chunks.push(chunk)).once("error", reject);
+      socket.once("close", () => resolve(Buffer.concat(chunks).toString("latin1")));
+      socket.write([`GET /v2/runs/${runId}/attach/pi HTTP/1.1`, `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+      setTimeout(() => socket.destroy(), 5_000).unref();
+    });
+    const before = new Set((await descendants()).keys());
+    // Its one turn waits for `go`: the run works until the test makes it.
+    const go = join(data, "go");
+    const run = await api("POST", "/agents/plain/runs", { input: { content: `Answer once ${go} exists.` } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    // Its input on its timeline: its session is open, and a front its spec opened would be handed over by now (the spec
+    // opens it as the session opens, before the input is placed).
+    await follow(api, id, ["working"], { deadlineMs: 60_000, done: (rows) => rows.some((row) => row.kind === "user_message") });
+    assert.deepEqual(await store.agentAttaches.of(id), [], "no front handed over while it works");
+    assert.equal(await answer(id), await answer("no-such-run"), "its attach answered as a missing run's while it works");
+    if (more.childRuns) {
+      const started = [...(await descendants())].filter(([pid]) => !before.has(pid));
+      assert.ok(started.some(([, env]) => env.some((one) => one.startsWith(`${SECRETS_FD_ENV}=`))), "the run's own process found among those the test's process started");
+      assert.deepEqual(started.filter(([, env]) => env.some((one) => one.startsWith(`${ATTACH_FD_ENV}=`))).map(([pid]) => pid), [], "no front's listening socket handed to the run's process");
+    }
+    await writeFile(go, "");
+    await follow(api, id, ["completed"], { deadlineMs: 60_000 });
+    assert.deepEqual(await store.agentAttaches.of(id), [], "no front handed over");
+    assert.deepEqual(lines.filter((line) => line.includes("codex-run-front")), [], "the run's process never opened a front");
+    assert.equal(await answer(id), await answer("no-such-run"));
   });
-  assert.equal(await answer(id), await answer("no-such-run"));
+}
+
+// The runner's side of a run in its own process (run-child-host.ts heldFor): the hand-over the process asks for, on the
+// listener its runner handed it, is written under the run's CLI alone, which a pi run has only on a sandbox. A process
+// whose spec ignored the rule is still refused here.
+test("a run's own process may hand over its front under pi only for a pi run on a sandbox: the runner's side refuses any other pi run's", async (t) => {
+  const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-pi-held-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const asked = [];
+  for (const computer of [{ kind: "none" }, { kind: "sandbox", provider: "docker" }]) {
+    const { server, runners: [store] } = await stores({ runners: 1 });
+    await queue(server, "run-1");
+    const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs: 60_000 });
+    const deps = { env: {}, data, journal: (one) => store.journal(one), store, sealKey: Buffer.alloc(32, 7), routeOf: async () => assert.fail("no pi route"), computerForClaim: async () => ({ release: async () => {} }), serverFacts: () => ({}) };
+    // A pi run (its harness the default) on a revision whose computer is `computer`, its runner having handed its process
+    // a front's listener.
+    const reads = { claim, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { input: { content: "hi" }, place: RUNNER }, revision: { kind: "agentic", body: { instructions: "Answer.", computer } }, claimed: {}, front: { port: 4_321 } };
+    const side = heldFor(deps, reads, heldRedactor((words) => words), () => {});
+    t.after(() => side.release().catch(() => {}));
+    asked.push([computer.kind, await side.held.codexAttachPut(secret()), (await store.agentAttaches.of(claim.runId)).map((row) => row.cli)]);
+  }
+  assert.deepEqual(asked, [["none", false, []], ["sandbox", true, ["pi"]]], "refused off a sandbox, written under pi on one");
+});
+
+// A client's turn reaches the run's door under an id the hub makes for it (adapters/pi-attach.ts, randomUUID), which the
+// run's message is written under and its turn is taken by (turn-messages.ts sendAfterTurn): two turns under one id would
+// leave the second untaken. No frame a client sends picks it.
+test("a pi client's turn reaches the door under an id the hub makes, never one the client sent: the same words under the same ack again, or a frame naming ids of its own, each go under a fresh id", async (t) => {
+  const { front, turns, go } = await piFront(t);
+  go();
+  const client = await dialPi(t, front);
+  const named = { id: "mine-1", message_id: "mine-1", requestId: "mine-1", sendId: "mine-1" };
+  const sent = [
+    { event: { type: "prompt", message: "same words" }, ack: "k1" },
+    { event: { type: "prompt", message: "same words" }, ack: "k1" },
+    { event: { type: "steer", message: "same words" }, ack: "k2", ...named },
+    { event: { type: "follow_up", message: "same words" }, ack: "mine-1", ...named },
+  ];
+  // One at a time, each once answered: an ack is sent again only once it is free.
+  for (const frame of sent) {
+    const was = client.got.filter((f) => f.ack === frame.ack).length;
+    client.send(frame);
+    await until(() => client.got.filter((f) => f.ack === frame.ack).length === was + 1, `${frame.ack} answered`);
+  }
+  // A turn naming an id in its event is not its text alone: refused, and never at the door.
+  client.send({ event: { type: "prompt", message: "same words", id: "mine-2" }, ack: "k3" });
+  await until(() => client.answer("k3"), "k3 answered");
+  assert.equal(client.answer("k3").error?.message, TEXT_ONLY);
+  assert.deepEqual(client.got.filter((f) => f.ack !== undefined && f.ack !== "k3").map((f) => f.error), [undefined, undefined, undefined, undefined], "the four turns taken");
+  assert.deepEqual(turns.map((turn) => turn.text), ["same words", "same words", "same words", "same words"]);
+  assert.ok(turns.every((turn) => /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(turn.id)), `each id the hub's own: ${JSON.stringify(turns.map((turn) => turn.id))}`);
+  assert.equal(new Set(turns.map((turn) => turn.id)).size, turns.length, "each turn under an id of its own");
 });
