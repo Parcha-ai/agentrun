@@ -272,6 +272,10 @@ export function gitIdentity(runId: string): Record<string, string> {
 export const DEV_SERVICES_HELPER = "/usr/local/bin/agentrun-dev-services";
 /** How long the services' start may take: a first start makes the cluster. */
 export const DEV_SERVICES_MS = 90_000;
+/** The deadline of a services start over its wait (its stat, its start and its reads), and of its stop over its own. */
+export const DEV_SERVICES_GRACE_MS = 10_000;
+/** How long a hung start's stop may take: the helper's own wait for each server's end is half of it. */
+export const DEV_SERVICES_STOP_MS = 20_000;
 
 /** The variables `agentrun-dev-services start` printed (`export NAME=value ...` lines), DEV_SERVICES_ENV's alone, each a
  *  value with no space, quote or shell character. */
@@ -291,22 +295,34 @@ export function devServicesEnv(printed: string): Record<string, string> {
 /** The dev box image's PostgreSQL and Valkey, started once a sandbox is made, where its image has `agentrun-dev-services`:
  *  as a process of their own that leaves them running to the sandbox's end (orphans "keep"), never inside a model's
  *  command, whose end ends what it started (computer test/docker/dev-services-lasting.docker.test.mjs). Their variables
- *  (devServicesEnv), or none where the image has no helper or its start fails or takes past DEV_SERVICES_MS (the helper
- *  then killed): told in the log, never the session's failure. */
-export async function devServices(client: ComputerClient, signal: AbortSignal, log?: (line: string) => void): Promise<Record<string, string>> {
+ *  (devServicesEnv), or none where the image has no helper, its start fails or takes past DEV_SERVICES_MS (the helper then
+ *  killed and the services stopped), or the computer leaves a call of it unanswered past the start's one deadline: told in
+ *  the log, never the session's failure. */
+export async function devServices(client: ComputerClient, signal: AbortSignal, log?: (line: string) => void, times: { readonly waitMs?: number; readonly deadlineMs?: number } = {}): Promise<Record<string, string>> {
+  const waitMs = times.waitMs ?? DEV_SERVICES_MS;
+  // One deadline over every call of the start (the stat, the start, its wait, its output, the env read): a computer that
+  // holds a call open without answering costs the box this long at most, then it goes on without the services.
+  const bound = { signal: AbortSignal.any([signal, AbortSignal.timeout(times.deadlineMs ?? waitMs + DEV_SERVICES_GRACE_MS)]) };
   try {
     // An image without the helper: a stat refused, and nothing started.
-    if (!(await call(client, "files.stat", { path: DEV_SERVICES_HELPER }, { signal }).then(() => true, () => false))) return {};
-    const started = await call<{ id: string }>(client, "process.start", { argv: [DEV_SERVICES_HELPER, "start"], cwd: BOX_CWD, orphans: "keep" }, { signal });
-    const waited = await call<{ running: boolean; exitCode?: number | null }>(client, "process.wait", { id: started.id, timeoutMs: DEV_SERVICES_MS }, { signal });
-    // A helper still running at its bound (hung): ended, so it holds nothing of the box's, and none of its variables given.
-    if (waited.running) await call(client, "process.signal", { id: started.id, signal: "KILL" }, { signal }).catch(() => undefined);
-    const read = await call<{ data: string }>(client, "process.read", { id: started.id, stream: "stdout", offset: 0 }, { signal });
+    if (!(await call(client, "files.stat", { path: DEV_SERVICES_HELPER }, bound).then(() => true, () => false))) return {};
+    const started = await call<{ id: string }>(client, "process.start", { argv: [DEV_SERVICES_HELPER, "start"], cwd: BOX_CWD, orphans: "keep" }, bound);
+    const waited = await call<{ running: boolean; exitCode?: number | null }>(client, "process.wait", { id: started.id, timeoutMs: waitMs }, bound);
+    if (waited.running) {
+      // A helper still running at its bound (hung): ended, none of its variables given, and a server it had started already
+      // stopped (its stop, bounded, best effort): a start killed so never runs its own rollback.
+      await call(client, "process.signal", { id: started.id, signal: "KILL" }, bound).catch(() => undefined);
+      const stopping = { signal: AbortSignal.any([signal, AbortSignal.timeout(DEV_SERVICES_STOP_MS + DEV_SERVICES_GRACE_MS)]) };
+      await call(client, "exec.run", { argv: [DEV_SERVICES_HELPER, "stop"], cwd: BOX_CWD, env: { AGENTRUN_DEV_STOP_SECONDS: String(Math.floor(DEV_SERVICES_STOP_MS / 2_000)) }, timeoutMs: DEV_SERVICES_STOP_MS }, stopping).catch(() => undefined);
+      log?.("codex-attach: the box's PostgreSQL and Redis did not start in time: stopped");
+      return {};
+    }
+    const read = await call<{ data: string }>(client, "process.read", { id: started.id, stream: "stdout", offset: 0 }, bound);
     // A name the box's environment already has (an image built from the dev one that sets its own DATABASE_URL) is the
     // image's: never given over it.
-    const box = await call<{ exitCode: number | null; stdout: string }>(client, "exec.run", { argv: ["env", "-0"], timeoutMs: IMAGE_ENV_READ_MS }, { signal }).catch(() => undefined);
+    const box = await call<{ exitCode: number | null; stdout: string }>(client, "exec.run", { argv: ["env", "-0"], timeoutMs: IMAGE_ENV_READ_MS }, bound).catch(() => undefined);
     const has = new Set(box?.exitCode === 0 ? unb64(box.stdout).split("\0").map((kv) => kv.slice(0, kv.indexOf("="))).filter(Boolean) : []);
-    const env = waited.running || waited.exitCode !== 0 ? {} : Object.fromEntries(Object.entries(devServicesEnv(unb64(read.data))).filter(([name]) => !has.has(name)));
+    const env = waited.exitCode !== 0 ? {} : Object.fromEntries(Object.entries(devServicesEnv(unb64(read.data))).filter(([name]) => !has.has(name)));
     log?.(Object.keys(env).length ? `codex-attach: the box's PostgreSQL and Redis are up (${Object.keys(env).join(", ")})` : "codex-attach: the box's PostgreSQL and Redis did not start");
     return env;
   } catch (e) {

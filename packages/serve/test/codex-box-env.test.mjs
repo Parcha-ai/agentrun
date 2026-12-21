@@ -67,7 +67,7 @@ test("a commit made in the box is the run's, in a neutral name at an address no 
   assert.equal(gitIdentity("a b@c").GIT_AUTHOR_EMAIL, "run-a-b-c@agentrun.invalid");
 });
 
-test("a services helper still running at its bound is killed, and none of its variables given", async () => {
+test("a services helper still running at its bound is killed, the services it may have started are stopped (bounded), and none of its variables given", async () => {
   const calls = [];
   const client = {
     async call(method, params) {
@@ -75,14 +75,30 @@ test("a services helper still running at its bound is killed, and none of its va
       if (method === "files.stat") return { ok: true, value: { type: "file" } };
       if (method === "process.start") return { ok: true, value: { id: "hung" } };
       if (method === "process.wait") return { ok: true, value: { running: true, exitCode: null } };
-      if (method === "process.read") return { ok: true, value: { data: b64(PRINTED) } };
       if (method === "process.signal") return { ok: true, value: {} };
+      if (method === "exec.run") return { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
       throw new Error(`unexpected ${method}`);
     },
   };
   assert.deepEqual(await devServices(client, new AbortController().signal), {});
   assert.deepEqual(calls.find(({ method }) => method === "process.wait").params, { id: "hung", timeoutMs: 90_000 });
   assert.deepEqual(calls.find(({ method }) => method === "process.signal")?.params, { id: "hung", signal: "KILL" }, "killed at its bound");
+  const stop = calls.find(({ method }) => method === "exec.run");
+  assert.deepEqual(stop?.params.argv, ["/usr/local/bin/agentrun-dev-services", "stop"], "then its stop, as its rollback never ran");
+  assert.ok(stop.params.timeoutMs > 0 && stop.params.timeoutMs <= 20_000, "bounded");
+  assert.deepEqual(calls.map(({ method }) => method), ["files.stat", "process.start", "process.wait", "process.signal", "exec.run"], "nothing read after");
+});
+
+test("a computer that never answers a call of the start (a hung stat) costs the box the start's one deadline at most: it goes on without the services", async () => {
+  const client = {
+    call: (method, _params, options) => new Promise((resolve, reject) => {
+      // Never answered: only the caller's signal ends it.
+      options?.signal?.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+    }),
+  };
+  const at = Date.now();
+  assert.deepEqual(await devServices(client, new AbortController().signal, undefined, { waitMs: 200, deadlineMs: 300 }), {});
+  assert.ok(Date.now() - at < 5_000, `gone on after the deadline: ${Date.now() - at} ms`);
 });
 
 test("a name the box's own environment already sets (an image built from the dev one with its own DATABASE_URL) is the image's: the services' value is never given over it", async () => {
