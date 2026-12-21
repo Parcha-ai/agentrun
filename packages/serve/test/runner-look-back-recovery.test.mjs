@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID as root } from "@earendil-works/pi-durable";
+import { watchCommandsAt } from "../dist/store/command-wake.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { heldRedactor } from "../dist/runner/redact.js";
@@ -92,7 +93,7 @@ async function resume(t, { entries, submissions, pi, state = "new", workflowFirs
     return stage(patch);
   };
   const wakes = [];
-  t.after(store.watchCommands((event) => wakes.push(event)));
+  t.after(watchCommandsAt(store.where, (event) => wakes.push(event)));
   if (submissions) {
     const open = Harness.open;
     t.mock.method(Harness, "open", async (...args) => {
