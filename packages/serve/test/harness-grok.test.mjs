@@ -10,9 +10,8 @@
 //     env AGENTRUN_TEST_GROK_BINARY=<binary> node --test test/harness-grok.test.mjs"
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { scratch } from "./support.mjs";
@@ -168,10 +167,10 @@ test("the real Grok Build through serve: installed from its pinned binary and li
   const adapter = await harnessOf(env, "grok").adapter(env, { model: { provider: MODEL_PROVIDER, modelId: "grok-4.7" }, models: { getModel: () => undefined } });
   const calls = [];
   const echo = { name: "echo", description: "Echo the text back.", inputSchema: { type: "object", properties: { text: { type: "string" } } }, replay: "never", call: async (args) => (calls.push(args), { text: `ECHO:${args.text}` }) };
-  // A session folder with a short path: Grok then puts its agent host's socket in the session's HOME. Under a longer one
-  // it picks a folder of its own outside it (/tmp/grok-<uid>, or /run/user/<uid>/grok-<uid> where that folder is there).
-  const dir = mkdtempSync(join(tmpdir(), "g-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // A session folder with a long path, as a server's run folders are: the agent host's socket is in a folder of the
+  // start's own, whatever the session's HOME is.
+  const dir = join(top, "a-long-session-folder-name".repeat(3), "session");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const writer = await memorySessionStore().open("s1");
   const booked = [];
   const booking = await modelPortFor(writer, { key: "s1", onEvent: (event) => void (event.type === "request_end" && booked.push(event)) });
