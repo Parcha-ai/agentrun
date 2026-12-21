@@ -46,7 +46,7 @@ const redact = (text) => text.replaceAll(SECRET, "[redacted]");
 /** A front on a session that answers every request it is sent and keeps each record put into its thread, and each row it
  *  writes for the run's timeline (`rows`); `shell` (none: a run with no computer) and the door's `check` as a row gives
  *  them. `submit`: a turn's door, the row's own. */
-async function front(t, { shell, check, submit = async () => {} } = {}) {
+async function front(t, { shell, check, submit = async () => {}, shellRow } = {}) {
   const records = [];
   const rows = [];
   const reached = [];
@@ -60,7 +60,7 @@ async function front(t, { shell, check, submit = async () => {} } = {}) {
     listen: { bind: "127.0.0.1" },
     redact,
     ...(shell ? { shell } : {}),
-    shellRow: async (row) => void rows.push(row),
+    shellRow: shellRow ?? (async (row) => void rows.push(row)),
   });
   t.after(() => opened.close());
   const ws = new WebSocket(`ws://127.0.0.1:${opened.port}`, { headers: { authorization: `Bearer ${opened.token}` } });
@@ -105,6 +105,49 @@ test("a person's !command runs in the run's computer, is told the client as Code
   await until(() => records.length === 1, "the record");
   assert.match(records[0], /^<user_shell_command>\n<command>\necho bang-out\n<\/command>\n<result>\nExit code: 0\n[\s\S]*Output:\nbang-out\n/);
   assert.ok(!reached.includes("thread/shellCommand"), "the session never sees it: Codex would run it on the runner's own shell");
+});
+
+test("a person's first !command on the run's timeline tells their client once, as Codex's warning line, that every reader of the run can see it; a second does not, and the line is in no record, row or turn", async (t) => {
+  const { SHELL_TIMELINE_NOTICE } = await import("../dist/runner/codex-run-front.js");
+  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 0, output: "bang-out\n", timedOut: false }) };
+  const { got, send, records, rows } = await front(t, { shell, check: async (text) => text });
+  const notices = () => got.filter((m) => m.method === "warning");
+  send("thread/shellCommand", { threadId: "th-1", command: "echo one" });
+  await until(() => rows.length === 1 && notices().length === 1, "the first command's row and its line");
+  assert.deepEqual(notices()[0].params, { threadId: "th-1", message: SHELL_TIMELINE_NOTICE });
+  assert.equal(notices()[0].id, undefined, "a notification, not an answer");
+  send("thread/shellCommand", { threadId: "th-1", command: "echo two" });
+  await until(() => rows.length === 2 && records.length === 2, "the second command's row and record");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(notices().length, 1, "told once");
+  const kept = JSON.stringify({ records, rows });
+  assert.ok(!kept.includes("timeline") && !kept.includes(SHELL_TIMELINE_NOTICE), "the line is in no record and no row");
+  const turns = got.filter((m) => m.method === "turn/started").length;
+  assert.equal(turns, 2, "one turn for each command, none for the line");
+});
+
+test("a !command that is not on the run's timeline tells nothing: one refused, or whose row is not written; the first one that is, tells the line", async (t) => {
+  const { SHELL_TIMELINE_NOTICE } = await import("../dist/runner/codex-run-front.js");
+  let refuse = true;
+  let failRow = false;
+  const rows = [];
+  const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 0, output: "out\n", timedOut: false }) };
+  const check = async (text) => (refuse ? Promise.reject(new Error("not this one")) : text);
+  const { got, send, records } = await front(t, { shell, check, shellRow: async (row) => (failRow ? Promise.reject(new Error("journal refused")) : void rows.push(row)) });
+  const notices = () => got.filter((m) => m.method === "warning");
+  send("thread/shellCommand", { threadId: "th-1", command: "echo refused" });
+  await until(() => got.filter((m) => m.method === "turn/completed").length === 1, "the refused command's turn ends");
+  refuse = false;
+  failRow = true;
+  send("thread/shellCommand", { threadId: "th-1", command: "echo unwritten" });
+  await until(() => records.length === 1, "the record of the command whose row failed");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.deepEqual(notices(), [], "nothing on the timeline, nothing told");
+  failRow = false;
+  send("thread/shellCommand", { threadId: "th-1", command: "echo written" });
+  await until(() => notices().length === 1, "the line, once a row is written");
+  assert.equal(notices()[0].params.message, SHELL_TIMELINE_NOTICE);
+  assert.equal(rows.length, 1);
 });
 
 test("a held value the command prints is cut on the client's screen and in the thread's record", async (t) => {
@@ -648,13 +691,25 @@ test("the pinned Codex TUI: a !command runs in the run's computer, its output on
   // Its output names the held value; the command does not (what the TUI typed is its own to show).
   await typed("!echo bang-out $(echo uryq-inyhr-7s3n9p | tr a-z n-za-m)");
   await until(() => screen().includes("bang-out [redacted]"), "the command's output on screen, the held value cut", 60_000).catch(shownOnFail);
+  // The TUI is told, once, that the command is on the run's timeline: Codex 0.174 shows an app-server `warning` as its
+  // footer's count, its words in the Warnings view (F2). A second command adds none.
+  const noticed = "anyone who can read this run can see";
+  await until(() => screen().includes("⚠ 1 warning"), "the warning's count in the footer", 30_000).catch(shownOnFail);
+  await typed("!echo second-bang");
+  await until(() => screen().includes("second-bang"), "the second command's output on screen", 60_000).catch(shownOnFail);
   await new Promise((resolve) => setTimeout(resolve, 2_000));
-  screen();
+  assert.ok(screen().includes("⚠ 1 warning") && !/⚠ \d+ warnings/.test(screen()), "still one warning");
+  tmux("send-keys", "-t", "t", "F2");
+  await until(() => screen().includes(noticed), "its words in the Warnings view", 10_000).catch(shownOnFail);
+  assert.match(screen(), /Warnings · 1 of 1/, "one warning");
+  tmux("send-keys", "-t", "t", "Escape");
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
   await typed("what did that print");
   await until(() => (screen(), bodies.length >= 1), "the next turn reached the model", 120_000).catch(shownOnFail);
   await until(() => screen().includes(SAY.content[0].text), "the answer on screen", 60_000).catch(shownOnFail);
   const asked = bodies.join("\n");
   assert.ok(asked.includes("user_shell_command") && asked.includes("bang-out [redacted]"), "the model's next turn has the command's record, cut");
+  assert.ok(!asked.includes(noticed), "never the timeline line: it is the client's alone");
   assert.ok(!asked.includes(SECRET), "never the held value");
 });
 

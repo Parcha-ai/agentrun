@@ -144,6 +144,10 @@ export const ATTACH_SEND_MAX = 8 << 20;
 export const NO_COMPUTER = "agentrun: this run has no computer with bash granted, so a ! command has nowhere to run: give its agent a computer (a sandbox) and the bash tool";
 /** The most `!command`s one client runs at once: one past it is refused in words until one ends. */
 export const USER_SHELLS_MAX = 4;
+/** What a person's client is told once, the first time a `!command` of theirs is on the run's timeline: a line Codex's TUI
+ *  shows as a warning (app-server's `warning` notification, `{ threadId, message }`). It is the client's alone: never in
+ *  the thread's record, the timeline or the run's messages, and no turn. */
+export const SHELL_TIMELINE_NOTICE = "Commands you run with ! and their output are on this run's timeline, which anyone who can read this run can see.";
 
 /** `raw`, a command's output, as kept: cut by the run's redactor (`redact`) before it is cut at `cap` characters, never
  *  after, so no value the redactor holds is left in part at the cut. Only the first `cap` plus `carry` characters are
@@ -208,6 +212,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   /** A person's `!command`s running, by the turn the front made for each: a client's stop of that turn stops the command
    *  in the computer, and the front's close stops them all. */
   const shells = new Map<string, AbortController>();
+  /** The people told SHELL_TIMELINE_NOTICE while this front is up (the run's claim), by the person the server named at the
+   *  attach; clients that name no one are one. Told once each, whichever of their clients ran the command. */
+  const toldTimeline = new Set<string>();
   /** The session's own folder on the runner, as its thread names it (sessionFolderOf): shown to every client as the run's
    *  folder (RUN_FOLDER), never as the runner's path. */
   let sessionFolder: string | undefined;
@@ -424,7 +431,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         const ms = completedAt - startedAt;
         if (opts.session.record) await opts.session.record(opts.redact(userShellRecord(toRun, exitCode, ms, shown))).catch((error: unknown) => opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`));
         // The row takes the record's own parts, cut as the record is: never the output as it came.
-        if (opts.shellRow) await opts.shellRow({ command: opts.redact(toRun), exitCode, durationMs: ms, output: opts.redact(recordOutput(shown)) }).catch((error: unknown) => opts.log?.(`codex-run-front: a person's command's row did not reach the run's timeline: ${error instanceof Error ? error.name : "failure"}`));
+        const onTimeline = opts.shellRow
+          ? await opts.shellRow({ command: opts.redact(toRun), exitCode, durationMs: ms, output: opts.redact(recordOutput(shown)) }).then(() => true, (error: unknown) => (opts.log?.(`codex-run-front: a person's command's row did not reach the run's timeline: ${error instanceof Error ? error.name : "failure"}`), false))
+          : false;
+        // Its person is told, once, that it is there for every reader of the run: this client's line alone.
+        const person = caller?.caller ?? "";
+        if (onTimeline && !toldTimeline.has(person)) {
+          toldTimeline.add(person);
+          toClient({ method: "warning", params: { threadId, message: SHELL_TIMELINE_NOTICE }, emittedAtMs: Date.now() });
+        }
       }
       opts.log?.(ran ? `codex-run-front: a person's command ran in the computer (exit ${exitCode === undefined ? "unknown" : (exitCode ?? "signal")}, ${completedAt - startedAt} ms)` : "codex-run-front: a person's command was not run");
     }
