@@ -103,6 +103,26 @@ The local Chrome's options, in `cdpProvider({ chrome: { ... } })`:
 | `args` | Extra Chrome flags, added after the package's own. |
 | `sandbox` | Chrome's own sandbox, on unless `false`. When absent, `PI_BROWSER_NO_SANDBOX=1` turns it off. Turn it off only where Chrome cannot start its sandbox (root, a container, restricted user namespaces), and only for pages you trust. A Chrome that exits before it opens its debugging port fails the create with its last lines of stderr, and with this hint when it aborted or named the sandbox. |
 
+### Attaching to a host-owned browser over CDP
+
+When the host already owns a running Chrome and exposes a CDP endpoint (either a direct `ws://` or `wss://` debugger URL, or an `http(s)://` debugging origin that `/json/version` resolves to one), pass `endpoint` to `cdpProvider` and pair it with `cdpDriver()`:
+
+```js
+import { cdpProvider } from "@parcha/pi-browser/providers/cdp";
+import { cdpDriver } from "@parcha/pi-browser/driver/cdp";
+
+// Read the existing browser's CDP endpoint (ws://, wss://, or http(s)://) from host configuration.
+const provider = cdpProvider({ endpoint: process.env.BROWSER_CDP_URL });
+const driver = cdpDriver();
+// Pass provider (`provider: () => provider`) and driver to createBrowserExtension(...).
+```
+
+Lease semantics in endpoint mode:
+
+- **One existing browser per provider.** Endpoint mode leases the existing browser at `endpoint` and attaches every lease to that same browser (`caps.sharedBrowser` is `true`, `caps.profiles` is `false`, and `downloads` is omitted). Two tasks that need isolation should start with separately assigned browsers and endpoints.
+- **The host owns the browser's lifetime.** Closing an opened driver (`close()`) detaches from the target and closes its WebSocket without stopping Chrome, so another connection can still attach. Calling `provider.release(session)` leaves Chrome running and marks that lease's `provider.status(session)` as `"gone"`; releasing the same lease again is idempotent. Stopping or retaining Chrome and revoking the endpoint stay with the host.
+- **Session vault (`ownBrowser`).** By default, endpoint mode omits `vault` so a shared browser is not offered to a session vault. Set `ownBrowser: true` only when the host started that browser exclusively for this run; never set it for a shared browser.
+
 A host passes the provider it wants; see [For hosts](#for-hosts).
 
 ## Take over and hand back

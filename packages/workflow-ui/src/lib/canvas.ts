@@ -1,3 +1,4 @@
+import { format, kindLabel, workflowLabels } from "../labels";
 // What the canvas offers on a workflow, worked out from the document alone: where a node can go (the insert points),
 // what can be done to a node (its menu's actions, each one of the DSL's pure edits), the node each issue is drawn on,
 // and the text an edit's document is written as. Whether an action is allowed is never judged here: the canvas runs the
@@ -101,21 +102,14 @@ export function selectionAfter(result: EditResult, selected: string | null, adds
 export type NodeAction = { id: string; label: string; hint?: string; group: "edit" | "move" | "wrap" | "unwrap" | "branch" | "delete"; run: (doc: WorkflowDocument) => EditResult; adds?: boolean };
 
 const WRAPS: WrapKind[] = ["chain", "map", "loop", "route", "parallel"];
-const WRAP_HINTS: Record<Exclude<WrapKind, "parallel">, string> = {
-  chain: "Puts it in a group of steps that run one after another.",
-  map: "Runs it once for each item in a list, such as each uploaded document.",
-  loop: "Runs it again until a check passes, up to a set number of times.",
-  route: "Makes it one branch of a choice: a question or a value picks which branch runs.",
-};
-
 /** The actions the menu of `node` lists. Each is listed where the node's place and kind give it a meaning; whether the
  *  DSL takes it there is found by running it. Adding a branch takes a node from the palette, so it is not here. */
-export function nodeActions(doc: WorkflowDocument, node: GraphNode): NodeAction[] {
+export function nodeActions(doc: WorkflowDocument, node: GraphNode, words = workflowLabels): NodeAction[] {
   const { path, kind } = node;
   const at = locate(doc, path);
-  const out: NodeAction[] = [{ id: "duplicate", label: "Duplicate", hint: "Adds a copy right after it.", group: "edit", run: (d) => duplicate(d, path), adds: true }];
+  const out: NodeAction[] = [{ id: "duplicate", label: words.duplicateAction, hint: words.duplicateHint, group: "edit", run: (d) => duplicate(d, path), adds: true }];
   if (at && (at.slot === "steps" || at.slot === "branches")) {
-    const [back, on] = at.slot === "steps" ? ["Move up", "Move down"] : ["Move left", "Move right"];
+    const [back, on] = at.slot === "steps" ? [words.moveUp, words.moveDown] : [words.moveLeft, words.moveRight];
     const siblings = nodeAt(doc, at.parentPath)?.[at.slot];
     if (at.index > 0) out.push({ id: "back", label: back, group: "move", run: (d) => move(d, path, at.parentPath, at.slot, at.index - 1) });
     if (Array.isArray(siblings) && at.index + 1 < siblings.length) out.push({ id: "on", label: on, group: "move", run: (d) => move(d, path, at.parentPath, at.slot, at.index + 2) });
@@ -124,25 +118,25 @@ export function nodeActions(doc: WorkflowDocument, node: GraphNode): NodeAction[
   const steps = at?.slot === "steps" ? nodeAt(doc, at.parentPath)?.steps : undefined;
   const next = at && Array.isArray(steps) && at.index + 1 < steps.length ? `${at.parentPath}/steps/${at.index + 1}` : null;
   for (const w of WRAPS) {
-    if (w === "parallel" && next) out.push({ id: "wrap-parallel-next", label: "Wrap in parallel with the next step", hint: "Runs it and the next step side by side, each from the same starting point.", group: "wrap", run: (d) => wrap(d, [path, next], "parallel") });
-    else if (w === "parallel") out.push({ id: "wrap-parallel", label: "Wrap in parallel", hint: "Runs it side by side with other steps; a parallel takes two or more.", group: "wrap", run: (d) => wrap(d, [path], w) });
-    else out.push({ id: `wrap-${w}`, label: `Wrap in ${w}`, hint: WRAP_HINTS[w], group: "wrap", run: (d) => wrap(d, [path], w) });
+    if (w === "parallel" && next) out.push({ id: "wrap-parallel-next", label: words.parallelNext, hint: words.parallelNextHint, group: "wrap", run: (d) => wrap(d, [path, next], "parallel") });
+    else if (w === "parallel") out.push({ id: "wrap-parallel", label: words.parallelAction, hint: words.parallelHint, group: "wrap", run: (d) => wrap(d, [path], w) });
+    else out.push({ id: `wrap-${w}`, label: format(words.wrap, { kind: kindLabel(words, w).toLowerCase() }), hint: words[`${w}Hint`], group: "wrap", run: (d) => wrap(d, [path], w) });
   }
   const self = nodeAt(doc, path);
   if (kind === "route") {
-    for (const name of Object.keys(objectOf(self?.branches))) out.push({ id: `unwrap-${name}`, label: `Unwrap, keeping ${name}`, hint: `Removes the choice; only the ${name} branch's steps stay, in its place.`, group: "unwrap", run: (d) => unwrap(d, path, name) });
+    for (const name of Object.keys(objectOf(self?.branches))) out.push({ id: `unwrap-${name}`, label: format(words.unwrapKeep, { name }), hint: format(words.unwrapKeepHint, { name }), group: "unwrap", run: (d) => unwrap(d, path, name) });
   } else if (["chain", "map", "loop", "parallel"].includes(kind)) {
-    out.push({ id: "unwrap", label: "Unwrap", hint: `Removes the ${kind} and keeps its steps, which then run once in its place.`, group: "unwrap", run: (d) => unwrap(d, path) });
+    out.push({ id: "unwrap", label: words.unwrap, hint: format(words.unwrapHint, { kind: kindLabel(words, kind).toLowerCase() }), group: "unwrap", run: (d) => unwrap(d, path) });
   }
   if (kind === "route") {
-    for (const name of Object.keys(objectOf(self?.branches))) out.push({ id: `drop-${name}`, label: `Remove branch ${name}`, hint: "Deletes this branch and its steps.", group: "branch", run: (d) => removeBranch(d, path, name) });
+    for (const name of Object.keys(objectOf(self?.branches))) out.push({ id: `drop-${name}`, label: format(words.removeBranch, { name }), hint: words.removeHint, group: "branch", run: (d) => removeBranch(d, path, name) });
   } else if (kind === "parallel" && Array.isArray(self?.branches)) {
     self.branches.forEach((b: unknown, i: number) => {
       const label = objectOf(b).label;
-      out.push({ id: `drop-${i}`, label: `Remove branch ${i + 1}${typeof label === "string" ? ` (${label})` : ""}`, hint: "Deletes this branch and its steps.", group: "branch", run: (d) => removeBranch(d, path, i) });
+      out.push({ id: `drop-${i}`, label: format(words.removeBranch, { name: `${i + 1}${typeof label === "string" ? ` (${label})` : ""}` }), hint: words.removeHint, group: "branch", run: (d) => removeBranch(d, path, i) });
     });
   }
-  out.push({ id: "delete", label: "Delete", hint: "Removes it, and every step inside it.", group: "delete", run: (d) => remove(d, path) });
+  out.push({ id: "delete", label: words.deleteAction, hint: words.deleteHint, group: "delete", run: (d) => remove(d, path) });
   return out;
 }
 

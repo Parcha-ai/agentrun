@@ -1,3 +1,4 @@
+import { useLabels } from "../labels";
 import { Description, Dialog as HeadlessDialog, DialogBackdrop, DialogPanel, DialogTitle } from "@headlessui/react";
 import { X } from "lucide-react";
 import type * as React from "react";
@@ -15,6 +16,7 @@ export function Dialog({ open, onClose, title, description, footer, size = "md",
   open: boolean; onClose: () => void; title: React.ReactNode; description?: React.ReactNode; footer?: React.ReactNode; size?: keyof typeof SIZE;
   initialFocus?: React.RefObject<HTMLElement | null>; hideClose?: boolean; className?: string; children?: React.ReactNode;
 }) {
+  const words = useLabels();
   return (
     <HeadlessDialog open={open} onClose={onClose} initialFocus={initialFocus as React.MutableRefObject<HTMLElement | null> | undefined} className={ROOT_CLASS}>
       {/* Headless UI renders the dialog in its portal at the end of the body, outside the host's element: the dialog's
@@ -28,7 +30,7 @@ export function Dialog({ open, onClose, title, description, footer, size = "md",
                 <DialogTitle className="text-lg font-semibold">{title}</DialogTitle>
                 {description && <Description className="mt-1 text-body text-muted-foreground">{description}</Description>}
               </div>
-              {!hideClose && <Button size="icon" variant="ghost" onClick={onClose} aria-label="Close"><X aria-hidden /></Button>}
+              {!hideClose && <Button size="icon" variant="ghost" onClick={onClose} aria-label={words.close}><X aria-hidden /></Button>}
             </header>
             {children && <div className="min-h-0 flex-1 overflow-auto px-5 py-4 text-body">{children}</div>}
             {footer && <footer className="flex flex-wrap justify-end gap-2 border-t px-5 py-3">{footer}</footer>}

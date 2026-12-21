@@ -8,7 +8,7 @@ import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
 import { falHidden } from "../fal-price.js";
 import type { PaidBooking } from "../paid-calls.js";
 import { mediaAssets, type MediaPin, type MediaResolver } from "./media-assets.js";
-import { driveMediaJob, type MediaJobState, type MediaReceipt } from "./media-job.js";
+import { driveMediaJob, MEDIA_UNPRICED_MARKS, type MediaJobState, type MediaReceipt } from "./media-job.js";
 import { MediaProblem } from "./media-failure.js";
 import { runMediaProgram, type MediaCall, type MediaProgram, type MediaRecord, type MediaStep } from "./media-program.js";
 
@@ -20,13 +20,15 @@ export type MediaEntry =
   | { type: "save"; index: number; digest: string; path: string; ref: string }
   | { type: "cancel"; cancel: boolean }
   | { type: "requested"; step: string }
-  | { type: "job"; job: MediaJobState }
+  | { type: "job"; job: MediaJobState; failedCall?: string }
+  | { type: "delivery"; output: JsonValue; failedCall?: string; rejected?: string[] }
   | { type: "answer"; record: MediaRecord; receipt?: MediaReceipt };
 
 export interface MediaHost {
   runId: string;
   signal: AbortSignal;
   gateway: FalJobDeps;
+  tools?: import("../media-tools.js").MediaTools;
   paid: PaidBooking;
   capUsd?: number;
   cancelled(): boolean;
@@ -206,6 +208,9 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
   let requested: string | undefined;
   let current: MediaCall | undefined;
   let exceeded = history.some((entry) => entry.type === "overrun");
+  // The run's answered jobs whose unpriced hold their completed result freed (unpricedSubmit): at most
+  // MEDIA_UNPRICED_MARKS a run, so the cap still bounds the rest.
+  let marked = history.filter((entry) => entry.type === "answer" && entry.receipt?.unpricedSubmit === true).length;
   const checkCap = async () => {
     if (!exceeded && await host.overrun()) {
       exceeded = true;
@@ -287,18 +292,33 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
         }
         const job = await driveMediaJob({
           ...(host.capUsd !== undefined ? { capUsd: host.capUsd } : {}),
-          runId: host.runId, index, digest, model, signal: host.signal, gateway: host.gateway,
+          unpricedMarksLeft: Math.max(0, MEDIA_UNPRICED_MARKS - marked),
+          runId: host.runId, index, digest, model, signal: host.signal, gateway: host.gateway, ...(host.tools ? { tools: host.tools } : {}),
           paid: { ...host.paid, admit: async (...args) => { await admit(); return host.paid.admit(...args); },
             settle: (...args) => host.paid.settle(...args) }, ...(prior ? { prior } : {}),
-          persist: (job) => host.persist({ type: "job", job }),
+          persist: (job) => host.persist({ type: "job", job, ...(host.tools?.rejectedCall ? { failedCall: host.tools.rejectedCall } : {}) }),
           input: async () => {
-            const staged = await assets.stage(input, await runSchema(host, model));
+            // Only a proven unused decision can need fresh input on replay. Polls
+            // never rerun the program, and the placeholder input must never leave.
+            let original = input;
+            if (prior) {
+              if (host.cancelled()) throw new Error("Media program stopped.");
+              const replay = await execute();
+              if (replay.status !== "pending" || replay.call.kind !== "run" || replay.call.index !== index ||
+                  replay.call.digest !== digest || replay.call.args.model !== model) throw new Error("Media replay diverged.");
+              original = replay.call.args.input;
+              await admit();
+            }
+            const staged = await assets.stage(original, await runSchema(host, model));
             await admit();
             return staged;
           },
         });
         if (!prior || job.state === "complete") await checkCap();
         if (job.state === "parked") return job;
+        // Collection and its final meter refresh are complete. Do not let
+        // the program advance to another paid effect after a rejected receipt.
+        if (host.tools?.rejectedCall) throw new Error("Media receipt rejected.");
         receipt = job.receipt;
         const unsaved = job.answer.unsaved;
         if (unsaved?.length) {
@@ -326,6 +346,7 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
     }
     const record = { index, kind, digest, result };
     await host.persist({ type: "answer", record, ...(receipt ? { receipt } : {}) });
+    if (receipt?.unpricedSubmit === true) marked += 1;
     records.push(record);
     saving = undefined;
     prior = undefined;

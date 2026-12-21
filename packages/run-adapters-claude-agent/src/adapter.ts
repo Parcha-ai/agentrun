@@ -12,17 +12,18 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
-import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
+import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, capCutOf, keptCapCuts, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, capCutOf, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
 import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, lostPrompts } from "./harness.js";
-import { JournalSessionStore, type BarrierTimers } from "./store.js";
+import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
 import type { ClaudeAgentLogin, ClaudeLoginToken } from "./login.js";
 import type { ToolServerModules } from "./host/tool-server.js";
@@ -207,6 +208,14 @@ export interface ClaudeAgentAdapterOptions {
   now?: () => Date;
   /** The IANA zone a user turn's day is read in (harness.ts dateLine), the one the host's environment line names. Default UTC. */
   zone?: string;
+  /** Clients on a session's conversation (attach.ts, docs/claude-attach.md): each session gets `attach(client, door)`.
+   *  A client is sent the conversation and each message as it comes; its turns go through the host's door. */
+  attach?: boolean;
+}
+
+/** A session of an adapter made with `attach`: a client joins its conversation, its turns going through `door`. */
+export interface ClaudeAttachSession extends AdapterSession {
+  attach(client: AttachClient, door: AttachDoor): Attached;
 }
 
 /** How long the CLI waits on a silent stream from a model on the host's own machine (an Ollama model): the longest the
@@ -517,8 +526,24 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // the session's level.
       // Handed nothing once the drive of the moment is stopped (withStopEndingPrompts).
       const sdk = withStopEndingPrompts(thinkingAt(options.sdk ?? (await import("@anthropic-ai/claude-agent-sdk")) as unknown as ClaudeAgentSdk, thinkingOf(spec, thinking)), () => drive.signal);
+      // The session's attach point: its clients outlive each drive. The conversation is read from the journal, so a client
+      // that joins between turns needs no drive.
+      const hub = options.attach
+        ? new ClaudeAttachHub({
+            history: async () => {
+              const lines = (await readJournal<TranscriptLine>(drive, CLAUDE_STREAM)).map((record) => record.data).filter((line): line is TranscriptLine => line !== undefined);
+              const ids = submissionsByUuid(drive.state().submissions.map((one) => one.id));
+              return { lines, submissionOf: (uuid) => ids.get(uuid) };
+            },
+            // A turn runs now; a turn left open by a stop (waiting for the host to recover or settle it) does not.
+            open: () => turning(),
+            used: (id) => drive.state().submissions.some((one) => one.id === id) || journalRecords(drive.state(), CLAUDE_STREAM).some((record) => record.id === id),
+            ...(options.log ? { log: options.log } : {}),
+          })
+        : undefined;
       const harness = claudeCodeHarness({
         name: CLAUDE_AGENT_ID,
+        ...(hub ? { attach: hub } : {}),
         capCut: capCuts.capCut,
         sandbox: {
           attach: (ctx, request) => acquire({ ctx, ...(request.model ? { model: request.model } : {}), ...(request.deadline === undefined ? {} : { deadline: request.deadline }) }),
@@ -625,6 +650,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const run = () => {
         const before = turnsIn(drive).length;
         return session.start((finish) => (async () => {
+          hub?.turnStarted();
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose final answer the model cut at its output limit, the CLI's recovery of it spent, says so on its
@@ -659,11 +685,14 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
               else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
             }
           }
+          // Clients not sent the turn's result (a CLI that could not be started again, a turn with no outcome) are sent one.
+          hub?.turnEnded();
           // A steer from turn_end must see the inbox free and start a turn.
           finish(next);
           io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
           return outcome;
         })().catch((error: unknown) => {
+          hub?.turnEnded();
           // A failed reopen also releases this turn's claim on the inbox.
           finish("idle");
           throw error;
@@ -715,10 +744,13 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       if (io.signal.aborted) await closeHost();
       return {
         get state() { return session.state; },
-        async send(text) {
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door) } : {}),
+        async send(text, sent) {
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
           await ready();
-          await drive.submit({ id: randomUUID(), kind: "prompt", text });
+          // A session with clients keeps the host's id: a client's turn is shown to it under its own id (attach.ts).
+          const id = hub && sent?.id && CLIENT_ID.test(sent.id) && !drive.state().submissions.some((one) => one.id === sent.id) ? sent.id : randomUUID();
+          await drive.submit({ id, kind: "prompt", text });
           // Sent by the turn a steer started meanwhile, if one did; else a turn of its own.
           kick();
         },

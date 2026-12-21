@@ -37,7 +37,7 @@ export type Hit = { url: string; title: string; snippet: string; published?: str
 /** A search's answer: the provider that served it, the objective and the queries it was asked (searchArgs), the
  *  earliest publish date its results were kept to (`after`, where the search asked one) and how many of the provider's
  *  results that date left out (`dropped`, where it left any out), and its results; or why there are none. */
-export type Search = { provider: SearchProvider; objective: string; queries: string[]; after?: string; dropped?: number; results: Hit[]; text?: string; omitted?: number } | { error: string };
+export type Search = { provider: SearchProvider; objective: string; queries: string[]; after?: string; dropped?: number; results: Hit[]; text?: string; omitted?: number } | { error: string; withheld?: true; retryable?: true };
 /** What a provider's failure said of the run's search: out of quota (until the reset `retryAfter` names, if it names
  *  one), or rate-limited, with the wait it named as it handed it back (a Retry-After header's value, delta-seconds or an
  *  HTTP date, or Exa's seconds). `repeatIsQuota`, the
@@ -227,10 +227,15 @@ export function fitSearch(answer: Search): Search {
 }
 
 /** A search as the model reads it: its JSON (fitSearch), the line saying how many results its after left out where it
- *  left any out (droppedWords), then the line asking it to cite the URLs it relies on; an error's JSON alone. */
+ *  left any out (droppedWords), then the line asking it to cite the URLs it relies on. A refusal stands alone. Other errors use JSON. */
 export function searchText(answer: Search): string {
   const fitted = fitSearch(answer);
-  if ("error" in fitted) return JSON.stringify(fitted);
+  if ("error" in fitted) return fitted.withheld ? fitted.error : JSON.stringify(fitted);
+  return renderSearch(fitted);
+}
+
+/** Render an already fitted result set so delivery and result moderation use the same lines. */
+export function renderSearch(fitted: Exclude<Search, { error: string }>): string {
   return [JSON.stringify(fitted), ...droppedLine(fitted), CITE].join("\n");
 }
 
@@ -259,23 +264,29 @@ export type SearchAsk = { objective: string; queries: string[]; n: number; after
  *  and for the one query where no queries are; with neither, the one query is the objective's first QUERY_MAX
  *  characters. An objective of "" asks nothing. */
 export function searchArgs(args: Record<string, unknown>, nowMs: number = Date.now()): SearchAsk {
-  const text = (value: unknown, max: number) => (typeof value === "string" ? value.trim().slice(0, max) : "");
+  const text = (value: unknown, max: number) => (typeof value === "string" ? cutAt(value.trim(), max) : "");
   const query = text(args.query, OBJECTIVE_MAX);
   const objective = text(args.objective, OBJECTIVE_MAX) || query;
   const given = Array.isArray(args.queries) ? args.queries.map((one) => text(one, QUERY_MAX)).filter(Boolean) : [];
-  const queries = [...new Set(given.length ? given : [query.slice(0, QUERY_MAX) || objective.slice(0, QUERY_MAX)])].filter(Boolean).slice(0, QUERIES_MAX);
+  const queries = [...new Set(given.length ? given : [cutAt(query, QUERY_MAX) || cutAt(objective, QUERY_MAX)])].filter(Boolean).slice(0, QUERIES_MAX);
   const after = afterOf(args.after, nowMs);
   return { objective, queries, n: Math.max(1, Math.min(RESULTS_MAX, Math.floor(Number(args.n) || RESULTS_DEFAULT))), ...(after ? { after } : {}) };
+}
+
+/** A real calendar day written YYYY-MM-DD. */
+export function isoDay(value: unknown): string | undefined {
+  const date = typeof value === "string" ? value.trim() : "";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return undefined;
+  const ms = Date.parse(`${date}T00:00:00.000Z`);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== date) return undefined;
+  return date;
 }
 
 /** `value` as a search's after: a string holding a real calendar date written YYYY-MM-DD (trimmed), no later than today
  *  in UTC at `nowMs`; else undefined, as a date a search cannot keep to is no filter. */
 export function afterOf(value: unknown, nowMs: number = Date.now()): string | undefined {
-  const date = typeof value === "string" ? value.trim() : "";
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return undefined;
-  const ms = Date.parse(`${date}T00:00:00.000Z`);
-  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== date) return undefined;
-  return date <= new Date(nowMs).toISOString().slice(0, 10) ? date : undefined;
+  const date = isoDay(value);
+  return date && date <= new Date(nowMs).toISOString().slice(0, 10) ? date : undefined;
 }
 
 /** The day a result says it was published, YYYY-MM-DD, or undefined where it names no day this reads. A date written

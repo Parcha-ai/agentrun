@@ -23,6 +23,7 @@ import type { DockerPaths } from "../box-paths.js";
 import { dockerDaemonCheck } from "../docker-daemon.js";
 import { type HostRead, unionOf } from "../docker-host-addresses.js";
 import { KEY_TABLE, type ProviderFactories } from "../computer-keys.js";
+import { archilRegionsEnabled } from "../archil-settings.js";
 import type { FauxComputers } from "../faux-computers.js";
 import { envValue, type KeyEnv, keyReader } from "../key-meta.js";
 import { boxAllowOf, boxAllowSetIn } from "../box-settings.js";
@@ -32,13 +33,16 @@ import type { Store } from "../store/index.js";
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
 import { serverIdOf } from "./agent-computer.js";
 import type { PairedRelay } from "./attached-computers.js";
+import type { EmbeddedGrants } from "./embedded-grant.js";
 import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerForClaimDeps, type ComputerRun, type ComputerSaid, type KeptKind, type OpenComputerView, type Reach, type Replaced } from "./computer-for-claim.js";
-import { computerHeldWords, computerLapsedWords, computerLostWords, computerRefusedWords, KEEP_WORDS } from "./computer-kept.js";
+import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS, keptExpiredWords } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
-import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
+import { claimNetwork } from "../computer-network.js";
+import { egressUnread, RUN_EGRESS_OPEN } from "../run-egress.js";
+import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
 
@@ -146,6 +150,7 @@ export function dockerVolumeOf(paths: DockerPaths): DockerComputerOptions | unde
 export type ComputerDeps = Omit<ComputerForClaimDeps, "mode" | "noExec" | "workspace" | "sealKey" | "revokeMount" | "signal">;
 
 export interface ComputerDepsOptions {
+  readonly embeddedGrant?: EmbeddedGrants;
   /** The server's environment: a provider key named here wins over its saved one; AGENTRUN_DOCKER_IMAGE names Docker's
    *  image. Passed in, never read here. */
   readonly env: KeyEnv;
@@ -262,14 +267,12 @@ function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun,
   const boxAllow = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
   const set = run.boxAllow !== undefined ? run.boxAllowSet === true : currentSet();
   if (boxAllow === "none" && needsNetwork(run.networks)) throw refused(noNetworkRefusal(entry.label, kind));
-  if (vendorNetworkOnly(run.networks)) return "open";
-  if (kind === "browser" && boxAllow !== "none" && run.networks?.includes("open") && run.networks.includes("allow")) return set ? { allow: [...boxAllow] } : "open";
-  // A desktop's browser is a browser: under the default list it is "open" where its provider makes open (public internet
-  // only, through the egress proxy). The operator's or the launch's list and none apply to it as they are, below.
-  if (kind === "desktop" && !set && boxAllow !== "none" && run.networks?.includes("open")) return "open";
-  const allowed: ComputerSpec["network"] = boxAllow === "none" ? "none" : { allow: [...boxAllow] };
-  const form = allowed === "none" ? "none" : "allow";
-  return run.networks && !run.networks.includes(form) && run.networks.includes("none") ? "none" : allowed;
+  // A run whose start opened its egress (run-launch.ts egress, a server token's alone) is open in place of a list, where
+  // its provider makes an open network; a provider that makes none keeps the list, which reaches less, never more. Under
+  // "none" the operator's no network stands, as the start's check (computerReadiness) and the host's addresses (read for
+  // a list alone) do. Open is the egress proxy's: private and local addresses, metadata and mail stay refused.
+  if (boxAllow !== "none" && run.egress === RUN_EGRESS_OPEN && run.networks?.includes("open")) return "open";
+  return claimNetwork(kind, run.networks, boxAllow, set);
 }
 
 /** The run's timeline phase while its claim waits on its computer's image (computerForClaim's onImageWait): main's box
@@ -282,7 +285,8 @@ const OS_NAMES: Readonly<Record<string, string>> = { linux: "Linux", windows: "W
 
 /** The run's timeline phase as its claim starts making its computer (computerForClaim's onStarting): a phone takes
  *  tens of seconds to boot, and until it is up the run's timeline has nothing else to say. */
-export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "provider" | "kind">): string => `Starting a ${kind} from ${provider}…`;
+export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "provider" | "kind">): string =>
+  kind === "embedded" ? `Connecting to ${provider}…` : `Starting a ${kind} from ${provider}…`;
 
 /** The run's timeline phase once its claim's computer is connected (computerForClaim's onConnected): what it says it
  *  is, in its hello's own facts, such as "The phone is ready: Android 15 (arm64), from Phone harness." A computer that
@@ -297,6 +301,7 @@ export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "pr
  *  could reach the machine took the run. Where that runner is still there, the one before runs until its end, so the
  *  words say only that nothing on it comes with the new one, never that it is gone. */
 export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: ComputerSaid): string => {
+  if (kind === "embedded") return `${provider} is ready to run WebAssembly.`;
   const ready = `The ${kind} is ready: ${[OS_NAMES[hello.os] ?? hello.os, hello.osVersion].filter(Boolean).join(" ")} (${hello.arch}), from ${provider}.`;
   if (kept) return `${ready} It's the same ${kind}, as the wait left it.`;
   if (!replaced) return ready;
@@ -307,7 +312,7 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
       : replaced.refused
         ? ` ${computerRefusedWords(kind)}`
         : replaced.lapsed
-          ? ` ${computerLapsedWords(kind)}`
+          ? ` ${keptExpiredWords(kind)}`
           : "";
   // Another runner still holds the one before and ends it: still there for now, so never said gone.
   const before = replaced.elsewhere ? "; nothing on the one before comes with it." : ": the one before is gone, with what was on it.";
@@ -364,9 +369,15 @@ export const claimComputer = async (
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
   const identified: ClaimLaunch = { ...launch, server: await serverIdOf(store), startedAt: row.startedAt };
   if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
-  const body = readLaunchBody((await store.runs.launch(launch.runId)).body);
+  const kept = (await store.runs.launch(launch.runId)).body;
+  // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
+  // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
+  if (egressUnread(kept)) throw refused(`Run ${launch.runId}'s launch names an egress this server does not read, so no computer is made for it: a server that reads it can run it.`);
+  const body = readLaunchBody(kept);
   const boxAllow = body?.boxAllow;
-  return computerForClaim(boxAllow === undefined ? identified : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}) }, store, deps);
+  // Its egress is read from the same launch (run-launch.ts egress): "open" only where a server token's start set it.
+  const egress = body?.egress ? { egress: body.egress } : {};
+  return computerForClaim(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress }, store, deps);
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer
@@ -437,15 +448,22 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
   // The claim and Settings → Computers' test alike.
   const providers = computerProviderMakers({ env: env as NodeJS.ProcessEnv, load: async (id, given, claim) => load(id, { ...given, ...(await declaredOptions(id, claim?.boxAllow)) }) });
   const computerDeps: ComputerDeps = {
+    embeddedGrant: options.embeddedGrant,
     kinds,
     providers,
     spec: computerSpecOf(env),
     check: { readBackOf },
     keyOf: keyReader(store, sealKey, env),
+    archilCleanup: () => ({ env }),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.
     ...(faux ? {
-      keyTable: { keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys }, labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels } },
+      keyTable: {
+        keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys },
+        labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels },
+        // The original faux table has no settings. A regional box needs the disk's account.
+        ...(archilRegionsEnabled(env) ? { settings: { ...KEY_TABLE.settings, ...faux.keyTable.settings } } : {}),
+      },
       launch: (entry, spec) => faux.launch(entry as never, spec, options.dial ? { dial: options.dial } : {}),
       launches: (provider) => faux.owns(provider),
     } satisfies Pick<ComputerDeps, "keyTable" | "launch" | "launches"> : {}),

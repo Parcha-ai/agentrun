@@ -58,9 +58,21 @@ test("computer output schemas validate tool results, including MCP additions and
     return result.structuredContent;
   };
   await check("computers_providers", {});
-  await check("computers_providers", { kind: "desktop" });
-  const { id } = await check("computers_start", { kind: "desktop" });
-  await check("computers_list", {});
+  const ranked = await check("computers_providers", { kind: "desktop" });
+  const { id, network } = await check("computers_start", { kind: "desktop" });
+  assert.equal(network.mode, "allow");
+  assert.ok(network.hosts.includes("pypi.org"));
+  assert.deepEqual(network, ranked.picks[0].network);
+  assert.deepEqual((await check("computers_list", {})).computers.find(one => one.id === id).network, network);
+  for (const name of ["computers_start", "computers_providers"]) {
+    const listing = tools.find(one => one.name === name);
+    assert.match(listing.description, /80\/443/);
+    assert.ok(listing.description.length <= 400);
+    if (name === "computers_start") assert.match(listing.description, /computers_providers before paying for a GPU/);
+    else assert.doesNotMatch(listing.description, /^Check computers_providers/);
+    assert.equal(listing.inputSchema.properties.network, undefined);
+  }
+  assert.match(tools.find(one => one.name === "computers_call").description, /download\.blender\.org/);
   await check("computers_call", { id, method: "screen.shot" }, { ok: true, value: { size: 8, data: "iVBORw0KGgo=", eof: true } });
   await check("computers_call", { id, method: "process.wait", params: { timeoutMs: 90_000 } }, { ok: true, value: {} });
   const long = await check("computers_call", { id, method: "files.list" }, { ok: true, value: { path: "x".repeat(70_000) } });
@@ -87,11 +99,13 @@ test("each tool sends exactly its route: its arguments as the route's query, bod
   const cases = [
     ["computers_providers", { kind: "sandbox", prefer: "cheap", region: "us", image: "cuda", isolation: "vm", gpu }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", prefer: "cheap", region: "us", image: "cuda", isolation: "vm", gpu_type: "H100", gpu_count: 2 } }, VIEW],
     ["computers_providers", {}, { method: "GET", path: "/computers/providers", query: {} }, VIEW],
+    ["computers_providers", { live: true }, { method: "GET", path: "/computers/providers", query: { live: "true" } }, VIEW],
     ["computers_start", { kind: "sandbox", provider: "modal", prefer: "fast", region: "us", minutes: 5, max_cost_usd: 2, gpu, image: "cuda", isolation: "gvisor", idempotency_key: "job-1" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", provider: "modal", prefer: "fast", region: "us", max_cost_usd: 2, needs: { gpu, image: "cuda", isolation: "gvisor" }, hold_minutes: 5 }, headers: { "idempotency-key": "job-1" } }],
     // A sandbox's size: by name, or CPUs and memory at least, beside GPUs; the route's own names under needs.
     ["computers_providers", { kind: "sandbox", size: "cpu-4x8" }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", size: "cpu-4x8" } }, VIEW],
     ["computers_providers", { kind: "sandbox", cpus: 8, memory_gb: 16, gpu }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", cpus: 8, memory_gb: 16, gpu_type: "H100", gpu_count: 2 } }, VIEW],
     ["computers_start", { kind: "sandbox", gpu, cpus: 16, memory_gb: 64, idempotency_key: "job-2" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", needs: { gpu, cpus: 16, memory_gb: 64 } }, headers: { "idempotency-key": "job-2" } }],
+    ["computers_start", { kind: "sandbox", gpu: [gpu, { type: "T4", count: 1 }], idempotency_key: "order" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", needs: { gpu: [gpu, { type: "T4", count: 1 }] } }, headers: { "idempotency-key": "order" } }],
     ["computers_start", { kind: "sandbox", size: "cpu-4x8", idempotency_key: "job-3" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", needs: { size: "cpu-4x8" } }, headers: { "idempotency-key": "job-3" } }],
     ["computers_call", { id: "run/1", method: "files.list", params: { path: "/" } }, { method: "POST", path: "/computers/held/run%2F1/call", body: { method: "files.list", params: { path: "/" } } }],
     ["computers_list", {}, { method: "GET", path: "/computers/held" }, { method: "GET", path: "/runs", query: { label: "agentrun.mcp:computer", limit: 100 } }],
@@ -153,6 +167,10 @@ test("a route's input_invalid is the tool's error with its fields named as the t
   assert.equal(started.isError, true);
   assert.deepEqual(started.structuredContent.error.fields.map((one) => one.field), ["minutes", "gpu", "image", "isolation", "size", "cpus", "memory_gb", "kind"]);
   assert.equal(started.content[0].text, JSON.stringify(started.structuredContent));
+  // A part of an argument is named under the tool's argument too: an ordered gpu list's choice and its fields.
+  const parts = recording(refusal([{ field: "needs.gpu[1]", reason: "not_an_option", message: "1" }, { field: "needs.gpu[2].count", reason: "wrong_type", message: "2" }, { field: "needs.gpuish", reason: "wrong_type", message: "3" }]));
+  const named = await tool("computers_start").run({ kind: "sandbox" }, parts.context);
+  assert.deepEqual(named.structuredContent.error.fields.map((one) => one.field), ["gpu[1]", "gpu[2].count", "needs.gpuish"]);
   const ranked = await tool("computers_providers").run({}, recording(refusal([{ field: "gpu_count", reason: "wrong_type", message: "c" }, { field: "prefer", reason: "not_an_option", message: "p" }])).context);
   assert.deepEqual(ranked.structuredContent.error.fields.map((one) => one.field), ["gpu", "prefer"]);
   // Any other refusal is the route's as it is, but for the providers with no keys here, one unconfigured list.
@@ -239,7 +257,10 @@ test("computers_start takes the first pick, and when it is at capacity lets its 
   assert.equal(unknown.structuredContent.error.code, "input_invalid", "a method the protocol does not have is the route's 422");
 
   const listed = (await mcp.tool("computers_list", {})).structuredContent;
-  assert.deepEqual(listed.computers.map((one) => [one.id, one.provider, one.kind, one.state]), [[got.id, "faux-desktop", "desktop", "waiting"]], JSON.stringify(listed));
+  assert.deepEqual(listed.computers.map((one) => [one.id, one.provider, one.kind, one.state, one.gpu, one.size_text]), [
+    [got.id, "faux-desktop", "desktop", "waiting", null, null],
+    [first.run_id, "faux-dial", "desktop", "ended", null, null],
+  ], JSON.stringify(listed));
   assert.equal(typeof listed.computers[0].until, "string");
 
   const released = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
@@ -247,7 +268,7 @@ test("computers_start takes the first pick, and when it is at capacity lets its 
   const ended = (await server.api("GET", `/runs/${got.id}`)).body;
   assert.deepEqual([ended.status, ended.computer?.held?.state], ["cancelled", "released"], `the run itself ended, no run row left queued: ${JSON.stringify(ended)}`);
   const listedEnded = (await mcp.tool("computers_list", {})).structuredContent.computers;
-  assert.deepEqual(listedEnded.map((one) => [one.state, one.ended_by, one.name, one.gpu_seconds]), [["ended", "release", null, 0]], `a released computer is listed ended for a day: ${JSON.stringify(listedEnded)}`);
+  assert.deepEqual(listedEnded.map((one) => [one.state, one.ended_by, one.name, one.gpu_seconds]), [["ended", "release", null, 0], ["ended", "start_failed", null, 0]], `a released computer is listed ended for a day: ${JSON.stringify(listedEnded)}`);
   const again = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
   assert.deepEqual(again, { id: got.id, released: true, run_status: "cancelled", processes: [] }, "a second release answers released too");
   assert.ok(await letGoSeen(seam, got.id), "the claim let the computer go");

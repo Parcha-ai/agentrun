@@ -24,6 +24,35 @@ const GEMINI_4_ARGON_VERTEX_PRICE = { input: 4.4, output: 22, cacheRead: 0.22, c
 const GEMINI_4_CARBON_VERTEX_PRICE = { ...GEMINI_4_ARGON_VERTEX_PRICE };
 const GEMINI_4_HYDROGEN_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 };
 
+/** Google's prices of Gemini Helium (released 2026-12-18, Gemini 4 Hydrogen's successor), USD per million tokens,
+ *  Standard tier: Hydrogen's exactly. $1.50 input, $7.50 output (thinking included), $0.075 cache reads, implicit
+ *  caching only (https://ai.google.dev/gemini-api/docs/pricing, section gemini-helium, read 2026-12-18); on Vertex's
+ *  non-global endpoints 10% over it (https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing,
+ *  read 2026-12-18). Vertex lists a cache write from 2027-01-12 (VERTEX_GEMINI_WRITES). A 1M-token context and 64K
+ *  tokens of output, as Google and OpenRouter list them. */
+const GEMINI_HELIUM_PRICE = { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 };
+const GEMINI_HELIUM_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 };
+const GEMINI_HELIUM_CONTEXT = 1_048_576;
+const GEMINI_HELIUM_OUTPUT = 65_536;
+
+/** Vertex's cache-write price of the Gemini models it lists one for, USD per million tokens, on its non-global endpoints
+ *  (the dearer, as serve's google-vertex rows carry): 1.25x the non-global input price. Vertex's Gemini pricing page marks
+ *  each "Pricing for cache write effective January 12, 2027" (read 2026-12-18, 12-20 and 12-21): Gemini Helium and Gemini
+ *  4 Hydrogen $2.0625 (global $1.875), Gemini 4 Neon $4.125 (global $3.75). Gemini 4 Argon and Carbon list none. The page
+ *  does not say whether an implicit cache's writes are billed, and neither Vertex nor a gateway calling it reports the
+ *  tokens a request writes (pi-ai's google-vertex answer counts none). So from VERTEX_GEMINI_WRITES_FROM the row carries
+ *  the write rate (withLocalModels): a hold prices each fresh input token at the dearer of input and write (the kernel
+ *  cap's pricingOf), so it is never under what Vertex bills; an answer is booked as it reports, a write only when one is
+ *  reported, and the gateway's own write rule never moves a Gemini answer (model.ts gatewayBilledCost). Before then the
+ *  rows are as they were. */
+export const VERTEX_GEMINI_WRITES: readonly { readonly provider: string; readonly id: string; readonly cacheWrite: number }[] = [
+  { provider: "google-vertex", id: "gemini-helium", cacheWrite: 2.0625 },
+  { provider: "google-vertex", id: "gemini-4-hydrogen", cacheWrite: 2.0625 },
+  { provider: "google-vertex", id: "gemini-4-neon", cacheWrite: 4.125 },
+];
+/** When Vertex starts billing VERTEX_GEMINI_WRITES: 2027-01-12T00:00Z. */
+export const VERTEX_GEMINI_WRITES_FROM = Date.parse("2027-01-12T00:00:00Z");
+
 /** OpenAI's price of GPT-5.6 Sol, USD per million tokens: $5 input, $0.50 cached input, $30 output, and a request whose
  *  input passes 272k tokens at 2x input (cached input too) and 1.5x output, with no promotion
  *  (https://developers.openai.com/api/docs/models/gpt-5.6-sol, read 2026-12-03). The model gateway bills it at this
@@ -39,6 +68,14 @@ export const GPT_5_6_SOL_PRICE = { input: 5, output: 30, cacheRead: 0.5, cacheWr
  *  the figure equals the gateway's own bill. */
 const FIREWORKS_QWEN4_MAX_PRICE = { input: 1.5, output: 4.5, cacheRead: 0.075, cacheWrite: 1.5 };
 
+/** How a gateway model takes its tools, by its id on the gateway: particle-1 (any prefix) as text, every other natively.
+ *  A native particle-1 call's field whose schema states no shape (an object with no properties, fal's run_model `input`)
+ *  arrived empty in most calls; as text the call is the model's own words, which serve's DSML reader
+ *  (runner/text-tools.ts) reads with nested JSON kept (text-tools-session.ts). */
+export function gatewayToolsAs(id: string): ToolsAs {
+  return id.split("/").pop()?.toLowerCase() === "particle-1" ? "text" : "native";
+}
+
 /** What serve sets over pi-ai's own catalog entries, by provider and id: a price (`cost`), and how the model takes its
  *  tools (`toolsAs`, absent: native). pi-ai 1.8.0 lists particle-ai/particle-1 at
  *  OpenRouter's current promotional price ($0.07 input, $0.03 cache read, $0.50 output). A run's cap holds each request
@@ -46,7 +83,7 @@ const FIREWORKS_QWEN4_MAX_PRICE = { input: 1.5, output: 4.5, cacheRead: 0.075, c
  *  the promotion can end before the catalog follows. So the hold takes Particle's list price. The booking does not: a
  *  request that answers is booked at what OpenRouter states it charged in the answer's usage (its usage accounting, the
  *  model proxy's usageCostOf), during the promotion its promotional price. Only an answer that states no cost is booked
- *  at this list price, as an estimate. A pi pane's footer shows the booked figure too (runner/pi-pane-extension.ts). */
+ *  at this list price, as an estimate. */
 export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"]; readonly toolsAs?: ToolsAs; readonly maxTokens?: number }[] = [
   // Particle-1 takes its tools as text: Particle AI, its one provider on OpenRouter, caches no prefix of a request that
   // carries a tools parameter (measured 2026-11-11: such a request renders to a prompt whose token count varies by send,
@@ -147,6 +184,13 @@ const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  are GPT-6.2 Astra's, as OpenAI states the same ones for both (1.05M, priced higher above 272k input tokens; 128k out).
  *  Sol's are GPT-6.2 Sol's until OpenAI publishes its own.
  *
+ *  Gemini Helium on Google's providers (google, google-vertex) and OpenRouter's, which pi-ai 1.8.0 does not list: the
+ *  model gateway serves it, so without a price a capped run on it is refused at launch. Each is a copy of Gemini 4
+ *  Hydrogen on the same provider (its wire and thinking levels), at Google's limits and price (GEMINI_HELIUM_PRICE): the
+ *  list price on google and OpenRouter, Vertex's non-global price on google-vertex. A gateway id names no provider, so
+ *  it takes the higher of the two (model.ts listedPrice), what a gateway calling Vertex off `global` is billed. Its rows
+ *  are `unreleased` until a run on each harness has proved its route: priced, and offered in no Model picker.
+ *
  *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
  *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
 export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean; readonly unreleased?: true }[] = [
@@ -159,11 +203,17 @@ export const ADDED_MODELS: readonly { readonly provider: string; readonly id: st
   { provider: "openai", id: "gpt-6.3-astra", like: "gpt-6.2-astra", name: "GPT-6.3 Astra", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false },
   { provider: "openrouter", id: "openai/gpt-6.3-sol", like: "openai/gpt-6.2-sol", name: "OpenAI: GPT-6.3 Sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_SOL_PRICE, mustReason: false, unreleased: true },
   { provider: "openrouter", id: "openai/gpt-6.3-astra", like: "openai/gpt-6.2-astra", name: "OpenAI: GPT-6.3 Astra", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false },
+  // Gemini Helium: a copy of Gemini 4 Hydrogen on the same provider, `unreleased` (priced, never offered) until its
+  // route is proved. See GEMINI_HELIUM_PRICE.
+  { provider: "google", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false, unreleased: true },
+  { provider: "google-vertex", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_VERTEX_PRICE, mustReason: false, unreleased: true },
+  { provider: "openrouter", id: "google/gemini-helium", like: "google/gemini-4-hydrogen", name: "Google: Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false, unreleased: true },
 ];
 
 /** Whether `provider`'s model `id` is an ADDED_MODELS row marked `unreleased`: in the catalog, so a run that names it (bare
  *  on the model gateway, or on its provider's key) is held and booked at a price from its first request, but never
- *  offered in the Model picker (model-form.ts pickableOf). Its provider does not serve it yet: the mark comes off when it does. */
+ *  offered in the Model picker (model-form.ts pickableOf). Its provider does not serve it yet, or its route is not yet
+ *  proved: the mark comes off when it is offered. */
 export const isUnreleased = (provider: string, id: string): boolean => ADDED_MODELS.some((row) => row.unreleased && row.provider === provider && row.id === id);
 
 /** `list` with ADDED_MODELS appended, each built on its `like` entry in `list` (one whose `like` the list lacks is left
@@ -192,17 +242,29 @@ export function isFree(model: { id: string; api?: string; cost?: ModelPrice | nu
   return freeModel({ id: model.id, api: model.api ?? "", price: model.cost ?? null, outputCeiling: null });
 }
 
+/** `list` with each VERTEX_GEMINI_WRITES row's write rate on its model's cost, from VERTEX_GEMINI_WRITES_FROM (`at`). */
+const written = <M extends { id: string }>(list: readonly M[], writes: typeof VERTEX_GEMINI_WRITES, at: number): readonly M[] =>
+  at >= VERTEX_GEMINI_WRITES_FROM
+    ? list.map((model) => {
+        const write = writes.find((entry) => entry.id === model.id);
+        const cost = (model as { cost?: Model<Api>["cost"] }).cost;
+        return write && cost ? { ...model, cost: { ...cost, cacheWrite: write.cacheWrite } } : model;
+      })
+    : list;
+
 /** `models` with serve's direct Particle provider registered, PRICE_OVERRIDES and MUST_REASON on the built-in providers'
- *  entries, and ADDED_MODELS beside them. Requests, prices and capability reads use this same catalog. */
-export function withLocalModels<M extends MutableModels>(models: M): M {
+ *  entries, ADDED_MODELS beside them, and VERTEX_GEMINI_WRITES from its date (`at`, now). Requests, prices and capability
+ *  reads use this same catalog, built per run, so a run started from the date holds at Vertex's write rate. */
+export function withLocalModels<M extends MutableModels>(models: M, at: number = Date.now()): M {
   models.setProvider(particleProvider());
-  for (const providerId of new Set([...PRICE_OVERRIDES, ...ADDED_MODELS, ...MUST_REASON].map((entry) => entry.provider))) {
+  for (const providerId of new Set([...PRICE_OVERRIDES, ...ADDED_MODELS, ...MUST_REASON, ...VERTEX_GEMINI_WRITES].map((entry) => entry.provider))) {
     const own = models.getProvider(providerId);
     if (!own) continue;
     const overrides = PRICE_OVERRIDES.filter((entry) => entry.provider === providerId);
     const adds = ADDED_MODELS.filter((entry) => entry.provider === providerId);
     const reasons = MUST_REASON.filter((entry) => entry.provider === providerId).map((entry) => entry.id);
-    const local = <L extends { id: string }>(list: readonly L[]) => added(mustReasoned(priced(list, overrides), reasons), adds);
+    const writes = VERTEX_GEMINI_WRITES.filter((entry) => entry.provider === providerId);
+    const local = <L extends { id: string }>(list: readonly L[]) => written(added(mustReasoned(priced(list, overrides), reasons), adds), writes, at);
     const listed: Provider = Object.assign(Object.create(own) as Provider, {
       getModels: () => local(own.getModels()),
       ...(own.getAllModels ? { getAllModels: () => local(own.getAllModels!()) } : {}),

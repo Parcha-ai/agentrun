@@ -261,11 +261,19 @@ export function knowsExpectMode(version: string | null, server: string = RUNNER_
   return knowsSince(EXPECT_MODE_FLOOR, version, server);
 }
 
+/** The identity the server mints for the runner it starts in its own process. */
+export type BesideRunner = Pick<RunnerRow, "runner" | "incarnation">;
+
 /** Refuses a message sent with `expect_mode` while a runner that does not know it (knowsExpectMode) is there, by
  *  refuseLearnWhileEarlierRunner's rule: such a runner's end would open a completed run again for a steer its host held
  *  no turn for. 503 `unavailable`, retryable: nothing is written. */
-export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
-  await refuseWhileEarlierRunner(runners, build, knowsExpectMode, "expect_mode", EXPECT_MODE_FLOOR, "its end could open the run again for this message");
+export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
+  // A dated answer without expect_mode also needs the no-reopen guarantee. A source
+  // checkout can report an old package version even though its own runner has the
+  // code. Only the exact process the server started is known independently of semver.
+  const compatible = (version: string | null, server: string, row: RunnerRow) =>
+    knowsExpectMode(version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
+  await refuseWhileEarlierRunner(runners, build, compatible, "expect_mode", EXPECT_MODE_FLOOR, "its end could open the run again for this message");
 }
 
 /** The first release that knows a run's own `tool_settings` (runtooldenies/1): its runner reads the launch's denies over
@@ -331,6 +339,78 @@ export async function mediaRunnersReady(runners: Pick<Runners, "live">, settings
  *  rule: the runner that claims the run reads them, never the server. */
 export async function runToolDeniesKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRunToolDenies(row.version, build));
+}
+
+/** The first release that knows a run's own 1Password token (runonepassword/1, onepassword/run-token.ts): its runner
+ *  opens the token from the run's launch at each claim, hands it to the run's commands and reads the run's 1Password
+ *  references with it. A runner before it ignores the sealed token: its commands get none, and on a server where the
+ *  runner holds a token of its own it would read the run's references with that one. By RUN_TOOL_DENIES_FLOOR's rule:
+ *  at least two past the newest release tag when the change lands (v0.1.0-beta.1086 when this was written), so no
+ *  release cut before it lands counts as knowing it; once it has shipped, the floor moves down to the first release tag
+ *  that carries it. A floor too high only makes runners that know the token wait as if earlier. */
+export const RUN_ONEPASSWORD_FLOOR = "0.1.0-beta.1089";
+
+/** Whether a runner whose row says `version` knows a run's own 1Password token (RUN_ONEPASSWORD_FLOOR), by knowsLearn's
+ *  rule. */
+export function knowsRunOnePassword(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(RUN_ONEPASSWORD_FLOOR, version, server);
+}
+
+/** Refuses a start or a message that hands `onepassword_token` while a runner that does not know it (knowsRunOnePassword)
+ *  is there, by refuseRunToolDeniesWhileEarlierRunner's rule: such a runner could claim the run, hand its commands no
+ *  token and read its 1Password references with its own. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseRunOnePasswordWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsRunOnePassword, "onepassword_token", RUN_ONEPASSWORD_FLOOR, "it could claim this run and read its 1Password references with its own token, never the run's");
+}
+
+/** features.run_onepassword (GET /capabilities) on a server of build `build`: true while every runner seen within
+ *  RUNNER_STALE_MS knows a run's own 1Password token (knowsRunOnePassword), or while none is, by runToolDeniesKnown's
+ *  rule. */
+export async function runOnePasswordKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRunOnePassword(row.version, build));
+}
+
+/** The first release that checks a person's Codex turn with the launch hook's host (messagecheck/1,
+ *  codex-run-front.ts attachMessage): a runner before it writes each turn a client sends with no check. By
+ *  RUN_TOOL_DENIES_FLOOR's rule: two past the newest release tag when the change lands (v0.1.0-beta.1093 when this was
+ *  written); once it has shipped, the floor moves down to the first release tag that carries it. */
+export const MESSAGE_CHECK_FLOOR = "0.1.0-beta.1095";
+
+/** Whether a runner whose row says `version` checks a person's Codex turn (MESSAGE_CHECK_FLOOR), by knowsLearn's rule. */
+export function knowsMessageCheck(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(MESSAGE_CHECK_FLOOR, version, server);
+}
+
+/** Whether every runner seen within RUNNER_STALE_MS checks a person's Codex turn (knowsMessageCheck): a run is claimed
+ *  by whichever live runner takes it (a parked one by whichever wakes it), so a turn is checked only while each would. */
+export async function messageCheckKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsMessageCheck(row.version, build));
+}
+
+/** The first release whose runners run a run on a model login its host supplies (modellogin/1, model-access.ts): its
+ *  runner reads the launch's `model_access`, checks it again at each claim (claimRefusal), and asks the launch hook's
+ *  host for the login (the `model_login` kind, runner/host-model-login.ts). A runner before the field reads the launch
+ *  without it and would run the run on a key; one with the field but before the ask refuses every such claim
+ *  (harness_signin). Even with the ask, a runner must expect the pinned SDK's OAuth refresh marker or it refuses
+ *  to start the CLI. By RUN_TOOL_DENIES_FLOOR's rule, two past the newest release tag (v0.1.0-beta.1124) until
+ *  the first release that can start the CLI on the token is known. */
+export const MODEL_LOGIN_FLOOR = "0.1.0-beta.1126";
+
+/** Whether a runner whose row says `version` knows `model_access` (MODEL_LOGIN_FLOOR), by knowsLearn's rule. */
+export function knowsModelLogin(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(MODEL_LOGIN_FLOOR, version, server);
+}
+
+/** Refuses a start with `model_access` while a runner that does not know it (knowsModelLogin) is there: such a runner
+ *  could claim the run and run it on a key. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and run it on a model key, never on its host's login");
+}
+
+/** Whether every runner seen within RUNNER_STALE_MS knows `model_access` (knowsModelLogin), or none is there: half of
+ *  features.model_login. */
+export async function modelLoginKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsModelLogin(row.version, build));
 }
 
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
@@ -448,8 +528,8 @@ export async function offersRunnersRun<T extends { readonly id: string; readonly
 }
 
 /** The refusal both fields share: 503 `unavailable` naming each live runner whose build does not know `field`. */
-async function refuseWhileEarlierRunner(runners: Pick<Runners, "live">, build: string, knows: (version: string | null, server: string) => boolean, field: string, floor: string, harm = "it could apply this message and would keep its content in the run's learning"): Promise<void> {
-  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knows(row.version, build));
+async function refuseWhileEarlierRunner(runners: Pick<Runners, "live">, build: string, knows: (version: string | null, server: string, row: RunnerRow) => boolean, field: string, floor: string, harm = "it could apply this message and would keep its content in the run's learning"): Promise<void> {
+  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knows(row.version, build, row));
   if (earlier.length === 0) return;
   const which = earlier.map((row) => `${row.runner} at ${row.version || "no version"}`).join(", ");
   throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): ${harm}, as it does not know ${field} (a release ${floor} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });

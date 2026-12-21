@@ -322,6 +322,14 @@ export function script(spec, session = {}) {
   // message (the words after the colon), the turn ended failed in them. No model said them.
   const cliWords = /Answer a refusal as the CLI does: (.+)$/m.exec(text)?.[1];
   if (cliWords) return [{ say: "Not sent.", usd: 0.001, onRefused: { say: cliWords } }];
+  // The same, answered as agy answers one: the refusal written as its executor's error, the turn ended completed (its
+  // end_turn), as if the model had answered. A turn it asks again answers the same way.
+  const agyWords = /Answer a refusal as agy does: (.+)$/m.exec(text)?.[1];
+  if (agyWords) return [{ say: "Not sent.", usd: 0.001, onRefused: { say: agyWords, ends: "completed" } }];
+  // An answer at $0.10, then a side call (a title) on the session's model that a cap under $0.21 refuses at its least:
+  // the turn ends completed with its answer.
+  const titled = /Answer "(.+?)", then ask for a title\./.exec(text)?.[1];
+  if (titled) return [{ say: titled, usd: 0.1, sideAfter: { inputTokensMax: 100 } }];
   // The same after a first request answered at $0.10 with the words the line quotes and no call: the model's text, then
   // a request a cap under $0.21 refuses.
   const saidFirst = /Say "(.+?)", then answer a refusal as the CLI does: (.+)$/m.exec(text);
@@ -403,6 +411,9 @@ export function script(spec, session = {}) {
   // does), and the follow-up's turn answers.
   const failedBehind = /Fail a turn held until (\S+), with a follow-up behind it\./.exec(text)?.[1];
   if (failedBehind) return [{ call: "web_fetch", args: { url: `http://public.example/hold?until=${encodeURIComponent(failedBehind)}` }, usd: 0.001 }, { fail: "the faux turn failed" }, { say: "Answer 2.", usd: 0.001 }, { end: true, usd: 0.001 }];
+  // The same, the held turn failing in the line's words and the follow-up's turn failing with none of its own.
+  const wordsBehind = /Fail a turn held until (\S+) with: (.+), then the follow-up's with no words\./.exec(text);
+  if (wordsBehind) return [{ call: "web_fetch", args: { url: `http://public.example/hold?until=${encodeURIComponent(wordsBehind[1])}` }, usd: 0.001 }, { fail: wordsBehind[2] }, { fail: "" }];
   // The same with a cap: an answer under the cap, then a request held until the cancel cuts it, booked then (a lost
   // request: at what the cap held for it, never the $0.002 it says).
   const booked = /Answer, then hold a request the cancel cuts and books \(signal (\S+)\)\./.exec(text)?.[1];

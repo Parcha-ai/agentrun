@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
-import { type CapCut, defersCatalog, type GateAnswer, type GateCall } from '@parcha/agentrun-kernel';
+import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, LET_GO_TEXT, letGoAfter } from '@parcha/agentrun-kernel';
 import type { ResultBudget } from '@parcha/agentrun-kernel/process';
 import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
 import {
@@ -42,6 +42,7 @@ import { MCP_OUTPUT_TOKENS, toolServer } from './host/tool-server.js';
 import { answeredCalls, releasedSearches, resumeDanglingCalls, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
 import { JournalSessionStore, type BarrierTimers } from './store.js';
 import { MCP_SERVER, TranscriptBuilder, type TurnEnd } from './transcript.js';
+import type { AttachTap } from './attach.js';
 import { CLI_OOM_KILLED, cgroupOomKills, oomKilledCli } from './oom.js';
 import { CLAUDE_AGENT_CLI_SKILL_NAMES } from './cli-names.js';
 import { assertAgentSdkVersion, CLAUDE_VM_EXECUTABLE } from './versions.js';
@@ -294,6 +295,9 @@ export interface ClaudeCodeHarnessOptions {
   /** The host's gate (SessionIO.gate), asked by the tool bridge about each call of `tools` before its intent, and by the
    *  PreToolUse hook about each WebSearch (`providerTools: ['web_search']`) before its intent, by the CLI's name for it. */
   gate?: (call: GateCall) => Promise<GateAnswer>;
+  /** The session's attach point (attach.ts): told each message the CLI emits and each user message a drive sends it, for
+   *  the clients attached to the session. It never answers: the harness drives every turn. */
+  attach?: AttachTap;
   /** The clock a user turn's day is read from (dateLine). Default the system's. */
   now?: () => Date;
   /** The IANA zone the day is read in (dateLine). Default UTC. */
@@ -654,7 +658,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           const running = t.call(args, callId);
           calls.add(running);
           try {
-            const result = await running;
+            // The CLI's turn waits on this answer, so a stop waits here: a call told to stop has HOST_CALL_STOP_MS to
+            // settle (a paid one reads back what it was charged), and one that ignores it longer is answered as let go,
+            // so the turn ends and the drive's own end follows. Its effect, never finished, is the kernel's to resolve.
+            const result = await letGoAfter(ctx.signal, running, { text: `${t.name} was ${LET_GO_TEXT}`, isError: true });
             const images = (result.images ?? []).map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType }));
             // The tool's structured content is not passed on: the pinned CLI replaces an MCP answer's content with
             // JSON.stringify(structuredContent), so sending both would hide the tool's text from the model.
@@ -810,7 +817,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           configDir: machine.dirs.config,
           tmpDir: machine.dirs.tmp,
           cacheDir: machine.dirs.cache,
-          ...(sentToken !== undefined ? { oauthToken: sentToken } : login ? { login: login.at as ClaudeAgentLogin } : { baseUrl: machine.modelUrl, token: machine.modelKey }),
+          ...(sentToken !== undefined ? { oauthToken: sentToken, testBaseUrl: byToken?.testBaseUrl } : login ? { login: login.at as ClaudeAgentLogin } : { baseUrl: machine.modelUrl, token: machine.modelKey }),
           model,
           ...(smallModel ? { smallModel } : {}),
           ...(sandbox.commandTimeoutMs ? { bashTimeoutMs: sandbox.commandTimeoutMs } : {}),
@@ -964,6 +971,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           await booking?.sending();
           outstanding.add(uuid);
           input.push(cliUserMessage(text, uuid, how.priority));
+          // Its clients see the turn's user message as the CLI got it, whoever sent it (the CLI does not echo it).
+          options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first);
           // The CLI has the message now: a steer() waiting on it returns (the session keeps this to itself).
           if (placed.length) ctx.live({ type: 'message_sent', ids: placed.map((p) => p.id) });
         };
@@ -1025,6 +1034,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             // Each event of a message's stream restarts the barrier's clock for the calls made in it (the mirror sends a
             // message's lines once the message ends).
             store.heard(m);
+            options.attach?.message(m as Record<string, unknown>);
             booking?.observe(m);
             const end = transcript.observe(m);
             // A turn on a login ends once its responses are booked.
@@ -1070,6 +1080,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               } catch (error) {
                 // Cut before its result (a stop, a close, the CLI exiting): what the CLI said itself is said as it said it.
                 transcript.sayHeld();
+                // A stop, a close or an abort: clients are told the turn ended at once, while its calls wind down. A CLI that
+                // exited is started again and the turn goes on: nothing is said.
+                if (ctx.signal.aborted) options.attach?.turnEnded();
                 throw error;
               }
               const capCut = ended.stopReason === 'length' ? options.capCut?.() : undefined;
@@ -1132,8 +1145,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           await store.flush();
         } finally {
           // A call still running (the CLI exited mid-call) finishes first; a
-          // stopped drive's calls stop with it (their signal), given a moment.
-          if (calls.size) await settled([...calls], ctx.signal, 5000);
+          // stopped drive's calls stop with it (their signal), given
+          // HOST_CALL_STOP_MS: a paid call reads back what it was charged.
+          if (calls.size) await settled([...calls], ctx.signal, HOST_CALL_STOP_MS);
           // A built-in the CLI never reported (it died mid-call): interrupted,
           // "may or may not have taken effect". A stopped drive's are left to
           // the kernel, which resolves them the same way.

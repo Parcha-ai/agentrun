@@ -47,11 +47,13 @@ function untouchable(name) {
   return tool;
 }
 
-test("listingKeep keeps the tools a revision names of that server, by the whole name; its wildcard, or none named, keeps all", () => {
+test("listingKeep keeps the tools a revision names of that server, by the whole name, and all where it grants its wildcard; none named keeps all", () => {
   const keep = listingKeep("fake", ["mcp:fake/add", "mcp:fake/paid", "mcp:other/add_more", "web_fetch"]);
   assert.deepEqual(["add", "paid", "add_more", "xadd", "ad", "pai"].map((name) => keep(name)), [true, true, false, false, false, false]);
-  assert.equal(listingKeep("fake", ["mcp:fake/add", "mcp:fake/*"]), undefined, "a wildcard of the server keeps every tool");
-  assert.equal(listingKeep("fake", ["mcp:fake/*"]), undefined);
+  for (const grants of [["mcp:fake/add", "mcp:fake/*"], ["mcp:fake/*"]]) {
+    const every = listingKeep("fake", grants);
+    assert.deepEqual(["add", "xadd", "pad_0"].map((name) => every(name)), [true, true, true], "a wildcard of the server keeps every tool");
+  }
   assert.equal(listingKeep("fake", ["mcp:other/add", "web_fetch"]), undefined, "naming none of its tools keeps every tool, as before");
   assert.notEqual(listingKeep("fake", ["mcp:other/*", "mcp:fake/add"]), undefined, "another server's wildcard is not this one's");
 });

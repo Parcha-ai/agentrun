@@ -75,6 +75,17 @@ test("no file of the bundle imports a relative path outside the package, or one 
   }
 });
 
+test("the pane account image check can load its runner modules from the staged package", async () => {
+  const { out } = await bundled();
+  const { mirrorThreads, ROLLOUT } = await import(pathToFileURL(join(out, "dist", "runner", "pane-loop.js")).href);
+  const { RUN_SLOTS, Slots, takePaneSlot } = await import(pathToFileURL(join(out, "dist", "runner", "run-child-host.js")).href);
+  assert.equal(typeof mirrorThreads, "function");
+  assert.equal(typeof ROLLOUT, "string");
+  assert.ok(Number.isInteger(RUN_SLOTS) && RUN_SLOTS > 0);
+  assert.equal(typeof Slots, "function");
+  assert.equal(typeof takePaneSlot, "function");
+});
+
 test("serveFile in the bundle names the bundle's own root, whichever file of dist/ its code landed in", async () => {
   const { out } = await bundled();
   const { readPackages } = await import(pathToFileURL(join(out, "dist", "templates.js")).href);
@@ -239,5 +250,5 @@ test("the runner's bundle, bundled from the stage as the image bundles it: its r
   assert.equal(last.status, "completed", JSON.stringify((await api("GET", `/runs/${run.body.run_id}`)).body));
   const runChildren = [...seen].filter((line) => line.includes("run-child.js"));
   assert.ok(runChildren.length > 0, `the run's process was seen among the runner's children: ${[...seen].join(" | ")}`);
-  for (const line of runChildren) assert.ok(line.includes(`--import ${join(bundle, "secrets.js")} ${join(bundle, "run-child.js")}`), `the run's process started from the stage's runner bundle: ${line}`);
+  for (const line of runChildren) assert.ok(line.includes(`--import ${pathToFileURL(join(bundle, "secrets.js")).href} ${join(bundle, "run-child.js")}`), `the run's process started from the stage's runner bundle: ${line}`);
 });

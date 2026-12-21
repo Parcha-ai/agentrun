@@ -2,10 +2,10 @@ import type { EntryLike } from "./timeline.js";
 import { obj, str, type Obj } from "./util.js";
 
 /** What fired a trigger: its definition's kind, never what its payload says. */
-export const TRIGGER_SOURCES = ["schedule", "webhook", "slack", "github", "composio", "email", "feed"] as const;
+export const TRIGGER_SOURCES = ["schedule", "webhook", "slack", "github", "composio", "email", "feed", "device"] as const;
 export type TriggerSource = (typeof TRIGGER_SOURCES)[number];
 /** How a trigger's Timeline row names its source: "<label> <trigger>: <its first line>". */
-export const TRIGGER_LABELS: Readonly<Record<TriggerSource, string>> = { schedule: "Schedule", webhook: "Webhook", slack: "Slack", github: "GitHub", composio: "Composio", email: "Email", feed: "Feed" };
+export const TRIGGER_LABELS: Readonly<Record<TriggerSource, string>> = { schedule: "Schedule", webhook: "Webhook", slack: "Slack", github: "GitHub", composio: "Composio", email: "Email", feed: "Feed", device: "Device" };
 
 /** Who wrote a user-role message that the person did not type. The model reads the message as it reads any; only its
  *  attribution differs, so the Timeline never shows it as "You".
@@ -90,8 +90,17 @@ export function originMatcher(): (entry: EntryLike) => MessageOrigin | undefined
  *  model (NOTE_SUFFIX), or a grade's words (FEEDBACK_SUFFIX: a feedback round asks no turn of the job's). A host that
  *  counts a run's messages (their arrival, where a stop stands, the turn an answer belongs to) counts these, never the
  *  kind alone. */
+/** A row of a person's own `!command` in the run's computer (timeline.ts USER_SHELL: `source` user_shell, its call and its
+ *  result): theirs, never a call of the run's model. Every reader of the model's calls, its trace, its graders' calls or
+ *  its last row passes over it. */
+export const isPersonShellRow = (row: { source?: unknown }): boolean => row.source === "user_shell";
 export const isMessageRow = (row: { id?: string; kind: string; origin?: string }): boolean =>
   (row.kind === "user_message" && !isFeedbackRow(row)) || ((row.origin === "server" || row.origin === "trigger") && !row.id?.endsWith(BESIDE_SUFFIX) && !row.id?.endsWith(NOTE_SUFFIX));
+/** The run's answer row of `rows`: the newest final answer no spawning call names (parent_tool_use_id) that `keep` keeps.
+ *  A subagent's answer, however late it came, is never the run's: one only a subagent answered has none, undefined. */
+export function rootAnswerRow<T extends { readonly kind: string; readonly parent_tool_use_id?: string | null }>(rows: readonly T[], keep: (row: T) => boolean = () => true): T | undefined {
+  return rows.findLast((row) => row.kind === "final_answer" && !row.parent_tool_use_id && keep(row));
+}
 /** The id suffix of a grade's words' row (runner/feedback-round.ts: a FEEDBACK entry, shown as the reviewer's message,
  *  store-reads/journal.ts runTimeline): shown as a person's message is, and never a message any turn of the job's took. */
 export const FEEDBACK_SUFFIX = ":feedback";

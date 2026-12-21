@@ -104,7 +104,9 @@ test("SKILL.md: its front matter, and each recipe block run in order against the
   assert.deepEqual([stopped.run.status, stopped.run.pending?.kind, stopped.run.cost.cap_usd], ["input_required", "budget", 0.05], "it stopped at its cap");
   // Its hint names the command that raises the cap, with the cap the server suggests.
   assert.ok(typeof stopped.run.pending.suggested_cap_usd === "number", JSON.stringify(stopped.run.pending));
-  assert.equal(stopped.err, `Run ${stopped.run.run_id} is paused at its spend cap: raise it with \`agentrun runs raise-cap ${stopped.run.run_id} --max-cost-usd ${stopped.run.pending.suggested_cap_usd}\`, then \`agentrun runs wait ${stopped.run.run_id}\`.\n`);
+  const id = stopped.run.run_id;
+  const raise = `agentrun runs raise-cap ${id} --max-cost-usd ${stopped.run.pending.suggested_cap_usd}`.replace(/[.$]/g, "\\$&");
+  assert.match(stopped.err, new RegExp(`^Run ${id} is paused at its spend cap \\(\\$\\d+\\.\\d{2,4} spent of its \\$0\\.05 cap\\): raise it with \`${raise}\` \\(the suggested cap\\), then \`agentrun runs wait ${id}\`\\.\\n$`));
   assert.deepEqual([raised.run.run_id, raised.run.status, raised.run.pending, raised.run.cost.cap_usd], [stopped.run.run_id, "completed", null, 1], "raised, the same run went on and completed under the new cap");
   const read = spawnSync("sh", ["-c", `agentrun runs read-file ${raised.run.run_id} moon.md`], { cwd: work, env: server.env, encoding: "utf8" });
   assert.equal(read.status, 0, read.stderr);

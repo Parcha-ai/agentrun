@@ -896,6 +896,11 @@ export interface ModelProxyOptions {
   /** The price of a response, or null when it is unknown. */
   price?: (model: string, usage: ProxyUsage) => number | null;
   log?: (message: string, detail?: Record<string, unknown>) => void;
+  /** Told how many requests this proxy has taken and not yet finished answering, each time that changes: one arrives, or
+   *  its answer ends (read whole, cut, or refused). A request waiting on the host (`beforeRequest`, for room under a cap)
+   *  counts from its arrival. A harness that bounds its client's silence counts each as work, not silence. A throw is
+   *  dropped. */
+  onInflight?: (open: number) => void;
   /** Told each forwarded request's route and the provider's status once it answers: what a route does on this
    *  provider (a free route it may not serve), as a status code only, never a body or a key. */
   onResponse?: (response: { method: string; path: string; free: boolean; status: number }) => void;
@@ -1152,9 +1157,11 @@ export interface ModelProxy {
 }
 
 /** What a policy is told of the request it applies: the label of the side key it came under (ModelProxy.sideKey), when
- *  it is the host's own request. */
+ *  it is the host's own request, and the headers its client sent, to read (a client's word for which of its threads
+ *  sent it). Which of them are forwarded is the policy's header list alone, as before. */
 export interface ProxyRequestContext {
   readonly host?: string;
+  readonly headers?: IncomingHttpHeaders;
 }
 
 // A colon is path text (Gemini's `/v1beta/models/<model>:generateContent`); a path still starts with one `/`, so a
@@ -2199,6 +2206,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  incomplete stream) is never paid for, whether or not the harness's own stop beat it. */
   let stopTold: string | undefined;
   const inflight = new Set<AbortController>();
+  /** The requests taken and not yet answered to their end, each from its arrival (onInflight). */
+  let taking = 0;
+  /** The host's count of them, which must never break a request. */
+  const tellInflight = () => {
+    try { options.onInflight?.(taking); } catch { /* the host's count failed; the request goes on */ }
+  };
   /** By model, the last request whose answer reported what its whole input billed: the body it was sent with, that
    *  count, the part of it read from and written to the cache, and when it was read (`policy.inputAfter` bounds a later
    *  request by it; `policy.cachedAfter` says what of a later request its provider is expected to read from the cache). */
@@ -2308,9 +2321,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  request until its end (afterRequest), which tells it if answered and gives it back if not. */
   const serve = async (req: IncomingMessage, res: ServerResponse) => {
     const taken: { note?: string } = {};
+    taking += 1;
+    tellInflight();
     try {
       await serveRequest(req, res, taken);
     } finally {
+      taking -= 1;
+      tellInflight();
       if (taken.note !== undefined) {
         const note = taken.note;
         taken.note = undefined;
@@ -2374,7 +2391,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const headers: Record<string, string> = { "content-type": "application/json" };
     try {
       sentBody = parseStrict(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
-      body = await policy.apply(sentBody, route, host === undefined ? {} : { host });
+      body = await policy.apply(sentBody, route, { ...(host === undefined ? {} : { host }), headers: req.headers });
       // The listed headers, as the policy keeps them (or refuses them), before the runner is asked.
       for (const name of route.headers ?? []) {
         const value = req.headers[name.toLowerCase()];
@@ -2591,6 +2608,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       });
     } catch (error) {
       const words = String((error as Error)?.message ?? error).slice(0, 300);
+      if (error instanceof Error && error.name === "UsageCutUnavailable") {
+        res.setHeader("Retry-After", "1");
+        return refuse(res, 503, "Usage is stale. Retry after a fresh reading.", req);
+      }
       // The turn's own request refused for the cap, on a policy that answers that in its client's words: answered so.
       if (answering && host === undefined && capRefusal(error) && policy.capRefusalAnswer) {
         let answer: { contentType: string; body: string } | undefined;

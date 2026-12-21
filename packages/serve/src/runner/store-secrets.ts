@@ -114,6 +114,8 @@ export function launchSecrets(text: string): string[] {
   }
   if (typeof opened?.model?.key === "string") out.push(opened.model.key);
   if (opened?.keys && typeof opened.keys === "object") for (const value of Object.values(opened.keys)) if (typeof value === "string") out.push(value);
+  // The run's own 1Password service account token (onepassword/run-token.ts).
+  if (typeof (opened as { onepassword?: unknown } | null)?.onepassword === "string") out.push((opened as { onepassword: string }).onepassword);
   // Each value a message replaced since the turn began (store/seal.ts RunLaunchSecrets.retired): cut, never used.
   if (Array.isArray((opened as { retired?: unknown } | null)?.retired)) for (const value of (opened as { retired: unknown[] }).retired) if (typeof value === "string") out.push(value);
   return out;

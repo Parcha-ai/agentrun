@@ -60,7 +60,7 @@ test("one server offers pi, claude-agent and codex, each on its own settings: a 
   assert.deepEqual(harnesses.map(runOffer).map(({ run_memory_mib, ...offer }) => offer), [
     { id: "pi", available: true, steer: true, default_model: "agent-model/gpt-test" },
     { id: "claude-agent", available: true, steer: true, default_model: "anthropic/claude-sonnet-5-5" },
-    { id: "codex", available: true, steer: false, default_model: "agent-model/gpt-test" },
+    { id: "codex", available: true, steer: true, default_model: "agent-model/gpt-test" },
     { id: "opencode", available: true, steer: false, default_model: "agent-model/gpt-test" },
   ]);
   assert.deepEqual(harnesses.find((h) => h.id === "pi").model_effort_levels["agent-model/gpt-test"], [],

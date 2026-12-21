@@ -1029,6 +1029,56 @@ test('--check excludes migration notes in fragments shipped on or off main', () 
   assert.equal(onMain.status, 0, onMain.stderr);
 }));
 
+test('--check asks a pull request for a step only for the migrations it adds, not one a release cut since its base shipped', () => repo(async (root, git) => {
+  const dir = join(root, 'packages/serve/src/store/postgres/migrations');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(root, 'packages/serve/package.json'), JSON.stringify({ name: '@parcha/agentrun-serve' }));
+  const serve = body => fragment('@parcha/agentrun-serve', 'feature', body);
+  await writeFile(join(dir, '0045_prior.sql'), 'SELECT 1;');
+  await commitAll(git, 'prior schema');
+  const opened = (await git('rev-parse', 'HEAD')).stdout.trim();
+  await git('checkout', '-q', '-b', 'pr');
+  await writeFile(join(root, 'packages/dsl/notes.txt'), 'A change with no migration.\n');
+  await commitAll(git, 'the pull request, on the base it opened on');
+  // Main adds a migration with its step after the pull request opened, and a release cut off main ships both.
+  await git('checkout', '-q', 'main');
+  await writeFile(join(dir, '0047_attempts.sql'), 'SELECT 1;');
+  await writeFile(join(root, 'changes/attempts.md'), serve('Migration `0047_attempts.sql` (expand).'));
+  await commitAll(git, 'a migration on main');
+  await git('checkout', '-q', '-b', 'cut');
+  await git('rm', '-q', 'changes/attempts.md');
+  await commitAll(git, 'release off main consumes the fragment');
+  await git('tag', 'v0.1.0-beta.13');
+  await git('checkout', '-q', 'main');
+  const tip = (await git('rev-parse', 'HEAD')).stdout.trim();
+  // CI checks the pull request merged onto main's tip, against the base its event recorded (or, in the queue, the tip).
+  const merged = async () => {
+    await git('checkout', '-q', '-B', 'merge-ref', 'main');
+    await git('merge', '-q', '--no-ff', '-m', 'merge', 'pr');
+  };
+  const onPr = async (change, message) => {
+    await git('checkout', '-q', 'pr');
+    await change();
+    await commitAll(git, message);
+    await merged();
+  };
+  const both = async () => [await checkAt(root, opened), await checkAt(root, tip)];
+
+  await merged();
+  for (const result of await both()) assert.equal(result.status, 0, result.stderr);
+
+  const step = 'Migration `0048_own.sql` (expand).';
+  await onPr(() => writeFile(join(dir, '0048_own.sql'), 'SELECT 1;'), 'its own migration, no step');
+  for (const result of await both()) {
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /0048_own\.sql/);
+    assert.doesNotMatch(result.stderr, /0047_attempts\.sql/);
+  }
+
+  await onPr(() => writeFile(join(root, 'changes/own.md'), serve(step)), 'its step');
+  for (const result of await both()) assert.equal(result.status, 0, result.stderr);
+}));
+
 test('--check requires a step in the serve changelog for each new Postgres migration', () => repo(async (root, git) => {
   const dir = join(root, 'packages/serve/src/store/postgres/migrations');
   await mkdir(dir, { recursive: true });
@@ -1074,6 +1124,8 @@ test('--check requires a step in the serve changelog for each new Postgres migra
   assert.equal((await checkAt(root, base)).status, 1, 'no release version bump');
   await setVersion('0.1.0-beta.13');
   await commitAll(git, 'fold the migration notes and release serve');
+  // Checked at its own tag, the release still owes its migrations' steps: it is the release shipping them.
+  await git('tag', 'v0.1.0-beta.13');
   const folded = await checkAt(root, base);
   assert.equal(folded.status, 0, folded.stderr);
   for (const invalid of [

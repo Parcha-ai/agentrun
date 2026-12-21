@@ -398,6 +398,40 @@ test("the name AgentRun's own tools are called by, hands, is no MCP server's: a 
   }
 });
 
+test("a provider this server absorbs is no MCP server's name: a PUT under it is 422 on its name, with why, and nothing is saved", async (t) => {
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "Jev,typesafe" });
+  const { api } = previews;
+  const server = await fake(t, {});
+  for (const name of ["jev", "typesafe"]) {
+    const refused = await api("PUT", `/settings/mcp-servers/${name}`, { url: server.url, auth: { type: "none" } });
+    assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.fields?.map((f) => [f.field, f.reason])], [422, "input_invalid", [["name", "reserved"]]], `${name}: ${JSON.stringify(refused.body)}`);
+    assert.match(refused.body.error.fields[0].message, /out of a run's cost cap/);
+    assert.equal((await api("GET", `/settings/mcp-servers/${name}`)).status, 404, `${name}: nothing saved`);
+  }
+  const fine = await api("PUT", "/settings/mcp-servers/jevons", { url: server.url, auth: { type: "none" } });
+  assert.equal(fine.status, 200, `a name no absorbed provider takes saves: ${JSON.stringify(fine.body)}`);
+  assert.equal((await api("DELETE", "/settings/mcp-servers/jevons")).status, 204);
+});
+
+test("every save refuses a name an absorbed provider takes, before anything is written", async (t) => {
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "jev" });
+  const { saveMcpServer } = await import("../dist/mcp-store.js");
+  let wrote = 0;
+  const store = { mcp: { put: async () => { wrote++; }, keyOf: (name) => name } };
+  await assert.rejects(saveMcpServer(store, randomBytes(32), { name: "jev", url: "https://mcp.example.test/mcp", auth: "none", tools: [] }), (error) => error.code === "input_invalid");
+  assert.equal(wrote, 0);
+});
+
+test("a rewrite and a refreshed credential of a server under such a name are refused too, nothing written", async (t) => {
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "jev" });
+  const { rewriteMcpServer, keepRefreshedCredential } = await import("../dist/mcp-store.js");
+  let wrote = 0;
+  const store = { mcp: { rewrite: async () => { wrote++; }, keepRefreshed: async () => { wrote++; return { kept: true }; } } };
+  await assert.rejects(rewriteMcpServer(store, { name: "jev", url: "https://mcp.example.test/mcp", auth: "none", tools: [] }, { sealed: null, url: "https://mcp.example.test/mcp", auth: "none", updatedAt: 0 }), (error) => error.code === "input_invalid", "a tools refresh or repricing over the row");
+  await assert.rejects(keepRefreshedCredential(store, randomBytes(32), { name: "jev", url: "https://mcp.example.test/mcp", sealed: null }, { type: "oauth", accessToken: "a".repeat(40) }, "holder"), (error) => error.code === "input_invalid", "a refreshed OAuth set");
+  assert.equal(wrote, 0);
+});
+
 test("the document's mcp_client.at_rest is exactly const sealed: an MCP credential is always kept sealed", () => {
   const doc = openapiDocument(() => undefined);
   const found = [];
@@ -426,4 +460,33 @@ test("the document's mcp_client.composio_per_run is a required boolean marked co
     assert.equal(client.properties.composio_per_run?.type, "boolean");
     assert.equal(client.properties.composio_per_run?.["x-agentrun-serve"], doc.components.schemas.ComposioRunBinding["x-agentrun-serve"]);
   }
+});
+
+test("previews past the listing checks one workspace has at once are refused as ones to send again: 429 with Retry-After, in words naming the limit; the rest are answered", async (t) => {
+  const { api } = previews;
+  const token = made();
+  const server = await fake(t, { token });
+  // Strings of every escape the matcher reads through, 128 KiB over 4 tools: a check in the worker of most of a second.
+  const strings = [];
+  for (let i = 0, size = 0; size < 128 * 2 ** 10; i++) {
+    const text = `{"k":"%41+\\x41\\u0041&#65;${i}"} 'a' "b"`;
+    strings.push(text);
+    size += JSON.stringify(text).length + 1;
+  }
+  for (const name of Object.keys(server.tools)) delete server.tools[name];
+  const per = Math.ceil(strings.length / 4);
+  for (let at = 0; at < 4; at++) server.tools[`t${at}`] = { description: "Look up.", input: { type: "object", properties: { q: { type: "string", enum: strings.slice(at * per, (at + 1) * per) } } }, listedAsIs: true, run: () => ({ content: [{ type: "text", text: "x" }] }) };
+  const answers = await Promise.all(Array.from({ length: 12 }, () => api("POST", "/settings/mcp-servers/preview", { url: server.url, auth: { type: "bearer", token } })));
+  const busy = answers.filter((answer) => answer.status === 429);
+  assert.ok(busy.length >= 1, `statuses: ${answers.map((answer) => answer.status).join(", ")}`);
+  assert.ok(answers.every((answer) => answer.status === 200 || answer.status === 429), `statuses: ${answers.map((answer) => answer.status).join(", ")}`);
+  for (const answer of busy) {
+    assert.equal(answer.headers.get("retry-after"), "3");
+    assert.equal(answer.body.error.code, "rate_limited");
+    assert.equal(answer.body.error.message, "This workspace already has 8 MCP server listings being checked, the most it can have at once: try again in 3 s.");
+    holdsNone(JSON.stringify(answer.body), token, "a refusal");
+  }
+  // Sent again once the checks ahead end: answered.
+  const again = await api("POST", "/settings/mcp-servers/preview", { url: server.url, auth: { type: "bearer", token } });
+  assert.equal(again.status, 200, JSON.stringify(again.body).slice(0, 300));
 });

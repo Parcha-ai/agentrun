@@ -143,6 +143,12 @@ test("a run's bill on this server's figures never passes its cap: a job booked p
   assert.deepEqual([over.room_usd, over.billable_usd, over.absorbed_usd, over.bill_usd], [0, 0, 0.3, 1]);
   // Within the cap: the job's billable spend (its usd less an absorbed browser race) and the learning that fit.
   assert.equal(learningSpendOf({ capUsd: 1, usd: 0.6, billableUsd: 0.5, lines: lines(0.3, 0, 0.2, 0.5) }).bill_usd, 0.9);
+  // A cut request lowers the job bill. Learning still fits only in the room left by the full job.
+  const cut = { usd: 1.6414, billableUsd: 0.003, lines: lines(0.02, 0, 0, 0) };
+  const full = learningSpendOf({ ...cut, capUsd: 1 });
+  assert.deepEqual([full.room_usd, full.bill_usd], [0, 0.003]);
+  const room = learningSpendOf({ ...cut, capUsd: 2 });
+  assert.deepEqual([room.room_usd, room.bill_usd], [0.3586, 0.023]);
   // No cap: the job's billable spend and all its learning.
   assert.equal(learningSpendOf({ capUsd: null, usd: 5, billableUsd: 5, lines: lines(0.3, 0, 0.2, 0.5) }).bill_usd, 6);
   // Rates: a $10 cap at the highest rate 2 is $5 of the job's dollars, so a job booked at $6 bills $5.

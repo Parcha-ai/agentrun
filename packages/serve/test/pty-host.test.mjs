@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
+import { connect } from "node:net";
 import { test } from "node:test";
 import { WebSocket } from "ws";
 import { PTY_WIRE, startPtyHost } from "../dist/runner/pty-host.js";
@@ -297,6 +298,17 @@ test("a viewer whose socket falls behind by more than the bound is let go, and t
   await next.sees("0123456789abcdef");
 });
 
+test("an account stop failure reaches the pane loop and still closes the viewer", async (t) => {
+  const h = await startPtyHost({
+    program: async () => sh("echo READY; exec sleep 30"),
+    stopProcesses: async () => { throw new Error("account stop failed"); },
+  });
+  const v = await viewer(h);
+  await v.until((s) => s.screen.includes("READY"), "the terminal started");
+  await assert.rejects(h.stop(), /account stop failed/);
+  await v.until((s) => s.closed, "the viewer closed");
+});
+
 test("the stop ends a CLI that ignores TERM, and what it started, with KILL; lets every viewer go; and listens no more", async (t) => {
   const { h } = await host(t, "trap '' TERM; sleep 300 & echo \"CHILD=$!.\"; while :; do sleep 1; done");
   const v = await viewer(h);
@@ -423,4 +435,52 @@ test("a mask of what the CLI draws: a value written in two pieces is *s for a vi
   }
   assert.match(later.screen, new RegExp(`A \\*{${value.length}} B`), "the kept screen is the masked one");
   assert.equal(later.screen.includes(value.slice(0, 10)), false);
+});
+
+/** `promise`'s value, or `late` once `ms` pass: the timer is cleared either way, so nothing is left waiting on it. */
+function within(promise, ms, late) {
+  let timer;
+  return Promise.race([promise, new Promise((resolve) => (timer = setTimeout(resolve, ms, late)))]).finally(() => clearTimeout(timer));
+}
+
+/** What the host answers `request`, written raw on a socket of its own: the bytes it sent, and whether it closed the
+ *  socket within `ms`. */
+async function rawAsk(port, request, ms = 2_000) {
+  const socket = connect(port, "127.0.0.1");
+  socket.on("error", () => undefined);
+  await once(socket, "connect");
+  let text = "";
+  socket.on("data", (data) => (text += data.toString("latin1")));
+  socket.write(request);
+  const closed = await within(once(socket, "close").then(() => true), ms, false);
+  socket.destroy();
+  return { status: text.split("\r\n")[0], closed };
+}
+
+test("the bearer gates the upgrade: one wrong or missing is refused 401 and its socket closed, a plain request is 426 and starts nothing, the bearer's viewer attaches", async (t) => {
+  const { h, asks } = await host(t, "echo GATED-CLI; exec cat");
+  const upgrade = (authorization) => ["GET / HTTP/1.1", "Host: 127.0.0.1", "Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version: 13", ...(authorization ? [`Authorization: ${authorization}`] : []), "", ""].join("\r\n");
+  for (const authorization of ["Bearer not-the-token", `Bearer ${h.token}x`, h.token, undefined]) {
+    assert.deepEqual(await rawAsk(h.port, upgrade(authorization)), { status: "HTTP/1.1 401 Unauthorized", closed: true }, `an upgrade with ${authorization === undefined ? "no bearer" : "a wrong one"}`);
+  }
+  const plain = await rawAsk(h.port, ["GET / HTTP/1.1", "Host: 127.0.0.1", `Authorization: Bearer ${h.token}`, "Connection: close", "", ""].join("\r\n"));
+  assert.deepEqual(plain, { status: "HTTP/1.1 426 Upgrade Required", closed: true });
+  assert.deepEqual([h.terminals().length, asks.length], [0, 0], "nothing refused or plain started a terminal");
+  const v = await viewer(h);
+  await v.control("ready");
+  await v.sees("GATED-CLI");
+  assert.equal(h.terminals().length, 1);
+});
+
+test("the stop closes a connection that never asked to upgrade, and is not held open by it", async (t) => {
+  const { h } = await host(t, "echo up; exec cat");
+  const held = connect(h.port, "127.0.0.1");
+  held.on("error", () => undefined);
+  t.after(() => held.destroy());
+  await once(held, "connect");
+  const closedByHost = once(held, "close").then(() => "closed");
+  const result = await within(h.stop().then(() => "stopped"), 2_000, "still stopping");
+  const closed = await within(closedByHost, 500, "open");
+  held.destroy();
+  assert.deepEqual([result, closed], ["stopped", "closed"]);
 });

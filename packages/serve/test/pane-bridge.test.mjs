@@ -3,14 +3,17 @@
 // (runner/pane-mcp.ts, pi's read, write and edit). The sandbox is the stand-in whose process calls run real programs on
 // this machine over a folder bound at /workspace (workspace-fake-processes.mjs).
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startPaneBridge } = await import("../dist/runner/pane-bridge.js");
+const { boxWork, startPaneBridge } = await import("../dist/runner/pane-bridge.js");
+const { boxExec } = await import("../dist/runner/pi-box.js");
 const { commandOf, runInBox } = await import("../dist/runner/pane-sh.js");
 const { startPaneMcp, SANDBOX_TOOLS } = await import("../dist/runner/pane-mcp.js");
 const { sharedBox } = await import("../dist/runner/codex-attach.js");
@@ -42,6 +45,191 @@ async function sh(env, command, signal = new AbortController().signal) {
   const code = await runInBox(command, env, (data) => out.push(data), (text) => warned.push(text), signal);
   return { code, out: Buffer.concat(out).toString("utf8"), warned: warned.join("") };
 }
+
+// The first command gets no start reply. Subsequent commands identify the sandbox they used.
+async function unanswered(t, release, next) {
+  const { computeMeter } = await import("../dist/compute-cost.js");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  const clock = activityClock();
+  const started = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const calls = [];
+  const stops = [];
+  const drops = [];
+  let made = 0;
+  const box = sharedBox(async () => {
+    const id = ++made;
+    const meter = computeMeter({ env: {}, ledger: {}, every: () => () => stops.push([id, Date.now()]) });
+    await meter.start("archil", String(id), { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null });
+    return {
+      client: { async call(method) {
+        if (method === "process.start") {
+          calls.push(id);
+          if (calls.length === 1) {
+            started.resolve();
+            return pending.promise;
+          }
+          await next?.();
+          return { ok: true, value: { id: "next" } };
+        }
+        if (method === "process.read") return { ok: true, value: { data: "", nextOffset: 0, exited: true } };
+        assert.equal(method, "process.wait");
+        return { ok: true, value: { running: false, exitCode: 0 } };
+      } },
+      release: async () => {
+        drops.push([id, Date.now()]);
+        await release?.promise;
+        await meter.stopAll();
+      },
+    };
+  }, 60_000, clock);
+  t.after(() => {
+    pending.resolve({ ok: false, error: { message: "test ended" } });
+    release?.resolve();
+    return box.drop("test done");
+  });
+  const { bridge } = await bridged(t, { box, clock });
+  return { box, clock, env: bridge.env, started: started.promise, calls, drops, stops, made: () => made };
+}
+
+async function piCommand(env) {
+  const { sandboxBash } = await import("../dist/runner/pi-pane-extension.js");
+  const out = [];
+  const { exitCode } = await sandboxBash(undefined, env).exec("true", "/workspace", { onData: (data) => out.push(data) });
+  return { code: exitCode, out: Buffer.concat(out).toString(), warned: "" };
+}
+
+function backgroundCommand(env) {
+  const prefix = fileURLToPath(new URL("../dist/runner/pane-sh.js", import.meta.url));
+  return new Promise((resolve) => {
+    execFile(process.execPath, [prefix, "true"], { env }, (error, out, warned) => resolve({ code: error?.code ?? 0, out, warned }));
+  });
+}
+
+for (const [caller, run] of [["pi bash without a timeout", piCommand], ["a background Claude Code command through pane-sh", backgroundCommand]]) {
+  test(`${caller} ends an unanswered start and stops the idle sandbox at the deadline`, { timeout: 10_000 }, async (t) => {
+    const { env, clock, started, calls, stops } = await unanswered(t);
+    const running = run(env);
+    running.catch(() => undefined);
+    await started;
+    t.mock.timers.tick(29_999);
+    await new Promise(setImmediate);
+    assert.ok(clock.busy());
+    assert.deepEqual(stops, []);
+    t.mock.timers.tick(1);
+    await new Promise(setImmediate);
+    assert.deepEqual({ busy: clock.busy(), stops }, { busy: false, stops: [[1, 30_000]] });
+    const result = await running;
+    assert.equal(result.code, 124);
+    assert.match(result.out, /timed out.*may have run/i);
+    assert.equal(result.warned, "");
+    assert.deepEqual(calls, [1]);
+  });
+}
+
+for (const when of ["at idle", "at drop"]) test(`a new command during deadline release waits for confirmed deletion and runs on a fresh sandbox (${when})`, { timeout: 10_000 }, async (t) => {
+  const deleted = Promise.withResolvers();
+  const { box, env, started, calls, drops, stops, made, clock } = await unanswered(t, deleted);
+  const first = sh(env, "first");
+  await started;
+  let second;
+  const admit = () => { second = boxWork(box, clock, (client) => boxExec(client, "second", "/workspace", () => {})); };
+  // Race both edges: queued when work ends and reentrant as the sandbox's users hear it is going away.
+  if (when === "at idle") {
+    const off = clock.onWork(() => { off(); queueMicrotask(admit); });
+  } else await box.get(admit);
+  t.mock.timers.tick(30_000);
+  await new Promise(setImmediate);
+  assert.deepEqual(drops, [[1, 30_000]]);
+  assert.equal((await first).code, 124);
+  assert.ok(second);
+  assert.equal(made(), 1);
+  assert.deepEqual(calls, [1]);
+  t.mock.timers.tick(12_345);
+  assert.deepEqual(stops, []);
+  deleted.resolve();
+  assert.equal(await second, 0);
+  assert.deepEqual(calls, [1, 2]);
+  assert.deepEqual(stops, [[1, 42_345]]);
+});
+
+test("a start deadline on a lost sandbox leaves its replacement alone", { timeout: 10_000 }, async (t) => {
+  const { box, env, started, drops, clock } = await unanswered(t);
+  const first = sh(env, "first");
+  await started;
+  await box.drop("sandbox lost");
+  const replacement = await box.get(() => undefined);
+  t.mock.timers.tick(30_000);
+  await new Promise(setImmediate);
+  assert.equal(clock.busy(), false);
+  assert.equal((await first).code, 124);
+  assert.deepEqual(drops, [[1, 0]]);
+  assert.equal(await box.get(() => undefined), replacement);
+});
+
+test("a start deadline leaves another command using the same sandbox alone", { timeout: 10_000 }, async (t) => {
+  const waiting = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const { env, started, calls, drops, clock } = await unanswered(t, undefined, () => {
+    waiting.resolve();
+    return resume.promise;
+  });
+  const first = sh(env, "first");
+  t.after(() => resume.resolve());
+  await started;
+  t.mock.timers.tick(25_000);
+  const second = sh(env, "second");
+  await waiting.promise;
+  t.mock.timers.tick(5_000);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [1, 1]);
+  const late = new Promise((resolve) => AbortSignal.timeout(1_500).addEventListener("abort", () => resolve({ code: "pending" })));
+  assert.equal((await Promise.race([first, late])).code, 124);
+  assert.ok(clock.busy());
+  assert.deepEqual(drops, []);
+  resume.resolve();
+  assert.equal((await second).code, 0);
+  assert.deepEqual(drops, []);
+});
+
+for (const stall of ["process.start", "process.read"]) test(`aborting /exec releases the idle sandbox and its meter even when ${stall} never answers`, { timeout: 10_000 }, async (t) => {
+  const { computeMeter } = await import("../dist/compute-cost.js");
+  const stalled = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  const clock = activityClock();
+  const calls = [];
+  let metering = false;
+  const meter = computeMeter({ env: {}, ledger: {}, every: () => {
+    metering = true;
+    return () => { metering = false; };
+  } });
+  const box = sharedBox(async () => {
+    await meter.start("archil", "sample", { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null });
+    return {
+      client: { async call(method) {
+        calls.push(method);
+        if (method === stall) {
+          stalled.resolve();
+          return new Promise(() => {});
+        }
+        return { ok: true, value: { id: "sample" } };
+      } },
+      release: async () => { await meter.stopAll(); released.resolve(); },
+    };
+  }, 20, clock);
+  t.after(() => box.drop("the test's end"));
+  const { bridge } = await bridged(t, { box, clock });
+  const stop = new AbortController();
+  const running = sh(bridge.env, "true", stop.signal);
+  await stalled.promise;
+  assert.ok(clock.busy() && metering);
+  stop.abort();
+  assert.equal((await running).code, 130);
+  await Promise.race([released.promise, new Promise((resolve) => setTimeout(resolve, 1_500).unref())]);
+  assert.deepEqual({ busy: clock.busy(), metering }, { busy: false, metering: false });
+  assert.equal(calls.filter((method) => method === "process.start").length, 1);
+  assert.equal(calls.filter((method) => method === "process.signal").length, stall === "process.start" ? 0 : 1);
+});
 
 test("the shell prefix: a command runs in the sandbox's /workspace, its output written as it comes and its exit code the prefix's; the bridge's command hook is applied first", async (t) => {
   const { root, bridge, touches, made } = await bridged(t, { command: (command) => `echo HOOKED; ${command}` });
@@ -188,21 +376,3 @@ test("the bridge: a request whose client goes while its body still arrives ends 
   assert.equal(readFileSync(join(root, "accent.txt"), "utf8"), "café ñandú", "the content as sent");
 });
 
-test("the bridge's /keep is the pane's own keep: asked the path a client names, it answers where that function kept it; its refusal is the request's failure; with no keep there is no /keep", async (t) => {
-  const asked = [];
-  const { bridge } = await bridged(t, {
-    keep: async (from, signal) => {
-      asked.push([from, signal instanceof AbortSignal]);
-      if (from.endsWith("refused.txt")) throw new Error("only an output file of this CLI's is kept");
-      return `/tmp/kept/${from.split("/").at(-1)}`;
-    },
-  });
-  const kept = await rawPost(bridge, "/keep", [Buffer.from(JSON.stringify({ path: "/runner/spill/out-1.txt" }))]);
-  assert.equal(kept.status, 200);
-  assert.match(kept.text, /"\/tmp\/kept\/out-1\.txt"/, kept.text);
-  const refused = await rawPost(bridge, "/keep", [Buffer.from(JSON.stringify({ path: "/runner/spill/refused.txt" }))]);
-  assert.match(refused.text, /only an output file of this CLI's is kept/, refused.text);
-  assert.deepEqual(asked, [["/runner/spill/out-1.txt", true], ["/runner/spill/refused.txt", true]]);
-  const { bridge: none } = await bridged(t);
-  assert.equal((await rawPost(none, "/keep", [Buffer.from(JSON.stringify({ path: "/runner/spill/out-1.txt" }))])).status, 404);
-});

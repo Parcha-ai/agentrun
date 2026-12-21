@@ -4,6 +4,7 @@ import { apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTurnsOn } from "../api-o
 import { BODY_FIELDS } from "../body-fields.js";
 import { API_ONLY_ENV } from "../env-switch.js";
 import { ApiError, invalid } from "../errors.js";
+import { type PushDeps, receivePush } from "../push-handler.js";
 import type { Agents } from "../store/index.js";
 import type { Source } from "../trigger-adapter.js";
 import { triggersInWorkspace } from "../trigger-scope.js";
@@ -17,27 +18,57 @@ type Answer = { status: number; body: unknown; headers?: Record<string, string> 
 
 interface TriggerRouteDeps {
   readonly triggers: Pick<Triggers,
-    "list" | "create" | "rotate" | "give" | "get" | "update" | "remove" | "fire" | "firings" | "firing" | "conversation" | "release">;
+    "list" | "create" | "rotate" | "give" | "get" | "update" | "remove" | "fire" | "firings" | "firing" | "conversation" | "release" |
+    "pushedSource" | "ignored" | "listening" | "receive" | "scoped">;
   readonly agents: Pick<Agents, "list">;
   apiOnly(): boolean | undefined;
   hasLaunchHook(): boolean;
+  readonly push: Required<Pick<PushDeps, "adapters" | "notice" | "setting" | "refused" | "say">> & {
+    readonly bodyMs: number | undefined;
+  };
+  embeddedBackend(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   idempotent(req: IncomingMessage, path: string, body: Json, work: () => Promise<Answer>): Promise<Answer>;
   mayHoldSecrets(req: IncomingMessage): boolean;
   withSecretOf<T extends { id: string; source: { kind: string } }>(view: T): T;
   givenFor(source: Source): GivenSecret | undefined;
-  maskCachedGone(id: string): number;
-  keep(): Promise<void>;
+  /** Masks trigger `id`'s cached create answers whole once it is deleted: the map, its file and the store's (idempotency.ts
+   *  cachedMaskedGone). */
+  cachedMaskedGone(id: string): Promise<unknown>;
   idempotencySaid(fields: Record<string, string>): void;
   cutRelease(text: string): string;
 }
 
 export function triggerRoutes({
-  triggers, agents, apiOnly, hasLaunchHook, bodyOf, send, idempotent, mayHoldSecrets,
-  withSecretOf, givenFor, maskCachedGone, keep, idempotencySaid, cutRelease,
+  triggers, agents, apiOnly, hasLaunchHook, embeddedBackend, bodyOf, send, idempotent, mayHoldSecrets,
+  withSecretOf, givenFor, cachedMaskedGone, idempotencySaid, cutRelease, push,
 }: TriggerRouteDeps) {
   return {
+    async receiveHook(req: IncomingMessage, res: ServerResponse, pattern: RegExp, path: string) {
+      // An API-only server takes a trigger's own hook alone (no source's whose key is the server's, as GitHub's is), for a
+      // trigger it would turn on, so the firing goes to the backend (api-only.ts).
+      const hookAdapters = apiOnly() ? push.adapters.filter((adapter) => adapter.settings?.scope === "trigger") : push.adapters;
+      const takes = apiOnly() ? (source: string, target: string) => apiOnlyTurnsOn(source, target, hasLaunchHook()) : undefined;
+      // A body cut at its cap or its time is answered, then its socket closed: never read to its end.
+      const deps: PushDeps = {
+        adapters: hookAdapters,
+        hooked: (id) => triggers.pushedSource(id, takes),
+        ...(push.bodyMs !== undefined ? { bodyMs: push.bodyMs } : {}),
+        ignored: (id, eventId) => triggers.ignored(id, eventId),
+        listening: (kind) => triggers.listening(kind),
+        notice: push.notice,
+        receive: (id, eventId, payload, attrs, conversation) => triggers.receive(id, eventId, payload, attrs, conversation),
+        scoped: (kind, scope) => triggers.scoped(kind, scope),
+        setting: push.setting,
+        refused: push.refused,
+        say: push.say,
+      };
+      const [, segment, sub] = pattern.exec(path)!;
+      const answer = await receivePush(deps, req, segment!, sub);
+      return send(res, answer.status, answer.body, answer.headers ?? {});
+    },
+
     async listTriggers(res: ServerResponse) {
       // A scoped request lists the triggers of its own workspace's agents alone (trigger-scope.ts).
       const workspace = workspaceNow();
@@ -49,7 +80,7 @@ export function triggerRoutes({
       const body = await bodyOf(req);
       // On an API-only server, made only where its apply would make it (api-only.ts); routing serves this to a scoped request alone.
       if (apiOnly()) {
-        const refused = apiOnlyTriggerMade(body, hasLaunchHook());
+        const refused = apiOnlyTriggerMade(body, hasLaunchHook(), embeddedBackend(req));
         if (refused.length) throw invalid(refused);
       }
       // A webhook trigger's secret is in its first answer alone: the Idempotency-Key's record keeps the trigger and a
@@ -107,7 +138,7 @@ export function triggerRoutes({
       // token `enabled` alone. On only where its firings go to the launch hook.
       if (apiOnly()) {
         const trigger = await triggers.get(id);
-        const refused = apiOnlyTriggerEdit(body, trigger.source.kind, hasLaunchHook(), trigger.target.kind, workspaceNow() !== undefined);
+        const refused = apiOnlyTriggerEdit(body, trigger.source.kind, hasLaunchHook(), trigger.target.kind, workspaceNow() !== undefined, embeddedBackend(req));
         if (refused.length) throw invalid(refused);
       }
       // Its secret's metadata as a read answers it, so a page showing the changed trigger keeps saying it is set.
@@ -118,8 +149,9 @@ export function triggerRoutes({
       // Deleted here whatever its sender says; what could not be removed there is answered (Composio's instance).
       const said = await triggers.remove(id);
       // Its cached create answers are masked now and saved, so no later start has to find the trigger to mask them. A
-      // failed save is said by a code; the map is masked already, so a replay is too.
-      if (maskCachedGone(id)) await keep().catch((error: NodeJS.ErrnoException) => idempotencySaid({ condition: "idempotency_not_saved", trigger: id, error: typeof error?.code === "string" ? error.code : "error", level: "error" }));
+      // failed save is said by a code; the map is masked already, so a replay from it is too, and a store answer a failed
+      // rewrite left is masked at the next start.
+      await cachedMaskedGone(id).catch((error: NodeJS.ErrnoException) => idempotencySaid({ condition: "idempotency_not_saved", trigger: id, error: typeof error?.code === "string" ? error.code : "error", level: "error" }));
       if (said) return send(res, 200, { deleted: true, ...(said as Record<string, unknown>) });
       return void res.writeHead(204, { "cache-control": "no-store" }).end();
     },

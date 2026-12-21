@@ -111,20 +111,21 @@ export type RunModelKey = { readonly key: string; readonly origin: string };
 /** A run's own tool keys (`keys` at its start or with a message, run-keys.ts), by name. */
 export type RunToolKeys = Readonly<Record<string, string>>;
 
-/** What a run's launch holds sealed: its handed MCP credentials, its own model key and its own tool keys, each when it
- *  has one. `retired`: each value an earlier seal of the launch held that a message replaced since its turn began (a
+/** What a run's launch holds sealed: its handed MCP credentials, its own model key, its own tool keys and its own
+ *  1Password service account token (onepassword/run-token.ts), each when it has one. `retired`: each value an earlier seal of the launch held that a message replaced since its turn began (a
  *  host that hands a fresh key with each message), kept only to be cut (the runner's cut, a served read's, its end's
  *  census) and never used, erased with the rest at the run's end. `lost`: a message sealed over bytes that did not open
  *  here, so what they held is not known: every cut of the run is unreadable until its end, which writes no census. */
-export type RunLaunchSecrets = { readonly mcp?: RunMcpAuth; readonly model?: RunModelKey; readonly keys?: RunToolKeys; readonly retired?: readonly string[]; readonly lost?: true };
+export type RunLaunchSecrets = { readonly mcp?: RunMcpAuth; readonly model?: RunModelKey; readonly keys?: RunToolKeys; readonly onepassword?: string; readonly retired?: readonly string[]; readonly lost?: true };
 
 /** Seals a run's launch secrets as its launch's sealed column (AAD run_launch|<run_id>|sealed); null when it holds none. */
 export function sealRunLaunch(key: Buffer, runId: string, secrets: RunLaunchSecrets): Uint8Array | null {
   const mcp = secrets.mcp && Object.keys(secrets.mcp).length ? secrets.mcp : undefined;
   const keys = secrets.keys && Object.keys(secrets.keys).length ? secrets.keys : undefined;
   const retired = secrets.retired?.length ? secrets.retired : undefined;
-  if (!mcp && !secrets.model && !keys && !retired && !secrets.lost) return null;
-  return sealColumn(key, sealedAt.runLaunch(runId), JSON.stringify({ ...(mcp ? { mcp } : {}), ...(secrets.model ? { model: secrets.model } : {}), ...(keys ? { keys } : {}), ...(retired ? { retired } : {}), ...(secrets.lost ? { lost: true } : {}) }));
+  const onepassword = secrets.onepassword || undefined;
+  if (!mcp && !secrets.model && !keys && !onepassword && !retired && !secrets.lost) return null;
+  return sealColumn(key, sealedAt.runLaunch(runId), JSON.stringify({ ...(mcp ? { mcp } : {}), ...(secrets.model ? { model: secrets.model } : {}), ...(keys ? { keys } : {}), ...(onepassword ? { onepassword } : {}), ...(retired ? { retired } : {}), ...(secrets.lost ? { lost: true } : {}) }));
 }
 
 /** The tool keys of an opened launch: each name with text for its value, none else. */
@@ -139,11 +140,12 @@ const toolKeysOf = (keys: unknown): RunToolKeys | undefined => {
 export function openRunLaunch(key: Buffer, runId: string, sealed: Uint8Array | null): RunLaunchSecrets | undefined {
   if (sealed === null) return {};
   try {
-    const opened = JSON.parse(unsealColumn(key, sealedAt.runLaunch(runId), sealed).toString("utf8")) as { mcp?: RunMcpAuth; model?: { key?: unknown; origin?: unknown }; keys?: unknown; retired?: unknown; lost?: unknown };
+    const opened = JSON.parse(unsealColumn(key, sealedAt.runLaunch(runId), sealed).toString("utf8")) as { mcp?: RunMcpAuth; model?: { key?: unknown; origin?: unknown }; keys?: unknown; onepassword?: unknown; retired?: unknown; lost?: unknown };
     const model = typeof opened.model?.key === "string" && typeof opened.model.origin === "string" ? { key: opened.model.key, origin: opened.model.origin } : undefined;
     const keys = toolKeysOf(opened.keys);
     const retired = Array.isArray(opened.retired) ? opened.retired.filter((value): value is string => typeof value === "string") : [];
-    return { ...(opened.mcp ? { mcp: opened.mcp } : {}), ...(model ? { model } : {}), ...(keys ? { keys } : {}), ...(retired.length ? { retired } : {}), ...(opened.lost === true ? { lost: true as const } : {}) };
+    const onepassword = typeof opened.onepassword === "string" && opened.onepassword ? opened.onepassword : undefined;
+    return { ...(opened.mcp ? { mcp: opened.mcp } : {}), ...(model ? { model } : {}), ...(keys ? { keys } : {}), ...(onepassword ? { onepassword } : {}), ...(retired.length ? { retired } : {}), ...(opened.lost === true ? { lost: true as const } : {}) };
   } catch {
     return undefined;
   }
@@ -152,8 +154,8 @@ export function openRunLaunch(key: Buffer, runId: string, sealed: Uint8Array | n
 /** What a run the runner starts from run `from` (a check's replay, an audit's shadow) takes of `from`'s launch secrets
  *  (`sealed`, its launch's sealed column), sealed for run `id` alone (AAD run_launch|<id>|sealed): its handed MCP
  *  credentials, and, when `keyed` (the claim of `from` holds its own model key now), that model key with the origin it was
- *  handed for, so the child spends on the key its run brought and never on the server's. Never its tool keys, nor a value
- *  a message retired. The child's copy is erased at the child's own end, as any run's launch secrets are. Undefined when
+ *  handed for, so the child spends on the key its run brought and never on the server's. Never its tool keys, its
+ *  1Password token, nor a value a message retired. The child's copy is erased at the child's own end, as any run's launch secrets are. Undefined when
  *  it takes nothing, or the bytes do not open for `from`. */
 export function sealHandedLaunch(key: Buffer, from: string, sealed: Uint8Array | null, id: string, keyed: boolean): Uint8Array | undefined {
   const opened = openRunLaunch(key, from, sealed);

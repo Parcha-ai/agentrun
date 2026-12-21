@@ -106,6 +106,9 @@ export async function checkPublished(names, view = npmView) {
   if (problems.length) throw new Error(problems.join('\n'));
 }
 
+/** The pi packages `agentrun pi`'s TUI imports: the launcher depends on each, as a surface reaches no workspace package. */
+export const LAUNCHER_TUI = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-tui'];
+
 /** What `npx @parcha/agentrun` pins beside the server: each @earendil-works peer the server takes by a range rather than
  *  an exact version (pi-ai's is `*`, as Pi's package guidance asks: a package takes pi as a peer, the application chooses
  *  its version), at the version this repository's lockfile installs (`lock`: pnpm-lock.yaml's tree in npm's layout,
@@ -113,9 +116,6 @@ export async function checkPublished(names, view = npmView) {
  *  application. Unpinned, npm installs the newest release for the peer while the pi packages pin the tested one exactly,
  *  and nests a copy of that under each of them: five pi-ai copies, each with its own provider SDKs, and the server on a
  *  pi-ai it was never tested with. */
-/** The pi packages `agentrun pi`'s TUI imports: the launcher depends on each, as a surface reaches no workspace package. */
-export const LAUNCHER_TUI = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-tui'];
-
 export function launcherPins(serve, lock) {
   const pins = {};
   for (const [name, range] of Object.entries(serve.peerDependencies ?? {})) {

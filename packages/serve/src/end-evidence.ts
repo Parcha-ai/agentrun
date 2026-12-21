@@ -10,7 +10,7 @@ import type { FailureCause } from "./runner/failure-cause.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { ANSWER_CUT_REASONS, CAP_CUT } from "./runner/loop-contract.js";
 import { withoutFeedbackRounds } from "./store-reads/journal.js";
-import { CAP_REFUSED, CAP_WRAPUP, isMessageRow, type TimelineEvent } from "./timeline/index.js";
+import { CAP_REFUSED, CAP_WRAPUP, isMessageRow, rootAnswerRow, type TimelineEvent } from "./timeline/index.js";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 
 /** How a run wound down for its spend cap (`max_cost_usd`), from its journal's root entries: the tool calls the cap's
@@ -45,12 +45,13 @@ export function budgetStopOf(status: RunStatus, windDown: ReturnType<typeof wind
 }
 
 /** The row holding the answer a cut run's last turn wrote: the newest answer row after the last message the run took (as
- *  answerOf bounds a completed run's), else (a response cut at its length) the newest text that turn said. A run opened
+ *  answerOf bounds a completed run's), else (a response cut at its length) the newest text that turn said; the root's
+ *  alone (rootAnswerRow), never a subagent's. A run opened
  *  again whose follow-up was cut serves that follow-up's text, never the answer an earlier turn finished. */
 export const cutTurnRowOf = (timeline: readonly TimelineEvent[]): TimelineEvent | undefined => {
   const rows = withoutFeedbackRounds(timeline);
-  const turn = rows.slice(rows.findLastIndex((r) => isMessageRow(r) && r.agent_label === null && r.text !== null) + 1);
-  return turn.findLast((r) => r.kind === "final_answer" && r.agent_label !== LEARNING_LABEL) ?? turn.findLast((r) => r.kind === "text_block" && r.agent_label !== LEARNING_LABEL);
+  const turn = rows.slice(rows.findLastIndex((r) => isMessageRow(r) && r.agent_label === null && r.text !== null && !r.parent_tool_use_id) + 1);
+  return rootAnswerRow(turn, (r) => r.agent_label !== LEARNING_LABEL) ?? turn.findLast((r) => r.kind === "text_block" && r.agent_label !== LEARNING_LABEL && !r.parent_tool_use_id);
 };
 
 /** What the served job end recorded. Only the root's failed cap cut can
@@ -99,9 +100,10 @@ export function showsCapAnswer(
 /** What a model said or did, as rows; a person's message (isMessageRow) bounds its turn. */
 const MODEL_ROWS: ReadonlySet<string> = new Set(["thinking", "text_block", "final_answer", "tool_use", "error"]);
 
-/** Ignore child errors and errors from a turn the run has since continued. */
+/** Ignore child errors and errors from a turn the run has since continued. A person's own command's row (`source`
+ *  user_shell) is neither the model's nor a message: it continues no turn. */
 export function rootModelError(rows: readonly TimelineEvent[]): TimelineEvent | undefined {
-  const last = rows.findLast((r) => r.conversation_id === ROOT_CONVERSATION_ID && !r.parent_tool_use_id && (isMessageRow(r) || MODEL_ROWS.has(r.kind)));
+  const last = rows.findLast((r) => r.conversation_id === ROOT_CONVERSATION_ID && !r.parent_tool_use_id && r.source !== "user_shell" && (isMessageRow(r) || MODEL_ROWS.has(r.kind)));
   return last?.kind === "error" ? last : undefined;
 }
 

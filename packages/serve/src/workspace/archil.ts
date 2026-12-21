@@ -61,7 +61,7 @@ import { GrepPatternRefused } from "./archil-grep.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, skipSegments } from "./paths.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
-import { archilAnswer, archilSaid } from "./archil-again.js";
+import { archilAnswer, archilSaid, markPassing } from "./archil-again.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX, GREP_TIME_MS,
@@ -216,10 +216,10 @@ function failed(error: unknown, path: string, what: string, tell: ProviderTell):
   const said = archilSaid(error, DISK_AT);
   // The runner log gets all Archil answered (archil-again.ts archilAnswer): its status, code, request id and body, or
   // for a call that got no answer the cause under undici's "fetch failed".
-  tell.log(providerErrorLine(tell.runId, DISK_AT.site, said.class, `${what} ${show(path)}: ${archilAnswer(error)}`, tell.secrets));
+  tell.log(providerErrorLine(tell.runId, DISK_AT.site, said.class, `${what} ${show(path)}: ${archilAnswer(error, tell.secrets)}`, tell.secrets));
   const why = asOwnWords(new WorkspaceError("UNAVAILABLE", `${what} ${show(path)}: ${said.words}`, at));
   sortedAs.set(why, said.class);
-  return why;
+  return markPassing(why, error);
 }
 
 const bytesOf = (data: Uint8Array | string): Uint8Array => {
@@ -304,15 +304,15 @@ class ArchilWorkspace implements Workspace {
   /** `call`, again while another client holds the path checked out (409), for up to queueMs; a hold that outlasts it
    *  fails FolderHeld. A 409 because a file is on the way to `rel` is no hold, and neither is one for a put (`put`) to a
    *  link an exec made at `rel`: each is thrown at once. A delete of a link is allowed, so its 409 is a hold. */
-  async #settle<T>(rel: string, call: () => Promise<T>, put = false): Promise<T> {
-    const deadline = Date.now() + this.#queueMs;
+  async #settle<T>(rel: string, call: () => Promise<T>, put = false, wait = this.#queueMs): Promise<T> {
+    const deadline = Date.now() + wait;
     for (let first = true; ; first = false) {
       try {
         return await call();
       } catch (error) {
         if (statusOf(error) !== 409) throw error;
         if (first && ((await this.#fileOnTheWay(rel).catch(() => undefined)) !== undefined || (put && (await this.#isLink(rel))))) throw error;
-        if (Date.now() >= deadline) throw new FolderHeld(this.#queueMs, error);
+        if (Date.now() >= deadline) throw new FolderHeld(wait, error);
         await pause(200);
       }
     }
@@ -341,8 +341,8 @@ class ArchilWorkspace implements Workspace {
    *  from inside the exec queue, so not after it). Archil may make no folder above a put (staging's answered 404 for an
    *  expert run's `.agents/skills/` on a fresh run folder), so on a 404 each folder above `key` that is not there is
    *  made, from the highest down, and `put` is made once more. A folder already there is left as it is. */
-  async #put<T>(key: string, put: () => Promise<T>, inExec = false): Promise<T> {
-    const call = <U>(rel: string, fn: () => Promise<U>): Promise<U> => (inExec ? this.#settle(rel, fn, true) : this.#write(rel, fn, true));
+  async #put<T>(key: string, put: () => Promise<T>, inExec = false, wait?: number): Promise<T> {
+    const call = <U>(rel: string, fn: () => Promise<U>): Promise<U> => (inExec ? this.#settle(rel, fn, true, wait) : this.#write(rel, fn, true));
     try {
       return await call(this.#relOf(key), put);
     } catch (error) {
@@ -842,7 +842,7 @@ class ArchilWorkspace implements Workspace {
             if (error instanceof FolderHeld) throw error;
             // Archil's words for the file it kept go to the runner log; the agent reads how many, and serve's words.
             const said = archilSaid(error, DISK_AT);
-            this.#tell.log(providerErrorLine(this.#tell.runId, DISK_AT.site, said.class, `remove ${show(refused.key)}: ${archilAnswer(error)}`, this.#tell.secrets));
+            this.#tell.log(providerErrorLine(this.#tell.runId, DISK_AT.site, said.class, `remove ${show(refused.key)}: ${archilAnswer(error, this.#tell.secrets)}`, this.#tell.secrets));
             throw asOwnWords(new WorkspaceError("UNAVAILABLE", `${errors.length} of ${files.length} files under ${show(rel)} were not removed: ${said.words}`, { path: rel, cause: error }));
           });
         }
@@ -897,7 +897,18 @@ class ArchilWorkspace implements Workspace {
           root: this.#root, spill: this.#spill, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
           stdin: options.stdin !== undefined && inline === undefined, ...(inline === undefined ? {} : { stdinBytes: inline }), tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
         };
-        if (options.mounts !== undefined) job = { ...job, mounts: extraMounts(options.mounts) };
+        if (options.mounts !== undefined) {
+          const mounts = extraMounts(options.mounts);
+          // A folder an exec mounts has to be there: one the server keeps beside the run's (a warm repository copy,
+          // pr-checkout.ts) is made at its first use, as the root and its spill folder are. One already there is only
+          // read (a read waits on no hold), and one being made waits no longer than the exec's own mounts do.
+          const wait = options.mountsQueueMs ?? this.#queueMs;
+          for (const folder of Object.values(mounts)) if (!(await this.#folderThere(folder).catch(() => false))) await this.#makeFolder(folder, wait);
+          job = { ...job, mounts, ...(options.mountsQueueMs === undefined ? {} : { queues: Object.fromEntries(Object.keys(mounts).map((name) => [name, wait])) }) };
+        }
+        // The caller gave up while the folders, the stdin or the mounts were made ready (each an await): what it no longer
+        // waits for is never sent, so no command starts after its stop.
+        if (signal?.aborted) throw abortError(signal);
         const deny = options.network === "deny";
         let read: ExecResult | undefined;
         if (deny && this.#egressOpen === undefined) {
@@ -943,10 +954,13 @@ class ArchilWorkspace implements Workspace {
   /** The root and its spill folder made on the disk: an exec mounts both, so they have to be there. Called inside the
    *  exec queue, so it does not wait for it. */
   async #makeRoot(): Promise<void> {
-    for (const folder of [this.#root, this.#spill]) {
-      await this.#put(`${folder}/`, () => this.#disk.putObject(`${folder}/`, new Uint8Array(0)), true).catch((error: unknown) => { throw this.#failed(error, "", "mkdir"); });
-    }
+    for (const folder of [this.#root, this.#spill]) await this.#makeFolder(folder);
     this.#rooted = true;
+  }
+
+  /** `folder`, a key from the disk's root, made on the disk (its marker put) when it is not there yet. */
+  async #makeFolder(folder: string, wait?: number): Promise<void> {
+    await this.#put(`${folder}/`, () => this.#disk.putObject(`${folder}/`, new Uint8Array(0)), true, wait).catch((error: unknown) => { throw this.#failed(error, "", "mkdir"); });
   }
 
   /** One exec's spill files deleted, failed deletes tried once more. Whatever still stays is reported (onCleanupFailed)
@@ -1230,13 +1244,15 @@ function folderMetaOf(bytes: Uint8Array): FolderMeta {
 
 /** A Workspace on folder `root` of Archil disk `disk` (a relative key, e.g. agents/<agent>/runs/<run>/work). */
 /** ExecOptions.mounts checked: each name lowercase letters, never the exec's own two; each folder a key from the disk's
- *  root of plain segments (no ".", "..", empty or link-like part). */
+ *  root of plain segments (no ".", "..", empty or link-like part), under repos/ alone: the folders the server keeps of a
+ *  repository (repo-mirror.ts's mirrors, pr-checkout.ts's warm copies), never another run's or agent's folder. */
 function extraMounts(mounts: Readonly<Record<string, string>>): Record<string, string> {
   const checked: Record<string, string> = {};
   for (const [name, folder] of Object.entries(mounts)) {
     if (!/^[a-z]{1,32}$/.test(name) || name === EXEC_MOUNT || name === SPILL_MOUNT) throw new WorkspaceError("REFUSED", `${JSON.stringify(name)} is no name for an exec's mount: lowercase letters, never "${EXEC_MOUNT}" or "${SPILL_MOUNT}"`);
     const parts = folder.split("/");
     if (!parts.every((part) => /^[A-Za-z0-9._@-]{1,255}$/.test(part) && part !== "." && part !== "..")) throw new WorkspaceError("REFUSED", `${JSON.stringify(folder)} is no folder of the disk for an exec's mount`);
+    if (parts[0] !== "repos" || parts.length < 2) throw new WorkspaceError("REFUSED", `${JSON.stringify(folder)} is no folder of the disk for an exec's mount: only a folder under repos/ is`);
     checked[name] = folder;
   }
   return checked;

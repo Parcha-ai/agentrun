@@ -38,9 +38,15 @@ type Held = {
   readonly ws?: { end(): Promise<void> };
   /** The claim's Archil keys, dropped from memory last, once nothing more reads the disk (the CLI spec's). */
   readonly keys?: { release(): void } | undefined;
+  /** The run's model login its host supplied (host-model-login.ts), dropped at every release: a later claim asks anew,
+   *  with a key pair of its own. */
+  readonly hostLogin?: { release(): void } | undefined;
   /** The CLI's files on this machine for this claim (its private folder in the run's scratch), swept once the rest is let
    *  go: every claim lays its own again, the harness's state coming back from the run's journal. */
   readonly scratch?: { sweep(): Promise<void> } | undefined;
+  /** The claim's GitHub tokens from its operator (operator-github.ts): revoked at every release, a park's too (a later
+   *  claim asks for its own). */
+  readonly github?: { release(): Promise<void> } | undefined;
   /** What the spec hands the loop, which lets it go itself (the claim's MCP): let go here only when the build throws. */
   readonly passed?: { release(): void } | undefined;
 };
@@ -137,8 +143,14 @@ export class SpecHolds {
   }
 
   async #releaseAll(parked: ParkCause | undefined): Promise<ClaimReleaseOutcome> {
-    const { computer, archil, ws, scratch, keys } = this.#held;
+    const { computer, archil, ws, scratch, keys, github, hostLogin } = this.#held;
+    // Its host's login dropped first: nothing more is handed from it, whatever the rest of the release does.
+    hostLogin?.release();
     const log = this.#log;
+    // Nothing more asked of the operator, and every token it gave revoked, best effort: started first, beside the rest of
+    // the release, and waited on at its end (each revoke is bounded, operator-github.ts REVOKE_MS), so a runner that
+    // exits once its claims are let go has sent every revoke first.
+    const revoked = github?.release().catch((error: unknown) => log(`the run's GitHub tokens could not be revoked: ${words(error)}`));
     const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true;
     const parkedHere = parked !== undefined && keepable && computer?.park
       ? await computer.park(parked).catch((error: unknown) => {
@@ -170,6 +182,7 @@ export class SpecHolds {
     await ws?.end().catch((error: unknown) => log(`the run's workspace end failed: ${words(error)}`));
     await scratch?.sweep().catch((error: unknown) => log(`the run's scratch folder could not be swept: ${words(error)}`));
     keys?.release();
+    await revoked;
     return failed ?? { kind: parkedHere ? "kept" : left ? "left" : computer ? "released" : "none" };
   }
 

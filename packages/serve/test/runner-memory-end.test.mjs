@@ -651,10 +651,14 @@ const endableLoop = (root, froms, own = false) => () => {
   };
 };
 
-for (const from of ["queued", "parked"]) {
-  test(`a run ended for memory (claimed ${from}) ends failed in the cause's words, once, never parked again for a retry`, async (t) => {
+for (const from of ["queued", "parked"]) for (const live of [false, true]) {
+  test(`a run ended for memory (claimed ${from}${live ? ", live usage" : ""}) ends failed in the cause's words, once, never parked again for a retry`, async (t) => {
     const opened = await stores();
-    await queue(opened.server, "run-1");
+    if (live) {
+      await opened.server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: {
+        host_scope: { source: "example", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+      } });
+    } else await queue(opened.server, "run-1");
     if (from === "parked") {
       const earlier = await opened.server.claim("run-1", "runner-earlier", { leaseMs: 60_000 });
       await opened.server.release(earlier, { state: "parked" });

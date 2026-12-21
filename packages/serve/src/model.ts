@@ -5,7 +5,7 @@
 // on Anthropic's Messages API and any other on OpenAI's Responses API (gatewayWire); otherwise pi-ai's providers serve
 // it, each with its keys from the server's secrets (PROVIDER_KEYS): the
 // launcher hands the server every one, and a run's process those of its model's provider, never in an environment.
-import { GATEWAY_PRICE_IDS, isRouter, withLocalModels } from "./local-models.js";
+import { GATEWAY_PRICE_IDS, gatewayToolsAs, isRouter, withLocalModels } from "./local-models.js";
 import { pathToFileURL } from "node:url";
 import type { ModelCost, Provider, ProviderStreams } from "@earendil-works/pi-ai";
 import type { Wire } from "@parcha/agentrun-kernel";
@@ -598,7 +598,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     // tier; 128k else.
     const window = catalogWindow(catalog, id, namedOf.get(id)) ?? GATEWAY_WINDOW;
     // Its output ceiling (gatewayOutputCeiling): what pi asks each request for and what the cap holds it at, at most.
-    const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: window, maxTokens: gatewayOutputCeiling(catalog, id, namedOf.get(id)), ...(thinking ? { thinkingLevelMap: thinking } : {}) };
+    const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: window, maxTokens: gatewayOutputCeiling(catalog, id, namedOf.get(id)), ...(thinking ? { thinkingLevelMap: thinking } : {}), ...(gatewayToolsAs(id) === "text" ? { toolsAs: "text" as const } : {}) };
     return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false }, ...(writesUncached ? { [WRITES_UNCACHED]: true } : {}) };
   });
   const each = <A extends ProviderStreams>(api: A): A => (unpriced.size ? unpricedApi(api, unpriced, ai) : api);
@@ -886,9 +886,12 @@ const WRITES_UNCACHED = "gatewayWritesUncached";
  *  `cache_creation_input_token_cost` while the usage it streams back says none were written, so the plain input rate read
  *  about 18% under its bill on a cold request (azure/gpt-6-sol, 66,787 uncached, 61,700 cache-read and 206
  *  output tokens; $0.14797 at the input rate, $0.1813645 on the gateway's bill). A Messages answer reports its writes
- *  itself, an answer that reports writes is priced as reported, and a route off the gateway is billed as its usage says. */
-export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
+ *  itself, an answer that reports writes is priced as reported, and a route off the gateway is billed as its usage says.
+ *  A Gemini model is never moved: the gateway's Gemini deployments price no cache creation, and whether Vertex bills an
+ *  implicit cache's writes (VERTEX_GEMINI_WRITES) is not yet known, so its answer is booked as it reports. */
+export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string; id?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
   if (model.provider !== MODEL_PROVIDER || model.api !== "openai-responses" || (model as { [WRITES_UNCACHED]?: unknown })[WRITES_UNCACHED] !== true) return cost;
+  if (/^gemini-/i.test(model.id?.split("/").at(-1) ?? "")) return cost;
   if ((usage.cacheWrite ?? 0) > 0 || !(usage.input > 0)) return cost;
   const written = <R extends Rates>(rates: R): R => (typeof rates.cacheWrite === "number" && rates.cacheWrite > rates.input ? { ...rates, input: rates.cacheWrite } : rates);
   const own = written(cost);

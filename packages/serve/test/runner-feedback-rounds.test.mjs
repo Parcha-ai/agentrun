@@ -24,6 +24,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
+const { shadowRunId } = await import("../dist/learn/audit.js");
 const { gradesOf, markGradeRound, putGrade, recordPromotion } = await import("../dist/learn/promote.js");
 const { workflowDigest } = await import("../dist/runner/workflow-first.js");
 const { keepGrade, feedbackStatus, feedbackRoundOf } = await import("../dist/runner/feedback-round.js");
@@ -116,13 +117,14 @@ async function world(t, { wrong = new Set(), calls = new Set(), reads = new Set(
   const promote = () => recordPromotion(server.learning, "agent-1", { workflow: "answer", digest, at: new Date().toISOString(), decided: "promote", reason: "checked before the stream", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5 } }, () => true);
   if (learned && promoted) await promote();
   const price =(_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15) / 1e6;
-  const route = { model: MODEL, provider: { api: "anthropic-messages", origin: gw.url, credential: () => `not-a-secret-${"pi"}` }, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, outputCeiling: 8_192, price, fetch: globalThis.fetch };
-  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }), log: () => {} };
+  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, computerForClaim: async () => ({ release: async () => {} }), log: () => {} };
   const specOf = async (claim, run) => {
     if (refuse.has(claim.runId)) throw new McpClaimRefused("The MCP server test can't be used. Nothing was sent.");
-    return specFromLaunch(claim, run);
+    // The served run and its audit ask the same question. Give each its own gateway path.
+    const provider = { api: "anthropic-messages", origin: `${gw.url}/${claim.runId}`, credential: () => `not-a-secret-${"pi"}` };
+    const routeOf = async () => ({ model: MODEL, provider, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, outputCeiling: 8_192, price, fetch: globalThis.fetch });
+    return adapterRunSpecFromLaunch(readLaunchBody((await store.runs.launch(claim.runId)).body), run, { ...deps, routeOf }, claim);
   };
-  const specFromLaunch = async (claim, run) => adapterRunSpecFromLaunch(readLaunchBody((await store.runs.launch(claim.runId)).body), run, deps, claim);
   runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop: createAdapterLoop(specOf) });
   // `above`: the epoch its end's claim is past (a round keeps the run's end time, so a round's end is told by its claim).
   const ended = (id, after = 0, above = -1) => until(async () => {
@@ -153,13 +155,19 @@ test("a 20-run labelled stream: served runs, right or wrong, cost $0 learning an
   // under the money rule's line (workflow-first.ts costLineOf) for the whole stream.
   // `answer` is promoted once the runs by hand merged their labels' corrections: a correction merged after its promotion
   // holds it (runner/promotion.ts holdCorrected), and this stream reads served runs' grades.
-  const { server, gw, start, grade, promote } = await world(t, { wrong: new Set([WRONG]), reads: new Set([1, 2, 3]), promoted: false });
+  const { server, gw, start, grade, promote, ended } = await world(t, { wrong: new Set([WRONG]), reads: new Set([1, 2, 3]), promoted: false });
   const agentRequests = () => gw.requests.filter((request) => !isNode(request));
+  const requestsFor = id => gw.requests.filter(request => request.path.startsWith(`/${id}/`));
   const rows = new Map();
   for (let n = 1; n <= 20; n++) {
     const id = `run-${n}`;
     const first = await start(id, n, { byHand: n <= 3 });
     const servedRight = first.metrics?.path === "workflow" && n !== WRONG;
+    // A sampled audit starts before the served run ends and can still be asking when its grade arrives.
+    const audit = shadowRunId(id);
+    if (await server.runs.get(audit)) await ended(audit);
+    if (n === 15) assert.equal(requestsFor(audit).filter(request => !isNode(request)).length, 2, "question 15 has two audit requests");
+    const original = requestsFor(id).length;
     const before = agentRequests().length;
     const result = n === WRONG ? (await viewOverStore(server, id, VIEW_DEPS)).result : undefined;
     const { round, row } = await grade(first, n !== WRONG, LABEL(n));
@@ -172,6 +180,7 @@ test("a 20-run labelled stream: served runs, right or wrong, cost $0 learning an
       assert.equal(first.metrics?.path, "workflow", `run ${n} served: ${JSON.stringify(first.metrics)}`);
       assert.ok(n === WRONG || servedRight, `run ${n} served and right: ${JSON.stringify(first.metrics)}`);
       assert.equal(round, null, `a served run's grade, ${n === WRONG ? "wrong" : "right"}, asks for nothing more`);
+      assert.equal(requestsFor(id).length - original, 0, "the graded run sent no further requests");
       assert.equal(agentRequests().length, before, "no request after the grade");
       assert.deepEqual([row.epoch, row.endedAt], [first.epoch, first.endedAt], "the run was not opened again");
       assert.equal(await server.learning.proposal(id, 2), undefined, "no second round");

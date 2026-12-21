@@ -34,7 +34,7 @@ const featuredOf = (offer, n = 5) => {
 test("codex is offered on the pinned build: available with a model key, unavailable for the key it names without one", { skip }, async (t) => {
   const data = await scratch(t);
   await linkHarnesses(data);
-  assert.deepEqual(featuredOf(await codexOf({ AGENTRUN_SERVE_DATA: data, OPENAI_API_KEY: "fake-test-key" })), { id: "codex", available: true, steer: false, keys: ["OPENAI_API_KEY", "OPENROUTER_API_KEY"], default_model: "openai/gpt-6.1-terra", models: ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol", "openai/gpt-6-luna"], ready_models: ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol", "openai/gpt-6-luna"], free_models: [], run_memory_mib: 256 }, "on the key's default model (model.ts MODEL_KEYS)");
+  assert.deepEqual(featuredOf(await codexOf({ AGENTRUN_SERVE_DATA: data, OPENAI_API_KEY: "fake-test-key" })), { id: "codex", available: true, steer: true, keys: ["OPENAI_API_KEY", "OPENROUTER_API_KEY"], default_model: "openai/gpt-6.1-terra", models: ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol", "openai/gpt-6-luna"], ready_models: ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol", "openai/gpt-6-luna"], free_models: [], run_memory_mib: 256 }, "on the key's default model (model.ts MODEL_KEYS)");
   const keyless = await codexOf({ AGENTRUN_SERVE_DATA: data });
   assert.equal(keyless.available, false);
   assert.match(keyless.reason, /^codex needs OPENAI_API_KEY, OPENROUTER_API_KEY \(OpenAI's models through OpenRouter\), or a gateway in AGENT_MODEL_BASE_URL\.$/);

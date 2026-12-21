@@ -1,0 +1,529 @@
+// The Claude Code TUI on a regular claude-agent run (docs/claude-attach.md): one run, one session, as Codex's TUI on a
+// Codex run (codex-run-attach.test.mjs). The attach route (GET /v2/runs/{id}/attach/claude) takes such a run with no
+// experiment flag; the run's front takes the session's token alone and screens each client's frames with Claude's screen
+// (runner/claude-run-screen.ts); a client's turns are the run's own messages, through the run's door, as its person; and a
+// run's `pane` still takes Codex's alone.
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { connect } from "node:net";
+import { join } from "node:path";
+import { text } from "node:stream/consumers";
+import { test } from "node:test";
+import { WebSocket, WebSocketServer } from "ws";
+import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
+import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
+import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
+import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
+import { launchBody } from "../dist/run-launch.js";
+import { callerProof } from "../dist/run-caller.js";
+import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
+import { CLAUDE_FRAME_MAX, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
+import { runFolder } from "../dist/workspace/index.js";
+
+const until = async (check, what, ms = 30_000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (await check()) return;
+  assert.fail(`timed out: ${what}`);
+};
+const secret = () => randomBytes(32).toString("base64url");
+const team = "org:team.one";
+const redact = (text) => text.replaceAll("hold-me", "[redacted]");
+
+// The screen, alone.
+
+test("out: each message is redacted whole, apart from the others; a history a held value runs across is withheld whole, never sent joined", () => {
+  const said = (text) => ({ type: "assistant", uuid: randomUUID(), message: { role: "assistant", content: [{ type: "text", text }] } });
+  const history = JSON.parse(claudeFrameOut({ history: [said("the key is hold-me"), said("fine"), { type: "system", cwd: "/data/runs/x" }], open: false }, redact, WITHHELD_ANSWER));
+  // Its shape first: two assistant messages, each with its text where the TUI reads it.
+  assert.ok(Array.isArray(history.history) && history.history.length === 2, JSON.stringify(history));
+  for (const one of history.history) assert.ok(one?.type === "assistant" && typeof one.message?.content?.[0]?.text === "string", JSON.stringify(one));
+  assert.deepEqual(history.history.map((m) => m.message.content[0].text), ["the key is [redacted]", "fine"], "redacted, and the system line dropped");
+  assert.equal(history.open, false);
+  // A redactor that finds a value only once two messages are side by side: the history goes as no history.
+  const across = (text) => (text.includes("left-half") && text.includes("right-half") ? text.replace(/left-half[\s\S]*right-half/, "[redacted]") : text);
+  assert.deepEqual(JSON.parse(claudeFrameOut({ history: [said("left-half"), said("right-half")], open: true }, across, WITHHELD_ANSWER)), { history: [], open: true, error: HISTORY_WITHHELD });
+  // Live: only what a TUI draws; never a system message, a stream event, or the hub's object as it is.
+  const live = JSON.parse(claudeFrameOut({ message: said("hold-me twice: hold-me") }, redact, WITHHELD_ANSWER));
+  assert.ok(live?.message?.type === "assistant" && typeof live.message.message?.content?.[0]?.text === "string", JSON.stringify(live));
+  assert.equal(live.message.message.content[0].text, "[redacted] twice: [redacted]");
+  for (const type of ["system", "stream_event", "tool_progress"]) assert.equal(claudeFrameOut({ message: { type, cwd: "/data" } }, redact, WITHHELD_ANSWER), undefined, type);
+  assert.equal(claudeFrameOut({ other: 1 }, redact, WITHHELD_ANSWER), undefined);
+});
+
+test("out: a message the redactor leaves no longer JSON, or too large, goes in its shape with its words withheld; an answer the client waits on goes as an error under its id", () => {
+  const broken = (text) => text.replaceAll("hold-me", '"');
+  const message = { type: "assistant", uuid: "u-1", session_id: "s-1", message: { role: "assistant", content: [{ type: "text", text: "a hold-me b" }] } };
+  assert.deepEqual(JSON.parse(claudeFrameOut({ message }, broken, WITHHELD_ANSWER)), { message: { type: "assistant", uuid: "u-1", session_id: "s-1", message: { role: "assistant", content: [{ type: "text", text: "[redacted]" }] } } });
+  const big = { ...message, message: { role: "assistant", content: [{ type: "text", text: "x".repeat(CLAUDE_FRAME_MAX) }] } };
+  assert.equal(JSON.parse(claudeFrameOut({ message: big }, redact, WITHHELD_ANSWER)).message.message.content[0].text, "[too large to show]");
+  const answer = { type: "control_response", response: { subtype: "success", request_id: "r-1", response: { said: "hold-me" } } };
+  assert.deepEqual(JSON.parse(claudeFrameOut({ message: answer }, broken, WITHHELD_ANSWER)), { message: { type: "control_response", response: { subtype: "error", request_id: "r-1", error: WITHHELD_ANSWER } } });
+  // A shape whose kept fields would carry a held value is dropped whole.
+  assert.equal(withheldMessage({ type: "assistant", uuid: "hold-me" }, redact), undefined);
+  assert.equal(withheldMessage({ type: "assistant", ["hold-me"]: 1 }, redact), undefined, "a key is kept as it is, so it is read too");
+  // An ack: its words redacted whole, the POST's envelope kept as its data; an ack id that is no client's is dropped.
+  assert.deepEqual(JSON.parse(claudeFrameOut({ ack: "a1", error: { message: "agentrun: no hold-me", data: { error: { code: "conflict" } } } }, redact, WITHHELD_ANSWER)), { ack: "a1", error: { message: "agentrun: no [redacted]", data: { error: { code: "conflict" } } } });
+  assert.deepEqual(JSON.parse(claudeFrameOut({ ack: "a2", error: { message: "a hold-me" } }, broken, WITHHELD_ANSWER)), { ack: "a2", error: { message: WITHHELD_ANSWER } });
+  assert.equal(claudeFrameOut({ ack: "a b" }, redact, WITHHELD_ANSWER), undefined);
+});
+
+test("in: a client's {event, ack} alone, its event a turn with an ack or a control request; any other event is answered under its ack, anything else dropped", () => {
+  const user = { type: "user", message: { role: "user", content: "hi" } };
+  assert.deepEqual(claudeFrameIn(JSON.stringify({ event: user, ack: "a1" }), false), { event: user, ack: "a1" });
+  assert.equal(claudeFrameIn(JSON.stringify({ event: user }), false), undefined, "a turn with no ack is never counted, so never taken");
+  const stop = { type: "control_request", request_id: "r1", request: { subtype: "interrupt" } };
+  assert.deepEqual(claudeFrameIn(JSON.stringify({ event: stop }), false), { event: stop });
+  assert.deepEqual(claudeFrameIn(JSON.stringify({ event: { type: "control_response" }, ack: "a2" }), false), { refused: "a2" });
+  // A control request that names no request the hub answers it under: refused under its ack (it would hold the ack's place
+  // for good), dropped with none.
+  for (const request_id of [undefined, 7, "", "a b", "x".repeat(65)]) {
+    const bad = { type: "control_request", ...(request_id !== undefined ? { request_id } : {}), request: { subtype: "interrupt" } };
+    assert.deepEqual(claudeFrameIn(JSON.stringify({ event: bad, ack: "a3" }), false), { refused: "a3" }, String(request_id));
+    assert.equal(claudeFrameIn(JSON.stringify({ event: bad }), false), undefined, String(request_id));
+  }
+  assert.deepEqual(claudeFrameIn(JSON.stringify({ event: stop, ack: "a4" }), false), { event: stop, ack: "a4" });
+  for (const [frame, binary] of [[JSON.stringify({ event: user, ack: "a1" }), true], ["not json", false], [JSON.stringify([user]), false], [JSON.stringify({ event: user, ack: "a b" }), false], [JSON.stringify({ event: "user", ack: "a1" }), false]]) {
+    assert.equal(claudeFrameIn(frame, binary), undefined, String(frame));
+  }
+});
+
+// The front, with Claude's screen, on the hub as the harness makes it.
+
+async function claudeFront(t, { submit = async () => {}, interrupt = async () => {}, history = [], liveness, graceMs } = {}) {
+  const hub = new ClaudeAttachHub({ history: async () => ({ lines: history, submissionOf: () => undefined }), open: () => false, used: () => false });
+  const turns = [];
+  let stops = 0;
+  const front = await startRunFront({
+    session: { attach: (client, door) => hub.join(client, door) },
+    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, await interrupt()) },
+    listen: { bind: "127.0.0.1" },
+    redact,
+    screen: "claude",
+    ...(liveness ? { liveness } : {}),
+    ...(graceMs !== undefined ? { graceMs } : {}),
+  });
+  t.after(() => front.close());
+  return { hub, front, turns, stops: () => stops };
+}
+
+async function dialClaude(t, front, headers = {}) {
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}`, ...headers } });
+  t.after(() => ws.terminate());
+  const got = [];
+  ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+  await once(ws, "open");
+  await until(() => got.some((frame) => Array.isArray(frame.history)), "its history first");
+  return { ws, got, send: (frame) => ws.send(JSON.stringify(frame)) };
+}
+
+test("an Esc while the door holds a Claude client's turn goes again once the door fails that turn in words that say it may have reached the run; never after a refusal", async (t) => {
+  for (const [failure, again] of [[new Error(DOOR_FAILED), true], [new Error("agentrun: the run was cancelled"), false]]) {
+    let fail;
+    const failed = new Promise((resolve) => (fail = resolve));
+    const { front, turns, stops } = await claudeFront(t, { submit: async () => (await failed, Promise.reject(failure)) });
+    const client = await dialClaude(t, front);
+    client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text: "go" }] } }, ack: "a1" });
+    await until(() => turns.length === 1, "at the door, held there");
+    client.send({ event: { type: "control_request", request_id: "r1", request: { subtype: "interrupt" } } });
+    await until(() => stops() === 1, "the stop at once");
+    fail();
+    await until(() => client.got.some((f) => f.ack === "a1"), "the turn answered");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(stops(), again ? 2 : 1, failure.message);
+  }
+});
+
+test("a Claude client's turn goes through the run's door as the person its attach named, answered under its ack; the run's messages reach it redacted; Esc is the run's stop; any other request is refused in words", async (t) => {
+  const { hub, front, turns, stops } = await claudeFront(t);
+  const caller = "token:t1/user:alice";
+  const proof = callerProof(Buffer.alloc(32, 9), "run-1", caller);
+  const client = await dialClaude(t, front, { "agentrun-caller": caller, "agentrun-caller-proof": proof });
+  const uuid = randomUUID();
+  client.send({ event: { type: "user", uuid, message: { role: "user", content: [{ type: "text", text: "from the tui" }] } }, ack: "a1" });
+  await until(() => client.got.some((f) => f.ack === "a1"), "its ack");
+  assert.deepEqual(turns, [{ text: "from the tui", id: uuid, caller: { caller, proof } }], "under the client's id, as the person it named, with the proof the runner checks");
+  assert.equal(front.held(), true);
+  hub.message({ type: "assistant", uuid: randomUUID(), message: { role: "assistant", content: [{ type: "text", text: "the key is hold-me" }] } });
+  await until(() => client.got.some((f) => f.message?.type === "assistant"), "the run's message");
+  assert.equal(client.got.find((f) => f.message?.type === "assistant").message.message.content[0].text, "the key is [redacted]");
+  client.send({ event: { type: "control_request", request_id: "r1", request: { subtype: "interrupt" } } });
+  client.send({ event: { type: "control_request", request_id: "r2", request: { subtype: "set_model", model: "other" } } });
+  await until(() => client.got.filter((f) => f.message?.type === "control_response").length === 2, "both answered");
+  assert.equal(stops(), 1);
+  const answers = Object.fromEntries(client.got.filter((f) => f.message?.type === "control_response").map((f) => [f.message.response.request_id, f.message.response]));
+  assert.equal(answers.r1.subtype, "success");
+  assert.deepEqual([answers.r2.subtype, answers.r2.error], ["error", CLAUDE_ATTACH_NOT_OFFERED]);
+  client.send({ event: { type: "control_response", response: {} }, ack: "a2" });
+  await until(() => client.got.some((f) => f.ack === "a2"), "refused under its ack");
+  assert.match(client.got.find((f) => f.ack === "a2").error.message, /^agentrun: a terminal can send this run its messages and a stop/);
+});
+
+test("a Claude client has at most ATTACH_ASKED_MAX turns unanswered: the next is refused; an id still waiting, sent again, is dropped, never a second turn nor a second answer; one answered frees its place", async (t) => {
+  const answers = [];
+  let at = false;
+  const { front, turns } = await claudeFront(t, { submit: () => (at ? Promise.resolve() : new Promise((resolve) => answers.push(resolve))) });
+  const client = await dialClaude(t, front);
+  const turn = (ack, content = ack) => client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content } }, ack });
+  for (let n = 1; n <= ATTACH_ASKED_MAX; n += 1) turn(`a${n}`);
+  turn("a1", "a1 sent again");
+  turn("over");
+  await until(() => client.got.some((f) => f.ack === "over"), "the one past the bound refused");
+  assert.match(client.got.find((f) => f.ack === "over").error.message, new RegExp(`^agentrun: ${ATTACH_ASKED_MAX} messages from this terminal are still waiting`));
+  assert.equal(client.got.some((f) => f.ack === "a1"), false, "the one sent again is dropped: nothing under a1 before the first's answer");
+  // The hub sends one client's turns one after another: the first is at the door, the rest wait behind it.
+  await until(() => answers.length === 1, "the first turn at the door");
+  answers.shift()();
+  await until(() => client.got.some((f) => f.ack === "a1"), "the first answered");
+  turn("again");
+  await until(() => turns.length === 2, "the next at the door");
+  assert.equal(client.got.some((f) => f.ack === "again"), false, "taken, not refused");
+  // Every turn answered: the one sent again never reached the door, and a1 had one answer, the first's.
+  at = true;
+  answers.splice(0).forEach((answer) => answer());
+  await until(() => turns.length === ATTACH_ASKED_MAX + 1 && client.got.some((f) => f.ack === "again"), "every turn at the door, and answered");
+  assert.deepEqual(turns.filter((one) => one.text === "a1 sent again"), [], "never a turn");
+  assert.deepEqual(client.got.filter((f) => f.ack === "a1"), [{ ack: "a1" }], "answered once, as the first");
+});
+
+test("a Claude client that sends but never reads is dropped once what it was sent backs up past its bound; the send never waits on it", async (t) => {
+  const { hub, front } = await claudeFront(t, { graceMs: 100, liveness: { heartbeatMs: 50, silentMs: 60_000, sendMax: 1 << 20 } });
+  const client = await dialClaude(t, front);
+  client.ws._socket.pause();
+  const big = "x".repeat(256 << 10);
+  const started = Date.now();
+  for (let n = 0; n < 64; n += 1) hub.message({ type: "assistant", uuid: randomUUID(), message: { role: "assistant", content: [{ type: "text", text: big }] } });
+  assert.ok(Date.now() - started < 2_000, "64 sends, none waiting on the client");
+  await until(() => front.held() === false, "dropped, and the grace past it over", 10_000);
+});
+
+// The door: a failure on the server's side reaches no client but in plain words.
+
+test("a turn the server fails on (its store, its network) is refused in plain words, the failure kept as its cause, never sent", async () => {
+  const broken = new Proxy({}, { get: () => { throw new Error("connect ECONNREFUSED 10.1.2.3:5432 (db-primary.internal)"); } });
+  await assert.rejects(attachMessage(broken, Buffer.alloc(32, 9), "run-1", "hello", "tui-1", async () => {}), (error) => {
+    assert.equal(error.message, DOOR_FAILED);
+    assert.match(String(error.cause?.message), /db-primary/);
+    return true;
+  });
+  // Its own refusals go as they are: written for a client.
+  await assert.rejects(attachMessage(broken, Buffer.alloc(32, 9), "run-1", "hello", "not a client id"), /^Error: agentrun: a turn's id is not a client's$/);
+  // A person's `!command`'s check (Codex's), the same way, in its own words.
+  await assert.rejects(attachCheck(broken, Buffer.alloc(32, 9), "run-1", "ls", async () => {}), (error) => {
+    assert.equal(error.message, CHECK_FAILED);
+    assert.match(String(error.cause?.message), /db-primary/);
+    return true;
+  });
+  await assert.rejects(attachCheck(broken, Buffer.alloc(32, 9), "run-1", "  ", async () => {}), /^Error: agentrun: a command needs some text$/);
+});
+
+test("a door call a run's own process makes through its runner, over a real channel: a refusal written for a client as it is; anything else, the channel's own failure, or no runner to ask, in plain words", async (t) => {
+  const { duplexPair } = await import("node:stream");
+  const { Channel } = await import("../dist/runner/run-channel.js");
+  const { registerRunErrors } = await import("../dist/runner/run-errors.js");
+  const { ApiError } = await import("../dist/errors.js");
+  const { ClaimRefused } = await import("../dist/runner/loop-contract.js");
+  const { StoreConstraint } = await import("../dist/store/store.js");
+  registerRunErrors();
+  const [a, b] = duplexPair();
+  const runner = new Channel(a);
+  const child = new Channel(b);
+  t.after(() => (runner.close(), child.close()));
+  let throws;
+  runner.expose("held", () => { throw throws; });
+  const through = (error) => ((throws = error), heldDoor(() => child.call("held", "codexAttachMessage", []), DOOR_FAILED));
+  const internal = "connect ECONNREFUSED 10.9.9.9:5432 (db-primary.internal): SELECT * FROM runs WHERE key = 'sk-live-1234'";
+  // Written for a client: the server's own refusal (an ApiError: its code and status cross), a claim's, an `agentrun:` one.
+  for (const refusal of [new ApiError("budget_reached", "The run is paused at its $1.00 cap: raise the cap first."), new ClaimRefused("the run was cancelled"), new Error("agentrun: a turn's id is not a client's")]) {
+    await assert.rejects(through(refusal), (error) => (assert.equal(error.message, refusal.message, refusal.name), true));
+  }
+  // Anything else, thrown outside the door on the runner's side: the line, its words never sent.
+  const system = Object.assign(new Error(internal), { code: "ECONNREFUSED", errno: -111 });
+  const shaped = Object.assign(new Error(internal), { code: "budget_reached", status: 500 });
+  for (const failure of [new Error(internal), new StoreConstraint(internal), system, shaped]) {
+    await assert.rejects(through(failure), (error) => {
+      assert.equal(error.message, DOOR_FAILED, failure.name);
+      assert.match(String(error.cause?.message), /10\.9\.9\.9/);
+      return true;
+    });
+  }
+  // The channel's own failures, and no runner to ask (heldOrThrow throws at once).
+  for (const failure of [new ChannelClosed(internal), new ChannelBroken(internal), new ChannelRefused(internal)]) {
+    await assert.rejects(heldDoor(async () => { throw failure; }, DOOR_FAILED), (error) => error.message === DOOR_FAILED && error.cause === failure);
+  }
+  await assert.rejects(heldDoor(() => { throw new Error("a Codex client's turn needs the server's seal key, and this process has neither it nor a runner to ask"); }, CHECK_FAILED), (error) => error.message === CHECK_FAILED);
+  // The run's own end of the channel gone: the call fails as the channel's ChannelClosed, told as the line.
+  b.destroy();
+  await assert.rejects(heldDoor(() => child.call("held", "codexAttachMessage", []), DOOR_FAILED), (error) => error.message === DOOR_FAILED && error.cause?.name === "ChannelClosed");
+  assert.equal(await heldDoor(async () => "ls", CHECK_FAILED), "ls");
+});
+
+test("two Claude clients of one front, attached as two people, and a third as none: each turn goes through the door as its own client's person", async (t) => {
+  const { front, turns } = await claudeFront(t);
+  const key = Buffer.alloc(32, 9);
+  const as = (caller) => ({ "agentrun-caller": caller, "agentrun-caller-proof": callerProof(key, "run-1", caller) });
+  const alice = await dialClaude(t, front, as("token:t1/user:alice"));
+  const bob = await dialClaude(t, front, as("token:t2/user:bob"));
+  const none = await dialClaude(t, front);
+  const turn = async (client, ack, text) => {
+    client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text }] } }, ack });
+    await until(() => client.got.some((f) => f.ack === ack), `${text}'s ack`);
+  };
+  // Interleaved: bob first, then alice, then the one named none, then bob again.
+  await turn(bob, "b1", "from bob");
+  await turn(alice, "a1", "from alice");
+  await turn(none, "n1", "from no one named");
+  await turn(bob, "b2", "from bob again");
+  const by = Object.fromEntries(turns.map((one) => [one.text, one.caller?.caller ?? null]));
+  assert.deepEqual(by, { "from bob": "token:t2/user:bob", "from alice": "token:t1/user:alice", "from no one named": null, "from bob again": "token:t2/user:bob" });
+  for (const one of turns.filter((each) => each.caller)) assert.equal(one.caller.proof, callerProof(key, "run-1", one.caller.caller), one.text);
+});
+
+test("a stop of the run's turn that fails is told the client in plain words, the failure never sent", async (t) => {
+  const { front, stops } = await claudeFront(t, { interrupt: async () => { throw new Error("agentrun: connect ECONNREFUSED 10.9.9.9:443"); } });
+  const client = await dialClaude(t, front);
+  client.send({ event: { type: "control_request", request_id: "r1", request: { subtype: "interrupt" } } });
+  await until(() => client.got.some((f) => f.message?.type === "control_response"), "its answer");
+  assert.equal(stops(), 1);
+  const response = client.got.find((f) => f.message?.type === "control_response").message.response;
+  assert.deepEqual([response.subtype, response.error], ["error", STOP_FAILED]);
+  assert.doesNotMatch(JSON.stringify(client.got), /10\.9\.9\.9|ECONNREFUSED/);
+});
+
+// The route, on a server with no runner: a loopback session handed over in the run's runner's place.
+
+async function routeServer(t, { panes = false } = {}) {
+  const key = randomBytes(32);
+  // No AGENTRUN_EXPERIMENTAL_CODEX_TUI unless panes are asked for: a claude-agent run's attach needs none.
+  withEnv(t, { AGENTRUN_SEAL_KEY: key.toString("base64"), ...(panes ? { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" } : {}) }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_SERVE_HARNESSES"]);
+  const scoped = secret();
+  const server = await serve(t, { runner: false, apiOnly: true, workspaceTokens: ["scoped"], tokens: [{ id: "admin", token: secret() }, { id: "scoped", token: scoped }] });
+  const { store, url } = server;
+  const revisions = { claude: "claude-agent", coder: "codex", plain: undefined };
+  for (const [id, harness] of Object.entries(revisions)) {
+    await store.agents.create({ id, name: id, workspace: team }, { id: `${id}-rev`, kind: "agentic", body: { instructions: "Answer.", ...(harness ? { harness } : {}) } });
+  }
+  async function made(id, agentId, extra = {}) {
+    const body = launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, ...extra });
+    await store.runs.create({ id, agentId, revisionId: `${agentId}-rev`, workspace: team }, { body });
+    return store.claim(id, "runner", { leaseMs: 60_000 });
+  }
+  /** A run of `agentId`, claimed, its session handed over under `cli`: an echo on loopback. */
+  async function running(id, agentId, cli, extra = {}) {
+    const claim = await made(id, agentId, extra);
+    const session = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(session, "listening");
+    t.after(() => session.close());
+    session.on("connection", (peer) => peer.on("message", (bytes) => peer.send(bytes)));
+    assert.equal(await putAgentAttach(store, key, claim, { cli, port: session.address().port, token: secret() }), true);
+    return claim;
+  }
+  /** The route's answer to an upgrade on `run` at `cli`, byte for byte. */
+  function raw(run, cli) {
+    return new Promise((resolve, reject) => {
+      const socket = connect(server.port, "127.0.0.1");
+      const chunks = [];
+      socket.on("data", (chunk) => chunks.push(chunk)).once("error", reject);
+      socket.once("close", () => resolve(Buffer.concat(chunks).toString("latin1")));
+      const lines = [`GET /v2/runs/${run}/attach/${cli} HTTP/1.1`, `Host: 127.0.0.1:${server.port}`, `Authorization: Bearer ${scoped}`, `AgentRun-Workspace: ${team}`];
+      socket.write([...lines, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+      setTimeout(() => socket.destroy(), 5_000).unref();
+    });
+  }
+  function dial(run, cli) {
+    const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${run}/attach/${cli}`, { headers: { authorization: `Bearer ${scoped}`, "AgentRun-Workspace": team }, handshakeTimeout: 10_000 });
+    t.after(() => ws.terminate());
+    return new Promise((resolve, reject) => {
+      ws.once("error", reject);
+      ws.once("open", () => (ws.send("hello"), ws.once("message", (reply) => (ws.close(), resolve({ status: 101, reply: String(reply) })))));
+      ws.once("unexpected-response", (_req, res) => text(res).then((body) => resolve({ status: res.statusCode, body }), reject));
+    });
+  }
+  return { server, store, key, made, running, raw, dial };
+}
+
+test("a regular claude-agent run attaches through /attach/claude with no experiment flag; its hand-over is read under claude alone", async (t) => {
+  const { running, dial, store, key } = await routeServer(t);
+  await running("run-c", "claude", "claude");
+  assert.deepEqual(await dial("run-c", "claude"), { status: 101, reply: "hello" });
+  assert.equal(await readAgentAttach(store, key, "run-c", "codex"), undefined, "no Codex session under its row");
+  // A harness the server stopped offering (harness-allow.ts): refused as a message to the run is, never a failure.
+  process.env.AGENTRUN_SERVE_HARNESSES = "pi";
+  assert.equal((await dial("run-c", "claude")).status, 409);
+});
+
+test("a run that takes no Claude client is answered at /attach/claude as a missing run, byte for byte: a Codex run, a pi run, a Codex pane; and a claude-agent run is missing at /attach/codex", async (t) => {
+  const { running, made, raw } = await routeServer(t, { panes: true });
+  const missing = await raw("no-such-run", "claude");
+  assert.match(missing, /^HTTP\/1\.1 403 Forbidden\r\n/);
+  await running("run-codex", "coder", "codex");
+  await made("run-plain", "plain");
+  await running("run-pane", "coder", "codex", { pane: "codex" });
+  for (const run of ["run-codex", "run-plain", "run-pane"]) assert.equal(await raw(run, "claude"), missing, run);
+  await running("run-c", "claude", "claude");
+  assert.equal(await raw("run-c", "codex"), missing, "a claude-agent run at Codex's route");
+  // No other CLI's route: a retired pane's CLI is no run's client.
+  for (const cli of ["pi", "agy"]) assert.match(await raw("run-c", cli), /^HTTP\/1\.1 404 Not Found\r\n/, cli);
+});
+
+test("a run's `pane` still takes Codex's alone: a Claude pane is refused at create, with panes on, and no run is made", async (t) => {
+  const { server, store } = await routeServer(t, { panes: true });
+  const before = (await store.runs.list({ limit: 100 })).length;
+  const refused = await server.api("POST", "/agents/claude/runs", { input: { content: "" }, pane: "claude" }, { "AgentRun-Workspace": team });
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.deepEqual(refused.body.error.fields.map((one) => [one.field, one.reason, one.example]), [["pane", "not_an_option", "codex"]]);
+  assert.equal((await store.runs.list({ limit: 100 })).length, before);
+});
+
+// The whole path on the pinned Claude Code CLI (the Agent SDK's, a dev dependency here), against a fake Anthropic
+// endpoint on loopback: in the runner and in a run's own process.
+
+const KEY = `not-a-secret-${"anthropic"}`;
+const MODEL = "claude-sonnet-5-5";
+
+/** A client on the attach route of run `runId`: what it was sent, and a frame sent. */
+async function attachClaude(t, url, token, runId) {
+  for (const end = Date.now() + 60_000; ; await new Promise((r) => setTimeout(r, 250))) {
+    const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${runId}/attach/claude`, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 60_000 });
+    t.after(() => ws.terminate());
+    const got = [];
+    ws.on("message", (data) => got.push(JSON.parse(String(data))));
+    const opened = await new Promise((resolve) => (ws.once("open", () => resolve(true)), ws.once("error", () => resolve(false)), ws.once("unexpected-response", () => resolve(false))));
+    if (opened) return { ws, got, send: (frame) => ws.send(JSON.stringify(frame)), close: async () => (ws.close(), await once(ws, "close")) };
+    if (Date.now() > end) assert.fail("the route never took the client");
+  }
+}
+const results = (client) => client.got.filter((f) => f.message?.type === "result").length;
+const said = (client, type, words) => client.got.some((f) => f.message?.type === type && JSON.stringify(f.message).includes(words));
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: a claude-agent run started with no input waits for its TUI, whose turn is the run's own; a console message streams to it; a second terminal reads both; it ends past the grace once they leave`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const fake = await fakeAnthropic({ reply: () => ({ text: "Claude answered." }) });
+    t.after(() => fake.close());
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
+    const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    assert.equal(fake.messages().length, 0, "no turn before the TUI's");
+    const uuid = randomUUID();
+    tui.send({ event: { type: "user", uuid, message: { role: "user", content: [{ type: "text", text: "from the tui" }] } }, ack: "a1" });
+    await until(() => tui.got.some((f) => f.ack === "a1"), "its ack", 60_000);
+    assert.equal(tui.got.find((f) => f.ack === "a1").error, undefined, JSON.stringify(tui.got.find((f) => f.ack === "a1")));
+    await until(() => results(tui) >= 1, "the TUI hears its turn end", 120_000);
+    assert.ok(tui.got.some((f) => f.message?.type === "user" && f.message.uuid === uuid), "its own prompt, under its own id");
+    assert.ok(said(tui, "assistant", "Claude answered."));
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "from the api" })).status, 202);
+    await until(() => results(tui) >= 2, "the TUI hears the console's turn", 120_000);
+    assert.ok(said(tui, "user", "from the api"), "the console's message, live");
+    // A second terminal on the same run: one run, one history.
+    const second = await attachClaude(t, url, token, id);
+    // Its history, then the latest messages sent live that the journal does not hold yet (the hub's): the whole conversation.
+    await until(() => second.got.some((f) => Array.isArray(f.history)), "the second's history");
+    await until(() => ["from the tui", "from the api", "Claude answered."].every((one) => JSON.stringify(second.got).includes(one)), "the whole conversation", 10_000);
+    await second.close();
+    await tui.close();
+    // Past the grace the run ends as any run does, its turns on the timeline and each request booked once.
+    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
+    const timeline = JSON.stringify(rows);
+    for (const one of ["from the tui", "from the api"]) assert.ok(timeline.includes(one), `${one} on the timeline`);
+    assert.equal(rows.findLast((row) => row.kind === "usage")?.usage?.requests, fake.messages().length);
+  });
+
+  test(`${where}: a prompt the TUI sends while a turn runs steers that turn and comes back to it live and in the history under the TUI's own id, once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    // The turn's first answer is held until the second prompt is in, then makes a call, so the CLI takes the steer at
+    // the turn's next step.
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const fake = await fakeAnthropic({
+      reply: (request) => request.text.includes("mid-turn") ? { text: "Claude read the steer." } : Object.keys(request.results).length === 0 ? { hold: held, then: { tool: { name: "no_such_tool", input: {} } } } : { text: "Claude answered." },
+    });
+    t.after(() => (release(), fake.close()));
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
+    const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "start working" } }, ack: "a1" });
+    await until(() => fake.messages().length > 0, "the turn's first request, held", 120_000);
+    const uuid = randomUUID();
+    tui.send({ event: { type: "user", uuid, message: { role: "user", content: "mid-turn: check the dates too" } }, ack: "a2" });
+    await until(() => tui.got.some((f) => f.ack === "a2"), "its ack", 60_000);
+    assert.equal(tui.got.find((f) => f.ack === "a2").error, undefined, JSON.stringify(tui.got.find((f) => f.ack === "a2")));
+    // The session hands the steer to the CLI while the turn runs, and its clients are sent it then.
+    await until(() => said(tui, "user", "mid-turn"), "the steer, live", 60_000);
+    release();
+    await until(() => said(tui, "assistant", "Claude read the steer.") && results(tui) >= 1, "the turn that took the steer ends", 120_000);
+    const called = (one) => one.messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === "tool_result"));
+    assert.ok(fake.messages().some((one) => one.text.includes("mid-turn") && called(one)), "the model read the steer after the call's result, in the same turn");
+    const steers = (messages) => messages.filter((one) => one?.type === "user" && JSON.stringify(one.message).includes("mid-turn"));
+    assert.deepEqual(steers(tui.got.map((f) => f.message)).map((one) => one.uuid), [uuid], "live, under the TUI's id, once");
+    // A terminal that joins once the session's records hold the steer reads it in its history, under the TUI's id, once.
+    let history = [];
+    await until(async () => {
+      const later = await attachClaude(t, url, token, id);
+      await until(() => later.got.some((f) => Array.isArray(f.history)), "its history");
+      history = later.got.find((f) => Array.isArray(f.history)).history;
+      await later.close();
+      return steers(history).length > 0;
+    }, "the history holds the steer", 60_000);
+    assert.deepEqual(steers(history).map((one) => one.uuid), [uuid], "in the history, under the TUI's id, once");
+    await tui.close();
+    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
+    assert.ok(JSON.stringify(rows).includes("check the dates too"), "the steer on the timeline");
+  });
+}
+
+// A person's `!command` is a Codex run's alone (cli-run-spec.ts: the shell and its row are offered where the run has a
+// computer and bash, and never to Claude's screen, whose TUI refuses a `!command` itself). A claude-agent run with both
+// still gives its clients none: whatever a client sends for one runs nothing in the computer and writes no row, while the
+// model's own bash runs there.
+test("a claude-agent run with a computer and bash granted gives its clients no !command shell: a Codex shell command, a control request naming a command, and a typed !command each run nothing; the model's bash runs", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  // The model's turn: a bash call of its own when the person asks for one, else words.
+  const asked = (request) => JSON.stringify(request.messages.findLast((message) => message.role === "user")?.content ?? "");
+  const fake = await fakeAnthropic({ reply: (request) => (Object.keys(request.results).length ? { text: "Ran it." } : asked(request).includes("use your bash") ? { tool: { name: "mcp__hands__bash", input: { command: "touch model-ran" } } } : { text: "Claude answered." }) });
+  t.after(() => fake.close());
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+  const data = join(await scratch(t), "agents");
+  const { api, url, token, store } = await serve(t, { faux: undefined, data, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) });
+  // Its revision and run written as the store keeps them (a start's own check asks a server box for bash, which a test
+  // server has none of): on the runner's place, its claim handed the test's sandbox, so bash runs in that computer.
+  await store.agents.create({ id: "claude", name: "claude" }, { id: "rev-cshell", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash"] } });
+  const id = `run-cshell-${randomBytes(4).toString("hex")}`;
+  await store.runs.create({ id, agentId: "claude", revisionId: "rev-cshell" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
+  const folder = runFolder(data, "claude", id);
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000).catch(async (error) => assert.fail(`${error.message}: ${JSON.stringify((await api("GET", `/runs/${id}`)).body).slice(0, 1500)}`));
+  const tui = await attachClaude(t, url, token, id);
+  // A `!command` as Codex's TUI sends one, as a control request that names one, and as typed words.
+  const ran = ["codex-ran", "control-ran", "typed-ran"];
+  tui.ws.send(JSON.stringify({ id: "s1", method: "thread/shellCommand", params: { threadId: "any", command: `touch ${ran[0]}` } }));
+  tui.send({ event: { type: "control_request", request_id: "r1", request: { subtype: "bash", command: `touch ${ran[1]}` } } });
+  tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text: `!touch ${ran[2]}` }] } }, ack: "u1" });
+  const answered = () => tui.got.some((f) => f.message?.response?.request_id === "r1") && tui.got.some((f) => f.ack === "u1") && results(tui) >= 1;
+  await until(() => answered() || ran.some((name) => existsSync(join(folder, name))), "each one answered", 120_000);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.deepEqual(ran.filter((name) => existsSync(join(folder, name))), [], "a person's command ran in the computer");
+  assert.ok(Array.isArray(tui.got[0]?.history), "Claude's screen: its history first");
+  assert.ok(!tui.got.some((f) => f.id === "s1" || f.method !== undefined), `the Codex shell command was answered: ${JSON.stringify(tui.got).slice(0, 1500)}`);
+  const control = tui.got.find((f) => f.message?.response?.request_id === "r1").message.response;
+  assert.deepEqual([control.subtype, control.error], ["error", CLAUDE_ATTACH_NOT_OFFERED], "the control request refused in words");
+  assert.equal(tui.got.find((f) => f.ack === "u1").error, undefined, "the typed words taken as the run's message");
+  assert.ok(asked(fake.messages().at(-1)).includes(`!touch ${ran[2]}`), "the model read them as words");
+  // The run has the computer and bash a person's command would have needed: the model is offered bash, and it runs there.
+  assert.ok(fake.messages().at(-1).tools.includes("mcp__hands__bash"), "the model is offered bash");
+  tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text: "use your bash" }] } }, ack: "u2" });
+  await until(() => results(tui) >= 2, "the model's turn ends", 120_000);
+  assert.ok(existsSync(join(folder, "model-ran")), "the model's bash ran in the computer");
+  const rows = (await api("GET", `/runs/${id}/timeline`)).body.rows ?? [];
+  assert.deepEqual(rows.filter((row) => row.source === "user_shell"), [], "a person's command on the run's timeline");
+});

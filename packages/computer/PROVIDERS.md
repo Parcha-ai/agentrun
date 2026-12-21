@@ -62,7 +62,7 @@ it by them alone:
 | The same, with the output as server-sent events (`text/event-stream`) | the same calls, with `sse` reading the events ([below](#output-as-server-sent-events)) | none yet; Hyperbrowser's shape, the same fake |
 | A WebSocket per process whose binary frames carry stdin, stdout, stderr and the exit, with its kill a call apart | the socket's frames as `framedExec`'s pieces, the kill by the session id the socket names | Fly Sprites, [`src/sprites.ts`](src/sprites.ts): its exec socket, its session's kill call, and its `max_run_after_disconnect` set short, since a process whose socket is gone has no reader left |
 | A WebSocket per process whose JSON text messages carry stdin, stdout, stderr and the exit, with no kill | the messages as `framedExec`'s pieces, bytes as latin1 strings, and the shared pid wrapper for `kill` | Northflank, [`src/northflank.ts`](src/northflank.ts): its command-exec socket, the token in the first message, never the URL. Output may trail the exit message (unverified until the live run), so the exit is read once the socket closes, or 30 s after the last output |
-| SSH to an sshd in the machine | opens one SSH channel per process, as the user and with the auth your vendor gives | Agent37, [`src/hosted/ssh-exec.ts`](src/hosted/ssh-exec.ts): root with a private key (the caller's, else one the provider makes, keeps in the store its descriptor's `secrets` names, and registers on the workspace before its first machine; a login refused while the vendor is still handing the key out is tried again, `deniedUntil`), over a WebSocket tunnel to the instance's sshd, and the shared pid wrapper for `kill`. Morph, [`src/morph.ts`](src/morph.ts): the same SshExec over plain TCP to the vendor's gateway, as the instance id with the instance's own key, read over REST; never an account key in the username, since an unpinned gateway would read it. InstaBox, [`src/instabox.ts`](src/instabox.ts): the same over plain TCP to the vendor's gateway, as a per-machine token its REST API mints (the username, no key), with the gateway's host key pinned by the sha256 the token's answer names (`SshLogin.hostKey`), and the pin required (`SshExecOptions.pinned`: a login with none opens no connection): a login that carries a credential pins the host it goes to |
+| SSH to an sshd in the machine | opens one SSH channel per process, as the user and with the auth your vendor gives | Agent37, [`src/hosted/ssh-exec.ts`](src/hosted/ssh-exec.ts): root with a private key (the caller's, else one the provider makes, keeps in the store its descriptor's `secrets` names, and registers on the workspace before its first machine; a login refused while the vendor is still handing the key out is tried again, `deniedUntil`), over a WebSocket tunnel to the instance's sshd, and the shared pid wrapper for `kill`. Morph, [`src/morph.ts`](src/morph.ts): the same SshExec over plain TCP to the vendor's gateway, as the instance id with the instance's own key, read over REST; never an account key in the username, since an unpinned gateway would read it. InstaBox, [`src/instabox.ts`](src/instabox.ts): the same over plain TCP to the vendor's gateway, as a per-machine token its REST API mints (the username, no key), with the gateway's host key pinned by the sha256 the token's answer names (`SshLogin.hostKey`), and the pin required (`SshExecOptions.pinned`: a login with none opens no connection): a login that carries a credential pins the host it goes to. Tensorlake, [`src/tensorlake.ts`](src/tensorlake.ts), uses an OpenSSH certificate for `tl-user` over the sandbox's TCP tunnel. [`certificate-ssh.ts`](src/hosted/certificate-ssh.ts) pins the control-plane host key and multiplexes authenticated channels. |
 | An exec only inside its SDK | calls the SDK, loaded lazily and pinned exactly ([Wire it up](#wire-it-up)) | Modal's `sandbox.exec(argv, { mode: "binary" })`, [`src/modal.ts`](src/modal.ts). Modal has no kill for an exec, so its `kill` kills by the pid the shared wrapper reports. Archil's `sandbox.run(command, { env, collectOutput: false })`, [`src/archil.ts`](src/archil.ts): a shell command, so the argv goes in as environment variables and the command execs them; stdout and stderr come apart, with stdin, its end and a kill of the SDK's own |
 | Any binary two-way stream into the machine (a WebSocket, an open port) | runs a relay of yours in the image that starts the process and carries its three streams and its kill | none yet |
 | No exec, only screen and input calls | none: this isn't a `MachineHost`. Write a `ComputerProvider` with daemon `none` that answers the methods itself | Orgo's Windows and macOS desktops, [`src/orgo-desktop.ts`](src/orgo-desktop.ts); the phone harness, [`src/phone-harness.ts`](src/phone-harness.ts) |
@@ -671,7 +671,7 @@ with no call; Agent37 registers the published image as a template (`agentrun-box
 If your vendor builds images in your account (a snapshot, a blueprint, a template), build the box image there.
 `box/install.sh` is every step of its build, as POSIX shell. Boot your vendor's base (`python:3.12-slim`, the box
 Dockerfile's `FROM`, or an Ubuntu 24.04 base, where the desktop step takes `firefox-esr` from Mozilla's APT repository,
-key-checked and pinned: `box/README.md`), put `install.sh` and `agentrun-archil` in one folder, run `install.sh` as root, and snapshot the
+key-checked and pinned: `box/README.md`), put `install.sh`, `agentrun-archil` and `op` in one folder, run `install.sh` as root, and snapshot the
 machine under a name that carries the recipe's hash. The provider in `test/conformance-image.test.mjs` runs this on the
 fake host, with an in-memory vendor:
 
@@ -684,7 +684,7 @@ async prepareImage(ctx: CallContext & { onWait?: (making: "build" | "pull", tag:
 		ctx.onWait?.("build", name);
 		const machine = await vendor.boot("python:3.12-slim", ctx);
 		try {
-			for (const file of ["install.sh", "agentrun-archil"]) {
+			for (const file of ["install.sh", "agentrun-archil", "op"]) {
 				await vendor.upload(machine, `/tmp/agentrun-box/${file}`, await readFile(new URL(`../box/${file}`, import.meta.url)), ctx);
 			}
 			await vendor.run(machine, ["sh", "-c", "sh /tmp/agentrun-box/install.sh && rm -rf /tmp/agentrun-box"], ctx); // as root
@@ -717,7 +717,7 @@ Two more shapes take `box/Dockerfile` as it is, with no other base, layer or ent
   run in `box/`). [`src/vercel.ts`](src/vercel.ts) answers that tag with no call, since the push needs Docker, which a
   provider doesn't run; a project without it refuses the create in words that give that command.
 - **Your vendor builds from a Dockerfile on its side** (Hyperbrowser, `hx vm image build --remote`, which uploads the
-  build context): send `box/Dockerfile` with the rest of `RECIPE` (`install.sh` and `agentrun-archil`) as the context,
+  build context): send `box/Dockerfile` with the rest of `RECIPE` (`install.sh`, `agentrun-archil` and `op`) as the context,
   and name the result `agentrun-box-<hash>`. A Hyperbrowser team image is a name, not an OCI tag.
 
 Either way, find the image by that tag or name before you build, so a second call is no build. The provider in
@@ -734,7 +734,7 @@ async prepareImage(ctx: CallContext & { onWait?: (making: "build" | "pull", tag:
 		if (image === undefined) {
 			ctx.onWait?.("build", name); // only here: a second call finds the image and is told nothing
 			const box = (file: string) => readFile(new URL(`../box/${file}`, import.meta.url));
-			const context = { Dockerfile: await box("Dockerfile"), "install.sh": await box("install.sh"), "agentrun-archil": await box("agentrun-archil") };
+			const context = { Dockerfile: await box("Dockerfile"), "install.sh": await box("install.sh"), "agentrun-archil": await box("agentrun-archil"), op: await box("op") };
 			await vendor.build(name, context, ctx).catch(async (error) => {
 				// refused because another server's build took the name since the list: wait on that one
 				if (!(await vendor.listImages(ctx)).some((one) => one.name === name)) throw error;

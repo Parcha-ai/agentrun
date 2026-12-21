@@ -691,26 +691,34 @@ async function checkPostgresUpgradeAdvice(root, base, fragments, bumped) {
   const directory = 'packages/serve/src/store/postgres/migrations';
   const mergeBase = (await git(root, ['merge-base', base, 'HEAD'])).trim();
   const added = (await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=A', mergeBase, '--', directory])).split('\0');
-  const advice = [];
-  const steps = [];
+  const owed = [];
   for (const path of added) {
     const file = path.slice(directory.length + 1);
     if (!/^\d{4}_[a-z0-9_]+\.sql$/.test(file)) continue;
     // 0045 was the last file shipped before release notes named each step.
-    if (Number(file.slice(0, 4)) > 45) steps.push(file);
+    const step = Number(file.slice(0, 4)) > 45;
     const sql = await readFile(join(root, path), 'utf8');
-    if (Number(file.slice(0, 4)) <= 22 || hasRunnerBreakingHeader(sql)) {
-      advice.push(`Back up your Postgres store before upgrading: this release applies ${file}.`);
-    }
+    const backup = Number(file.slice(0, 4)) <= 22 || hasRunnerBreakingHeader(sql);
+    if (step || backup) owed.push({ path, file, step, backup });
   }
+  if (!owed.length) return;
+  // A release under HEAD shipped what it carried, by the same rule as its fragments below: a migration main added after this
+  // pull request's base and a release cut since then is that release's, not this pull request's, and its step went out with it.
+  // The release commit checked at its own tag is the one shipping its migrations, and still owes their steps.
+  const under = await releaseTagUnder(root, 'HEAD');
+  const previous = under && !under.offMain ? await releaseAtTag(root, under.tag) : null;
+  const shippedAt = under?.offMain ? under.parent : previous && !previous.held.has('serve') ? under.tag : null;
+  const head = (await git(root, ['rev-parse', 'HEAD'])).trim();
+  const shipped = new Set(shippedAt && (await git(root, ['rev-parse', `${shippedAt}^{commit}`])).trim() !== head
+    ? (await git(root, ['ls-tree', '--name-only', '-z', shippedAt, `${directory}/`])).split('\0')
+    : []);
+  const own = owed.filter(({ path }) => !shipped.has(path));
+  const steps = own.filter(({ step }) => step).map(({ file }) => file);
+  const advice = own.filter(({ backup }) => backup).map(({ file }) => `Back up your Postgres store before upgrading: this release applies ${file}.`);
   if (!advice.length && !steps.length) return;
   const changed = new Set((await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', mergeBase, '--', 'changes'])).split('\0'));
-  const under = await releaseTagUnder(root, 'HEAD');
   for (const path of await shippedOffMain(root, under)) changed.delete(path);
-  if (under && !under.offMain) {
-    const previous = await releaseAtTag(root, under.tag);
-    if (!previous.held.has('serve')) for (const file of previous.carried.keys()) changed.delete(`changes/${file}`);
-  }
+  if (previous && !previous.held.has('serve')) for (const file of previous.carried.keys()) changed.delete(`changes/${file}`);
   const serve = fragments.filter(({ file, packages }) => changed.has(`changes/${file}`) && packages.includes('@parcha/agentrun-serve'));
   if (bumped.includes('serve')) serve.push(...await foldedServeNotes(root, mergeBase));
   const notes = serve.flatMap(({ body }) => body.split(/\r?\n/).map(line => line.trim()));

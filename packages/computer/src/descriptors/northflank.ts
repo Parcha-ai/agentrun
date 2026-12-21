@@ -12,6 +12,7 @@ const DEFAULT_PLAN = { name: "nf-compute-200", cpus: 2, memoryGb: 4 };
 
 export const NORTHFLANK = defineProvider({
 	id: "northflank",
+	availability: "catalog",
 	label: "Northflank",
 	keys: [
 		{ name: "NORTHFLANK_API_TOKEN", option: "token", required: true },

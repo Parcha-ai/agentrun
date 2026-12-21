@@ -110,6 +110,7 @@
         "node": "judge",
         "label": "inspect_certificate",
         "provider": "jev",
+        "model": "jev-1.16.0",
         "timeoutMs": 60000,
         "images": { "<page_1>": "{pages.pages.0.image}" },
         "state": { "file": "{pages.name}", "page_image": "<page_1>", "as_of": "{as_of}", "text_layer": "{pages.text}" },
@@ -149,6 +150,7 @@
               "node": "route",
               "label": "second_look",
               "provider": "jev",
+              "model": "jev-1.16.0",
               "timeoutMs": 60000,
               "images": { "<page_1>": "{pages.pages.0.image}" },
               "state": {

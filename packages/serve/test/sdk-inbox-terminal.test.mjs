@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { serve } from "./support.mjs";
+import { startRunner } from "../dist/runner/runner.js";
+import { RUN_SELF_CLOSE_RESUMES } from "../dist/runner/run-death.js";
+import { until } from "./runner-support.mjs";
 import { SdkRuns } from "../dist/sdk/runs.js";
 import { createSdkLoop } from "../dist/runner/sdk-loop.js";
 import { runEntries } from "../dist/store-reads/journal.js";
@@ -187,3 +190,40 @@ test("SDK failed completed-end commit preserves accepted answer and usage for re
   assert.equal(entries.filter(e => e.kind === "agentrun.sdk.completion").length, 1);
   assert.equal(entries.filter(e => e.kind === "agentrun.end").length, 1); assert.equal(f.routes(), 0);
 });
+
+for (const [failure, reader] of [["close"], ["read"], ["read", "throwing"], ["read", "absent"]]) {
+  test(`an SDK job with no completion stays unpriced after self-close retries: inbox ${failure}, ${reader ?? "normal"} launch reader`, async t => {
+    const f = await fixture(t, "codex-sdk"), { store, id, key } = f;
+    const inbox = await store.settings.get(key);
+    await store.settings.put(key, { ...inbox, expires_at: Date.now() - 1 });
+    const observed = proxy(store, { settings: proxy(store.settings, {
+      async get(name) {
+        if (name === key && failure === "read") throw new Error("inbox unavailable");
+        return store.settings.get(name);
+      },
+      async replaceIf(name, ...args) {
+        if (name === key) throw new Error("inbox close unavailable");
+        return store.settings.replaceIf(name, ...args);
+      },
+    }) });
+    const launch = reader === "absent" ? undefined : async () => { throw new Error("launch unavailable"); };
+    const runnerStore = reader ? proxy(store, { runs: proxy(store.runs, { launch }) }) : store;
+    let attempts = 0;
+    const runner = startRunner({
+      store: runnerStore, name: "sdk", pollMs: 20, interruptBackoffMs: 1,
+      createLoop(deps) {
+        attempts++;
+        return f.loop(observed, deps.journal, deps.signal);
+      },
+    });
+    t.after(() => runner.close());
+    await until(async () => (await store.runs.get(id)).state === "failed", "self-close retries exhausted", 30_000);
+    assert.equal(attempts, RUN_SELF_CLOSE_RESUMES + 1);
+    const entries = await runEntries(store, id, BACKGROUND_CONTEXT);
+    assert.equal(entries.some(e => e.kind === "agentrun.sdk.started"), failure === "close");
+    assert.ok(!entries.some(e => e.kind === "agentrun.sdk.completion" || e.kind === "runner.request"));
+    const report = await f.api("GET", "/usage?group_by=meter");
+    assert.equal(report.status, 200, JSON.stringify(report.body));
+    assert.deepEqual([(await store.runs.get(id)).costUsd, report.body.unpriced_runs], [null, 1]);
+  });
+}

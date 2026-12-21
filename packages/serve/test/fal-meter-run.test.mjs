@@ -319,6 +319,7 @@ for (const childRuns of [undefined, {}]) {
     assert.equal(view.status, "completed", JSON.stringify(view.error));
     assert.equal(view.cost.usd, null, "the run's cost reads unknown");
     assert.equal(view.cost.tools_usd, 0, "the job has no figure: absorbed (`cut_unpriced`), out of the run's tool cost");
-    assert.equal(view.cost.billable_usd, null, "never billed at a figure");
+    // The job itself never at a figure: billable_usd is the run's known lines, the absorbed job left out.
+    assert.equal(view.cost.billable_usd, view.cost.so_far_usd, `billable_usd: the known lines, never the job's figure: ${JSON.stringify(view.cost)}`);
   });
 }

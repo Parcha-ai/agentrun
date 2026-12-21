@@ -6,6 +6,8 @@ export type Reservation = {
   readonly row: Kept;
   /** Local time at the stamp. The row's deadline uses the store clock instead. */
   readonly stamped: number;
+  /** How long from the stamp it is kept: KEEP_MS, or less where the park gave a deadline (ClaimComputer.keepRow). */
+  readonly keepMs: number;
 };
 
 /** The caller starts the work and publishes the original promises here. */

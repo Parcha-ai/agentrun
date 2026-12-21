@@ -140,6 +140,30 @@ func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 	}
 }
 
+func TestPaneAssignedUID(t *testing.T) {
+	p, _, code := parsePane([]string{"--parent", "7", "--pane-uid", "1001", "--listen", "2", "--", "/bin/cli"}, io.Discard)
+	if code != 0 || p.paneUID != 1001 || p.listens != 2 {
+		t.Fatalf("pane policy %+v, code %d", p, code)
+	}
+	runner := [3]int{1000, 1000, 1000}
+	pane := [3]int{1001, 1001, 1001}
+	for _, abi := range []int{4, 6} {
+		if _, err := signalGate(abi, pane, runner, p.paneUID); err != nil {
+			t.Errorf("ABI %d, assigned user: %v", abi, err)
+		}
+		for _, c := range []struct{ ids, caller [3]int }{
+			{[3]int{1002, 1002, 1002}, runner},
+			{[3]int{1001, 1001, 1002}, runner},
+			{pane, pane},
+			{pane, [3]int{1000, 1000, 1001}},
+		} {
+			if _, err := signalGate(abi, c.ids, c.caller, p.paneUID); err == nil {
+				t.Errorf("ABI %d accepted %+v for uid %d", abi, c, p.paneUID)
+			}
+		}
+	}
+}
+
 func TestSignalGateNeedsAUidOfItsOwnOrABI6(t *testing.T) {
 	pane, runner := [3]int{1001, 1001, 1001}, [3]int{1000, 1000, 1000}
 	for _, c := range []struct {
@@ -156,7 +180,7 @@ func TestSignalGateNeedsAUidOfItsOwnOrABI6(t *testing.T) {
 		{4, [3]int{1001, 1001, 1000}, runner, ""},
 		{6, pane, [3]int{1000, 1000, 1001}, "B:"},
 	} {
-		tier, err := signalGate(c.abi, c.uids, c.caller)
+		tier, err := signalGate(c.abi, c.uids, c.caller, 0)
 		if c.tier == "" {
 			if err == nil || !strings.Contains(err.Error(), "Landlock ABI 6") {
 				t.Errorf("ABI %d, uids %v, caller %v: %q, %v; want refused", c.abi, c.uids, c.caller, tier, err)
@@ -301,6 +325,10 @@ func TestParsePaneRefusesWhatItCannotConfine(t *testing.T) {
 		{[]string{"--parent", "1", "--keep-env", "A=1", "--", "/bin/true"}, exitRefused, "not a variable's name"},
 		{[]string{"--parent", "1", "--keep-fd", "2", "--", "/bin/true"}, exitRefused, "stdio is kept anyway"},
 		{[]string{"--parent", "1", "--fsize", "0", "--", "/bin/true"}, exitRefused, "--fsize 0"},
+		{[]string{"--parent", "1", "--pane-uid", "0", "--", "/bin/true"}, exitRefused, "one nonzero uid"},
+		{[]string{"--parent", "1", "--pane-uid", "4294967295", "--", "/bin/true"}, exitRefused, "one nonzero uid"},
+		{[]string{"--parent", "1", "--pane-uid", "1001", "--pane-uid", "1002", "--", "/bin/true"}, exitRefused, "one nonzero uid"},
+		{[]string{"--parent", "1", "--pane-uid", "1001", "--network-only", "--", "/bin/true"}, exitRefused, "requires a tiered pane"},
 		{[]string{"--parent", "01", "--", "/bin/true"}, exitRefused, "is not a decimal"},
 		{[]string{"--parent", "1", "--nope", "1", "--", "/bin/true"}, exitUsage, "usage"},
 		{[]string{"--parent", "1"}, exitUsage, "usage"},
@@ -712,11 +740,66 @@ const runnerUID = 1000
 // its own, the metadata service and an outside :53, docker.sock, TIOCSTI, CLONE_PARENT), every need met, and the gate
 // says tier A.
 func TestPrivilegedPaneRowsUnderItsOwnUid(t *testing.T) {
+	ownUIDRows(t, false)
+}
+
+func TestPrivilegedPaneListenersUnderItsOwnUid(t *testing.T) {
+	if err := listenGate(); err != nil {
+		t.Skipf("no pane listener here: %v", err)
+	}
+	ownUIDRows(t, true)
+}
+
+// A missing file rule after the listener setup must stop the pane before its program starts.
+func TestPrivilegedPaneListenersRequireFileRules(t *testing.T) {
+	s, jail := privilegedPaneScene(t)
+	if err := listenGate(); err != nil {
+		t.Skipf("no pane listener here: %v", err)
+	}
+	missing := filepath.Join(s.scratch, "missing")
+	marker := filepath.Join(s.scratch, "started")
+	cmd := asPane(jail, "pane", "--parent", caller, "--listen", "2", "--read", missing,
+		"--read", "/usr", "--write", s.scratch, "--", "/usr/bin/touch", marker)
+	cmd.Env = []string{}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused || !strings.Contains(string(out), "landlock: "+missing) {
+		t.Fatalf("expected the missing read rule to stop the launch, got %v: %s", err, out)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("unexpected launch marker: %v", err)
+	}
+}
+
+func TestPrivilegedPaneRowsRequireAssignedUID(t *testing.T) {
+	s, jail := privilegedPaneScene(t)
+	marker := filepath.Join(s.scratch, "started")
+	cmd := asPane(jail, "pane", "--parent", caller, "--pane-uid", strconv.Itoa(paneUID+1),
+		"--read", "/usr", "--write", s.scratch, "--", "/usr/bin/touch", marker)
+	cmd.Env = []string{}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused || !strings.Contains(string(out), "assigned user") {
+		t.Fatalf("expected an account refusal, got %v: %s", err, out)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("unexpected launch marker: %v", err)
+	}
+}
+
+func ownUIDRows(t *testing.T, listening bool) {
+	t.Helper()
 	s, jail := privilegedPaneScene(t)
 	// Its uid's alone: a terminal it makes is its own, so it opens the other end.
 	s.ptyPeer = true
-	cmd := asPane(jail, append([]string{"pane", "--parent", caller, "--read", "/proc", "--write", s.scratch, "--connect", strconv.Itoa(s.port),
-		"--keep-env", "AGENTRUN_PANE_KEPT", "--keep-fd", "3", "--", jail}, s.rowArgs()...)...)
+	args := []string{"pane", "--parent", caller, "--read", "/proc", "--write", s.scratch, "--connect", strconv.Itoa(s.port),
+		"--keep-env", "AGENTRUN_PANE_KEPT", "--keep-fd", "3"}
+	rows := s.rowArgs()
+	if listening {
+		args = append(args, "--pane-uid", strconv.Itoa(paneUID), "--listen", "2")
+		rows = append(rows, "--listens", "2")
+	}
+	cmd := asPane(jail, append(append(args, "--", jail), rows...)...)
 	cmd.Env = []string{"AGENTRUN_PANE_KEPT=kept", "AGENTRUN_JAIL_TEST_KEY=not-a-secret-marker"}
 	null, err := os.Open(os.DevNull)
 	if err != nil {

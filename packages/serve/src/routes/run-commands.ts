@@ -3,25 +3,33 @@ import { decodeRouteParam } from "../http-request.js";
 import type { RunOrigin } from "../agent-rows.js";
 import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
-import { handedSecretValues } from "../handed-values.js";
+import { cutHanded, handedSecretValues } from "../handed-values.js";
+import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
 import { DEFAULT_HARNESS } from "../harness.js";
+import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
+import type { MessageGuards } from "../message-guards.js";
 import { SAID_MAX } from "../learning.js";
+import type { BesideRunner } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
-import type { LaunchSealed, Store } from "../store/index.js";
+import { approve, archiveRun, cancel, heldEgressOf, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
+import { staleTurn } from "../turn-budget.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
 import { ID, type Json, unknownFields } from "../validate.js";
 
 export const MAX_MESSAGE = 20_000;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
+/** Why an approval's answer with a note is refused on a run whose computer has open egress (answerApproval). */
+const OPEN_RUN_NOTE = "Notes aren't passed to the agent of a run whose computer has open egress, so nothing was answered. Answer again without a note: a Deny then tells the agent only that you declined.";
 const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
-interface RunCommandDeps<Handed> {
+interface RunCommandDeps<Handed> extends MessageGuards {
   readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage">;
+  readonly beside: BesideRunner;
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
   readonly triggers: Pick<Triggers, "handedMessage">;
@@ -31,10 +39,11 @@ interface RunCommandDeps<Handed> {
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   messageSeal(run: RunMoment, handed: Handed): Promise<LaunchSealed | undefined>;
-  refuseHarness(harness: string): Promise<void>;
-  runWrite<T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T>;
-  cutHeld(runId: string, text: string, handed?: readonly string[]): Promise<string>;
   beforeSubmit(): ((runId: string, content: string) => Promise<void> | void) | undefined;
+  /** A person's message put to the launch hook's host before it is written (message-check.ts): throws its refusal. Nothing
+   *  is asked for a server token's message, or on a server that checks none. `text`: the message as it would be written,
+   *  read only when it is asked. Answers whether it was asked. */
+  checkMessage(req: IncomingMessage, run: RunMoment, text: () => Promise<string>): Promise<boolean>;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
   purgeInTurn(agentId: string, id: string): Promise<void>;
@@ -48,9 +57,9 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 }
 
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
-  store, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
+  store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
-  triggers, targets, runWrite, cutHeld, beforeSubmit, purgeInTurn,
+  triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, purgeInTurn, checkMessage,
 }: RunCommandDeps<Handed>) {
   async function stop(res: ServerResponse, id: string) {
     const run = await needRun(id);
@@ -122,7 +131,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
     // Resolution may fence an absent key without entering the write callback. Check the
     // message shape first, leaving turn eligibility and launch secrets to a fresh write.
-    const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing"]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
+    const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing", ...(byHost(req) ? ["expected_turn_id"] : [])]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
     if (extra.length) throw invalid(extra);
     const given = body.content;
     if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
@@ -155,6 +164,16 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (token !== undefined && (!target?.every(Number.isSafeInteger) || expected !== "follow_up" || asked !== undefined || hostFiring)) {
       throw invalid([{ field: "follow_up_after", reason: "not_allowed", message: "Use a completed_turn with expect_mode follow_up, without a question or firing." }]);
     }
+    const turn = body.expected_turn_id;
+    if (turn !== undefined && (typeof turn !== "string" || !turn.trim() || !target)) {
+      throw invalid([{ field: "expected_turn_id", reason: "invalid", message: "Send a turn ID with a guarded follow-up." }]);
+    }
+    if (turn !== undefined) {
+      const { body: launch } = await store.runs.launch(run.id);
+      if (!(launch as { features?: { turn_budget_v1?: boolean } } | null)?.features?.turn_budget_v1) {
+        throw invalid([{ field: "expected_turn_id", reason: "not_allowed", message: "This run does not use turn budgets." }]);
+      }
+    }
     const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
@@ -170,35 +189,64 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         const { status, state } = await runStatusState(run.id);
         return { status: 202, body: messageBody(run.id, key, mode, status, state), ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
       }
+      // A console key's or session's message is put to the launch hook's host first (message-check.ts), as it would be
+      // written: refused, or unanswered, nothing is written.
+      // What the message hands and what the run holds before the check waits on the host: the text the host checks is cut
+      // of these, and what is written (its content and its said, which the run's learning keeps) of these and of what the
+      // run holds when it is written, both. An end that erases the run's values while the host answers, or a message that
+      // hands the run another meanwhile, leaves neither in it.
+      // The host's text is cut as it is made, of these and of what the run holds then (`cutFor`, read again: another
+      // message may hand the run one while the check reads the run); what is written is cut of `cutFor` too, and shows
+      // nothing the host's text did not (furtherCut).
+      let cutFor = [...handedSecretValues(secrets), ...(await heldValues(run.id))];
+      let hostText: string | undefined;
+      const checked = await checkMessage(req, run, async () => {
+        cutFor = [...cutFor, ...(await heldValues(run.id))];
+        return (hostText = cutHanded(given, cutFor));
+      });
       // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
       // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
       // Its text is cut of what it hands and of what the run holds, read in that turn (cutHeld).
-      // An answer to a named question reads the run again in that turn: an answer written before it (this route's,
-      // or a console's) makes the run read going on, so the question is answered once and a late answer is refused
-      // (412), never sent as a steer or a follow-up.
+      // The store checks the version of the view that identified the question before writing the command.
       // A keyed steer never opens another turn. Record its acknowledgement with the
       // command, before the runner can move on or the connection can lose the reply.
       const snapshot = target ? { status: "queued", state: "working" } as const
+        : key && asked !== undefined && (expected === undefined || expected === "answer") ? { status: "working", state: "working" } as const
         : key && expected === "steer" ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
         ({ status: 202, body: messageBody(run.id, messageId, mode, view.status, view.state) });
-      const { mode, messageId } = await runWrite(run.agentId, run.id, async () => {
-        const now = asked === undefined && expected === undefined ? run : await needRun(run.id);
-        if (target && (!now.terminal || now.terminalKind !== "completed")) throw modeNotExpected(modeOf(now));
+      const { mode, messageId, acknowledgement } = await runWrite(run.agentId, run.id, async () => {
+        // Capture the view version before reading the question. A second replica can
+        // enter its own runWrite while this one is preparing the command.
+        const question = asked ?? (expected === "answer" ? run.questionAskedAt : undefined);
+        const mark = question === undefined && expected !== "answer" ? undefined : await store.runs.listMark(run.id);
+        // The run as it is now when the host was asked: it may have moved on (ended, its agent archived, waiting on an
+        // approval) while it answered, and the message goes to the run it finds, answered as what it became.
+        const now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
+        if (target && (!now.terminal || now.terminalKind !== "completed")) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
-        if (asked !== undefined && now.questionAskedAt !== asked) {
-          const why = now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
+        if (question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
+          const why = now.ambiguousQuestion ? "the question timestamp is ambiguous" : now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
           throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });
         }
-        const content = await cutHeld(run.id, given, handedSecretValues(secrets));
-        const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
+        const content = await cutHeld(run.id, given, cutFor);
+        if (hostText !== undefined && !furtherCut(content, hostText)) throw messageRefusal(UNCHECKED_TEXT)!;
+        const said = typeof words === "string" ? await cutHeld(run.id, words, cutFor) : undefined;
         return message(store, now, content, {
-          ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]! } } : {}),
+          ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
+          ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
+      }).catch(async (error: unknown) => {
+        if (!(error instanceof CommandRaced)) throw error;
+        const current = await needRun(run.id);
+        if (current.questionAskedAt && current.questionAskedAt === (asked ?? run.questionAskedAt)) {
+          throw new ApiError("unavailable", "The run changed while answering. Retry the same answer with its original key.");
+        }
+        throw new ApiError("precondition_failed", "The question is no longer pending.", { details: { reason: "question_not_pending", question_asked_at: current.questionAskedAt ?? null } });
       });
-      return acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
-    });
+      return acknowledgement ?? acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
+    }, turn === undefined ? undefined : "message");
     return send(res, answer.status, answer.body, answer.headers);
   }
 
@@ -213,6 +261,13 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (issues.length) throw invalid(issues);
     // A note is cut as a message is, in the turn that writes it (cutHeld): refused when the seal does not open here.
     const note = typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
+    // A note is words the run's model reads (a deny's: tool-gate.ts refusedText), so it is sent only to a run whose computer
+    // does not have open egress, which a server token's start alone opens and drives (refuseOpenRun). On such a run an
+    // answer with a note is refused, nothing written, so its owner knows and answers again without one; a launch that
+    // cannot be read just now to say is a retryable 503 (heldEgressOf), nothing written. An answer with no note reads none.
+    if (note !== undefined && (await heldEgressOf(store.runs, run.id, `Run ${run.id}'s launch could not be read just now, so whether its agent may read a note is unknown. Nothing was answered: send it again.`)) === RUN_EGRESS_OPEN) {
+      throw new ApiError("not_continuable", OPEN_RUN_NOTE, { details: { reason: "open_egress" } });
+    }
     await runWrite(run.agentId, run.id, async () => approve(store, run, decodeRouteParam(second!, "answerApproval"), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true));
     return empty(res);
   }

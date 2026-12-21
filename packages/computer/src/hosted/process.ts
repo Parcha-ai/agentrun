@@ -102,6 +102,25 @@ export async function until<T>(what: string, { end, pollMs, signal }: { end: num
 /** A signal that aborts with the caller's, or once ms pass. */
 export const bounded = (ms: number, signal?: AbortSignal): AbortSignal => (signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms));
 
+/** One deadline across a provider's entire lookup, including a wait on work shared with other callers. */
+export async function readAvailability<T>(
+	{ signal, deadline }: { signal?: AbortSignal; deadline: number },
+	read: (signal: AbortSignal, ms: number) => Promise<T>,
+): Promise<T> {
+	signal?.throwIfAborted();
+	const ms = Math.min(2 ** 31 - 1, Math.ceil(deadline - Date.now()));
+	if (!(ms > 0)) throw new DOMException("Capacity check timed out", "TimeoutError");
+	const stop = bounded(ms, signal);
+	// Abort the fetch and also end this wait if the underlying operation ignores cancellation.
+	const answer = await untilAborted(read(stop, ms).then(
+		(value) => ({ value }),
+		(error: unknown) => ({ error }),
+	), [stop]);
+	if (answer === undefined) throw stop.reason;
+	if ("error" in answer) throw answer.error;
+	return answer.value;
+}
+
 /**
  * A promise that rejects with an AbortError (the caller's signal aborted) or a TimeoutError (ms passed), and clear to
  * stop listening when the work finished first.
@@ -294,8 +313,11 @@ export async function runToExit(host: MachineHost, id: string, argv: readonly st
 		// Bounded, as the bridge's close is: a kill the vendor never answers (a remote call that stalls) must not hold
 		// up the caller, which may be a create on its way to deleting the whole machine.
 		const killing = Promise.resolve().then(() => proc.kill());
-		await race(host, killing, `${what}'s kill`, Math.min(ms, CALL_SLACK_MS));
-		return result.error.code === "timeout" ? fail("timeout", `${what} did not end within ${seconds(ms)}`) : result;
+		const killed = await race(host, killing, `${what}'s kill`, Math.min(ms, CALL_SLACK_MS));
+		const { code, message } = result.error;
+		const reason = code === "timeout" ? `${what} did not end within ${seconds(ms)}` : message;
+		if (proc.killConfirmed && (!killed.ok || !proc.killConfirmed())) return fail(code, `${reason}. The kill was not confirmed. The process may still be running.`);
+		return code === "timeout" ? fail(code, reason) : result;
 	}
 	return result;
 }

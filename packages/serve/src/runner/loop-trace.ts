@@ -23,12 +23,26 @@ export async function claimTrace(options: LoopTracing, startedAt: number): Promi
   return tracing?.open({ startedAt });
 }
 
+/** The model error each failed end's run stopped on, where the end's own words don't say it (pi's turn fails with no
+ *  words of its own: its model error is its journal's alone, which the run read finds there, store-view.ts endErrorOf).
+ *  Held beside the end for its trace alone, never on it: an end is journaled and a run's process posts it to its runner,
+ *  and neither carries this. Weak: it goes with the end. */
+const modelErrors = new WeakMap<LoopEnd, string>();
+
+/** `end` itself, its trace to read `words` as the model error its run stopped on (traceFailure); a failed end alone. */
+export function withModelError<End extends LoopEnd>(end: End, words: string | undefined): End {
+  if (end.state === "failed" && words !== undefined) modelErrors.set(end, words);
+  return end;
+}
+
 /** The code a claim's trace ends with for its end: none unless it failed, `moderated` (the run's served error code,
- *  run-failure.ts) where the provider's content filter stopped its answer, which is the user's content and not a fault of
- *  the run, else the failure's own code. An alert on failing runs tells the two apart by the span's error.type. */
+ *  run-failure.ts) where the provider's content filter stopped its answer, by the end's words or the model error held
+ *  for its trace (withModelError), which is the user's content and not a fault of the run, else the failure's own code.
+ *  An alert on failing runs tells the two apart by the span's error.type. */
 export function traceFailure(end: LoopEnd): string | undefined {
   if (end.state !== "failed") return undefined;
-  return contentFiltered(end.error.message) ? MODERATED : end.error.code;
+  const model = modelErrors.get(end);
+  return contentFiltered(end.error.message) || (model !== undefined && contentFiltered(model)) ? MODERATED : end.error.code;
 }
 
 /** The claim's end (`ending`), its trace (`trace()`, read once the claim settles) ended with it as the adapter loop's

@@ -9,9 +9,13 @@ export { anthropicPolicy, CLAUDE_WEB_SEARCH_TOOL, OWN_TOOL_PREFIX, thinks, withW
 export type { AnthropicPolicyOptions, AnthropicUsage } from "./host/policy.js";
 export type { ChildCommand, ConfineChild } from "./host/machine.js";
 export { ClaudeLoginNoStatus, ClaudeLoginTimedOut, claudeLoginStatus, claudeLogout, keychainService as claudeKeychainService, LOGIN_TOKEN_REFUSED as CLAUDE_LOGIN_TOKEN_REFUSED, loginByToken as claudeLoginByToken, sweepClaudeStatusFolders, loginCommand as claudeLoginCommand, loginEnv as claudeLoginEnv, parseLoginStatus as parseClaudeLoginStatus, startClaudeLogin } from "./login.js";
+export { testLoginOrigin } from "./env.js";
 export type { ClaudeAgentLogin, ClaudeLoginStatus, ClaudeLoginToken, ClaudeLogout } from "./login.js";
 export { LOGIN_REFRESH as CLAUDE_LOGIN_REFRESH } from "./login-refresh.js";
 export { listedTools, MCP_OUTPUT_TOKENS, RESULT_SIZE_KEY, toolServer, type ToolServerModules } from "./host/tool-server.js";
 export type { ServedTool } from "./host/tool-server.js";
 export { SIGN_IN_MS as CLAUDE_SIGN_IN_MS, signInEnv as claudeSignInEnv } from "./login.js";
 export type { ClaudeSignIn, ClaudeSignInEnd } from "./login.js";
+export { ClaudeAttachHub, CLIENT_ID as CLAUDE_ATTACH_CLIENT_ID, HISTORY_MAX as CLAUDE_ATTACH_HISTORY_MAX, NOT_OFFERED as CLAUDE_ATTACH_NOT_OFFERED, TEXT_ONLY as CLAUDE_ATTACH_TEXT_ONLY } from "./attach.js";
+export type { Attached as ClaudeAttached, AttachClient as ClaudeAttachClient, AttachDoor as ClaudeAttachDoor, Frame as ClaudeAttachFrame } from "./attach.js";
+export type { ClaudeAttachSession } from "./adapter.js";

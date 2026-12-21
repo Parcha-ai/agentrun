@@ -132,8 +132,9 @@ const allowedExtraFiles = {
   // the published image by it, which Agent37 registers as a template). And the media image's recipe (media/Dockerfile),
   // which an operator builds for a Docker box that renders video, and the documents image's (documents/Dockerfile and its
   // layer documents.sh, which build-daytona.py --documents runs on the box image too), for one that writes Office files.
-  computer: ['package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/box/agentrun-archil', 'package/box/Dockerfile', 'package/box/install.sh', 'package/box/build-daytona.py', 'package/box/build-modal.py', 'package/box/build-e2b.mjs', 'package/box/recipe.mjs', 'package/box/recipe.d.mts', 'package/box/README.md'],
-  agentrun: [...observerFiles, 'package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/serve-package.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/tools.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/team.mjs', 'package/lib/codex.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pane.mjs', 'package/lib/pi.mjs', 'package/lib/pi-tui.mjs', 'package/lib/slack.mjs', 'package/lib/claude.mjs', 'package/lib/pty-pane.mjs', 'package/lib/agy.mjs', 'package/lib/pty-cli.mjs', 'package/install.sh'],
+  // And the dev box image's recipe (box/dev), whose hash names the dev image an Archil sandbox with image "dev" starts from.
+  computer: ['package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/box/agentrun-archil', 'package/box/Dockerfile', 'package/box/install.sh', 'package/box/build-daytona.py', 'package/box/build-modal.py', 'package/box/build-e2b.mjs', 'package/box/recipe.mjs', 'package/box/recipe.d.mts', 'package/box/README.md', 'package/box/dev/Dockerfile', 'package/box/dev/install-dev.sh', 'package/box/dev/agentrun-dev-services', 'package/box/dev/licenses.json', 'package/box/op'],
+  agentrun: [...observerFiles, 'package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/serve-package.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/tools.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/team.mjs', 'package/lib/codex.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pin.mjs', 'package/lib/claude.mjs', 'package/lib/claude-shim.mjs', 'package/lib/pane.mjs', 'package/lib/pi-tui.mjs', 'package/lib/slack.mjs', 'package/lib/pty-pane.mjs', 'package/lib/panes.mjs', 'package/install.sh'],
 };
 /** `allowances` (each `[file, ...]`, the file a path in the package) for an archive whose JavaScript is bundled
  *  (scripts/pack-packages.mjs, `bundledFrom`): an allowance reviewed for a dist module applies to the bundled file that holds
@@ -203,6 +204,9 @@ const allowedEndpoints = {
     // agentrun doctor's fix for a loopback server seen from a remote session: an SSH tunnel, then this address on the
     // person's own computer, its port the server's.
     ['lib/doctor.mjs', 'http://localhost:${port}/'],
+    // agentrun claude's proxy for the Claude Code TUI: on the loopback interface, on the free port it chose, behind a
+    // password made at each start.
+    ['lib/claude-shim.mjs', 'http://127.0.0.1:${port}'],
     // The --vps installer reads the server it started where its port is published, the server loopback, and the compose
     // file it writes checks the health of that server inside its own container.
     ['install.sh',
@@ -796,7 +800,7 @@ void typedConsumer;
   await writeFile(join(consumer, 'jev-consumer.ts'), `import { createJevRunner, type JevJudge, type JevImage } from '@parcha/agentrun-jev';
 import type { WorkflowDeps } from '@parcha/agentrun-dsl';
 const image: JevImage = { bytes: new Uint8Array([0x89]), mime: 'image/png' };
-const judge: JevJudge = createJevRunner({ model: 'jev-1.14.0' });
+const judge: JevJudge = createJevRunner({ model: 'jev-1.16.0' });
 const asDep: NonNullable<WorkflowDeps['runJudge']> = judge;
 const call = (): ReturnType<JevJudge> => judge({ label: 'door', kind: 'judge', state: '<photo>', questions: { door: { type: 'box', instructions: 'the door in <photo>' } }, assets: { '<photo>': image } });
 void [asDep, call];

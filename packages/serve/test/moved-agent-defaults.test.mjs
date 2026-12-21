@@ -6,6 +6,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { serve, withEnv } from "./support.mjs";
+import { offlineBrowserbase } from "./fixtures/offline-browserbase.mjs";
+
+// Browserbase, which a server holding a test key for it asks, is answered here, off the network.
+const browserbase = offlineBrowserbase();
 
 const { BY_DEFAULT, defaultTools, runRevision } = await import("../dist/default-tools.js");
 const { sourcePolicy } = await import("../dist/source-sync/destination.js");
@@ -110,4 +114,8 @@ test("a run of a moved agent starts without the defaults its source lacked, and 
     assert.ok(!tools.some((tool) => BY_DEFAULT.includes(tool)), `${id}: ${JSON.stringify(tools)}`);
     for (const tool of ["web_search", "web_fetch"]) assert.equal(launch.tools_left_out?.find((one) => one.tool === tool)?.why, why(tool, reason), `${id}: ${JSON.stringify(launch.tools_left_out)}`);
   }
+});
+
+test("nothing above reached browserbase.com: its answers to a test key were given here", () => {
+  assert.deepEqual(browserbase.refused, []);
 });

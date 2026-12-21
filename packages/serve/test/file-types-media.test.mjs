@@ -17,7 +17,7 @@ test("the types it served before are unchanged, and an unknown one is still a do
   assert.equal(typeOf("a.png"), "image/png");
   assert.equal(typeOf("a.pdf"), "application/pdf");
   assert.equal(INLINE_TYPES.has("application/pdf"), false);
-  assert.equal(typeOf("a.flac"), undefined);
+  assert.equal(typeOf("a.aiff"), undefined);
   assert.equal(typeOf("a.svg"), undefined);
 });
 

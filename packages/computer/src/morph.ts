@@ -99,7 +99,7 @@ const BUILD_CALL_MS = 60_000;
 const POLL_MS = 1_000;
 /** How far /ttl's read-back end may sit from the call's now plus its seconds, Morph's rounding and the call's transit aside. */
 const TTL_SLACK_MS = 2_000;
-const RECIPE_FILES = ["install.sh", "agentrun-archil"] as const;
+const RECIPE_FILES = ["install.sh", "agentrun-archil", "op"] as const;
 
 /** An id held to the form above before it reaches a URL or the SSH username: not_found else. */
 function instanceId(id: string): string {

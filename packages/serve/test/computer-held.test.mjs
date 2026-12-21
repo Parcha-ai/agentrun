@@ -32,7 +32,7 @@ const { keptChord } = await import("../dist/timeline/computer.js");
 const { callRecordOf, MAX_KEPT_NAME, MAX_RECORDED_CALLS, MAX_TARGET_NAME, recordedClient, recordingCalls, shownName, unrecorded } = await import("../dist/computer-calls.js");
 const { entriesOf } = await import("../dist/computer-commands.js");
 const { CapSpent, journalHeld, startWithinCap } = await import("../dist/runner/held-run.js");
-const { runChannelCall } = await import("../dist/runner/computer-channel.js");
+const { channelCallOf, runChannelCall } = await import("../dist/runner/computer-channel.js");
 const { computerHold } = await import("../dist/workspace/computer-hold.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
@@ -805,6 +805,15 @@ test("hold and hold_minutes on a run's create: a boolean, a whole number of minu
   }
 });
 
+test("the device protocol includes wasm.run but the generic HTTP and runner channels refuse it", async () => {
+  assert.ok(PROTOCOL_METHODS.includes("wasm.run"));
+  const body = { method: "wasm.run", params: {} };
+  const error = await heldRoute("callRunComputer", "run-1", body, {}, FAST).catch(error => error);
+  assert.deepEqual([error.status, error.extra?.fields?.map(issue => [issue.field, issue.reason])], [422, [["method", "not_an_option"]]]);
+  assert.ok(channelCallOf({ body: { method: body.method, params: "{}" } }).refused);
+  assert.deepEqual(channelCallOf({ body: { method: "hello", params: "{}" } }), { method: "hello", params: {} });
+});
+
 test("the protocol's methods are the spec's, and a call row names one with its params as an object's JSON text and answers no park", async () => {
   const spec = JSON.parse(readFileSync(new URL("../../../spec/computer/protocol.json", import.meta.url), "utf8"));
   assert.deepEqual([...PROTOCOL_METHODS].sort(), spec.methods.map((method) => method.name ?? method).sort());
@@ -898,4 +907,36 @@ test("served: hold on a run's create, the run read's computer.held, and the thre
   assert.deepEqual([notHeld.status, notHeld.body.error.code], [404, "not_found"]);
   const call = await api("POST", `/runs/${plain.body.run_id}/computer/call`, { method: "hello" });
   assert.deepEqual([call.status, call.body.error.code], [409, "computer_not_live"], "a run that holds nothing takes calls too, once it is up");
+});
+
+test("a capped exec survives a missed process listing and repeated idle periods, but release, the cap and a cut still win", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  for (const end of ["release", "cap", "cut"]) {
+    const written = [];
+    let probes = 0;
+    const held = journalHeld({ minutes: 1, cap: { at: Date.now() + 180_000, seconds: 180 } }, async (rows) => void written.push(...rows), Date.now, async (ids) => {
+      assert.deepEqual(ids, ["training"]);
+      if (++probes === 1) throw new Error("listing temporarily unavailable");
+      return ids;
+    });
+    await held.up([]);
+    held.ownerStarted("training");
+    const cut = Promise.withResolvers();
+    const wait = held.untilStarted(cut.promise);
+    const advance = async (ms) => {
+      t.mock.timers.tick(ms);
+      await new Promise((done) => setImmediate(done));
+    };
+    await advance(60_000);
+    assert.equal(held.state(), "waiting");
+    await advance(60_000);
+    assert.equal(held.state(), "waiting");
+    assert.ok(probes >= 2);
+    if (end === "cap") await advance(60_000);
+    else if (end === "release") await held.decide({ id: 7, kind: "computer_release", body: {} }).write();
+    else cut.resolve();
+    assert.equal(await wait, end === "cut" ? "cut" : "moved");
+    if (end !== "cut") assert.equal(held.state(), "released");
+    if (end === "cap") assert.equal(held.lapse(), "cap");
+  }
 });

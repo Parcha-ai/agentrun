@@ -58,6 +58,8 @@ test("two generations of one turn each read their own booking; a side request's 
   assert.deepEqual(bookingOfAnswer([request(9, { side: true }), turn(9, 0.125)], given), { turns: [9], usd: undefined });
   // None booked since: nothing.
   assert.deepEqual(bookingOfAnswer([turn(1, 0.25), turn(2, 0.5)], given), { turns: [], usd: undefined });
+  // A turn written twice (a refused write that landed, written again by the runner): read once, its figure once.
+  assert.deepEqual(bookingOfAnswer([request(10), turn(10, 0.5), turn(10, 0.5)], given), { turns: [10], usd: 0.5 });
   assert.deepEqual(turnsOf([request(1), turn(1, 0.25), turn(2, 0.5)]), [1, 2]);
 });
 

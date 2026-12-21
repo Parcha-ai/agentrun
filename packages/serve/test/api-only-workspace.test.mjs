@@ -18,7 +18,7 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { atTestEnd, client, dropSchema, freshSchema, onPostgres, PG_URL, postgresOnly, raw, sqliteOnly } from "./store-target.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { schemaProblems } from "./schema-support.mjs";
-import { answerFlow, scratch, serve, withEnv } from "./support.mjs";
+import { answerFlow, call, scratch, serve, withEnv } from "./support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
@@ -36,7 +36,7 @@ const { deleteTemplate, importTemplate, templateNames } = await import("../dist/
 const { TemplateRegistry } = await import("../dist/templates.js");
 const { inWorkspace, outsideWorkspace, workspaceNow } = await import("../dist/workspace-scope.js");
 const { Triggers } = await import("../dist/triggers.js");
-const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { saveArchilSettings, storeAgentDisk, workspaceDiskKey } = await import("../dist/archil-settings.js");
 const { agentHomeFolder, runKey } = await import("../dist/workspace/index.js");
 const { scopedPairedWords } = await import("../dist/workspace/attached-computers.js");
 const { makeRevision } = await import("../dist/agents-store.js");
@@ -143,6 +143,7 @@ const TABLE = {
   listRunRollouts: { method: "GET", path: "/v2/runs/{run}/rollouts", row: "run" },
   // Only pane runs, which this file seeds none of: its workspace scope is tested with pane runs in each.
   listRollouts: { apart: "rollouts.test.mjs" },
+  getLiveRunUsage: { method: "GET", path: "/v2/runs/{run}/usage/live", row: "run" },
   getRunUsage: { method: "GET", path: "/v2/runs/{run}/usage", row: "run" },
   pauseRun: { method: "POST", path: "/v2/runs/{run}/pause", row: "run", body: {} },
   resumeRun: { method: "POST", path: "/v2/runs/{run}/resume", row: "run", body: {} },
@@ -152,6 +153,7 @@ const TABLE = {
   startRun: { method: "POST", path: "/v2/runs/{run}/start", row: "run", body: {} },
   getAgent: { method: "GET", path: "/v2/agents/{agent}", row: "agent" },
   listRevisions: { method: "GET", path: "/v2/agents/{agent}/revisions", row: "agent" },
+  listAgentPanes: { method: "GET", path: "/v2/agents/{agent}/panes", row: "agent" },
   listRuns: { method: "GET", path: "/v2/agents/{agent}/runs", row: "agent" },
   createInlineRun: { made: true },
   createRun: { method: "POST", path: "/v2/agents/{agent}/runs", row: "agent", body: { input: { content: "Hello." } } },
@@ -216,17 +218,23 @@ const TABLE = {
   listMarketplaceTemplates: { method: "GET", path: "/v2/marketplace/templates", served: true },
   // The computers this server offers, never the operator's paired ones (computers.test.mjs); the runs a workspace's
   // computers are up for, its own alone (computers-running.test.mjs).
+  createEmbeddedPairing: { apart: "embedded-pairing.test.mjs" },
+  deleteEmbeddedDevice: { apart: "embedded-pairing.test.mjs" },
+  getEmbeddedDevice: { apart: "embedded-grant.test.mjs" },
+  listEmbeddedReservations: { apart: "embedded-pairing.test.mjs" },
   listComputers: { method: "GET", path: "/v2/computers", served: true },
   listRunningComputers: { method: "GET", path: "/v2/computers/running", served: true },
   // The workspace's own disk: here, in Mode 1, its read answers off to any workspace; one disk per workspace, and its
   // make and layout, are tested in workspace-disk.test.mjs.
   getWorkspaceDisk: { method: "GET", path: "/v2/workspace/disk", served: true },
   ensureWorkspaceDisk: { apart: "workspace-disk.test.mjs" },
+  importWorkspaceDiskFolder: { apart: "workspace-disk-import.test.mjs" },
   ...Object.fromEntries(["listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile"].map((name) => [name, { apart: "workspace-disk-files.test.mjs" }])),
   // The held computers: a workspace's own alone, another's read as one no computer has (api-only-held.test.mjs).
   ...Object.fromEntries(
     ["listComputerProviders", "startHeldComputer", "listHeldComputers", "getHeldComputer", "releaseHeldComputer", "callHeldComputer", "execHeldComputer", "getHeldComputerExec", "pushHeldComputer", "openHeldComputerPort", "listComputerVolumes", "deleteComputerVolume"].map((name) => [name, { apart: "api-only-held.test.mjs" }]),
   ),
+  createMediaRun: { apart: "media-inline.test.mjs" },
   // A backend's scripts: a workspace's own alone, another's id read as one no script has (remote-script.test.mjs).
   ...Object.fromEntries(["startScript", "answerScript", "stopScript"].map((name) => [name, { apart: "remote-script.test.mjs" }])),
   // Composio's catalog, no workspace's row: api-only-composio-listing.test.mjs.
@@ -254,6 +262,20 @@ test("every operation of WORKSPACE_ROUTES is a route of the server, and the tabl
   for (const [method, path] of [["GET", "/v2/agents/a1/home"], ["PUT", "/v2/agents/a1/home"], ["POST", "/v2/runs/r1/kill"], ["POST", "/v2/quotes"]]) assert.equal(servedScoped(ROUTES, method, path), "not_scoped", `${method} ${path}`);
   assert.equal(servedScoped(ROUTES, "GET", "/v2/nothing-here"), "none");
   assert.equal(servedScoped(ROUTES, "GET", "/"), "none");
+});
+
+test("delegated live usage is refused before looking up a run in any workspace", async t => {
+  const server = await scopedServer(t);
+  const { run } = await seedW1(server);
+  const headers = { "agentrun-caller": "reader", "x-request-id": "live-delegated" };
+  const get = (read, id) => read(server, "GET", `/v2/runs/${id}/usage/live`, { headers });
+  const missing = await get(inW2, missingLike(run));
+  assert.equal(missing.status, 403, missing.text);
+  for (const read of [inW1, inW2]) {
+    const actual = await get(read, run);
+    assert.equal(actual.status, 403, actual.text);
+    assert.equal(actual.text, missing.text);
+  }
 });
 
 test("a scoped request reads another workspace's row as a missing one, the same 404 to the byte, its lists hold its own rows alone, and its writes are its own", { timeout: 120_000 }, async (t) => {
@@ -472,6 +494,79 @@ test("a scoped request reads the marketplace's list with the package here only w
   assert.deepEqual(await hereIn(inW1), [["deployed", "deployed"], ["notes", template], ["elsewhere", null]]);
   assert.deepEqual(await hereIn(inW2), [["deployed", "deployed"], ["notes", null], ["elsewhere", null]], "W1's import is not here for W2");
   assert.equal((await unscoped(server, "GET", "/v2/marketplace/templates")).status, 404, "unscoped, an API-only server serves it no more than before");
+});
+
+for (const placed of [true, false]) test(`an unscoped pane naming its agent's workspace disk uses the claim's account with ${placed ? "placement" : "regional keys alone"}`, async t => {
+  const homeKey = "fake-default-key", eastKey = "fake-workspace-key", region = "aws-us-east-1";
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: homeKey,
+    ...(placed ? { AGENTRUN_ARCHIL_PLACEMENT: `workspace=${region}` } : {}), ARCHIL_API_KEY_AWS_US_EAST_1: eastKey }, ["AGENTRUN_ARCHIL_PLACEMENT"]);
+  const saved = "dsk-0000000000000def", other = "dsk-0000000000000abc";
+  const home = archilControlFetch({ region: "gcp-us-central1", strict: true, disks: [{ id: other }] });
+  const east = archilControlFetch({ region, strict: true, disks: placed ? [] : [{ id: saved }] });
+  const fetch = (url, init) => (new URL(url).host.includes("us-east-1") ? east : home).fetch(url, init);
+  const server = await scopedServer(t, { archilControl: { fetch, makeDisk: () => new FakeArchilDisk() } });
+  if (!placed) await server.store.settings.put(workspaceDiskKey(W1), { diskId: saved, region, scope: { kind: "workspace", id: W1 } });
+  const setup = await inW1(server, "POST", "/v2/workspace/disk");
+  assert.equal(setup.status, 200, setup.text);
+  const disk_id = setup.body.workspace_disk.disk_id;
+  const made = await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "Notes",
+    instructions: "Answer.", skills: [], tools: [], computer: { kind: "sandbox", provider: "archil" } } } });
+  assert.equal(made.status, 201, made.text);
+  const path = `/v2/agents/${made.body.agent_id}/runs`;
+  const body = { input: { content: "Hi" }, pane: "codex", archil_disk: { disk_id } };
+  assert.equal((await inW2(server, "POST", path, { body })).status, 404, "a different workspace still cannot run this agent");
+  const start = await unscoped(server, "POST", path, { body });
+  assert.equal(start.status, 202, start.text);
+  const runId = start.body.run_id;
+  assert.equal(await server.store.runs.workspace(runId), W1);
+  assert.deepEqual((await server.store.runs.launch(runId)).body.archil_disk, { disk_id, kind: "workspace", region });
+  assert.deepEqual(home.requests, []);
+  assert.equal(east.requests.at(-1).authorization, `Bearer ${eastKey}`);
+  // The fallback applies only to the pane's own disk. A bound external disk is still
+  // indistinguishable from a missing one to an unscoped request, even on this agent.
+  await server.store.settings.put(`archil.launch.${other}`, { workspace: W1 });
+  const refused = await unscoped(server, "POST", path, { body: { ...body, archil_disk: { disk_id: other } } });
+  assert.equal(refused.status, 422, refused.text);
+  assert.equal(refused.body.error.fields[0].field, "archil_disk.disk_id");
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${other}`), { workspace: W1 });
+});
+
+test("a scoped API-only request uses its workspace disk's saved account and another workspace gets no disk", async (t) => {
+  const defaultKey = "fake-default-key", workspaceKey = "fake-workspace-key";
+  withEnv(t, { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: defaultKey,
+    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: workspaceKey });
+  const control = archilControlFetch({ region: "aws-us-east-1", strict: true });
+  const disk = new FakeArchilDisk();
+  const archilControl = { fetch: control.fetch, makeDisk(options) {
+    assert.equal(options.region, "aws-us-east-1");
+    assert.equal(options.key(), workspaceKey);
+    return disk;
+  } };
+  const initial = await scopedServer(t, { archilControl });
+  const path = "/v2/workspace/disk";
+  const made = await inW1(initial, "POST", path);
+  assert.equal(made.status, 200, made.text);
+  assert.equal(made.body.workspace_disk.region, "aws-us-east-1");
+  await initial.stop();
+  process.env.AGENTRUN_ARCHIL_PLACEMENT = "workspace=gcp-us-central1";
+  const server = await scopedServer(t, { data: initial.data, archilControl });
+  const doc = (await inW1(server, "GET", "/v2/openapi.json")).body;
+  for (const method of ["GET", "POST"]) {
+    const reply = await inW1(server, method, path);
+    assert.equal(reply.status, 200, reply.text);
+    assert.deepEqual(reply.body.workspace_disk, made.body.workspace_disk, method);
+    if (method === "POST") assert.equal(reply.body.made, false);
+    const schema = doc.paths["/workspace/disk"][method.toLowerCase()].responses["200"].content["application/json"].schema;
+    assert.deepEqual(schemaProblems(doc, schema, reply.body), [], method);
+    const { region, ...legacy } = reply.body.workspace_disk;
+    assert.equal(region, "aws-us-east-1", method);
+    assert.deepEqual(schemaProblems(doc, schema, { ...reply.body, workspace_disk: legacy }), [], "region is optional");
+    assert.ok(!reply.text.includes(defaultKey) && !reply.text.includes(workspaceKey));
+  }
+  assert.equal((await inW2(server, "GET", path)).body.workspace_disk, null);
+  assert.equal((await inW1(server, "GET", path + "/files/desk/AGENTS.md")).status, 200);
+  assert.equal((await inW2(server, "GET", path + "/files/desk/AGENTS.md")).status, 404);
+  assert.deepEqual([...new Set(control.requests.map(r => r.authorization))], [`Bearer ${workspaceKey}`]);
 });
 
 test("a workspace reads and removes its own agent's Archil disk: on a server keeping run folders on its own disk, none", { timeout: 120_000 }, async (t) => {
@@ -876,6 +971,41 @@ test("workspace-backfill sets agents with no workspace, refuses one in another, 
   assert.equal(await workspaceBackfillMain([], data, "usage", io), 2);
 });
 
+test("workspace-backfill never writes an agent this server owns (source computers): one in no workspace is skipped and stays there, one a workspace holds is named; the others are set and no flag adopts one", async (t) => {
+  const dir = await scratch(t);
+  const data = join(dir, "data");
+  mkdirSync(data, { recursive: true });
+  const file = join(data, "store.sqlite");
+  const store = await openSqliteStore({ file });
+  for (const id of ["a-free", "a-held-computer", "a-crm", "a-placed-computer"]) await store.agents.create({ id, name: id, ...(id === "a-placed-computer" ? { workspace: W2 } : {}) }, { id: `rev-${id}`, kind: "agentic", body: { instructions: "Answer." } });
+  await store.close();
+  // The references the server's own starts and another system's mirror carry ("<source>:<kind>:<id>").
+  const raw = new DatabaseSync(file);
+  raw.prepare("UPDATE agents SET external_ref = ? WHERE id = ?").run("computers:held:browser-local-1", "a-held-computer");
+  raw.prepare("UPDATE agents SET external_ref = ? WHERE id = ?").run("crm:agent:a-crm", "a-crm");
+  raw.prepare("UPDATE agents SET external_ref = ? WHERE id = ?").run("computers:held:phone-local-1", "a-placed-computer");
+  raw.close();
+  const map = join(dir, "map.json");
+  writeFileSync(map, JSON.stringify({ "a-free": W1, "a-held-computer": W1, "a-crm": W1, "a-placed-computer": W2 }));
+  const lines = [];
+  const io = { out: (line) => lines.push(line), err: (line) => lines.push(`err ${line}`) };
+  const skipped = "a-held-computer\tskipped: a server-owned agent, shared by every workspace, stays in no workspace";
+  const placed = `a-placed-computer\trefused: a server-owned agent in ${W2}: the server's own starts answer 404 until its workspace is cleared; nothing was written`;
+  assert.equal(await workspaceBackfillMain([map, "--data", data], data, "usage", io), 1);
+  assert.deepEqual(lines, [`a-free\twould be set to ${W1}`, skipped, `a-crm\twould be set to ${W1}`, placed, "nothing was written: run again with --apply to set them"]);
+  lines.length = 0;
+  assert.equal(await workspaceBackfillMain([map, "--data", data, "--apply"], data, "usage", io), 1, "a skipped agent is reported as refused ones are");
+  assert.deepEqual(lines, [`a-free\tset to ${W1}`, skipped, `a-crm\tset to ${W1}`, placed]);
+  lines.length = 0;
+  assert.equal(await workspaceBackfillMain([map, "--data", data, "--apply", "--server-agents"], data, "usage", io), 2, "no flag adopts it");
+  assert.match(lines[0], /^err .*server-agents/);
+  const check = await openSqliteStore({ file, role: "runner" });
+  t.after(() => check.close());
+  assert.deepEqual([await check.agents.workspace("a-free"), await check.agents.workspace("a-held-computer"), await check.agents.workspace("a-crm"), await check.agents.workspace("a-placed-computer")], [W1, null, W1, W2]);
+  assert.deepEqual((await backfillWorkspaces(check, { "a-held-computer": W2, "a-placed-computer": W2 }, true)).map((one) => [one.outcome, one.held]), [["server", null], ["server", W2]]);
+  assert.equal(await check.agents.workspace("a-held-computer"), null, "still in none");
+});
+
 /** On Postgres, the server a test starts opens a schema of its own (AGENTRUN_STORE_URL and AGENTRUN_STORE_SCHEMA, as the
  *  server reads them with no launcher), dropped at the test's end; on SQLite, nothing: the server's data directory. */
 async function serverStoreOnTarget() {
@@ -1080,22 +1210,26 @@ test("capabilities say whether this server keeps workspaces apart: features.work
   const check = (body) => assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Capabilities" }, body), [], JSON.stringify(body.features.workspaces));
   for (const answer of [await unscoped(scoped, "GET", "/v2/capabilities"), await inW1(scoped, "GET", "/v2/capabilities")]) {
     assert.equal(answer.status, 200, answer.text);
-    assert.deepEqual(answer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: true, routes });
+    assert.deepEqual(answer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: true, accounts: true, routes });
     check(answer.body);
   }
-  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: "yes", required_for_tokens: true, echoed: true, routes }), [], "the positive control: a wrong value is seen");
-  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, echoed: true, routes }), [], "required_for_tokens is required");
-  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, routes }), [], "echoed is required");
-  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: "yes", routes }), [], "echoed is a boolean");
+  // Each fixture below is whole but for the one mistake it names, so it tests that alone.
+  assert.deepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: true, accounts: true, routes }), [], "the whole value passes");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: "yes", required_for_tokens: true, echoed: true, accounts: true, routes }), [], "the positive control: a wrong value is seen");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, echoed: true, accounts: true, routes }), [], "required_for_tokens is required");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, accounts: true, routes }), [], "echoed is required");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: "yes", accounts: true, routes }), [], "echoed is a boolean");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: true, routes }), [], "accounts is required");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: true, accounts: "yes", routes }), [], "accounts is a boolean");
   // API-only with no token that must send it: a request without the header is served unscoped.
   const open = await scopedServer(t, { workspaceTokens: [] });
   const openAnswer = await unscoped(open, "GET", "/v2/capabilities");
-  assert.deepEqual(openAnswer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: false, echoed: true, routes });
+  assert.deepEqual(openAnswer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: false, echoed: true, accounts: true, routes });
   check(openAnswer.body);
   const whole = await serve(t, { runner: false });
   const answer = await whole.api("GET", "/capabilities");
   assert.equal(answer.status, 200);
-  assert.deepEqual(answer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: false, required_for_tokens: false, echoed: false, routes }, "a server that is not API-only refuses the header, and so echoes none");
+  assert.deepEqual(answer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: false, required_for_tokens: false, echoed: false, accounts: false, routes }, "a server that is not API-only refuses the header, and so echoes none, and takes no account");
   check(answer.body);
 });
 
@@ -1369,6 +1503,20 @@ const inline = (id, version = "1") => ({
   external: { source: "crm", kind: "agent", id, version },
   definition: { name: "Reader", instructions: "Answer.", skills: [], tools: [] },
   input: { content: "Hello." },
+});
+
+test("only a server-built start can use the media source", async (t) => {
+  const server = await scopedServer(t);
+  const body = inline("reserved-media");
+  body.external.source = "media";
+  body.external.kind = "program";
+  const refused = await inW1(server, "POST", "/v2/runs", { body });
+  assert.equal(refused.status, 403, refused.text);
+  assert.equal(refused.body.error.details.reason, "reserved");
+  const direct = await unscoped(server, "POST", "/v2/runs", { body });
+  assert.equal(direct.status, 403, direct.text);
+  assert.deepEqual(await server.store.agents.list(), []);
+  assert.deepEqual(await server.store.runs.list({}), []);
 });
 
 test("the computers source is reserved for unscoped inline requests", async (t) => {
@@ -1689,6 +1837,10 @@ test("an agent in a workspace never names a paired computer: a scoped create or 
   await pairPhone(server, "cmp-pixel");
   const definition = (name, computer) => ({ definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [], ...(computer ? { computer } : {}) } });
   const phone = { kind: "phone", provider: "cmp-pixel" };
+  const board = { kind: "embedded", provider: "cmp-abcdefghijklmnop" };
+  const embedded = await inW1(server, "POST", "/v2/agents", { body: definition("W1 board", board) });
+  assert.equal(embedded.status, 422, embedded.text);
+  assert.ok(embedded.body.error.fields[0].message.startsWith(scopedPairedWords(board.provider)), embedded.text);
   const refused = await inW1(server, "POST", "/v2/agents", { body: definition("W1 phone", phone) });
   assert.equal(refused.status, 422, refused.text);
   assert.deepEqual(refused.body.error.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "definition.computer", reason: "not_an_option" }]);
@@ -1787,4 +1939,67 @@ test("a workspace's refusal of a paired computer points at what the workspace is
   assert.doesNotMatch(message, /pick one GET \/v2\/computers lists/, "never a list that holds the paired computer itself");
   assert.match(message, /GET \/v2\/capabilities offers it \(features\.computers\.kinds\)/, "the kinds a workspace's capabilities count, which leave the paired computer out");
   assert.match(message, /never one whose id begins with cmp-/, "and a paired computer is not a provider to name");
+});
+
+/** A request in `workspace` naming `account` in AgentRun-Account (none when undefined). */
+const inAccount = (server, workspace, account, method, path, options = {}) =>
+  send(server, method, path, { workspace, ...options, headers: { ...(account === undefined ? {} : { "agentrun-account": account }), ...options.headers } });
+
+test("AgentRun-Account is taken on an API-only server alone, beside AgentRun-Workspace alone, of a workspace name's form alone, from a server token alone: anything else is refused 400 before it is served", { timeout: 120_000 }, async (t) => {
+  const scoped = await scopedServer(t);
+  const refusedWith = async (answer, message) => {
+    assert.equal(answer.status, 400, answer.text);
+    assert.equal(answer.body.error.code, "bad_request");
+    assert.equal(answer.body.error.message, message);
+    assert.equal(answer.headers.get("agentrun-account"), null);
+  };
+  await refusedWith(await send(scoped, "GET", "/v2/agents", { token: OPERATOR, headers: { "agentrun-account": "acct-1" } }), "The AgentRun-Account header is taken only beside the AgentRun-Workspace header: send the workspace too, or neither.");
+  await refusedWith(await inAccount(scoped, W1, "two words", "GET", "/v2/agents"), "The AgentRun-Account header is 1 to 128 letters, digits, ':', '.', '_' or '-', sent once.");
+  await refusedWith(await inAccount(scoped, W1, "a|b", "GET", "/v2/agents"), "The AgentRun-Account header is 1 to 128 letters, digits, ':', '.', '_' or '-', sent once.");
+  await refusedWith(await inAccount(scoped, W1, "x".repeat(129), "GET", "/v2/agents"), "The AgentRun-Account header is 1 to 128 letters, digits, ':', '.', '_' or '-', sent once.");
+  // A bearer that is no server token (a key of another kind, or none): refused for the account, before the workspace.
+  for (const token of [`ar_key_${randomBytes(16).toString("hex")}`, null]) {
+    await refusedWith(await inAccount(scoped, W1, "acct-1", "GET", "/v2/agents", { token }), "The AgentRun-Account header is taken only on a request a server token (AGENTRUN_TOKENS) opens.");
+  }
+  const whole = await serve(t, { runner: false });
+  for (const headers of [{ "agentrun-account": "acct-1" }, { "agentrun-account": "acct-1", "agentrun-workspace": W1 }]) {
+    const answer = await call(whole.port, { path: "/v2/agents", headers: { authorization: `Bearer ${whole.token}`, ...headers } });
+    assert.equal(answer.status, 400, answer.text);
+    assert.equal(answer.json.error.message, "The AgentRun-Account header is taken only by an API-only server (AGENTRUN_API_ONLY=1): send the request without it.");
+  }
+  // Taken: served as the workspace's request, no answer naming the account.
+  const listed = await inAccount(scoped, W1, "acct-1", "GET", "/v2/agents");
+  assert.equal(listed.status, 200, listed.text);
+  assert.equal(listed.headers.get("agentrun-workspace"), W1);
+  assert.equal(listed.headers.get("agentrun-account"), null);
+});
+
+test("an account named for another workspace's account, or for its name, changes no read, list, write or cancel: the other workspace's rows read as missing, and no answer or refusal carries the account back", { timeout: 180_000 }, async (t) => {
+  const server = await scopedServer(t);
+  const w1 = await seedW1(server);
+  const crafted = [W1, "acct-shared"];
+  for (const account of crafted) {
+    const asW2 = (method, path, options) => inAccount(server, W2, account, method, path, options);
+    const answers = [
+      await asW2("GET", `/v2/agents/${w1.agent}`),
+      await asW2("GET", `/v2/runs/${w1.run}`),
+      await asW2("POST", `/v2/runs/${w1.run}/cancel`, { body: {} }),
+      await asW2("DELETE", `/v2/agents/${w1.agent}`),
+      await asW2("POST", `/v2/agents/${w1.agent}/runs`, { body: { input: { content: "Hello." } } }),
+    ];
+    for (const answer of answers) assert.equal(answer.status, 404, `${account}: ${answer.text}`);
+    const agents = await asW2("GET", "/v2/agents");
+    const runs = await asW2("GET", "/v2/runs");
+    assert.equal(agents.status, 200, agents.text);
+    assert.equal(runs.status, 200, runs.text);
+    assert.ok(!agents.text.includes(w1.agent) && !runs.text.includes(w1.run), "W1's rows listed for W2");
+    for (const answer of [...answers, agents, runs]) {
+      assert.equal(answer.headers.get("agentrun-account"), null);
+      assert.equal(answer.headers.get("agentrun-workspace"), W2);
+      if (account !== W1) assert.ok(!answer.text.includes(account), `the account carried back: ${answer.text}`);
+    }
+  }
+  // W1, sending the account W2 sent, still has its own rows: the account is no scope.
+  const mine = await inAccount(server, W1, "acct-shared", "GET", `/v2/agents/${w1.agent}`);
+  assert.equal(mine.status, 200, mine.text);
 });

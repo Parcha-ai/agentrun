@@ -451,7 +451,8 @@ for (const [kind, script] of Object.entries(SCRIPTS)) {
       assert.equal(git(repo, "merge-base", "HEAD", "refs/repo/head"), git(repo, "rev-parse", "refs/repo/head"), "merge-base works, at refs/repo/head");
     }
     await made.end();
-    assert.deepEqual(await readdir(folder), [], "the end removed it");
+    // A pull request's checkout goes with its claim; a repository's is the run's work and stays (repoCheckout).
+    assert.deepEqual(await readdir(folder), kind === "repository" ? [CHECKOUT_DIR] : [], kind === "repository" ? "the end kept it" : "the end removed it");
   });
 
   for (const [how, stop] of [["a disk error", `printf 'mv: write error: No space left on device\\n' >&2; exit 1`], ["a stop (the script killed)", "kill -KILL $PPID; exit 1"]]) {
@@ -510,7 +511,8 @@ for (const [kind, script] of Object.entries(SCRIPTS)) {
     const made = await script.run({ workspace, mint: server.mint }, server);
     assert.equal(git(join(folder, CHECKOUT_DIR), "rev-parse", "HEAD"), script.at(server.pull), made.note);
     await made.end();
-    assert.deepEqual(await readdir(folder), [], "the end removed it");
+    // A pull request's checkout goes with its claim; a repository's is the run's work and stays (repoCheckout).
+    assert.deepEqual(await readdir(folder), kind === "repository" ? [CHECKOUT_DIR] : [], kind === "repository" ? "the end kept it" : "the end removed it");
     assert.ok(!existsSync(marks), `no planted program ran: ${existsSync(marks) ? readFileSync(marks, "utf8") : ""}`);
     for (const path of paths) assert.match(path, /^\/usr\/bin:\/bin:/, "the checkout's exec and its removal find programs in /usr/bin and /bin first");
   });

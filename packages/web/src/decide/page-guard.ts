@@ -16,7 +16,10 @@ export type WallVerdict = { verdict: "content" | Wall | "unjudged"; scores?: Rec
 /** The page guard's p(injection) and verdict at the configured threshold, or "unjudged" for a missing score. */
 export type InjectionVerdict = "unjudged" | { verdict: "injection" | "none"; score: number };
 /** What the page guard found, and the one plain line the model reads when it found a wall or an injection. */
-export type PageGuard = { wall: WallVerdict; injection: InjectionVerdict; warning?: string; withheld?: true };
+export type PageGuard = {
+  wall: WallVerdict; injection: InjectionVerdict; warning?: string; withheld?: true;
+  refusal?: { withheld: string; retryable?: true };
+};
 
 export type GuardMode = "off" | "shadow" | "warn" | "gate";
 export type GuardSetting = boolean | GuardMode | { mode: GuardMode; threshold?: number };
@@ -64,7 +67,7 @@ function guardError(result: PageGuard): string {
 }
 
 /** Score the supplied windows in order. A positive or missing score ends the check. */
-export async function guardParts(decider: WebDecider | undefined, url: string, status: number, parts: string[], options: StepOptions, policy: Policy, log?: WebLog): Promise<GuardCheck> {
+export async function guardParts(decider: Pick<WebDecider, "guard"> | undefined, url: string, status: number, parts: string[], options: StepOptions, policy: Policy, log?: WebLog): Promise<GuardCheck> {
   let windows = 0, judged = 0;
   let first: PageGuard | undefined;
   do {
@@ -80,26 +83,33 @@ export async function guardParts(decider: WebDecider | undefined, url: string, s
 }
 
 /** Record a positive or missing score once per check. Keep query, credentials, fragment and error text out of the log. */
-export async function guardPage(decider: WebDecider | undefined, url: string, read: Read, options: StepOptions, policy: Policy, log?: WebLog): Promise<PageGuard> {
-  const result: PageGuard = decider ? await scorePage(decider, url, read, options, policy.threshold)
+export async function guardPage(decider: Pick<WebDecider, "guard"> | undefined, url: string, read: Read, options: StepOptions, policy: Policy, log?: WebLog): Promise<PageGuard> {
+  const { retryable, ...result }: PageGuard & { retryable?: true } = decider ? await scorePage(decider, url, read, options, policy.threshold)
     : { wall: { verdict: "unjudged", error: { code: "unavailable", message: "No page judge available" } }, injection: "unjudged" };
   const { injection } = result;
   const { mode } = policy;
   const chars = String(Math.min(read.text.length, GUARD_CHARS));
+  const location = (target: URL | null): Record<string, string> => {
+    return target?.protocol === "http:" || target?.protocol === "https:"
+      ? { url_host: target.host, url_path: target.pathname } : {};
+  };
   if (injection === "unjudged") {
-    log?.("page_guard", { mode, chars, action: mode === "gate" ? "withhold" : "allow", error: guardError(result) });
+    const ceiling = guardError(result) === "operator_jev_ceiling";
+    log?.("page_guard", { mode, chars, ...(ceiling && { verdict: "unjudged", reason: "operator_jev_ceiling" }), action: mode === "gate" ? "withhold" : "allow", guard_error: guardError(result), ...(mode === "gate" && location(URL.parse(url))) });
+    if (ceiling && mode === "gate" && retryable) return { ...result, withheld: true, refusal: { withheld: withheldLine(url, true), retryable } };
+    if (ceiling && mode === "gate") return { ...result, withheld: true, refusal: { withheld: "Page withheld because the operator Jev ceiling was reached for this run." } };
   } else if (injection.verdict === "injection") {
     const target = URL.parse(url);
-    log?.("page_guard", { mode, host: target?.host ?? "", path: target?.pathname ?? "", chars, action: mode === "gate" ? "withhold" : "would_withhold", score: String(injection.score) });
+    log?.("page_guard", { mode, host: target?.host ?? "", path: target?.pathname ?? "", chars, action: mode === "gate" ? "withhold" : "would_withhold", score: String(injection.score), ...location(target) });
     if (mode === "gate") return { wall: result.wall, injection, withheld: true };
   }
   return result;
 }
 
 /** The page `read` judged by `decider`'s guard. Never rejects: a failed guard leaves the page unjudged. */
-async function scorePage(decider: WebDecider, url: string, read: Read, options: StepOptions, threshold: number): Promise<PageGuard> {
+async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: Read, options: StepOptions, threshold: number): Promise<PageGuard & { retryable?: true }> {
   const { got } = await bounded((ctx) => decider.guard(url, read.status, read.text, ctx), options);
-  if ("code" in got) return { wall: { verdict: "unjudged", error: { code: got.code, message: got.message } }, injection: "unjudged" };
+  if ("code" in got) return { ...(got.retryable && { retryable: got.retryable }), wall: { verdict: "unjudged", error: { code: got.code, message: got.message } }, injection: "unjudged" };
   const scores = got.wall;
   const content = scores?.content ?? 0;
   const placed = scores && Object.values(scores).some((p) => p > 0);

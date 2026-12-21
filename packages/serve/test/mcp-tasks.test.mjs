@@ -112,12 +112,25 @@ test("runs_start answers a task only to a caller that declares the extension; ta
   assert.equal(done.lastUpdatedAt, read.structuredContent.updated_at);
 });
 
-test("a run's question: input_required with a form for its answer to a caller that can show one, answered with tasks/update; a caller that can't show a form sees it working, with the question in its statusMessage", async (t) => {
-  const server = await serve(t);
+async function parkedQuestion(t, options = {}) {
+  const parked = Promise.withResolvers();
+  const server = await serve(t, {
+    ...options,
+    onEvent(event) {
+      if (event.type === "released" && event.end === "parked") parked.resolve(event.runId);
+    },
+  });
   await agent(server, "asker", ["ask_person"]);
   const mcp = caller(server, { capabilities: { extensions: { [TASKS]: {} }, elicitation: {} } });
   const { taskId } = await mcp.tool("runs_start", { agent_id: "asker", input: { content: "Pick a region." } });
   const waiting = await mcp.until(taskId, ["input_required"]);
+  // The question is visible before releasing the parked claim changes its version.
+  assert.equal(taskId, `run:${await parked.promise}`);
+  return { server, mcp, taskId, waiting };
+}
+
+test("a run's question: input_required with a form for its answer to a caller that can show one, answered with tasks/update; a caller that can't show a form sees it working, with the question in its statusMessage", { timeout: 120_000 }, async (t) => {
+  const { server, mcp, taskId, waiting } = await parkedQuestion(t);
   const [key, ...more] = Object.keys(waiting.inputRequests);
   assert.deepEqual(more, []);
   assert.match(key, /^question:/);
@@ -142,41 +155,48 @@ test("a run's question: input_required with a form for its answer to a caller th
   assert.deepEqual(JSON.parse(done.result.structuredContent.result.final_answer), { region: "eu" });
 });
 
-test("an answer reaches only its question: two tasks/update at once send one answer, and the other is acknowledged and dropped", { timeout: 120_000 }, async (t) => {
-  // Each answer is held at its door (beforeSubmit) until `release`, so the second update reads the question still
-  // outstanding and sends its answer behind the first.
+test("an answer reaches only its question: two tasks/update at once send one answer, and report the closed question to the other caller", { timeout: 120_000 }, async (t) => {
+  const submitting = Promise.withResolvers();
+  const queued = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const submits = [];
-  let release;
-  const held = new Promise((resolve) => (release = resolve));
-  const server = await serve(t, { beforeSubmit: async (_runId, content) => (submits.push(content), held) });
-  await agent(server, "asker", ["ask_person"]);
-  const mcp = caller(server, { capabilities: { extensions: { [TASKS]: {} }, elicitation: {} } });
-  const { taskId } = await mcp.tool("runs_start", { agent_id: "asker", input: { content: "Pick a region." } });
-  const [key] = Object.keys((await mcp.until(taskId, ["input_required"])).inputRequests);
+  const { mcp, taskId, waiting } = await parkedQuestion(t, {
+    beforeSubmit(_runId, content) {
+      submits.push(content);
+      submitting.resolve(content);
+      return release.promise;
+    },
+    deleteTurnQueued(agentId, depth) {
+      if (agentId === "asker" && submits.length === 1) queued.resolve(depth);
+    },
+  });
+  const [key] = Object.keys(waiting.inputRequests);
   const update = (answer) => mcp.post("tasks/update", { taskId, inputResponses: { [key]: { action: "accept", content: { answer } } } });
   const first = update("eu");
-  for (const end = Date.now() + 10_000; !submits.length; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "the first answer reached its door");
-  const second = update("us");
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  release();
-  for (const res of await Promise.all([first, second])) {
-    assert.deepEqual([res.status, res.body.error], [200, undefined], res.text);
-    holds("UpdateTaskResult", res.body.result);
+  // Hold the first answer inside the write turn until the other is queued behind it.
+  let second;
+  try {
+    assert.equal(await Promise.race([submitting.promise, first]), "eu");
+    second = update("us");
+    assert.equal(await Promise.race([queued.promise, second]), 1);
+  } finally {
+    release.resolve();
   }
+  const [winner, loser] = await Promise.all([first, second]);
+  assert.equal(winner.body.error, undefined, winner.text);
+  holds("UpdateTaskResult", winner.body.result);
+  assert.equal(loser.body.error.data.status, 412);
   assert.deepEqual(submits, ["eu"], "one answer sent, never the other as a steer or a follow-up");
   const done = await mcp.until(taskId, ["completed"]);
   assert.deepEqual(JSON.parse(done.result.structuredContent.result.final_answer), { region: "eu" });
-  // The question answered: its key is no longer outstanding, so a late response is ignored too.
-  holds("UpdateTaskResult", (await update("us")).body.result);
+  holds("UpdateTaskResult", (await update("eu")).body.result);
+  assert.equal((await update("us")).body.error.data.status, 412);
   assert.deepEqual(submits, ["eu"]);
 });
 
 test("an answer the message route refuses is the caller's error, the question still outstanding: blank, or over the route's length", { timeout: 120_000 }, async (t) => {
-  const server = await serve(t);
-  await agent(server, "asker", ["ask_person"]);
-  const mcp = caller(server, { capabilities: { extensions: { [TASKS]: {} }, elicitation: {} } });
-  const { taskId } = await mcp.tool("runs_start", { agent_id: "asker", input: { content: "Pick a region." } });
-  const [key] = Object.keys((await mcp.until(taskId, ["input_required"])).inputRequests);
+  const { mcp, taskId, waiting } = await parkedQuestion(t);
+  const [key] = Object.keys(waiting.inputRequests);
   for (const [answer, reason] of [[" \n\t", "wrong_type"], ["x".repeat(20_001), "too_long"]]) {
     const res = await mcp.post("tasks/update", { taskId, inputResponses: { [key]: { action: "accept", content: { answer } } } });
     assert.equal(res.status, 200, res.text);
@@ -249,7 +269,7 @@ test("a workflow run a person paused is working, saying it is paused and how it 
   assert.deepEqual([resumed.status, resumed.statusMessage], ["working", undefined]);
 });
 
-test("tasks/update sends its answer as the answer to its question alone, ignores the route's refusal of a question no longer pending, and returns every other refusal", async () => {
+test("tasks/update sends its answer as the answer to its question alone, returns the route's refusal of a closed question and every other refusal", async () => {
   const pending = { kind: "question", question: "Which region?", asked_at: "2026-12-06T00:00:05.000Z" };
   const key = `question:${pending.asked_at}`;
   const accept = { [key]: { action: "accept", content: { answer: "eu" } } };
@@ -260,10 +280,12 @@ test("tasks/update sends its answer as the answer to its question alone, ignores
   };
   const sent = await update();
   assert.deepEqual(sent.answered, { result: {} });
-  assert.deepEqual(sent.calls, [{ method: "POST", path: "/runs/run-1/messages", body: { content: "eu", question_asked_at: pending.asked_at } }]);
-  // Answered meanwhile (another update, or a person on the page): the key is not outstanding, so it is ignored.
-  assert.deepEqual((await update(refused(412, { code: "precondition_failed", details: { reason: "question_not_pending", question_asked_at: null } }))).answered, { result: {} });
+  assert.equal(sent.calls.length, 1);
+  assert.match(sent.calls[0].headers["idempotency-key"], /^mcp-answer-[a-f0-9]{64}$/);
+  assert.deepEqual(sent.calls[0].body, { content: "eu", question_asked_at: pending.asked_at });
+  assert.deepEqual((await update()).calls, sent.calls);
   const cases = [
+    [refused(412, { code: "precondition_failed", details: { reason: "question_not_pending" } }), -32602, 412, "precondition_failed"],
     [refused(409, { code: "budget_reached", message: "The run is paused at its $1.00 cap: raise the cap first." }), -32602, 409, "budget_reached"],
     [refused(412, { code: "precondition_failed", details: { reason: "something_else" } }), -32602, 412, "precondition_failed"],
     [refused(503, { code: "unavailable" }), -32603, 503, "unavailable"],

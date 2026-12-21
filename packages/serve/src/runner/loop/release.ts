@@ -7,6 +7,15 @@ import type { Gate } from "../loop.js";
 
 type PassRelease = (how: { readonly parked?: ParkCause }) => Promise<void>;
 type ReleaseHook = (harness: Harness) => void | Promise<void>;
+/** A computer's settle (runner/final-sync.ts registerComputerRelease): its time booked up to now. At a park, a shutdown
+ *  or a lost claim it runs among the beforeRelease hooks, where it was registered (hostLifecycle); at the run's end it is
+ *  skipped there and runs after the project capture, still before the cost is read. `ending`, when the run's end begins:
+ *  the meter's stretches stop then, so none is held again and a refused one never pauses a run that is ending. */
+export type SettleHook = { ending(): void; settle(): Promise<void> };
+/** Which of a claim's release hooks run: `release`, the beforeRelease hooks, each computer's settle among them (a park,
+ *  a shutdown, a lost claim); `end`, the run's end: each settle's `ending`, then the beforeRelease hooks, whose settles
+ *  skip, left for after the project capture; `settle`, those settles. */
+export type ReleasePhase = "release" | "end" | "settle";
 
 /** An end, a host hook and a shutdown hold share a default bound. Each
  *  applies the close window differently and reads it at its own time. */
@@ -17,6 +26,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
     readonly lifecycle?: {
       readonly beforeRelease: readonly ReleaseHook[];
       readonly releaseCut?: readonly ReleaseHook[];
+      readonly settle?: readonly SettleHook[];
     };
   } | undefined;
   readonly parked: ParkCause | undefined;
@@ -73,13 +83,25 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
 
   function hookTimer(began: number) {
     const boundMs = (): number => Math.max(0, Math.min(bound(), (deps.releaseBy?.() ?? Infinity) - began));
+    /** What is left before the cut as the wall clock reads now: the release's bound from when it began, or the close's
+     *  cut (LoopDeps.releaseBy, which a close reads onto the wall clock as it reads now), whichever comes first. A wall
+     *  clock stepped back after the release began then delays only the bound's term, never the close's cut. */
+    const leftAt = (now: number, ms: number = bound(), by: number = deps.releaseBy?.() ?? Infinity): number => Math.min(began + ms - now, by - now);
+    /** Nothing left now (the clock read first, then the bound and the close's cut). */
+    const due = (): boolean => leftAt(Date.now()) <= 0;
+    /** What is left, for the timer (the bound and the close's cut read first, then the clock). */
+    const leftMs = (): number => {
+      const ms = bound();
+      const by = deps.releaseBy?.() ?? Infinity;
+      return leftAt(Date.now(), ms, by);
+    };
     let timer: NodeJS.Timeout | undefined;
-    // The cut comes once Date.now() reads the bound passed, the clock its record reads: a timer runs on the monotonic
-    // clock, which Date.now() may read behind when the timer comes, and the rest is waited for then.
+    // The cut comes once Date.now() reads nothing left, the clock its record reads: a timer runs on the monotonic clock,
+    // which Date.now() may read behind when the timer comes, and the rest is waited for then.
     const late = new Promise<"late">((resolve) => {
       const arm = (): void => {
         clearTimeout(timer);
-        timer = setTimeout(() => (Date.now() - began >= boundMs() ? resolve("late") : arm()), Math.max(0, began + boundMs() - Date.now()));
+        timer = setTimeout(() => (due() ? resolve("late") : arm()), Math.max(0, leftMs()));
       };
       releaseRearm = arm;
       arm();
@@ -93,14 +115,24 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
 
   /** The release runs inside the journal gate. Stop hooks run in order.
    *  After a cut the current hosts book in parallel, within one margin. */
-  function hooksFor(on: Harness) {
-    function invoke(fn: ReleaseHook, name: "beforeRelease" | "releaseCut") {
+  function hooksFor(on: Harness, phase: ReleasePhase = "release") {
+    function invoke(fn: ReleaseHook, name: "beforeRelease" | "releaseCut" | "settle") {
       const warn = (error: unknown) => console.warn(`[runner] a tool host's ${name} failed: ${(error as Error)?.message ?? String(error)}`);
       return Promise.resolve().then(() => fn(on)).catch(warn);
     }
 
     return async function release(): Promise<void> {
-      const hooks = live.specNow?.lifecycle?.beforeRelease ?? [];
+      const lifecycle = live.specNow?.lifecycle;
+      if (phase === "end") {
+        for (const one of lifecycle?.settle ?? []) {
+          try {
+            one.ending();
+          } catch (error) {
+            console.warn(`[runner] a computer's ending failed: ${(error as Error)?.message ?? String(error)}`);
+          }
+        }
+      }
+      const hooks: readonly ReleaseHook[] = phase === "settle" ? (lifecycle?.settle ?? []).map((one): ReleaseHook => () => one.settle()) : lifecycle?.beforeRelease ?? [];
       if (hooks.length === 0) return;
       const began = Date.now();
       let finished = 0;
@@ -108,7 +140,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
       const running = (async () => {
         for (const stop of hooks) {
           if (cut) return;
-          await invoke(stop, "beforeRelease");
+          await invoke(stop, phase === "settle" ? "settle" : "beforeRelease");
           finished += 1;
         }
       })();
@@ -120,7 +152,9 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
       const bound = boundMs();
       const data = { bound_ms: bound, after_ms: Date.now() - began, hooks: hooks.length, finished };
       console.warn(`[runner] the run's tool hosts did not let it go within ${bound} ms (${finished} of ${hooks.length} finished): the loop goes on without them`);
-      const books = live.specNow?.lifecycle?.releaseCut ?? [];
+      // A settle cut at its bound books nothing more here: the tool hosts let go already, and each computer's time is
+      // booked by the claim's release (its meter's stop) when it goes.
+      const books = phase === "settle" ? [] : live.specNow?.lifecycle?.releaseCut ?? [];
       if (books.length > 0) {
         let bookTimer: NodeJS.Timeout | undefined;
         const booking = Promise.all(books.map((book) => invoke(book, "releaseCut")));

@@ -27,7 +27,7 @@ import { keyBase } from "@parcha/agentrun-computer";
 import type { Ended, ModelUsage } from "@parcha/agentrun-kernel";
 import { runnerSecrets, secretRedactor } from "../runner/redact.js";
 import { keyValues, otlpHeaderCut } from "../secrets.js";
-import { capturedValue, claimContent, contentOn, held, HELD_MAX, MESSAGES_MAX } from "./content.js";
+import { capturedArguments, capturedValue, claimContent, contentOn, held, HELD_MAX, MESSAGES_MAX } from "./content.js";
 import { agentAttributes, chatAttributes, contentEvent, spanName, toolAttributes, tracedOwner, written, type AgentOfRun, type RouteTrace, type TraceEvent, type TracedRun } from "./genai.js";
 import { otelEnv } from "./sentry-env.js";
 import { serveFile } from "../serve-file.js";
@@ -523,7 +523,7 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
             const name = event.refused ? undefined : event.name;
             const span = child(spanName.tool(name), api.SpanKind.INTERNAL, toolAttributes(on, { ...(name ? { name } : {}), callId: event.shownId ?? event.callId, ...(event.mcp ? { mcp: true } : {}) }), parent ? api.trace.setSpan(api.ROOT_CONTEXT, parent) : undefined);
             if (event.refused) failed(span, "tool_refused");
-            else if (words && event.args !== undefined) span.setAttribute("gen_ai.tool.call.arguments", valueOf(event.args));
+            else if (words && event.args !== undefined) span.setAttribute("gen_ai.tool.call.arguments", capturedArguments(event.args, name, redact));
             tools.set(event.callId, { span, turn: turns, refused: event.refused === true });
           } else if (event.type === "tool_end") {
             const call = tools.get(event.callId);

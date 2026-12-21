@@ -2,16 +2,19 @@ import type { IncomingMessage } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import type { RunOrigin } from "../agent-rows.js";
 import { type AgentEntry, externalKey, makeRevision, type SaveStamp } from "../agents-store.js";
+import { paneIssues } from "../attach-clis.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { runRevision } from "../default-tools.js";
 import { cutHanded, handedSecretValues, launchOf } from "../handed-values.js";
 import { opensFiles, unreadFilesWarning } from "../run-manifest.js";
-import { agentlessCall, SERVER_SOURCES } from "../in-process.js";
+import { agentlessCall, inlinePath, MEDIA_SOURCE, SERVER_SOURCES } from "../in-process.js";
 import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "../learning-setting.js";
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
-import { refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
-import { idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
+import { MODEL_ACCESS_CODES } from "../model-access.js";
+import { refuseModelLoginWhileEarlierRunner, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
+import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
+import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
 import { type ViewDeps, viewOverStore } from "../store-view.js";
@@ -30,10 +33,24 @@ type RecoveredRun = NonNullable<Awaited<ReturnType<typeof runOfOrigin>>>;
 
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
+const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane", "pane_name"] as const;
+
+// A scope has to round-trip exactly. Refuse one that would be rewritten in storage.
+function cutStart(body: Json, values: readonly string[]): Json {
+  const cut = cutHanded(body, values);
+  if (!isDeepStrictEqual(cut.host_scope, body.host_scope)) {
+    throw invalid([{ field: "host_scope", reason: "not_allowed", message: "Use a host scope independent of the run's credentials." }]);
+  }
+  if (!isDeepStrictEqual(cut.mcp_grants, body.mcp_grants)) {
+    throw invalid([{ field: "mcp_grants", reason: "not_allowed", message: "Use MCP server and tool names independent of the run's credentials." }]);
+  }
+  return cut;
+}
 
 interface RunCreateDeps<Handed> {
   readonly learning: LearningMode;
+  /** AGENTRUN_TURN_BUDGET_V1 as the server started: a host-scoped start may then learn under its turn's guard. */
+  readonly turnSwitch?: boolean;
   readonly triggers: Pick<Triggers, "handedStart">;
   readonly targets: Pick<TriggerTargets, "start">;
   needRunnableAgent(id: string): Promise<AgentEntry>;
@@ -69,7 +86,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
   store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
   linkOrigin, viewDepsFor, settings, toolGateFor,
-  learning, needRunnableAgent, triggers, targets, startRunOf,
+  learning, turnSwitch, needRunnableAgent, triggers, targets, startRunOf,
 }: RunCreateDeps<Handed>) {
   /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
    *  holding that same body: its input is the one sent (`sent`), whole, when what the server wrote of it (the run's launch,
@@ -107,8 +124,15 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     return { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
   }
 
-  async function runBody(req: IncomingMessage): Promise<Json> {
+  async function runBody(req: IncomingMessage, agent: "saved" | "inline"): Promise<Json> {
     const body = await bodyOf(req);
+    // Check the caller before idempotency, including on a retry. A server token can act for a named person.
+    if (isObject(body) && body.mcp_grants !== undefined) {
+      if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set mcp_grants.");
+      if (agent !== "saved" || body.pane === undefined || body.trigger_firing !== undefined) {
+        throw invalid([{ field: "mcp_grants", reason: "not_allowed", message: "Only a pane start on a saved agent takes mcp_grants." }]);
+      }
+    }
     if (isObject(body) && body.operator_system !== undefined) {
       if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set operator_system.");
       if (typeof body.operator_system !== "string" || !body.operator_system.length) {
@@ -116,18 +140,36 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       }
       await refuseOperatorSystemWhileEarlierRunner(store.runners);
     }
+    // A model login its host supplies (RunCreate `model_access`, model-access.ts): the host's decision alone, like
+    // operator_system, since the host bills its person's plan for the run. Refused by name for any other caller.
+    if (isObject(body) && body.model_access !== undefined && !byServerToken(req)) {
+      throw new ApiError("forbidden", "Only a server token can set model_access: the run's host supplies its model login.", { details: { reason: MODEL_ACCESS_CODES.serverToken, field: "model_access" } });
+    }
+    // A runner of an earlier build would read the launch without it and run the run on a key: refused while one is there.
+    if (isObject(body) && body.model_access !== undefined) await refuseModelLoginWhileEarlierRunner(store.runners);
+    // Open egress for the run's computer (RunCreate `egress`): the host's decision alone, like operator_system. A key made
+    // in the console, the owner's or the console's session, and so every workspace member's key, is refused by name.
+    if (isObject(body) && body.egress !== undefined && !byServerToken(req)) {
+      throw new ApiError("forbidden", `Only a server token can set egress: "${RUN_EGRESS_OPEN}" opens the run's computer to the public internet.`, { details: { reason: EGRESS_SERVER_ONLY, field: "egress" } });
+    }
     return body;
   }
 
-  async function startCreatedRun(req: IncomingMessage, agentId: string) {
+  async function startCreatedRun(req: IncomingMessage, agentId: string, deviceBackend = false) {
     const entry = await needRunnableAgent(agentId);
-    const raw = await runBody(req);
+    const raw = await runBody(req, "saved");
     // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
     // cap and learning's runaway bound past it (learning-work.ts learningCeilingOf):
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
     // learning is off it could learn nothing: refused in words, never started given nothing.
     if (isObject(raw) && isObject(raw.learning) && learning === "off") throw new ApiError("learning_off", RUN_LEARNING_OFF);
-    if (isObject(raw) && isObject(raw.learning) && (raw.model_key === undefined || capOfBody(raw) === undefined)) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
+    // A pane never learns (paneIssues): refused first, so it is never sent to add a cap it couldn't use.
+    const paneLearning = isObject(raw) ? paneIssues(raw).filter((issue) => issue.field === "learning") : [];
+    if (paneLearning.length) throw invalid(paneLearning);
+    // With the turn switch on, a host-scoped one with no cap is left to its start, which takes it only when the run is
+    // held to its turn's guard ($1,000, learning's bound then; prepareLaunch learningNeedsCap): never a cap stored.
+    const guardLater = isObject(raw) && isObject(raw.learning) && turnSwitch === true && raw.host_scope !== undefined && capOfBody(raw) === undefined;
+    if (isObject(raw) && isObject(raw.learning) && (raw.model_key === undefined || (capOfBody(raw) === undefined && !guardLater))) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
     const { body, handed } = handedLaunchSecrets(raw, handedBy(req));
     // Its mcp_auth checked against the servers its agent's runs call: the agent's workspace's, whoever starts it.
     const runIn = (await store.agents.workspace(agentId)) ?? null;
@@ -136,6 +178,10 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // lower, its effort when it sets one, its previous result, its trigger, origin and title), with the host's body and
     // launch secrets over it. The firing is its key, so it takes no Idempotency-Key, whose check across a restart is the run's origin.
     if (body.trigger_firing !== undefined) {
+      // Its egress is checked here too: a second start answers the firing's run before any of its body's checks, and an
+      // egress it cannot take is no absent one.
+      const egressIssues = runEgressIssues(body.egress);
+      if (egressIssues.length) throw invalid(egressIssues);
       if (req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A run for a trigger firing is keyed by the firing, and a second start answers its run: send it without Idempotency-Key." }]);
       // It starts on its trigger's target as a firing here would: on the agent's current revision, holding no computer.
       const fixed = HANDED_FIXED.filter((field) => body[field] !== undefined);
@@ -149,9 +195,20 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         const secrets = await handed(runIn);
         const seal = startSeal(secrets);
         // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-        const cut = cutHanded(rest, handedSecretValues(secrets));
+        const cut = cutStart(rest, handedSecretValues(secrets));
         return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
-      });
+      }, { deviceBackend });
+      if (run.replayed && body.host_scope !== undefined &&
+          !isDeepStrictEqual((await launchOf(store, run.run_id))?.hostScope, body.host_scope)) {
+        throw new ApiError("idempotency_mismatch", "This firing already has a run with a different host scope.");
+      }
+      // Its egress is its first start's: a second start that asks another is told so, never answered the run as if it held it.
+      // Checked on every answer, not a replay's alone: a start that raced another server's for the same firing is answered
+      // that server's run, not marked replayed. A launch that cannot be read now is no mismatch: the start is answered
+      // retryably, to be sent again.
+      if (runEgressOf(body.egress) !== (await heldEgressOf(store.runs, run.run_id, `This firing's run (${run.run_id}) could not be read just now to check its egress: send the start again.`))) {
+        throw new ApiError("idempotency_mismatch", "This firing already has a run with a different egress.");
+      }
       return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
     }
     return idempotent(req, `/agents/${agentId}/runs`, body, async (origin) => {
@@ -167,7 +224,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(guardLater ? { learningNeedsCap: true as const } : {}), ...(byServerToken(req) ? { serverToken: true as const } : {}) });
       // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
       // and `existing`. Nothing was started, so nothing of this request's input is in it.
       if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
@@ -182,7 +239,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
    *  Its first run makes the agent, a version's first run its revision; a later run of the version reuses both
    *  (runs-over-store startInline). The answer is POST /agents/{agent_id}/runs' own: 202 and the run. */
   async function startInlineRun(req: IncomingMessage) {
-    const { body, handed } = handedLaunchSecrets(await runBody(req), handedBy(req));
+    const { body, handed } = handedLaunchSecrets(await runBody(req, "inline"), handedBy(req));
     // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
     // startRunOf's holds a stored agent's.
     const at = stepNow();
@@ -209,10 +266,13 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // listed here, its pin as stored (one stored with no pin is pinned at this run, StartDeps.pinFirst). What this host
     // still lacks for either is the run's own refusal (prepareLaunch's runnable).
     const ref = external as { source: string; kind: string; id: string; version: string | number };
-    // A held computer's in-process start shares its agent across workspaces. Only its run is the workspace's.
+    // A server-built start uses an agent in no workspace. Only its run belongs to the workspace.
     const agentless = agentlessCall(req);
     // A server source's reference is the server's own: a workspace that took it first would own every such start's agent.
     if (!agentless && scope.workspace !== undefined && SERVER_SOURCES.has(ref.source)) throw new ApiError("forbidden", `A workspace can't start an inline run with external.source "${ref.source}": it is this server's own.`, { details: { reason: "reserved" } });
+    // Even an unscoped caller cannot supply the server's media definition.
+    const media = agentless !== undefined && "media" in agentless;
+    if ((ref.source === MEDIA_SOURCE) !== media) throw new ApiError("forbidden", "The media source belongs to the server's own media starts.");
     // null: the shared agent must be in no workspace.
     const workspace = agentless ? null : scope.workspace;
     const mapped = await inlineAgentOf(store, externalKey(ref), workspace);
@@ -228,7 +288,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       revision,
       ...(stored ? { stored } : {}),
     };
-    return idempotent(req, "/runs", body, async (origin) => {
+    return idempotent(req, inlinePath(req), body, async (origin) => {
       // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
       const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
       if (first) {
@@ -241,11 +301,12 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...scope, ...(agentless ? { agentless } : {}) });
+      const started = await startInline(store, startDepsFor(run), inline, cutStart(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...scope, ...(agentless ? { agentless } : {}) });
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);
-        mark("run.queued", stepNow());
+        const queued = stepNow();
+        mark("run.queued", queued, {}, queued);
       }
       return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), started.id, run.input), headers: { location: `/v2/runs/${started.id}` } };
     });
