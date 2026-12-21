@@ -351,6 +351,7 @@
         "RunCreate.subagents",
         "RunCreate.github",
         "RunCreate.egress",
+        "RunCreate.model_access",
         "RunCreate.cap_pricing",
         "RunCreate.ceiling_usd",
         "RunCreate.raises",
@@ -550,6 +551,7 @@
         "Features.message_check",
         "Features.run_onepassword",
         "Features.github_operator",
+        "Features.model_login",
         "Features.operator_system",
         "Features.egress_open",
         "Features.run_mcp_grants",
@@ -65214,6 +65216,11 @@
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `github: \"operator\"` (RunCreate `github`): each shell command of the run handed a GitHub installation token the launch hook's host gives for it. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`). False or absent elsewhere, where the field is refused (422).",
             "x-agentrun-serve": "githuboperator/1"
           },
+          "model_login": {
+            "type": "boolean",
+            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `model_access` from a server token (RunCreate `model_access`): the run's model requests go on a model login its host supplies. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`) whose runs are each a user of their own (`run_isolation` `uid`), while every runner here is of a build that knows the field. False or absent elsewhere, where the field is refused (422, or 503 while an earlier runner is there).",
+            "x-agentrun-serve": "modellogin/1"
+          },
           "operator_system": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last 30 seconds runs release 0.1.0-beta.735 or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).",
@@ -68619,6 +68626,43 @@
             ],
             "description": "`open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take none (422 `not_allowed`). Any other value, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it.",
             "x-agentrun-serve": "runegress/1"
+          },
+          "model_access": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "provider",
+              "connection_id",
+              "generation"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "host_login"
+                ]
+              },
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "claude"
+                ]
+              },
+              "connection_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+                "description": "The host's own id for its connection to a person's Claude plan, opaque to the server."
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991,
+                "description": "The generation the host holds the connection at."
+              }
+            },
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`), `model_access_paid_tool` (the fal tool) and `model_access_web_model` (web tools whose page checks or ranking spend a model on a key the server holds). A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it. Absent: the run's model goes on a key, as ever.",
+            "x-agentrun-serve": "modellogin/1"
           },
           "cap_pricing": {
             "enum": [
@@ -76175,6 +76219,43 @@
             ],
             "description": "`open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take none (422 `not_allowed`). Any other value, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it.",
             "x-agentrun-serve": "runegress/1"
+          },
+          "model_access": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "provider",
+              "connection_id",
+              "generation"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "host_login"
+                ]
+              },
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "claude"
+                ]
+              },
+              "connection_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+                "description": "The host's own id for its connection to a person's Claude plan, opaque to the server."
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991,
+                "description": "The generation the host holds the connection at."
+              }
+            },
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`), `model_access_paid_tool` (the fal tool) and `model_access_web_model` (web tools whose page checks or ranking spend a model on a key the server holds). A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it. Absent: the run's model goes on a key, as ever.",
+            "x-agentrun-serve": "modellogin/1"
           },
           "cap_pricing": {
             "enum": [

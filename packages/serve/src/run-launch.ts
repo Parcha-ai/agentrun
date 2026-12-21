@@ -5,6 +5,7 @@ import type { NativeBinding } from "./native/types.js";
 import { nativeOf } from "./native/binding.js";
 import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./learning-setting.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
+import { type ModelAccess, modelAccessBody, modelAccessOf } from "./model-access.js";
 // The server writes the launch record as one JSON body when it inserts the run. At claim time the runner reads it
 // to build the run spec with its input, placement, effort and spend cap.
 //
@@ -99,6 +100,11 @@ export interface RunLaunch {
    *  hook gives (RunCreate `github`, runner/operator-github.ts). Kept for the run: every turn and claim of it reads it.
    *  Absent: no command is handed one. */
   readonly github?: "operator";
+  /** A model login its host supplies, which the run's model requests go on (RunCreate `model_access`, model-access.ts):
+   *  the host's connection and its generation, never a credential. Kept for the run: every turn and claim of it reads it,
+   *  and a claim refuses it where its runner cannot keep it (model-access.ts claimRefusal). Absent: the run's model goes
+   *  on a key, as ever. */
+  readonly modelAccess?: ModelAccess;
   /** Whether the run's harness may start sub-agents, and how many (RunCreate `subagents`, subagents-setting.ts): each field
    *  it gives over its revision's and the server's default, resolved at each claim. Absent: the revision's, else the
    *  server's. */
@@ -367,6 +373,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.raises ? { raises: launch.raises } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
     ...(launch.github ? { github: launch.github } : {}),
+    ...(launch.modelAccess ? { model_access: modelAccessBody(launch.modelAccess) } : {}),
     ...(launch.subagents ? { subagents: launch.subagents } : {}),
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
@@ -477,6 +484,10 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (pane !== undefined && (typeof pane !== "string" || !pane)) return undefined;
   const paneMcpPin = stored.pane_mcp_pin;
   if (paneMcpPin !== undefined && (!pane || !panePin(paneMcpPin))) return undefined;
+  // A model access kept that can't be read (a corrupt row, another version's) makes the whole launch unreadable: read as
+  // none, the run would go on a key in its host's login's place.
+  const modelAccess = modelAccessOf(stored.model_access);
+  if (stored.model_access !== undefined && !modelAccess) return undefined;
   return {
     input: stored.input,
     ...(turnRates && { turnRates }),
@@ -499,6 +510,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.raises === "never" ? { raises: "never" as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
+    ...(modelAccess ? { modelAccess } : {}),
     ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),

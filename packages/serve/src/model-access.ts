@@ -1,0 +1,206 @@
+// A run on a model login its host supplies (RunCreate `model_access`, modellogin/1): the host names one of its own
+// connections to a person's Claude plan, `{ kind: "host_login", provider: "claude", connection_id, generation }`, and the
+// run's model requests go to Anthropic on that login, never on a model key. AgentRun keeps no credential for it: the
+// connection is the host's, named by an opaque id and the generation the host holds it at.
+//
+// Such a run spends nothing on any key, so everything that would spend on one is refused rather than paid in silence: a
+// model key beside it (which would otherwise win), a model other than Anthropic's own Claude, a harness other than
+// claude-agent, any other way of running (a workflow, a pane, a trigger's run, a held computer, a native, SDK or media
+// run), learning (its compile turn and its learned workflows' tiers), sub-agents, the fal tool, and web tools whose page
+// checks or ranking would spend a model on the server's key. Each refusal is a field issue at `model_access` with its own
+// `code`, before anything is written. A claim checks the same again (claimRefusal), since a launch outlives the server
+// that wrote it.
+//
+// Only a server token sets it (routes/run-create.ts), and only where the server has a launch hook (its host) and runs each
+// run as a user of its own (run isolation `uid`): capabilities.features.model_login. The login itself reaches a run
+// through its own carrier on the claim's model env (withHostModelLogin), never the local login's (claude-login.ts), so
+// switching this machine's Claude Code login off never touches it, and it never falls back to the local one.
+import type { ClaudeLoginToken } from "@parcha/agentrun-harness-claude";
+import type { InputIssue } from "./errors.js";
+import type { Json } from "./validate.js";
+
+/** validate.ts isObject, kept here: provider.ts imports this module, and validate.ts at run time would close an import
+ *  cycle back through model.ts (key-words.ts reads MODEL_KEYS while model.ts is still loading). */
+const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** The create body's field. */
+export const MODEL_ACCESS_FIELD = "model_access";
+/** Its one kind: a login the run's host supplies. */
+export const HOST_LOGIN = "host_login";
+/** The providers a host's login is taken for, and the harness that runs each. */
+export const HOST_LOGIN_HARNESSES: Readonly<Record<string, string>> = Object.freeze({ claude: "claude-agent" });
+/** A connection id: opaque to AgentRun, a UUID or a host's own id. */
+const CONNECTION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+const ACCESS_KEYS = ["kind", "provider", "connection_id", "generation"] as const;
+
+/** A run's model access as its launch keeps it. */
+export interface ModelAccess {
+  readonly kind: typeof HOST_LOGIN;
+  readonly provider: "claude";
+  /** The host's connection, opaque here. */
+  readonly connectionId: string;
+  /** The generation the host holds the connection at: a later one replaces it, and the host refuses an earlier one. */
+  readonly generation: number;
+}
+
+/** The typed codes of a refusal, each a field issue's `code`. */
+export const MODEL_ACCESS_CODES = {
+  shape: "model_access_invalid",
+  serverToken: "model_access_server_token",
+  noHost: "model_login_unsupported",
+  isolation: "model_login_isolation",
+  modelKey: "model_access_model_key",
+  harness: "model_access_harness",
+  model: "model_access_model",
+  mode: "model_access_mode",
+  learning: "model_access_learning",
+  subagents: "model_access_subagents",
+  paidTool: "model_access_paid_tool",
+  webModel: "model_access_web_model",
+  noSource: "model_login_unavailable",
+} as const;
+
+/** The model access `value` names (a create body's or a launch's, snake_case), or undefined where it is not one. */
+export function modelAccessOf(value: unknown): ModelAccess | undefined {
+  if (!isObject(value) || Object.keys(value).some((key) => !(ACCESS_KEYS as readonly string[]).includes(key))) return undefined;
+  const { kind, provider, connection_id: id, generation } = value;
+  if (kind !== HOST_LOGIN || provider !== "claude") return undefined;
+  if (typeof id !== "string" || !CONNECTION_ID.test(id)) return undefined;
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) return undefined;
+  return { kind, provider, connectionId: id, generation };
+}
+
+/** `access` as a launch body and a run's read keep it. */
+export const modelAccessBody = (access: ModelAccess): Json => ({ kind: access.kind, provider: access.provider, connection_id: access.connectionId, generation: access.generation });
+
+const issue = (code: string, message: string, reason = "not_allowed", fix?: string): InputIssue => ({ field: MODEL_ACCESS_FIELD, reason, code, message, ...(fix ? { fix } : {}) });
+
+/** What this server lacks to take a run on its host's login: its host (a launch hook) and a user of its own per run. */
+export type ModelLoginHost = { readonly launchHook: boolean; readonly isolation: "uid" | "process" };
+
+/** Whether this server takes `model_access` (capabilities.features.model_login). */
+export const modelLoginServed = (host: ModelLoginHost): boolean => host.launchHook && host.isolation === "uid";
+
+/** What is wrong with a create body's `model_access` (`body`, its fields as sent) on `host`, each as a field issue: its
+ *  shape, the server, and the body's own fields that would run it another way. Empty for a body without it. */
+export function modelAccessBodyIssues(body: Record<string, unknown>, host: ModelLoginHost): InputIssue[] {
+  const value = body[MODEL_ACCESS_FIELD];
+  if (value === undefined) return [];
+  if (!modelAccessOf(value)) {
+    return [issue(MODEL_ACCESS_CODES.shape, `model_access is { "kind": "${HOST_LOGIN}", "provider": "claude", "connection_id": "<the host's connection id: 1 to 128 letters, digits, '.', '_', ':' or '-'>", "generation": <a whole number from 0> }.`, "wrong_type")];
+  }
+  const out: InputIssue[] = [];
+  if (!host.launchHook) out.push(issue(MODEL_ACCESS_CODES.noHost, "model_access runs the run on a model login its host supplies, and this server has no host to supply one (no launch hook: AGENTRUN_LAUNCH_HOOK_URL and AGENTRUN_LAUNCH_HOOK_SECRET).", "not_allowed", "Remove model_access, or start the run on a server where capabilities.features.model_login is true."));
+  if (host.isolation !== "uid") out.push(issue(MODEL_ACCESS_CODES.isolation, "model_access needs each run to run as a user of its own (run isolation uid), so no other run reads its login, and this server runs every run as one user.", "not_allowed", "Remove model_access, or start the run on a server where capabilities.features.model_login is true."));
+  const modes = (["pane", "hold", "hold_minutes", "media_program", "trigger_firing"] as const).filter((field) => body[field] !== undefined);
+  for (const field of modes) out.push(issue(MODEL_ACCESS_CODES.mode, `A run on its host's model login runs as one agent's run on the runner, so it takes no ${field}.`, "not_allowed", `Remove ${field}, or model_access.`));
+  if (body.learning !== undefined) out.push(issue(MODEL_ACCESS_CODES.learning, "A run on its host's model login never learns: learning spends model requests on a key, never on the login.", "not_allowed", "Remove learning, or model_access."));
+  if (isObject(body.subagents) && body.subagents.enabled !== false) out.push(issue(MODEL_ACCESS_CODES.subagents, "A run on its host's model login starts no sub-agents.", "not_allowed", 'Send subagents {"enabled": false}, or none.'));
+  return out;
+}
+
+/** What a run's launch, as its start prepared it, must not be to run on its host's login. */
+export interface ModelAccessRun {
+  readonly kind: string;
+  readonly harness: string;
+  readonly model?: { readonly provider: string; readonly modelId: string } | undefined;
+  /** The run hands a model key of its own (`model_key`). */
+  readonly ownModelKey?: boolean;
+  /** Another way of running than one agent's run on the runner, named (a native run, a trigger's, a learned workflow's). */
+  readonly mode?: string | undefined;
+  readonly learns?: boolean;
+  readonly tools?: readonly string[];
+  /** Its web tools would spend a model on the server's key (Jev's page checks and ranking on a key the server holds: decisions.ts webModelSpends). */
+  readonly webSpends?: boolean;
+}
+
+/** The tool that spends on a key of the server's whatever the run's login, refused by name. */
+const PAID_TOOLS = ["fal"] as const;
+/** A start's readiness blocker the host's login answers (server.ts runnable): its model's, for want of a key or a
+ *  route this server holds (runnable.ts Blocker.model), which the login replaces. A price a spend cap needs is no key,
+ *  and stays a blocker. */
+export const hostLoginAnswers = (blocker: { readonly model?: true; readonly unpriced?: true }): boolean => blocker.model === true && blocker.unpriced !== true;
+
+/** The tools whose page checks and ranking spend a model where the server holds a key for it. */
+const WEB_MODEL_TOOLS = ["web_search", "web_fetch", "browser"] as const;
+
+/** The model a run of `model` on its host's Claude login runs: Anthropic's own Claude model, its id as Anthropic names it
+ *  (dots as dashes). One the gateway names (`agent-model/<id>`, or `agent-model/anthropic/<id>`) whose id is a Claude
+ *  model is pinned to Anthropic's own, so its requests never go to the gateway; any other is undefined. */
+export function hostLoginModel(model: { readonly provider: string; readonly modelId: string } | undefined, gatewayProvider?: string): { provider: "anthropic"; modelId: string } | undefined {
+  if (!model) return undefined;
+  const gateway = gatewayProvider !== undefined && model.provider === gatewayProvider;
+  if (gateway && model.modelId.includes("/") && !model.modelId.startsWith("anthropic/")) return undefined;
+  const id = model.provider === "anthropic" ? model.modelId : gateway ? model.modelId.slice(model.modelId.lastIndexOf("/") + 1) : undefined;
+  if (id === undefined) return undefined;
+  const own = id.replaceAll(".", "-");
+  return /^claude-[a-z0-9-]+$/.test(own) ? { provider: "anthropic", modelId: own } : undefined;
+}
+
+/** What of `run` keeps it from its host's login, each as a field issue at `model_access`; empty where nothing does. */
+export function modelAccessRunIssues(run: ModelAccessRun, gatewayProvider: string): InputIssue[] {
+  const out: InputIssue[] = [];
+  if (run.ownModelKey) out.push(issue(MODEL_ACCESS_CODES.modelKey, "A run on its host's model login takes no model_key: its model requests go on the login alone, never on a key.", "not_allowed", "Remove model_key, or model_access."));
+  if (run.kind !== "agentic") out.push(issue(MODEL_ACCESS_CODES.mode, "A workflow run's model nodes go on a key: only an agent's run runs on its host's model login.", "not_allowed", "Remove model_access."));
+  if (run.mode !== undefined) out.push(issue(MODEL_ACCESS_CODES.mode, `A ${run.mode} never runs on its host's model login.`, "not_allowed", "Remove model_access."));
+  const harness = HOST_LOGIN_HARNESSES.claude;
+  if (run.harness !== harness) out.push(issue(MODEL_ACCESS_CODES.harness, `A run on its host's Claude login runs on the ${harness} harness, and this agent's is ${run.harness}.`, "not_allowed", "Remove model_access, or start an agent on claude-agent."));
+  if (run.kind === "agentic" && !hostLoginModel(run.model, gatewayProvider)) {
+    const named = run.model ? `${run.model.provider}/${run.model.modelId}` : "none";
+    out.push(issue(MODEL_ACCESS_CODES.model, `A run on its host's Claude login runs Anthropic's own Claude models (anthropic/claude-...), and this run's model is ${named}.`, "not_allowed", "Name an anthropic/claude-... model on the agent, or remove model_access."));
+  }
+  if (run.learns) out.push(issue(MODEL_ACCESS_CODES.learning, "This agent learns, and learning spends model requests on a key, never on its host's login.", "not_allowed", "Turn learning off for the agent, or remove model_access."));
+  for (const tool of PAID_TOOLS) if (run.tools?.includes(tool)) out.push(issue(MODEL_ACCESS_CODES.paidTool, `The ${tool} tool spends on a key of the server's, never on its host's login.`, "not_allowed", `Remove ${tool} from the agent's tools, or model_access.`));
+  const web = WEB_MODEL_TOOLS.filter((tool) => run.tools?.includes(tool));
+  if (run.webSpends && web.length) out.push(issue(MODEL_ACCESS_CODES.webModel, `This server checks and ranks web pages with a model on its own key, which ${web.join(" and ")} would spend.`, "not_allowed", `Remove ${web.join(" and ")} from the agent's tools, turn Jev off for web tools on this server, or remove model_access.`));
+  return out;
+}
+
+/** What a claim of a run on its host's login knows of itself. */
+export interface ModelAccessClaim {
+  readonly isolation: "uid" | "process";
+  readonly harness: string;
+  /** The run would stay in the runner's own process (an SDK, native, CLI-learning or pane run, or the learning harness). */
+  readonly inRunner: boolean;
+  readonly personStarted: boolean;
+  readonly learns: boolean;
+  readonly subagents: boolean;
+  readonly model?: { readonly provider: string; readonly modelId: string } | undefined;
+  /** The run holds a model key of its own. */
+  readonly modelKey: boolean;
+  /** This runner can fetch the run's login from its host. */
+  readonly source: boolean;
+}
+
+/** Why a claim of a run on its host's login is refused, in words, or undefined where it may run. Checked in this order, so
+ *  the words name the first: a launch outlives the server that wrote it (a hand-edited one, a runner moved since). */
+export function claimRefusal(claim: ModelAccessClaim): { readonly code: string; readonly words: string } | undefined {
+  const refuse = (code: string, words: string) => ({ code, words: `This run is on a model login its host supplies, and ${words}` });
+  if (claim.isolation !== "uid") return refuse(MODEL_ACCESS_CODES.isolation, "this runner runs every run as its own user, where another run could read the login: it runs only where each run is a user of its own.");
+  if (claim.harness !== HOST_LOGIN_HARNESSES.claude || claim.inRunner) return refuse(MODEL_ACCESS_CODES.harness, `it runs only as a ${HOST_LOGIN_HARNESSES.claude} run in a process of its own.`);
+  if (!claim.personStarted) return refuse(MODEL_ACCESS_CODES.mode, "a trigger's run or a learned workflow's never runs on it.");
+  if (claim.modelKey) return refuse(MODEL_ACCESS_CODES.modelKey, "it holds a model key too: it never runs on a key in the login's place.");
+  if (claim.learns) return refuse(MODEL_ACCESS_CODES.learning, "it learns, which spends on a key.");
+  if (claim.subagents) return refuse(MODEL_ACCESS_CODES.subagents, "it starts sub-agents.");
+  if (!hostLoginModel(claim.model)) return refuse(MODEL_ACCESS_CODES.model, "its model is not Anthropic's own Claude model.");
+  if (!claim.source) return refuse(MODEL_ACCESS_CODES.noSource, "this runner has no way to fetch it from its host.");
+  return undefined;
+}
+
+const HOST_MODEL_LOGIN = Symbol.for("agentrun.host-model-login");
+
+/** `env` (a claim's model env) carrying `login`, its host's login for the run (none: carrying none), as a symbol: a spread
+ *  keeps it, a spawn never sees it (it is no variable), and it holds a reader of the token, never the token. Its own
+ *  carrier, apart from this machine's Claude Code login (claude-login.ts withClaudeLogin), so that login's switch never
+ *  turns it off, and a run never falls back from one to the other. */
+export function withHostModelLogin<T extends object>(env: T, login: ClaudeLoginToken | undefined): T {
+  if (login) Object.defineProperty(env, HOST_MODEL_LOGIN, { value: Object.freeze({ ...login }), enumerable: true, configurable: true, writable: false });
+  else delete (env as Record<symbol, unknown>)[HOST_MODEL_LOGIN];
+  return env;
+}
+
+/** The host's login `env` carries for its run, if any (providerFor puts the run's requests on it). */
+export function hostModelLoginOf(env: object): ClaudeLoginToken | undefined {
+  const login = (env as Record<symbol, unknown>)[HOST_MODEL_LOGIN];
+  return login !== undefined && typeof (login as { token?: unknown }).token === "function" ? (login as ClaudeLoginToken) : undefined;
+}

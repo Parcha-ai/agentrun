@@ -387,6 +387,30 @@ export async function messageCheckKnown(runners: Pick<Runners, "live">, build: s
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsMessageCheck(row.version, build));
 }
 
+/** The first release whose runners know a run on a model login its host supplies (modellogin/1, model-access.ts): its
+ *  runner reads the launch's `model_access` and checks it again at each claim (claimRefusal). A runner before it reads
+ *  the launch without it and would run the run on a key. By RUN_TOOL_DENIES_FLOOR's rule: two past the newest release
+ *  tag when the change lands (v0.1.0-beta.1120 when this was written); once it has shipped, the floor moves down to the
+ *  first release tag that carries it. */
+export const MODEL_LOGIN_FLOOR = "0.1.0-beta.1122";
+
+/** Whether a runner whose row says `version` knows `model_access` (MODEL_LOGIN_FLOOR), by knowsLearn's rule. */
+export function knowsModelLogin(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(MODEL_LOGIN_FLOOR, version, server);
+}
+
+/** Refuses a start with `model_access` while a runner that does not know it (knowsModelLogin) is there: such a runner
+ *  could claim the run and run it on a key. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and run it on a model key, never on its host's login");
+}
+
+/** Whether every runner seen within RUNNER_STALE_MS knows `model_access` (knowsModelLogin), or none is there: half of
+ *  features.model_login. */
+export async function modelLoginKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsModelLogin(row.version, build));
+}
+
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
 
 export function knowsOperatorSystem(version: string | null, server: string = RUNNER_VERSION): boolean {

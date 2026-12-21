@@ -146,7 +146,8 @@ import { bindDirectWeb, FAUX_WEB_ENV, fetchOptions, webOf, withWebApproval } fro
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
 import { runnerSendDay } from "../browser-sends.js";
-import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
+import { launchOnItsDisk, personStarted, readLaunchBody, type RunLaunch } from "../run-launch.js";
+import { claimRefusal, MODEL_ACCESS_CODES } from "../model-access.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, RunRow, Store } from "../store/store.js";
 import type { MonidPinBody } from "../store/index.js";
@@ -2062,6 +2063,20 @@ export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data"
   await refuseHarnessOff(deps, harness);
   // A pane's process is its CLI's harness, whatever the agent's is: that one must be offered too.
   if (launch.pane !== undefined) await refuseHarnessOff(deps, paneHarnessOf(launch.pane));
+  // A run on a model login its host supplies (model-access.ts) runs only where nothing else could pay for it or read its
+  // login, checked again here as its start checked it: its launch outlives the server that wrote it. Never this machine's
+  // own login, never a key.
+  if (launch.modelAccess) {
+    const refusal = claimRefusal({
+      isolation: isolation.kind, harness, inRunner: runsInRunner(harness, launch), personStarted: personStarted(launch),
+      learns: launch.learning !== undefined, subagents: launch.subagents?.enabled === true, model: launch.model,
+      modelKey: (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, runId)) !== undefined,
+      // No runner of this build fetches a host's login yet: every such claim is refused here, never run on a key.
+      source: false,
+    });
+    // Its login missing is the sign-in its harness needs (failure harness_signin); any other is the run refused here.
+    if (refusal) throw new ClaimRefused(refusal.words, { failure: refusal.code === MODEL_ACCESS_CODES.noSource ? "harness_signin" : "refused" });
+  }
   // A recipe's harness reads its install, its check's note and its owner's sign-in, each the server user's alone: never
   // opened to a slot's user (the sign-in least of all), so where each run is a user of its own it is refused here. And a
   // plan-billed one's run that no person started (a schedule's, a trigger's) never runs on its owner's sign-in: only on

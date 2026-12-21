@@ -1242,6 +1242,12 @@ export type RunCreateInline = {
   };
   github?: "operator";
   egress?: "open";
+  model_access?: {
+    kind: "host_login";
+    provider: "claude";
+    connection_id: string;
+    generation: number;
+  };
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1369,6 +1375,12 @@ export type RunCreate = {
   };
   github?: "operator";
   egress?: "open";
+  model_access?: {
+    kind: "host_login";
+    provider: "claude";
+    connection_id: string;
+    generation: number;
+  };
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1843,6 +1855,7 @@ export type Features = {
   message_check?: boolean;
   run_onepassword?: boolean;
   github_operator?: boolean;
+  model_login?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
   run_mcp_grants?: boolean;

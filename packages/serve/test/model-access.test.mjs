@@ -1,0 +1,272 @@
+// RunCreate `model_access` (modellogin/1): a run may name a model login its host supplies. Its start refuses, each with a
+// typed code at `model_access`, everything that would let a key pay for it or another run read its login: no host (launch
+// hook), runs not each a user of their own, a model key beside it (which would otherwise win), another harness or model,
+// another way of running, learning, sub-agents, the fal tool and web tools that spend a model on the server's key. A
+// gateway server that holds no key never asks such a run for one, and its model is pinned to Anthropic's own before any
+// gateway routing. A claim checks the same again and, with no way yet to fetch the login from its host, refuses it rather
+// than run it on a key. The login reaches a run's model routes through its own carrier, never this machine's own login's.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { agent, serve } from "./support.mjs";
+import { mintSecret } from "../dist/standard-webhooks.js";
+
+const {
+  claimRefusal, hostLoginAnswers, hostLoginModel, hostModelLoginOf, MODEL_ACCESS_CODES: CODES, modelAccessBodyIssues, modelAccessOf,
+  modelAccessRunIssues, modelLoginServed, withHostModelLogin,
+} = await import("../dist/model-access.js");
+const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
+const { HOST_LOGIN_KEY, keyTargetOf, modelKeyMisfit, serverKeyMissing } = await import("../dist/run-model-key.js");
+const { ANTHROPIC_ORIGIN, HarnessUnavailable, providerFor } = await import("../dist/provider.js");
+const { withClaudeLogin } = await import("../dist/claude-login.js");
+const { staysInRunner } = await import("../dist/runner/run-child-host.js");
+const { openSqliteStore, sealRunLaunch } = await import("../dist/store/index.js");
+const { prepareLaunch } = await import("../dist/runs-over-store.js");
+const { webModelSpends } = await import("../dist/decisions.js");
+const { MODEL_LOGIN_FLOOR, modelLoginKnown } = await import("../dist/runner/presence.js");
+
+const ACCESS = { kind: "host_login", provider: "claude", connection_id: "conn-0001", generation: 3 };
+const HOST = { launchHook: true, isolation: "uid" };
+const GATEWAY = "https://gateway.example.test";
+const codes = (issues) => issues.map((issue) => issue.code);
+
+test("model_access reads only its one shape, and a launch keeps it across a write and a read; one kept that can't be read makes the launch unreadable, never a run on a key", () => {
+  assert.deepEqual(modelAccessOf(ACCESS), { kind: "host_login", provider: "claude", connectionId: "conn-0001", generation: 3 });
+  for (const wrong of [
+    undefined, null, "host_login", { ...ACCESS, kind: "key" }, { ...ACCESS, provider: "openai" }, { ...ACCESS, extra: 1 },
+    { ...ACCESS, connection_id: "" }, { ...ACCESS, connection_id: "has space" }, { ...ACCESS, connection_id: "x".repeat(129) },
+    { ...ACCESS, generation: -1 }, { ...ACCESS, generation: 1.5 }, { ...ACCESS, generation: "3" },
+    { kind: "host_login", provider: "claude", connection_id: "conn-0001" },
+  ]) assert.equal(modelAccessOf(wrong), undefined, JSON.stringify(wrong));
+  const launch = { input: { content: "hi" }, title: "hi", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, modelAccess: modelAccessOf(ACCESS) };
+  const body = launchBody(launch);
+  assert.deepEqual(body.model_access, ACCESS, "kept as the create body named it, never a credential");
+  assert.deepEqual(readLaunchBody(body).modelAccess, launch.modelAccess);
+  assert.equal(readLaunchBody({ ...body, model_access: { ...ACCESS, generation: "three" } }), undefined, "an unreadable one makes the whole launch unreadable");
+  assert.equal(readLaunchBody(launchBody({ ...launch, modelAccess: undefined })).modelAccess, undefined, "a run without one keeps none");
+});
+
+test("the server takes model_access only with a launch hook and a user of its own per run; the body's own fields that would run it another way are refused, each with its code", () => {
+  assert.equal(modelLoginServed(HOST), true);
+  assert.equal(modelLoginServed({ launchHook: false, isolation: "uid" }), false);
+  assert.equal(modelLoginServed({ launchHook: true, isolation: "process" }), false);
+  assert.deepEqual(modelAccessBodyIssues({ input: {} }, { launchHook: false, isolation: "process" }), [], "a body without it is never refused for it");
+  assert.deepEqual(modelAccessBodyIssues({ model_access: ACCESS }, HOST), []);
+  assert.deepEqual(codes(modelAccessBodyIssues({ model_access: { ...ACCESS, generation: -1 } }, HOST)), [CODES.shape]);
+  assert.deepEqual(codes(modelAccessBodyIssues({ model_access: ACCESS }, { launchHook: false, isolation: "uid" })), [CODES.noHost]);
+  assert.deepEqual(codes(modelAccessBodyIssues({ model_access: ACCESS }, { launchHook: true, isolation: "process" })), [CODES.isolation]);
+  for (const [field, value] of [["pane", "claude"], ["hold", true], ["hold_minutes", 5], ["media_program", {}], ["trigger_firing", {}]]) {
+    assert.deepEqual(codes(modelAccessBodyIssues({ model_access: ACCESS, [field]: value }, HOST)), [CODES.mode], field);
+  }
+  assert.deepEqual(codes(modelAccessBodyIssues({ model_access: ACCESS, learning: "use" }, HOST)), [CODES.learning]);
+  assert.deepEqual(codes(modelAccessBodyIssues({ model_access: ACCESS, subagents: { max_threads: 2 } }, HOST)), [CODES.subagents], "sub-agents on by default are refused");
+  assert.deepEqual(modelAccessBodyIssues({ model_access: ACCESS, subagents: { enabled: false } }, HOST), [], "sub-agents turned off are not");
+  assert.ok(modelAccessBodyIssues({ model_access: ACCESS, pane: "claude" }, HOST).every((issue) => issue.field === "model_access"));
+});
+
+test("a run on its host's login is pinned to Anthropic's own Claude model, one the gateway names included; any other model, harness or way of running, a model key, learning, fal or web tools that spend on the server's key are refused", () => {
+  assert.deepEqual(hostLoginModel({ provider: "anthropic", modelId: "claude-sonnet-5.5" }, "agent-model"), { provider: "anthropic", modelId: "claude-sonnet-5-5" });
+  assert.deepEqual(hostLoginModel({ provider: "agent-model", modelId: "claude-opus-5-5" }, "agent-model"), { provider: "anthropic", modelId: "claude-opus-5-5" }, "the gateway's Claude model, pinned to Anthropic's own");
+  assert.deepEqual(hostLoginModel({ provider: "agent-model", modelId: "anthropic/claude-opus-5-5" }, "agent-model"), { provider: "anthropic", modelId: "claude-opus-5-5" });
+  for (const model of [undefined, { provider: "agent-model", modelId: "gpt-6" }, { provider: "agent-model", modelId: "fireworks/claude-x" }, { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, { provider: "openai", modelId: "gpt-6" }, { provider: "anthropic", modelId: "not-claude" }]) {
+    assert.equal(hostLoginModel(model, "agent-model"), undefined, JSON.stringify(model));
+  }
+  assert.equal(hostLoginModel({ provider: "agent-model", modelId: "claude-opus-5-5" }), undefined, "with no gateway named, only Anthropic's own");
+  const ok = { kind: "agentic", harness: "claude-agent", model: { provider: "agent-model", modelId: "claude-sonnet-5-5" }, tools: ["bash", "web_fetch"], webSpends: false };
+  assert.deepEqual(modelAccessRunIssues(ok, "agent-model"), []);
+  const cases = [
+    [{ ownModelKey: true }, CODES.modelKey],
+    [{ kind: "workflow" }, CODES.mode],
+    [{ mode: "trigger's run" }, CODES.mode],
+    [{ harness: "codex" }, CODES.harness],
+    [{ model: { provider: "agent-model", modelId: "gpt-6" } }, CODES.model],
+    [{ model: undefined }, CODES.model],
+    [{ learns: true }, CODES.learning],
+    [{ tools: ["fal"] }, CODES.paidTool],
+    [{ webSpends: true }, CODES.webModel],
+  ];
+  for (const [change, code] of cases) assert.deepEqual(codes(modelAccessRunIssues({ ...ok, ...change }, "agent-model")), [code], JSON.stringify(change));
+  assert.deepEqual(modelAccessRunIssues({ ...ok, tools: ["bash"], webSpends: true }, "agent-model"), [], "with no web tool, nothing spends on Jev");
+});
+
+test("web tools spend on the server's key only where its web would: on TypeSafe's key, the operator's route, or the operator's page check beside the run's gateway route; never on the gateway route alone, an OpenRouter key, an unavailable route, or with Jev off", () => {
+  const OPERATOR = { AGENT_MODEL_BASE_URL: GATEWAY, AGENTRUN_JEV_OPERATOR_KEY: "test-operator-key" };
+  assert.equal(webModelSpends({}, false), false, "no Jev at all");
+  assert.equal(webModelSpends({ TYPESAFE_API_KEY: "test-key" }, false), true);
+  assert.equal(webModelSpends({ TYPESAFE_API_KEY: "test-key" }, true), false, "Jev off in the run's plane");
+  assert.equal(webModelSpends({ TYPESAFE_API_KEY: "test-key", AGENTRUN_WEB_JEV_OFF: "1" }, false), false, "Jev off for web tools on the server");
+  assert.equal(webModelSpends({ OPENROUTER_API_KEY: "test-key" }, false), false, "an OpenRouter key never runs the web's Jev");
+  assert.equal(webModelSpends({ AGENT_MODEL_BASE_URL: GATEWAY }, false), false, "the gateway route spends only a run's own key");
+  assert.equal(webModelSpends({ ...OPERATOR, AGENTRUN_JEV_ROUTE: "operator_gateway" }, false), true);
+  assert.equal(webModelSpends({ ...OPERATOR, AGENTRUN_JEV_ROUTE: "run_gateway" }, false), true, "the page check beside the run's route spends the operator's key");
+  assert.equal(webModelSpends({ AGENT_MODEL_BASE_URL: GATEWAY, AGENTRUN_JEV_ROUTE: "run_gateway" }, false), false, "no operator key: only a run's own key");
+  assert.equal(webModelSpends({ AGENT_MODEL_BASE_URL: GATEWAY, AGENTRUN_JEV_ROUTE: "operator_gateway" }, false), false, "unavailable: no operator key");
+  assert.equal(webModelSpends({ TYPESAFE_API_KEY: "test-key", AGENTRUN_JEV_ROUTE: "run_gateway" }, false), false, "unavailable: no gateway, and the hosted route wins over the key");
+});
+
+test("readiness: a start on its host's login is checked as one whose model needs no key here, and a spend cap's price is still asked; any other start is checked as before", async () => {
+  assert.equal(hostLoginAnswers({ model: true }), true, "a model with no key or route here");
+  assert.equal(hostLoginAnswers({ model: true, unpriced: true }), false, "a cap still needs the model's price");
+  assert.equal(hostLoginAnswers({ tool: "web_search" }), false, "a tool is no model");
+  const revision = { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: "anthropic/claude-sonnet-5-5", tools: [] } };
+  const entry = { agent: { id: "coder", name: "coder" }, revision, version: 1 };
+  const seen = [];
+  // The start stops at its readiness check, which records what it was asked.
+  const deps = {
+    runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }), inputIssuesOf: async () => [], explainRun: async (issues) => issues,
+    told: (error) => error, readyFiles: async () => {}, planeEnv: () => ({}), fallbackPlace: async () => ({ mode: "runner" }),
+    runnable: async (_revision, _place, options) => { seen.push(options); throw new Error("stopped at readiness"); },
+  };
+  for (const body of [{}, { model_access: ACCESS }]) await assert.rejects(prepareLaunch(deps, entry, { input: { content: "hi" }, ...body }), /stopped at readiness/);
+  assert.deepEqual(seen.map((options) => options.hostLogin), [undefined, true]);
+});
+
+test("model key admission: a gateway server that holds no key never asks a run on its host's login for one (no 422 model_key_required), and a key beside the login is refused, at its start and on a message, where it would otherwise win", () => {
+  const env = { AGENT_MODEL_BASE_URL: GATEWAY, ANTHROPIC_BASE_URL: GATEWAY };
+  const anthropic = { provider: "anthropic", modelId: "claude-sonnet-5-5" };
+  const plain = keyTargetOf({ model: anthropic }, { kind: "agentic" });
+  const onLogin = keyTargetOf({ model: anthropic, modelAccess: modelAccessOf(ACCESS) }, { kind: "agentic" });
+  assert.equal(onLogin.hostLogin, true);
+  assert.equal(serverKeyMissing(env, plain), true, "a run on a key, on a gateway with none, is asked for one");
+  assert.equal(serverKeyMissing(env, onLogin), false, "a run on its host's login is not");
+  assert.equal(modelKeyMisfit(env, plain), undefined, "a key fits a run on a key");
+  assert.equal(modelKeyMisfit(env, onLogin), HOST_LOGIN_KEY, "and is refused beside its host's login");
+  assert.equal(modelKeyMisfit({}, onLogin), HOST_LOGIN_KEY, "whatever gateway the server has");
+});
+
+test("providerFor: a model env carrying its host's login sends Anthropic's own Claude model to Anthropic on that login, before the gateway or this machine's login, whatever key is set or switched off; any other model or wire is refused", () => {
+  const login = { token: () => "never-read-here" };
+  const local = { token: () => "this-machines-login" };
+  const anthropic = { provider: "anthropic", modelId: "claude-sonnet-5.5" };
+  const env = withHostModelLogin({ AGENT_MODEL_BASE_URL: GATEWAY, AGENT_MODEL_API_KEY: "gw-key", ANTHROPIC_BASE_URL: GATEWAY, ANTHROPIC_API_KEY: "a-key", AGENTRUN_CLAUDE_CODE_LOGIN: "off" }, login);
+  assert.equal(hostModelLoginOf(env).token, login.token);
+  assert.equal(hostModelLoginOf(withClaudeLogin({}, local)), undefined, "this machine's own login is not its carrier");
+  const provider = providerFor("anthropic-messages", env, anthropic, "claude-agent");
+  assert.equal(provider.origin, ANTHROPIC_ORIGIN);
+  assert.equal(provider.billing, "plan");
+  assert.equal(provider.modelId, "claude-sonnet-5-5");
+  assert.equal(provider.login.token, login.token);
+  assert.equal(providerFor("anthropic-messages", withClaudeLogin({ ...env }, local), anthropic, "claude-agent").login.token, login.token, "never this machine's login in its place");
+  // Control: the same env without the host's login sends the model to the gateway on its key.
+  const keyed = providerFor("anthropic-messages", { AGENT_MODEL_BASE_URL: GATEWAY, AGENT_MODEL_API_KEY: "gw-key", ANTHROPIC_BASE_URL: GATEWAY, ANTHROPIC_API_KEY: "a-key" }, anthropic, "claude-agent");
+  assert.equal(new URL(keyed.origin).origin, GATEWAY);
+  assert.equal(keyed.login, undefined);
+  assert.throws(() => providerFor("anthropic-messages", env, { provider: "agent-model", modelId: "claude-sonnet-5-5" }, "claude-agent"), HarnessUnavailable, "a gateway's model is never sent on it");
+  assert.throws(() => providerFor("openai-responses", env, { provider: "openai", modelId: "gpt-6" }, "codex"), HarnessUnavailable);
+  assert.equal(hostModelLoginOf(withHostModelLogin(env, undefined)), undefined, "a carrier set to none carries none");
+});
+
+test("a claim checks a run on its host's login again: each refusal in order, and with no way yet to fetch the login from its host, it is refused rather than run on a key", () => {
+  const ok = { isolation: "uid", harness: "claude-agent", inRunner: false, personStarted: true, learns: false, subagents: false, model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, modelKey: false, source: true };
+  assert.equal(claimRefusal(ok), undefined);
+  const cases = [
+    [{ isolation: "process" }, CODES.isolation],
+    [{ harness: "codex" }, CODES.harness],
+    [{ inRunner: true }, CODES.harness],
+    [{ personStarted: false }, CODES.mode],
+    [{ modelKey: true }, CODES.modelKey],
+    [{ learns: true }, CODES.learning],
+    [{ subagents: true }, CODES.subagents],
+    [{ model: { provider: "agent-model", modelId: "claude-sonnet-5-5" } }, CODES.model],
+    [{ source: false }, CODES.noSource],
+  ];
+  for (const [change, code] of cases) assert.equal(claimRefusal({ ...ok, ...change }).code, code, JSON.stringify(change));
+  assert.equal(claimRefusal({ ...ok, isolation: "process", modelKey: true, source: false }).code, CODES.isolation, "the first in order is the one named");
+});
+
+test("per-run process (run-child-host staysInRunner): a run on its host's login is refused at its claim, under one user, with a model key, and on this runner, which cannot fetch its login yet; a run without it is not", async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "model-access-claim-"));
+  const store = await openSqliteStore({ dataDir: dir, role: "server" });
+  t.after(async () => {
+    await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const sealKey = Buffer.alloc(32, 9);
+  const users = { kind: "uid", helper: "/nonexistent/agentrun-runas", first: 0, slots: 1 };
+  const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, modelAccess: modelAccessOf(ACCESS) };
+  // The run's launch as the store keeps it: its body, and a sealed model key for the run that holds one.
+  const launches = { plain: { body: launchBody(launch), sealed: null }, keyed: { body: launchBody(launch), sealed: sealRunLaunch(sealKey, "keyed", { model: { key: "run-key-1", origin: GATEWAY } }) } };
+  const runs = { ...store.runs, launch: async (runId) => launches[runId] ?? launches.plain };
+  const deps = { store: { ...store, runs }, sealKey, env: {}, data: dir };
+  const refused = (runId, isolation, code) => assert.rejects(staysInRunner(deps, "claude-agent", launch, runId, isolation), (error) => {
+    assert.equal(error.name, "ClaimRefused");
+    assert.match(error.message, /model login its host supplies/);
+    const expected = claimRefusal({ isolation: isolation.kind, harness: "claude-agent", inRunner: false, personStarted: true, learns: false, subagents: false, model: launch.model, modelKey: runId === "keyed", source: false });
+    assert.equal(expected.code, code);
+    assert.equal(error.message, expected.words);
+    return true;
+  });
+  await refused("plain", { kind: "process", why: "test" }, CODES.isolation);
+  await refused("keyed", users, CODES.modelKey);
+  await refused("plain", users, CODES.noSource);
+  const { modelAccess: _, ...without } = launch;
+  assert.deepEqual(await staysInRunner(deps, "claude-agent", without, "plain", users), { stays: false, login: undefined }, "a run on a key is a process of its own, as before");
+});
+
+test("on the server: capabilities say model_login, a server token alone may send model_access, and a server with no host, or whose runs share one user, refuses it with its code", { timeout: 120_000 }, async (t) => {
+  const bare = await serve(t, { runner: false });
+  assert.equal((await bare.api("GET", "/capabilities")).body.features.model_login, false);
+  assert.equal((await bare.api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-sonnet-5-5" }))).status, 201);
+  const noHost = await bare.api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: ACCESS });
+  assert.equal(noHost.status, 422, JSON.stringify(noHost.body));
+  assert.ok(noHost.body.error.fields.every((field) => field.field === "model_access"), JSON.stringify(noHost.body.error.fields));
+  assert.ok(codes(noHost.body.error.fields).includes(CODES.noHost), JSON.stringify(noHost.body.error.fields));
+  const inline = await bare.api("POST", "/runs", { external: { source: "example", kind: "coder", id: "one", version: "1" }, definition: { name: "Coder", instructions: "Answer.", skills: [], tools: [], harness: "claude-agent" }, input: { content: "hi" }, model_access: ACCESS });
+  assert.equal(inline.status, 422, JSON.stringify(inline.body));
+  await bare.stop();
+
+  const hooked = await serve(t, { runner: false, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
+  // A test's server runs each run as its own user (no helper here): never a user of its own per run.
+  assert.equal((await hooked.api("GET", "/capabilities")).body.features.model_login, false);
+  assert.equal((await hooked.api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-sonnet-5-5" }))).status, 201);
+  const shared = await hooked.api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: ACCESS, pane: "claude", learning: "use" });
+  assert.equal(shared.status, 422, JSON.stringify(shared.body));
+  assert.deepEqual(codes(shared.body.error.fields.filter((field) => field.field === "model_access")), [CODES.isolation, CODES.mode, CODES.learning], JSON.stringify(shared.body.error.fields));
+  const malformed = await hooked.api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: { ...ACCESS, provider: "openai" } });
+  assert.equal(malformed.status, 422);
+  assert.deepEqual(malformed.body.error.fields.map((field) => [field.field, field.reason, field.code]), [["model_access", "wrong_type", CODES.shape]]);
+  assert.deepEqual((await hooked.api("GET", "/runs")).body.runs, [], "nothing was written");
+});
+
+test("a runner of an earlier build would run model_access on a key: a start with it is 503 while one is there, nothing written, and the capability waits for every runner; ordinary starts are taken", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t, { runner: false, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
+  assert.equal((await api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-sonnet-5-5" }))).status, 201);
+  const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 4 };
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1000" });
+  assert.equal(await modelLoginKnown(store.runners), false);
+  const refused = await api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: ACCESS });
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "unavailable");
+  assert.match(refused.body.error.message, /runner-old at 0\.1\.0-beta\.1000/);
+  assert.deepEqual((await api("GET", "/agents/coder/runs")).body.runs, [], "nothing was written");
+  assert.equal((await api("POST", "/agents", agent("writer"))).status, 201);
+  assert.equal((await api("POST", "/agents/writer/runs", { input: { content: "hi" } })).status, 202, "a start without it is taken");
+  // The runner rolled to the floor: the start is checked as any other (this test's server refuses it for its one user).
+  await store.runners.put({ ...runner, version: MODEL_LOGIN_FLOOR });
+  assert.equal(await modelLoginKnown(store.runners), true);
+  const checked = await api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: ACCESS });
+  assert.equal(checked.status, 422, JSON.stringify(checked.body));
+  assert.ok(codes(checked.body.error.fields).includes(CODES.isolation));
+});
+
+test("a console key may start ordinary runs but cannot send model_access (403, by name)", { timeout: 120_000 }, async (t) => {
+  const { randomBytes } = await import("node:crypto");
+  const { call, client, cookieOf, withEnv } = await import("./support.mjs");
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const server = await serve(t, { accounts: true, openSetup: true, runner: false, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
+  const origin = `http://127.0.0.1:${server.port}`;
+  const setup = await call(server.port, { method: "POST", path: "/v2/setup", headers: { origin, "content-type": "application/json" }, body: { password: "not-a-secret" } });
+  const headers = { origin, cookie: cookieOf(setup) };
+  const session = client(server.baseUrl, null);
+  const made = await session("POST", "/settings/api-keys", { name: "app" }, headers);
+  assert.equal(made.status, 201);
+  assert.equal((await server.api("POST", "/agents", agent("writer"))).status, 201);
+  for (const auth of [headers, { authorization: `Bearer ${made.body.api_key}` }]) {
+    const refused = await session("POST", "/agents/writer/runs", { input: { content: "hi" }, model_access: ACCESS }, auth);
+    assert.equal(refused.status, 403, JSON.stringify(refused.body));
+    assert.equal(refused.body.error.details.reason, CODES.serverToken);
+    assert.equal((await session("POST", "/agents/writer/runs", { input: { content: "hi" } }, auth)).status, 202);
+  }
+});
