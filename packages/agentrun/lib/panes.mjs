@@ -6,7 +6,7 @@
 // as for `agentrun codex`. Neither command makes one.
 import { printable } from "./follow.mjs";
 import { refusalExit } from "./login.mjs";
-import { AGENT_ID, boundAgent, call, githubRepo, ID, noRoute, originOf, paneNameRefusal, panesOf, REFUSED, targetFlags } from "./pane.mjs";
+import { AGENT_ID, boundAgent, call, githubRepo, ID, noRoute, originOf, paneNameRefusal, paneRefusalWords, panesOf, REFUSED, targetFlags } from "./pane.mjs";
 
 /** The exit for a server that has no such route (cli.mjs: 5, the command not offered there). */
 const UNSUPPORTED = 5;
@@ -63,7 +63,7 @@ export const PANES_LS = {
     const read = await panesOf({ cli, target, io, agent });
     if (read.unsupported) throw cli.fail(UNSUPPORTED, `${say}: this server doesn't list panes yet.`);
     // A token refused (401, 403) exits 4, as every command's does.
-    if (read.refused) throw cli.fail(refusalExit(read.refused.status), `${say}: ${plain(read.refused.code)}: ${plain(read.refused.message)}`);
+    if (read.refused) throw cli.fail(refusalExit(read.refused.status), `${say}: ${paneRefusalWords(read.refused)}`);
     const most = read.max === null ? "no maximum of live panes" : `at most ${read.max} live at once`;
     if (!read.panes.length) return io.stdout.write(`Agent ${agent} has no live panes (${most}).\n`), 0;
     io.stdout.write(`Agent ${agent}: ${read.panes.length} pane${read.panes.length === 1 ? "" : "s"}, ${most}.\n${panesTable(read.panes)}\n`);
@@ -90,11 +90,11 @@ export const PANES_RM = {
       const folder = typeof gone.answer?.folder === "string" ? ` and its folder ${plain(gone.answer.folder)}` : "";
       return io.stdout.write(`Removed pane ${name}${folder} of agent ${agent}.\n`), 0;
     }
-    const { status, code, message, details } = gone.refused;
+    const { status, code, details } = gone.refused;
     if (noRoute(gone.refused)) throw cli.fail(UNSUPPORTED, `${say}: this server doesn't support deleting panes yet.`);
-    const words = `${plain(code)}: ${plain(message)}`;
+    const words = paneRefusalWords(gone.refused);
     if (status === 401 || status === 403) throw cli.fail(refusalExit(status), `${say}: ${words}`);
-    if (status === 404) throw cli.fail(1, `${say}: agent ${agent} has no pane ${name} to remove (${words}). \`agentrun panes ls\` lists its panes.`);
+    if (status === 404 && code === "not_found") throw cli.fail(1, `${say}: agent ${agent} has no pane ${name} to remove (${words}). \`agentrun panes ls\` lists its panes.`);
     // Live (or main): the server's words, and for a live one how to end it first, on the server this command named.
     const live = status === 409 && typeof details?.run_id === "string" && ID.test(details.run_id) ? ` To end it: agentrun runs stop ${details.run_id}${targetFlags(values)}` : "";
     throw cli.fail(1, `${say}: pane ${name} of agent ${agent} was not removed: ${words}${live && !/[.!?]$/.test(words) ? "." : ""}${live}`);

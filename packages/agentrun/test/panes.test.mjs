@@ -72,7 +72,7 @@ async function panesServer(t, { panes, listing, removals = {}, route, agents = [
     for await (const chunk of req) void chunk;
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     seen.push(`${req.method} ${req.url}`);
-    const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+    const json = (status, value) => value === undefined ? res.writeHead(status).end() : res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
     if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return agentsRefusal ? json(...agentsRefusal) : json(200, { agents, next_cursor: null });
     if (req.method === "GET" && req.url === at && listing) return json(...listing);
     if (req.method === "GET" && req.url === at && panes) return json(200, panes);
@@ -123,7 +123,7 @@ test("agentrun panes ls: the agent's panes as a table (name, run, CLI, state, fo
   const none = await cli(env, ["panes", "ls", "--agent", "widget", "--base-url", empty.base]);
   assert.equal(none.out, "Agent widget has no live panes (no maximum of live panes).\n");
 
-  const older = await panesServer(t);
+  const older = await panesServer(t, { listing: [404, { error: { code: "not_found", message: "no route /agents/widget/panes" } }] });
   const old = await cli(env, ["panes", "ls", "--agent", "widget", "--base-url", older.base]);
   assert.equal(old.code, 5);
   assert.match(old.err, /agentrun panes ls: this server doesn't list panes yet\./);
@@ -304,14 +304,16 @@ test("agentrun panes ls with no maximum lists 200,000 panes as one table", { tim
   assert.equal(lines[199_999 + 2], "p199999  run-199999  codex  running  wt/widget/p199999");
 });
 
-test("a JSON 404 with no code is the server's own answer, not a missing route: rm and ls say it and exit 1, not 5", { timeout: 60_000 }, async (t) => {
-  const { env: base0 } = scratch("panes-json-404");
-  const env = { ...base0, AGENTRUN_API_KEY: TOKEN };
-  const { base } = await panesServer(t, { listing: [404, { detail: "no agent" }], removals: { "feat-x": [404, { detail: "no pane" }] } });
-  const rm = await cli(env, ["panes", "rm", "feat-x", "--agent", "widget", "--base-url", base]);
-  assert.equal(rm.code, 1, rm.err);
-  assert.equal(rm.err, "agentrun panes rm: agent widget has no pane feat-x to remove (http_404: HTTP 404). `agentrun panes ls` lists its panes.\n");
-  const ls = await cli(env, ["panes", "ls", "--agent", "widget", "--base-url", base]);
-  assert.equal(ls.code, 1, ls.err);
-  assert.equal(ls.err, "agentrun panes ls: http_404: HTTP 404\n");
-});
+for (const [kind, body] of [["empty", undefined], ["proxy", { message: "Not Found" }], ["detail only", { detail: "no pane" }]]) {
+  test(`panes ls and rm: a 404 without a server error (${kind}) is unexpected, not evidence of a missing route or pane`, async (t) => {
+    const { env } = scratch("panes-404");
+    const refusal = [404, body];
+    const { base } = await panesServer(t, { listing: refusal, removals: { "feat-x": refusal } });
+    for (const args of [["ls"], ["rm", "feat-x"]]) {
+      const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["panes", ...args, "--agent", "widget", "--base-url", base]);
+      assert.equal(out.code, 1, out.err);
+      assert.match(out.err, /unexpected response \(HTTP 404\)/);
+      assert.doesNotMatch(out.err, /has no pane|doesn't (list|support)/);
+    }
+  });
+}
