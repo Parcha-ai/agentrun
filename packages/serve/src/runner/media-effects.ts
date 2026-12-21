@@ -8,7 +8,7 @@ import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
 import { falHidden } from "../fal-price.js";
 import type { PaidBooking } from "../paid-calls.js";
 import { mediaAssets, type MediaPin, type MediaResolver } from "./media-assets.js";
-import { driveMediaJob, type MediaJobState, type MediaReceipt } from "./media-job.js";
+import { driveMediaJob, MEDIA_UNPRICED_MARKS, type MediaJobState, type MediaReceipt } from "./media-job.js";
 import { MediaProblem } from "./media-failure.js";
 import { runMediaProgram, type MediaCall, type MediaProgram, type MediaRecord, type MediaStep } from "./media-program.js";
 
@@ -208,6 +208,9 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
   let requested: string | undefined;
   let current: MediaCall | undefined;
   let exceeded = history.some((entry) => entry.type === "overrun");
+  // The run's answered jobs whose unpriced hold their completed result freed (unpricedSubmit): at most
+  // MEDIA_UNPRICED_MARKS a run, so the cap still bounds the rest.
+  let marked = history.filter((entry) => entry.type === "answer" && entry.receipt?.unpricedSubmit === true).length;
   const checkCap = async () => {
     if (!exceeded && await host.overrun()) {
       exceeded = true;
@@ -289,6 +292,7 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
         }
         const job = await driveMediaJob({
           ...(host.capUsd !== undefined ? { capUsd: host.capUsd } : {}),
+          unpricedMarksLeft: Math.max(0, MEDIA_UNPRICED_MARKS - marked),
           runId: host.runId, index, digest, model, signal: host.signal, gateway: host.gateway, ...(host.tools ? { tools: host.tools } : {}),
           paid: { ...host.paid, admit: async (...args) => { await admit(); return host.paid.admit(...args); },
             settle: (...args) => host.paid.settle(...args) }, ...(prior ? { prior } : {}),
@@ -342,6 +346,7 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
     }
     const record = { index, kind, digest, result };
     await host.persist({ type: "answer", record, ...(receipt ? { receipt } : {}) });
+    if (receipt?.unpricedSubmit === true) marked += 1;
     records.push(record);
     saving = undefined;
     prior = undefined;

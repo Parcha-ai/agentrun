@@ -211,6 +211,7 @@ export async function runAndRevision(deps: Pick<AdapterSpecDeps, "store" | "clai
  *  agent and run reads, and the live-viewer seam the browser tool writes through), the data directory a Mode 1 run folder
  *  sits in, the model route, and the key the live-viewer tokens are sealed under. One per runner, not per claim. */
 export interface AdapterSpecDeps extends DirectDeps {
+  readonly testModelLoginBaseUrl?: string;
   readonly mcpTools?: import("./mcp-run.js").McpToolsFor;
   /** The same trusted sink used by mediaTools, available even without a media workspace or run key. */
   readonly mediaOutcomeHost?: Pick<import("../tool-admission.js").ToolHost, "toolOutcome">;

@@ -264,11 +264,11 @@ export type SearchAsk = { objective: string; queries: string[]; n: number; after
  *  and for the one query where no queries are; with neither, the one query is the objective's first QUERY_MAX
  *  characters. An objective of "" asks nothing. */
 export function searchArgs(args: Record<string, unknown>, nowMs: number = Date.now()): SearchAsk {
-  const text = (value: unknown, max: number) => (typeof value === "string" ? value.trim().slice(0, max) : "");
+  const text = (value: unknown, max: number) => (typeof value === "string" ? cutAt(value.trim(), max) : "");
   const query = text(args.query, OBJECTIVE_MAX);
   const objective = text(args.objective, OBJECTIVE_MAX) || query;
   const given = Array.isArray(args.queries) ? args.queries.map((one) => text(one, QUERY_MAX)).filter(Boolean) : [];
-  const queries = [...new Set(given.length ? given : [query.slice(0, QUERY_MAX) || objective.slice(0, QUERY_MAX)])].filter(Boolean).slice(0, QUERIES_MAX);
+  const queries = [...new Set(given.length ? given : [cutAt(query, QUERY_MAX) || cutAt(objective, QUERY_MAX)])].filter(Boolean).slice(0, QUERIES_MAX);
   const after = afterOf(args.after, nowMs);
   return { objective, queries, n: Math.max(1, Math.min(RESULTS_MAX, Math.floor(Number(args.n) || RESULTS_DEFAULT))), ...(after ? { after } : {}) };
 }

@@ -158,6 +158,8 @@ export const RUN_ENV_DYNAMIC_READS = new Map([
   ["serve/src/chatgpt-plan.ts planOf (env as { [PLAN]?: PlanReader })[PLAN]", 1],
   ["serve/src/claude-login.ts envAtPlace (env as Record<symbol, unknown>)[LOGIN]", 1],
   ["serve/src/claude-login.ts claudeLoginOf (env as Record<symbol, RunLogin | undefined>)[LOGIN]", 1],
+  // HOST_MODEL_LOGIN carries a model login the run's host supplies (model-access.ts) to its model routes. It has no process variable.
+  ["serve/src/model-access.ts hostModelLoginOf (env as Record<symbol, unknown>)[HOST_MODEL_LOGIN]", 1],
   ["serve/src/model-gateway.ts savedGatewayIn (env as Record<symbol, unknown>)[SAVED]", 1],
   ["serve/src/decisions.ts jevRunKeyOf (env as Record<symbol, unknown>)[JEV_RUN_KEY]", 1],
   ["serve/src/jev-operator.ts hostedJev (env as Bound)[BOUND]", 1],

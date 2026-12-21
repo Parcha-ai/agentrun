@@ -25,6 +25,7 @@ const PRICE = {
   "google/nano-banana-3/segment": { unit: "units", unitPrice: 1 },
   "fal-ai/moondream3-preview/segment": { unit: "units", unitPrice: 1 },
   ...Object.fromEntries(["flare", "sunburst"].map((tier) => [`openai/gpt-image-2.5/${tier}/text-to-image`, { unit: "units", unitPrice: 1 }])),
+  "openai/gpt-image-2.6/sunburst/text-to-image": { unit: "units", unitPrice: 1 },
   "microsoft/mai-image-2.7/text-to-image": { unit: "units", unitPrice: 1 },
   "microsoft/mai-image-2.7/flash/text-to-image": { unit: "units", unitPrice: 1 },
   "bria/upscale/image/exact": { unit: "units", unitPrice: 0.08 },
@@ -86,6 +87,13 @@ const priced = [
   ["openai/gpt-image-2.5/flare/text-to-image", { prompt: "a fox", image_size: "portrait_4_3" }, usd(0.1779 + gptText(5))],
   // A prompt is held at its UTF-8 bytes: "日本の狐" is 12.
   ["openai/gpt-image-2.5/flare/text-to-image", { prompt: "日本の狐" }, usd(0.03612 + gptText(12))],
+  // GPT Image 2.6 Sunburst text to image: 2.5's table (2.6's image tokens at high and above), its prompt, and 500
+  // reasoning tokens at $10 per 1M ($0.005), a stated allowance.
+  ["openai/gpt-image-2.6/sunburst/text-to-image", { prompt: "a fox" }, usd(0.03612 + gptText(5) + 0.005)],
+  ["openai/gpt-image-2.6/sunburst/text-to-image", { prompt: "a fox", quality: "xhigh", image_size: "square_hd", output_format: "webp" }, usd(0.09366 + gptText(5) + 0.005)],
+  ["openai/gpt-image-2.6/sunburst/text-to-image", { prompt: "a fox", quality: "max", image_size: { width: 3840, height: 2160 }, num_images: 2, output_format: "jpeg" }, usd(2 * 0.40026 + gptText(5) + 0.005)],
+  // Up to 2,048 bytes of prompt are priced.
+  ["openai/gpt-image-2.5/sunburst/text-to-image", { prompt: "x".repeat(2048) }, usd(0.03612 + gptText(2048))],
   // MAI Image 2.7 text to image: one image, held at 4,096 image tokens.
   ["microsoft/mai-image-2.7/text-to-image", { prompt: "a teapot" }, usd(mai(34, 5, 8))],
   ["microsoft/mai-image-2.7/text-to-image", { prompt: "a teapot", image_size: { width: 768, height: 768 }, resolution: "2K" }, usd(mai(34, 5, 8))],
@@ -234,7 +242,8 @@ const unbounded = [
   // of time", 2.6's bills "reported text output, including reasoning".
   ["openai/gpt-image-2", /reasoning/],
   ["openai/gpt-image-2/edit", /reasoning/],
-  ...["flare", "sunburst"].flatMap((tier) => ["text-to-image", "edit"].map((path) => [`openai/gpt-image-2.6/${tier}/${path}`, /reasoning/])),
+  // Sunburst's text to image is priced at a stated reasoning allowance; Flare's, and both edits, are not.
+  ...[["flare", "text-to-image"], ["flare", "edit"], ["sunburst", "edit"]].map(([tier, path]) => [`openai/gpt-image-2.6/${tier}/${path}`, /reasoning/]),
   // GPT Image 2.5's edits need reference images (image_urls), each billed by its image input tokens: neither fal's
   // pages nor OpenAI's image docs state how an input image is resized or how many tokens it takes at its largest.
   ...["flare", "sunburst"].map((tier) => [`openai/gpt-image-2.5/${tier}/edit`, /reference image/]),
@@ -270,4 +279,56 @@ test("a Nano Banana Lite prompt is held at a token per UTF-8 byte, up to the mod
   assert.equal(huge.units, lite({ image: 1120, thinking: 4096 - 1120, input: 65536 }));
   const edit = unitsBefore("google/nano-banana-lite/edit", "units", { prompt: "猫".repeat(1_000) });
   assert.equal(edit.units, cjk.units);
+});
+
+// GPT Image 2.6 Sunburst's output reports no usage, so a job is booked at its quote: the quote is the price. At the default
+// (high, landscape_4_3, one image), 41 jobs billed fal at most $0.0363 and $0.0323 on average: the quote sits just above
+// the most seen, at the 1024x768 row's $0.03612 plus its prompt and its 500 reasoning tokens, never a multiple of it.
+test("GPT Image 2.6 Sunburst is booked at its quote, which sits just above what fal billed its jobs", async () => {
+  const { falMeter } = await load();
+  const prompt = "a red windmill at dusk, oil painting";
+  assert.equal(Buffer.byteLength(prompt), 36);
+  const metered = await falMeter().quote("run_model", { endpoint_id: "openai/gpt-image-2.6/sunburst/text-to-image", input: { prompt } }, pricing(1, "units"), signal);
+  const quote = metered.holdUsd;
+  // The 1024x768 row, 136 prompt tokens, 500 reasoning tokens and the rounding: $0.0419.
+  assert.equal(usd(quote), usd(0.03612 + gptText(36) + 0.005));
+  assert.ok(quote >= 0.0363, `at least the most a job billed: ${quote}`);
+  assert.ok(quote <= 0.0323 * 1.35, `at most 1.35x the mean a job billed: ${quote}`);
+  assert.equal(metered.chargeOf(done({ images: [{ url: A }] })), quote, "no usage reported: booked at its quote");
+});
+
+// Its tiers no read prices are left unpriced, by name, since its quote is its bill: low and medium quality (2.6's image
+// tokens there are more than 2.5's table, by an amount not read), "auto" quality and size and a size the table does not
+// name (a worst case, up to five times the cost), and gif and svg output (frames, and another model writing the svg). An
+// unpriced job is sent and absorbed as before, never booked at a worst case.
+test("GPT Image 2.6 Sunburst is left unpriced by name where its table names no price", async () => {
+  const { falQuote } = await load();
+  const at = (input) => falQuote("openai/gpt-image-2.6/sunburst/text-to-image", { prompt: "a fox", ...input }, { unit: "units", unitPrice: 1 });
+  for (const quality of ["low", "medium", "auto"]) assert.match((await at({ quality })).unpriceable, /only high, xhigh and max/, quality);
+  for (const image_size of ["auto", "portrait_4_3", "square", { width: 1536, height: 1536 }]) assert.match((await at({ image_size })).unpriceable, /a size its table names/, JSON.stringify(image_size));
+  for (const output_format of ["gif", "svg"]) assert.match((await at({ output_format })).unpriceable, /png, jpeg and webp/, output_format);
+  assert.ok("usd" in (await at({ output_format: "png", quality: "max", image_size: "landscape_4_3" })));
+  // A prompt is held at a token a byte: at most 2,048 bytes priced, a longer one left unpriced.
+  assert.equal(usd((await at({ prompt: "x".repeat(2048) })).usd), usd(0.03612 + gptText(2048) + 0.005));
+  assert.match((await at({ prompt: "x".repeat(2049) })).unpriceable, /at most 2048 bytes/);
+  // Only a size the table names exactly, or 1920x1080 (generated as 1920x1072): no other size is rounded onto a row.
+  assert.equal(usd((await at({ image_size: { width: 1920, height: 1080 } })).usd), usd(0.03945 + gptText(5) + 0.005));
+  assert.equal(usd((await at({ image_size: { width: 2560, height: 1440 } })).usd), usd(0.05529 + gptText(5) + 0.005));
+  for (const image_size of [{ width: 2575, height: 1455 }, { width: 1928, height: 1080 }, { width: 1024, height: 770 }]) {
+    assert.match((await at({ image_size })).unpriceable, /a size its table names/, JSON.stringify(image_size));
+  }
+});
+
+// GPT Image 2.5's output reports no usage, so a job is booked at its quote, and its prompt is held at a token a byte:
+// English runs about 4 bytes a token, so a long prompt would bill up to 2.65 times its cost. A prompt over 2,048 bytes
+// is left unpriced by name (sent and absorbed), never booked at that quote.
+test("GPT Image 2.5 text to image leaves a prompt over 2,048 bytes unpriced, by name", async () => {
+  const { falQuote } = await load();
+  for (const tier of ["flare", "sunburst"]) {
+    const endpoint = `openai/gpt-image-2.5/${tier}/text-to-image`;
+    assert.ok("usd" in (await falQuote(endpoint, { prompt: "x".repeat(2048) }, PRICE[endpoint])), tier);
+    assert.match((await falQuote(endpoint, { prompt: "x".repeat(2049) }, PRICE[endpoint])).unpriceable, /at most 2048 bytes/, tier);
+    // Bytes, not characters: 683 three-byte characters are 2,049 bytes.
+    assert.match((await falQuote(endpoint, { prompt: "狐".repeat(683) }, PRICE[endpoint])).unpriceable, /at most 2048 bytes/, tier);
+  }
 });

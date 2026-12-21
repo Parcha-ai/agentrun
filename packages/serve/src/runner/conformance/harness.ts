@@ -1422,7 +1422,7 @@ export function registerHarnessConformance(given: ConformanceSubject, { test, st
     // only a CLI's record, written once its model took the steer, leaves a runner to lose between the two.
     const byFacts = ruledOut[entry.id]
       ?? (entry.id === "message-resent-after-crash" && subject.facts?.steer !== false ? STEERS_IN_TURN : undefined)
-      ?? (entry.id === "steer-placed-crash" && subject.facts?.rerunsStarted !== false ? STEER_TAKEN_WITH_PLACEMENT : undefined);
+      ?? (entry.id === "steer-placed-crash" && subject.facts?.rerunsStarted !== false && subject.cliRecord !== true ? STEER_TAKEN_WITH_PLACEMENT : undefined);
     const notYet = subject.unsupported?.[entry.id] ?? (processCase && !subject.process ? "it names no module a runner process can load (subject.process)" : undefined) ?? (subject.metaTools === false && META_CASES.has(entry.id) ? "its loop gives its sessions no tools_search, tools_call or codemode (they are the adapter loop's: runner/meta-tools.ts)" : undefined);
     const onPostgres = storeUrl ? POSTGRES_PENDING[entry.id] : undefined;
     const skip = byFacts ? `${subject.name} does not do this by design: ${byFacts}` : notYet ? `${subject.name} cannot model this yet: ${notYet}` : onPostgres ? `on Postgres, ${onPostgres}` : undefined;

@@ -76,7 +76,7 @@ export interface UsageHead {
 
 export type UsageCutLine = Readonly<Pick<RunUsageLine,
   "meter" | "model" | "provider" | "charged_by" | "charged_by_fallback" |
-  "unit" | "basis" | "attempt" | "billable" | "absorbed" | "on_model_key" |
+  "unit" | "basis" | "attempt" | "billable" | "billing" | "absorbed" | "on_model_key" |
   "resource" | "gpu_type" | "open_computers" | "measured_to" | "tokens" |
   "not_metered_calls"
 >> & {

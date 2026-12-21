@@ -21,7 +21,7 @@ import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { afterHold, holdWhile } from "../dist/runner/adapter-loop.js";
 import { execFileSync, spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 
 // The pinned Codex, for the one row that runs it: without it here that row skips; with AGENTRUN_CODEX_REQUIRE_BINARY=1
@@ -768,6 +768,7 @@ test("in a run's own process, a front opened again on the handed listening socke
 
 const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
 
+/** The run's model: it answers `said`, or what `said()` gives at each request. */
 async function gateway(t, said = "Codex answered.") {
   const seen = [];
   const server = createServer(async (req, res) => {
@@ -775,7 +776,7 @@ async function gateway(t, said = "Codex answered.") {
     let body = "";
     for await (const chunk of req) body += chunk;
     seen.push({ path: req.url, body: JSON.parse(body || "{}") });
-    const events = [{ type: "response.output_text.delta", delta: said }, { type: "response.completed", response: { usage: { input_tokens: 1000, output_tokens: 100 } } }];
+    const events = [{ type: "response.output_text.delta", delta: typeof said === "function" ? said() : said }, { type: "response.completed", response: { usage: { input_tokens: 1000, output_tokens: 100 } } }];
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`);
   });
@@ -784,7 +785,8 @@ async function gateway(t, said = "Codex answered.") {
   return { seen, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
-async function codexServe(t, more = {}, bounds = {}, said = undefined) {
+/** A server whose runner runs `coder` on the stand-in for Codex's app-server, with `standInEnv` in its environment. */
+async function codexServe(t, more = {}, bounds = {}, said = undefined, standInEnv = {}) {
   const gw = await gateway(t, said);
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
@@ -792,7 +794,7 @@ async function codexServe(t, more = {}, bounds = {}, said = undefined) {
   withEnv(t, {
     AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
     AGENTRUN_CODEX_STANDIN: "1",
-    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote" }, attachGraceMs: 2_000, ...bounds }),
+    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", ...standInEnv }, attachGraceMs: 2_000, ...bounds }),
     AGENT_MODEL_BASE_URL: gw.origin,
     AGENT_MODEL: "gpt-test",
     AGENT_MODEL_API_KEY: GATEWAY_KEY,
@@ -869,6 +871,59 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     const timeline = JSON.stringify(rows);
     for (const one of ["from the tui", "again from the tui", "from the api"]) assert.ok(timeline.includes(one), `${one} on the timeline`);
     assert.equal(rows.findLast((row) => row.kind === "usage")?.usage?.requests, 3);
+  });
+}
+
+// The front's token is a secret of the run's: held in the run's redactor and the runner's own as the front opens, and
+// carried for the run, so its record is cut of it as written (cli-run-spec.ts openRunFront's hold); in a run's own
+// process, carried in its runner's cut of what that process writes as well (run-child-host.ts codexAttachPut). A run
+// that prints it (a model that learned it, a line of the CLI's own) shows it to no one: every frame a client is sent is
+// cut by both of the run's redactors, and its timeline and result are read from a record cut as written. A line of the
+// CLI's own is the harness's (adapters.ts harnessLog), cut by the same two redactors (AdapterNeeds.redact): in the
+// runner it goes to the runner's stderr; in a run's own process, to its runner's log, through its runner's cut as well.
+for (const [where, child] of [["in the runner", false], ["in a run's own process", true]]) {
+  test(`${where}: a front's token the run prints is cut from its TUI's frames, its timeline, its result and its runner's log`, { timeout: 240_000 }, async (t) => {
+    const logged = [];
+    // In the runner, its log is this process's stderr: each line written there, written on as well.
+    const write = process.stderr.write;
+    if (!child) t.mock.method(process.stderr, "write", function (chunk, ...rest) { logged.push(String(chunk)); return write.call(this, chunk, ...rest); });
+    const script = join(await scratch(t), "script");
+    let front;
+    const { api, url, token, store } = await codexServe(t, child ? { childRuns: { log: (line) => logged.push(line) } } : {}, {}, () => `streamed: the front's token is ${front}`, { FAKE_CODEX_SCRIPT: script });
+    const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+    front = (await readAgentAttach(store, Buffer.from(process.env.AGENTRUN_SEAL_KEY, "base64"), id, "codex"))?.token;
+    assert.match(front ?? "", /^[\w-]{43}$/, "the front's token, read from its hand-over");
+    // The turn the TUI starts prints it three ways: the model's streamed words, the run's words as the CLI ends its item
+    // (the stand-in's echo of its script, in place of the TUI's), and a line of the CLI's own on its stdout, which the
+    // harness logs.
+    writeFileSync(script, JSON.stringify([`noise the front's token is ${front}`]));
+    const tui = await attachWhenUp(t, url, token, id);
+    assert.ok((await tui.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
+    assert.ok((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
+    const turn = await tui.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "say it" }] });
+    assert.equal(typeof turn.result?.turn?.id, "string", JSON.stringify(turn));
+    await until(() => completed(tui) >= 1, "the TUI hears its turn end", 60_000);
+    await tui.close();
+    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 90_000 });
+    assert.ok(!JSON.stringify(tui.got).includes(front), "the TUI was sent the token");
+    const streamed = tui.got.filter((m) => m.method === "item/agentMessage/delta").map((m) => m.params.delta).join("");
+    assert.equal(streamed, "streamed: the front's token is [redacted]", "the model's streamed words, the token cut");
+    const ended = tui.got.find((m) => m.method === "item/completed" && m.params.item.type === "agentMessage")?.params.item.text;
+    assert.equal(ended, "echo: noise the front's token is [redacted]", "the run's words as the CLI ended its item, the token cut");
+    // The run's record: its answer (the model's words) on its timeline and in its result.
+    assert.ok(!JSON.stringify(rows).includes(front), "the run's timeline serves the token");
+    assert.equal(rows.findLast((row) => row.kind === "final_answer")?.text, "streamed: the front's token is [redacted]", "the run's answer on its timeline, the token cut");
+    const read = (await api("GET", `/runs/${id}`)).body;
+    assert.ok(!JSON.stringify(read).includes(front), "the run's read serves the token");
+    assert.equal(read.result?.final_answer, "streamed: the front's token is [redacted]", "the run's result, the token cut");
+    const log = logged.join("\n");
+    assert.ok(!log.includes(front), "the runner's log carries the token");
+    const line = logged.find((one) => one.includes("codex: stdout noise"));
+    assert.ok(line?.includes("the front's token is [redacted]"), `the CLI's line on its runner's log, the token cut: ${log.slice(-2_000)}`);
+    if (child) assert.ok(line.startsWith(`run ${id} wrote: `), line);
   });
 }
 
@@ -1153,4 +1208,61 @@ test("a steer to a held run that ends before it is written is refused (412 mode_
   const steer = await api("POST", `/runs/${id}/messages`, { content: "a steer to a finished run", expect_mode: "steer" });
   assert.equal(steer.status, 412, JSON.stringify(steer.body));
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "a follow-up", expect_mode: "follow_up" })).status, 202);
+});
+
+test("a steer to a run held live between turns is its next turn on the same claim, with Codex steering mid-turn now", { timeout: 240_000 }, async (t) => {
+  const server = await codexServe(t);
+  const { api, gw, store } = server;
+  const { id, tui } = await heldBetweenTurns(t, server);
+  const epoch = await store.runs.heldAt(id);
+  assert.equal(typeof epoch, "number", "a claim holds the run");
+  const sent = await api("POST", `/runs/${id}/messages`, { content: "a steer to the held run", expect_mode: "steer" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await until(() => completed(tui) >= 2, "the TUI hears the steer's turn", 60_000);
+  assert.equal(await store.runs.heldAt(id), epoch, "the same claim took it");
+  assert.equal(gw.seen.length, 2, "its own turn, once");
+  assert.match(JSON.stringify(gw.seen[1].body), /a steer to the held run/);
+  await tui.close();
+});
+
+test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a client that attaches again mid-turn with the steer pending sees that turn end with it", { timeout: 240_000 }, async (t) => {
+  const dir = await scratch(t);
+  const release = join(dir, "release");
+  const frames = join(dir, "frames");
+  const server = await codexServe(t, {}, { env: { FAKE_CODEX_MODEL: "remote", FAKE_CODEX_RELEASE: release, FAKE_CODEX_FRAMES: frames } });
+  const { api, url, token, store } = server;
+  const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
+  await until(async () => (await store.runners.live(RUNNER_STALE_MS)).length > 0, "a runner says it is there");
+  for (const row of await store.runners.live(RUNNER_STALE_MS)) await store.runners.put({ ...row, version: "0.1.0-beta.2000" });
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+  const id = run.body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+  const first = await attachWhenUp(t, url, token, id);
+  assert.ok((await first.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
+  assert.ok((await first.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
+  // A turn that works until the test lets it go, saying nothing meanwhile.
+  const started = await first.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "busy item" }] });
+  const turnId = started.result?.turn?.id;
+  assert.equal(typeof turnId, "string", JSON.stringify(started));
+  const steered = await first.ask("turn/steer", { threadId: "any", expectedTurnId: turnId, clientUserMessageId: "tui-steer-1", input: [{ type: "text", text: "check the totals" }] });
+  assert.equal(steered.result?.turnId, turnId, JSON.stringify(steered));
+  // The TUI's connection drops and it attaches again, the turn still running, the steer with the session.
+  await first.close();
+  const again = await attachWhenUp(t, url, token, id);
+  assert.ok((await again.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
+  assert.ok((await again.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
+  writeFileSync(release, "");
+  await until(() => completed(again) >= 1, "the turn in flight ends", 60_000);
+  const { rows } = await follow(api, id, ["working", "completed"], { deadlineMs: 60_000, done: (now) => JSON.stringify(now).includes("check the totals") });
+  // In the turn in flight: after its prompt, before its answer, once; no turn of its own (one turn, two model requests:
+  // its words while busy and its answer).
+  const order = rows.filter((row) => row.kind === "user_message" || row.kind === "final_answer").map((row) => row.kind === "final_answer" ? "answer" : row.text);
+  assert.deepEqual(order, ["busy item", "check the totals", "answer"], JSON.stringify(rows.map((row) => [row.kind, row.summary])));
+  assert.equal(completed(again), 1, "no turn of its own after it");
+  assert.equal(server.gw.seen.length, 2, "the steer's turn is the one in flight");
+  // Codex is sent the steer under the id the TUI gave it, which is how the TUI knows its queued copy was read.
+  const steerFrames = readFileSync(frames, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).frame).filter((frame) => frame.method === "turn/steer");
+  assert.equal(steerFrames.length, 1, "sent Codex once");
+  assert.equal(steerFrames[0].params.clientUserMessageId, "tui-steer-1", "under the TUI's own message id");
+  await again.close();
 });

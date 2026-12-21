@@ -35,7 +35,8 @@
  * and, once the file `FAKE_CODEX_RELEASE` names is there, ends the turn with its item never completed;
  * `busy lines` writes a rollout line every 50 ms and says nothing, `busy item` has a command open (a `commandExecution`
  * item started, no output), each until the file `FAKE_CODEX_RELEASE` names is there, then ends the turn;
- * a `[Recovery]` message is acknowledged; anything else
+ * a `[Recovery]` message is acknowledged; `noise <text>` writes the text on stdout as a line that is no JSON (as a
+ * Codex that prints a note there), then is echoed; anything else
  * is echoed. A message that starts with an `[Environment]` note is read
  * without it. `FAKE_CODEX_TYPE_MS` slows its typing, `FAKE_CODEX_THINK_MS` its
  * model call after a tool returns and before an echo; `FAKE_CODEX_LOG`
@@ -431,6 +432,8 @@ async function runTurn(turnId, clientId, text) {
   notify('turn/started', { threadId: thread.id, turn: { id: turnId, status: 'inProgress', items: [] } });
   let last;
   const trimmed = (scripted() ?? text).trim().replace(/^\[Environment\][^\n]*\n\n/, '');
+  const noise = /^noise\s+([\s\S]+)$/.exec(trimmed);
+  if (noise) process.stdout.write(`${noise[1]}\n`);
   const escalate = /^escalate\s+([\s\S]+)$/.exec(trimmed);
   const stdin = /^stdin\s+([\s\S]+)$/.exec(trimmed);
   const shell = /^shell\s+([\s\S]+)$/.exec(trimmed) ?? escalate ?? stdin;
@@ -789,6 +792,7 @@ rl.on('line', (line) => {
   if (line.trim()) void handle(JSON.parse(line));
 });
 rl.on('close', () => {
+  if (methodLog) appendFileSync(methodLog, 'stdin closed\n');
   // The client went away mid-turn: Codex aborts the turn and says so, and its running command goes with it.
   if (active && thread) write('event_msg', { type: 'turn_aborted', turn_id: active.id, reason: 'interrupted' });
   if (active?.proc?.pid && process.env.FAKE_CODEX_LINGER !== '1') {

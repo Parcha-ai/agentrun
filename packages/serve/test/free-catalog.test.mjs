@@ -6,11 +6,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { freeModel, ROUTERS } from "@parcha/agentrun-kernel/kernel/cap";
-import { ADDED_MODELS, isFree } from "../dist/local-models.js";
+import { ADDED_MODELS, isFree, VERTEX_GEMINI_WRITES_FROM } from "../dist/local-models.js";
 import { catalogPrice, catalogPrices, chooseModel, runModels, unpricedModels } from "../dist/model.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { serve, withEnv } from "./support.mjs";
 import { offlineOpenRouter } from "./fixtures/offline-openrouter.mjs";
+
+// Vertex bills a cache write on Gemini Helium, 4 Hydrogen and 4 Neon from VERTEX_GEMINI_WRITES_FROM. The added rows'
+// prices are pinned before that date (node:test mocks Date); vertex-gemini-cache-writes.test.mjs checks both sides.
+const BEFORE_WRITES = VERTEX_GEMINI_WRITES_FROM - 86_400_000;
 
 // OpenRouter's public catalog, which a server started without --faux reads, is answered here, off the network.
 const openrouter = offlineOpenRouter();
@@ -41,7 +45,8 @@ test("an added model never takes its sibling's toolsAs: a stub sibling that take
   assert.deepEqual([copy.toolsAs, copy.cost], [undefined, ZERO]);
 });
 
-test("every added model is chosen on its provider's key and runs at its own price, the free ones at a known $0: a capped run on it has its price", async () => {
+test("every added model is chosen on its provider's key and runs at its own price, the free ones at a known $0: a capped run on it has its price", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const keys = { OPENROUTER_API_KEY: KEY, OPENAI_API_KEY: `not-a-secret-${"openai"}`, GEMINI_API_KEY: `not-a-secret-${"gemini"}`, GOOGLE_CLOUD_API_KEY: `not-a-secret-${"vertex"}`, META_API_KEY: `not-a-secret-${"meta"}` };
   for (const { provider, id, cost } of ADDED_MODELS) {
     const ref = `${provider}/${id}`;

@@ -16,7 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, call, cancelUnattached, endOf, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, call, cancelUnattached, CLOSE_MS, endOf, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
@@ -47,11 +47,9 @@ export async function claudeToRun({ given, env, io, platform = `${process.platfo
   return programToRun({ given, env, io, name: "claude", variable: "CLAUDE_BIN", version: CLAUDE_VERSION, peer: "the run's harness", platform, cached, pinned: () => pinnedClaude({ env, io, platform, get }) });
 }
 
-/** How many times attachOf tries a passing failure, the first wait between tries (doubled at each), and how long a
- *  closed socket waits for the server's side. */
+/** How many times attachOf tries a passing failure, and the first wait between tries (doubled at each). */
 const ATTACH_TRIES = 4;
 const ATTACH_BACKOFF_MS = 1_000;
-const CLOSE_MS = 1_000;
 
 /** A client's WebSocket frame: final, masked. */
 function frameOf(op, payload) {
@@ -249,7 +247,7 @@ export const CLAUDE = {
       io.stderr.write(`${say}: ${closedWords(closed)}\n  To attach again: ${back}\n`);
       return 1;
     }
-    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId} --content TEXT, or the console\n`);
+    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n`);
     return code === 0 ? 0 : 1;
   },
 };

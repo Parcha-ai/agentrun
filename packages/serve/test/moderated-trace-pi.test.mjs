@@ -132,7 +132,9 @@ test("a CLI run whose earlier queued turn failed on the content filter, its last
   await follow(server.api, runId, ["working"], { deadlineMs: 30_000 });
   for (const end = Date.now() + 30_000; !(await server.api("GET", `/runs/${runId}/timeline`)).body.rows.some((row) => row.kind === "user_message"); await sleep(50)) assert.ok(Date.now() < end, "the first turn has the person's message");
   const sent = await server.api("POST", `/runs/${runId}/messages`, { content: "and then?" });
-  assert.deepEqual([sent.status, sent.body.mode], [202, "follow_up"], JSON.stringify(sent.body));
+  // Codex steers mid-turn (its facts), so the API answers steer; this faux session takes no steer, so the runner still
+  // sends it as the turn behind the failed one.
+  assert.deepEqual([sent.status, sent.body.mode], [202, "steer"], JSON.stringify(sent.body));
   await writeFile(go, "");
   await follow(server.api, runId, ["failed"], { deadlineMs: 50_000 });
   const read = (await server.api("GET", `/runs/${runId}`)).body;

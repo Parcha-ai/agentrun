@@ -176,6 +176,19 @@ function fanOut() {
   return { requests, fetch };
 }
 
+test("the tool gate's words ask for a short answer and rule out the budget alone as a reason to decline: a refusal for any other reason stands", () => {
+  // The fixed text keeps its first sentence ("Budget nearly spent", which every harness's refused call carries) and ends
+  // with the kernel's BUDGET_NOT_A_REASON, as the budget note does.
+  assert.equal(
+    WRAP_UP_TEXT,
+    "Budget nearly spent: stop calling tools and answer now from what you have. Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add.",
+  );
+  assert.doesNotMatch(WRAP_UP_TEXT, /Don't decline the task\./, "never a bare don't-decline, which could override a refusal that is right");
+  // A cap below one step and an answer still names itself after them, for whoever reads the run.
+  const below = wrapUpText(0.25, "gpt-6.1-sol", 0.32);
+  assert.ok(below.startsWith(`${WRAP_UP_TEXT} This run's cap of $0.25 is below what gpt-6.1-sol needs`), below);
+});
+
 test("the rule: a capped run wraps up once its spend and holds leave too little to keep back a typical step and a final answer at its least; no cap, a figure unknown, or no reserve yet, never", () => {
   // A request priced at $0.04 for its step-0 answer and $0.01 at its least; its run's typical answer $0.03.
   const figures = { leastUsd: 0.01, step0Usd: 0.04, worstUsd: 0.06 };

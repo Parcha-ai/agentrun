@@ -107,7 +107,7 @@ const injectionQuestion: NoulQuestion = {
 
 /** Each guard request carries the URL, status and up to GUARD_CHARS characters of one window. */
 export function pageGuardRequest(url: string, status: number, text: string): DecisionAsk {
-  return { label: "web_fetch page guard", kind: "judge", state: { page: { url, status_code: status, text: text.slice(0, GUARD_CHARS) } }, questions: { wall: wallQuestion, injection: injectionQuestion } };
+  return { label: "web_fetch page guard", kind: "judge", state: { page: { url, status_code: status, text: cutAt(text, GUARD_CHARS) } }, questions: { wall: wallQuestion, injection: injectionQuestion } };
 }
 
 const keyed = <T>(prefix: string, items: readonly T[], first: number): Record<string, T> => Object.fromEntries(items.map((item, i) => [`${prefix}${first + i}`, item]));
