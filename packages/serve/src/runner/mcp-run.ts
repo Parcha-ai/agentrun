@@ -219,8 +219,9 @@ async function workspaceServer(store: { mcp: Pick<Store["mcp"], "server"> }, wor
   return (await store.mcp.server(mcpRowKey(name, workspace))) !== undefined || (await store.mcp.server(name)) === undefined;
 }
 
-/** All gateways, including the one held by the runner for a child, use the runner's identity and operator judge. */
-async function resultGuardForClaim(options: McpForClaimOptions): Promise<McpGatewayOptions["resultGuard"]> {
+/** All gateways, including the one held by the runner for a child, and the claim's monid calls (monid-run.ts) use the
+ *  runner's identity and operator judge. */
+export async function resultGuardForClaim(options: Pick<McpForClaimOptions, "media" | "store" | "data" | "claim" | "sealKey">): Promise<McpGatewayOptions["resultGuard"]> {
   const env = options.media?.env ?? {};
   const mode = resultGuardFrom(env);
   if (mode === "off") return undefined;
