@@ -953,7 +953,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // its front, once the session is open, and the hold it gives the loop between turns. One front a session; a session
   // closed takes its front and hand-over with it.
   let front: RunFront | undefined;
-  const attachCli = runAttachCliOf(name);
+  const attachCli = runAttachCliOf(name, revisionRow.body, launch.place);
   const attached = attachCli ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used() } : undefined;
   const openFront = async (session: AttachableSession, interrupt: () => Promise<void>): Promise<() => Promise<void>> => {
     const bounds = codexStandIn(env);

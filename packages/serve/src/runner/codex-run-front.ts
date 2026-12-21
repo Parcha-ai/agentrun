@@ -31,7 +31,8 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { Store } from "../store/store.js";
 import { endClients, quoted, recordOutput, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
 import { type AttachCaller, CALLER_PROOF_HEADER, provenCaller, SESSION_CALLER } from "../run-caller.js";
-import { claudeClient } from "./claude-run-screen.js";
+import { CLAUDE_SCREEN, type ScreenRules, screenClient } from "./claude-run-screen.js";
+import { PI_SCREEN } from "./pi-run-screen.js";
 
 type RpcMessage = Record<string, unknown>;
 
@@ -120,9 +121,9 @@ export interface RunFrontOptions {
   /** The run's shell in its computer, for a person's `!command`; absent for a run with no computer, or not granted bash,
    *  where none runs. */
   readonly shell?: RunShell;
-  /** Whose protocol its clients speak: Codex's JSON-RPC (the default), or Claude Code's attach frames (claude-run-screen.ts),
-   *  for a claude-agent session's hub. */
-  readonly screen?: "codex" | "claude";
+  /** Whose protocol its clients speak: Codex's JSON-RPC (the default), Claude Code's attach frames (claude-run-screen.ts)
+   *  for a claude-agent session's hub, or pi's (pi-run-screen.ts) for a pi session's. */
+  readonly screen?: "codex" | "claude" | "pi";
   /** A person's `!command` that ran, put on the run's timeline (cli-run-spec.ts: the run's journal, USER_SHELL), so every
    *  client of the run reads it where the model's next turn does: written when, and only when, its record goes into the
    *  thread, from the same redacted parts. Absent: no row is written. */
@@ -252,7 +253,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // A client has joined once it says something: a connection that opens and closes unheard (a CLI's readiness probe)
     // leaves a run started with no input its first client's wait (firstMs), not the grace past a client.
     ws.on("pong", alive).on("ping", alive).on("message", () => ((joined = true), alive()));
-    if (opts.screen === "claude") return joinClaude(ws, caller);
+    if (opts.screen === "claude" || opts.screen === "pi") return joinScreened(ws, caller, opts.screen === "pi" ? PI_SCREEN : CLAUDE_SCREEN);
     /** This client's `!command`s running (by the turn the front made for each): at most USER_SHELLS_MAX at once. */
     const active = new Set<string>();
     /** The methods of this client's requests still unanswered, by id: an answer is screened by what it answers. */
@@ -451,10 +452,12 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     }
   }
 
-  /** A Claude Code client (claude-run-screen.ts): the same token, caller, liveness and hold as Codex's, its frames
-   *  screened by Claude's screen. No `!command`: the Claude Code TUI refuses one itself. */
-  function joinClaude(ws: WebSocket, caller: AttachCaller | undefined): void {
-    const client = claudeClient({
+  /** A Claude Code or pi client (claude-run-screen.ts): the same token, caller, liveness and hold as Codex's, its frames
+   *  screened by its screen's rules (`rules`). No `!command`: the Claude Code TUI refuses one itself, and pi's terminal UI
+   *  sends none (its screen takes it as a command the hub refuses). */
+  function joinScreened(ws: WebSocket, caller: AttachCaller | undefined, rules: ScreenRules): void {
+    const client = screenClient({
+      rules,
       session: opts.session,
       door: { submit: (text, id) => unsure(caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller)), interrupt: () => opts.door.interrupt() },
       redact: opts.redact,

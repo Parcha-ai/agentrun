@@ -361,8 +361,9 @@ test("a run that takes no Claude client is answered at /attach/claude as a missi
   for (const run of ["run-codex", "run-plain", "run-pane"]) assert.equal(await raw(run, "claude"), missing, run);
   await running("run-c", "claude", "claude");
   assert.equal(await raw("run-c", "codex"), missing, "a claude-agent run at Codex's route");
-  // No other CLI's route: a retired pane's CLI is no run's client.
-  for (const cli of ["pi", "agy"]) assert.match(await raw("run-c", cli), /^HTTP\/1\.1 404 Not Found\r\n/, cli);
+  // No other CLI's route: a retired pane's CLI is no run's client. pi's route answers a claude-agent run as a missing run.
+  for (const cli of ["agy"]) assert.match(await raw("run-c", cli), /^HTTP\/1\.1 404 Not Found\r\n/, cli);
+  assert.equal(await raw("run-c", "pi"), missing, "a claude-agent run at pi's route");
 });
 
 test("a run's `pane` still takes Codex's alone: a Claude pane is refused at create, with panes on, and no run is made", async (t) => {
