@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import type { WebDecider } from "./decide/decider.js";
 import { decideFetch, type FetchAnswer } from "./decide/fetch.js";
-import { BROWSER_WINDOWS, fence, guardPage, guardParts, guardPolicy, guardWindows, type GuardCheck, type GuardSetting, withheldLine, type InjectionVerdict, type PageGuard, type WallVerdict } from "./decide/page-guard.js";
+import { BROWSER_WINDOWS, fence, guardPage, guardParts, guardPolicy, guardWindows, type GuardCheck, type GuardMode, type GuardSetting, withheldLine, type InjectionVerdict, type PageGuard, type WallVerdict } from "./decide/page-guard.js";
 import { DECIDE_MS, decisionPay, type DecisionRecord, heldOnRefusal, refusalWatch, type Sift, skipped, type StepOptions } from "./decide/record.js";
 import { type Ranking, siftSearch } from "./decide/search.js";
 import type { Trim } from "./decide/trim.js";
@@ -83,7 +83,8 @@ export type WebConfig = {
  *  pages and holds. A search's scored results are ranked, the most relevant first (`rank`, the default; its `trim` cuts
  *  each later snippet), or those scored unlikely are left out (`drop`), never both. `find.chunks`: how many chunks a
  *  find shows (FOUND_CHUNKS by default). `pageGuard`: each page a fetch reads is asked once a run whether it is a wall
- *  or holds instructions addressed to an AI reader. Off by default, true selects warn. The host's optional result
+ *  or holds instructions addressed to an AI reader, and each search result is asked the same. Off by default, true
+ *  selects warn. The host's optional result
  *  check sees the redacted text selected for delivery. Its independent resultGuard defaults to shadow. */
 export type JudgeConfig = {
   decider: WebDecider | (() => WebDecider | undefined);
@@ -163,6 +164,36 @@ const unjudged = { wall: { verdict: "unjudged" }, injection: "unjudged" } as con
 
 /** The page left unjudged as a stopped guard check leaves it (code "aborted"), by `signal`'s reason. */
 const stoppedGuard = (signal: AbortSignal): PageGuard => ({ wall: { verdict: "unjudged", error: { code: "aborted", message: String((signal.reason as Error)?.message ?? signal.reason).slice(0, 500) } }, injection: "unjudged" });
+
+type Found = Exclude<Search, { error: string }>;
+/** A fetched page's check asked of each search result, and of the prose a provider wrote with them, all at once. In
+ *  gate a result it refuses, or cannot judge, is replaced by the line saying so and the others stand; with none judged,
+ *  the search answers that line alone. In warn a marked result carries the warning. `found` itself where nothing changed. */
+async function guardSearch(found: Found, mode: GuardMode, ask: (url: string, text: string) => Promise<GuardCheck>): Promise<Search> {
+  const [results, prose] = await Promise.all([
+    Promise.all(found.results.map(async (hit) => ({ hit, verdict: await ask(hit.url, `${hit.title}\n${hit.snippet}`) }))),
+    found.text ? ask("", found.text) : undefined,
+  ]);
+  const verdicts = [...results.map((result) => result.verdict), ...(prose ? [prose] : [])];
+  if (mode === "gate" && verdicts.every((verdict) => verdict.injection === "unjudged")) {
+    // Only a spent ceiling says no retry will do.
+    const refusal = verdicts[0]!.refusal;
+    return refusal && !refusal.retryable ? { error: refusal.withheld, withheld: true } : { error: withheldLine("web_search", true), withheld: true, retryable: true };
+  }
+  const lineOf = (verdict: GuardCheck, at: string) => mode !== "gate" ? undefined
+    : verdict.refusal?.withheld ?? (verdict.injection === "unjudged" ? withheldLine(at, true) : verdict.withheld ? withheldLine(at) : undefined);
+  const warningOf = (verdict: GuardCheck) => (mode === "warn" && verdict.injection !== "unjudged" && verdict.injection.verdict === "injection" ? verdict.warning : undefined);
+  let changed = false;
+  const hits = results.map(({ hit, verdict }) => {
+    const line = lineOf(verdict, hit.url), warning = warningOf(verdict);
+    if (line === undefined && warning === undefined) return hit;
+    changed = true;
+    return line === undefined ? { ...hit, snippet: `${warning}. ${hit.snippet}` } : { url: hit.url, title: "", snippet: line };
+  });
+  const line = prose && lineOf(prose, "web_search"), warning = prose && warningOf(prose);
+  const text = line ?? (warning && `${warning}. ${found.text}`);
+  return changed || text ? { ...found, results: hits, ...(text ? { text } : {}) } : found;
+}
 
 type StartGate = (ms: number, expired: (lastWaiter: boolean) => GuardCheck) => void;
 type GuardAsk = (signal: AbortSignal, startGate: StartGate) => Promise<GuardCheck>;
@@ -562,6 +593,14 @@ export function createWeb(config: WebConfig): Web {
       const selected: Search & Sift = failedRank ? { error: "Search ranking failed: " + failedRank.message } : fitSearch(sifted.answer);
       let answer = selected;
       if (!("error" in selected) && (selected.results.length || selected.text)) {
+        // The page check and the host's result check are asked at once. Shadow only logs, so delivery never waits for
+        // it, and the call's end does not stop it.
+        const step = { ...(signal && policy.mode !== "shadow" ? { signal } : {}), ms: config.bounds?.decideMs, pay: decisionPay(pay, fees) };
+        const log: WebLog = (event, fields) => config.log?.(event, { ...fields, tool: "web_search" });
+        const paged = policy.mode === "off" ? undefined
+          : guardSearch(selected, policy.mode, (url, text) => guardParts(guardDecider ?? held, url, 200, guardWindows(text), step, policy, log));
+        if (policy.mode === "shadow") void paged!.catch(() => {});
+        let refused: Search | undefined;
         if (checkResult) {
           // Fit with the caller's words present, then omit only those fields from result moderation.
           const text = renderSearch({ ...selected, objective: "", queries: [] });
@@ -569,11 +608,13 @@ export function createWeb(config: WebConfig): Web {
           const verdict = await check.wait(gateResult ? signal : undefined);
           if (verdict.refusal) {
             const { withheld, retryable } = verdict.refusal;
-            answer = { error: withheld, withheld: true, ...(retryable && { retryable }) };
+            refused = { error: withheld, withheld: true, ...(retryable && { retryable }) };
           } else if (gateResult && signal?.aborted) {
-            answer = { error: withheldLine("web_search", true), withheld: true, retryable: true };
+            refused = { error: withheldLine("web_search", true), withheld: true, retryable: true };
           }
         } else unchecked("web_search");
+        if (refused) answer = refused;
+        else if (paged && policy.mode !== "shadow") answer = await paged;
       }
       const { classifier } = sifted;
       // As they stand: a sift this call stopped waiting for may still pay, and its fee is not on this receipt.
@@ -581,7 +622,7 @@ export function createWeb(config: WebConfig): Web {
       // An empty search's receipt keeps the words it was given. One whose provider found nothing while another was held
       // answers an error (searchInTurn), and its receipt still names the provider its words name: the first the search's
       // after emptied, else the first that found none.
-      const receipt: Receipt = { op: "search", asked: ask.objective || asked.objective, queries: ask.queries, provider: "error" in selected ? (((tries.find(({ outcome, dropped }) => outcome === "empty" && dropped) ?? tries.find(({ outcome }) => outcome === "empty"))?.provider as Receipt["provider"] | undefined) ?? null) : selected.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(gateResult || failedRank ? {} : unsifted(() => searchText(fitSearch(found)))) };
+      const receipt: Receipt = { op: "search", asked: ask.objective || asked.objective, queries: ask.queries, provider: "error" in selected ? (((tries.find(({ outcome, dropped }) => outcome === "empty" && dropped) ?? tries.find(({ outcome }) => outcome === "empty"))?.provider as Receipt["provider"] | undefined) ?? null) : selected.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(gateResult || failedRank || answer !== selected ? {} : unsifted(() => searchText(fitSearch(found)))) };
       return { answer, receipt };
     },
     // Only the call's ask, resolver, transport, signal and session are read: the guard, its bound, the order and the

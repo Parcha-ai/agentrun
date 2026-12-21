@@ -691,7 +691,6 @@ for (const [why, options, settings] of [
   ["launch off", { plane: { jev: "off" } }],
   ["fetch denied", { plane: { web_fetch: "unavailable: denied" } }],
   ["no tools", { tools: [], route: "run_gateway" }],
-  ["only search", { tools: ["web_search"] }],
 ]) test(`the host refuses a child page check before booking when the claim has ${why}`, async t => {
   const f = await fixture(t, options);
   Object.assign(f.env, { AGENTRUN_PAGE_GUARD: "gate" }, settings);
@@ -706,6 +705,13 @@ for (const [why, options, settings] of [
 
 test("a browser claim can still check a page with the operator guard enabled", async t => {
   const f = await fixture(t, { tools: ["browser"], route: "run_gateway" });
+  f.env.AGENTRUN_PAGE_GUARD = "gate";
+  assert.equal((await f.start(({ page }) => page("page"))).injection, 0.92);
+  assert.equal(f.gw.requests.length, 1);
+});
+
+test("a search-only claim can check its results with the operator guard", async t => {
+  const f = await fixture(t, { tools: ["web_search"] });
   f.env.AGENTRUN_PAGE_GUARD = "gate";
   assert.equal((await f.start(({ page }) => page("page"))).injection, 0.92);
   assert.equal(f.gw.requests.length, 1);
