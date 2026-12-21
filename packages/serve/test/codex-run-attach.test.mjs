@@ -1154,3 +1154,62 @@ test("a steer to a held run that ends before it is written is refused (412 mode_
   assert.equal(steer.status, 412, JSON.stringify(steer.body));
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "a follow-up", expect_mode: "follow_up" })).status, 202);
 });
+
+// An attached TUI's Esc (turn/interrupt) ends the turn alone: the run stays open on its runner, read between turns (working,
+// idle) as after a completed turn, never input_required, which a host reads as a run waiting for input it cannot give
+// and cancels. The TUI stays attached, and its next message is the same thread's next turn, one model request, nothing
+// sent twice. An Esc with no turn running stops nothing.
+test("an attached TUI's Esc mid-turn ends the turn alone: the run reads between turns, never input_required, and the next message continues it; an Esc while idle is a no-op", { timeout: 240_000 }, async (t) => {
+  const server = await codexServe(t);
+  const { api, url, token, store, gw } = server;
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+  const id = run.body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+  const tui = await attachWhenUp(t, url, token, id);
+  assert.ok((await tui.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
+  const thread = (await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id;
+  assert.ok(thread);
+  // Codex at work mid-turn (the stand-in's `idle`: it says a word, then waits on nothing until it is interrupted).
+  const started = await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] });
+  const turnId = started.result?.turn?.id;
+  assert.equal(typeof turnId, "string", JSON.stringify(started));
+  await until(() => gw.seen.length >= 1, "the turn's model request", 60_000);
+  await until(async () => (await api("GET", `/runs/${id}`)).body.state === "working", "the run reads working", 60_000);
+  // A long call: Codex at work past the session's mirror of its thread (every 2 s), as a shell call that runs a while is.
+  await new Promise((r) => setTimeout(r, 3_000));
+  const reads = async (ms) => {
+    const seen = new Set();
+    for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 200))) {
+      const { status, state, pending } = (await api("GET", `/runs/${id}`)).body;
+      seen.add(JSON.stringify([status, state, pending ?? null]));
+    }
+    return [...seen];
+  };
+  // Esc.
+  assert.deepEqual((await tui.ask("turn/interrupt", { threadId: thread, turnId })).result, {});
+  await until(() => tui.got.some((m) => m.method === "turn/completed" && m.params?.turn?.status === "interrupted"), "the TUI hears its turn interrupted", 60_000);
+  // Until the loop has the turn's end it reads working; then between turns, never waiting on a person.
+  const early = await reads(1_000);
+  assert.ok(early.every((read) => !read.includes("input_required")), early.join(" "));
+  await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
+  assert.deepEqual(await reads(3_000), [JSON.stringify(["working", "idle", null])], "held between turns, never waiting on a person");
+  const requests = gw.seen.length;
+  // An Esc while idle: nothing runs, nothing changes.
+  assert.ok(!(await tui.ask("turn/interrupt", { threadId: thread })).error);
+  assert.deepEqual(await reads(1_500), [JSON.stringify(["working", "idle", null])]);
+  assert.equal(gw.seen.length, requests, "no request for it");
+  assert.equal(completed(tui), 1, "no turn for it");
+  // The next message: the same thread's next turn, one model request, the TUI still attached.
+  const next = await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-2", input: [{ type: "text", text: "go on after the Esc" }] });
+  assert.equal(typeof next.result?.turn?.id, "string", JSON.stringify(next));
+  await until(() => completed(tui) >= 2, "the TUI hears its next turn end", 60_000);
+  assert.equal(gw.seen.length, requests + 1, "one request for the next turn, none sent twice");
+  assert.match(JSON.stringify(gw.seen.at(-1).body), /go on after the Esc/);
+  assert.equal((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id, thread, "the same thread");
+  const read = (await api("GET", `/runs/${id}`)).body;
+  assert.deepEqual([read.status, read.state], ["working", "idle"], JSON.stringify(read));
+  assert.equal(read.cost.tokens.requests, gw.seen.length, "booked as sent: each request once");
+  await tui.close();
+  const { rows } = await follow(api, id, ["completed"], { deadlineMs: 90_000 });
+  assert.ok(JSON.stringify(rows).includes("go on after the Esc"), "on the run's own timeline");
+});

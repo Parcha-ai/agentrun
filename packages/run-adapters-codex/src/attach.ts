@@ -171,8 +171,12 @@ export class CodexAttachHub implements AttachPoint {
   unlink(link: AttachLink): void {
     if (this.live !== link) return;
     this.live = undefined;
-    // That app-server's turn went with it: a recovered one is announced anew.
+    // That app-server's turn went with it (a client's stop, which halts the drive, or its death): its clients are told it
+    // ended interrupted, as Codex tells them of a turn it stops, so none waits on a turn no one will end. A recovered one
+    // is announced anew.
+    const turn = this.turnId;
     this.turnId = undefined;
+    if (turn !== undefined) this.notify({ method: 'turn/completed', params: { threadId: link.threadId, turn: { id: turn, status: 'interrupted', error: null, items: [] } } });
     this.linked = this.waiting();
     // Clients still here: the next drive is wanted now, not at their next request.
     if (this.clients.size) this.options.wake?.();

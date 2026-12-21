@@ -780,6 +780,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     // A cancel is the run's outcome 'cancelled', never its state alone: a person's stop is stopped too, and is no cancel.
     cancel: runRow.outcome === "cancelled" || cancelling,
     working,
+    ...(!terminal && live ? { held: true } : {}),
     submitted,
     updatedAt: iso(updatedAtMs),
     rows,
