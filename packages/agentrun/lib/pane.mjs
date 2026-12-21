@@ -266,6 +266,38 @@ export const CAPABILITIES_READ_MS = 5_000;
 /** The box a pane CLI's own agent is placed in where the server gives a new agent no sandbox of its own
  *  (capabilities.places.default_place null, or the runner, as cloud's): the box a pane's workspace disk mounts in. */
 const PANE_BOX = "archil";
+/** The tools a pane CLI's own agent was made with before the background tools (OWN_TOOLS), and is made with where the
+ *  server names no background tool; an agent holding exactly these is given OWN_TOOLS on its next start. */
+const TOOLS_BEFORE = Object.freeze(["read", "write", "bash"]);
+/** The tools a pane CLI's own agent is made with: those, and the background tools, so a server or a long test suite
+ *  outlives one bash call. */
+const OWN_TOOLS = Object.freeze([...TOOLS_BEFORE, "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"]);
+const onlyToolsBefore = (tools) => Array.isArray(tools) && tools.length === TOOLS_BEFORE.length && TOOLS_BEFORE.every((tool, at) => tools[at] === tool);
+
+/** The caller's own agent `listed` (in `agents`) given OWN_TOOLS, when its tools are exactly TOOLS_BEFORE: a list a
+ *  person changed is never touched. The current definition is read (GET /agents/{id}) and saved again whole with its
+ *  tools the one field changed, on the revision read (If-Match: its home_etag), so a revision saved in between is never
+ *  overwritten. A save that fails or is refused is said in one line, and the start goes on with the agent as it is. */
+async function withBackgroundTools({ cli, target, io, say, agents, listed }) {
+  if (!onlyToolsBefore(agents.find((agent) => agent?.agent_id === listed)?.definition?.tools)) return;
+  const path = `/agents/${encodeURIComponent(listed)}`;
+  const not = (why) => void io.stderr.write(`${say}: agent ${listed} was not given the background tools: ${printable(why)}\n`);
+  try {
+    const read = await call(cli, target, io, "GET", path);
+    if (read.refused) return not(`${read.refused.code}: ${read.refused.message}`);
+    const current = read.answer?.definition;
+    const etag = read.answer?.home_etag;
+    if (!onlyToolsBefore(current?.tools)) return;
+    if (typeof etag !== "string" || etag === "") return not("the server gave no revision to save it on");
+    const { version: _version, ...kept } = current;
+    const saved = await call(cli, target, io, "PUT", `${path}/definition`, { definition: { ...kept, tools: OWN_TOOLS }, note: `${say}: the background tools` }, { headers: { "If-Match": etag } });
+    if (saved.refused) return not(`${saved.refused.code}: ${saved.refused.message}`);
+    io.stderr.write(`${say}: agent ${listed} now has the background tools (its tools alone changed)\n`);
+  } catch (error) {
+    not(error.message);
+  }
+}
+
 /** The wait before a create another terminal is making under the same key (409 idempotency_in_progress) is sent again,
  *  when the refusal names none; and how long such a create is waited for in all. */
 const IN_FLIGHT_MS = 500;
@@ -299,8 +331,9 @@ export const ownAgentId = (name, workspace, secret) => `${name}-${createHmac("sh
  *  live pane joins it. Its id is ownAgentId's, from the CLI's key and GET /caller's workspace; a refused read of the
  *  caller is the command's failure, exit 4 for a credential refused (401, 403). The one listed (ownAgentOf), else one
  *  made now with `harness` (labelled `label`), on the box the server gives a new agent (capabilities.places.default_place)
- *  where it is a sandbox, else on PANE_BOX, the server's model for the harness (no model named), unattended, with read,
- *  write and bash. Its create carries an Idempotency-Key of its definition (the caller's id in it), so two of the
+ *  where it is a sandbox, else on PANE_BOX, the server's model for the harness (no model named), unattended, with
+ *  OWN_TOOLS (TOOLS_BEFORE where the server refuses the list; one made before is given them, withBackgroundTools). Its create
+ *  carries an Idempotency-Key of its definition (the caller's id in it), so two of the
  *  caller's terminals that race make one agent: the second is answered the first's, at once or once the first is made
  *  (idempotency_in_progress, waited out). The id taken with none listed: the caller's agent with its instructions edited
  *  since, when it is the one listed under the id; none under it in either list (a removed agent holds it), said so; else
@@ -315,14 +348,16 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
   const own = ownAgentId(name, typeof workspace === "string" ? workspace : "", target.token);
   const given = capabilities?.places?.default_place;
   const place = given?.mode === "sandbox" && typeof given.box === "string" ? { mode: "sandbox", box: given.box } : { mode: "sandbox", box: PANE_BOX };
-  const definition = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };
-  const key = `agentrun-${name}-${createHash("sha256").update(JSON.stringify(definition)).digest("hex").slice(0, 32)}`;
+  let definition = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: OWN_TOOLS };
+  const keyOf = (made) => `agentrun-${name}-${createHash("sha256").update(JSON.stringify(made)).digest("hex").slice(0, 32)}`;
+  let key = keyOf(definition);
   let archived;
   for (const until = Date.now() + IN_FLIGHT_BUDGET_MS; ; ) {
     const agents = await agentsOf(cli, target, io);
     const listed = ownAgentOf(agents, own, name, harness, definition.instructions);
     if (listed) {
       io.stderr.write(`${say}: agent ${listed}, made for you\n`);
+      await withBackgroundTools({ cli, target, io, say, agents, listed });
       return listed;
     }
     // The caller's agent archived (the list leaves it out): its id is held, and a create under the key would answer it
@@ -338,6 +373,13 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
       io.stderr.write(`${say}: made agent ${id} for you\n`);
       return id;
     }
+    // A server that names no background tool refuses the list: the agent is made with the tools it was before them.
+    if (definition.tools === OWN_TOOLS && made.refused?.status === 422 && JSON.stringify(made.refused).includes("definition.tools")) {
+      io.stderr.write(`${say}: this server refused the background tools, so the ${label} agent made for you has none\n`);
+      definition = { ...definition, tools: TOOLS_BEFORE };
+      key = keyOf(definition);
+      continue;
+    }
     if (made.refused?.code === "idempotency_in_progress" && Date.now() < until) {
       const ms = made.refused.retry_after_ms;
       await sleep(Number.isFinite(ms) && ms > 0 ? Math.min(ms, 5_000) : IN_FLIGHT_MS);
@@ -350,6 +392,7 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
       const listedNow = ownAgentOf(again, own, name, harness, definition.instructions);
       if (listedNow) {
         io.stderr.write(`${say}: agent ${listedNow}, made for you\n`);
+        await withBackgroundTools({ cli, target, io, say, agents: again, listed: listedNow });
         return listedNow;
       }
       // Still taken, with none listed as made: the CLI's agent whose instructions were edited since, when it is the one
@@ -357,6 +400,7 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
       const edited = ownCandidates(again, own, name, harness);
       if (edited.length === 1 && AGENT_ID.test(edited[0])) {
         io.stderr.write(`${say}: agent ${edited[0]}, made for you (its instructions edited)\n`);
+        await withBackgroundTools({ cli, target, io, say, agents: again, listed: edited[0] });
         return edited[0];
       }
       // No agent under the id in either list: one removed (archived, then purged) still holds it, and no create under it
