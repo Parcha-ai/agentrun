@@ -324,3 +324,13 @@ for (const outstanding of [true, false]) test(`a protected turn ${outstanding ? 
     assert.ok(parked && "refuse" in parked && parked.forGood === false && parked.figures?.wholeAsk, JSON.stringify(parked));
   }
 });
+
+for (const mark of ["side", "unanswered", undefined]) test(`under a ceiling, ${mark ? `a ${mark} request (no answer of the turn) is sent cut as with no ceiling, never parking the run` : "the turn's own answering request still parks"}`, async () => {
+  // $1 cap, $0.60 spent: $0.40 left, the whole ask $0.594. A title or a summary cut there never ends the turn.
+  const request = { ...asked, spentUsd: 0.6, ...(mark ? { [mark]: true } : {}) };
+  const plain = await beforeRequestOf({ capUsd: () => 1, modelOf: () => NEON })(request);
+  const ceiled = await beforeRequestOf({ capUsd: () => 1, modelOf: () => NEON, keyGrows: () => true })(request);
+  assert.ok(!("refuse" in plain) && plain.outputTokensMax < asked.outputTokensAsked, JSON.stringify(plain));
+  if (mark) assert.deepEqual(JSON.parse(JSON.stringify(ceiled)), JSON.parse(JSON.stringify(plain)), "the same cut request as with no ceiling");
+  else assert.ok("refuse" in ceiled && ceiled.forGood === false && ceiled.figures?.wholeAsk, JSON.stringify(ceiled));
+});

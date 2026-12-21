@@ -327,9 +327,10 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         // is judged as before, as it is at the ceiling. A request sized to its harness's output share is never parked: a
         // raise grows its share, so the cap that sends one share whole cuts the next. Nor is one on a protected turn that
         // can offer no raise (raiseUnavailable: a usage cut not read back), where a refusal for room is an error: it is
-        // judged as before.
+        // judged as before. Nor is a request that answers no turn (a side call, or one `unanswered`: a title, a summary),
+        // whose cut never ends the run's answer: it is sent with less output as before, never parking the run.
         const parkWhole = (): CapRefused | undefined => {
-          const whole = park && options.keyGrows && !request.outputShare && !turn?.raiseUnavailable ? priced(sized) : undefined;
+          const whole = park && options.keyGrows && !request.outputShare && !request.side && !request.unanswered && !turn?.raiseUnavailable ? priced(sized) : undefined;
           if (whole?.asked === undefined || spentUsd === null || heldUsd === null) return undefined;
           const wholeUsd = whole.cost(whole.asked);
           const capOf = (needsUsd: number) => (room ? allowanceRefusal(capUsd, spentUsd, heldUsd, room, needsUsd) : roomRefusal(capUsd, spentUsd, heldUsd, needsUsd));
