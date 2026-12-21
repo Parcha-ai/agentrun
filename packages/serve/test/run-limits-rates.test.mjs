@@ -5,9 +5,15 @@
 // providers' dollars. A run without rates is as before.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { VERTEX_GEMINI_WRITES_FROM } from "../dist/local-models.js";
 import { launchOf } from "../dist/handed-values.js";
 import { agent, follow, serve } from "./support.mjs";
 import { made } from "./trigger-support.mjs";
+
+// Vertex bills a cache write on Gemini Helium, 4 Hydrogen and 4 Neon from VERTEX_GEMINI_WRITES_FROM, and a hold
+// prices fresh input at that rate from then. These rows pin the prices before that date (node:test mocks Date);
+// vertex-gemini-cache-writes.test.mjs checks both sides of it.
+const BEFORE_WRITES = VERTEX_GEMINI_WRITES_FROM - 86_400_000;
 
 /** The tests' faux model priced on output only, $100 a million: a request's least (1,024 tokens) is $0.1024. Its charge
  *  names no provider. */
@@ -137,6 +143,7 @@ test("the runner's own ledger of its paid steps counts each at its provider's ra
 });
 
 test("the start check of a harness that shares its output prices its first request at its rate: $0.50 at 2 cannot pay for agy's $0.30", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const { join } = await import("node:path");
   const { scratch } = await import("./support.mjs");
   const [{ shareShortOf }, { DATA_ENV }] = await Promise.all([import("../dist/cap-short.js"), import("../dist/files.js")]);

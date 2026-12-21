@@ -108,7 +108,7 @@ import type { PaneAccount } from "./pane-jail.js";
 import type { PaneHost } from "./pane-drivers.js";
 import { isWorkflowRevision, refuseHarnessOff, refuseInactiveDevice, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
-import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
+import { type ClaudeAgentLogin, testLoginOrigin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
 import { harnessOfBody } from "../harness.js";
 import { agentRunLogin, LOGIN_CHANGED_SINCE_CLAIM, loginRunnerInProcess, loginTokensFor } from "../claude-login-token.js";
@@ -1913,6 +1913,8 @@ const stringsOf = (env: NodeJS.ProcessEnv): Record<string, string> => Object.fro
 
 /** What the runner's child loops share: its deps (its seal key), its isolation, its slots, its log. */
 export interface ChildLoopsOptions {
+  /** Under node --test, send only host-login runs to a loopback Messages fake. */
+  readonly testModelLoginBaseUrl?: string;
   readonly deps: AdapterSpecDeps & { readonly sealKey: Buffer };
   readonly isolation: RunIsolation;
   /** The runner's log: `run`, the run a line is the words of (its process posted it, or wrote it to its stdout or stderr),
@@ -2133,6 +2135,10 @@ export const sayClosing = (up: Promise<unknown>, releaseBy: () => number | undef
   });
 
 export function childLoops(options: ChildLoopsOptions): LoopFactory {
+  if (options.testModelLoginBaseUrl !== undefined) {
+    if (options.deps.env?.NODE_ENV === "production") throw new Error("The model login test URL is unavailable in production");
+    options = { ...options, testModelLoginBaseUrl: testLoginOrigin(options.testModelLoginBaseUrl) };
+  }
   // The program each run's process starts with, decided once: a bundle asked for and not built refuses the start here.
   const program = options.argv ?? childArgv();
   const given = options.isolation.kind === "uid" || options.subreaper === false ? undefined : (options.subreaper ?? subreaperPrefix());
@@ -2854,6 +2860,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it
             // serves its owner alone, when it does; told nothing, it counts as serving others (run-child-deps.ts).
             ...((await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING)) ? {} : { servesOwner: true as const }),
+            ...(launch.modelAccess && options.testModelLoginBaseUrl ? { testModelLoginBaseUrl: options.testModelLoginBaseUrl } : {}),
             ...(deps.githubApi ? { githubApi: deps.githubApi } : {}),
             ...(deps.githubWeb ? { githubWeb: deps.githubWeb } : {}),
             ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}),

@@ -11288,6 +11288,7 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 
 
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
+    billing: Literal["plan"]
     charged_by_fallback: Literal[True]
     absorbed: Literal["create_race", "cut_unpriced"]
     held_usd: float | None

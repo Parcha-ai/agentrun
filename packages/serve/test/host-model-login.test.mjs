@@ -19,6 +19,9 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
+import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
+import { childLoops } from "../dist/runner/run-child-host.js";
 import { writeHeapSnapshot } from "node:v8";
 import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
 
@@ -328,23 +331,61 @@ function standInHelper(dir) {
   return helper;
 }
 
+async function loginRun(t, connection) {
+  withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+  const { server, data, runnerData, host, markers, rows, dir } = await relayed(t);
+  const api = client(server.baseUrl, server.token);
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5" })))).status, 201);
+  const made = await whenFree(() => api("POST", "/agents/coder/runs", { input: { content: "Do the task." } }));
+  assert.equal(made.status, 202, JSON.stringify(made.body));
+  const runId = made.body.run_id;
+  // The launch as a server that takes model_access writes it (this test's server runs every run as one user, so its
+  // start refuses the field: model-access.test.mjs), before any runner is there to claim it.
+  const db = new DatabaseSync(join(data, "store.sqlite"), { timeout: 5_000 });
+  try {
+    db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?").run(JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5 }), runId);
+  } finally {
+    db.close();
+  }
+  return { api, runId, data, runnerData, host, markers, rows, dir };
+}
+
+test("the runner rejects an external login test URL and any override in production", () => {
+  const start = (testModelLoginBaseUrl, env) => childLoops({ deps: { env }, testModelLoginBaseUrl });
+  assert.throws(() => start("http://example.org", {}), /loopback/);
+  assert.throws(() => start("http://127.0.0.1:1234", { NODE_ENV: "production" }), /production/);
+});
+
+test("a host login reaches the local Messages fake through the pinned CLI and reports plan tokens over HTTP", {
+  timeout: 240_000, skip: !claudeAgentExecutable() && "no pinned Claude CLI here",
+}, async t => {
+  const { api, runId, data, runnerData, host, dir } = await loginRun(t, "conn-ok");
+  const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
+  t.after(() => fake.close());
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: {
+    isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 },
+    testModelLoginBaseUrl: fake.url,
+  } });
+  t.after(() => close());
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.ok(host.asks.some(ask => ask.verified && ask.answered === "sealed A"));
+  assert.ok(fake.messages().some(message => message.authorized));
+  const usage = await api("GET", `/runs/${runId}/usage`);
+  assert.equal(usage.status, 200);
+  const models = usage.body.lines.filter(line => line.meter === "tokens");
+  assert.ok(models.length > 0);
+  for (const line of models) {
+    assert.deepEqual([line.billing, line.billable, line.usd, line.charged_by], ["plan", false, 0, null]);
+    assert.ok(line.quantity > 0);
+  }
+});
+
 for (const connection of ["conn-ok", "conn-revoked"]) {
   test(`end to end, ${connection === "conn-ok" ? "a token" : "a refusal"}: a claude-agent run on its host's login, claimed by a runner apart whose runs are users of their own, asks from its own process through the relay; ${connection === "conn-ok" ? "the process opens the token before its CLI would start, and no store row, journal, timeline, relay row, log, run folder or the server's and runner's process holds it" : "the run fails typed (harness_signin), never on a key"}`, { timeout: 240_000 }, async (t) => {
-    withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
-    const { server, data, runnerData, host, markers, rows, dir } = await relayed(t);
-    const api = client(server.baseUrl, server.token);
-    assert.equal((await whenFree(() => api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5" })))).status, 201);
-    const made = await whenFree(() => api("POST", "/agents/coder/runs", { input: { content: "Do the task." } }));
-    assert.equal(made.status, 202, JSON.stringify(made.body));
-    const runId = made.body.run_id;
-    // The launch as a server that takes model_access writes it (this test's server runs every run as one user, so its
-    // start refuses the field: model-access.test.mjs), before any runner is there to claim it.
-    const db = new DatabaseSync(join(data, "store.sqlite"), { timeout: 5_000 });
-    try {
-      db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?").run(JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5 }), runId);
-    } finally {
-      db.close();
-    }
+    const { api, runId, data, runnerData, host, markers, rows, dir } = await loginRun(t, connection);
     // Claude Code laid as an install leaves it, its CLI a stand-in off its pins: the claim gets past its install and its
     // login, and its adapter then refuses that CLI, so no CLI ever starts (and none reaches the network) on the token.
     const offPins = join(dir, "claude-off-pins");

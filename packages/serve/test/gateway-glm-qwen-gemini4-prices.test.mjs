@@ -10,8 +10,14 @@
 // The figures are written out here, not read from serve, so a catalog that drifts fails. No network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { VERTEX_GEMINI_WRITES_FROM } from "../dist/local-models.js";
 import { calculateCost } from "@earendil-works/pi-ai";
 import { catalogPrice, catalogPrices, MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
+
+// Vertex bills a cache write on Gemini Helium, 4 Hydrogen and 4 Neon from VERTEX_GEMINI_WRITES_FROM, and a hold
+// prices fresh input at that rate from then. These rows pin the prices before that date (node:test mocks Date);
+// vertex-gemini-cache-writes.test.mjs checks both sides of it.
+const BEFORE_WRITES = VERTEX_GEMINI_WRITES_FROM - 86_400_000;
 
 const ON_GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" };
 const GEMINI_4_ARGON = { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 0 };
@@ -28,14 +34,16 @@ const PRICES = {
   "gemini-helium": { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 },
 };
 
-test("each route, bare or under the gateway's own name, is priced at its provider's bill", async () => {
+test("each route, bare or under the gateway's own name, is priced at its provider's bill", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const catalog = await catalogPrices();
   for (const [id, price] of Object.entries(PRICES)) {
     for (const [named, as] of [[undefined, id], [MODEL_PROVIDER, `${MODEL_PROVIDER}/${id}`]]) assert.deepEqual(catalogPrice(catalog, as, named), price, `${as} (${named ?? "no provider named"})`);
   }
 });
 
-test("a run on each route has its price: none is left unpriced, none is free", async () => {
+test("a run on each route has its price: none is left unpriced, none is free", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   for (const [id, price] of Object.entries(PRICES)) {
     const { models, model, unpriced } = await runModels(ON_GATEWAY, `${MODEL_PROVIDER}/${id}`);
     assert.deepEqual([...unpriced], [], id);
@@ -46,7 +54,8 @@ test("a run on each route has its price: none is left unpriced, none is free", a
   }
 });
 
-test("the rates are per million tokens on one flat price: no long-context tier, and a cache write as each provider bills it", async () => {
+test("the rates are per million tokens on one flat price: no long-context tier, and a cache write as each provider bills it", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const catalog = await catalogPrices();
   for (const [id, price] of Object.entries(PRICES)) {
     const listed = catalogPrice(catalog, id, undefined);
