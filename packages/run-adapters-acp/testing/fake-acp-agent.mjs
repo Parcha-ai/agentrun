@@ -15,7 +15,8 @@
 //          its MCP server, its rawInput the call's arguments with agy's own `toolSummary` beside them, which the MCP
 //          call itself never carries, unless the arguments have a toolSummary of their own; options Allow and Deny), or
 //          "muse" (as Muse 1.5.1: named and titled `mcp__<server>__<tool>`, every call asks, its request naming the call
-//          by its toolCallId alone; a call step's `kindAfter` is a kind a later update gives the call before it asks);
+//          by its toolCallId alone; a call step's `kindAfter` is a kind, or a list of kinds in turn, that later updates give the
+//          call before it asks);
 //   titleSummary: with style "goose-1.59", the summary Goose 1.59.2 writes after such a title for a call whose
 //                 arguments it summarizes (a path): `agentrun: <tool> · <titleSummary>`;
 //   (styles "goose" and "goose-1.59" read $HOME/.config/goose/permission.yaml at start, as Goose 1.59.2's permission
@@ -380,7 +381,7 @@ async function takeTurn(client, session, prompt, signal) {
         await notify({ sessionUpdate: "tool_call_update", toolCallId: id, title: config.lateTitle ?? `${session.server}: ${s.call}`, rawInput: { providerIdentifier: session.server, toolName: s.call, args } });
         await notify({ sessionUpdate: "tool_call_update", toolCallId: id, status: "in_progress" });
       } else await notify({ sessionUpdate: "tool_call", ...update, ...gooseMeta(`${session.server}__${s.call}`) });
-      if (s.kindAfter) await notify({ sessionUpdate: "tool_call_update", toolCallId: id, kind: s.kindAfter });
+      for (const kind of [s.kindAfter ?? []].flat()) await notify({ sessionUpdate: "tool_call_update", toolCallId: id, kind });
       const asks = late ? { toolCallId: id, title: titleOf(s.call, session.server), kind: "other", status: "pending" } : style === "muse" ? { toolCallId: id } : update;
       if (askMcp && !alwaysAllowed.has(`${session.server}__${s.call}`) && !(await permitted(client, session, { ...asks, ...(s.ask ?? {}) }))) {
         if (signal.aborted) return { stopReason: "cancelled" };

@@ -39,6 +39,8 @@ for (const [what, step] of [
   ["a call named as our tool under the server's fixed name, not this start's", { native: 'other', title: 'mcp__agentrun__look_up', toolName: 'mcp__agentrun__look_up', input: { q: 'x' } }],
   ['our call, its request of a kind with effects', { call: 'look_up', args: { q: 'x' }, ask: { kind: 'execute' } }],
   ['our call, given a kind with effects by an update before it asks', { call: 'look_up', args: { q: 'x' }, kindAfter: 'execute' }],
+  ['our call, given a kind with effects and then one without (execute, then read)', { call: 'look_up', args: { q: 'x' }, kindAfter: ['execute', 'read'] }],
+  ['our call, given a kind with effects and then one without (edit, then other)', { call: 'look_up', args: { q: 'x' }, kindAfter: ['edit', 'other'] }],
   ['a call no tool_call announced', { native: 'other', title: 'look_up', input: { q: 'x' }, announce: false }],
 ]) {
   test(`the tie never answers ${what}: it is refused at once, the gate never asked, and nothing runs`, async (t) => {

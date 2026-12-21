@@ -58,6 +58,8 @@ const PARENT_HEADER = "x-tbh-parent-thread-id";
 const MAIN_CACHE_KEY = "tbh:main:";
 /** The words a side call of Muse's is refused in, at 400. */
 export const MUSE_SIDE_REFUSED = "a side call of Muse's (its approval judge, a reminder) is not sent: this session pays for its turn's steps alone";
+/** The proxy's log line for each side call of Muse's it answered 400. */
+export const MUSE_SIDE_LOGGED = "muse proxy: a side call of Muse's was answered 400, never sent nor booked";
 
 /** The context Muse's catalog row gives the model in the recorded settings: what the models list answers it with. */
 export const MUSE_CONTEXT_LIMIT = 1_007_997;
@@ -384,6 +386,8 @@ export function museProxy(options: MuseProxyOptions): (session: AcpProxySession)
       onRefused: (refusal) => {
         const words = museRefusedWords(refusal);
         if (words) halt(words);
+        // A side call ends nothing, but each is said: a Muse that asks its judge or a reminder again shows here.
+        else options.log?.(MUSE_SIDE_LOGGED, { status: refusal.status });
       },
       // The key is in Muse's environment, which every process of its user can read: the proxy checks that it comes from
       // the Muse process (admit), never from its children (PEER_CHECK_ENV).

@@ -33,6 +33,16 @@ import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
 import { agentWay, argvOf, childrenListed, ownProcesses, strayOf } from "./host/own-processes.js";
 
+/** Notes a call's kind (`kind`, when an update names one). A kind with effects (NATIVE_EFFECT_KINDS, OWN_EFFECTS) stays:
+ *  an update to "execute" and then one to "read" leaves the call read as "execute", for the toolCallId tie and for the
+ *  tripwire on a completed call of the agent's own. */
+function noteKind(kinds: Map<string, string>, id: string, kind: unknown): void {
+  if (typeof kind !== "string") return;
+  const effects = (k: string | undefined) => k !== undefined && (NATIVE_EFFECT_KINDS.has(k) || OWN_EFFECTS.has(k));
+  if (effects(kinds.get(id)) && !effects(kind)) return;
+  kinds.set(id, kind);
+}
+
 /** The agent's session id, one record each time a new agent session is opened. */
 export const SESSION_STREAM = "acp.session";
 /** The run's log line when a resume starts a new agent session because instructions the last one started with were withdrawn. */
@@ -232,7 +242,8 @@ interface Runtime {
   mirror: StateMirror;
   /** Its private HOME was removed with its process (recipe.credentials): nothing is mirrored from it any more. */
   wiped: boolean;
-  /** The kind each call of the agent's own was announced with (its tool_call), for a later update that names none. */
+  /** The kind each call of the agent's own was announced with (its tool_call), for a later update that names none. A
+   *  kind with effects stays once given (noteKind): a later update never makes the call read as one with none. */
   kinds: Map<string, string>;
   loading: boolean;
   current?: Current;
@@ -477,7 +488,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         if (!cur) return;
         if (cur.turn) cur.turn.final = cur.turn.kept = "";
         countCall(rt, cur, update.toolCallId);
-        if (typeof update.kind === "string") rt.kinds.set(update.toolCallId, update.kind);
+        noteKind(rt.kinds, update.toolCallId, update.kind);
         // Kept for the MCP call it may be, named by the recipe's announces field, never by its title (announceCall).
         announceCall(rt.calls, update, rt.announces, names, declared);
         noteServer(rt, update);
@@ -491,7 +502,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         nameCall(rt.calls, update, rt.announces, names, declared);
         noteServer(rt, update);
         if (held && !rt.calls.held(update.toolCallId)) logAnnounced(rt, update);
-        if (typeof update.kind === "string") rt.kinds.set(update.toolCallId, update.kind);
+        noteKind(rt.kinds, update.toolCallId, update.kind);
         // A call of the agent's own with effects that it says completed, under ownTools "refused": it ran though every
         // request was refused (or it never asked). One of ours (announced as ours) is the bridge's to run.
         const kind = rt.kinds.get(update.toolCallId);

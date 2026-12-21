@@ -2,11 +2,12 @@
 // what was measured on Muse 1.5.1, and nothing the proxy sets. No binary is run.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { MUSE_CONTEXT_LIMIT, MUSE_INSTALL, MUSE_MODELS, MUSE_PIN, museAdapter, museFacts, museRecipe, museSettings, pinnedRelease, recipeFile, recipeProblems } from '@parcha/agentrun-harness-acp';
+import { openSession } from './helpers.mjs';
 
 const BINARY = '/opt/agents/muse-1.5.1/muse';
 const PROXY = 'http://127.0.0.1:9';
@@ -116,4 +117,21 @@ test("the adapter refuses a binary whose digest is not the pin's, and is made fo
   const adapter = museAdapter({ ...options, binary, sha256: sha });
   assert.equal(adapter.id, 'muse');
   assert.equal(typeof adapter.open, 'function');
+});
+
+test("a binary changed after the adapter was made is checked again as the agent starts: the turn fails, and it never runs", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'muse-pin-'));
+  const binary = join(dir, 'muse');
+  const ran = join(dir, 'ran');
+  const body = `#!/bin/sh\ntouch '${ran}'\nexit 0\n`;
+  writeFileSync(binary, body, { mode: 0o700 });
+  const sha = createHash('sha256').update(body).digest('hex');
+  const adapter = museAdapter({ model: 'muse-spark-1.3', provider: { origin: 'http://127.0.0.1:1', credential: () => 'fake-key' }, binary, sha256: sha, sessionsDir: join(dir, 'sessions') });
+  writeFileSync(binary, `${body}# changed\n`);
+  const { session } = await openSession(t, undefined, { adapter });
+  await session.send('go');
+  const end = await session.turnEnd();
+  assert.equal(end.status, 'failed');
+  assert.match(end.error, /^ACP_BINARY_MISMATCH/);
+  assert.equal(existsSync(ran), false, 'the changed binary never ran');
 });

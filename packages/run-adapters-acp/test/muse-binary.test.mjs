@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
-import { museAdapter } from '@parcha/agentrun-harness-acp';
+import { MUSE_SIDE_LOGGED, museAdapter } from '@parcha/agentrun-harness-acp';
 import { fakeResponses } from './fake-responses.mjs';
 import { openSession, scratch } from './helpers.mjs';
 
@@ -35,6 +35,8 @@ test("one turn with one call of our tool: Muse asks by the call's id, the tie al
   assert.equal(logs.filter((l) => l.message === 'acp: the agent asked permission').length, 1, "Muse asked once, by the call's id");
   assert.match(events.filter((e) => e.type === 'text').map((e) => e.delta).join(''), /TOOL_RESULT_SEEN: .*ECHO:hello from the fake model/);
   assert.equal(origin.requests.length, 2, 'two main steps, and nothing else: no judge, no reminder, no models list');
+  // Counted at the proxy too: a side call is answered 400 there and never reaches the origin.
+  assert.deepEqual(logs.filter((l) => l.message === MUSE_SIDE_LOGGED), [], 'no judge or reminder asked at the proxy');
   for (const step of origin.responses()) {
     assert.equal(step.headers.authorization, `Bearer ${PROVIDER_KEY}`);
     assert.equal(step.headers['x-tbh-agent-role'], undefined, 'its own headers stay at the proxy');

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { applyMuse, MUSE_SIDE_REFUSED, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
+import { applyMuse, MUSE_SIDE_LOGGED, MUSE_SIDE_REFUSED, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
 import { answerEvents, fakeResponses, sse } from './fake-responses.mjs';
 
 // Every request here comes from this test's own process, never Muse's: the peer check (PEER_CHECK_ENV), which enforces by
@@ -25,6 +25,7 @@ const recorded = (name) => structuredClone(RECORDED[name]);
 
 /** A proxy from the factory, on a booking of the session's own records, its origin the fake. */
 async function started(t, { cap, usage, step, tools = ['echo'], server } = {}) {
+  const logged = [];
   const origin = await fakeResponses({ ...(usage ? { usage } : {}), ...(step ? { step } : {}) });
   t.after(() => origin.close());
   const writer = await memorySessionStore().open('s1');
@@ -35,13 +36,13 @@ async function started(t, { cap, usage, step, tools = ['echo'], server } = {}) {
     onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); },
   });
   const halted = [];
-  const factory = museProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price });
+  const factory = museProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, log: (message, fields) => logged.push([message, fields]) });
   const proxy = await factory({ models: booking.models, tools, ...(server ? { server } : {}), halt: (reason) => halted.push(String(reason?.message ?? reason)) });
   t.after(() => proxy.close());
   const key = proxy.env.META_API_KEY;
   /** A recorded request (or `{ headers, body }`), sent as Muse sends it, with the session's key. */
   const post = ({ headers, body }, as = key) => fetch(`${proxy.baseUrl}/responses`, { method: 'POST', headers: { ...headers, authorization: `Bearer ${as}` }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, text: await r.text() }));
-  return { origin, writer, booking, ends, halted, proxy, key, post };
+  return { origin, writer, booking, ends, halted, proxy, key, post, logged };
 }
 
 test('each Muse process gets the proxy\'s own key in META_API_KEY and a loopback base URL for its settings, never the provider\'s key', async (t) => {
@@ -94,7 +95,7 @@ test('a step that asks the provider to keep it is sent with store off', async (t
 });
 
 test('Muse\'s side calls as recorded (its approval judge, its goal reminder) are answered 400 here, never sent, never booked, and the run goes on', async (t) => {
-  const { origin, post, booking, halted } = await started(t);
+  const { origin, post, booking, halted, logged } = await started(t);
   for (const name of ['judge', 'goalReminder']) {
     const answer = await post(recorded(name));
     assert.equal(answer.status, 400, name);
@@ -103,6 +104,7 @@ test('Muse\'s side calls as recorded (its approval judge, its goal reminder) are
   assert.equal(origin.requests.length, 0);
   assert.equal(booking.turns(), 0);
   assert.deepEqual(halted, []);
+  assert.deepEqual(logged.filter(([message]) => message === MUSE_SIDE_LOGGED), [[MUSE_SIDE_LOGGED, { status: 400 }], [MUSE_SIDE_LOGGED, { status: 400 }]], 'each said in the log: a Muse that asks again shows');
 });
 
 test('what a step may not carry is refused before the provider is asked, and ends the run: Muse\'s own tools as recorded, a tool beside ours, another model, a key Muse does not send, a part or a part\'s key Muse does not send, a step not streamed, a role it does not send, a sub-agent\'s step', async (t) => {
