@@ -525,6 +525,9 @@ export async function runLoginOf(deps: Pick<CliSpecDeps, "store" | "data" | "env
   return handed && heldTokenLogin(handed, hold);
 }
 
+/** Each claim's computer notice (onceNotice), for every spec built for it. */
+const computerLines = new WeakMap<Claim, ReturnType<typeof onceNotice>>();
+
 /**
  * One claimed CLI run's AdapterRunSpec, built from its launch record and its revision.
  *
@@ -758,7 +761,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const offAlready = await computerTurnedOff(deps.journal(claim), context);
   // What a TUI's client is told once on its attach (RunFrontOptions.notice) when this claim's computer is the one kept for
   // it or a new one in place of an earlier claim's: its ready words, set as it connects, and told to the front open then.
-  const computerLine = onceNotice();
+  // Kept by the claim, not by this build: a pass run again after a fault builds the spec again.
+  const computerLine = computerLines.get(claim) ?? onceNotice();
+  computerLines.set(claim, computerLine);
   // Made only before a held computer's lifetime cap, and cut at it while still coming up (held-run.ts startWithinCap).
   const computer = await startWithinCap(launch.hold?.cap, claimSignal, (startSignal) => deps.computerForClaim(
     // The runner holding the claim, as the pi spec hands it: a computer kept that only it can reach again is pinned to it.
