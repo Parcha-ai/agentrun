@@ -71360,7 +71360,7 @@
                   "suggested_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "The raise this run is offered: `spent_usd` + `held_usd` + 10 × `needs_usd`, rounded up to a whole dollar, and always above `cap_usd`, so `PATCH /runs/{run_id}` with it as `max_cost_usd` is a raise that resumes the run. Absent with `spent_usd`."
+                    "description": "The raise this run is offered: `spent_usd` + `held_usd` + 10 × `needs_usd`, rounded up to a whole dollar, and always above `cap_usd`, so `PATCH /runs/{run_id}` with it as `max_cost_usd` is a raise that resumes the run. On a run that parked under its ceiling because a model request would otherwise have been sent with less output than it asked, it is never below `least_cap_usd`, so the raise sends that request whole. Absent with `spent_usd`."
                   },
                   "allowance": {
                     "type": "object",
@@ -73771,7 +73771,7 @@
                   "suggested_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "The raise this run is offered: `spent_usd` + `held_usd` + 10 × `needs_usd`, rounded up to a whole dollar, and always above `cap_usd`, so `PATCH /runs/{run_id}` with it as `max_cost_usd` is a raise that resumes the run. Absent with `spent_usd`."
+                    "description": "The raise this run is offered: `spent_usd` + `held_usd` + 10 × `needs_usd`, rounded up to a whole dollar, and always above `cap_usd`, so `PATCH /runs/{run_id}` with it as `max_cost_usd` is a raise that resumes the run. On a run that parked under its ceiling because a model request would otherwise have been sent with less output than it asked, it is never below `least_cap_usd`, so the raise sends that request whole. Absent with `spent_usd`."
                   },
                   "allowance": {
                     "type": "object",
