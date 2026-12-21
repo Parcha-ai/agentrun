@@ -180,6 +180,8 @@ export const CLAUDE = {
     try {
       shim = await startClaudeShim({ runId, attach: attachOf(target, path, { signal: attaching.signal }) });
     } catch (error) {
+      // The dials the shim was still making (a first history that never came in time): none goes on after.
+      attaching.abort();
       await ownRun?.("its terminal never attached");
       throw cli.fail(1, `${say}: ${printable(error.message).replace(/^agentrun: /, "").slice(0, 300) || "the run's conversation was not read."}`);
     }

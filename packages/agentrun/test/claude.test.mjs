@@ -64,7 +64,7 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
  *  turn first (a status each) or, with `stall`, never; the attach route answers 101 and the history, or `refused`
  *  ({ status, body }), or `answers` in turn (a status each, then 101); `closeWith` ({ code, reason, afterMs }) closes each
  *  socket, `endsWith` the status the run reads once it did. */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, cancelAfterMs = 0 } = {}) {
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, cancelAfterMs = 0, unansweredAfter } = {}) {
   const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [] };
   let status = "queued";
   const sockets = new Set();
@@ -90,6 +90,8 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
     seen.upgrades.push({ url: req.url, authorization: req.headers.authorization });
     sockets.add(socket);
     socket.on("error", () => {}).on("data", () => {});
+    // `unansweredAfter`: every upgrade past that many left unanswered (a server that took the wait's dial, then stalls).
+    if (unansweredAfter !== undefined && seen.upgrades.length > unansweredAfter) return;
     const refusal = refused ?? (answers.length ? { status: answers.shift() } : undefined);
     if (refusal) return socket.end(`HTTP/1.1 ${refusal.status} No\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(refusal.body ?? "")}\r\n\r\n${refusal.body ?? ""}`);
     const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
@@ -494,4 +496,17 @@ test("a stop while it starts that waits on a slow cancel: no TUI is started mean
   const endedAt = Date.now();
   assert.equal(refusing.seen.cancels, 1, "one cancel");
   assert.ok(refusing.seen.cancelAnswered !== undefined && refusing.seen.cancelAnswered <= endedAt, "ended once the cancel was answered");
+});
+
+test("a first history that never comes in time ends the command once it says so: the dials the shim was still making stop with it", { timeout: 150_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-first-late");
+  const stalls = await standIn(t, { unansweredAfter: 1 });
+  const started = Date.now();
+  const out = await cli(env, ["claude", "--run", "run-7", "--base-url", stalls.base, "--claude", claude], { cwd: dir, timeout: 120_000 });
+  assert.equal(out.code, 1, out.err);
+  assert.match(out.err, /the run's conversation was not read within 60 s/);
+  // The shim's fourth dial is out at its 60 s bound (tries 15 s each, 1, 2 and 4 s apart): left to run, it would hold
+  // the command to its own 15 s, some 67 s in.
+  assert.ok(Date.now() - started < 64_000, `exited ${Date.now() - started} ms in, its dials stopped`);
+  assert.ok(stalls.seen.upgrades.length >= 2, "the wait's dial answered, the shim's left unanswered");
 });
