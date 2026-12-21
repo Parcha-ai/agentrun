@@ -1,3 +1,4 @@
+import { besideRunImages } from "./run-images.js";
 import { raiseTurn } from "./turn-raise.js";
 import { PHONE_IN_USE } from "./computer-capacity.js";
 import { harnessAttach, paneAttach, proxyAgentAttach } from "./agent-attach.js";
@@ -1699,6 +1700,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // use: a server secret (its secret stores, below), so nothing this server writes or serves carries it.
   const operatorTokens = new Map<string, number>();
   const seenOperatorToken = (token: string, expiresAt: number) => void operatorTokens.set(token, expiresAt);
+  const stopRunImages = besideRunImages(data, options.launchHook);
+  stops.unshift(stopRunImages);
   if (options.launchHook || options.emailHook) {
     // A verdict on a person's message that is not an allow forgets their attach probe (message-check.ts).
     const answeredCheck = (ask: { kind: string; caller?: string | null }, verdict: object) => void (ask.kind === "message_check" && !("keep" in verdict) && messageChecks.forget(ask.caller ?? null));
@@ -5474,6 +5477,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // the store closes last.
     closing = true;
     stopping.abort();
+    await stopRunImages();
     localSync.cancel();
     loopWatch.stop();
     diagnostics.stopGauge();

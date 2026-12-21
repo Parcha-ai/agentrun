@@ -3460,6 +3460,28 @@ web reads pass through with `judge=none`. MCP result moderation stays off withou
 An invalid `AGENTRUN_WEB_RESULT_GUARD` or `AGENTRUN_RESULT_GUARD` value selects shadow and produces
 one warning per setting per process.
 
+Set `AGENTRUN_RUN_IMAGE_GUARD=shadow` only if the launch-hook operator should receive the actual
+image bytes returned by `read` and `computer_screenshot`. Every other value disables the observer.
+It runs independently of the text checks. Only a runner in the server process can deliver images,
+including from its child runs. A separate runner counts them as unsupported. The observer never
+writes pixels into the settings relay. It leaves the tool answer alone and never waits on the host
+before returning it. It does not review file writes, browser images or script display output.
+
+The server posts to `run-image` beside the launch hook (for example, `/hooks/launch-hook` gives
+`/hooks/run-image`, with no query). The Standard Webhooks signature covers the entire binary body
+under the launch hook's key. The `application/octet-stream` body starts with one UTF-8 JSON line
+terminated by a single LF, then the image bytes. The line contains `kind` (`run_image`), `event_id`
+(the webhook ID), `run_id`, `tool`, `mime_type`, `size_bytes` and `sha256` (lowercase hex of the
+image bytes). Verify freshness, signature, replay, run ownership and image contents before use.
+A 2xx acknowledges receipt. A missing hook or 404 counts as unsupported. There are no retries
+or redirects. Delivery is best effort, including on cancellation and shutdown.
+
+The observer allows up to 4 MiB per image, four images and 8 MiB per run, and 16 images and
+32 MiB per process across queued and in-flight images. The HTTP deadline is three seconds.
+`run_image_observation` logs only runner kind, source, outcome and count. A `sent` event measures
+delivery only. The receiver reports decisions. Browser and script display counters are separate
+`not_covered` observations and can overlap a nested tool call.
+
 Set `AGENTRUN_WEB_RESULT_GUARD` on the server and any separate runners. The default `shadow` delivers
 the read while the host answers and logs a late refusal as `would_withhold`. In `gate`, a host refusal
 replaces the read with the host's line. A failed host check withholds the read and allows a retry.

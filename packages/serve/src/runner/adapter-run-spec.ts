@@ -1,3 +1,4 @@
+import { runImagesFor } from "../run-images.js";
 import { drainReportsFor } from "./end-reports.js";
 import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 // Build the runner's AdapterRunSpec from the launch record and revision. The spec supplies the workspace, computer,
@@ -312,6 +313,7 @@ export interface AdapterSpecDeps extends DirectDeps {
   readonly toolCheck?: ToolCheck;
   /** A child asks its runner. Only the runner can read the launch hook's settings. */
   readonly resultCheck?: ResultGuardDeps["check"];
+  readonly imageChannel?: import("../run-images.js").ImageChannel;
   /** Bound once at dispatch to the run that owns the tools. */
   readonly webResult?: WebResult;
   /** The launch hook's host's check of what a run is about to be given of what its agent learned (learning-judge.ts
@@ -831,6 +833,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // message that replaces it while the claim is set up reaches the run's next claim, never this one's commands.
   const onepasswordAtClaim = launch.hold?.agent === false ? undefined : claimOnePasswordTokenAtStart(deps, claim, (values) => cut.carry(claim.runId, values));
   const log = (line: string) => (deps.log ?? (() => {}))(cut(line));
+  const runImages = runImagesFor({ ...deps, redact: run.redact }, claim.runId, run.stopped ?? run.signal);
   // The spec's step marks (step-marks.ts), on its log: in a run's own process, posted to its runner's (run-child-deps.ts).
   const mark = stepMarks(claim.runId, log);
   let at = stepNow();
@@ -1317,13 +1320,13 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: cut }, { ...revisionRow, body } as unknown as Parameters<typeof claimPlaneBrowsers>[1], { runId: claim.runId, epoch: claim.epoch, startedAt: runRow.startedAt }, toolEnv)
     : undefined;
   bindDirectWeb(toolEnv, direct);
-  const host: ToolHost = { ...buildToolHost({ root, ...(archil ? { archilRun: runRow } : {}), workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
+  const host: ToolHost = { ...(runImages ? { browserImages: (count: number) => runImages.uncovered("native_browser", count) } : {}), ...buildToolHost({ root, ...(archil ? { archilRun: runRow } : {}), workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
   gate.askedOn(host);
 
   // The run's tools. The hands (read/write/edit/bash and the background tools) are the kernel registry's over the run's
   // Workspace and computer (runTools.hostTools); the gate is the adapter loop's own (spec.gate), so they run as asked.
   const results: ToolResults = new Map();
-  const handTools = tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() });
+  const handTools = tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused(), runImages });
   // The non-hand tools run on the claim's keys (host.env), so a vendor's error may echo one: each answer, and a throw's
   // words, pass the run's one redactor before the harness, the model or the record has them.
   const tiers = new Map<string, LearnedTier>([...[...tierRoutes].filter(([tier]) => !isSubagentRoute(tier) && tier !== GRADER).map(([tier, { model }]): [string, LearnedTier] => [tier, { model }]), ...[...tierUnreachable].map(([tier, why]): [string, LearnedTier] => [tier, { why }])]);
@@ -1446,6 +1449,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // Who keeps the run's visible record: its runner says (none: the adapter, as pi keeps its own).
     ...(runner.record ? { record: runner.record } : {}),
     session,
+    ...(runImages ? { runImages } : {}),
     input,
     ...modelRetryOf([route, ...tierRoutes.values()]),
     // A trigger's first input is its origin's, the launch's own owner flag kept (run-launch.ts keepInputOrigin).
