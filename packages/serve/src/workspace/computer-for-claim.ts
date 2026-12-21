@@ -2255,6 +2255,8 @@ export async function computerForClaim(
       const settings = store.settings;
       /** The row as this claim marked it taking (takeKept), until this claim gave it back. */
       let taking: Kept | undefined;
+      /** Whether this claim ever marked the row: until it has, a later claim may take it. */
+      let marked = false;
       /** The machine, once reached: closed here when this claim goes on without it. */
       let reached: ProviderComputer | undefined;
       // Taken and not used here: the row turns ending (restoreKept), whoever is there: this claim goes on on a new
@@ -2298,6 +2300,7 @@ export async function computerForClaim(
           keptResult = expiryResult(await storeClock().then(expiredAt(record), () => true));
           return undefined;
         }
+        marked = true;
         const provider = await vendorProvider(entry, keys, configuration);
         const taken = await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches);
         if (!taken || "refused" in taken) {
@@ -2340,7 +2343,7 @@ export async function computerForClaim(
         // the newest claim's to take back, never deleted here as an older claim's.
         if (error instanceof Fenced) throw error;
         // Never marked taking (its clock read or its take threw): its row may still be taken by a later claim.
-        if (!taking) unsureOfKept();
+        if (!marked) unsureOfKept();
         // Taken off its row, and not reached here: lost to this claim where it was pinned to another runner, its row given
         // back while that runner is there, said so. Never taken (its clock read or its take threw): who is there was never
         // read, so the new one says neither.
