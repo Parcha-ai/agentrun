@@ -878,11 +878,15 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
 // carried for the run, so its record is cut of it as written (cli-run-spec.ts openRunFront's hold); in a run's own
 // process, carried in its runner's cut of what that process writes as well (run-child-host.ts codexAttachPut). A run
 // that prints it (a model that learned it, a line of the CLI's own) shows it to no one: every frame a client is sent is
-// cut by both of the run's redactors, its timeline and result are read from a record cut as written, and in a run's own
-// process a line of the CLI's own reaches its runner's log through its runner's cut alone.
+// cut by both of the run's redactors, and its timeline and result are read from a record cut as written. A line of the
+// CLI's own is the harness's (adapters.ts harnessLog), cut by the same two redactors (AdapterNeeds.redact): in the
+// runner it goes to the runner's stderr; in a run's own process, to its runner's log, through its runner's cut as well.
 for (const [where, child] of [["in the runner", false], ["in a run's own process", true]]) {
-  test(`${where}: a front's token the run prints is cut from its TUI's frames, its timeline and its result${child ? ", and its runner's log" : ""}`, { timeout: 240_000 }, async (t) => {
+  test(`${where}: a front's token the run prints is cut from its TUI's frames, its timeline, its result and its runner's log`, { timeout: 240_000 }, async (t) => {
     const logged = [];
+    // In the runner, its log is this process's stderr: each line written there, written on as well.
+    const write = process.stderr.write;
+    if (!child) t.mock.method(process.stderr, "write", function (chunk, ...rest) { logged.push(String(chunk)); return write.call(this, chunk, ...rest); });
     const script = join(await scratch(t), "script");
     let front;
     const { api, url, token, store } = await codexServe(t, child ? { childRuns: { log: (line) => logged.push(line) } } : {}, {}, () => `streamed: the front's token is ${front}`, { FAKE_CODEX_SCRIPT: script });
@@ -915,10 +919,11 @@ for (const [where, child] of [["in the runner", false], ["in a run's own process
     const read = (await api("GET", `/runs/${id}`)).body;
     assert.ok(!JSON.stringify(read).includes(front), "the run's read serves the token");
     assert.equal(read.result?.final_answer, "streamed: the front's token is [redacted]", "the run's result, the token cut");
-    if (!child) return;
     const log = logged.join("\n");
     assert.ok(!log.includes(front), "the runner's log carries the token");
-    assert.ok(logged.some((line) => line.startsWith(`run ${id} wrote: `) && line.includes("stdout noise") && line.includes("the front's token is [redacted]")), `the CLI's line on its runner's log, the token cut: ${log.slice(-2_000)}`);
+    const line = logged.find((one) => one.includes("codex: stdout noise"));
+    assert.ok(line?.includes("the front's token is [redacted]"), `the CLI's line on its runner's log, the token cut: ${log.slice(-2_000)}`);
+    if (child) assert.ok(line.startsWith(`run ${id} wrote: `), line);
   });
 }
 
