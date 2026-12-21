@@ -11,7 +11,8 @@ import type { McpServersOverStore } from "../mcp-servers-store.js";
 import { getMcpServer } from "../mcp-store.js";
 import { declaredKeys, keysOwed, keysOwedRefusal, type RunKeys, runKeysOf, undeclaredKeys } from "../run-keys.js";
 import { readLaunchBody } from "../run-launch.js";
-import { modelKeyMisfit, modelKeyOf, modelKeyRequired, runModelOrigin, serverKeyMissing } from "../run-model-key.js";
+import { HOST_LOGIN_KEY, modelKeyMisfit, modelKeyOf, modelKeyRequired, runModelOrigin, serverKeyMissing } from "../run-model-key.js";
+import { MODEL_ACCESS_CODES } from "../model-access.js";
 import { runTokenOf } from "../onepassword/run-token.js";
 import type { StartOptions } from "../runs-over-store.js";
 import { type LaunchSealed, openRunLaunch, type RunMcpAuth, sealRunLaunch, type Store } from "../store/index.js";
@@ -109,7 +110,7 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
   const carriedOf = (handed: Handed): { keys?: readonly string[]; ownModelKey?: true } => ({ ...(handed.keys ? { keys: Object.keys(handed.keys) } : {}), ...(handed.model !== undefined ? { ownModelKey: true as const } : {}) });
 
   /** The 422 for a model key where the run's model never takes it (run-model-key.ts modelKeyMisfit), at `model_key`. */
-  const misfit = (why: string) => invalid([{ field: "model_key", reason: "not_an_option", message: why }]);
+  const misfit = (why: string) => invalid([{ field: "model_key", reason: "not_an_option", message: why, ...(why === HOST_LOGIN_KEY ? { code: MODEL_ACCESS_CODES.modelKey } : {}) }]);
 
   /** A start's launch seal of `handed` (handedLaunchSecrets), made once the start prepared the run's launch: a model key
    *  where the run's model never takes it is refused (modelKeyMisfit), and a start that hands other secrets but no key
@@ -143,7 +144,7 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
     // A held run its model kept from running takes no message (runs-over-store.ts message refuses it in its create's
     // words): nothing to seal, and no key check answers before that refusal (its launch pins no model to check).
     if (launch?.hold?.refused) return undefined;
-    const target = { kind: run.kind, model: launch?.model, native: Boolean(launch?.native) };
+    const target = { kind: run.kind, model: launch?.model, native: Boolean(launch?.native), ...(launch?.modelAccess ? { hostLogin: true as const } : {}) };
     if (handed.model !== undefined) {
       const why = modelKeyMisfit(getEnv(), target);
       if (why) throw misfit(why);

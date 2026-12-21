@@ -65,9 +65,9 @@ test("a workflow run steers; an agentic run on an unknown harness does not", () 
   assert.equal(momentOf(run({ harness: "nonesuch" }), facts(), false).steers, false);
 });
 
-test("an agentic run on claude-agent steers mid-turn; one on codex or opencode does not", () => {
+test("an agentic run on claude-agent or codex steers mid-turn; one on opencode does not", () => {
   assert.equal(momentOf(run({ harness: "claude-agent" }), facts(), true).steers, true);
-  assert.equal(momentOf(run({ harness: "codex" }), facts(), true).steers, false);
+  assert.equal(momentOf(run({ harness: "codex" }), facts(), true).steers, true);
   assert.equal(momentOf(run({ harness: "opencode" }), facts(), true).steers, false);
 });
 

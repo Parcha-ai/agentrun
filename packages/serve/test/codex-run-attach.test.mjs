@@ -21,7 +21,7 @@ import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { afterHold, holdWhile } from "../dist/runner/adapter-loop.js";
 import { execFileSync, spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 
 // The pinned Codex, for the one row that runs it: without it here that row skips; with AGENTRUN_CODEX_REQUIRE_BINARY=1
@@ -1238,4 +1238,61 @@ test("an attached TUI's Esc half a second into a run's first turn keeps its thre
   await until(() => completed(tui) >= 2, "the TUI hears its next turn end", 60_000);
   assert.equal((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id, thread, "the same thread, resumed");
   await tui.close();
+});
+
+test("a steer to a run held live between turns is its next turn on the same claim, with Codex steering mid-turn now", { timeout: 240_000 }, async (t) => {
+  const server = await codexServe(t);
+  const { api, gw, store } = server;
+  const { id, tui } = await heldBetweenTurns(t, server);
+  const epoch = await store.runs.heldAt(id);
+  assert.equal(typeof epoch, "number", "a claim holds the run");
+  const sent = await api("POST", `/runs/${id}/messages`, { content: "a steer to the held run", expect_mode: "steer" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await until(() => completed(tui) >= 2, "the TUI hears the steer's turn", 60_000);
+  assert.equal(await store.runs.heldAt(id), epoch, "the same claim took it");
+  assert.equal(gw.seen.length, 2, "its own turn, once");
+  assert.match(JSON.stringify(gw.seen[1].body), /a steer to the held run/);
+  await tui.close();
+});
+
+test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a client that attaches again mid-turn with the steer pending sees that turn end with it", { timeout: 240_000 }, async (t) => {
+  const dir = await scratch(t);
+  const release = join(dir, "release");
+  const frames = join(dir, "frames");
+  const server = await codexServe(t, {}, { env: { FAKE_CODEX_MODEL: "remote", FAKE_CODEX_RELEASE: release, FAKE_CODEX_FRAMES: frames } });
+  const { api, url, token, store } = server;
+  const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
+  await until(async () => (await store.runners.live(RUNNER_STALE_MS)).length > 0, "a runner says it is there");
+  for (const row of await store.runners.live(RUNNER_STALE_MS)) await store.runners.put({ ...row, version: "0.1.0-beta.2000" });
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+  const id = run.body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+  const first = await attachWhenUp(t, url, token, id);
+  assert.ok((await first.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
+  assert.ok((await first.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
+  // A turn that works until the test lets it go, saying nothing meanwhile.
+  const started = await first.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "busy item" }] });
+  const turnId = started.result?.turn?.id;
+  assert.equal(typeof turnId, "string", JSON.stringify(started));
+  const steered = await first.ask("turn/steer", { threadId: "any", expectedTurnId: turnId, clientUserMessageId: "tui-steer-1", input: [{ type: "text", text: "check the totals" }] });
+  assert.equal(steered.result?.turnId, turnId, JSON.stringify(steered));
+  // The TUI's connection drops and it attaches again, the turn still running, the steer with the session.
+  await first.close();
+  const again = await attachWhenUp(t, url, token, id);
+  assert.ok((await again.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
+  assert.ok((await again.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
+  writeFileSync(release, "");
+  await until(() => completed(again) >= 1, "the turn in flight ends", 60_000);
+  const { rows } = await follow(api, id, ["working", "completed"], { deadlineMs: 60_000, done: (now) => JSON.stringify(now).includes("check the totals") });
+  // In the turn in flight: after its prompt, before its answer, once; no turn of its own (one turn, two model requests:
+  // its words while busy and its answer).
+  const order = rows.filter((row) => row.kind === "user_message" || row.kind === "final_answer").map((row) => row.kind === "final_answer" ? "answer" : row.text);
+  assert.deepEqual(order, ["busy item", "check the totals", "answer"], JSON.stringify(rows.map((row) => [row.kind, row.summary])));
+  assert.equal(completed(again), 1, "no turn of its own after it");
+  assert.equal(server.gw.seen.length, 2, "the steer's turn is the one in flight");
+  // Codex is sent the steer under the id the TUI gave it, which is how the TUI knows its queued copy was read.
+  const steerFrames = readFileSync(frames, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).frame).filter((frame) => frame.method === "turn/steer");
+  assert.equal(steerFrames.length, 1, "sent Codex once");
+  assert.equal(steerFrames[0].params.clientUserMessageId, "tui-steer-1", "under the TUI's own message id");
+  await again.close();
 });

@@ -19,6 +19,8 @@ import { until } from "./runner-support.mjs";
 
 /** `entries`, in order, as the one store's journal hands them to the cap's reading (store-reads/cap.ts spentOverStore runs
  *  cap.ts spentFrom over a run's records): each a stored record, with its conversation. */
+// What every budget note ends with (kernel BUDGET_NOT_A_REASON), spelled out.
+const BUDGET_TAIL = "Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add.";
 const rowsOf = (entries) => entries.map((entry) => JSON.parse(JSON.stringify({ conversationId: 1, ...entry })));
 /** /usage's meters for a run whose journal holds `entries` (store-reads/cap.ts metersOverStore runs cap.ts meterFiguresFrom
  *  over a run's records), without the known-dollars figures beside them. */
@@ -386,7 +388,7 @@ test("QA 7.4: a pi run under a $1 cap, stopped while its clamped request is out,
   const run = await finished(api, runId);
   // Told what is left with its request (the faux model quotes the last message, the cap's note appended to it): $1 less
   // the stop's $0.1024, about $0.90, never the cap spent on a hold.
-  const told = "<system-reminder>AgentRun server note: This run's budget is about $0.90, enough for little work: answer as soon as you can.</system-reminder>";
+  const told = `<system-reminder>AgentRun server note: This run's budget is about $0.90, enough for little work: answer as soon as you can. ${BUDGET_TAIL}</system-reminder>`;
   assert.deepEqual([run.status, run.error?.code ?? null, run.result?.final_answer], ["completed", null, `On go on${told}: done.`], `the follow-up runs: ${JSON.stringify(run.error)}`);
   const stops = await stopsOf(store, runId);
   assert.equal(stops.length, 1, `one stopped request: ${JSON.stringify(stops)}`);

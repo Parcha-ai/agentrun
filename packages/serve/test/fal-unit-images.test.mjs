@@ -86,6 +86,8 @@ const priced = [
   ["openai/gpt-image-2.5/flare/text-to-image", { prompt: "a fox", image_size: "portrait_4_3" }, usd(0.1779 + gptText(5))],
   // A prompt is held at its UTF-8 bytes: "日本の狐" is 12.
   ["openai/gpt-image-2.5/flare/text-to-image", { prompt: "日本の狐" }, usd(0.03612 + gptText(12))],
+  // Up to 2,048 bytes of prompt are priced.
+  ["openai/gpt-image-2.5/sunburst/text-to-image", { prompt: "x".repeat(2048) }, usd(0.03612 + gptText(2048))],
   // MAI Image 2.7 text to image: one image, held at 4,096 image tokens.
   ["microsoft/mai-image-2.7/text-to-image", { prompt: "a teapot" }, usd(mai(34, 5, 8))],
   ["microsoft/mai-image-2.7/text-to-image", { prompt: "a teapot", image_size: { width: 768, height: 768 }, resolution: "2K" }, usd(mai(34, 5, 8))],
@@ -270,4 +272,18 @@ test("a Nano Banana Lite prompt is held at a token per UTF-8 byte, up to the mod
   assert.equal(huge.units, lite({ image: 1120, thinking: 4096 - 1120, input: 65536 }));
   const edit = unitsBefore("google/nano-banana-lite/edit", "units", { prompt: "猫".repeat(1_000) });
   assert.equal(edit.units, cjk.units);
+});
+
+// GPT Image 2.5's output reports no usage, so a job is booked at its quote, and its prompt is held at a token a byte:
+// English runs about 4 bytes a token, so a long prompt would bill up to 2.65 times its cost. A prompt over 2,048 bytes
+// is left unpriced by name (sent and absorbed), never booked at that quote.
+test("GPT Image 2.5 text to image leaves a prompt over 2,048 bytes unpriced, by name", async () => {
+  const { falQuote } = await load();
+  for (const tier of ["flare", "sunburst"]) {
+    const endpoint = `openai/gpt-image-2.5/${tier}/text-to-image`;
+    assert.ok("usd" in (await falQuote(endpoint, { prompt: "x".repeat(2048) }, PRICE[endpoint])), tier);
+    assert.match((await falQuote(endpoint, { prompt: "x".repeat(2049) }, PRICE[endpoint])).unpriceable, /at most 2048 bytes/, tier);
+    // Bytes, not characters: 683 three-byte characters are 2,049 bytes.
+    assert.match((await falQuote(endpoint, { prompt: "狐".repeat(683) }, PRICE[endpoint])).unpriceable, /at most 2048 bytes/, tier);
+  }
 });

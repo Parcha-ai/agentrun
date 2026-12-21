@@ -1,0 +1,147 @@
+{
+  "name": "agentrun model_login envelope v1",
+  "about": "Vectors for a host that supplies a model login: seal `token` to `worker_public_key` with `host_ephemeral_private_key` and `nonce` under `binding`; the result is `answer.envelope`. Byte values are base64url without padding, except the hex fields. `mismatch` lists bindings the envelope must not open under; `wrong_key` is a worker key it must not open for. Every value here is made up.",
+  "algorithm": {
+    "kem": "X25519",
+    "kdf": "HKDF-SHA256",
+    "info": "agentrun model_login envelope v1",
+    "salt": "epk || worker_public_key (raw, 64 bytes)",
+    "aead": "AES-256-GCM",
+    "nonce_bytes": 12,
+    "tag_bytes": 16,
+    "ciphertext": "ciphertext || tag"
+  },
+  "worker_private_key": "B6PpEHHl6m4TD32J-H3xNf-V7-cCi4o-gYUYomfjCto",
+  "worker_public_key": "Rj8yeqFgwbsWNOlesFJy1P9JGc2VHg9TxOtKDfC5t1I",
+  "host_ephemeral_private_key": "0ACGiY1W0hl8DZ1DaRYI9jxSPXNhwFF0kpC1ImPl04E",
+  "nonce": "txORcL4MhQThPie8",
+  "token": "not-a-secret-example-login-token-0001",
+  "binding": {
+    "event_id": "6f1c2a8e-0d4b-4c39-9a51-2b7e8d3f4a10",
+    "run_id": "run_example0001",
+    "epoch": 3,
+    "turn": 2,
+    "provider": "claude",
+    "connection_id": "conn-example.1",
+    "generation": 7,
+    "worker_public_key": "Rj8yeqFgwbsWNOlesFJy1P9JGc2VHg9TxOtKDfC5t1I",
+    "expires_at": "2030-01-01T00:00:00Z"
+  },
+  "binding_text": "agentrun-model-login/1\nevent_id=6f1c2a8e-0d4b-4c39-9a51-2b7e8d3f4a10\nrun_id=run_example0001\nepoch=3\nturn=2\nprovider=claude\nconnection_id=conn-example.1\ngeneration=7\nworker_public_key=Rj8yeqFgwbsWNOlesFJy1P9JGc2VHg9TxOtKDfC5t1I\nexpires_at=2030-01-01T00:00:00Z",
+  "shared_secret_hex": "c9a14b4c65ff0b42720bd68806ea4702aadd0be7694b0c9490ddf07c45f4e73d",
+  "key_hex": "8aa39b725e6892f0efb450749e734ec933a2f4576bf591176e3581f2c1b0ea02",
+  "answer": {
+    "envelope": {
+      "v": 1,
+      "epk": "9Vi29l4gxUpQ8NEsOPfYq_G4MKKRSHhrqGC6GhVECGM",
+      "nonce": "txORcL4MhQThPie8",
+      "ciphertext": "tG6YzeJrl3b_Au7vqC54JmQvRHKAt9mbYYqBrAXfA1Bx1owhQ90W42bjzTa99cpcP302SW8"
+    },
+    "expires_at": "2030-01-01T00:00:00Z"
+  },
+  "refused_fingerprint": "sha256:b4939a197c4cb42a1975737789a13e4c31b18e89db5bc115073ecc58bcb5affe",
+  "mismatch": [
+    {
+      "why": "another event id",
+      "binding": {
+        "event_id": "0e9d8c7b-6a5f-4e3d-8c2b-1a0f9e8d7c6b",
+        "run_id": "run_example0001",
+        "epoch": 3,
+        "turn": 2,
+        "provider": "claude",
+        "connection_id": "conn-example.1",
+        "generation": 7,
+        "worker_public_key": "Rj8yeqFgwbsWNOlesFJy1P9JGc2VHg9TxOtKDfC5t1I",
+        "expires_at": "2030-01-01T00:00:00Z"
+      }
+    },
+    {
+      "why": "another run",
+      "binding": {
+        "event_id": "6f1c2a8e-0d4b-4c39-9a51-2b7e8d3f4a10",
+        "run_id": "run_example0002",
+        "epoch": 3,
+        "turn": 2,
+        "provider": "claude",
+        "connection_id": "conn-example.1",
+        "generation": 7,
+        "worker_public_key": "Rj8yeqFgwbsWNOlesFJy1P9JGc2VHg9TxOtKDfC5t1I",
+        "expires_at": "2030-01-01T00:00:00Z"
+      }
+    },
+    {
+      "why": "another epoch",
+      "binding": {
+        "event_id": "6f1c2a8e-0d4b-4c39-9a51-2b7e8d3f4a10",
+        "run_id": "run_example0001",
+        "epoch": 4,
+        "turn": 2,
+        "provider": "claude",
+        "connection_id": "conn-example.1",
+        "generation": 7,
+        "worker_public_key": "Rj8yeqFgwbsWNOlesFJy1P9JGc2VHg9TxOtKDfC5t1I",
+        "expires_at": "2030-01-01T00:00:00Z"
+      }
+    },
+    {
+      "why": "another turn",
+      "binding": {
+        "event_id": "6f1c2a8e-0d4b-4c39-9a51-2b7e8d3f4a10",
+        "run_id": "run_example0001",
+        "epoch": 3,
+        "turn": 3,
+        "provider": "claude",
+        "connection_id": "conn-example.1",
+        "generation": 7,
+        "worker_public_key": "Rj8yeqFgwbsWNOlesFJy1P9JGc2VHg9TxOtKDfC5t1I",
+        "expires_at": "2030-01-01T00:00:00Z"
+      }
+    },
+    {
+      "why": "another connection",
+      "binding": {
+        "event_id": "6f1c2a8e-0d4b-4c39-9a51-2b7e8d3f4a10",
+        "run_id": "run_example0001",
+        "epoch": 3,
+        "turn": 2,
+        "provider": "claude",
+        "connection_id": "conn-example.2",
+        "generation": 7,
+        "worker_public_key": "Rj8yeqFgwbsWNOlesFJy1P9JGc2VHg9TxOtKDfC5t1I",
+        "expires_at": "2030-01-01T00:00:00Z"
+      }
+    },
+    {
+      "why": "another generation",
+      "binding": {
+        "event_id": "6f1c2a8e-0d4b-4c39-9a51-2b7e8d3f4a10",
+        "run_id": "run_example0001",
+        "epoch": 3,
+        "turn": 2,
+        "provider": "claude",
+        "connection_id": "conn-example.1",
+        "generation": 8,
+        "worker_public_key": "Rj8yeqFgwbsWNOlesFJy1P9JGc2VHg9TxOtKDfC5t1I",
+        "expires_at": "2030-01-01T00:00:00Z"
+      }
+    },
+    {
+      "why": "another expiry",
+      "binding": {
+        "event_id": "6f1c2a8e-0d4b-4c39-9a51-2b7e8d3f4a10",
+        "run_id": "run_example0001",
+        "epoch": 3,
+        "turn": 2,
+        "provider": "claude",
+        "connection_id": "conn-example.1",
+        "generation": 7,
+        "worker_public_key": "Rj8yeqFgwbsWNOlesFJy1P9JGc2VHg9TxOtKDfC5t1I",
+        "expires_at": "2031-01-01T00:00:00Z"
+      }
+    }
+  ],
+  "wrong_key": {
+    "worker_private_key": "C0sfUb6ZfsNV8UrjIwhOfDQNeVKQNJpT3G8wzPDARNw",
+    "worker_public_key": "wYfoFLqkMuGdBa7kqkVQ-IAZOOHHb41r32cnbhGoQCc"
+  }
+}
