@@ -1380,6 +1380,7 @@ for (const arm of ["absorbed in flight", "run-paid in flight", "absorbed", "abso
     const request = records.find(r => r.kind === "runner.request").data;
     assert.equal(request.heldUsd, held / 1e6);
     assert.equal(!!request.ledgerId, protectedTurn);
+    if (arm === "no crash") await protectedLedger(f.store, first, launch).flush(5000);
     await original.close();
     const receipt = await f.operator();
     if (absorbed) {
@@ -1465,6 +1466,8 @@ for (const arm of ["absorbed in flight", "run-paid in flight", "absorbed", "abso
             const step = await take(arm === "high hold" ? 0.008 : 0.012);
             assert.ok(step.id);
             await step.settle(0);
+            // The next claim must read this settle. Its ledger write is never waited for by the settle (runner-ledger.ts close).
+            await protectedLedger(f.store, next, launch).flush(5000);
           }
         } else if (sibling) {
           const [one, two] = receipt.local;
