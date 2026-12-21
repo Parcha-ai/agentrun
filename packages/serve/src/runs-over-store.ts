@@ -271,9 +271,10 @@ export const modeNotExpected = (mode: MessageMode): ApiError =>
 
 /** Whether a message sent as `expected` (expect_mode) may be written to the run as `moment` reads: a `steer` while the run
  *  is working, whatever its harness does with it (the turn in flight takes it, or one that takes no message mid-turn runs
- *  it right after, in the same run: never a reopen); `answer` and `follow_up` when the run would take it as that. */
-export const takesAs = (moment: Pick<RunMoment, "working" | "steers" | "awaitingAnswer">, expected: MessageMode): boolean =>
-  expected === "steer" ? moment.working === true : modeOf(moment) === expected;
+ *  it right after, in the same run: never a reopen), or while it is held live between turns (heldIdle: its next turn in
+ *  the same run, under the same claim and cap); `answer` and `follow_up` when the run would take it as that. */
+export const takesAs = (moment: Pick<RunMoment, "working" | "steers" | "awaitingAnswer" | "heldIdle">, expected: MessageMode): boolean =>
+  expected === "steer" ? moment.working === true || moment.heldIdle === true : modeOf(moment) === expected;
 
 export const modeOf = (moment: Pick<RunMoment, "working" | "steers" | "awaitingAnswer">): MessageMode => (moment.working ? (moment.steers ? "steer" : "follow_up") : moment.awaitingAnswer ? "answer" : "follow_up");
 

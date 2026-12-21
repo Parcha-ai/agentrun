@@ -645,6 +645,11 @@ export interface RunMoment {
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
+  /** The run is held live between turns: an agentic run, not a pane, that a runner holds now (live) and reads working and
+   *  idle (statusOf: every turn over, nothing waited on), as a Codex run held for its attached client is. A message the
+   *  caller names a steer (expect_mode steer, takesAs) is taken as its next turn in the same run, under the same claim
+   *  and cap; it never opens the run again (reopens: false), so one the run ends before taking is refused. */
+  readonly heldIdle?: boolean;
   /** The run waits on a person's answer to a question it asked (input_required and waiting on ask_person): a message
    *  answers it. */
   readonly awaitingAnswer: boolean;
@@ -723,6 +728,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     // The message "working" predicate (runs.ts message): queued, working-working, or its agent waits on the person in its
     // browser (mid-turn, the tool call waiting inside the turn).
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
+    heldIdle: run.kind === "agentic" && !run.pane && live && status === "working" && state === "idle",
     awaitingAnswer: status === "input_required" && state === "waiting",
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
     ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at).length > 1
