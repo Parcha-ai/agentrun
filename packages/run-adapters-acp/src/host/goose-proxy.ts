@@ -183,7 +183,11 @@ function eventData(event: string): Record<string, unknown> | undefined {
 
 /** The bytes of a delta's piece in one stream event: of thinking alone (`thinking`), or of text, thinking and tool input. */
 function deltaBytes(event: string, thinkingOnly: boolean): number {
-  const parsed = eventData(event);
+  return deltaBytesOf(eventData(event), thinkingOnly);
+}
+
+/** deltaBytes of an event's data, parsed. */
+export function deltaBytesOf(parsed: Record<string, unknown> | undefined, thinkingOnly: boolean): number {
   const delta = parsed?.type === "content_block_delta" && isPlain(parsed.delta) ? parsed.delta : undefined;
   if (!delta) return 0;
   const piece = delta.type === "thinking_delta" ? delta.thinking : thinkingOnly ? undefined : delta.type === "text_delta" ? delta.text : delta.type === "input_json_delta" ? delta.partial_json : undefined;

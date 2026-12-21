@@ -57,17 +57,23 @@ export async function fakeAnthropic({ step = defaultStep, usage: usageOf = { inp
       // A step may hold its answer (a promise): the request stays open until it settles, as a turn that works long.
       const plan = await step(body, id);
       // A step may give its answer's events as written (a gateway's translation, say): sent as they are, in order.
+      // It may then hold the stream open (`open`, a promise: it ends once that settles, as a provider still at work when
+      // its client leaves) or cut it (`cut`: the connection ends with no end to the stream, a provider gone mid-answer).
       if (plan.events) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
         for (const event of plan.events) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-        res.end();
+        if (plan.open) await plan.open;
+        // Cut once its client has had the events: a cut with the headers is a request the provider never answered.
+        if (plan.cut) setTimeout(() => res.socket?.end(), 50);
+        else res.end();
         return;
       }
       const usage = typeof usageOf === 'function' ? usageOf(body, id) : usageOf;
       const block = plan.tool ? { type: 'tool_use', id: `toolu_fake_${id}`, name: plan.tool, input: plan.input } : { type: 'text', text: plan.text };
       const stop = plan.tool ? 'tool_use' : 'end_turn';
       const message = { id: `msg_fake_${id}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: usage.input_tokens, output_tokens: 1 } };
-      if (!body.stream) {
+      // `whole`: a JSON body even for a streamed request, as a provider that ignores `stream` would answer.
+      if (!body.stream || plan.whole) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ...message, content: [block], stop_reason: stop, usage }));
         return;
