@@ -25,8 +25,8 @@ const quiet = { stderr: { write: () => true } };
 
 /** A claude that says its version (2.1.286, or what a `<itself>.version` file says) and writes, beside itself, the names
  *  of the env it was given for that (`<itself>.ran`); or writes what
- *  it was launched with (SAW), writes in its temp folder as the TUI does ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS, and
- *  on SIGTERM or SIGHUP writes there again a moment before it exits. */
+ *  it was launched with (SAW, once its signal handlers are in place), writes in its temp folder as the TUI does
+ *  ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS, and on SIGTERM or SIGHUP writes there again a moment before it exits. */
 const FAKE_CLAUDE = `#!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,12 +37,12 @@ if (args[0] === "--version") {
   console.log((existsSync(other) ? readFileSync(other, "utf8") : "2.1.286") + " (Claude Code)");
   process.exit(0);
 }
+// Its signal handlers first: SAW, written after them, says it is ready. FAKE_HANG: it takes no SIGTERM (a TUI that hangs).
+if (process.env.FAKE_HANG) process.on("SIGTERM", () => {});
+else for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => setTimeout(() => (mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true }), writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/at-exit", "x"), process.exit(0)), 300));
 mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true });
 writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/telemetry", "x");
 writeFileSync(process.env.SAW, JSON.stringify({ args, self: process.argv[1], cwd: process.cwd(), env: process.env, pid: process.pid }));
-// FAKE_HANG: it takes no SIGTERM (a TUI that hangs).
-if (process.env.FAKE_HANG) process.on("SIGTERM", () => {});
-else for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => setTimeout(() => (mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true }), writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/at-exit", "x"), process.exit(0)), 300));
 setTimeout(() => process.exit(0), Number(process.env.FAKE_STAY_MS || 0));
 `;
 
@@ -62,8 +62,8 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
 
 /** The server. Agents by id (`agents`, each a definition); the run run-7, `status`, its reads answered `runAnswers` in
  *  turn first (a status each) or, with `stall`, never; the attach route answers 101 and the history, or `refused`
- *  ({ status, body }), or `answers` in turn (a status each, then 101); `closeWith` ({ code, reason, afterMs }) closes each
- *  socket, `endsWith` the status the run reads once it did. */
+ *  ({ status, body }), or `answers` in turn (a status each, then 101); `closeWith` ({ code, reason, afterMs, once }) closes
+ *  each socket, once the file `once` names exists when it names one, `endsWith` the status the run reads once it did. */
 async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, cancelAfterMs = 0, unansweredAfter } = {}) {
   const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [] };
   let status = "queued";
@@ -98,7 +98,8 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     // `historyAfterMs`: the history sent that late (a run slow to read its conversation).
     setTimeout(() => socket.writable && socket.write(frame(1, JSON.stringify(HISTORY))), historyAfterMs);
-    if (closeWith) setTimeout(() => {
+    if (closeWith) setTimeout(async () => {
+      while (closeWith.once !== undefined && !existsSync(closeWith.once) && socket.writable) await sleep(20);
       if (endsWith) status = endsWith;
       if (socket.writable) socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)])));
     }, closeWith.afterMs);
@@ -137,7 +138,7 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   assert.ok(tui.env.TMPDIR.startsWith(join(dir, "tmp", "agentrun-claude-")), "the TUI's own files in the launch folder");
   assert.deepEqual(readdirSync(join(dir, "tmp")), [], "the launch folder removed, the TUI's files with it");
   assert.match(out.err, /^agentrun claude: run run-7$/m);
-  assert.ok(out.err.includes(`agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun claude --run run-7 --base-url ${base}\n  To continue it later: agentrun runs message run-7 --content TEXT, or the console\n`), out.err);
+  assert.ok(out.err.includes(`agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun claude --run run-7 --base-url ${base}\n  To continue it later: agentrun runs message run-7 --base-url ${base} --content TEXT, or the console\n`), out.err);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN));
 
   const again = await cli(env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
@@ -271,10 +272,13 @@ test("the run's end closes the TUI and says so; a message too large for the run'
   assert.equal(tooBig.code, 1, tooBig.err);
   assert.ok(tooBig.err.includes(`agentrun claude: a message was too large for the run's connection, so the server closed it. The run goes on.\n  To attach again: agentrun claude --run run-7 --base-url ${big.base}\n`), tooBig.err);
 
-  // A TUI that takes no SIGTERM is made to end (a SIGKILL after 5 s): the run's end never leaves the command waiting.
-  const hung = await standIn(t, { closeWith: { code: 1000, reason: "the run ended", afterMs: 300 }, endsWith: "cancelled" });
+  // A TUI that takes no SIGTERM is made to end (a SIGKILL after 5 s): the run's end never leaves the command waiting. The
+  // run ends only once the TUI's handler that ignores SIGTERM is in place (it wrote its own SAW), so the SIGTERM alone
+  // can never end it.
+  const hungSaw = join(dir, "hung-saw.json");
+  const hung = await standIn(t, { closeWith: { code: 1000, reason: "the run ended", afterMs: 300, once: hungSaw }, endsWith: "cancelled" });
   const hungAt = Date.now();
-  const hangs = await cli({ ...env, FAKE_STAY_MS: "60000", FAKE_HANG: "1" }, ["claude", "--run", "run-7", "--base-url", hung.base, "--claude", claude], { cwd: dir });
+  const hangs = await cli({ ...env, SAW: hungSaw, FAKE_STAY_MS: "60000", FAKE_HANG: "1" }, ["claude", "--run", "run-7", "--base-url", hung.base, "--claude", claude], { cwd: dir });
   assert.equal(hangs.code, 0, hangs.err);
   assert.ok(Date.now() - hungAt < 20_000, `ended ${Date.now() - hungAt} ms in, its TUI killed`);
   assert.match(hangs.err, /run run-7 ended \(cancelled\)/);

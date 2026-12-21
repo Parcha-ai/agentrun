@@ -249,7 +249,7 @@ export const CLAUDE = {
       io.stderr.write(`${say}: ${closedWords(closed)}\n  To attach again: ${back}\n`);
       return 1;
     }
-    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId} --content TEXT, or the console\n`);
+    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n`);
     return code === 0 ? 0 : 1;
   },
 };
