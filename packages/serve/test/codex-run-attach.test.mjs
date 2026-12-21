@@ -1208,8 +1208,6 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
   // Codex is sent the steer under the id the TUI gave it, which is how the TUI knows its queued copy was read.
   const steerFrames = readFileSync(frames, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).frame).filter((frame) => frame.method === "turn/steer");
   assert.equal(steerFrames.length, 1, "sent Codex once");
-  await t.test("under the TUI's own message id", { todo: "the loop's client-id change for a CLI's steer (steerCli under the client's id) lands in its own PR" }, () => {
-    assert.equal(steerFrames[0].params.clientUserMessageId, "tui-steer-1");
-  });
+  assert.equal(steerFrames[0].params.clientUserMessageId, "tui-steer-1", "under the TUI's own message id");
   await again.close();
 });
