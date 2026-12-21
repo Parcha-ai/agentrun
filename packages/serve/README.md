@@ -5298,9 +5298,19 @@ arguments ("Asks because ..."). With accounts off, where no one can approve, suc
 An agent whose definition says `checkout: repository` starts each run in a checkout of the repository the run names: its
 start's `repo`, else the first `https://github.com/<owner>/<repo>` in its first message (a github trigger's run, its
 payload's). The same command, token and rules as a pull request's checkout fetch the remote's `HEAD` (its default branch)
-one commit deep and check it out detached in `repo/` (ref `repo/head`), and list its files one a line in
+one commit deep and check it out on the run's own branch `agentrun/<run>` in `repo/` (ref `repo/head`), and list its files one a line in
 `repo/.git/agentrun-files`, so an agent with `read` and no shell can still find what to open. The run's system prompt
-names the repository, the branch, the commit and the list, or why there is no checkout.
+names the repository, the branch, the commit and the list, or why there is no checkout. On a server that keeps runs'
+folders on Archil, once the run's checkout is in its folder, the server builds or refreshes a warm copy of the repository's
+objects on the run's disk (`repos/<owner>/<name>.warm`, in no run's folder), bounded by half the checkout's time left, so a
+later run on the same repository fetches only what is new; with runs' folders on this machine there is no copy. The copy is never trusted: a run borrows its packs alone and checks out the commit GitHub just sent, taken into a
+repository of its own. An Archil exec holds the folders it mounts, so another run's checkout or copy step can hold the
+copy: a run's checkout waits for it 5 s at most and then checks out with no copy, its command keeping the checkout's
+whole time either way, and a copy step waits 2 s and leaves the copy as it is. The borrowing fetch from GitHub gets a
+quarter of the checkout's time at most; past it, or if the copy fails its check, the checkout runs again with no copy in
+an exec of its own, given the checkout's whole time again (its start later by at most that quarter). A copy step that runs out of its time marks the copy, so runs with no more time skip it for a week;
+one whose fetch fails does not. The token is revoked once the checkout ends, whichever way
+it ends (a stop included).
 
 ### Suggested agents
 

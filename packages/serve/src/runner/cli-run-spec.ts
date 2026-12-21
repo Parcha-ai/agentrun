@@ -126,6 +126,7 @@ import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { registerComputerRelease } from "./final-sync.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
+import { USER_SHELL } from "../timeline/index.js";
 
 /** The process paths every native CLI session receives. Conformance uses this same assignment so its subject and a
  *  claimed run differ only in the fixture that supplies the environment and adapter needs. */
@@ -723,7 +724,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   holds.hold({ passed: mcp });
   // The pull request's checkout, when the revision asks for one, as the pi spec makes it (pr-checkout.ts): on an Archil
   // region with no serverless exec, in the run's computer once it mounts the folder (below, checkoutWhereNoExec).
-  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, launch, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
+  // A run told it can push its branch: one its operator hands a GitHub token (github: operator), with no bash policy.
+  const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && bashPolicyOf(body.toolSettings) === undefined };
+  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, pushing, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
   holds.hold({ checkout });
   // A run's own process copies nothing: its runner placed them before the process started (run-child-host.ts).
   // A computer held with no agent has none: nothing is written in its Workspace.
@@ -808,7 +811,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   holds.hold({ tools: { end: (options) => remoteProjectCapture ? Promise.resolve() : tools.end(options) }, ...(run.stillHolds ? { stillHolds: run.stillHolds } : {}), ...(run.claimLost ? { lost: run.claimLost } : {}) });
   // On an Archil region with no serverless exec, the checkout now, as the pi spec makes it (pr-checkout.ts).
   if (body.checkout && noExec !== undefined) {
-    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, launch, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
+    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, pushing, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
     holds.hold({ checkout });
   }
   const root = runFolder(deps.data, runRow.agentId, claim.runId);
@@ -970,6 +973,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
               const refused = gateWords(await gate({ callId, tool: "bash" as never, args: { command } }, { ran: async (tool) => toolCalls(await agentEntriesOf(deps.journal(claim), context), tool) }));
               return refused !== undefined ? { refused } : { release: () => gate.release(callId) };
             }, redact, () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])]),
+            // A command that ran, on the run's root as the person's row (USER_SHELL): the command and output the front
+            // hands over are the record's, already cut; cut once more here, as every entry a person wrote is.
+            shellRow: async (row) => {
+              const data = { command: redact(row.command), output: redact(row.output), ...(row.exitCode !== undefined ? { exit_code: row.exitCode } : {}), duration_ms: row.durationMs, at: Date.now() };
+              await run.harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: USER_SHELL, data })), context);
+            },
           }
         : {}),
       listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },

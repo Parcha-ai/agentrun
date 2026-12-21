@@ -7,7 +7,7 @@
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
 import { overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
@@ -442,7 +442,9 @@ export type ComputerAsk = { readonly computer?: "desktop" | "phone"; readonly in
 
 /** Read only on a run's `rows`, which hold no QUIET row (take). */
 const shows = (r: TimelineEvent) => r.kind !== "usage" && r.kind !== "phase";
-export const meaningful = (rows: readonly TimelineEvent[]) => rows.findLast((r) => shows(r) && r.agent_label !== LEARNING_LABEL);
+/** The run's newest row that says where it stands: a person's own command (isPersonShellRow) never does, so one run while
+ *  the run waits on its question leaves it waiting. */
+export const meaningful = (rows: readonly TimelineEvent[]) => rows.findLast((r) => shows(r) && r.agent_label !== LEARNING_LABEL && !isPersonShellRow(r));
 
 // A run's messages are its message rows (isMessageRow): a person's, and those the server wrote, the message its turn took.
 export const usersOf = (rows: readonly TimelineEvent[]) => rows.filter(isMessageRow).length;
@@ -645,6 +647,13 @@ export interface RunMoment {
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
+  /** The run is held live between turns: an agentic run, not a pane, that a runner holds now (live) and reads working and
+   *  idle (statusOf: every turn over, nothing waited on), as a Codex run held for its attached client is. A message the
+   *  caller names a steer (expect_mode steer, takesAs) is taken as its next turn in the same run, under its cap: by
+   *  this claim, or by the run's next claim when this one is released without the run ending. It never opens the run
+   *  again (reopens: false), so one the run ends before taking is refused. A run no runner holds now (released, live
+   *  false) is not held: it takes no steer. */
+  readonly heldIdle?: boolean;
   /** The run waits on a person's answer to a question it asked (input_required and waiting on ask_person): a message
    *  answers it. */
   readonly awaitingAnswer: boolean;
@@ -723,6 +732,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     // The message "working" predicate (runs.ts message): queued, working-working, or its agent waits on the person in its
     // browser (mid-turn, the tool call waiting inside the turn).
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
+    heldIdle: run.kind === "agentic" && !run.pane && live && status === "working" && state === "idle",
     awaitingAnswer: status === "input_required" && state === "waiting",
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
     ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at).length > 1

@@ -1094,3 +1094,63 @@ test("the pinned Codex TUI, through agentrun codex: it opens on its composer wit
   // The TUI's message on the run's timeline, as the run's own turn.
   await follow(api, id, ["working", "completed", "failed"], { deadlineMs: 30_000, done: (rows) => JSON.stringify(rows).includes("from the real tui") });
 });
+
+/** A run of `coder` started with no input, its TUI attached and its first turn (the TUI's) over: the run held for it,
+ *  between turns (working, idle). The runner's row says a release that knows expect_mode (a build from main says main's
+ *  package.json version, below every floor): its renewals touch only when it was seen, so the row keeps it. */
+async function heldBetweenTurns(t, server) {
+  const { api, url, token, store } = server;
+  const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
+  await until(async () => (await store.runners.live(RUNNER_STALE_MS)).length > 0, "a runner says it is there");
+  for (const row of await store.runners.live(RUNNER_STALE_MS)) await store.runners.put({ ...row, version: "0.1.0-beta.2000" });
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+  const tui = await attachWhenUp(t, url, token, id);
+  assert.ok((await tui.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
+  assert.ok((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
+  const first = await tui.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "from the tui" }] });
+  assert.equal(typeof first.result?.turn?.id, "string", JSON.stringify(first));
+  await until(() => completed(tui) >= 1, "the TUI hears its turn end", 60_000);
+  await until(async () => { const { status, state } = (await api("GET", `/runs/${id}`)).body; return status === "working" && state === "idle"; }, "the run held between turns", 60_000);
+  return { id, tui };
+}
+
+test("a steer (expect_mode steer) to a run held live between turns for its attached TUI is taken as the run's next turn in the same run, and the TUI hears it", { timeout: 240_000 }, async (t) => {
+  const server = await codexServe(t);
+  const { api, gw } = server;
+  const { id, tui } = await heldBetweenTurns(t, server);
+  const sent = await api("POST", `/runs/${id}/messages`, { content: "a console steer", expect_mode: "steer" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.equal(sent.body.run_id, id);
+  await until(() => completed(tui) >= 2, "the TUI hears the console's turn", 60_000);
+  assert.equal(gw.seen.length, 2, "two turns, each a model request on the run's route");
+  assert.match(JSON.stringify(gw.seen[1].body), /a console steer/, "the steer was the second turn's words");
+  await tui.close();
+  const { rows } = await follow(api, id, ["completed"], { deadlineMs: 90_000 });
+  assert.ok(JSON.stringify(rows).includes("a console steer"), "on the run's own timeline");
+});
+
+test("a steer to a held run that ends before it is written is refused (412 mode_not_expected), never opens the run again; the finished run takes a follow-up as before, and never a steer", { timeout: 240_000 }, async (t) => {
+  let ending;
+  const server = await codexServe(t, { beforeSubmit: async (_runId, content) => ending && content.includes("ends meanwhile") ? ending() : undefined });
+  const { api, gw } = server;
+  const { id, tui } = await heldBetweenTurns(t, server);
+  // While the steer is being written, its TUI leaves and the run ends past its grace.
+  ending = async () => {
+    await tui.close();
+    await until(async () => (await api("GET", `/runs/${id}`)).body.status === "completed", "the run ended", 60_000);
+  };
+  const sent = await api("POST", `/runs/${id}/messages`, { content: "a steer that ends meanwhile", expect_mode: "steer" });
+  ending = undefined;
+  assert.equal(sent.status, 412, JSON.stringify(sent.body));
+  assert.equal(sent.body.error.details?.reason, "mode_not_expected");
+  await new Promise((r) => setTimeout(r, 1_500));
+  assert.equal((await api("GET", `/runs/${id}`)).body.status, "completed", "not opened again");
+  assert.equal(gw.seen.length, 1, "no turn ran for it");
+  // A run that is not held takes no steer, and takes a follow-up as it always did.
+  const steer = await api("POST", `/runs/${id}/messages`, { content: "a steer to a finished run", expect_mode: "steer" });
+  assert.equal(steer.status, 412, JSON.stringify(steer.body));
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "a follow-up", expect_mode: "follow_up" })).status, 202);
+});

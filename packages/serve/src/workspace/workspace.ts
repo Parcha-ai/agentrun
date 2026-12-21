@@ -129,6 +129,9 @@ export type ExecOptions = {
    *  /mnt/archil/<name> (name: lowercase letters, never "work" or "out"; folder: a key from the disk's root), each held
    *  for the exec as the workspace's own folder is. Any other Workspace refuses an exec that names one. */
   readonly mounts?: Readonly<Record<string, string>>;
+  /** EXPERIMENTAL, with `mounts` alone: how long the exec waits for another client's hold on each of those folders (in
+   *  place of the workspace's own wait); past it the exec fails with nothing run. */
+  readonly mountsQueueMs?: number;
   /** The deadline. At it, the whole process group is killed and `timedOut` is true. */
   readonly timeoutMs: number;
   /** The most bytes kept of stdout, and of stderr, each (default EXEC_OUTPUT_MAX). Past it the rest is read and
