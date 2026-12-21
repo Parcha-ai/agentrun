@@ -3216,7 +3216,7 @@ function checkDecisionProviders(node: WorkflowNode, deps: WorkflowDeps, workflow
     if (!provider) throw new Error(`${what} names the decision provider ${id}, which this host does not have`);
     const capabilities = provider.capabilities;
     if (choice.evidence === "required" && capabilities.evidence === "none") throw new Error(`${what} requires evidence, and the decision provider ${id} gives none`);
-    if (choice.model !== undefined && capabilities.models && !capabilities.models.includes(choice.model)) throw new Error(`${what} pins the model ${choice.model}, which the decision provider ${id} does not answer with`);
+    if (choice.model !== undefined && capabilities.models && !capabilities.models.includes(choice.model)) throw new Error(`${what} pins the model ${choice.model}, which the decision provider ${id} does not answer with; it answers with ${capabilities.models.join(", ")}`);
     const missing = [...new Set(types.filter((type) => !(capabilities.types as string[]).includes(type)))];
     if (missing.length) throw new Error(`${what} asks ${missing.join(", ")} questions, which the decision provider ${id} does not answer`);
     if (count !== null && capabilities.maxQuestions !== null && count > capabilities.maxQuestions) throw new Error(`${what} asks ${count} questions, more than the ${capabilities.maxQuestions} one request to ${id} may hold`);

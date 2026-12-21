@@ -3,7 +3,8 @@
 // no instructions, a workflow needing what it does not give) refuses the save, 422 by field; one a setting fixes (a
 // provider's key, a default model, a tier's model) saves as a warning. Either refuses a run, 409 agent_not_runnable.
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
-import { DECISION_ADAPTER, decisionModelsNamed, providerMissing, providersNamed } from "./decisions.js";
+import { DECISION_ADAPTER, decisionModelsNamed, decisionsOf, providerMissing, providersNamed } from "./decisions.js";
+import { modelRefusal } from "./jev-operator.js";
 import { adapterBinds } from "./tool-list.js";
 import { type InputIssue, sentence } from "./errors.js";
 import { DEFAULT_HARNESS, type HarnessCapability, harnessOffers } from "./harness.js";
@@ -379,6 +380,14 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
         out.push(missing.needs
           ? { field: "definition.workflow", reason: NOT_SET_UP, message: missing.message, host: true, adapter, decision: { provider, needs: missing.needs } }
           : { field: "definition.workflow", reason: "not_an_option", message: missing.message, host: false, adapter });
+      }
+      // A node pinned outside its provider's closed list would fail its run before the first node: refused here, so no
+      // run is created for it.
+      const offered = decisionsOf(env);
+      for (const { label, provider, model } of decisionModelsNamed(nodes)) {
+        const offer = offered.find((one) => one.id === provider);
+        if (!offer?.closed || !offer.models || offer.models.includes(model)) continue;
+        out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: `This workflow's node ${label}: ${modelRefusal(provider, model, offer.models)}`, host: true, adapter });
       }
       continue;
     }
