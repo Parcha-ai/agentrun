@@ -116,6 +116,9 @@ export function claudeFrameIn(data: unknown, binary: boolean): { readonly event:
   if (ack !== undefined && (typeof ack !== "string" || !ACK.test(ack))) return undefined;
   if (event.type !== "user" && event.type !== "control_request") return typeof ack === "string" ? { refused: ack } : undefined;
   if (event.type === "user" && ack === undefined) return undefined;
+  // A control request names the request the hub answers it under (request_id, a client id): one that names none is never
+  // answered, and its ack would hold one of the client's places for good.
+  if (event.type === "control_request" && (typeof event.request_id !== "string" || !ACK.test(event.request_id))) return typeof ack === "string" ? { refused: ack } : undefined;
   return { event, ...(typeof ack === "string" ? { ack } : {}) };
 }
 

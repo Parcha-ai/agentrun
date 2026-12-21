@@ -770,9 +770,9 @@ async function toldClient(error: unknown, line: string): Promise<unknown> {
   return new Error(line, { cause: error });
 }
 
-/** A door call a run's own process makes through its runner (held.ts: attachMessage or attachCheck run there, so a refusal
- *  comes back in its words already): the channel's own failure (it closed, broke, or refused the call), or no runner to
- *  ask, is told the client as `line`, the failure its cause. */
+/** A door call a run's own process makes through its runner (held.ts: attachMessage or attachCheck run there): a refusal
+ *  written for a client (refusalForClient) comes back as it is; anything else (the channel's own failure, a failure thrown
+ *  outside the door, or no runner to ask) is told the client as `line`, the failure its cause. */
 export async function heldDoor<T>(call: () => Promise<T>, line: string): Promise<T> {
   let answer: Promise<T>;
   try {
@@ -783,8 +783,19 @@ export async function heldDoor<T>(call: () => Promise<T>, line: string): Promise
   try {
     return await answer;
   } catch (error) {
-    throw ["ChannelClosed", "ChannelBroken", "ChannelRefused"].includes((error as Error | null)?.name ?? "") ? new Error(line, { cause: error }) : error;
+    throw (await refusalForClient(error)) ? error : new Error(line, { cause: error });
   }
+}
+
+/** Whether a failure a run's own process got back from its runner is a refusal written for a client, as toldClient lets
+ *  one through there: worded for it (`agentrun:`), a claim's refusal, an enveloped one, or the server's own (an ApiError,
+ *  which crosses the channel as an Error with its code and status: one of the contract's codes, at that code's status). */
+async function refusalForClient(error: unknown): Promise<boolean> {
+  if (!(error instanceof Error)) return false;
+  if (error.message.startsWith("agentrun:") || error.name === "ClaimRefused" || (error as { envelope?: unknown }).envelope !== undefined) return true;
+  const { ERROR_STATUS } = await import("../errors.js");
+  const { code, status } = error as { code?: unknown; status?: unknown };
+  return typeof code === "string" && Object.hasOwn(ERROR_STATUS, code) && (ERROR_STATUS as Record<string, number>)[code] === status;
 }
 
 /** What a client is told of a stop of the run's turn that failed (the session's, whose failure may name the runner's

@@ -310,7 +310,7 @@ test("a message while the run holds for its clients is the run's next turn on a 
 /** A run with a client attached whose turn says nothing, twice: the continue is asked once, and the second silent turn's
  *  end reads the run's cap (atCap: the wrap-up's read of what was spent beside it, runCap.beside) before it holds. A
  *  message delivered inside that read, the run reading idle since its turn's end, comes in with no hold to take it. */
-async function lateMessageRun(t, { steers, steerMs = 0 }) {
+async function lateMessageRun(t, { steers, steerMs = 0, stopSettleMs, heldUntilPlaced = false }) {
   const { store } = await storeOn(t);
   await queued(store);
   const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
@@ -334,8 +334,9 @@ async function lateMessageRun(t, { steers, steerMs = 0 }) {
         },
         ...(steers ? { async steer(text, requestId) {
           steered.push({ text, requestId });
+          if (steerMs === Infinity) return new Promise(() => {});
           if (steerMs) await new Promise((resolve) => setTimeout(resolve, steerMs));
-          events.push("placed");
+          if (!events.includes("placed")) events.push("placed");
         } } : {}),
         async turnEnd() { return { status: "completed" }; },
         async interrupt() {}, async close() {},
@@ -358,8 +359,9 @@ async function lateMessageRun(t, { steers, steerMs = 0 }) {
         return 0;
       },
     },
-    attached: { held: () => (looks += 1, events.push("look"), false), used: () => {} },
+    attached: { held: () => (looks += 1, events.push("look"), heldUntilPlaced && !events.includes("placed")), used: () => events.push("hold") },
     endPatch: async () => ({ costUsd: 0, metrics: {} }),
+    ...(stopSettleMs !== undefined ? { stopSettleMs } : {}),
   }), { now: () => T0 })({
     journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
     flush: () => store.flush(), redact: heldRedactor((text) => text),
@@ -396,4 +398,22 @@ test("a steer whose placing began inside the cap's read and ends after it is wai
   const placedAt = events.indexOf("placed");
   assert.ok(placedAt !== -1, JSON.stringify(events));
   assert.ok(events.lastIndexOf("look") > placedAt, `the run holds after the steer is placed and answered, not before: ${JSON.stringify(events)}`);
+});
+
+test("a steer whose placing never ends holds the run no longer than a stop's settle bound: it goes on to its hold and its end", { timeout: 30_000 }, async (t) => {
+  const started = Date.now();
+  const { steered, events, fired } = await lateMessageRun(t, { steers: true, steerMs: Infinity, stopSettleMs: 300 });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.equal(steered.length, 1, "placed once, never answered");
+  assert.ok(events.includes("hold"), `the run held, then ended: ${JSON.stringify(events)}`);
+  assert.ok(Date.now() - started < 10_000, `ended in ${Date.now() - started} ms`);
+});
+
+test("a steer whose placing outlasts that bound and lands while the run holds ends the hold and is waited on there: the run holds again after its answer", { timeout: 30_000 }, async (t) => {
+  // Placed in 800 ms, past the 100 ms bound: the run is holding (its client attached) when it lands.
+  const { events, fired } = await lateMessageRun(t, { steers: true, steerMs: 800, stopSettleMs: 100, heldUntilPlaced: true });
+  assert.ok(fired, "the message came inside the cap's read");
+  const placedAt = events.indexOf("placed");
+  assert.ok(placedAt > events.indexOf("hold"), `it lands during the first hold: ${JSON.stringify(events)}`);
+  assert.ok(events.indexOf("hold", placedAt) > placedAt, `a hold after its answer, never the run's end under it: ${JSON.stringify(events)}`);
 });

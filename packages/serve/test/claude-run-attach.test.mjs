@@ -74,6 +74,14 @@ test("in: a client's {event, ack} alone, its event a turn with an ack or a contr
   const stop = { type: "control_request", request_id: "r1", request: { subtype: "interrupt" } };
   assert.deepEqual(claudeFrameIn(JSON.stringify({ event: stop }), false), { event: stop });
   assert.deepEqual(claudeFrameIn(JSON.stringify({ event: { type: "control_response" }, ack: "a2" }), false), { refused: "a2" });
+  // A control request that names no request the hub answers it under: refused under its ack (it would hold the ack's place
+  // for good), dropped with none.
+  for (const request_id of [undefined, 7, "", "a b", "x".repeat(65)]) {
+    const bad = { type: "control_request", ...(request_id !== undefined ? { request_id } : {}), request: { subtype: "interrupt" } };
+    assert.deepEqual(claudeFrameIn(JSON.stringify({ event: bad, ack: "a3" }), false), { refused: "a3" }, String(request_id));
+    assert.equal(claudeFrameIn(JSON.stringify({ event: bad }), false), undefined, String(request_id));
+  }
+  assert.deepEqual(claudeFrameIn(JSON.stringify({ event: stop, ack: "a4" }), false), { event: stop, ack: "a4" });
   for (const [frame, binary] of [[JSON.stringify({ event: user, ack: "a1" }), true], ["not json", false], [JSON.stringify([user]), false], [JSON.stringify({ event: user, ack: "a b" }), false], [JSON.stringify({ event: "user", ack: "a1" }), false]]) {
     assert.equal(claudeFrameIn(frame, binary), undefined, String(frame));
   }
@@ -184,20 +192,44 @@ test("a turn the server fails on (its store, its network) is refused in plain wo
   await assert.rejects(attachCheck(broken, Buffer.alloc(32, 9), "run-1", "  ", async () => {}), /^Error: agentrun: a command needs some text$/);
 });
 
-test("a door call a run's own process makes through its runner: the channel's own failure, or no runner to ask, in plain words; a refusal the runner sent back as it is", async () => {
-  const internal = "the channel's socket failed: connect ECONNREFUSED 10.9.9.9:443";
-  for (const failure of [new ChannelClosed(internal), new ChannelBroken(internal), new ChannelRefused(internal), Object.assign(new Error(internal), { name: "ChannelClosed" })]) {
-    await assert.rejects(heldDoor(async () => { throw failure; }, DOOR_FAILED), (error) => {
+test("a door call a run's own process makes through its runner, over a real channel: a refusal written for a client as it is; anything else, the channel's own failure, or no runner to ask, in plain words", async (t) => {
+  const { duplexPair } = await import("node:stream");
+  const { Channel } = await import("../dist/runner/run-channel.js");
+  const { registerRunErrors } = await import("../dist/runner/run-errors.js");
+  const { ApiError } = await import("../dist/errors.js");
+  const { ClaimRefused } = await import("../dist/runner/loop-contract.js");
+  const { StoreConstraint } = await import("../dist/store/store.js");
+  registerRunErrors();
+  const [a, b] = duplexPair();
+  const runner = new Channel(a);
+  const child = new Channel(b);
+  t.after(() => (runner.close(), child.close()));
+  let throws;
+  runner.expose("held", () => { throw throws; });
+  const through = (error) => ((throws = error), heldDoor(() => child.call("held", "codexAttachMessage", []), DOOR_FAILED));
+  const internal = "connect ECONNREFUSED 10.9.9.9:5432 (db-primary.internal): SELECT * FROM runs WHERE key = 'sk-live-1234'";
+  // Written for a client: the server's own refusal (an ApiError: its code and status cross), a claim's, an `agentrun:` one.
+  for (const refusal of [new ApiError("budget_reached", "The run is paused at its $1.00 cap: raise the cap first."), new ClaimRefused("the run was cancelled"), new Error("agentrun: a turn's id is not a client's")]) {
+    await assert.rejects(through(refusal), (error) => (assert.equal(error.message, refusal.message, refusal.name), true));
+  }
+  // Anything else, thrown outside the door on the runner's side: the line, its words never sent.
+  const system = Object.assign(new Error(internal), { code: "ECONNREFUSED", errno: -111 });
+  const shaped = Object.assign(new Error(internal), { code: "budget_reached", status: 500 });
+  for (const failure of [new Error(internal), new StoreConstraint(internal), system, shaped]) {
+    await assert.rejects(through(failure), (error) => {
       assert.equal(error.message, DOOR_FAILED, failure.name);
-      assert.equal(error.cause, failure);
+      assert.match(String(error.cause?.message), /10\.9\.9\.9/);
       return true;
     });
   }
-  // No runner to ask (heldOrThrow throws at once).
+  // The channel's own failures, and no runner to ask (heldOrThrow throws at once).
+  for (const failure of [new ChannelClosed(internal), new ChannelBroken(internal), new ChannelRefused(internal)]) {
+    await assert.rejects(heldDoor(async () => { throw failure; }, DOOR_FAILED), (error) => error.message === DOOR_FAILED && error.cause === failure);
+  }
   await assert.rejects(heldDoor(() => { throw new Error("a Codex client's turn needs the server's seal key, and this process has neither it nor a runner to ask"); }, CHECK_FAILED), (error) => error.message === CHECK_FAILED);
-  // The runner's refusal, worded there (attachMessage), crosses the channel as a plain Error: as it is.
-  const refusal = new Error("The run is paused at its $1.00 cap: raise the cap first.");
-  await assert.rejects(heldDoor(async () => { throw refusal; }, DOOR_FAILED), (error) => error === refusal);
+  // The run's own end of the channel gone: the call fails as the channel's ChannelClosed, told as the line.
+  b.destroy();
+  await assert.rejects(heldDoor(() => child.call("held", "codexAttachMessage", []), DOOR_FAILED), (error) => error.message === DOOR_FAILED && error.cause?.name === "ChannelClosed");
   assert.equal(await heldDoor(async () => "ls", CHECK_FAILED), "ls");
 });
 

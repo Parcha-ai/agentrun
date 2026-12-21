@@ -240,7 +240,8 @@ export interface AdapterRunSpec {
     readonly raises?: "never";
   };
   /** How long a person's stop waits for the turn to settle before the run is failed in words (a tool call that ignores
-   *  its abort). Default STOP_SETTLE_MS. */
+   *  its abort); and how long a turn's end waits for a steer still being placed before it goes on (settlePlacing).
+   *  Default STOP_SETTLE_MS. */
   readonly stopSettleMs?: number;
   /** How long a park waits for the calls pi started beside the parked one (siblingsSettled) before it seals. Default
    *  PARK_SIBLINGS_MS. */
@@ -1258,7 +1259,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  never a steer, on a harness that steers too (claude-agent's): the hold ends on it, and it is sent as that turn. */
   let holding = false;
   /** Steers being placed: a session's steer resolves before its id is in steeredIn (placeSteer, steerCli). Waited for
-   *  before a hold's checks of steeredIn (settlePlacing), so a steer placed as a turn's end read the cap is there by then. */
+   *  before the hold (settlePlacing), so a steer placed as a turn's end read the cap is in steeredIn by then; one that
+   *  lands later, during the hold, ends it, and the hold's end takes it from steeredIn. */
   const placing = new Set<Promise<unknown>>();
   const placed = <T>(placement: Promise<T>): Promise<T> => {
     placing.add(placement);
@@ -1266,8 +1268,19 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return placement;
   };
   const settlePlacing = async (): Promise<void> => {
-    // A stop or an abort ends the wait: the loop reads either right after, as it reads them after a hold.
-    while (placing.size > 0 && !loopStop.snapshot.reason && !deps.signal.aborted) await Promise.race([Promise.allSettled([...placing]), stopping]);
+    // A stop or an abort ends the wait: the loop reads either right after, as it reads them after a hold. Bounded as a
+    // stop's settle is (stopSettleMs): a placement that never resolves leaves the run to go on to its hold and its end,
+    // never a claim held for good.
+    const settling = (async () => {
+      while (placing.size > 0 && !loopStop.snapshot.reason && !deps.signal.aborted) await Promise.race([Promise.allSettled([...placing]), stopping]);
+      return true;
+    })();
+    const { race, timer } = settleRace(settling, specNow?.stopSettleMs ?? STOP_SETTLE_MS);
+    try {
+      await race;
+    } finally {
+      clearTimeout(timer);
+    }
   };
   const holdForClients = async (closed: Promise<unknown>): Promise<boolean> => {
     const attached = specNow?.attached;
@@ -3778,13 +3791,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 await closeSession();
                 continue passes;
               }
-              // A steer placed as the hold began (placing): it ended the hold, and is waited on as the turn's end waits on one.
-              if (placing.size > 0) await settlePlacing();
               const held = afterTurn.shift();
               if (held) {
                 turn = sendAfterTurn(gate, held);
                 continue;
               }
+              // A steer whose placing outlasted the wait before the hold (settlePlacing's bound) and landed in it: it ended the
+              // hold, and is waited on as the turn's end waits on one.
               const steeredHeld = steeredIn.shift();
               if (steeredHeld !== undefined) {
                 turn = record ? cliSteerAnswered(session!, steeredHeld) : turnOfRequest(harness, root, steeredHeld);
