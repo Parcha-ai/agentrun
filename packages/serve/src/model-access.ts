@@ -17,7 +17,11 @@
 // switching this machine's Claude Code login off never touches it, and it never falls back to the local one.
 import type { ClaudeLoginToken } from "@parcha/agentrun-harness-claude";
 import type { InputIssue } from "./errors.js";
-import { isObject, type Json } from "./validate.js";
+import type { Json } from "./validate.js";
+
+/** validate.ts isObject, kept here: provider.ts imports this module, and validate.ts at run time would close an import
+ *  cycle back through model.ts (key-words.ts reads MODEL_KEYS while model.ts is still loading). */
+const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** The create body's field. */
 export const MODEL_ACCESS_FIELD = "model_access";
