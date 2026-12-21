@@ -284,11 +284,13 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
   const listed = entries.map((one) => one.image);
   return (entry, kind, run, configured) => {
     // A computer on this machine's container engine names no image in its configurations: one given is an agent's own
-    // (kinds.ts imageChoice), started only when the operator lists it (AGENTRUN_DOCKER_IMAGES).
+    // (kinds.ts imageChoice), started only when the operator lists it (AGENTRUN_DOCKER_IMAGES), by exact match. The
+    // refusal never names the listed images: anyone who can author a run reads it, and a list may hold private registry
+    // references.
     if (entry.local && configured !== undefined && !listed.includes(configured)) {
       throw refused(listed.length === 0
         ? `${aLabel(entry.label, true)} sandbox starts from this server's image alone: its operator lists the images an agent may name in ${DOCKER_IMAGES_ENV}, and lists none.`
-        : `${aLabel(entry.label, true)} sandbox may start from ${listed.join(", ")} (${DOCKER_IMAGES_ENV}), not ${configured}.`);
+        : `${aLabel(entry.label, true)} sandbox may not start from ${configured}: this server's operator does not allow that image (${DOCKER_IMAGES_ENV}).`);
     }
     // The setting's configuration's image (Orgo's `windows`), else the kind's; none for a vendor that prepares its own.
     const image = configured ?? imageOf(entry, kind);

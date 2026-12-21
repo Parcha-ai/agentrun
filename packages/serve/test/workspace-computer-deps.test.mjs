@@ -416,7 +416,17 @@ test("AGENTRUN_DOCKER_IMAGES: an agent's own Docker image is taken when listed a
   assert.equal(spec(docker, "sandbox", {}, "ghcr.io/acme/box:1").image, "ghcr.io/acme/box:1", "a listed image, trimmed");
   assert.equal(spec(docker, "sandbox", {}, "local-tag:dev").image, "local-tag:dev");
   assert.equal(spec(docker, "sandbox", {}).image, "server-image:1", "a setting that names none keeps AGENTRUN_DOCKER_IMAGE");
-  assert.throws(() => spec(docker, "sandbox", {}, "evil:latest"), (error) => error.code === "computer_unavailable" && error.message.includes("ghcr.io/acme/box:1, local-tag:dev") && error.message.includes("not evil:latest"));
+  // The refusal names the image asked for, never the listed ones: an author of a run on a shared server must not learn
+  // the operator's (maybe private) registry references from it.
+  const unlisted = (image) => (error) => error.code === "computer_unavailable" && error.message.includes(`not start from ${image}`)
+    && !error.message.includes("ghcr.io/acme/box") && !error.message.includes("local-tag");
+  assert.throws(() => spec(docker, "sandbox", {}, "evil:latest"), unlisted("evil:latest"));
+  // A near miss is refused too: the match is exact, so another tag, a digest or no tag of a listed repository is not it.
+  const pinned = computerSpecOf({ AGENTRUN_DOCKER_IMAGES: "ghcr.io/acme/box:pinned" });
+  assert.equal(pinned(docker, "sandbox", {}, "ghcr.io/acme/box:pinned").image, "ghcr.io/acme/box:pinned");
+  for (const near of ["ghcr.io/acme/box:other", "ghcr.io/acme/box", "ghcr.io/acme/box:latest", "ghcr.io/acme/box:pinned ", "GHCR.IO/acme/box:pinned", `ghcr.io/acme/box@sha256:${"0".repeat(64)}`]) {
+    assert.throws(() => pinned(docker, "sandbox", {}, near), (error) => error.code === "computer_unavailable" && error.message.includes(`may not start from ${near}: `), near);
+  }
   // A vendor's configured image is never held to Docker's list.
   assert.equal(computerSpecOf({})(entryOf("orgo"), "desktop", {}, "windows").image, "windows");
 });
