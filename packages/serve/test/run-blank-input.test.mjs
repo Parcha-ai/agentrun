@@ -43,3 +43,16 @@ test("a run on a harness whose sessions take a TUI (Codex's, claude-agent's) sta
   }
   assert.equal((await api("POST", "/agents/plain/runs", { input: { content: "" } })).status, 422);
 });
+
+test("a native job on one of those harnesses is refused blank: its source's own session runs it, with no front a terminal attaches to", { timeout: 60_000 }, async (t) => {
+  withEnv(t, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}` });
+  const server = await serve(t, { runner: false });
+  for (const [id, runtime, harness] of [["native-claude", "claude-code", "claude-agent"], ["native-codex", "codex", "codex"]]) {
+    const native = { runtime, project: "/fixture/project", selector: { kind: "project" }, machine_id: "machine-1", fingerprint: "f", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true }, connected: true };
+    await server.store.agents.create({ id, name: id }, { id: `${id}-rev`, kind: "agentic", body: { instructions: "Work in the project.", harness, native } });
+    const refused = await server.api("POST", `/agents/${id}/runs`, { input: { content: "" } });
+    assert.equal(refused.status, 422, `${id}: ${JSON.stringify(refused.body)}`);
+    assert.deepEqual(refused.body.error.fields.map((f) => [f.field, f.reason]), [["input.content", "missing"]], id);
+  }
+  assert.equal((await server.api("GET", "/runs?agent=native-claude")).body.runs.length, 0, "no run was started");
+});

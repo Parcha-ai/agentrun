@@ -313,7 +313,7 @@ test("a message while the run holds for its clients is the run's next turn on a 
 /** A run with a client attached whose turn says nothing, twice: the continue is asked once, and the second silent turn's
  *  end reads the run's cap (atCap: the wrap-up's read of what was spent beside it, runCap.beside) before it holds. A
  *  message delivered inside that read, the run reading idle since its turn's end, comes in with no hold to take it. */
-async function lateMessageRun(t, { steers, steerMs = 0, stopSettleMs, heldUntilPlaced = false, followUp = false, stopAtMs, abortAtMs }) {
+async function lateMessageRun(t, { steers, steerMs = 0, stopSettleMs, heldUntilPlaced = false, followUp = false, stopAtMs, abortAtMs, attached = true, endOfRun = false }) {
   const { store } = await storeOn(t);
   await queued(store);
   const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
@@ -371,9 +371,11 @@ async function lateMessageRun(t, { steers, steerMs = 0, stopSettleMs, heldUntilP
         return 0;
       },
     },
-    attached: { held: () => (looks += 1, events.push("look"), heldUntilPlaced && !events.includes("placed")), used: () => events.push("hold") },
+    ...(attached ? { attached: { held: () => (looks += 1, events.push("look"), heldUntilPlaced && !events.includes("placed")), used: () => events.push("hold") } } : {}),
     endPatch: async () => ({ costUsd: 0, metrics: {} }),
     ...(stopSettleMs !== undefined ? { stopSettleMs } : {}),
+    // An end-of-run step (the learning lane's look-back), told how the job ended and whether a stop cut it.
+    ...(endOfRun ? { endOfRun: async (input) => (events.push(`end-of-run ${input.outcome}${input.cut ? ` cut ${input.cut}` : ""}`), {}) } : {}),
   }), { now: () => T0 })({
     journal: () => journal, signal: claimSignal.signal, delivered: Promise.resolve(),
     flush: () => store.flush(), redact: heldRedactor((text) => text),
@@ -452,4 +454,13 @@ test("a lost claim ends the wait for a steer that is never placed at once, never
   assert.ok(Date.now() - started < 10_000, `ended ${Date.now() - started} ms in, not at the 60 s bound`);
   assert.equal(sends.length, 2, JSON.stringify(sends));
   assert.deepEqual(ended, { state: "interrupted" }, "left for the next claim");
+});
+
+test("a person's stop that comes while a steer is still being placed, nothing queued yet, on a run with no client to hold for and an end-of-run step, ends the run stopped, the step told the stop cut it: never completed past the stop", { timeout: 30_000 }, async (t) => {
+  const { sends, events, ended, fired } = await lateMessageRun(t, { steers: true, steerMs: 1_500, stopSettleMs: 10_000, stopAtMs: 300, attached: false, endOfRun: true });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.ok(events.includes("stop") && !events.includes("placed"), `the stop came during the placement, before it landed: ${JSON.stringify(events)}`);
+  assert.equal(sends.length, 2, JSON.stringify(sends));
+  assert.deepEqual(ended, { state: "stopped" });
+  assert.ok(events.includes("end-of-run failed cut stopped"), `the step told the stop cut the run: ${JSON.stringify(events)}`);
 });
