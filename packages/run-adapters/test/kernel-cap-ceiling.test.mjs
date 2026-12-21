@@ -307,3 +307,20 @@ test("a request already cut without the server's note parks once, for the cap th
   const raised = await beforeRequestOf(options(1.21))(noted);
   assert.ok(!raised.withoutNote, `sent whole with its note: ${JSON.stringify(raised)}`);
 });
+
+for (const outstanding of [true, false]) test(`a protected turn ${outstanding ? "whose usage cut is outstanding (no raise can be offered) sends a cut step cut, as with no ceiling" : "with nothing outstanding still parks a cut step under a ceiling"}`, async () => {
+  // A $1 cap, $0.60 of it the turn's: $0.40 left, the whole ask $0.594. A turn with a reservation it has not read back
+  // (raiseUnavailable) cannot be offered a raise: a refusal for room there is an error, never a park.
+  const turnBudget = async () => ({ guardUsd: 2, spentUsd: 0.6, earlierUsd: 0, heldUsd: 0, earlierHeldUsd: 0, ...(outstanding ? { raiseUnavailable: () => new Error("usage cut unavailable") } : {}) });
+  const run = (grows) => runCap({ sessions: memorySessionStore(), capUsd: () => 1, modelOf: (id) => (id === NEON.id ? NEON : undefined), turnBudget, ...(grows ? { keyGrows: () => true } : {}), waitStallMs: 60_000 });
+  const request = { ...asked, key: "chat", label: "chat", spentUsd: 0 };
+  const plain = await run(false).before(request);
+  assert.ok(plain && !("refuse" in plain) && plain.outputTokensMax < asked.outputTokensAsked, `with no ceiling, sent cut: ${JSON.stringify(plain)}`);
+  if (outstanding) {
+    const ceiled = await run(true).before(request);
+    assert.deepEqual(JSON.parse(JSON.stringify(ceiled)), JSON.parse(JSON.stringify(plain)), "the same cut step as with no ceiling");
+  } else {
+    const parked = await run(true).before(request);
+    assert.ok(parked && "refuse" in parked && parked.forGood === false && parked.figures?.wholeAsk, JSON.stringify(parked));
+  }
+});
