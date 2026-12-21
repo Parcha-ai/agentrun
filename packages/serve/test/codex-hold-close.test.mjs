@@ -381,7 +381,8 @@ async function lateMessageRun(t, { steers, steerMs = 0, stopSettleMs, heldUntilP
     flush: () => store.flush(), redact: heldRedactor((text) => text),
   });
   t.mock.method(console, "warn", () => {});
-  const ended = await loop.start(claim).catch((error) => events.push(`threw ${error?.name ?? error}`));
+  // Uncaught: a loop that throws fails its row, never read as how the run ended.
+  const ended = await loop.start(claim);
   return { sends, steered, looks, fired, events, ended, store };
 }
 
@@ -416,10 +417,13 @@ test("a steer whose placing began inside the cap's read and ends after it is wai
 
 test("a steer whose placing never ends holds the run no longer than a stop's settle bound: it goes on to its hold and its end", { timeout: 30_000 }, async (t) => {
   const started = Date.now();
-  const { steered, events, fired } = await lateMessageRun(t, { steers: true, steerMs: Infinity, stopSettleMs: 300 });
+  const { steered, events, fired, ended } = await lateMessageRun(t, { steers: true, steerMs: Infinity, stopSettleMs: 300 });
   assert.ok(fired, "the message came inside the cap's read");
   assert.equal(steered.length, 1, "placed once, never answered");
   assert.ok(events.includes("hold"), `the run held, then ended: ${JSON.stringify(events)}`);
+  // The fake model's turns end with no text, so the run's own end is one without an answer: not thrown, not left
+  // interrupted for another claim.
+  assert.deepEqual([ended?.state, ended?.error?.cause], ["failed", "no_answer"], JSON.stringify(ended));
   assert.ok(Date.now() - started < 10_000, `ended in ${Date.now() - started} ms`);
 });
 
