@@ -29,7 +29,8 @@ export function defaultStep(body) {
   return { text: 'PLAIN_REPLY' };
 }
 
-/** Starts the origin. `step(body, n)`: the answer to the nth Messages request, or a promise of it (default `defaultStep`); `usage`: the
+/** Starts the origin. `step(body, n)`: the answer to the nth Messages request (`{ text }`, `{ tool, input }` or `{ events }`), or a
+ *  promise of it (default `defaultStep`); `usage`: the
  *  tokens each answer reports, or `usage(body, n)` for them. Close destroys every open socket, so a listener held open by
  *  another process ends too. */
 export async function fakeAnthropic({ step = defaultStep, usage: usageOf = { input_tokens: 1000, output_tokens: 100 } } = {}) {
@@ -55,6 +56,13 @@ export async function fakeAnthropic({ step = defaultStep, usage: usageOf = { inp
       const id = ++n;
       // A step may hold its answer (a promise): the request stays open until it settles, as a turn that works long.
       const plan = await step(body, id);
+      // A step may give its answer's events as written (a gateway's translation, say): sent as they are, in order.
+      if (plan.events) {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+        for (const event of plan.events) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        res.end();
+        return;
+      }
       const usage = typeof usageOf === 'function' ? usageOf(body, id) : usageOf;
       const block = plan.tool ? { type: 'tool_use', id: `toolu_fake_${id}`, name: plan.tool, input: plan.input } : { type: 'text', text: plan.text };
       const stop = plan.tool ? 'tool_use' : 'end_turn';
