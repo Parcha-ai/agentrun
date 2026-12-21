@@ -139,6 +139,8 @@ export interface RunFrontOptions {
    *  of the first Codex client whose thread is answered once there are words (`words`, undefined while there are none or
    *  once told), then `told`. Claude Code's screen is told none. */
   readonly notice?: { words(): string | undefined; told(): void };
+  /** Told as a client attaches or leaves: whether any is attached now. */
+  readonly onClients?: (attached: boolean) => void;
   /** A client's liveness (a test's): pinged every `heartbeatMs`, dropped after `silentMs` with nothing heard, or with
    *  more than `sendMax` bytes sent it still unsent. */
   readonly liveness?: { readonly heartbeatMs: number; readonly silentMs: number; readonly sendMax?: number };
@@ -279,6 +281,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
 
   function join(ws: WebSocket, caller: AttachCaller | undefined): void {
     clients.add(ws);
+    opts.onClients?.(true);
     heard.set(ws, Date.now());
     const alive = () => void heard.set(ws, Date.now());
     // A client has joined once it says something: a connection that opens and closes unheard (a CLI's readiness probe)
@@ -352,6 +355,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       heard.delete(ws);
       noticed.delete(ws);
       if (clients.size === 0) leftAt = Date.now();
+      opts.onClients?.(clients.size > 0);
       attached.close();
     };
     ws.on("close", leave).on("error", () => (leave(), ws.terminate()));
@@ -516,6 +520,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       clients.delete(ws);
       heard.delete(ws);
       if (clients.size === 0) leftAt = Date.now();
+      opts.onClients?.(clients.size > 0);
       client.close();
     };
     ws.on("close", leave).on("error", () => (leave(), ws.terminate()));

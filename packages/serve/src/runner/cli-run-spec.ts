@@ -1006,6 +1006,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
         ...(bounds?.attachIdleMs ? { idleMs: bounds.attachIdleMs } : {}),
         notice: computerLine.notice,
+        ...(run.clientsAttached ? { onClients: run.clientsAttached } : {}),
       },
       log,
     });
