@@ -12,7 +12,21 @@ import { savedIn } from "./secrets.js";
 /** The path of TypeSafe's API on a model gateway (LiteLLM's pass-through): `<gateway>/typesafe/v1/systemone`. */
 export const JEV_GATEWAY_PATH = "/typesafe";
 
-export const OPERATOR_JEV_MODELS: readonly string[] = Object.freeze([JEV_MODEL, "jev-1.14.0"]);
+/** The only model a hosted decision may name, on either account: no alias, since TypeSafe moves what one points at. */
+export const HOSTED_JEV_MODELS: readonly string[] = Object.freeze([JEV_MODEL]);
+
+/** `provider` held to HOSTED_JEV_MODELS: any other model a request names is refused before anything is sent. */
+export function hostedModelsOnly(provider: DecisionProvider): DecisionProvider {
+  return {
+    ...provider, capabilities: { ...provider.capabilities, models: [...HOSTED_JEV_MODELS] },
+    async decide(request, ctx) {
+      if (request.model !== undefined && !HOSTED_JEV_MODELS.includes(request.model)) {
+        throw new DecisionProviderError("invalid_request", `Hosted Jev decisions run on ${JEV_MODEL}. Omit model or name ${JEV_MODEL}.`, { unsent: true });
+      }
+      return provider.decide(request, ctx);
+    },
+  };
+}
 
 /** Jev's base on the model gateway at AGENT_MODEL_BASE_URL: that gateway's base by the one rule a run's model key goes by
  *  (provider.ts gatewayBase: https, or http on loopback; no user, query or fragment; a trailing /v1 dropped, so
@@ -113,18 +127,15 @@ export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | 
   // Zero also turns off operator calls made in process, outside an isolated run's reservation.
   const disabled = jevOperatorLimit(env) === 0;
   const shape = transport(fetcher);
-  const provider: DecisionProvider = {
-    ...shape, capabilities: { ...shape.capabilities, models: [...OPERATOR_JEV_MODELS] },
+  const provider = hostedModelsOnly({
+    ...shape,
     async decide(request, ctx) {
       const { model = JEV_MODEL } = request;
-      if (!OPERATOR_JEV_MODELS.includes(model)) {
-        throw new DecisionProviderError("invalid_request", `The Jev operator route serves only ${OPERATOR_JEV_MODELS.join(" and ")}. Omit model or name a supported version.`, { unsent: true });
-      }
       if (disabled) throw Object.assign(new DecisionProviderError("payment_required", jevCeilingError().message, { unsent: true }), { retryable: false });
       return gatewayDecision(fetcher, "The Jev operator account has no budget left at the model gateway.",
         send => transport(send).decide({ ...request, model }, ctx));
     },
-  };
+  });
   const { decider } = jevWebDecider({ key, jevProvider: () => provider, price: JEV_PUBLISHED_PRICING });
   return {
     route, base, ...(route === "operator_gateway" ? { provider } : {}),
