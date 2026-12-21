@@ -886,9 +886,12 @@ const WRITES_UNCACHED = "gatewayWritesUncached";
  *  `cache_creation_input_token_cost` while the usage it streams back says none were written, so the plain input rate read
  *  about 18% under its bill on a cold request (azure/gpt-6-sol, 66,787 uncached, 61,700 cache-read and 206
  *  output tokens; $0.14797 at the input rate, $0.1813645 on the gateway's bill). A Messages answer reports its writes
- *  itself, an answer that reports writes is priced as reported, and a route off the gateway is billed as its usage says. */
-export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
+ *  itself, an answer that reports writes is priced as reported, and a route off the gateway is billed as its usage says.
+ *  A Gemini model is never moved: the gateway's Gemini deployments price no cache creation, and whether Vertex bills an
+ *  implicit cache's writes (VERTEX_GEMINI_WRITES) is not yet known, so its answer is booked as it reports. */
+export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string; id?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
   if (model.provider !== MODEL_PROVIDER || model.api !== "openai-responses" || (model as { [WRITES_UNCACHED]?: unknown })[WRITES_UNCACHED] !== true) return cost;
+  if (/^gemini-/i.test(model.id?.split("/").at(-1) ?? "")) return cost;
   if ((usage.cacheWrite ?? 0) > 0 || !(usage.input > 0)) return cost;
   const written = <R extends Rates>(rates: R): R => (typeof rates.cacheWrite === "number" && rates.cacheWrite > rates.input ? { ...rates, input: rates.cacheWrite } : rates);
   const own = written(cost);

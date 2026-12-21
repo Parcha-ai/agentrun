@@ -7,10 +7,16 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
+import { VERTEX_GEMINI_WRITES_FROM } from "../dist/local-models.js";
 import { launchBody } from "../dist/run-launch.js";
 import { scratch } from "./support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { schemaProblems } from "./schema-support.mjs";
+
+// Vertex bills a cache write on Gemini Helium, 4 Hydrogen and 4 Neon from VERTEX_GEMINI_WRITES_FROM, and a hold
+// prices fresh input at that rate from then. These rows pin the prices before that date (node:test mocks Date);
+// vertex-gemini-cache-writes.test.mjs checks both sides of it.
+const BEFORE_WRITES = VERTEX_GEMINI_WRITES_FROM - 86_400_000;
 
 const [{ shareShortOf }, { startRun }, { DATA_ENV }, { modelKeyUsdOf }] = await Promise.all([import("../dist/cap-short.js"), import("../dist/runs-over-store.js"), import("../dist/files.js"), import("../dist/run-limits.js")]);
 const { openapiDocument } = await import("../dist/openapi.js");
@@ -23,6 +29,7 @@ const AGY = { model: "gemini-4-neon", instructions: "Answer." };
 const envOf = async (t) => ({ [DATA_ENV]: join(await scratch(t), "agents"), AGENT_MODEL_BASE_URL: GATEWAY });
 
 test("agy on Gemini 4 Neon: $0.25 for model requests cannot pay for one request at 17,408 output tokens; $0.30 and $0.50 can", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   const short = await shareShortOf(env, "agy", AGY, 0.25);
   assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.25, leastUsd: 0.3 });
@@ -35,6 +42,7 @@ test("agy on Gemini 4 Neon: $0.25 for model requests cannot pay for one request 
 // pinned build, its tool prompt in it), at HIGH whatever the revision says (a pane runs `<model>-high`), with its title
 // request beside it at its own least (AGY_TITLE: 3,072 output tokens at LOW), on the pane's route (agyPricedRoute).
 test("an agy pane run's start counts its first prompt as its pane sends it, agy's own prompt and tools and its title beside it, at the pane's price: $0.30 is refused at $0.37 (it was let start and its first prompt refused), $0.37 starts", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   const short = await shareShortOf(env, "agy", AGY, 0.3, "", undefined, "agy");
   assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
@@ -54,6 +62,7 @@ test("an agy pane run's start counts its first prompt as its pane sends it, agy'
 // A pi agent can run in an agy pane: its requests are agy's there, so its start is checked as agy's pane's (it was not
 // checked at all: pi's policy shares no output).
 test("a pi agent's run in an agy pane is checked as the pane sends its first prompt: $0.30 is refused at $0.37, as an agy agent's", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   const short = await shareShortOf(env, "pi", AGY, 0.3, "", undefined, "agy");
   assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
@@ -64,6 +73,7 @@ test("a pi agent's run in an agy pane is checked as the pane sends its first pro
 // a pi agent naming no model, whose host's pi default is Gemini 4 Hydrogen, runs Hydrogen there: priced at Hydrogen's
 // least, never at agy's own default's (Neon's $0.37).
 test("an agy pane's start check prices the model its launch runs: a pi agent launched on Gemini 4 Hydrogen starts at $0.20 and is refused at $0.10 for $0.19", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   const hydrogen = { provider: "agent-model", modelId: "gemini-4-hydrogen" };
   const bare = { instructions: "Answer." };
@@ -153,6 +163,7 @@ test("a run of agy whose cap pays for one request starts", async (t) => {
 });
 
 test("the run's input counts toward its first request: a long one tips a run the floor alone would let start", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   // 17,408 output tokens on Neon cost $0.29; with a 20,000-byte input the first request needs some $0.37.
   assert.equal(await shareShortOf(env, "agy", AGY, 0.35, "hi"), undefined);
@@ -179,6 +190,7 @@ test("the key's budget holds only while the run holds the key of its launch: a k
 });
 
 test("on a run with rates, the start check prices its first request at its rate, on the server's keys too: $0.10 at 0.1 pays for agy's $0.55", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   const store = await storeWithAgy(t);
   const asked = [];
