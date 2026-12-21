@@ -1746,6 +1746,13 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       if (note) {
         const summary = summarizeRollout(lines);
         const owed = owedSubmissions(ctx.state(), note.turn.placed, summary.clientIds);
+        // The host takes a steer's row on `message_taken`, and a crash may have come before it was said: the steers Codex
+        // already has are said here, those this recovery's turn carries once they are placed with it. Nothing is re-sent.
+        const sayTaken = (ids: readonly string[]) => {
+          const steers = ids.filter((id) => ctx.state().submissions.some((s) => s.id === id && s.kind === 'steer'));
+          if (steers.length) ctx.live({ type: 'message_taken', ids: steers });
+        };
+        sayTaken(note.turn.placed.filter((id) => !owed.some((s) => s.id === id)));
         if (resume && summary.dangling.length > 0) {
           // Calls the rollout has no output for get theirs from the log.
           const items = summary.dangling.map((c) => ({ type: 'function_call_output', call_id: c.callId, output: repairOutput(ctx.state(), c) }));
@@ -1781,6 +1788,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           const n = transcriptOf(ctx.state()).filter((r) => r.data.type === 'message' && r.data.role === 'user').length;
           journal.message({ type: 'message', role: 'user', text: notes ? `${notes}\n\n${text}` : text, synthetic: 'recovery' } satisfies TranscriptEntry);
           await placeSubmissions(ctx, note.pending);
+          sayTaken([...owed, ...note.pending].map((s) => s.id));
           // Codex answers again from the interrupted step: what a reader saw of its reply is replaced by what the log kept.
           ctx.live(restartEvent(note.turn));
           // Its client id names the submissions the note carries: once Codex has recorded it, they are not owed again.

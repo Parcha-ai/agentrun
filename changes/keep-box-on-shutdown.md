@@ -9,3 +9,4 @@ A runner's shutdown keeps the run's computer for the next claim, as a park does:
 - A claim that cannot read or take the kept computer's record lets no earlier claim's computer go, so a later claim can still take it back.
 - A computer the run's pull request was checked out inside (a region with no serverless exec) is let go at a shutdown instead, so the next claim checks it out again on a new one.
 - A Codex run's command under way at a runner's shutdown keeps its output: a stop signal the platform sends every process of the runner's container no longer ends Codex's app-server while the runner drains (Linux with GNU env).
+- A message steered into a Codex run just before its runner is replaced is recorded as taken by the next one, so the run no longer reads as working for good.
