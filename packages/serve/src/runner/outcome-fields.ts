@@ -17,7 +17,7 @@ const models = new Set([
   "particle-1", "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash",
   "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "glm-5.1",
   "glm-5.2", "glm-5.2-fast", "glm-5.3-flash", "qwen-3.8-27b", "kimi-k3", "kimi-k3-fast", "inkling",
-  "deepseek-v4-pro", "deepseek-v4.1-flash", "grok-4.7",
+  "deepseek-v4-pro", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "grok-4.7",
 ]);
 
 export type OutcomeFields = {
@@ -53,7 +53,7 @@ export async function hostedOutcomeFields(
   const pinned = launched?.model;
   const configured = isObject(pinned) ? pinned.modelId : binding?.model ?? body.model;
   const id = typeof configured === "string" ? configured.split("/").at(-1) : undefined;
-  const model = id ? [id, id.replace(/(?<=\d)\.(?=\d)/g, "-"), id.replace(/(?<=\d)-(?=\d)/g, ".")]
+  const model = id ? [id, id.replace(/(?<=\d)\.(?=\d)/g, "-"), id.replace(/(?<=\d)-(?=\d)/g, "."), id.replace(/(?<=\d)p(?=\d)/g, ".")]
     .find((candidate) => models.has(candidate)) : undefined;
 
   // Pane and attached runtimes can make requests outside the runner's model hook.

@@ -461,6 +461,8 @@ test("every route, called with no credential, enforces its public, owner, API or
       // An import onto a workspace's disk (workspace/disk-import.ts) takes the server's own token in a workspace alone: the
       // session, and the token in none, are 403.
       else if (route.name === "importWorkspaceDiskFolder") assert.equal(res.status, 403, `${route.method} ${path}: ${res.status} ${res.text}`);
+      // A host's sealed model login (model-login-store.ts) takes the server's own token alone, never the session.
+      else if (route.name.endsWith("SealedModelLogin") && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // So is a script whose calls its backend answers (remote-script.ts): the server's own token alone.
       else if (SCRIPT_ROUTES.includes(route.name) && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // An OAuth callback takes neither: only the cookie its own start set in the browser that started it.

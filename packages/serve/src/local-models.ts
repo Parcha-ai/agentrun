@@ -75,6 +75,12 @@ export const GPT_5_6_SOL_PRICE = { input: 5, output: 30, cacheRead: 0.5, cacheWr
  *  the figure equals the gateway's own bill. */
 const FIREWORKS_QWEN4_MAX_PRICE = { input: 1.5, output: 4.5, cacheRead: 0.075, cacheWrite: 1.5 };
 
+/** Fireworks' price of DeepSeek V4.1 Flash 1214, USD per million tokens, serverless Standard tier: $0.15 input, $0.003
+ *  cached input, $0.60 output (https://docs.fireworks.ai/serverless/pricing, read 2026-12-21). A cache write is input, at
+ *  the input price, as for Qwen4 Max (FIREWORKS_QWEN4_MAX_PRICE). */
+const FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE = { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0.15 };
+const FIREWORKS_DEEPSEEK_V4_1_FLASH_1214 = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
+
 /** How a gateway model takes its tools, by its id on the gateway: particle-1 (any prefix) as text, every other natively.
  *  A native particle-1 call's field whose schema states no shape (an object with no properties, fal's run_model `input`)
  *  arrived empty in most calls; as text the call is the model's own words, which serve's DSML reader
@@ -126,6 +132,8 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
  *  catalog lists under no other provider stays unpriced without one, as it is now. */
 export const GATEWAY_PRICE_IDS: readonly { readonly provider: string; readonly id: string; readonly of: string }[] = [
   { provider: "fireworks", id: "qwen4-max", of: "accounts/fireworks/models/qwen4-max" },
+  // DeepSeek V4.1 Flash 1214: serve's own row (ADDED_MODELS), under the id a gateway gives it.
+  { provider: "fireworks", id: "deepseek-v4.1-flash-1214", of: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214 },
 ];
 
 /** `list` with each overridden model's price in place of the catalog's, whole: a field of the catalog's cost the override
@@ -204,6 +212,10 @@ const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  and on OpenRouter's (`anthropic/claude-opus-5.6`, a copy of its 5.5 entry there). OpenRouter lists
  *  both at Anthropic's price (openrouter.ai/api/v1/models, read 2026-12-21). Both are offered in the Model picker (model-form.ts FEATURED), as 5.5 is.
  *
+ *  DeepSeek V4.1 Flash 1214 on Fireworks' provider, which pi-ai 1.8.0 does not list: a copy of the 1017 release's entry at
+ *  its own price (FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE), so a capped run on a gateway's
+ *  `fireworks/deepseek-v4.1-flash-1214` is not refused for having none. `unreleased`, as every row for a model not offered.
+ *
  *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
  *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
 export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean; readonly unreleased?: true }[] = [
@@ -226,6 +238,7 @@ export const ADDED_MODELS: readonly { readonly provider: string; readonly id: st
   { provider: "anthropic", id: "claude-sonnet-5-6", like: "claude-sonnet-5-5", name: "Claude Sonnet 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_SONNET_5_6_PRICE, mustReason: false },
   { provider: "openrouter", id: "anthropic/claude-opus-5.6", like: "anthropic/claude-opus-5.5", name: "Anthropic: Claude Opus 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_OPUS_5_6_PRICE, mustReason: false },
   { provider: "openrouter", id: "anthropic/claude-sonnet-5.6", like: "anthropic/claude-sonnet-5.5", name: "Anthropic: Claude Sonnet 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_SONNET_5_6_PRICE, mustReason: false },
+  { provider: "fireworks", id: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214, like: "accounts/fireworks/models/deepseek-v4p1-flash-1017", name: "DeepSeek V4.1 Flash 1214", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 384_000, cost: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE, mustReason: false, unreleased: true },
 ];
 
 /** Whether `provider`'s model `id` is an ADDED_MODELS row marked `unreleased`: in the catalog, so a run that names it (bare

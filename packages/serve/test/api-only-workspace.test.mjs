@@ -230,6 +230,8 @@ const TABLE = {
   ensureWorkspaceDisk: { apart: "workspace-disk.test.mjs" },
   importWorkspaceDiskFolder: { apart: "workspace-disk-import.test.mjs" },
   ...Object.fromEntries(["listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile"].map((name) => [name, { apart: "workspace-disk-files.test.mjs" }])),
+  // A host's sealed model logins, each on its own workspace's disk alone.
+  ...Object.fromEntries(["readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin"].map((name) => [name, { apart: "model-login-store.test.mjs" }])),
   // The held computers: a workspace's own alone, another's read as one no computer has (api-only-held.test.mjs).
   ...Object.fromEntries(
     ["listComputerProviders", "startHeldComputer", "listHeldComputers", "getHeldComputer", "releaseHeldComputer", "callHeldComputer", "execHeldComputer", "getHeldComputerExec", "pushHeldComputer", "openHeldComputerPort", "listComputerVolumes", "deleteComputerVolume"].map((name) => [name, { apart: "api-only-held.test.mjs" }]),
