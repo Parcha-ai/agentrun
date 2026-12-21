@@ -917,6 +917,37 @@ test("Mode 2: the warm copy is a folder of the run's disk beside the agents' (re
   }
 });
 
+test("Mode 2: a stop while the copy's mount folder is looked up sends no command: no checkout or copy step starts after the stop, no repo/ is made, and the token is revoked once", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const disk = new FakeArchilDisk();
+  const key = "repos/acme/widgets.warm";
+  // The look-up of the copy's folder (a listing of it) held until the test lets it go.
+  let reached;
+  const atLookup = new Promise((resolve) => { reached = resolve; });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const listPage = disk.listPage.bind(disk);
+  disk.listPage = async (prefix, options) => {
+    if (prefix === key) { reached(); await held; }
+    return listPage(prefix, options);
+  };
+  const workspace = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/s1/work");
+  const stop = new AbortController();
+  const revoked = [];
+  const made = repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: `file://${gh}`, branch: "agentrun/s1", warm: () => ({ key }), mint: MINT, revoke: async (token) => { revoked.push(token); }, signal: stop.signal });
+  await atLookup;
+  stop.abort(new Error("stopped"));
+  await assert.rejects(made, /stopped/);
+  release();
+  // Time for the queued exec to go on past its awaits, as it would.
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.deepEqual(disk.calls.filter((call) => call.op === "exec"), [], "no command was sent after the stop");
+  assert.ok(![...disk.files.keys(), ...disk.dirs].some((path) => path.includes(`/${CHECKOUT_DIR}/`) || path.endsWith(`/${CHECKOUT_DIR}`)), "no repo/ was made");
+  assert.deepEqual(revoked, [TOKEN], "revoked once");
+});
+
 test("warmCopyOf: a folder of the run's Archil disk; none for a run folder of this machine (Mode 1), nor for a name the server never builds a path from", () => {
   const disk = new FakeArchilDisk();
   const archil = archilWorkspace(disk, "agents/a-0123456789abcdef/runs/r1/work");

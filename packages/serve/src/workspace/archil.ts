@@ -906,6 +906,9 @@ class ArchilWorkspace implements Workspace {
           for (const folder of Object.values(mounts)) if (!(await this.#folderThere(folder).catch(() => false))) await this.#makeFolder(folder, wait);
           job = { ...job, mounts, ...(options.mountsQueueMs === undefined ? {} : { queues: Object.fromEntries(Object.keys(mounts).map((name) => [name, wait])) }) };
         }
+        // The caller gave up while the folders, the stdin or the mounts were made ready (each an await): what it no longer
+        // waits for is never sent, so no command starts after its stop.
+        if (signal?.aborted) throw abortError(signal);
         const deny = options.network === "deny";
         let read: ExecResult | undefined;
         if (deny && this.#egressOpen === undefined) {
