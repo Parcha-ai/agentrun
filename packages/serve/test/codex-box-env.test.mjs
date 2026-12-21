@@ -66,3 +66,21 @@ test("a commit made in the box is the run's, in a neutral name at an address no 
   assert.deepEqual(gitIdentity("01a297b1-d08d"), { GIT_AUTHOR_NAME: "AgentRun run 01a297b1-d08d", GIT_AUTHOR_EMAIL: "run-01a297b1-d08d@agentrun.invalid", GIT_COMMITTER_NAME: "AgentRun run 01a297b1-d08d", GIT_COMMITTER_EMAIL: "run-01a297b1-d08d@agentrun.invalid" });
   assert.equal(gitIdentity("a b@c").GIT_AUTHOR_EMAIL, "run-a-b-c@agentrun.invalid");
 });
+
+test("a services helper still running at its bound is killed, and none of its variables given", async () => {
+  const calls = [];
+  const client = {
+    async call(method, params) {
+      calls.push({ method, params });
+      if (method === "files.stat") return { ok: true, value: { type: "file" } };
+      if (method === "process.start") return { ok: true, value: { id: "hung" } };
+      if (method === "process.wait") return { ok: true, value: { running: true, exitCode: null } };
+      if (method === "process.read") return { ok: true, value: { data: b64(PRINTED) } };
+      if (method === "process.signal") return { ok: true, value: {} };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  assert.deepEqual(await devServices(client, new AbortController().signal), {});
+  assert.deepEqual(calls.find(({ method }) => method === "process.wait").params, { id: "hung", timeoutMs: 90_000 });
+  assert.deepEqual(calls.find(({ method }) => method === "process.signal")?.params, { id: "hung", signal: "KILL" }, "killed at its bound");
+});

@@ -291,14 +291,16 @@ export function devServicesEnv(printed: string): Record<string, string> {
 /** The dev box image's PostgreSQL and Valkey, started once a sandbox is made, where its image has `agentrun-dev-services`:
  *  as a process of their own that leaves them running to the sandbox's end (orphans "keep"), never inside a model's
  *  command, whose end ends what it started (computer test/docker/dev-services-lasting.docker.test.mjs). Their variables
- *  (devServicesEnv), or none where the image has no helper or its start fails or takes past DEV_SERVICES_MS: told in
- *  the log, never the session's failure. */
+ *  (devServicesEnv), or none where the image has no helper or its start fails or takes past DEV_SERVICES_MS (the helper
+ *  then killed): told in the log, never the session's failure. */
 export async function devServices(client: ComputerClient, signal: AbortSignal, log?: (line: string) => void): Promise<Record<string, string>> {
   try {
     // An image without the helper: a stat refused, and nothing started.
     if (!(await call(client, "files.stat", { path: DEV_SERVICES_HELPER }, { signal }).then(() => true, () => false))) return {};
     const started = await call<{ id: string }>(client, "process.start", { argv: [DEV_SERVICES_HELPER, "start"], cwd: BOX_CWD, orphans: "keep" }, { signal });
     const waited = await call<{ running: boolean; exitCode?: number | null }>(client, "process.wait", { id: started.id, timeoutMs: DEV_SERVICES_MS }, { signal });
+    // A helper still running at its bound (hung): ended, so it holds nothing of the box's, and none of its variables given.
+    if (waited.running) await call(client, "process.signal", { id: started.id, signal: "KILL" }, { signal }).catch(() => undefined);
     const read = await call<{ data: string }>(client, "process.read", { id: started.id, stream: "stdout", offset: 0 }, { signal });
     const env = waited.running || waited.exitCode !== 0 ? {} : devServicesEnv(unb64(read.data));
     log?.(Object.keys(env).length ? `codex-attach: the box's PostgreSQL and Redis are up (${Object.keys(env).join(", ")})` : "codex-attach: the box's PostgreSQL and Redis did not start");
