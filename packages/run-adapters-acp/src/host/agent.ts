@@ -31,6 +31,9 @@ export interface AgentProcessOptions {
   /** `tail` (default): its stderr's tail is kept for a failure's words. `none`: its stderr goes nowhere, never read. */
   stderr?: "tail" | "none";
   signal: AbortSignal;
+  /** Called as its group is about to be killed (kill(), or an abort of `signal`), while it still runs: the caller's last
+   *  look below it, which a kill would leave to no walk once what it started is orphaned. */
+  beforeKill?: () => void;
   /** Each session/update the agent sends, in the order it sent them. */
   onUpdate(update: SessionNotification): void;
   /** The agent asks permission for a tool call: the answer, or a rejection while `signal` (the connection's) aborts. */
@@ -103,6 +106,11 @@ export function startAgent(options: AgentProcessOptions): AgentProcess {
   });
   const kill = () => {
     if (done || child.pid === undefined) return;
+    try {
+      options.beforeKill?.();
+    } catch {
+      // The kill goes on.
+    }
     try {
       process.kill(-child.pid, "SIGKILL");
     } catch {

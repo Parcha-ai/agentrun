@@ -35,10 +35,15 @@ entries.
 - Under `ownTools: "refused"` the agent's own permission requests are answered `reject_once` at once, and on Linux a
   watch reads the processes it starts every 100 ms: any but the stdio bridge ends the run with `ACP_OWN_TOOL_RAN`. A
   recipe's `helpers` name the programs the agent starts to do its own work (a daemon, the shell that supervises it), each
-  by what starts it, the real file it runs and its exact arguments (literals, `{home}`, `{agent}`, `{int}`, `{hex:N}`, a
+  by what starts it, the real file it runs (its path, device and inode) and its exact arguments (literals, `{home}`, `{agent}`, `{int}`, `{hex:N}`, a
   script's `{ "sha256" }`, the `{ "rest" }` a supervisor hands its child); a helper's child that no entry names is
-  still the agent's own. A trip or a stop ends every process group a process below the agent leads, not only the
-  agent's.
+  still the agent's own. A trip, a stop or the agent's exit ends every process below the agent (stopped first, so none
+  it starts meanwhile is missed) and every process group one was seen in, the agent's own included: the group whole
+  while it holds a process, each in the session it was read in, and that session is one made below the agent (the
+  agent's own, or one a process below it leads), and each process read in it one by one either way. A group is kept
+  while it holds a process (the host is read for that at most every 2 seconds), so a child a supervisor leaves as it
+  ends goes too. A look that cannot read /proc (no file left to open) ends the run, since the watch cannot see; it
+  never ends the process that serves other runs. Each process read is still ended by its pid then.
 - A plan-billed agent (`billing: { kind: "plan", maxTurns, maxToolCalls }`) is stopped at the owner's limits with
   `ACP_TURN_LIMIT` or `ACP_TOOL_CALL_LIMIT`: the adapter counts `session/prompt` turns and tool calls itself.
 
