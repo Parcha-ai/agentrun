@@ -140,7 +140,8 @@ test("a server whose name a provider the server absorbs takes: its refresh is ne
   assert.equal(mcp.log.length, heard, "the server heard nothing");
   // Two claims due to refresh it at once, the lease's holder and one that would wait on it: both refused in the same
   // words, and still no refresh.
-  const [second, third] = [await claimed(t, on, "docs", undefined, "run-2"), await claimed(t, on, "docs", undefined, "run-3")];
+  // Opened together, so one claim's refresh can find the other's lease held and wait on it.
+  const [second, third] = await Promise.all([claimed(t, on, "docs", undefined, "run-2"), claimed(t, on, "docs", undefined, "run-3")]);
   const both = await Promise.all([second("call-3"), third("call-4")]);
   for (const answer of both) {
     assert.equal(answer.isError, true);
