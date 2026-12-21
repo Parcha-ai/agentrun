@@ -24,10 +24,10 @@
 // The proxy asks the session's booking before each paid request and books it once it answers, priced by the host's
 // `price`, as Goose's does (goosePolicy, whose reading of usage, limits and notes this policy keeps).
 import { randomBytes } from "node:crypto";
-import { peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
-import { goosePolicy, gooseRoutes, gooseUsage, type GooseProvider } from "./goose-proxy.js";
+import { deltaBytesOf, goosePolicy, gooseRoutes, gooseUsage, type GooseProvider } from "./goose-proxy.js";
 
 /** The two tools Grok reaches MCP servers through, the only ones its model is offered. */
 export const GROK_MCP_TOOLS: readonly string[] = Object.freeze(["GetMcpTools", "CallMcpTool"]);
@@ -181,6 +181,20 @@ export type GrokRefusedCall = { tool: string; server?: string; toolName?: string
 export const GROK_EVENT_CAP = 4 * 1024 * 1024;
 
 const PING = `event: ping\ndata: ${JSON.stringify({ type: "ping" })}\n\n`;
+/** The comment line the check writes on an event of its own in place of content it held or dropped (Grok reads past it,
+ *  as every SSE client reads past a comment): the content and reasoning bytes the provider streamed there, as
+ *  `deltaBytesOf` reads them. The policy counts an event that has it by it alone (grokWithheld), so a stop, or an answer
+ *  that said no usage, counts what the provider streamed, never only what Grok got. No comment of the provider's passes
+ *  (each event is written from its data), so every mark is the check's. */
+const MARK = /^: withheld (\d{1,15}) (\d{1,15})$/m;
+const marked = (content: number, reasoning: number, event: string): string => `: withheld ${content} ${reasoning}\n${event}`;
+
+/** The content and reasoning bytes the provider streamed in place of an event the check wrote, from its mark; undefined
+ *  for an event with none, whose own content is what streamed. */
+export function grokWithheld(event: string): { content: number; reasoning: number } | undefined {
+  const mark = MARK.exec(event);
+  return mark ? { content: Number(mark[1]), reasoning: Number(mark[2]) } : undefined;
+}
 const written = (event: Record<string, unknown>): string => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`;
 const cut = (value: unknown): string => String(value).slice(0, 64);
 const EVENT_END = /\r?\n\r?\n/g;
@@ -210,13 +224,28 @@ class Over extends Error {
   }
 }
 
+/** An answer the check fails so the proxy never reads it as less than it was: the provider's error event once its output
+ *  began where Grok saw none begin (a call held, a block or an event dropped, none passed on), which passed on reads as
+ *  a refusal before any output; or a whole JSON body, no event stream, which the check passes nothing of. */
+class Unreadable extends Error {}
+const ERRED_ON_HELD = "acp: the provider ended a model answer in an error after its output began in what the check held or dropped; Grok gets a broken answer";
+const NOT_A_STREAM = "acp: a model answer is a JSON body, not an event stream; Grok gets a broken answer";
+
 /** A Messages stream with its tool calls checked (grokCallAllowed). Only the Messages events pass (STREAM_EVENTS), each
  *  rewritten whole (one `event:` and one `data:` line) from the fields it may hold; one that does not parse is dropped. A
  *  call is held from its block's start to its stop (a ping goes on for each piece held, so the stream is never silent),
  *  then passed on as one piece, or renamed GROK_REFUSED_TOOL with no input; a call whose block never stopped never
  *  reaches Grok. A block of another type than text and thinking is dropped. A delta or a stop passes only for a text or
  *  thinking block passed on and still open, at its own index, and only a delta of its kind: nothing passes at an index
- *  once its block stopped. */
+ *  once its block stopped.
+ *
+ *  The proxy reads its answer from what the check passes on, so the check keeps that reading the provider's:
+ *  - content it holds or drops goes on as a ping marked with its bytes (MARK), so what streamed counts it;
+ *  - the provider's error event in an answer whose output began (outputBeganIn, read of the provider's events) where
+ *    Grok saw none begin fails the answer: an answer cut after it began, never one the provider refused before any;
+ *  - an answer that is a whole JSON body fails too: the check reads only an event stream;
+ *  - each piece the provider sends, once the answer began, gives one at least (a ping), so the proxy's stall bound reads
+ *    the provider's pace: the check writes only as a piece comes, so it never makes a silent provider look alive. */
 export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall) => void): TransformStream<Uint8Array, Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
@@ -226,6 +255,9 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
   /** Every index a block started at: none starts there again. */
   const used = new Set<number>();
   let started = false;
+  /** Whether the provider's events showed its output began (outputBeganIn), and whether a block's start went on to Grok. */
+  let began = false;
+  let told = false;
   let rest = "";
   let holding = 0;
   const release = (index: number, call: Held): string[] => {
@@ -240,17 +272,26 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     const ok = !call.bad && typeof id === "string" && grokCallAllowed(name, input, calls);
     if (!ok) refused({ tool: cut(name), ...(name === "CallMcpTool" && isPlain(input) ? { server: cut(input.server), toolName: cut(input.toolName) } : {}) });
     const block = { type: "tool_use", id: typeof id === "string" ? id : "", name: ok ? name : GROK_REFUSED_TOOL, input: {} };
-    return [written({ type: "content_block_start", index, content_block: block }), written({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(ok ? input : {}) } }), written({ type: "content_block_stop", index })];
+    told = true;
+    // Its input was counted as it was held (each piece's mark): its delta here counts nothing again.
+    return [written({ type: "content_block_start", index, content_block: block }), marked(0, 0, written({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(ok ? input : {}) } })), written({ type: "content_block_stop", index })];
   };
   const onEvent = (text: string): string[] => {
     if (text.length > GROK_EVENT_CAP) throw new Over("event");
+    if (!began && outputBeganIn(text)) began = true;
     let event: unknown;
     try {
       event = JSON.parse(text.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5)).join("\n"));
     } catch {
       return [];
     }
-    if (!isPlain(event) || typeof event.type !== "string" || !STREAM_EVENTS.has(event.type)) return [];
+    if (!isPlain(event)) return [];
+    // What the provider streamed in it, read as what streamed is (deltaBytesOf): an event held or dropped goes on as a
+    // ping marked with it, or as nothing when it streamed none.
+    const content = deltaBytesOf(event, false);
+    const reasoning = deltaBytesOf(event, true);
+    const instead = (): string[] => (content > 0 || reasoning > 0 ? [marked(content, reasoning, PING)] : []);
+    if (typeof event.type !== "string" || !STREAM_EVENTS.has(event.type)) return instead();
     if (event.type === "message_start") {
       if (started || !isPlain(event.message)) return [];
       started = true;
@@ -260,10 +301,13 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
       const delta = isPlain(event.delta) ? event.delta : {};
       return [written({ type: event.type, delta: { stop_reason: delta.stop_reason ?? null, stop_sequence: delta.stop_sequence ?? null }, ...(isPlain(event.usage) ? { usage: event.usage } : {}) })];
     }
-    if (event.type === "error") return [written({ type: event.type, error: event.error })];
+    if (event.type === "error") {
+      if (began && !told) throw new Unreadable(ERRED_ON_HELD);
+      return [written({ type: event.type, error: event.error })];
+    }
     if (event.type === "message_stop" || event.type === "ping") return [written({ type: event.type })];
     const index = event.index;
-    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) return [];
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) return instead();
     if (event.type === "content_block_start") {
       const block = event.content_block;
       const type = isPlain(block) ? block.type : undefined;
@@ -283,6 +327,7 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
         return [];
       }
       open.set(index, type as string);
+      told = true;
       return [written({ type: "content_block_start", index, content_block: start })];
     }
     const call = held.get(index);
@@ -293,43 +338,53 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
         call.size += delta.partial_json.length;
         hold(delta.partial_json.length);
       } else call.bad = true;
-      return [PING];
+      return [instead()[0] ?? PING];
     }
     if (call) {
       held.delete(index);
       return release(index, call);
     }
     const type = open.get(index);
-    if (type === undefined) return [];
+    if (type === undefined) return instead();
     if (event.type === "content_block_stop") {
       open.delete(index);
       return [written({ type: "content_block_stop", index })];
     }
     const delta = answerDelta(type, event.delta);
-    return delta ? [written({ type: "content_block_delta", index, delta })] : [];
+    return delta ? [written({ type: "content_block_delta", index, delta })] : instead();
   };
   const hold = (more: number) => {
     holding += more;
     if (holding > GROK_EVENT_CAP) throw new Over("input");
   };
-  // Past the cap: every held call is dropped and reported, and the answer fails, so Grok has a broken answer, not part
-  // of one.
-  const fail = (controller: TransformStreamDefaultController<Uint8Array>, over: Over) => {
-    for (const call of held.values()) refused({ over: over.kind, tool: cut(call.block.name) });
-    if (held.size === 0) refused({ over: over.kind });
+  // Past the cap (every held call dropped and reported), or the provider's error once its output began where Grok saw
+  // none begin: the answer fails, so Grok has a broken answer, not part of one.
+  const fail = (controller: TransformStreamDefaultController<Uint8Array>, error: Over | Unreadable) => {
+    if (error instanceof Over) {
+      for (const call of held.values()) refused({ over: error.kind, tool: cut(call.block.name) });
+      if (held.size === 0) refused({ over: error.kind });
+    }
     held.clear();
     rest = "";
     failed = true;
-    controller.error(over);
+    controller.error(error);
   };
   let failed = false;
-  const each = (controller: TransformStreamDefaultController<Uint8Array>, texts: string[]) => {
+  /** Writes what `texts` give, and says how many pieces that was. */
+  const each = (controller: TransformStreamDefaultController<Uint8Array>, texts: string[]): number => {
+    let pieces = 0;
     try {
-      for (const text of texts) for (const out of onEvent(text)) controller.enqueue(encoder.encode(out));
+      for (const text of texts) {
+        for (const out of onEvent(text)) {
+          controller.enqueue(encoder.encode(out));
+          pieces++;
+        }
+      }
     } catch (error) {
-      if (!(error instanceof Over)) throw error;
+      if (!(error instanceof Over || error instanceof Unreadable)) throw error;
       fail(controller, error);
     }
+    return pieces;
   };
   return new TransformStream({
     transform(chunk, controller) {
@@ -338,6 +393,7 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
       // two), so an answer cut into many small pieces is read once, not again for each piece.
       const from = Math.max(0, rest.length - 3);
       rest += decoder.decode(chunk, { stream: true });
+      if (!started && /^\s*\{/.test(rest)) return fail(controller, new Unreadable(NOT_A_STREAM));
       const events: string[] = [];
       let start = 0;
       EVENT_END.lastIndex = from;
@@ -346,8 +402,11 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
         start = EVENT_END.lastIndex;
       }
       if (start > 0) rest = rest.slice(start);
-      each(controller, events);
+      const pieces = each(controller, events);
       if (!failed && rest.length > GROK_EVENT_CAP) fail(controller, new Over("event"));
+      // A piece that gave none (it ended no event, or only events dropped with nothing streamed) gives a ping once the
+      // answer began, so the proxy's stall bound never reads a provider that sends as silent.
+      else if (!failed && pieces === 0 && started) controller.enqueue(encoder.encode(PING));
     },
     flush(controller) {
       if (failed) return;
@@ -373,8 +432,9 @@ export function checkGrokCalls(calls: GrokCalls, refused: (call: GrokRefusedCall
 /** Grok's provider policy for one session: Goose's reading of usage, output limits and notes, with Grok's own routes,
  *  key, headers and body. */
 export function grokPolicy(options: GrokPolicyOptions): ProviderPolicy {
+  const goose = goosePolicy(options);
   return {
-    ...goosePolicy(options),
+    ...goose,
     id: "grok-anthropic",
     routes: gooseRoutes(options.model),
     // Grok sends its key both ways: either is read.
@@ -390,6 +450,9 @@ export function grokPolicy(options: GrokPolicyOptions): ProviderPolicy {
       return applyGrok(body, options);
     },
     usageOf: grokUsage,
+    // What streamed: an event the check marked counts its mark alone (grokWithheld), any other its own content.
+    contentBytesOf: (event) => grokWithheld(event)?.content ?? goose.contentBytesOf!(event),
+    reasoningBytesOf: (event) => grokWithheld(event)?.reasoning ?? goose.reasoningBytesOf!(event),
   };
 }
 
