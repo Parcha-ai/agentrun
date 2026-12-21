@@ -45,7 +45,9 @@ export function refusalOf(answer: Extract<FalAnswer, { refused: string }>, model
 export function budgetRoom(capUsd: number, figures: { spentUsd: number; heldUsd?: number; allowance?: Parameters<typeof roomLeftUsd>[0] }): { available: number; by?: "allowance" } {
   const left = capUsd - figures.spentUsd - (figures.heldUsd ?? 0);
   const room = figures.allowance ? roomLeftUsd(figures.allowance) : Infinity;
-  return { available: Math.max(0, Math.min(left, room)), ...(room < left ? { by: "allowance" as const } : {}) };
+  // Compared in whole micro-dollars, the ledger's unit: a float sum one ulp under what the run has left is no split.
+  const less = Math.round(room * 1e6) < Math.round(left * 1e6);
+  return { available: Math.max(0, Math.min(left, room)), ...(less ? { by: "allowance" as const } : {}) };
 }
 
 /** A local admission refusal, before any submit. Only this typed outcome

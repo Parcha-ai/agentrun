@@ -150,6 +150,9 @@ test("a budget refusal tells the run's own budget spent from its split across al
   assert.deepEqual(budgetRoom(30, { spentUsd: 30, allowance: { provider: "fal", allowanceLeftUsd: 0, poolLeftUsd: 0 } }), { available: 0 });
   // The fal allowance and the pool spent while $4 sits in another provider's allowance: the split.
   assert.deepEqual(budgetRoom(30, { spentUsd: 26, allowance: { provider: "fal", allowanceLeftUsd: 0, poolLeftUsd: 0 } }), { available: 0, by: "allowance" });
+  // One provider's allowance and the pool summing a float ulp under what the run has left ($0.2 + $0.7 is
+  // 0.8999999999999999 against $0.9): no other allowance holds budget, so it is the run's own budget, never a split.
+  assert.deepEqual(budgetRoom(1, { spentUsd: 0.1, allowance: { provider: "fal", allowanceLeftUsd: 0.2, poolLeftUsd: 0.7 } }), { available: 0.8999999999999999 });
   // Room left in the allowance: whichever is less, and the split only where it bounds.
   assert.deepEqual(budgetRoom(30, { spentUsd: 10, allowance: { provider: "fal", allowanceLeftUsd: 5, poolLeftUsd: 1 } }), { available: 6, by: "allowance" });
 
