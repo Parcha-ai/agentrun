@@ -24,8 +24,9 @@ import { LOCAL } from "./local.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { apiBase, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
 
-/** Names of removed commands. An older CLI installed agentrun-NAME programs for them, so PATH is never searched for these.
- *  They stay CLI words, so a launcher flag before one (--base-url URL pi) still gets the CLI's unknown-command refusal. */
+/** Names of removed commands, and pi's, removed and built in again. An older CLI installed agentrun-NAME programs for them,
+ *  so PATH is never searched for these (`agentrun PI` never finds an old agentrun-pi on a disk that ignores case). They
+ *  stay CLI words, so a launcher flag before one (--base-url URL agy) still gets the CLI's unknown-command refusal. */
 const RETIRED = new Set(["pi", "agy"]);
 export const NOUNS = new Set(["api", "help", ...RETIRED, ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
 const DEFAULT_BASE_URL = "http://127.0.0.1:7340/v2"; // key-gate: loopback-rule the default address of the server started on this machine
