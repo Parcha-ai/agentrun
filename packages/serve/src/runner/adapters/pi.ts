@@ -78,6 +78,10 @@ export type PiSessionIO = SessionIO & {
    *  never says as an event otherwise, the turn's answer (a `text` per message of it, then its `text_end`, read from pi's
    *  record before the turn's end) and a pi-native tool's result text (on its `tool_end`). Unset, neither is read. */
   content?: true;
+  /** Clients are attached to the run's session (AdapterRunSpec.attached): a turn this session's own stop cut (interrupt),
+   *  its input settled unanswered as aborted, ends interrupted with no error, as a CLI's turn does, and the run holds for
+   *  them (adapter-loop.ts). Unset, it ends failed, as every turn pi left unanswered does. */
+  attached?: true;
 };
 
 /** `extension` with each of its tools run inside recordingCalls, its calls kept by `keep` under the call's id. A call pi
@@ -633,7 +637,10 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       (record) => {
         const ended = () => {
           state = "idle";
-          const status: TurnStatus = record.status === "done" ? "completed" : "failed";
+          // Cut by this session's own stop with clients attached: interrupted only where pi's record says the stop is why
+          // (its input settled unanswered as aborted), never for a turn that failed on its own as the stop came.
+          const stopped = io.attached && stopping && record.status === "unanswered" && record.reason === "aborted";
+          const status: TurnStatus = record.status === "done" ? "completed" : stopped ? "interrupted" : "failed";
           io.onEvent({ type: "turn_end", status });
           return { status };
         };

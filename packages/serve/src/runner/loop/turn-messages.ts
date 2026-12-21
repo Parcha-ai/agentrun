@@ -179,8 +179,10 @@ export function createTurnMessages(live: {
       await live.flush();
     }
     const origin = next.origin === undefined ? undefined : JSON.stringify(next.origin);
+    // An adapter keeping its own record: the submission under the id it is sent with, a client's own (sendId) where it has
+    // one, so a client's turn on pi takes its row too, never left for the run's end to open the run again with.
     const match = !live.cliRecord
-      ? writesSubmission(next.requestId)
+      ? writesSubmission(next.sendId ?? next.requestId)
       : origin !== undefined
         ? writesEntry(KINDS.input, (data) => JSON.stringify(data.origin) === origin)
         : writesEntry(KINDS.message, (data) => data.role === "person" && data.text === next.text);
