@@ -22,8 +22,12 @@ const recorded = (factory) => (options) => {
 export const GOOSE_PIN = { ...acp.GOOSE_PIN, archives: {} };
 export const CURSOR_PIN = { ...acp.CURSOR_PIN, archives: {} };
 export const AGY_PIN = { ...acp.AGY_PIN, archives: {} };
+/** Grok Build's, with no release: a test adds its stand-in's at releases[platform]. Its adapter holds its binary to the
+ *  package's own pin, which no stand-in meets, so its factory records the call and makes no adapter. */
+export const GROK_PIN = { ...acp.GROK_PIN, releases: {} };
 
 export const acpAdapter = recorded("acpAdapter");
 export const gooseAdapter = recorded("gooseAdapter");
 export const cursorAdapter = recorded("cursorAdapter");
 export const agyAdapter = recorded("agyAdapter");
+export const grokAdapter = (options) => (records().push({ factory: "grokAdapter", debug: options?.debug }), {});

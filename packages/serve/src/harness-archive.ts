@@ -7,7 +7,8 @@
 //     unless it is the pin's before anything reads it;
 //   - the verified archive is unpacked there by the system's tar (`tar -xjf` for Goose's tar.bz2, `-xzf` for Cursor's
 //     tar.gz; a fixed argument list, no shell, an environment of PATH alone): node has no bzip2 of its own, and the
-//     repository carries none. A zip (Google Antigravity's) is unpacked by node itself (harness-zip.ts), no tool needed;
+//     repository carries none. A zip (Google Antigravity's) is unpacked by node itself (harness-zip.ts), no tool needed.
+//     A harness with a step of its own (`lay`: Grok Build's binary, run once to unpack its runtime) lays it instead;
 //   - the binary's sha256 is checked there against the pin, and where the pin holds one the digest of every file beside
 //     it (Cursor's launcher runs its own node on a hundred files of code; Antigravity's server runs a sidecar), and only
 //     then is the folder renamed into place and made read-only. A recipe's release may pin neither: the first tree
@@ -49,8 +50,9 @@ export type ArchiveCode = (typeof ARCHIVE_CODES)[keyof typeof ARCHIVE_CODES];
  *  of the code beside it (Cursor's). */
 export type ArchiveRelease = { readonly url: string; readonly format: string; readonly sha256?: string; readonly sha512?: string; readonly cmd: string; readonly binarySha256?: string; readonly treeSha256?: string };
 /** A harness installed from an archive: its id and name, its pin, and the command that installs it (said on every failure).
- *  `tree`: how a tree's digest is taken (acp's treeDigest), needed where a release pins one. */
-export type ArchiveHarness = { readonly id: string; readonly label: string; readonly retry: string; readonly pin: { readonly version: string; readonly archives: Readonly<Partial<Record<string, ArchiveRelease>>> }; readonly tree?: (root: string) => Promise<string> };
+ *  `tree`: how a tree's digest is taken (acp's treeDigest), needed where a release pins one. `lay`: how the verified
+ *  download becomes the install at `into`, in place of an unpack (its format then only names it). */
+export type ArchiveHarness = { readonly id: string; readonly label: string; readonly retry: string; readonly pin: { readonly version: string; readonly archives: Readonly<Partial<Record<string, ArchiveRelease>>> }; readonly tree?: (root: string) => Promise<string>; readonly lay?: (download: string, into: string) => Promise<void> };
 
 /** How each format this installer takes is unpacked: tar's flag (node has neither bzip2 nor a tar of its own), or node's
  *  own zip reader. */
@@ -157,7 +159,7 @@ export async function installArchive(harness: ArchiveHarness, dir: string, optio
   const want = release.sha256 ?? release.sha512;
   if (!want) throw fail(ARCHIVE_CODES.platform, `${named}'s archive on ${platform} has no sha256 or sha512 pinned, so it cannot be checked`);
   const flag = (UNPACK as Readonly<Record<string, string>>)[release.format];
-  if (!flag || !Object.hasOwn(UNPACK, release.format)) throw fail(ARCHIVE_CODES.platform, `${named}'s archive on ${platform} is ${release.format}, and this installer unpacks ${ARCHIVE_FORMATS.slice(0, -1).join(", ")} and ${ARCHIVE_FORMATS.at(-1)} alone`);
+  if (!harness.lay && (!flag || !Object.hasOwn(UNPACK, release.format))) throw fail(ARCHIVE_CODES.platform, `${named}'s archive on ${platform} is ${release.format}, and this installer unpacks ${ARCHIVE_FORMATS.slice(0, -1).join(", ")} and ${ARCHIVE_FORMATS.at(-1)} alone`);
   const treeRecord = release.treeSha256 ? undefined : options.treeRecord;
   if (!release.binarySha256 && !release.treeSha256 && !treeRecord) throw fail(ARCHIVE_CODES.platform, `${named}'s binary on ${platform} has no sha256 pinned, so what its archive unpacks to cannot be checked`);
   if ((release.treeSha256 || treeRecord) && !harness.tree) throw fail(ARCHIVE_CODES.platform, `${named}'s files on ${platform} are ${release.treeSha256 ? "pinned" : "recorded"} by a tree digest, and this install was given no way to take one`);
@@ -227,7 +229,13 @@ export async function installArchive(harness: ArchiveHarness, dir: string, optio
     // link `a -> ../tree/b` would lead inside a folder named tree and outside the installed one.
     const tree = join(work, basename(dir));
     await mkdir(tree);
-    if (release.format === "zip") {
+    if (harness.lay) {
+      try {
+        await harness.lay(archive, tree);
+      } catch (error) {
+        throw fail(ARCHIVE_CODES.unpack, `${named} was not laid from its download: ${(error as Error).message}`);
+      }
+    } else if (release.format === "zip") {
       try {
         await unzipInto(archive, tree);
       } catch (error) {

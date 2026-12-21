@@ -24,4 +24,8 @@ export const CURSOR_FACTS: AdapterFacts | undefined = acpFacts()?.cursorFacts;
  *  OpenRouter serves (on the route). */
 export const AGY_FACTS: AdapterFacts | undefined = acpFacts()?.agyFacts;
 
+/** Grok Build's facts (the same package's), or undefined where it is not beside serve or is older than Grok. Listed, as
+ *  agy is, only while its owner has installed it; its model any one serve's gateway lists. */
+export const GROK_FACTS: AdapterFacts | undefined = acpFacts()?.grokFacts;
+
 // A harness's facts by id are its table entry's (harness-table.ts factsOf), so a module's harness is read as a built-in is.

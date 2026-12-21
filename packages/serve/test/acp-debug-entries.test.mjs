@@ -1,14 +1,14 @@
 // serve's one debug switch for the ACP adapter, AGENTRUN_LOG=debug, reaches the adapter every ACP entry of the harness
-// table builds, whichever way the entry builds it: the built-in Goose's (gooseLaunch, gooseAdapter) and agy's (agyLaunch,
-// agyAdapter), the built-in Cursor's and a plan-billed recipe's (acpEntryOf's plan branch), a proxy-billed recipe's (its
-// proxy branch). Unset, it reaches none. The test walks the table: an entry it does not know (a new ACP entry) fails it
+// table builds, whichever way the entry builds it: the built-in Goose's (gooseLaunch, gooseAdapter), agy's (agyLaunch,
+// agyAdapter) and Grok's (grokLaunch, grokAdapter), the built-in Cursor's and a plan-billed recipe's (acpEntryOf's plan
+// branch), a proxy-billed recipe's (its proxy branch). Unset, it reaches none. The test walks the table: an entry it does not know (a new ACP entry) fails it
 // until it is walked too.
 // What reached each adapter is read from the package itself: a hook hands serve's loader (acp-package.ts) the package
 // with each adapter factory recording its options (fixtures/acp-recording.mjs), before serve loads it.
-// No real release is needed, so it runs anywhere: Goose, Cursor and agy are built on stand-ins installed where their
-// installs go, pinned in that package by their own digests (its GOOSE_PIN, CURSOR_PIN and AGY_PIN). Serve's checks run
-// unchanged on them: Goose's and agy's binary sha256 and Cursor's tree digest against the pin, before their launches
-// reach a factory.
+// No real release is needed, so it runs anywhere: Goose, Cursor, agy and Grok are built on stand-ins installed where
+// their installs go, pinned in that package by their own digests (its GOOSE_PIN, CURSOR_PIN, AGY_PIN and GROK_PIN).
+// Serve's checks run unchanged on them: Goose's, agy's and Grok's binary sha256, Grok's runtime digest and Cursor's tree
+// digest against the pin, before their launches reach a factory.
 // A stand-in changed after it was pinned is refused by them before any factory is called: the injected pins let no
 // stand-in through by themselves.
 import assert from "node:assert/strict";
@@ -41,6 +41,8 @@ const NATIVE = ["pi", "claude-agent", "codex", "opencode"];
 const MODEL = "claude-sonnet-5-5";
 /** agy's model: a Gemini model of serve's gateway (harness-agy.ts agyModel). */
 const GEMINI = { provider: "agent-model", modelId: "gemini-4-neon" };
+/** Grok's: a model serve's gateway serves (harness-grok.ts grokModel). */
+const GROK = { provider: "agent-model", modelId: "grok-4.7" };
 const AGENT = new URL("./fixtures/model-acp-agent.mjs", import.meta.url).pathname;
 const PLATFORM = archivePlatform();
 const URL_OF = "https://releases.example.invalid/model-agent-1.0.0.tar.bz2";
@@ -101,6 +103,17 @@ async function standIn(data, id, pin, cmd, tree = false, files = {}) {
   return { root, binary };
 }
 
+/** A stand-in Grok install in `data`, as installGrok lays one: its binary and a runtime folder beside it, pinned in the
+ *  recording package's GROK_PIN by the binary's sha256 and the runtime's digest. */
+async function grokStandIn(data) {
+  const runtime = join(data, "harnesses", "grok", "runtime", "stand-in");
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(join(runtime, ".unpacked"), "");
+  writeFileSync(join(runtime, "..", "..", "grok"), "#!/bin/sh\nexit 0\n");
+  const runtimePin = { hash: "stand-in", treeSha256: await recording.grokRuntimeDigest(runtime), nodeSha256: "0".repeat(64) };
+  recording.GROK_PIN.releases[recording.acpPlatform()] = { url: "https://releases.example.invalid/grok", size: 18, sha256: sha256(readFileSync(join(runtime, "..", "..", "grok"))), runtime: runtimePin };
+}
+
 /** For each ACP entry of `env`'s table, built under AGENTRUN_LOG as `value` says (undefined: unset): each adapter
  *  factory it called and whether `debug: true` reached it. */
 async function walk(env, value) {
@@ -112,7 +125,7 @@ async function walk(env, value) {
   for (const id of Object.keys(table).filter((one) => !NATIVE.includes(one)).sort()) {
     calls.length = 0;
     const wire = table[id].facts?.wire;
-    const model = wire === "anthropic-messages" ? { provider: "anthropic", modelId: MODEL } : wire === "gemini-generate" ? GEMINI : { provider: id, modelId: "default" };
+    const model = id === "grok" ? GROK : wire === "anthropic-messages" ? { provider: "anthropic", modelId: MODEL } : wire === "gemini-generate" ? GEMINI : { provider: id, modelId: "default" };
     try {
       await table[id].adapter(env, { model, models: { getModel: () => undefined } });
     } catch (error) {
@@ -131,6 +144,7 @@ test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness tabl
   await standIn(data, "goose", recording.GOOSE_PIN, "goose");
   await standIn(data, "cursor", recording.CURSOR_PIN, "dist-package/cursor-agent", true);
   await standIn(data, "agy", recording.AGY_PIN, "antigravity");
+  await grokStandIn(data);
   const built = await release(t);
   const proxy = await installed(t, data, built, recipeOf(built));
   const plan = await installed(t, data, built, recipeOf(built, {
@@ -148,6 +162,7 @@ test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness tabl
     agy: [["agyAdapter", debug]],
     cursor: [["acpAdapter", debug]],
     goose: [["gooseAdapter", debug]],
+    grok: [["grokAdapter", debug]],
     "model-agent": [["acpAdapter", debug]],
     "plan-agent": [["acpAdapter", debug]],
   });

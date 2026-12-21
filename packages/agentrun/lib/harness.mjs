@@ -1,7 +1,8 @@
 // `agentrun harness install HARNESS` and `agentrun harness install --recipe FILE`: the harness its owner installs, never a
 // run (by a name the installed server installs, which it lists itself: Goose; Cursor, on the owner's own Cursor API key;
-// agy, Antigravity's CLI on the server's model gateway; Google Antigravity, by the recipe AgentRun ships; or an ACP agent
-// a recipe file names: HARNESS.md#a-recipe). The server installed with this command does it (agentrun-serve install-harness), as it runs
+// agy, Antigravity's CLI on the server's model gateway; Grok Build, on the same gateway, whose binary also unpacks its
+// runtime once; Google Antigravity, by the recipe AgentRun ships; or an ACP agent a recipe file names:
+// HARNESS.md#a-recipe). The server installed with this command does it (agentrun-serve install-harness), as it runs
 // validate-template: the pinned archive downloaded, its sha256 checked, unpacked into DATA/harnesses/<id>, the binary's
 // sha256 checked (for Cursor, every file's too; for a recipe that pins none, the first one recorded), then put in place
 // read-only. DATA is this command's (~/.agentrun unless --data names one), the store `npx @parcha/agentrun` starts the

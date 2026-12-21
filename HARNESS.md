@@ -1,7 +1,7 @@
 # Adding a harness
 
 A harness is the loop that runs an AgentRun agent: it sends the model the conversation and runs the tool calls that
-come back. AgentRun ships pi, Claude Code, Codex, OpenCode, Goose, Cursor and agy (Antigravity's CLI). There are two ways to add another one
+come back. AgentRun ships pi, Claude Code, Codex, OpenCode, Goose, Cursor, agy (Antigravity's CLI) and Grok Build. There are two ways to add another one
 without changing AgentRun:
 
 - **A recipe** ([below](#a-recipe)): a JSON file that says how to run an [Agent Client Protocol](https://agentclientprotocol.com)
@@ -214,7 +214,7 @@ refused (`RECIPE_INVALID`, or the code of the rule it would break).
 
 | Field | Required | What it holds |
 | --- | --- | --- |
-| `id` | yes | The harness's id: lowercase letters, digits and `-`, starting with a letter, at most 40 characters. Not an id the server's harness table already has (`pi`, `claude-agent`, `codex`, `opencode`, `goose`, `cursor`, `agy`) nor a name serve reserves: one its own runs carry (`learning`, `sdk`, `cli`, `codex-cli`, `claude-code-cli`, `workflow`, `claude-agent-sdk`, `codex-sdk`, `eve`, `external`) or every object has (`constructor`). |
+| `id` | yes | The harness's id: lowercase letters, digits and `-`, starting with a letter, at most 40 characters. Not an id the server's harness table already has (`pi`, `claude-agent`, `codex`, `opencode`, `goose`, `cursor`, `agy`, `grok`) nor a name serve reserves: one its own runs carry (`learning`, `sdk`, `cli`, `codex-cli`, `claude-code-cli`, `workflow`, `claude-agent-sdk`, `codex-sdk`, `eve`, `external`) or every object has (`constructor`). |
 | `label` | yes | The harness's name in a sentence, 1 to 80 characters, none a control character. |
 | `release` | yes | Where the binary comes from: `{ "registry"?: ID, "version": VERSION, "archives": { PLATFORM: ARCHIVE } }`. `registry` is the agent's id in the ACP registry, when it comes from there; `version` its version there, or the vendor's own release's. |
 | `release.archives.PLATFORM` | at least one | `PLATFORM` as the registry names it: `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, `darwin-x86_64`. `ARCHIVE` is `{ "url", "format", "sha256" \| "sha512", "cmd", "binarySha256"?, "treeSha256"?, "args"? }`: `url` the registry's `archive` (https), `format` `"tar.bz2"`, `"tar.gz"` or `"zip"` (the formats the installer unpacks), and one digest of the archive: `sha256` the registry's `sha256` (64 lowercase hex digits; when the registry lists none, the sha256 of the archive you downloaded and checked yourself), or `sha512` (128) where the vendor's own manifest lists that, as Google's agy CLI manifests do. `cmd` the registry's `cmd` (the binary's path inside the archive, `./agent`). `binarySha256`, when you know it, is the sha256 of the unpacked binary, and `treeSha256` the digest of every file the archive unpacks to; leave either out and the first install records it (rule 2). `args`, when the registry lists them for this platform alone (Antigravity's linux `["--uid="]`), start the agent on this platform in place of the top-level `args`. |
@@ -673,6 +673,38 @@ that binary is there and its digest matches. Its recipe is `packages/run-adapter
   that file (the agentrun image does): a root named by `AGENTRUN_BAKED_HARNESSES` alone can't vouch for a binary the
   server's user can't read, so an exec-only agy there is refused. A baked agy is still off until
   `AGENTRUN_SERVE_HARNESSES` names it.
+
+### Grok Build, built in
+
+The built-in `grok` harness runs xAI's Grok Build CLI, version 2.0.25 (`GROK_PIN`), on Anthropic's Messages API, on
+models of the server's model gateway. Its recipe is `packages/run-adapters-acp/recipes/grok.json`. Its owner installs it
+with `agentrun harness install grok`: the pinned binary is downloaded and checked by its sha256, then run once, with no
+network and a HOME of its own, to unpack the runtime it carries. The install keeps the runtime's Node and Grok's agent
+host, checks them against the pin's digest, and leaves `<data>/harnesses/grok/grok` and
+`<data>/harnesses/grok/runtime/<hash>` read-only. It is listed once both are there and match. Before each start the
+binary's sha256, the runtime's digest and the sizes and times its `.unpacked` list names are checked again: a runtime
+Grok would unpack again is refused.
+
+- **Its models**: any model the gateway lists at `GET /v1/models`, named `agent-model/<id>`, and `grok-4.7` when the
+  agent names none. A model the gateway does not list is refused before anything starts. No xAI key of the host's is
+  read. Without a gateway (`AGENT_MODEL_BASE_URL`) a run of it is refused, and says so.
+- **Its proxy**: Grok's model table points at a proxy of its own on the run's booking, as Goose's does. Grok's 19 own
+  tools are taken out of each request, so its model is offered AgentRun's tools alone, through GetMcpTools and
+  CallMcpTool. Grok's title and summary calls are answered with a 400, never sent or booked.
+- **Its own tools never run**: the recipe's `"ownTools": "refused"` and `"work": "fresh"` hold, as for agy. Its
+  workflows are off, and folder trust is on, so a work folder's `.grok/` (hooks, MCP servers, agents, plugins) and
+  `AGENTS.md` load nothing.
+- **Off where the server serves others** until `AGENTRUN_SERVE_HARNESSES` names it, as agy is.
+- **Not started while an earlier runner is there**: its floor in `HARNESS_FLOORS` is the first release that carries it.
+- **Baked into an image**: `node packages/serve/scripts/bake-harnesses.mjs <root> grok` lays the install at
+  `<root>/grok@2.0.25-<platform>` the same way, so the build runs that platform's binary once (natively or emulated).
+  Its two programs, the binary and the runtime's Node, stay readable (mode 0555) rather than exec-only: Grok's agent
+  host opens Grok's binary through `/proc`, and the process watch reads the agent host's program there, and a process
+  started from an exec-only file can't be read there. The seal names the binary's sha256, and the runtime's digest is
+  checked at each start. Each file keeps its time, as the `.unpacked` list needs.
+- **Where it runs**: only where `GROK_PIN` pins the platform's runtime as well as its binary (Linux x86_64 and
+  aarch64 for 2.0.25). Elsewhere `agentrun harness install grok` refuses before it downloads anything, the server says
+  Grok does not run there and names the platforms it runs on, and the bake script prints why and lays nothing.
 
 ### Limits today
 
