@@ -22,9 +22,10 @@ export type PendingAllowance = { provider: string | null; allowance_left_usd: nu
  *  that sends a cut request whole (RefusalFigures.wholeAsk), whose offered raise is never below its least cap. */
 export type BudgetPending = { kind: "budget"; cap_usd: number; spent_usd: number; held_usd: number; needs_usd: number; least_cap_usd: number; suggested_cap_usd: number; allowance?: PendingAllowance; whole_ask?: true };
 
-/** A suggested raise (a whole dollar) made at least `leastCapUsd`, as the next whole dollar at or above it: what a park
- *  for the cap that sends a cut request whole offers (BudgetPending.whole_ask). */
-export const coveringRaise = (suggested: number, leastCapUsd: number): number => Math.max(suggested, Math.ceil(leastCapUsd - 1e-9));
+/** A suggested raise (a whole dollar) made at least `leastCapUsd` (whole cents, within the host's ceiling, as the park
+ *  was made only where its ceiling reaches it): what a park for the cap that sends a cut request whole offers
+ *  (BudgetPending.whole_ask). A suggestion already past the least cap is kept as it is. */
+export const coveringRaise = (suggested: number, leastCapUsd: number): number => Math.max(suggested, leastCapUsd);
 
 export type Park =
   | { outcome: "parked"; pending: BudgetPending; words: string; event: { kind: "pause"; text: string }; error?: undefined }

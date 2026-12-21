@@ -268,7 +268,7 @@ test("the raise a park under a ceiling suggests sends the whole ask: never below
   assert.equal(room.forGood, false, JSON.stringify(room));
   const park = parkOf({ message: room.refuse, forGood: room.forGood, figures: room.figures }, 100);
   assert.equal(park.pending.least_cap_usd, 102.05);
-  assert.ok(park.pending.suggested_cap_usd >= park.pending.least_cap_usd, JSON.stringify(park.pending));
+  assert.equal(park.pending.suggested_cap_usd, 102.05, `the least cap itself, never a whole dollar past it: ${JSON.stringify(park.pending)}`);
   assert.equal(park.pending.whole_ask, true, "the park says its least cap sends a cut request whole");
 });
 
@@ -295,4 +295,15 @@ test("a host note that would cut a request that fits whole without it parks for 
   const under = await beforeRequestOf(options(1.005)(1))(noted);
   assert.ok(!plain.withoutNote && plain.outputTokensMax < asked.outputTokensAsked, JSON.stringify(plain));
   assert.deepEqual(JSON.parse(JSON.stringify(under)), JSON.parse(JSON.stringify(plain)), "the same request as with no ceiling");
+});
+
+test("a request already cut without the server's note parks once, for the cap that sends it whole with the note", async () => {
+  // $1 cap, $0.60 spent: the request alone needs $1.20, with its note's 3,000 tokens $1.21. Parked at $1.20, it would be
+  // cut again with the note there and parked again.
+  const noted = { ...asked, spentUsd: 0.6, noted: true, inputTokensMaxWithoutNote: 20_000, inputTokensMax: 23_000 };
+  const options = (cap) => ({ capUsd: () => cap, modelOf: () => NEON, keyGrows: () => true });
+  const park = await parksOnce(options, 1, noted);
+  assert.equal(park.pending.least_cap_usd, 1.21);
+  const raised = await beforeRequestOf(options(1.21))(noted);
+  assert.ok(!raised.withoutNote, `sent whole with its note: ${JSON.stringify(raised)}`);
 });

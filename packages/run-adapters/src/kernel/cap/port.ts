@@ -427,10 +427,14 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // without it (withoutNote), the note left for another request. The note never refuses what fits. One its note would
     // send with less output, refused only to park for the cap that sends it whole with the note (its host's ceiling
     // reaches that cap), parks for that cap rather than go without the note: with no ceiling it goes with the note at
-    // that less output.
+    // that less output. One already parked without the note parks for the larger cap that sends it whole with the note.
     if (request.noted && typeof request.inputTokensMaxWithoutNote === "number") {
       const plain = judge(request.inputTokensMaxWithoutNote);
-      if ("refuse" in plain) return plain;
+      if ("refuse" in plain) {
+        if (!plain.figures?.wholeAsk) return plain;
+        const noted = judge(request.inputTokensMax);
+        return "refuse" in noted && noted.figures?.wholeAsk && noted.figures.leastCapUsd > plain.figures.leastCapUsd ? noted : plain;
+      }
       const full = judge(request.inputTokensMax);
       if (!("refuse" in full)) return full;
       return full.figures?.wholeAsk && !("refuse" in judgeAt(request.inputTokensMax, false)) ? full : { ...plain, withoutNote: true as const };
