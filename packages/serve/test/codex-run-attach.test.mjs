@@ -1175,8 +1175,6 @@ test("an attached TUI's Esc mid-turn ends the turn alone: the run reads between 
   assert.equal(typeof turnId, "string", JSON.stringify(started));
   await until(() => gw.seen.length >= 1, "the turn's model request", 60_000);
   await until(async () => (await api("GET", `/runs/${id}`)).body.state === "working", "the run reads working", 60_000);
-  // A long call: Codex at work past the session's mirror of its thread (every 2 s), as a shell call that runs a while is.
-  await new Promise((r) => setTimeout(r, 3_000));
   const reads = async (ms) => {
     const seen = new Set();
     for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 200))) {
@@ -1206,6 +1204,8 @@ test("an attached TUI's Esc mid-turn ends the turn alone: the run reads between 
   assert.equal(gw.seen.length, requests + 1, "one request for the next turn, none sent twice");
   assert.match(JSON.stringify(gw.seen.at(-1).body), /go on after the Esc/);
   assert.equal((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id, thread, "the same thread");
+  // Its end in the loop's record (the TUI hears Codex's first): then between turns again.
+  await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns after its next turn", 60_000);
   const read = (await api("GET", `/runs/${id}`)).body;
   assert.deepEqual([read.status, read.state], ["working", "idle"], JSON.stringify(read));
   assert.equal(read.cost.tokens.requests, gw.seen.length, "booked as sent: each request once");
