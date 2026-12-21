@@ -208,7 +208,8 @@ function bookedUsage(usage: unknown): ProxyUsage | undefined {
 /** The data lines of a stream, parsed; each on its own, one that does not parse skipped (the proxy keeps only the head
  *  and tail of a long answer). Undefined for a whole JSON body. */
 function streamEvents(text: string): Record<string, unknown>[] | undefined {
-  const lines = text.split(/\r?\n/);
+  // A line ends at CRLF, a bare CR or LF, as the format has them and the proxy frames them.
+  const lines = text.split(/\r\n|\r|\n/);
   if (!lines.some((line) => line.startsWith("data:") || line.startsWith("event:"))) return undefined;
   const events: Record<string, unknown>[] = [];
   for (const line of lines) {

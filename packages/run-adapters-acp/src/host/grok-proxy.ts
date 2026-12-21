@@ -197,7 +197,11 @@ export function grokWithheld(event: string): { content: number; reasoning: numbe
 }
 const written = (event: Record<string, unknown>): string => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`;
 const cut = (value: unknown): string => String(value).slice(0, 64);
-const EVENT_END = /\r?\n\r?\n/g;
+/** A line's end in an event stream: CRLF, a bare CR or LF, as the format has them and the proxy reads them. */
+const LINE_END = /\r\n|\r|\n/g;
+/** What goes to Grok in place of a provider's piece that gave no event before its message_start: a comment line alone, no
+ *  mark and no text of the provider's, so the proxy's stall bound reads the provider's pace from its first byte. */
+const KEEP = ":\n\n";
 type Held = { block: Record<string, unknown>; json: string; bad: boolean; size: number };
 
 /** A text or thinking block's start as Grok gets it, from the fields that block holds; undefined for any other block. */
@@ -226,11 +230,13 @@ class Over extends Error {
 
 /** An answer the check fails so the proxy never reads it as less than it was: the provider's error event once its output
  *  began where Grok saw none begin (a call held, a block or an event dropped, none passed on) and with no usage read,
- *  which passed on reads as a refusal before any output; or a whole JSON body, no event stream, which the check passes
- *  nothing of (booked at its hold: only a gateway that ignores `stream` sends one). */
+ *  which passed on reads as a refusal before any output; a whole JSON body, no event stream, which the check passes
+ *  nothing of (booked at its hold: only a gateway that ignores `stream` sends one); or bytes that ended with no event the
+ *  check read. */
 class Unreadable extends Error {}
 const ERRED_ON_HELD = "acp: the provider ended a model answer in an error after its output began in what the check held or dropped; Grok gets a broken answer";
 const NOT_A_STREAM = "acp: a model answer is a JSON body, not an event stream; Grok gets a broken answer";
+const NO_EVENT = "acp: a model answer sent bytes but no event the check could read; Grok gets a broken answer";
 
 /** A Messages stream with its tool calls checked (grokCallAllowed). Only the Messages events pass (STREAM_EVENTS), each
  *  rewritten whole (one `event:` and one `data:` line) from the fields it may hold; one that does not parse is dropped. A
@@ -240,20 +246,30 @@ const NOT_A_STREAM = "acp: a model answer is a JSON body, not an event stream; G
  *  thinking block passed on and still open, at its own index, and only a delta of its kind: nothing passes at an index
  *  once its block stopped.
  *
+ *  Events are framed as the proxy frames them (eventReader): a line ends at CRLF, a bare CR or LF (a CR that ends a piece
+ *  ends its line, and a LF that begins the next is that CR's), and a blank line ends an event. The blocks Grok gets are
+ *  numbered 0, 1, 2... in the order their starts reach it (a held call's when it is released), as a client places blocks
+ *  by their position, and each delta and stop goes on at its block's number.
+ *
  *  The proxy reads its answer from what the check passes on, so the check keeps that reading the provider's:
  *  - content it holds or drops goes on as a ping marked with its bytes (MARK), so what streamed counts it;
  *  - the provider's error event in an answer whose output began (outputBeganIn, read of the provider's events) where
  *    Grok saw none begin, its usage so far reading none (grokUsage), fails the answer: an answer cut after it began,
  *    never one the provider refused before any. With usage read, the error passes, booked at what was reported;
- *  - an answer that is a whole JSON body fails too: the check reads only an event stream;
- *  - each piece the provider sends, once the answer began, gives one at least (a ping), so the proxy's stall bound reads
- *    the provider's pace: the check writes only as a piece comes, so it never makes a silent provider look alive. */
+ *  - an answer that is a whole JSON body fails too: the check reads only an event stream; so does one whose bytes gave no
+ *    event it read, which passed on would read as an answer of nothing;
+ *  - each piece the provider sends gives one at least (a ping once the answer began, a bare comment line before), so the
+ *    proxy's stall bound reads the provider's pace: the check writes only as a piece comes, so it never makes a silent
+ *    provider look alive. */
 export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall) => void): TransformStream<Uint8Array, Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   const held = new Map<number, Held>();
-  /** The text and thinking blocks passed on and not yet stopped, by index, with their type. */
-  const open = new Map<number, string>();
+  /** The text and thinking blocks passed on and not yet stopped, by the provider's index: their type, and their number
+   *  as Grok got it. */
+  const open = new Map<number, { type: string; at: number }>();
+  /** The number the next block passed on gets. */
+  let next = 0;
   /** Every index a block started at: none starts there again. */
   const used = new Set<number>();
   let started = false;
@@ -263,9 +279,18 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
   /** The message_start and the last message_delta passed on: the usage the proxy will read. */
   let opened = "";
   let lastDelta = "";
-  let rest = "";
+  /** The event coming (its whole lines, and their size with their line ends), the line coming, and whether the last piece
+   *  ended on a CR. */
+  let lines: string[] = [];
+  let size = 0;
+  let line = "";
+  let afterCr = false;
+  /** Whether any byte came, whether its first one was looked at, and whether an event of the provider's was read. */
+  let came = false;
+  let looked = false;
+  let read = false;
   let holding = 0;
-  const release = (index: number, call: Held): string[] => {
+  const release = (call: Held): string[] => {
     holding -= call.size;
     let input: unknown;
     try {
@@ -278,19 +303,21 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     if (!ok) refused({ tool: cut(name), ...(name === "CallMcpTool" && isPlain(input) ? { server: cut(input.server), toolName: cut(input.toolName) } : {}) });
     const block = { type: "tool_use", id: typeof id === "string" ? id : "", name: ok ? name : GROK_REFUSED_TOOL, input: {} };
     told = true;
+    const at = next++;
     // Its input was counted as it was held (each piece's mark): its delta here counts nothing again.
-    return [written({ type: "content_block_start", index, content_block: block }), marked(0, 0, written({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(ok ? input : {}) } })), written({ type: "content_block_stop", index })];
+    return [written({ type: "content_block_start", index: at, content_block: block }), marked(0, 0, written({ type: "content_block_delta", index: at, delta: { type: "input_json_delta", partial_json: JSON.stringify(ok ? input : {}) } })), written({ type: "content_block_stop", index: at })];
   };
   const onEvent = (text: string): string[] => {
     if (text.length > GROK_EVENT_CAP) throw new Over("event");
     if (!began && outputBeganIn(text)) began = true;
     let event: unknown;
     try {
-      event = JSON.parse(text.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5)).join("\n"));
+      event = JSON.parse(text.split("\n").filter((each) => each.startsWith("data:")).map((each) => each.slice(5)).join("\n"));
     } catch {
       return [];
     }
     if (!isPlain(event)) return [];
+    read = true;
     // What the provider streamed in it, read as what streamed is (deltaBytesOf): an event held or dropped goes on as a
     // ping marked with it, or as nothing when it streamed none.
     const content = deltaBytesOf(event, false);
@@ -336,9 +363,10 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
         refused({ block: cut(type) });
         return [];
       }
-      open.set(index, type as string);
+      const at = next++;
+      open.set(index, { type: type as string, at });
       told = true;
-      return [written({ type: "content_block_start", index, content_block: start })];
+      return [written({ type: "content_block_start", index: at, content_block: start })];
     }
     const call = held.get(index);
     if (call && event.type === "content_block_delta") {
@@ -352,16 +380,16 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     }
     if (call) {
       held.delete(index);
-      return release(index, call);
+      return release(call);
     }
-    const type = open.get(index);
-    if (type === undefined) return instead();
+    const block = open.get(index);
+    if (block === undefined) return instead();
     if (event.type === "content_block_stop") {
       open.delete(index);
-      return [written({ type: "content_block_stop", index })];
+      return [written({ type: "content_block_stop", index: block.at })];
     }
-    const delta = answerDelta(type, event.delta);
-    return delta ? [written({ type: "content_block_delta", index, delta })] : instead();
+    const delta = answerDelta(block.type, event.delta);
+    return delta ? [written({ type: "content_block_delta", index: block.at, delta })] : instead();
   };
   const hold = (more: number) => {
     holding += more;
@@ -375,16 +403,44 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
       if (held.size === 0) refused({ over: error.kind });
     }
     held.clear();
-    rest = "";
+    lines = [];
+    line = "";
     failed = true;
     controller.error(error);
   };
+  /** The events `text` ends, framed as the proxy frames them; past GROK_EVENT_CAP, one event fails the answer before it
+   *  ends. */
+  const frame = (text: string): string[] => {
+    const events: string[] = [];
+    let at = afterCr && text.startsWith("\n") ? 1 : 0;
+    afterCr = false;
+    while (at < text.length) {
+      LINE_END.lastIndex = at;
+      const found = LINE_END.exec(text);
+      const end = found ? found.index : text.length;
+      line += text.slice(at, end);
+      if (size + line.length > GROK_EVENT_CAP) throw new Over("event");
+      if (!found) break;
+      at = end + found[0].length;
+      if (found[0] === "\r" && at === text.length) afterCr = true;
+      if (line.length > 0) {
+        lines.push(line);
+        size += line.length + 1;
+      } else if (lines.length > 0) {
+        events.push(lines.join("\n"));
+        lines = [];
+        size = 0;
+      }
+      line = "";
+    }
+    return events;
+  };
   let failed = false;
-  /** Writes what `texts` give, and says how many pieces that was. */
-  const each = (controller: TransformStreamDefaultController<Uint8Array>, texts: string[]): number => {
+  /** Writes what the events `texts` frames give, and says how many pieces that was. */
+  const each = (controller: TransformStreamDefaultController<Uint8Array>, texts: () => string[]): number => {
     let pieces = 0;
     try {
-      for (const text of texts) {
+      for (const text of texts()) {
         for (const out of onEvent(text)) {
           controller.enqueue(encoder.encode(out));
           pieces++;
@@ -399,29 +455,29 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
   return new TransformStream({
     transform(chunk, controller) {
       if (failed) return;
-      // Only the new text is searched for an event's end (with the three characters before it, for a CRLF pair cut in
-      // two), so an answer cut into many small pieces is read once, not again for each piece.
-      const from = Math.max(0, rest.length - 3);
-      rest += decoder.decode(chunk, { stream: true });
-      if (!started && /^\s*\{/.test(rest)) return fail(controller, new Unreadable(NOT_A_STREAM));
-      const events: string[] = [];
-      let start = 0;
-      EVENT_END.lastIndex = from;
-      for (let end = EVENT_END.exec(rest); end; end = EVENT_END.exec(rest)) {
-        events.push(rest.slice(start, end.index));
-        start = EVENT_END.lastIndex;
+      const text = decoder.decode(chunk, { stream: true });
+      if (chunk.length > 0) came = true;
+      if (!looked && /\S/.test(text)) {
+        looked = true;
+        if (/^\s*\{/.test(text)) return fail(controller, new Unreadable(NOT_A_STREAM));
       }
-      if (start > 0) rest = rest.slice(start);
-      const pieces = each(controller, events);
-      if (!failed && rest.length > GROK_EVENT_CAP) fail(controller, new Over("event"));
+      const pieces = each(controller, () => frame(text));
       // A piece that gave none (it ended no event, or only events dropped with nothing streamed) gives a ping once the
-      // answer began, so the proxy's stall bound never reads a provider that sends as silent.
-      else if (!failed && pieces === 0 && started) controller.enqueue(encoder.encode(PING));
+      // answer began, and a bare comment line before, so the proxy's stall bound never reads a provider that sends as
+      // silent.
+      if (!failed && pieces === 0 && chunk.length > 0) controller.enqueue(encoder.encode(started ? PING : KEEP));
     },
     flush(controller) {
       if (failed) return;
-      rest += decoder.decode();
-      if (rest.trim()) each(controller, [rest]);
+      // The event the stream ended in, with no blank line after it, is read as it stands.
+      each(controller, () => {
+        const events = frame(decoder.decode());
+        if (line.length > 0) lines.push(line);
+        if (lines.length > 0) events.push(lines.join("\n"));
+        return events;
+      });
+      // Bytes that gave no event read: an answer the check cannot read, never passed on as one of nothing.
+      if (!failed && came && !read) fail(controller, new Unreadable(NO_EVENT));
       held.clear();
     },
   });
