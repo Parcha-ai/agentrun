@@ -24,18 +24,21 @@ type JobResult = { state: "parked"; wakeAt: number } | { state: "complete"; rece
  *  list, input fields its schema does not take, any other refusal of its input), the gateway's answer that fal does not
  *  serve the model, else this server's or the gateway's own refusal (gateway_refused). Each says on the runner's log which
  *  refusal it was: an input refusal by its fixed name and the model id (never the input), one of ours by its own words. */
-export function refusalOf(answer: Extract<FalAnswer, { refused: string }>, model: string): MediaProblem {
+export function refusalOf(answer: Extract<FalAnswer, { refused: string }>, model: string, key?: string): MediaProblem {
+  // The run's model key never reaches the log or the run's end: a model id holding it is not named, and any words that
+  // carry it have it cut out.
+  const cut = (words: string) => (key ? words.split(key).join("[the run's key]") : words);
   const input = inputRefusalOf(answer);
   if (input) {
     // The id is named only where it reads as one: a malformed id is the caller's text, not a model's name.
-    const id = falModelIdIssue(model) === undefined ? model : undefined;
+    const id = falModelIdIssue(model) === undefined && !(key && model.includes(key)) ? model : undefined;
     const said = `input=${input.kind}${input.status !== undefined ? ` status=${input.status}` : ""}${id ? ` model=${id}` : ""}`;
     if (refusedForEmptyPrompt(answer)) return new MediaProblem({ kind: "prompt_empty" }, undefined, said);
     if (id && (input.kind === "model_not_listed" || input.kind === "input_fields")) return new MediaProblem({ kind: input.kind, model: id }, undefined, said);
     return new MediaProblem({ kind: "submission" }, undefined, said);
   }
   if (refusedAsUnserved(answer)) return new MediaProblem({ kind: "model_unserved" });
-  return new MediaProblem({ kind: "gateway_refused" }, undefined, answer.refused);
+  return new MediaProblem({ kind: "gateway_refused" }, undefined, cut(answer.refused));
 }
 
 /** What a refused step had available under cap `capUsd` (its spent and held `figures`): what the run has left, or, on a
@@ -276,7 +279,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     // one of this server's or the gateway's (its prices, keys, caps, a route it lacks) stays ours.
     if (!answer.ok && "refused" in answer) {
       if (answer.gate) throw new MediaProblem({ kind: "submission", gate: answer.gate });
-      throw budget ?? refusalOf(answer, model);
+      throw budget ?? refusalOf(answer, model, gateway.key?.());
     }
     receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
     // A cut submit can still give a charge in its headers. Otherwise only reconciliation may know the job id.

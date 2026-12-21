@@ -127,6 +127,20 @@ test("falJob names each refusal of the caller's own call, and the media end take
   assert.equal(rejectedEnd.refusedAs, "input=input_rejected status=400 model=demo/edit");
 });
 
+// A model id that holds the run's model key is never named: not on the runner's log, not in the run's end. Words of ours
+// that carry the key have it cut out.
+test("the run's model key never reaches a refusal's log words or its end", async () => {
+  const KEY = "sk-run-key-1";
+  const notListed = await job({ model: `demo/${KEY}`, input: { prompt: "private" } });
+  const end = refusalOf(notListed, `demo/${KEY}`, KEY);
+  assert.deepEqual(end.reason, { kind: "submission" });
+  assert.equal(end.refusedAs, "input=model_not_listed");
+  assert.doesNotMatch(mediaFailureLine("run-6", "refused", end), new RegExp(KEY));
+  const ours = refusalOf({ ok: false, model: "demo/edit", refused: `refused: the gateway named ${KEY} in its answer` }, "demo/edit", KEY);
+  assert.deepEqual(ours.reason, { kind: "gateway_refused" });
+  assert.equal(ours.refusedAs, "refused: the gateway named [the run's key] in its answer");
+});
+
 test("a durable submit the gateway refused for its own reasons is ours: its status and error type on the log, never the caller's", async () => {
   const unpriced = await job({ model: "demo/edit", input: { prompt: "private" } }, { step: STEP, submit: () => answer(422, { error: { type: "fal_unpriceable", message: "no_price" } }) });
   assert.equal(inputRefusalOf(unpriced), undefined);
