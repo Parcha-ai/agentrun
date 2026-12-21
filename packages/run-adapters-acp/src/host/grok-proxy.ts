@@ -52,23 +52,27 @@ export const GROK_PROXY_ENV = Object.freeze({ url: "AGENTRUN_PROXY_URL", key: "A
 
 /** The keys a request may carry: exactly those Grok 2.0.25 was recorded sending. */
 const KEYS: ReadonlySet<string> = new Set(["model", "messages", "system", "max_tokens", "stream", "tools", "tool_choice"]);
-/** The content blocks a Grok session sends, each by the keys it may carry: text, tool calls and their results, and a
- *  model's thinking it was given. */
-const BLOCKS: Readonly<Record<string, ReadonlySet<string>>> = {
-  text: new Set(["type", "text", "cache_control"]),
-  tool_use: new Set(["type", "id", "name", "input"]),
-  tool_result: new Set(["type", "tool_use_id", "content", "cache_control", "is_error"]),
+type Blocks = Readonly<Record<string, ReadonlySet<string>>>;
+/** The content blocks Grok 2.0.25 was recorded sending (turns of up to eight tool steps, a picture, an error, a refused
+ *  call, calls side by side, a second turn), by where each sits and the keys it may carry. A cache mark goes only where
+ *  Grok puts one: on the system prompt's text, and on the last block of each of the last two user messages. */
+const SYSTEM_BLOCKS: Blocks = { text: new Set(["type", "text", "cache_control"]) };
+const USER_BLOCKS: Blocks = { text: new Set(["type", "text", "cache_control"]), tool_result: new Set(["type", "tool_use_id", "content", "cache_control"]) };
+const ASSISTANT_BLOCKS: Blocks = {
   thinking: new Set(["type", "thinking", "signature"]),
   redacted_thinking: new Set(["type", "data"]),
+  text: new Set(["type", "text"]),
+  tool_use: new Set(["type", "id", "name", "input"]),
 };
+/** A tool result's content, when it is a list: text, and an image inline. */
+const RESULT_BLOCKS: Blocks = { text: new Set(["type", "text"]), image: new Set(["type", "source"]) };
 const IMAGE_TYPES: ReadonlySet<string> = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
-/** The keys of a tool Grok offers, of a message and of a tool choice. */
-const TOOL_KEYS: ReadonlySet<string> = new Set(["name", "description", "input_schema", "type"]);
+/** The keys of a tool Grok offers (no `type`: a provider-hosted tool has one), of a message and of its tool choice. */
+const TOOL_KEYS: ReadonlySet<string> = new Set(["name", "description", "input_schema"]);
 const MESSAGE_KEYS: ReadonlySet<string> = new Set(["role", "content"]);
-const CHOICE_KEYS: ReadonlySet<string> = new Set(["type", "name"]);
+const CHOICE_KEYS: ReadonlySet<string> = new Set(["type"]);
 /** The Messages API version Grok sends. */
 const API_VERSION = "2023-06-01";
-const IMAGE_KEYS: ReadonlySet<string> = new Set(["type", "source"]);
 const SOURCE_KEYS: ReadonlySet<string> = new Set(["type", "media_type", "data"]);
 const CACHE_KEYS: ReadonlySet<string> = new Set(["type"]);
 /** The events of a Messages stream: any other is dropped. */
@@ -97,23 +101,22 @@ const refuse = (status: number, message: string): never => {
 const only = (value: unknown, keys: ReadonlySet<string>): value is Record<string, unknown> => isPlain(value) && Object.keys(value).every((key) => keys.has(key));
 const textOf = (content: unknown): string => (typeof content === "string" ? content : Array.isArray(content) ? content.map((b) => (isPlain(b) && typeof b.text === "string" ? b.text : "")).join("") : "");
 
-/** A content list: only the blocks a Grok session sends, and an image only inline inside a tool result. */
-function blocks(content: unknown, where: string, inResult = false): void {
-  if (content === undefined || typeof content === "string") return;
-  if (!Array.isArray(content)) return refuse(400, `${where} must be a string or a list of blocks`);
+/** A content list: a list of the blocks Grok sends at `where` (`allowed`), each with its own keys alone. */
+function blocks(content: unknown, where: string, allowed: Blocks): void {
+  if (!Array.isArray(content)) return refuse(403, `${where} is not a list of blocks, as Grok sends it`);
   for (const block of content as unknown[]) {
     if (!isPlain(block) || typeof block.type !== "string") return refuse(400, `a block in ${where} must be an object with a type`);
-    if (inResult && block.type === "image") {
-      const source = block.source;
-      if (!only(block, IMAGE_KEYS) || !only(source, SOURCE_KEYS) || source.type !== "base64" || typeof source.media_type !== "string" || !IMAGE_TYPES.has(source.media_type) || typeof source.data !== "string") refuse(403, `${where} holds a block of a type this session does not send`);
-      continue;
-    }
     const type = block.type;
-    const keys = Object.hasOwn(BLOCKS, type) ? BLOCKS[type] : undefined;
-    if (!keys) return refuse(403, `${where} holds a block of a type this session does not send`);
+    const keys = Object.hasOwn(allowed, type) ? allowed[type] : undefined;
+    if (!keys) return refuse(403, `${where} holds a block of a type this session does not send there`);
     if (!only(block, keys)) refuse(403, `${where} holds a ${type} block with a key Grok does not send`);
     if (block.cache_control !== undefined && !(only(block.cache_control, CACHE_KEYS) && block.cache_control.type === "ephemeral")) refuse(403, `${where} holds a cache mark Grok does not send`);
-    if (block.type === "tool_result") blocks(block.content, "a tool result's content", true);
+    if (type === "image") {
+      const source = block.source;
+      if (!only(source, SOURCE_KEYS) || source.type !== "base64" || typeof source.media_type !== "string" || !IMAGE_TYPES.has(source.media_type) || typeof source.data !== "string") refuse(403, `${where} holds an image Grok does not send`);
+    }
+    // A result's content is a list, or its text alone (Grok's own "Tool not found").
+    if (type === "tool_result" && typeof block.content !== "string") blocks(block.content, "a tool result's content", RESULT_BLOCKS);
   }
 }
 
@@ -136,22 +139,20 @@ export function applyGrok(body: unknown, options: GrokPolicyOptions): Record<str
   if (!Array.isArray(body.messages)) refuse(400, "messages must be a list");
   for (const message of body.messages as unknown[]) {
     if (!only(message, MESSAGE_KEYS) || (message.role !== "user" && message.role !== "assistant")) return refuse(403, "a message holds a key or a role Grok does not send");
-    blocks(message.content, "a message's content");
+    blocks(message.content, `a${message.role === "user" ? " user" : "n assistant"} message's content`, message.role === "user" ? USER_BLOCKS : ASSISTANT_BLOCKS);
   }
-  blocks(body.system, "system");
+  blocks(body.system, "system", SYSTEM_BLOCKS);
   if (!Array.isArray(body.tools)) return refuse(403, "a request with no tools is not one the pinned Grok sends");
   const kept: Record<string, unknown>[] = [];
   for (const tool of body.tools as unknown[]) {
     if (!isPlain(tool) || typeof tool.name !== "string") return refuse(400, "a tool must be an object with a name");
-    if (tool.type !== undefined && tool.type !== "custom") refuse(403, "a provider-hosted tool is not offered to this session's model");
-    if (!only(tool, TOOL_KEYS)) refuse(403, "a tool holds a key Grok does not send");
+    if (!only(tool, TOOL_KEYS)) refuse(403, "a tool holds a key Grok does not send (a provider-hosted tool has a type)");
     if (!GROK_BUILTINS.has(tool.name)) kept.push(tool);
   }
   const names = kept.map((t) => t.name);
   if (names.length !== GROK_MCP_TOOLS.length || !GROK_MCP_TOOLS.every((name) => names.includes(name))) refuse(403, "the tools offered are not Grok's MCP tools alone: a tool this session does not have is offered");
   const choice = body.tool_choice;
-  if (choice !== undefined && !only(choice, CHOICE_KEYS)) refuse(403, "tool_choice holds a key Grok does not send");
-  if (isPlain(choice) && choice.type === "tool" && !(typeof choice.name === "string" && GROK_MCP_TOOLS.includes(choice.name))) refuse(403, "tool_choice names a tool this session does not have");
+  if (choice !== undefined && !(only(choice, CHOICE_KEYS) && choice.type === "auto")) refuse(403, "tool_choice is not the one Grok sends, {\"type\":\"auto\"}");
   const most = options.maxOutputTokens ?? 128_000;
   const asked = typeof body.max_tokens === "number" && Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : most;
   return { ...body, tools: kept, max_tokens: Math.min(asked, most) };
