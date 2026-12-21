@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { callWords, CAPS, foldLabel, groupTimeline, HOST_PHASE, registerLabel, registerTurnEnding, renderText, REQUEST_COST, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, timelineOf, timelineReducer, TOOL_COST, TOOL_STARTED } from "../dist/timeline/index.js";
+import { callWords, CAPS, COMPUTE_CHARGE, foldLabel, groupTimeline, HOST_PHASE, registerLabel, registerTurnEnding, renderText, REQUEST_COST, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, timelineOf, timelineReducer, TOOL_COST, TOOL_STARTED } from "../dist/timeline/index.js";
 import { assistant, call, custom, inConv, result, user } from "./timeline-lib-support.mjs";
 import { piShaped } from "../dist/store-reads/journal.js";
 import { KINDS as JOURNAL } from "../dist/runner/journal-kinds.js";
@@ -540,6 +540,19 @@ test("cost: a tool's own request, marked with its label as a compaction is, is a
   assert.deepEqual(timelineOf([started, a, searching, searching]).at(-1).usage, { usd: 0.01, requests: 3 }, "two searches in flight at once, neither cut");
   assert.deepEqual(timelineOf([started, a, searching, searching, priced(0.012)]).at(-1).usage, { usd: 0.022, requests: 3 }, "one priced, the other still in flight");
   assert.deepEqual(timelineOf([started, a, searching, searching, priced(0.012)], { settled: true }).at(-1).usage, { usd: null, requests: 3, so_far_usd: 0.022, unpriced: 1 }, "settled with one never priced");
+});
+
+test("cost: the run's computer time is in its cost and no tool call: its charges add to the usage row's cost, never to its metered tool calls", async () => {
+  const { COMPUTE_TOOL } = await import("../dist/cap.js");
+  assert.equal(COMPUTE_CHARGE, COMPUTE_TOOL, "the tool computer time is booked under");
+  const a = assistant([{ type: "text", text: "a" }], 0);
+  // One stretch of the computer's time, booked per priced resource, under no call.
+  const time = [custom(TOOL_COST, { tool: COMPUTE_TOOL, charged_by: "archil", tag: "memory", usd: 0.002 }), custom(TOOL_COST, { tool: COMPUTE_TOOL, charged_by: "archil", tag: "vcpu", usd: 0.001 })];
+  const usageOf = (entries) => timelineOf(entries).findLast((row) => row.kind === "usage");
+  assert.deepEqual([usageOf([a, ...time]).summary, usageOf([a, ...time]).usage], ["Cost so far: $0.0130 over 1 model request", { usd: 0.013, requests: 1 }]);
+  const paid = custom(TOOL_COST, { tool: "monid:faux/person/enrich", charged_by: "monid", usd: 0.003, call: "c1" });
+  assert.equal(usageOf([a, ...time, paid]).summary, "Cost so far: $0.0160 over 1 model request and 1 metered tool call", "a paid tool's call still counts");
+  assert.deepEqual(usageOf(time)?.usage, { usd: 0.003, requests: 0 }, "a cost of computer time alone still has its row");
 });
 
 test("cost: a paid tool's charge is summed with the requests and shown on a line of its own; an unknown one makes the cost unknown; it is no request", () => {

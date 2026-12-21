@@ -261,6 +261,9 @@ export const REQUEST_CONTINUED = "agentrun.request_continued";
  *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. No
  *  request, no cost; one without a summary shows nothing. */
 export const HOST_PHASE = "agentrun.phase";
+/** The tool a stretch of the run's computer time is booked under (cap.ts COMPUTE_TOOL), one charge for each priced
+ *  resource: in the run's cost, and no tool call of the run's. */
+export const COMPUTE_CHARGE = "compute";
 /** A person's `!command` that ran in the run's computer (runner/codex-run-front.ts shellRow): `command` and `output` as the
  *  model's record of it has them, already cut by the run's redactor, `exit_code` (a number; null when a signal ended it;
  *  absent when not known), `duration_ms` and `at` (ms). A `tool_use` row and its `tool_result` row, `source` user_shell,
@@ -447,8 +450,10 @@ function createMeter() {
   let known = 0;
   let unknown = 0;
   // Paid tool calls whose charges are in the cost (TOOL_COST), each once however many it booked (paidCallOf), and calls
-  // with no price, run outside it (TOOL_UNMETERED).
+  // with no price, run outside it (TOOL_UNMETERED). The run's computer time (COMPUTE_CHARGE) is in the cost and is no
+  // call: counted apart, only so a run whose cost is that time alone still has its usage row.
   const paidCalls = new Set<string>();
+  let computeCharges = 0;
   // Group unknown charges by call except for independently booked jobs in a batch.
   const unpricedCalls = new Set<string>();
   // The call each browser session was last charged under (BROWSER_CHARGE's `tag`): a charge of it with no call of its
@@ -577,7 +582,7 @@ function createMeter() {
       }
       case REQUEST_COST: return { kind: "side_cost", usd: costFigure(data?.usd), tokens: tokensOf(data?.usage, data?.failed === true) };
       case TOOL_STARTED: return { kind: "paid_hold", call: str(data?.call) };
-      case TOOL_COST: return { kind: "paid_cost", call: str(data?.call), tag: data?.tool === BROWSER_CHARGE ? str(data.tag) : undefined, usd: costFigure(data?.usd), perJob: data?.tool === "fal.submit_jobs" };
+      case TOOL_COST: return { kind: "paid_cost", call: str(data?.call), tag: data?.tool === BROWSER_CHARGE ? str(data.tag) : undefined, usd: costFigure(data?.usd), perJob: data?.tool === "fal.submit_jobs", compute: data?.tool === COMPUTE_CHARGE };
       case TOOL_UNMETERED: return { kind: "unmetered_tool" };
       case REQUEST_COST_PENDING: return { kind: "pending_price" };
       case REQUEST_COST_LATE: return { kind: "late_price", usd: costFigure(data?.usd), tokens: tokensOf(data?.usage) };
@@ -647,7 +652,8 @@ function createMeter() {
       case "paid_cost": {
         held.delete(event.call ?? "");
         const call = paidCallOf(event.call, event.tag);
-        paidCalls.add(call);
+        if (event.compute) computeCharges += 1;
+        else paidCalls.add(call);
         if (event.usd !== undefined) known += event.usd;
         else if (event.perJob) unknown += 1;
         else if (!unpricedCalls.has(call)) {
@@ -753,7 +759,7 @@ function createMeter() {
     const cutCalls = settled ? held.size : 0;
     const unmetered = notMetered ? { not_metered: notMetered } : {};
     const sides = beside?.requests ?? 0;
-    if (!requests && !free && !atMost && !stopped && !compactions && !cut && !paidCalls.size && !cutCalls && !sides) return refusedAny || notMetered ? { usd: 0, requests: 0, charges: 0, ...unmetered } : undefined;
+    if (!requests && !free && !atMost && !stopped && !compactions && !cut && !paidCalls.size && !computeCharges && !cutCalls && !sides) return refusedAny || notMetered ? { usd: 0, requests: 0, charges: 0, ...unmetered } : undefined;
     const count = requests + Math.max(0, marked - answered) + Math.max(compactions, compacting) + sides;
     // The parts: the exact charges, the holds of cut requests (and how many), and the charges of no known cost.
     const exact = known + stoppedKnown + (price?.kind === "exact" ? price.usd : 0) + (beside?.known ?? 0);
