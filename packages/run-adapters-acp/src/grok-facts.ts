@@ -24,9 +24,9 @@ export interface GrokRelease {
   readonly size: number;
   /** The binary's sha256: the download is the binary. */
   readonly sha256: string;
-  /** The runtime folder's name (`runtime/<hash>`) and the digest of what an install keeps of it (grokRuntimeDigest):
-   *  absent where the binary was never run, where an install is refused. */
-  readonly runtime?: { readonly hash: string; readonly treeSha256: string };
+  /** The runtime folder's name (`runtime/<hash>`), the digest of what an install keeps of it (grokRuntimeDigest), and the
+   *  sha256 of its own Node: absent where the binary was never run, where an install is refused. */
+  readonly runtime?: { readonly hash: string; readonly treeSha256: string; readonly nodeSha256: string };
 }
 
 /** A pinned Grok Build release. */
@@ -53,7 +53,7 @@ export const GROK_PIN: GrokPin = Object.freeze({
       url: "https://x.ai/cli/unified/agent-host-2.0.25-linux-x86_64",
       size: 339821208,
       sha256: "beab55874d800d0c12946f349f2508e83c64cf4773c03f377611dafcf30e6f6f",
-      runtime: Object.freeze({ hash: "c465c84182e387a6ca04504d7a5237662061210e6299c51edd224312ea5bfd7d", treeSha256: "02409424ea0fb47b9cff84108a2f5810ace5d9a994ca2b32f3ddd0282b51cb2e" }),
+      runtime: Object.freeze({ hash: "c465c84182e387a6ca04504d7a5237662061210e6299c51edd224312ea5bfd7d", treeSha256: "71a964278779f51e9dbd0004795a4585c6cfb4e1eedb8f1f8ba560ee148f6cac", nodeSha256: "2dca8fd4c8d3782911814f385a716ee5747cb089839d2c00d66fbc553fd1b265" }),
     }),
     "linux-aarch64": Object.freeze({
       url: "https://x.ai/cli/unified/agent-host-2.0.25-linux-aarch64",

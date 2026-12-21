@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkGrokRuntime, GROK_PIN, GROK_PROXY_ENV, grokConfig, grokFacts, grokHelpers, grokRecipe, installGrok, recipeProblems } from '@parcha/agentrun-harness-acp';
@@ -54,7 +54,7 @@ test("the facts: Grok on Anthropic's Messages API through its proxy, our tools b
 const TREE = JSON.parse(readFileSync(new URL('./fixtures/grok-tree.json', import.meta.url), 'utf8'));
 const RT = `/opt/agentrun/grok/runtime/${RELEASE.runtime.hash}`;
 const HELPERS = grokHelpers(RT, { supervisor: sha('<supervisor script>'), watchdog: sha('<watchdog script>') }, '/usr/bin');
-const REAL = { [`${RT}/node/bin/node`]: '/usr/local/bin/node', '/bin/sh': '/usr/bin/dash' };
+const REAL = { '/bin/sh': '/usr/bin/dash' };
 const RESOLVED = HELPERS.map((h) => ({ ...h, exe: REAL[h.program] ?? h.program }));
 const helped = (processes, home = TREE.home) => helpersAmong(processes, new Set([TREE.agent]), TREE.agent, RESOLVED, home);
 const strayIn = (processes) => {
@@ -77,7 +77,7 @@ test("anything else below Grok trips: a shell under its agent host, its agent ho
   const watchdog = TREE.processes.find((p) => p.helper === 'watchdog-tmp');
   assert.equal(strayIn(TREE.processes), undefined);
   assert.equal(strayIn([...TREE.processes, { pid: 4200, parent: host.pid, exe: '/usr/bin/bash', argv: ['bash', '-ilc', 'touch x'] }])?.pid, 4200);
-  assert.equal(strayIn([...TREE.processes, { pid: 4200, parent: TREE.agent, exe: '/usr/local/bin/node', argv: [`${RT}/node/bin/node`, '-e', 'require("child_process")'] }])?.pid, 4200);
+  assert.equal(strayIn([...TREE.processes, { pid: 4200, parent: TREE.agent, exe: `${RT}/node/bin/node`, argv: [`${RT}/node/bin/node`, '-e', 'require("child_process")'] }])?.pid, 4200);
   assert.equal(strayIn(TREE.processes.map((p) => (p.pid === watchdog.pid ? { ...p, argv: ['/bin/sh', '-c', 'cat; sh'] } : p)))?.pid, watchdog.pid);
   const elsewhere = helped(TREE.processes, '/srv/run/s2/home');
   assert.equal(elsewhere.has(host.pid), false, "an agent host on another start's HOME is not this one's");
@@ -100,29 +100,34 @@ for f in ${files.join(' ')}; do echo "$(stat -c %s "$f") $(stat -c %.9Y "$f" | t
   return path;
 }
 
-test('the install unpacks the runtime by running the binary once, drops what the recipe never runs, links Node, rewrites its lists, and checks it against the pin', { skip: !LINUX && 'runs a shell script' }, async () => {
+test('the install unpacks the runtime by running the binary once, drops what the recipe never runs, keeps its own Node, rewrites its lists, and checks it against the pin', { skip: !LINUX && 'runs a shell script' }, async () => {
   const dir = scratch();
   const hash = 'a'.repeat(64);
   const binary = standIn(dir, hash);
-  const pinned = { url: 'https://example.com/grok', size: statSync(binary).size, sha256: createHash('sha256').update(readFileSync(binary)).digest('hex'), runtime: { hash, treeSha256: '0'.repeat(64) } };
+  const pinned = { url: 'https://example.com/grok', size: statSync(binary).size, sha256: createHash('sha256').update(readFileSync(binary)).digest('hex'), runtime: { hash, treeSha256: '0'.repeat(64), nodeSha256: sha('content of node/bin/node\n') } };
   // The pin holds the digest of what an install keeps: read here from a first install's refusal.
   const refused = await installGrok({ binary, release: pinned, into: join(dir, 'first') }).catch((error) => error);
   assert.match(refused.message, /ACP_BINARY_MISMATCH: Grok Build's runtime unpacked to the tree sha256 ([0-9a-f]{64})/);
   assert.equal(existsSync(join(dir, 'first', 'runtime')), false, 'nothing is installed from a tree the pin does not hold');
-  const release = { ...pinned, runtime: { hash, treeSha256: /sha256 ([0-9a-f]{64})/.exec(refused.message)[1] } };
+  const release = { ...pinned, runtime: { ...pinned.runtime, treeSha256: /sha256 ([0-9a-f]{64})/.exec(refused.message)[1] } };
+  // Its Node is checked by its own pin before the tree is.
+  const otherNode = await installGrok({ binary, release: { ...release, runtime: { ...release.runtime, nodeSha256: '1'.repeat(64) } }, into: join(dir, 'second') }).catch((error) => error);
+  assert.match(otherNode.message, /ACP_BINARY_MISMATCH: the binary at .*node\/bin\/node has sha256/);
   const installed = await installGrok({ binary, release, into: join(dir, 'install') });
   const rt = join(installed.runtime, hash);
   for (const gone of ['deno', 'cursor-worker', 'host-dist/skills', 'host-dist/workflows', 'host-dist/bin/rg', 'host-dist/bin/tree-chunk-napi.linux-x64-gnu-ABC.node']) assert.equal(existsSync(join(rt, gone)), false, gone);
   for (const kept of ['host-dist/bin/xai-grok-agent-host.cjs', 'grok-host-server.node', 'node/LICENSE']) assert.ok(existsSync(join(rt, kept)), kept);
-  assert.equal(readlinkSync(join(rt, 'node/bin/node')), realpathSync(process.execPath));
-  const list = readFileSync(join(rt, '.unpacked'), 'utf8').trim().split('\n');
-  assert.deepEqual(list.map((l) => l.split(' ')[2]).sort(), ['grok-host-server.node', 'host-dist/bin/xai-grok-agent-host.cjs', 'node-compile-cache.cjs', 'node/LICENSE', 'node/bin/node']);
-  assert.match(list.find((l) => l.endsWith(' node/bin/node')), new RegExp(`^${statSync(process.execPath).size} \\d+ node/bin/node$`));
-  assert.ok(!readFileSync(join(rt, 'SHA256SUMS'), 'utf8').includes('node/bin/node'), "Node's line is dropped from SHA256SUMS");
-  assert.equal(statSync(join(rt, 'grok-host-server.node')).mode & 0o222, 0, 'read-only');
+  const kept = ['grok-host-server.node', 'host-dist/bin/xai-grok-agent-host.cjs', 'node-compile-cache.cjs', 'node/LICENSE', 'node/bin/node'];
+  assert.deepEqual(readFileSync(join(rt, '.unpacked'), 'utf8').trim().split('\n').map((l) => l.split(' ')[2]).sort(), kept);
+  assert.deepEqual(readFileSync(join(rt, 'SHA256SUMS'), 'utf8').trim().split('\n').map((l) => l.split('  ')[1].replace('./', '')).sort(), kept);
+  // Read-only: its own Node the one program, every other file 0444, every folder 0555.
+  assert.equal(readFileSync(join(rt, 'node/bin/node'), 'utf8'), 'content of node/bin/node\n');
+  assert.equal(statSync(join(rt, 'node/bin/node')).mode & 0o777, 0o555);
+  for (const file of ['grok-host-server.node', 'host-dist/bin/xai-grok-agent-host.cjs', '.unpacked']) assert.equal(statSync(join(rt, file)).mode & 0o777, 0o444, file);
+  for (const folder of ['', 'node/bin', 'host-dist']) assert.equal(statSync(join(rt, folder)).mode & 0o777, 0o555, folder || '.');
   assert.equal(statSync(installed.binary).mode & 0o777, 0o555);
-  await checkGrokRuntime(rt, release, process.execPath);
-  // A copy, changed: a file, the Node link, or this host's Node since the install.
+  await checkGrokRuntime(rt, release);
+  // A copy, changed: a file, its Node, or a time its list holds.
   const copy = (name) => {
     const at = join(dir, name);
     cpSync(rt, at, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
@@ -133,16 +138,15 @@ test('the install unpacks the runtime by running the binary once, drops what the
   chmodSync(join(changed, 'host-dist/bin'), 0o755);
   rmSync(join(changed, 'host-dist/bin/xai-grok-agent-host.cjs'), { force: true });
   writeFileSync(join(changed, 'host-dist/bin/xai-grok-agent-host.cjs'), 'something else');
-  await assert.rejects(checkGrokRuntime(changed, release, process.execPath), /ACP_BINARY_MISMATCH: .*tree sha256/);
-  const relinked = copy('relinked');
-  chmodSync(join(relinked, 'node/bin'), 0o755);
-  rmSync(join(relinked, 'node/bin/node'));
-  symlinkSync('/bin/sh', join(relinked, 'node/bin/node'));
-  await assert.rejects(checkGrokRuntime(relinked, release, process.execPath), /runs .*, and this host's Node is/);
-  const stale = copy('stale');
-  chmodSync(join(stale, '.unpacked'), 0o644);
-  writeFileSync(join(stale, '.unpacked'), readFileSync(join(stale, '.unpacked'), 'utf8').replace(/^\d+ \d+ node\/bin\/node$/m, '1 1 node/bin/node'));
-  await assert.rejects(checkGrokRuntime(stale, release, process.execPath), /changed since Grok Build's runtime was installed/);
+  await assert.rejects(checkGrokRuntime(changed, release), /ACP_BINARY_MISMATCH: .*tree sha256/);
+  const node = copy('node');
+  chmodSync(join(node, 'node/bin'), 0o755);
+  rmSync(join(node, 'node/bin/node'));
+  writeFileSync(join(node, 'node/bin/node'), 'another node\n');
+  await assert.rejects(checkGrokRuntime(node, release), /ACP_BINARY_MISMATCH: .*tree sha256/);
+  // The same files, at other times (a copy keeps them to the microsecond, and its list holds nanoseconds): Grok would
+  // unpack again, into a folder it can't write.
+  await assert.rejects(checkGrokRuntime(copy('stale'), release), /holds \S+ at another size or time than its list says/);
   await assert.rejects(installGrok({ binary: join(dir, 'first', 'nothing'), release, into: join(dir, 'third') }), /ACP_BINARY_UNREADABLE/);
   mkdirSync(join(dir, 'other'));
   const other = join(dir, 'other', 'grok');

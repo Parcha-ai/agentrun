@@ -170,14 +170,12 @@ export interface GrokAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "
   /** The installed runtime's folder (`<install>/runtime`): checked against the pin before every start. */
   runtime: string;
   contextWindow?: number;
-  /** The Node the runtime was installed on. Default the one running this. */
-  node?: string;
 }
 
 /** Grok Build as a harness adapter (id `grok`): its pinned binary and runtime checked, its recipe for the run's model,
  *  and a Messages model proxy of its own for each Grok process, on the session's booking, admitting its agent host. */
 export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
-  const { binary, runtime, contextWindow, node, model, provider, price, maxOutputTokens, fetch, ...rest } = options;
+  const { binary, runtime, contextWindow, model, provider, price, maxOutputTokens, fetch, ...rest } = options;
   const release = GROK_PIN.releases[acpPlatform() ?? "linux-x86_64"];
   if (!release?.runtime || !acpPlatform()) throw unpinned("Grok Build", GROK_PIN.version);
   verifyPinnedBinary(binary, release.sha256);
@@ -189,7 +187,7 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
     // Checked again before each process starts: a binary or a runtime file replaced since never runs unchecked.
     beforeStart: async (command) => {
       await verifyPinnedBinaryAsync(command, release.sha256);
-      await checkGrokRuntime(rt, release, node ?? process.execPath);
+      await checkGrokRuntime(rt, release);
     },
     proxy: grokProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}), caller: (pid) => grokAgentHost(pid, rt, GROK_PIN.scripts.supervisor) }),
   });
