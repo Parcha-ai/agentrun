@@ -817,7 +817,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           configDir: machine.dirs.config,
           tmpDir: machine.dirs.tmp,
           cacheDir: machine.dirs.cache,
-          ...(sentToken !== undefined ? { oauthToken: sentToken } : login ? { login: login.at as ClaudeAgentLogin } : { baseUrl: machine.modelUrl, token: machine.modelKey }),
+          ...(sentToken !== undefined ? { oauthToken: sentToken, testBaseUrl: byToken?.testBaseUrl } : login ? { login: login.at as ClaudeAgentLogin } : { baseUrl: machine.modelUrl, token: machine.modelKey }),
           model,
           ...(smallModel ? { smallModel } : {}),
           ...(sandbox.commandTimeoutMs ? { bashTimeoutMs: sandbox.commandTimeoutMs } : {}),

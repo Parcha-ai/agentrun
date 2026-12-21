@@ -65,9 +65,9 @@ test("a workflow run steers; an agentic run on an unknown harness does not", () 
   assert.equal(momentOf(run({ harness: "nonesuch" }), facts(), false).steers, false);
 });
 
-test("an agentic run on claude-agent steers mid-turn; one on codex or opencode does not", () => {
+test("an agentic run on claude-agent or codex steers mid-turn; one on opencode does not", () => {
   assert.equal(momentOf(run({ harness: "claude-agent" }), facts(), true).steers, true);
-  assert.equal(momentOf(run({ harness: "codex" }), facts(), true).steers, false);
+  assert.equal(momentOf(run({ harness: "codex" }), facts(), true).steers, true);
   assert.equal(momentOf(run({ harness: "opencode" }), facts(), true).steers, false);
 });
 
@@ -91,4 +91,34 @@ test("a run held live between turns takes a steer; one no runner holds now (its 
     assert.deepEqual(refused.extra.details, { reason: "mode_not_expected", mode: "follow_up" }, what);
   }
   assert.equal(momentOf(run({ kind: "workflow", rows: [user("0:3")] }), facts(), true).heldIdle, false, "a workflow");
+});
+
+
+test("a final hand-back excludes held idle", () => {
+  const between = run({ rows: [user("0:3")] });
+  assert.equal(momentOf(between, facts({ holdFinishing: () => true }), true).heldIdle, false);
+});
+
+
+test("a desktop hand-back records finishing until the next computer comes up", async () => {
+  const { computerHold } = await import("../dist/workspace/computer-hold.js");
+  const { journalHold } = await import("../dist/runner/computer-journal.js");
+  const { holdFinishingIn } = await import("../dist/computer-commands.js");
+  const rows = [];
+  const hold = computerHold();
+  const writer = journalHold("run-1", { kind: "desktop", hold }, async (entries) => rows.push(...entries));
+  await writer.up();
+  hold.take();
+  await writer.settled();
+  assert.equal(holdFinishingIn(rows), false);
+  let cut;
+  const waiting = writer.heldAtEnd(new Promise((resolve) => { cut = resolve; }));
+  await writer.settled();
+  assert.equal(holdFinishingIn(rows), true);
+  cut();
+  await waiting;
+  writer.detach();
+  hold.close();
+  rows.push({ kind: "computer.hold", data: { up: true } });
+  assert.equal(holdFinishingIn(rows), false);
 });

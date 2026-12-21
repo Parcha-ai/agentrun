@@ -106,6 +106,9 @@ export async function checkPublished(names, view = npmView) {
   if (problems.length) throw new Error(problems.join('\n'));
 }
 
+/** The pi packages `agentrun pi`'s TUI imports: the launcher depends on each, as a surface reaches no workspace package. */
+export const LAUNCHER_TUI = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-tui'];
+
 /** What `npx @parcha/agentrun` pins beside the server: each @earendil-works peer the server takes by a range rather than
  *  an exact version (pi-ai's is `*`, as Pi's package guidance asks: a package takes pi as a peer, the application chooses
  *  its version), at the version this repository's lockfile installs (`lock`: pnpm-lock.yaml's tree in npm's layout,
@@ -119,6 +122,15 @@ export function launcherPins(serve, lock) {
     if (!name.startsWith('@earendil-works/') || /^\d+\.\d+\.\d+$/.test(range)) continue;
     const version = lock?.[`node_modules/${name}`]?.version;
     assert.ok(version, `${name} is a peer of @parcha/agentrun-serve at ${range}, and pnpm-lock.yaml installs no ${name}: @parcha/agentrun pins it at the version the lockfile installs`);
+    pins[name] = version;
+  }
+  // The pi packages `agentrun pi`'s TUI draws with (packages/agentrun/lib/pi-tui.mjs), where the server runs pi: at the
+  // versions this repository installs, pi-coding-agent's the server's own exact one, so an install holds one copy of each.
+  const running = serve.dependencies?.['@earendil-works/pi-coding-agent'];
+  if (running !== undefined) for (const name of LAUNCHER_TUI) {
+    const version = lock?.[`node_modules/${name}`]?.version;
+    assert.ok(version, `${name} draws agentrun pi's TUI, and pnpm-lock.yaml installs no ${name}: @parcha/agentrun pins it at the version the lockfile installs`);
+    assert.ok(name !== '@earendil-works/pi-coding-agent' || version === running, `@parcha/agentrun-serve depends on ${name} at ${running}, and pnpm-lock.yaml installs ${version}: the TUI and the server would hold two copies`);
     pins[name] = version;
   }
   return pins;
@@ -140,7 +152,8 @@ export function checkManifest(manifest, directory, version, license, workspaceVe
     assert.equal(manifest.dependencies?.[dependency], version, `eve must pin ${dependency} to the exact release version`);
   }
   // `npx @parcha/agentrun` installs the server it was released with, at this release's exact version, the pi packages
-  // the server takes by a range at the versions this repository installs (launcherPins), and nothing else.
+  // the server takes by a range and those its pi TUI draws with, at the versions this repository installs (launcherPins):
+  // nothing else.
   const pinned = Object.entries(launcher).map(([name, at]) => ` and on ${name} at ${at}`).join('');
   if (directory === 'agentrun') assert.deepEqual(manifest.dependencies, { '@parcha/agentrun-serve': workspaceVersion, ...launcher }, `@parcha/agentrun must depend on @parcha/agentrun-serve at the release version ${workspaceVersion}${pinned}, and on nothing else`);
 }

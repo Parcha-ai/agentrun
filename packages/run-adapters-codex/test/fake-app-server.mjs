@@ -789,6 +789,7 @@ rl.on('line', (line) => {
   if (line.trim()) void handle(JSON.parse(line));
 });
 rl.on('close', () => {
+  if (methodLog) appendFileSync(methodLog, 'stdin closed\n');
   // The client went away mid-turn: Codex aborts the turn and says so, and its running command goes with it.
   if (active && thread) write('event_msg', { type: 'turn_aborted', turn_id: active.id, reason: 'interrupted' });
   if (active?.proc?.pid && process.env.FAKE_CODEX_LINGER !== '1') {

@@ -119,6 +119,10 @@ export interface ConformanceSubject {
    *  adapter's `ownCodemode` for the subject's model (Codex's runs on a code-mode model only). False: the host's codemode
    *  is offered, and its cases run. Absent: the facts say alone. */
   readonly ownCodemode?: boolean;
+  /** True for a harness whose run keeps a CLI's record (the loop writes a steer's entry, and takes its row, once the model
+   *  took it): a runner can be lost between the steer's placement and that take, so steer-placed-crash runs for it whatever
+   *  its rerunsStarted says. */
+  readonly cliRecord?: true;
   /** False for a loop that gives its sessions no tools_search, tools_call or codemode (they are the adapter loop's,
    *  runner/meta-tools.ts): their cases are skipped, saying so. */
   readonly metaTools?: false;
