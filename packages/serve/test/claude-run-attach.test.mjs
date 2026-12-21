@@ -3,6 +3,7 @@
 // experiment flag; the run's front takes the session's token alone and screens each client's frames with Claude's screen
 // (runner/claude-run-screen.ts); a client's turns are the run's own messages, through the run's door, as its person; and a
 // run's `pane` still takes Codex's alone.
+import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -526,4 +527,81 @@ test("a claude-agent run with a computer and bash granted gives its clients no !
   assert.ok(existsSync(join(folder, "model-ran")), "the model's bash ran in the computer");
   const rows = (await api("GET", `/runs/${id}/timeline`)).body.rows ?? [];
   assert.deepEqual(rows.filter((row) => row.source === "user_shell"), [], "a person's command on the run's timeline");
+});
+
+// A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
+const IDLE = 4_000;
+
+/** A claude-agent run with bash and background commands, held for a TUI: each of its claims handed a box of its own over
+ *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
+async function idleClaude(t) {
+  const asked = (request) => JSON.stringify(request.messages.findLast((message) => message.role === "user")?.content ?? "");
+  const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"] };
+  const fake = await fakeAnthropic({ reply: (request) => {
+    const command = Object.keys(commands).find((word) => asked(request).includes(word));
+    return Object.keys(request.results).length || !command ? { text: "Claude answered." } : { tool: { name: `mcp__hands__${commands[command][0]}`, input: { command: commands[command][1] } } };
+  } });
+  t.after(() => fake.close());
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, attachGraceMs: 2_000, attachIdleMs: IDLE }) }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+  const data = join(await scratch(t), "agents");
+  const boxes = [];
+  const server = await serve(t, { faux: undefined, data, computerForClaim: async (launch) => (boxes.push(launch.epoch), streamingSandbox(runFolder(data, launch.agentId, launch.runId))) });
+  await server.store.agents.create({ id: "claude", name: "claude" }, { id: "rev-idle", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash", "bash_background"] } });
+  const id = `run-idle-${randomBytes(4).toString("hex")}`;
+  await server.store.runs.create({ id, agentId: "claude", revisionId: "rev-idle" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
+  await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+  const row = () => server.store.runs.get(id);
+  const paused = () => until(async () => {
+    const now = await row();
+    return now.state === "parked" && /^Paused after/.test(now.summary ?? "") && (await server.api("GET", `/runs/${id}`)).body.claim === null;
+  }, "the run paused and released", 90_000);
+  const send = (client, text) => client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text }] } }, ack: randomUUID() });
+  const askedWith = (words) => fake.messages().filter((request) => !Object.keys(request.results).length && asked(request).includes(words)).length;
+  return { ...server, id, fake, boxes, row, paused, send, askedWith, folder: runFolder(data, "claude", id) };
+}
+
+test("an idle claude-agent run pauses with its TUI open; a message wakes it once, the same conversation and its changed and untracked files there in a new box", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const run = await idleClaude(t);
+  const { api, url, token, id } = run;
+  const tui = await attachClaude(t, url, token, id);
+  const closed = once(tui.ws, "close");
+  run.send(tui, "write them");
+  await until(() => results(tui) >= 1, "the turn that writes", 60_000);
+  const [code, reason] = await closed;
+  assert.deepEqual([code, String(reason)], [1000, "the run is paused"]);
+  await run.paused();
+  assert.equal((await api("GET", `/runs/${id}`)).body.state, "idle");
+  const boxes = run.boxes.length;
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "read them" })).status, 202);
+  await until(() => existsSync(join(run.folder, "read-back.txt")), "the woken turn's command", 120_000);
+  assert.ok(run.boxes.length > boxes, "a new box");
+  await run.paused();
+  assert.equal(await readFile(join(run.folder, "read-back.txt"), "utf8"), "one\ntwo\nnew\n");
+  assert.ok(JSON.stringify(run.fake.messages().at(-1).body.messages).includes("write them"), "the same conversation");
+  assert.equal(run.askedWith("read them"), 1, "the message ran once");
+});
+
+test("a message sent as a claude-agent run parks is run once", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const run = await idleClaude(t);
+  const { api, url, token, id } = run;
+  const tui = await attachClaude(t, url, token, id);
+  const closed = once(tui.ws, "close");
+  run.send(tui, "hello");
+  await until(() => results(tui) >= 1, "its turn", 120_000);
+  await closed;
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "as it parks" })).status, 202);
+  await until(() => run.askedWith("as it parks") === 1, "the message on the model", 120_000);
+  await run.paused();
+  assert.equal(run.askedWith("as it parks"), 1);
+});
+
+test("a claude-agent run with a background command running does not pause until it ends", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const run = await idleClaude(t);
+  const tui = await attachClaude(t, run.url, run.token, run.id);
+  run.send(tui, "start the watcher");
+  await until(() => results(tui) >= 1, "its turn", 120_000);
+  await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
+  assert.equal((await run.row()).state, "running", "held while the command runs");
+  await until(() => existsSync(join(run.folder, "watcher-done")), "the command ends", 60_000);
+  await run.paused();
 });

@@ -32,6 +32,45 @@ export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
  *  stopped (input_required, waiting on a message, its pending a stop's: a person's, or a first client's wait that lapsed):
  *  its session is gone with it. */
 export const endOf = (answer) => (ENDED.has(answer?.status) ? answer.status : answer?.status === "input_required" && answer?.pending?.kind === "stopped" ? "stopped" : undefined);
+/** The server's close of a session whose run paused with nothing to do: a person's Enter or turn, or a message to the
+ *  run, wakes it. */
+export const RUN_PAUSED = { code: 1000, reason: "the run is paused" };
+export const PAUSED_WORDS = "paused after 10 minutes with nothing to do. A message wakes it.";
+/** Whether run `answer` (GET /runs/{id}), paused before, is paused no more: a message woke it, or it ended. */
+export const wokenOf = (answer) => answer?.status !== undefined && !(answer.status === "input_required" && answer.state === "idle" && !answer.claim);
+/** How often a paused run is read while its terminal waits for a person. */
+export const PAUSED_POLL_MS = 10_000;
+
+/** Waits, with no TUI on the terminal, on a paused run: `{ wake: true }` at Enter or once a read (`read()`, its answer)
+ *  finds it woken, `{ over }` with its end's status, `{ left }` at a signal. */
+export function pausedWait({ read, stdin = process.stdin, pollMs = PAUSED_POLL_MS }) {
+  return new Promise((resolve) => {
+    let done = false;
+    let timer;
+    const finish = (how) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      stdin.off("data", typed);
+      stdin.pause();
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.off(signal, gone);
+      resolve(how);
+    };
+    const typed = (chunk) => String(chunk).includes("\n") && finish({ wake: true });
+    const gone = (signal) => finish({ left: typeof signal === "string" ? signal : true });
+    stdin.on("data", typed);
+    stdin.resume();
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(signal, gone);
+    const look = async () => {
+      const answer = await read();
+      const over = endOf(answer);
+      if (over) return finish({ over });
+      if (wokenOf(answer)) return finish({ wake: true });
+      if (!done) timer = setTimeout(look, pollMs);
+    };
+    timer = setTimeout(look, pollMs);
+  });
+}
 /** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
 const CAP_READ_MS = 3_000;
 
@@ -674,7 +713,7 @@ export function attachRefusal(status, message) {
  *  for none (unreachable, or `signal` aborted). A refusal (`refusal(status)`: 401 and 403) is read on for its words
  *  (`message`, refusalMessage): its body, until it ends, REFUSAL_MAX or REFUSAL_READ_MS. `keep`: a 101's socket is kept
  *  open and handed back once its head is whole, `{ status, socket, rest }`, `rest` the bytes that came after the head. */
-export function probe(base, path, token, signal, { refusal = (status) => status === 401 || status === 403, keep = false } = {}) {
+export function probe(base, path, token, signal, { refusal = (status) => status === 401 || status === 403, keep = false, wake = false } = {}) {
   return new Promise((resolve) => {
     const { socket, ready } = dial(base);
     let settled = false;
@@ -706,7 +745,7 @@ export function probe(base, path, token, signal, { refusal = (status) => status 
     const closed = () => (refused ? words() : done(0));
     socket.once("close", closed);
     socket.once(ready, () => {
-      socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+      socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", ...(wake ? ["AgentRun-Wake: 1"] : []), "", ""].join("\r\n"));
     });
     let head = "";
     /** A refusal's status once its head is in (401, 403); 0 before. */
@@ -749,10 +788,12 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
   const base = new URL(target.base);
   const until = Date.now() + READY_MS;
   let said = "";
+  let waits = "";
   let readAt = 0;
   for (;;) {
     if (signal?.aborted) return;
-    const { status, message } = await probe(base, path, target.token, signal, { refusal });
+    // The command is a person's own action: a run paused with nothing to do wakes for it.
+    const { status, message } = await probe(base, path, target.token, signal, { refusal, wake: true });
     if (signal?.aborted) return;
     if (status === 101) return;
     // Refused (`refusal`: 401 and 403 unless the command says more), the person is told so in the server's words, never
@@ -786,6 +827,7 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
     // 503: a server still starting (its store opening), waited for like a session not yet up.
     if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${read.refused.code}: ${read.refused.message}`);
     const run = read.answer ?? {};
+    if (typeof run.waiting?.message === "string" && run.waiting.message !== waits) say((waits = printable(run.waiting.message)));
     const over = endOf(run);
     if (over) {
       if (ended) return ended(over);

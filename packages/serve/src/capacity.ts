@@ -4,7 +4,7 @@
 // slots and how many are free, and the hand-backs within a window. Counts, runner names and versions only: no run id,
 // agent, prompt, address or customer's word. Behind the server's token, as every route but capabilities and health.
 import { ApiError } from "./errors.js";
-import { RUNNER_STALE_MS, type Runners } from "./store/store.js";
+import { RUNNER_STALE_MS, type Runners, type Store } from "./store/store.js";
 
 /** The hand-back window when none is asked, in minutes. */
 export const CAPACITY_WINDOW_MINUTES = 15;
@@ -85,4 +85,21 @@ export async function capacityOverStore(runners: Pick<Runners, "live" | "capacit
     free_slots: shown.reduce((sum, runner) => sum + (runner.free_slots ?? 0), 0),
     hand_backs: { window_minutes: windowMinutes, count: counts.handBacks },
   };
+}
+
+/** Past this long with no runner taking it, a run says it waits whatever the slots read: a runner also claims by its
+ *  host's memory. */
+const WAITING_SAID_MS = 15_000;
+/** The most waiting runs read to say how many are ahead. */
+const AHEAD_SCAN = 200;
+
+/** Why a run waits to be claimed (GET /runs/{id}'s `waiting`): undefined for one no runner would take now, and for one a
+ *  free slot is about to take. `ahead`: the waiting runs that started before it, a count alone. */
+export async function waitingForRunner(store: Pick<Store, "runs" | "runners">, runId: string, idleMs: number): Promise<{ readonly for: "runner"; readonly ahead: number; readonly message: string } | undefined> {
+  const ahead = (await store.runs.claimable({ limit: AHEAD_SCAN })).indexOf(runId);
+  if (ahead < 0) return undefined;
+  const { runners, free_slots } = await capacityOverStore(store.runners, 1);
+  if (ahead < free_slots && idleMs < WAITING_SAID_MS) return undefined;
+  const message = runners.length === 0 ? "Waiting for a runner: none is running." : `Waiting for a free runner.${ahead > 0 ? ` Runs ahead of it: ${ahead}.` : ""}`;
+  return { for: "runner", ahead, message };
 }

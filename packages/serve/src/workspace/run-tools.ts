@@ -664,6 +664,8 @@ export type RunTools = {
    *  as at the end: only where `sweep`, asked once the processes are ended, answers true (a claim lost during their end
    *  may share the run's folder with a later claim). Not given, an answer other than true or a throw: nothing is swept. */
   settleProject(options?: { readonly sweep?: () => boolean | Promise<boolean> }): Promise<readonly string[]>;
+  /** Whether a background command the run started still runs. */
+  background(): Promise<boolean>;
 };
 
 /** Whether a sweep's `sweep` (RunTools.end, settleProject) answers true, asked now, once the run's background processes
@@ -704,6 +706,10 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
     hostTools(names, options) {
       const search = grep && names.includes("read") && !names.includes("grep");
       return bindTools(run, registry, search ? [...names, "grep"] : names, options);
+    },
+    async background() {
+      // Nothing made, nothing listed. A list the computer doesn't answer counts as running: the run stays held.
+      return run.hands.processes?.list().then((list) => list.some((process) => process.running && process.argv[3] === "agentrun-background"), () => true) ?? false;
     },
     async settleProject(settleOptions) {
       const before = await run.hands.processes?.list() ?? [];

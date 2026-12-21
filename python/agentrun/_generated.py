@@ -1409,6 +1409,7 @@ __all__ = [
     "RunToolQuotasItem",
     "RunToolSettingsValue",
     "RunTrigger",
+    "RunWaiting",
     "RunWorkflow",
     "RunWorkflowCallsItem",
     "RunsResource",
@@ -7869,6 +7870,7 @@ class Run(_RunRequired, total=False):
     egress: Literal["open"]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
+    waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     refused_messages: list[RunRefusedMessagesItem]
     approvals: Literal["ask", "never"]
@@ -8084,6 +8086,9 @@ class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
 
 class RunToolSettingsValue(TypedDict):
     permission: Literal["deny"]
+
+
+RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
 
 
 class RunPaidCallsRefusedItem(TypedDict):

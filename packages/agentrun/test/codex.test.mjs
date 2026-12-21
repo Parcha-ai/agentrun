@@ -56,7 +56,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0 } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pausedAfterMs } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -116,7 +116,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     res.writeHead(404).end();
   });
   server.on("upgrade", (req, socket) => {
-    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin });
+    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin, wake: req.headers["agentrun-wake"] });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     if (req.url !== "/v2/runs/run-7/attach/codex") return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
     // `refusedFrames`: a refusal written as an edge re-frames one (each string written apart, 30 ms between), the
@@ -190,6 +190,14 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
       const reason = Buffer.from("the run ended");
       setTimeout(() => (seen.endFrames = (seen.endFrames ?? 0) + 1, socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x03, 0xe8]), reason]))), runEndedAfterMs);
       return void socket.on("data", () => {});
+    }
+    // `pausedAfterMs`: the first TUI's session (the connection after the probe's) closed as a run pausing idle closes it
+    // (1000 "the run is paused"), its read saying so.
+    if (pausedAfterMs !== undefined && seen.sessions.length === 2) {
+      const reason = Buffer.from("the run is paused");
+      status = "input_required";
+      setTimeout(() => socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x03, 0xe8]), reason])), pausedAfterMs);
+      return;
     }
     // `thread`: a session that answers the TUI's first request (id 0) with that thread, as Codex's app server does.
     if (thread === undefined) return socket.pipe(socket);
@@ -1944,4 +1952,40 @@ test("startingSignals: handed on, its handlers stay, taking no signal, till off(
   assert.equal(undone, 0);
   starting.off();
   assert.deepEqual(count(), before);
+});
+
+/** A codex that writes down each launch's arguments and dials `--remote`; the first stays as a TUI a person is using,
+ *  the next leaves. */
+const PAUSED_CODEX = `#!/usr/bin/env node
+import { connect } from "node:net";
+import { existsSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("codex-cli 0.172.0");
+  process.exit(0);
+}
+const launches = process.env.SAW + ".launches";
+const first = !existsSync(launches);
+writeFileSync(launches, JSON.stringify(args) + "\\n", { flag: "a" });
+if (!first) process.exit(0);
+const sock = args[args.indexOf("--remote") + 1].slice("unix://".length);
+const c = connect(sock, () => c.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n"));
+c.on("data", () => {});
+setTimeout(() => process.exit(0), 30_000);
+`;
+
+test("a run that pauses with nothing to do closes the TUI, says so, and Enter starts it again in the same terminal, asking the run to wake", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-paused");
+  const { seen, base } = await standIn(t, { pausedAfterMs: 1_500 });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, PAUSED_CODEX);
+  chmodSync(codex, 0o755);
+  const saw = join(dir, "saw.json");
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--", "Fix the page"], { cwd: dir, input: "\n" });
+  assert.equal(out.code, 0, out.err);
+  assert.match(out.err, /is paused after 10 minutes with nothing to do\. A message wakes it\./);
+  const launches = readFileSync(`${saw}.launches`, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(launches.length, 2);
+  assert.deepEqual(launches[1].slice(-2), ["resume", "--last"], "the conversation again, the first prompt never resent");
+  assert.ok(seen.upgrades.filter((upgrade) => upgrade.wake === "1").length >= 2, "the start and the Enter each asked to wake it");
 });

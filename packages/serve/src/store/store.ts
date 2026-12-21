@@ -1618,7 +1618,7 @@ export interface Runs {
    *  runner's alone: with `runner`, the claimer, such a run is left out; without it every run is counted. So is a run
    *  handed back for its runner's drain, to a claimer of that claim's build, while a runner of another build is there
    *  (DRAIN_HAND_BACK_HELD_MS). */
-  claimable(options?: { limit?: number; runner?: string }): Promise<string[]>;
+  claimable(options?: { limit?: number; runner?: string; parkedStops?: boolean }): Promise<string[]>;
   /** The epoch a runner's claim holds run `runId` at now, judged by the store's own clock (the one claims are stamped
    *  and fenced by), never a reader's; undefined when no claim holds it (none, released, or run out) or there is no
    *  such run. */

@@ -30,6 +30,7 @@ import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { CLAUDE_CLI, runAttachCliOf } from "../attach-clis.js";
+import { IDLE_PAUSE_MS, IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, type RunFront, type RunShell } from "./codex-run-front.js";
 import { openRunFront } from "./run-front-open.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
@@ -955,7 +956,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // closed takes its front and hand-over with it.
   let front: RunFront | undefined;
   const attachCli = runAttachCliOf(name);
-  const attached = attachCli ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used() } : undefined;
+  // A pull request's checkout is removed at every claim's release and fetched anew, so a pause would lose what was edited
+  // in it: such a run stays held (idle-pause.ts).
+  const pauses = body.checkout !== "pull_request";
+  const woken = runRow.summary === IDLE_PAUSED_WORDS;
+  let pausedIdle = false;
+  const attached = attachCli
+    ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), idle: () => front?.idle() ?? false, busy: () => tools.background(), pausing: () => void (pausedIdle = true), woken }
+    : undefined;
   const openFront = async (session: AttachableSession, interrupt: () => Promise<void>): Promise<() => Promise<void>> => {
     const bounds = codexStandIn(env);
     const redact = (text: string) => run.redact(cut(text));
@@ -969,6 +977,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       // run wrote it, and a read of it cuts the server's secrets alone, so a token the run prints is cut as the record
       // is written.
       hold: (values) => { hold(values); run.redact.carry(claim.runId, values); },
+      pausedIdle: () => pausedIdle,
       endedByPerson: () => (run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined)?.kind === "command" : false),
       options: {
         // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as
@@ -992,7 +1001,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
           : {}),
         ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
         ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
-        ...(bounds?.attachIdleMs ? { idleMs: bounds.attachIdleMs } : {}),
+        ...(pauses ? { idleMs: bounds?.attachIdleMs ?? IDLE_PAUSE_MS } : {}),
+        ...(woken ? { woken: true, firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS } : {}),
       },
       log,
     });

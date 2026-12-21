@@ -95,6 +95,9 @@ export interface RunFront {
   held(now?: number): boolean;
   /** A turn: a named idle bound counts from now. */
   used(now?: number): void;
+  /** Whether the hold is over for the idle bound alone: the run's clients would hold it still, and nothing of theirs has
+   *  run for that long (idle-pause.ts). */
+  idle(now?: number): boolean;
   close(end?: SessionEnd): Promise<void>;
 }
 
@@ -112,8 +115,11 @@ export interface RunFrontOptions {
   /** A run started with no input: held this long for its first client. */
   readonly firstMs?: number;
   readonly graceMs?: number;
-  /** None by default: a caller (a test) that names one ends the hold that long after a turn, clients attached or not. */
+  /** The hold ends that long after a turn, clients attached or not, and reads `idle`. None: no bound. */
   readonly idleMs?: number;
+  /** A claim that woke a run paused idle: its clients are not attached yet, so it holds `firstMs` from its last turn for
+   *  the first of them, and is idle, never over, when none comes. */
+  readonly woken?: boolean;
   /** A client's liveness (a test's): pinged every `heartbeatMs`, dropped after `silentMs` with nothing heard, or with
    *  more than `sendMax` bytes sent it still unsent. */
   readonly liveness?: { readonly heartbeatMs: number; readonly silentMs: number; readonly sendMax?: number };
@@ -247,7 +253,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
 
   function join(ws: WebSocket, caller: AttachCaller | undefined): void {
     clients.add(ws);
-    heard.set(ws, Date.now());
+    // A client attaching is a use of the run: the idle bound counts from it.
+    heard.set(ws, (usedAt = Date.now()));
     const alive = () => void heard.set(ws, Date.now());
     // A client has joined once it says something: a connection that opens and closes unheard (a CLI's readiness probe)
     // leaves a run started with no input its first client's wait (firstMs), not the grace past a client.
@@ -500,11 +507,16 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     throw error;
   }
   http.on("upgrade", onUpgrade);
+  const present = (now: number) => clients.size > 0 || now - leftAt < graceMs;
+  /** No client has joined yet, and the wait for the first goes on. */
+  const waited = (now: number) => !joined && now - (opts.woken ? Math.max(openedAt, usedAt) : openedAt) < (opts.firstMs ?? 0);
   return {
     port: (http.address() as AddressInfo).port,
     token,
-    held: (now = Date.now()) => now - usedAt < idleMs && (clients.size > 0 || now - leftAt < graceMs || (!joined && now - openedAt < (opts.firstMs ?? 0))),
+    // A person's command still running holds the run whatever the time.
+    held: (now = Date.now()) => shells.size > 0 || (now - usedAt < idleMs && (present(now) || waited(now))),
     used: (now = Date.now()) => void (usedAt = now),
+    idle: (now = Date.now()) => idleMs !== Infinity && shells.size === 0 && (opts.woken === true && !joined ? !waited(now) || now - usedAt >= idleMs : now - usedAt >= idleMs && present(now)),
     close: async (end = SESSION_GONE) => {
       clearInterval(beat);
       for (const stop of shells.values()) stop.abort();

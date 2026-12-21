@@ -522,3 +522,28 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.deepEqual(readdirSync(home, { recursive: true }), [], "the TUI wrote to its HOME");
   assert.deepEqual(readdirSync(tmp), [], "nothing left in its temp folder: the TUI's files were in its launch folder, removed once it had exited");
 });
+
+test("a run paused with nothing to do: the TUI stays, nothing dials by itself, and a turn typed or a message's wake dials again, the typed one asking to wake", async (t) => {
+  const hub = standIn();
+  const asked = [];
+  const attach = hub.attach;
+  hub.attach = async (options) => (asked.push(options.wake), attach());
+  const { shim, post, events } = await shimOf(t, hub);
+  const pause = () => hub.sockets.at(-1).close(1000, "the run is paused");
+  pause();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(asked, [false], "no dial while paused");
+  assert.equal(shim.paused, true);
+  assert.match(JSON.stringify(await events()), /paused after 10 minutes/);
+  // A message woke it (the watch's read).
+  shim.woken();
+  await until(() => !shim.paused);
+  assert.deepEqual(asked, [false, false]);
+  pause();
+  await until(() => shim.paused);
+  const answered = post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } });
+  await until(() => hub.got.length > 0);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await answered).status, 200);
+  assert.deepEqual(asked, [false, false, true]);
+});

@@ -769,14 +769,14 @@ test("in a run's own process, a front opened again on the handed listening socke
 const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
 
 /** The run's model: it answers `said`, or what `said()` gives at each request. */
-async function gateway(t, said = "Codex answered.") {
+async function gateway(t, said = "Codex answered.", inputTokens = () => 1000) {
   const seen = [];
   const server = createServer(async (req, res) => {
     if (stranger(req, res, { own: (path) => path.startsWith("/v1/") })) return;
     let body = "";
     for await (const chunk of req) body += chunk;
     seen.push({ path: req.url, body: JSON.parse(body || "{}") });
-    const events = [{ type: "response.output_text.delta", delta: typeof said === "function" ? said() : said }, { type: "response.completed", response: { usage: { input_tokens: 1000, output_tokens: 100 } } }];
+    const events = [{ type: "response.output_text.delta", delta: typeof said === "function" ? said() : said }, { type: "response.completed", response: { usage: { input_tokens: inputTokens(), output_tokens: 100 } } }];
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`);
   });
@@ -786,8 +786,8 @@ async function gateway(t, said = "Codex answered.") {
 }
 
 /** A server whose runner runs `coder` on the stand-in for Codex's app-server, with `standInEnv` in its environment. */
-async function codexServe(t, more = {}, bounds = {}, said = undefined, standInEnv = {}) {
-  const gw = await gateway(t, said);
+async function codexServe(t, more = {}, bounds = {}, said = undefined, standInEnv = {}, inputTokens = undefined) {
+  const gw = await gateway(t, said, inputTokens);
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
   await copyStandIn(standIn);
@@ -1265,4 +1265,170 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
   assert.equal(steerFrames.length, 1, "sent Codex once");
   assert.equal(steerFrames[0].params.clientUserMessageId, "tui-steer-1", "under the TUI's own message id");
   await again.close();
+});
+
+// A held run with nothing to do pauses (idle-pause.ts): its claim is released, so it holds no slot, and a message wakes
+// it. IDLE: the bound these rows shorten it to.
+const IDLE = 3_000;
+
+/** A TUI attached to a new run of `coder` that has had its first turn: the run, and how its socket closed. */
+async function talked(t, server, words = "first words", id) {
+  id ??= (await server.api("POST", "/agents/coder/runs", { input: { content: "" } })).body.run_id;
+  await until(async () => (await server.store.agentAttaches.of(id)).length > 0, "the session's front handed over", 60_000);
+  const tui = await dial(t, server, id);
+  assert.ok(tui, "the TUI attached");
+  await tui.turn(words);
+  return { id, tui };
+}
+
+/** A TUI's socket on run `id` (`headers` beside the bearer), or undefined where the route refuses it. */
+async function dial(t, { url, token }, id, headers = {}) {
+  const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${id}/attach/codex`, { headers: { authorization: `Bearer ${token}`, ...headers }, handshakeTimeout: 60_000 });
+  t.after(() => ws.terminate());
+  const closed = new Promise((resolve) => ws.once("close", (code, reason) => resolve([code, String(reason)])));
+  const got = [];
+  const waiting = new Map();
+  ws.on("message", (data) => {
+    const message = JSON.parse(String(data));
+    got.push(message);
+    if (message.id !== undefined && message.method === undefined) waiting.get(message.id)?.(message);
+  });
+  if (!(await new Promise((resolve) => (ws.once("open", () => resolve(true)), ws.once("error", () => resolve(false)), ws.once("unexpected-response", () => resolve(false)))))) return undefined;
+  let next = 0;
+  const ask = (method, params = {}) => new Promise((resolve) => {
+    const n = ++next;
+    waiting.set(n, resolve);
+    ws.send(JSON.stringify({ id: n, method, params }));
+  });
+  await ask("initialize", { clientInfo: { name: "codex-tui" } });
+  const resumed = await ask("thread/resume", { threadId: "any" });
+  return {
+    got, ask, closed, resumed,
+    close: async () => (ws.close(), await closed),
+    turn: async (text) => {
+      const before = got.filter((m) => m.method === "turn/completed").length;
+      await ask("turn/start", { threadId: "any", clientUserMessageId: `tui-${text}`, input: [{ type: "text", text }] });
+      await until(() => got.filter((m) => m.method === "turn/completed").length > before, `the turn for ${text}`, 60_000);
+    },
+  };
+}
+
+const read = async (api, id) => (await api("GET", `/runs/${id}`)).body;
+const isPaused = async ({ api, store }, id) => {
+  const row = await store.runs.get(id);
+  return row.state === "parked" && /^Paused after/.test(row.summary ?? "") && (await read(api, id)).claim === null;
+};
+const pausedSoon = (server, id) => until(() => isPaused(server, id), "the run paused and released", 60_000);
+/** The model requests whose newest user message holds `words`: how often the run was given them. */
+const askedWith = (gw, words) => gw.seen.filter(({ body }) => JSON.stringify(body.input?.findLast((item) => item.role === "user") ?? "").includes(words)).length;
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: an idle run with its TUI open pauses, a queued run that said why takes its slot, and a message wakes it once with the same thread`, { timeout: 300_000 }, async (t) => {
+    const server = await codexServe(t, { ...more, maxRuns: 1 }, { attachIdleMs: IDLE });
+    const { api, gw, store } = server;
+    const { id, tui } = await talked(t, server);
+    const second = (await api("POST", "/agents/coder/runs", { input: { content: "second task" } })).body.run_id;
+    const queued = await read(api, second);
+    assert.equal(queued.waiting?.for, "runner", JSON.stringify(queued));
+    assert.match(queued.waiting.message, /^Waiting for a free runner\./);
+    assert.deepEqual(await tui.closed, [1000, "the run is paused"]);
+    await follow(api, second, ["completed"], { deadlineMs: 90_000 });
+    assert.equal((await read(api, second)).waiting, undefined);
+    await pausedSoon(server, id);
+    const paused = await read(api, id);
+    assert.deepEqual([paused.status, paused.state, paused.ended_at], ["input_required", "idle", null]);
+    // Nothing wakes it by itself: not a status read, not an attach that does not ask.
+    const { epoch } = await store.runs.get(id);
+    assert.equal(await dial(t, server, id), undefined, "an attach that does not ask is refused");
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await read(api, id);
+    assert.deepEqual([(await store.runs.get(id)).state, (await store.runs.get(id)).epoch], ["parked", epoch]);
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "wake words" })).status, 202);
+    await until(() => askedWith(gw, "wake words") === 1, "the message's turn on the model", 60_000);
+    const again = await (async () => {
+      for (;;) {
+        const one = await dial(t, server, id);
+        if (one) return one;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    })();
+    await again.turn("after the wake");
+    // The thread as a TUI that attaches now reads it: the one conversation.
+    const thread = JSON.stringify((await dial(t, server, id)).resumed.result);
+    for (const words of ["first words", "wake words", "after the wake"]) assert.ok(thread.includes(words), `${words} in the thread`);
+    assert.equal(askedWith(gw, "wake words"), 1, "the message ran once");
+    await again.closed;
+    await pausedSoon(server, id);
+  });
+}
+
+test("a message sent as the run parks is run once, and an attach that asks as it parks gets a live session", { timeout: 300_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  const { api, gw } = server;
+  let { id, tui } = await talked(t, server);
+  // Just before the bound, at it, and as the client hears of the pause: before, during and after the park.
+  for (const [n, delay] of [IDLE - 150, IDLE, undefined].entries()) {
+    if (delay === undefined) await tui.closed;
+    else await new Promise((resolve) => setTimeout(resolve, delay));
+    const words = `raced message ${n}`;
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: words })).status, 202);
+    await until(() => askedWith(gw, words) === 1, `${words} on the model`, 60_000);
+    await until(async () => (await read(api, id)).state === "idle", "its turn over", 60_000);
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.equal(askedWith(gw, words), 1, `${words} ran once`);
+    ({ tui } = await talked(t, server, `between ${n}`, id));
+  }
+  assert.deepEqual(await tui.closed, [1000, "the run is paused"]);
+  const asked = await dial(t, server, id, { "agentrun-wake": "1" });
+  assert.ok(asked, "the asking attach got a session");
+  await asked.turn("typed after the wake");
+});
+
+test("a stop of a paused run ends it at once, with every slot taken", { timeout: 300_000 }, async (t) => {
+  const server = await codexServe(t, { maxRuns: 1 }, { attachIdleMs: 8_000 });
+  const { api, store } = server;
+  const { id } = await talked(t, server);
+  await pausedSoon(server, id);
+  const other = await talked(t, server, "other words");
+  assert.ok([200, 202].includes((await api("POST", `/runs/${id}/stop`, {})).status));
+  await until(async () => ["stopped", "ended"].includes((await store.runs.get(id)).state), "the paused run ended", 5_000);
+  assert.equal((await store.runs.get(other.id)).state, "running", "the other run still holds the only slot");
+});
+
+test("a run that checks out its pull request does not pause", { timeout: 180_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  assert.equal((await server.api("POST", "/agents", agent("puller", { harness: "codex", checkout: "pull_request" }))).status, 201);
+  const { id } = await talked(t, server, "first words", (await server.api("POST", "/agents/puller/runs", { input: { content: "" } })).body.run_id);
+  await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
+  assert.equal((await server.store.runs.get(id)).state, "running");
+});
+
+// After a pause the next request is priced with no warm cache, and may not fit under the cap. The woken run parks for a
+// raise, as at any refused model request: the message is kept and nothing of it is sent. A host that never raises ends
+// the run from there.
+test("a message that wakes a run with no room left for its model step parks it for a raise with the message kept, and a raise goes on", { timeout: 180_000 }, async (t) => {
+  let tokens = 1_199_500; // the first turn takes all but $0.0003 of the $1.20, at $1 a million
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE }, undefined, {}, () => tokens);
+  const { api, gw, store } = server;
+  const made = await api("POST", "/agents/coder/runs", { input: { content: "" }, max_cost_usd: 1.2, raises: "never" });
+  assert.equal(made.status, 202, JSON.stringify(made.body));
+  const { id } = await talked(t, server, "first words", made.body.run_id);
+  tokens = 1000;
+  await pausedSoon(server, id);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words" })).status, 202);
+  await until(async () => (await read(api, id)).pending?.kind === "budget", "parked for a raise", 40_000).catch(async (error) => {
+    const now = await read(api, id);
+    assert.fail(`${error.message}: ${JSON.stringify({ row: await store.runs.get(id), status: now.status, state: now.state, pending: now.pending, error: now.error, cost: now.cost?.usd, asked: askedWith(gw, "no room words"), rows: (await api("GET", `/runs/${id}/timeline`)).body.rows.slice(-5).map((row) => [row.kind, row.summary ?? row.text]) })}`);
+  });
+  const parked = await read(api, id);
+  assert.deepEqual([parked.status, parked.ended_at, askedWith(gw, "no room words")], ["input_required", null, 0], JSON.stringify(parked));
+  assert.equal((await store.runs.get(id)).state, "parked");
+  assert.match(JSON.stringify((await api("GET", `/runs/${id}/timeline`)).body.rows), /no room words/);
+  assert.equal((await api("PATCH", `/runs/${id}`, { max_cost_usd: 5 })).status, 200);
+  // Raised, the run goes on with the conversation the message is in.
+  await until(() => gw.seen.length === 2, "the turn once raised", 60_000);
+  assert.match(JSON.stringify(gw.seen.at(-1).body.input), /continue the task/);
+  let tui;
+  await until(async () => (tui = await dial(t, server, id)) !== undefined, "attached again", 40_000);
+  assert.match(JSON.stringify(tui.resumed.result), /no room words/);
 });

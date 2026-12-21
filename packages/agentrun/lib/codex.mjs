@@ -26,7 +26,7 @@ import { join } from "node:path";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { PinError, cacheOf } from "./pin.mjs";
-import { AGENT_ID, againCommand, attachPath, call, cancelUnattached, dial, endOf, ID, paneUp, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, call, cancelUnattached, dial, endOf, ID, paneUp, PAUSED_WORDS, pausedWait, REFUSED, RUN_PAUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
  *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard. */
@@ -267,7 +267,7 @@ const REFUSED_CLOSES = new Set([1008, 4401, 4403]);
  *  end (RUN_ENDED), and `onRefused(reason, unattached)` at one refusing the attach (REFUSED_CLOSES), its reason as the
  *  server gave it, `unattached` when the close came before any message of the session's on that connection; and
  *  `onHeard()` at each message of the session's. Bytes that are not WebSocket end the reading, and nothing is said. */
-export function runEndTap(onEnd, onRefused = () => {}, onHeard = () => {}) {
+export function runEndTap(onEnd, onRefused = () => {}, onHeard = () => {}, onPaused = () => {}) {
   let heard = false;
   return textMessages(() => {}, {
     handshake: true,
@@ -275,6 +275,7 @@ export function runEndTap(onEnd, onRefused = () => {}, onHeard = () => {}) {
     lost: () => {},
     onClose: (code, reason) => {
       if (code === RUN_ENDED.code && reason === RUN_ENDED.reason) onEnd();
+      else if (code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) onPaused();
       else if (REFUSED_CLOSES.has(code)) onRefused(reason, !heard);
     },
   });
@@ -378,7 +379,7 @@ export function textMessages(onText, { handshake = false, wanted = () => true, l
 
 /** A unix socket the TUI dials, each connection re-sent to the server's `path` with the token. What the server sends is
  *  read for the run's end (runEndTap: `onEnd`), never changed. */
-function relay(sock, base, path, token, onEnd, onRefused, onHeard) {
+function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused) {
   const server = createServer((local) => {
     let head = Buffer.alloc(0);
     const onData = (chunk) => {
@@ -394,7 +395,7 @@ function relay(sock, base, path, token, onEnd, onRefused, onHeard) {
       remote.once(ready, () => {
         remote.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, ...kept, "", ""].join("\r\n"));
         if (rest.length) remote.write(rest);
-        remote.on("data", runEndTap(onEnd, onRefused, onHeard));
+        remote.on("data", runEndTap(onEnd, onRefused, onHeard, onPaused));
         remote.pipe(local);
         local.pipe(remote);
         local.resume();
@@ -495,11 +496,13 @@ export const CODEX = {
     // Whether this command has heard a message of the session's, on any connection: once it has, the TUI was attached.
     let heardOnce = false;
     let refuse = () => {};
+    // The run paused with nothing to do: the TUI is closed, and started again in this terminal once it is woken.
+    let pause = () => {};
     const server = await relay(sock, base, path, target.token, () => end(), (reason, unattached) => {
       if (refusedWith === undefined) refusedUnattached = unattached && !heardOnce;
       refusedWith ??= reason;
       refuse();
-    }, () => void (heardOnce = true));
+    }, () => void (heardOnce = true), () => pause());
     // The TUI is a client alone: a CODEX_HOME of its own (none of this machine's config or sign-in), and no token of ours.
     const home = join(dir, "home");
     mkdirSync(home, { mode: 0o700 });
@@ -512,38 +515,60 @@ export const CODEX = {
     // of this machine's.
     const work = join(dir, "workspace");
     mkdirSync(work, { mode: 0o700 });
-    const room = leaveRoom(io.stdout, args, sock, env.AGENTRUN_CODEX_HOME !== undefined);
-    // The terminal as Codex found it, put back when a signal ends Codex (it puts back nothing itself).
-    const terminal = keptTerminal(io.stdout);
-    // Stopped while it started (a cancel still out): no Codex, and the stop removes the folder and ends the command.
-    if (starting && !starting.go()) return await starting.stopping;
-    const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(comeBack(args))], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
-    const signals = childSignals(codex);
-    starting?.off();
-    end = (status) => {
-      if (ended) return;
-      ended = { status };
-      endChild(codex);
-    };
-    refuse = () => endChild(codex);
-    // Refused before Codex was started: it is closed at once.
-    if (refusedWith !== undefined) refuse();
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
-    // Each watching read has WATCH_MS, and any still out when Codex exits is dropped: a server gone quiet never holds the
-    // shell.
-    const reads = new AbortController();
-    const watch = setInterval(async () => {
-      const read = await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)]));
-      const over = endOf(read?.answer);
-      if (over) end(over);
-    }, WATCH_MS);
-    const { code, signal } = await new Promise((resolve) => {
-      codex.once("error", (error) => (io.stderr.write(`agentrun codex: ${error.code === "ENOENT" ? "no codex to run (--codex PATH, or CODEX_BIN)" : error.message}\n`), resolve({ code: 1 })));
-      codex.once("exit", (exit, by) => resolve({ code: exit ?? 1, signal: by }));
-    });
-    clearInterval(watch);
-    reads.abort();
-    signals.off();
+    let room, terminal, signals, code, signal, paused;
+    // The person left a paused run's terminal (Ctrl-C, a signal).
+    let left = false;
+    for (let again = false; ; again = true) {
+      // A restart opens the conversation: the first start's arguments may carry a prompt, never sent twice.
+      const asked = again ? comeBack([]) : args;
+      room = leaveRoom(io.stdout, asked, sock, env.AGENTRUN_CODEX_HOME !== undefined);
+      // The terminal as Codex found it, put back when a signal ends Codex (it puts back nothing itself).
+      terminal = keptTerminal(io.stdout);
+      // Stopped while it started (a cancel still out): no Codex, and the stop removes the folder and ends the command.
+      if (!again && starting && !starting.go()) return await starting.stopping;
+      const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(comeBack(asked))], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
+      signals = childSignals(codex);
+      if (!again) starting?.off();
+      paused = false;
+      end = (status) => {
+        if (ended) return;
+        ended = { status };
+        endChild(codex);
+      };
+      refuse = () => endChild(codex);
+      pause = () => {
+        if (paused || ended) return;
+        paused = true;
+        endChild(codex);
+      };
+      // Refused before Codex was started: it is closed at once.
+      if (refusedWith !== undefined) refuse();
+      // Each watching read has WATCH_MS, and any still out when Codex exits is dropped: a server gone quiet never holds
+      // the shell.
+      const reads = new AbortController();
+      const watch = setInterval(async () => {
+        const read = await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)]));
+        const over = endOf(read?.answer);
+        if (over) end(over);
+      }, WATCH_MS);
+      ({ code, signal } = await new Promise((resolve) => {
+        codex.once("error", (error) => (io.stderr.write(`agentrun codex: ${error.code === "ENOENT" ? "no codex to run (--codex PATH, or CODEX_BIN)" : error.message}\n`), resolve({ code: 1 })));
+        codex.once("exit", (exit, by) => resolve({ code: exit ?? 1, signal: by }));
+      }));
+      clearInterval(watch);
+      reads.abort();
+      signals.off();
+      if (!paused || signals.by || ended || refusedWith !== undefined) break;
+      terminal?.restore();
+      io.stderr.write(`agentrun codex: run ${runId} is ${PAUSED_WORDS}\n  Press Enter to wake it, or Ctrl-C to leave it paused.\n`);
+      const next = await pausedWait({ read: async () => (await readRun(AbortSignal.timeout(WATCH_MS)))?.answer });
+      if (next.over) ended = { status: next.over };
+      if (next.left) left = true;
+      if (!next.wake) break;
+      await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", patient: true, ended: (status) => void (ended = { status }) });
+      if (ended) break;
+    }
     server.close();
     rmSync(dir, { recursive: true, force: true });
     // Stopped by a signal passed on: nothing more said. A hung-up terminal (SIGHUP) takes nothing at all.
@@ -551,7 +576,11 @@ export const CODEX = {
       if (signal && signals.by !== "SIGHUP") terminal?.restore();
       return signalled(signals.by);
     }
-    if (signal) terminal?.restore();
+    if (signal && !paused) terminal?.restore();
+    if (left) {
+      io.stderr.write(`agentrun codex: run ${runId} stays paused; a message wakes it. To attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`);
+      return 0;
+    }
     if (refusedWith !== undefined) {
       if (refusedUnattached) await ownRun?.();
       if (capLine) io.stderr.write(`${capLine}\n`);

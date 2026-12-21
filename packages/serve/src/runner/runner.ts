@@ -7,6 +7,7 @@
 // - a claim that cannot be renewed before it runs out (less a margin) is lost here: the loop is told to stop, its
 //   signal aborted, and the journal handed to it refuses every later commit (ClaimLost) before it reaches the store;
 // - the store refuses any write under an epoch another claim moved past (Fenced): the backstop for a runner that froze.
+import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { randomUUID } from "node:crypto";
 import { dropLease } from "../onepassword/lease.js";
 import { hostname } from "node:os";
@@ -2180,6 +2181,18 @@ export function startRunner(options: RunnerOptions): Runner {
   /** A hold of a run whose claim this runner still has: not lost, its end not landed. A claim of its run by this runner's
    *  own poll can only be given back. */
   const liveHold = (held: Held | undefined): boolean => held !== undefined && !held.fence.state.lost && !held.fence.state.landed;
+  const pausedIdle = async (runId: string): Promise<boolean> => (await store.runs.get?.(runId))?.summary === IDLE_PAUSED_WORDS;
+  /** The paused runs (idle-pause.ts) a person stopped or cancelled, claimed by a full runner too: each only ends, with no
+   *  loop, so its stop never waits for a slot. */
+  const claimPausedStops = async (): Promise<Claim[]> => {
+    const claims: Claim[] = [];
+    for (const runId of await store.runs.claimable({ parkedStops: true })) {
+      if (runs.has(runId) || !(await pausedIdle(runId))) continue;
+      const claim = await store.claim(runId, name, { leaseMs });
+      if (claim) claims.push(claim);
+    }
+    return claims;
+  };
   const claimMore = async () => {
     if (polling || shutdown.closed) return;
     polling = true;
@@ -2191,8 +2204,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const waiting = new Map<Claim, EndOnly>();
     try {
       const free = loops - runs.size - replaced.size - endings.size;
-      if (free <= 0) return;
-      if (!(await gateOpen(false))) return;
+      if (free > 0 && !(await gateOpen(false))) return;
       // By count alone, one store call claims the batch, each run at its own epoch + 1 (store.runs.claimMany): filling 300
       // loops, or taking a dead runner's runs over, is one transaction, not 300. By memory, each run that fits is claimed
       // on its own (claimByMemory).
@@ -2205,7 +2217,7 @@ export function startRunner(options: RunnerOptions): Runner {
       let claims: Claim[];
       try {
         const except = memory ? [] : [...runs.values()].filter(liveHold).map((held) => held.claim.runId);
-        claims = memory ? await claimByMemory(memory, free, weights) : await store.runs.claimMany(name, free, { leaseMs, ...(except.length > 0 ? { except } : {}) });
+        claims = free <= 0 ? await claimPausedStops() : memory ? await claimByMemory(memory, free, weights) : await store.runs.claimMany(name, free, { leaseMs, ...(except.length > 0 ? { except } : {}) });
       } catch (error) {
         if (error instanceof Unanswered) await giveBackUnknown([]);
         throw error;
@@ -2230,6 +2242,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // - a run whose untaken stop row has tries, which failed to apply that stop before. Either source of tries counts: a
       //   refused stopped end (endRefused, released running) or a failed resume (resumeFailed's store.retry, released
       //   parked);
+      // - a run paused idle (idle-pause.ts) stopped or cancelled: nothing of it is waiting to be finished;
       // - a parked run stopped or cancelled whose computer its park kept pinned to another runner, or whose kept row can't
       //   be read (keptElsewhere): the store gives a stop to any runner at once, never waiting on the pin, and this
       //   runner can't reach that machine.
@@ -2302,7 +2315,7 @@ export function startRunner(options: RunnerOptions): Runner {
             continue;
           }
         }
-        const endsOnly = stop !== undefined && (overdue || claim.from === "queued" || stop.tries > 0 || (claim.from === "running" && (await neverStarted(claim))) || (claim.from === "parked" && (await keptElsewhere(claim))));
+        const endsOnly = stop !== undefined && (overdue || claim.from === "queued" || stop.tries > 0 || (claim.from === "running" && (await neverStarted(claim))) || (claim.from === "parked" && ((await pausedIdle(claim.runId)) || (await keptElsewhere(claim)))));
         // Check intake after the last read, before choosing an end, a give-back or a loop.
         const { closed, killed } = shutdown;
         if (stop && endsOnly && !closed && !killed && !runs.has(claim.runId)) {

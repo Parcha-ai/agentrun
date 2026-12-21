@@ -424,6 +424,8 @@ export interface RunView {
    *  the run's row and claim. "live": a runner holds it; "parked": nothing used it, an attach wakes it; "waiting": for a
    *  runner's claim. */
   pane?: "live" | "parked" | "waiting";
+  /** Parked with nothing to do (idle-pause.ts): a message wakes it. */
+  idlePaused?: boolean;
   /** A live pane whose session works now: a turn its loop told begun (runner/journal-kinds.ts PANE_TURN) and not yet ended. */
   paneBusy?: boolean;
   meta: RunViewMeta;
@@ -597,6 +599,8 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   if (run.pane) return run.pane === "live" ? { status: "working", state: run.paneBusy ? "working" : "idle" } : run.pane === "parked" ? { status: "input_required", state: "idle" } : { status: "queued", state: "working" };
   // A paused workflow finishes what is in flight. A workflow parked at its cap waits for a raise.
   if (run.kind === "workflow") return facts.budgetWaiting() ? { status: "input_required", state: "waiting" } : facts.paused() ? { status: "paused", state: "idle" } : { status: run.working ? "working" : "queued", state: "working" };
+  // Paused with nothing to do (idle-pause.ts): its turns are over and it waits for a message.
+  if (run.idlePaused && run.submitted === 0) return { status: "input_required", state: "idle" };
   const users = usersOf(run.rows);
   if (run.submitted > 0) return { status: users ? "working" : "queued", state: "working" };
   // No rows is a run not shown yet (adopted, before its first snapshot), whatever an old stop says. Rows with no

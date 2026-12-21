@@ -25,6 +25,7 @@ import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
+import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
@@ -358,7 +359,18 @@ export interface AdapterRunSpec {
   readonly neverWaits?: string;
   /** Clients attached to the run's session (a Codex session's front, codex-run-front.ts): while `held`, the run waits
    *  between turns for their next message instead of ending; `used` marks a turn's end, from which a named idle bound counts. */
-  readonly attached?: { held(now?: number): boolean; used(): void };
+  readonly attached?: {
+    held(now?: number): boolean;
+    used(): void;
+    /** The hold is over for the idle bound alone (idle-pause.ts): the run may park. */
+    idle?(): boolean;
+    /** Whether a background command still runs: the run stays held. */
+    busy?(): Promise<boolean>;
+    /** The run is parking idle: its clients are told so as its front closes. */
+    pausing?(): void;
+    /** This claim woke the run from an idle pause. */
+    readonly woken?: boolean;
+  };
   /** The run is a learning child of another run (a check's replay, an audit's shadow): its cap is already its share of
    *  that run's learning bound, so its own end-of-run step (its grader's request) is held to its cap, never given
    *  learning's runaway bound past it again (capAdmitting). Absent: a run of the job. */
@@ -425,6 +437,7 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
   refusal: "a raise of its cap",
   workflow: "a person's approval of a tool call",
   delivery: "a fal job's output",
+  idle: "a message",
 };
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
@@ -1295,18 +1308,46 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       clearTimeout(timer);
     }
   };
+  /** The last hold found nothing to do for the idle bound: the claim parks (parkIdle), its end not written. */
+  let holdIdle = false;
+  /** A woken run's paused words are off its row. */
+  let resumed = false;
   const holdForClients = async (closed: Promise<unknown>): Promise<boolean> => {
     const attached = specNow?.attached;
+    holdIdle = false;
     if (!attached) return false;
     attached.used();
+    if (attached.woken && !resumed && harness && gate && !gate.sealed) {
+      resumed = true;
+      const summary = "Resumed";
+      const patched = gate.expect(writesEntry(HOST_PHASE, (data) => data.summary === summary), { run: { summary: null } });
+      patched.catch(() => undefined);
+      await harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } }), context);
+      await patched;
+    }
     // A stop, or the harness closed under the hold (a session with clients still attached): the hold is over, and no
     // message is sent on it. A close is said in heldClosed, for the caller to end as any close of its session ends.
     heldClosed = false;
     const shut = closed.then(() => void (heldClosed = true), () => void (heldClosed = true));
     holding = true;
     let ended: boolean;
+    const waiting = () => afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed;
     try {
-      ended = await holdWhile(() => attached.held() && afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed, [stopping, shut]);
+      for (;;) {
+        ended = await holdWhile(() => attached.held() && waiting(), [stopping, shut]);
+        if (ended || !waiting() || !attached.idle?.()) break;
+        // Nothing to do, unless a background command still runs or a person holds the computer.
+        const busy = heldNow !== undefined || computerNow !== undefined || specNow?.neverWaits !== undefined || (await attached.busy?.()) === true;
+        // Asked again after the await: a message or a stop that came meanwhile is this claim's.
+        if (!waiting()) break;
+        if (!busy) {
+          holdIdle = true;
+          // From here to the seal no message is placed: its row stays untaken, and wakes the parked run.
+          parkingOnAsk();
+          break;
+        }
+        attached.used();
+      }
     } finally {
       holding = false;
     }
@@ -1403,7 +1444,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // end, so its claim reads as reopened). Left until the end commit, the answer's turn reads running, held and "Waiting
       // for your reply", and the server tells that ask again.
       const placedBy = theRecord ? writesCliMessage(by, requestId) : writesSubmission(sendId);
-      const taken = gate.expect(placedBy, { take: [command.id], ...(reopen === waitTurn || endedOnAsk ? { run: { summary: null } } : {}) });
+      const taken = gate.expect(placedBy, { take: [command.id], ...(reopen === waitTurn || endedOnAsk || specNow?.attached?.woken ? { run: { summary: null } } : {}) });
       taken.catch(() => undefined);
       reopen.sent = (async () => {
         await theSession.send(content, { id: sendId, ...(by ? { origin: by } : {}) });
@@ -3156,6 +3197,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (session!.state === "open_turn") await session!.settleOpenTurn();
             if (session!.state === "idle") reopen = askReopen = {};
           }
+          // Woken from an idle pause: the message that woke it is this claim's turn, sent the same way. With none (a
+          // terminal's wake), the claim goes on holding for its clients.
+          if (!endsRoot && !inFlight && spec.record === "loop" && spec.attached?.woken && session!.state === "idle") reopen = {};
         }
         opened();
         // A channel call a fault's restart cut off from its pass: its record is written through this one.
@@ -3567,6 +3611,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // it kept went): the run parks on its question, as it does with nothing open.
           // No client sent a first message while the run held for one: it ends stopped before its first input, as a stop
           // then leaves it, and a message opens it again with that message as its first.
+          if (end === "lapsed" && holdIdle) {
+            data = { state: "ended" };
+            break;
+          }
           if (end === "lapsed" && firstFromClient) {
             data = { state: "stopped", outcome: "stopped", summary: NO_FIRST_MESSAGE };
             break;
@@ -3842,6 +3890,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           break;
         }
+        // Nothing to do while held for its clients: no end is written, and the run parks until a message. With a fal job's
+        // output still due it parks to collect it instead, as below.
+        if (holdIdle && !falDelivery.outstanding && !loopStop.snapshot.reason && !deps.signal.aborted) return await parkIdle(harness, gate);
         // No turn is sent after this one: a message from here on waits for the run's end (steer).
         turnsOver = true;
         if (parkOn !== undefined) return await parkOnAsk(harness, root, gate, parkOn);
@@ -4259,6 +4310,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   async function parkAtCap(on: Harness, conversation: Conversation, theGate: Gate, data: BudgetData, cause: "cap" | "refusal"): Promise<LoopEnd> {
     await pauseAtCap(on, conversation, theGate, data);
     return parkClaim(on, theGate, cause);
+  }
+
+  /** The run parked idle (idle-pause.ts): parked in its words in one commit, then its claim released as a park's is. */
+  async function parkIdle(on: Harness, theGate: Gate): Promise<LoopEnd> {
+    specNow?.attached?.pausing?.();
+    const summary = IDLE_PAUSED_WORDS;
+    const parked = theGate.expect(writesEntry(HOST_PHASE, (data) => data.summary === summary), { run: { state: "parked", summary } });
+    parked.catch(() => undefined);
+    await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } }), context);
+    await parked;
+    return parkClaim(on, theGate, "idle");
   }
 
   /** The run parked again at the pause it was woken from, which no raise of this claim answered: nothing is written (its

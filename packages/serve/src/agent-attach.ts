@@ -11,6 +11,7 @@
 //
 // What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC, pi's RPC), unread: the server checks who dials and
 // where to, nothing else. The socket ends with the run (watched like a live viewer's) or the session's stop.
+import { idlePaused } from "./idle-pause.js";
 import { type AttachCaller, SESSION_CALLER } from "./run-caller.js";
 import type { IncomingMessage } from "node:http";
 import { connect, type Socket } from "node:net";
@@ -83,10 +84,14 @@ export const WAKE_MS = 120_000;
  *  (store.runs.wake, again at each look while it is parked), its session's hand-over waited for up to `waitMs`, or until
  *  the run ends or `signal` aborts.
  *  Undefined: no session, and none coming. */
-export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | "agents">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal } = {}): Promise<AttachHandover | undefined> {
+export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | "agents">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal; readonly wake?: boolean } = {}): Promise<AttachHandover | undefined> {
   const now = await readAgentAttach(store, sealKey, runId, cli);
-  if (now) return now;
   const run = await store.runs.get(runId);
+  // Paused idle (idle-pause.ts): only an attach that asks to wakes it, and the hand-over left by its last claim is no
+  // session.
+  const paused = run !== undefined && idlePaused(run);
+  if (paused && !opts.wake) return undefined;
+  if (now && !paused) return now;
   if (!run || (run.state !== "parked" && run.state !== "running" && run.state !== "queued")) return undefined;
   // A pane of `cli`, or a Codex-harness run, whose session hands its front over once it opens (a queued run's, too). A
   // harness run parked (on its cap, on a question) has no session to attach to: an attach wakes a pane alone.
@@ -94,16 +99,16 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | 
   const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined;
   // A pane only of a CLI a pane still runs: a retired pane's run (Claude Code's) is never woken.
   if (!harnessRun && (body?.pane !== cli || !ATTACH_CLIS.includes(cli))) return undefined;
-  if (harnessRun && run.state === "parked") return undefined;
+  if (harnessRun && run.state === "parked" && !paused) return undefined;
   if (run.state === "parked") await store.runs.wake(runId);
   for (const until = Date.now() + (opts.waitMs ?? WAKE_MS); Date.now() < until && !opts.signal?.aborted;) {
     await new Promise((resolve) => setTimeout(resolve, 250));
     const handed = await readAgentAttach(store, sealKey, runId, cli);
-    if (handed) return handed;
-    // A run that ended or was stopped while it was waited for (a pane stopping as the attach came) has none coming.
     const later = await store.runs.get(runId);
+    if (handed && !(later && idlePaused(later))) return handed;
+    // A run that ended or was stopped while it was waited for (a pane stopping as the attach came) has none coming.
     if (!later || (later.state !== "parked" && later.state !== "running" && later.state !== "queued")) return undefined;
-    if (later.state === "parked" && harnessRun) return undefined;
+    if (later.state === "parked" && harnessRun && !idlePaused(later)) return undefined;
     // Still parked: woken again. A pane parks under its claim and lets the claim go after, and that release sets the
     // run's wake as the loop's end says (store.runs.wake), so a wake that came between the two is undone.
     if (later.state === "parked") await store.runs.wake(runId);

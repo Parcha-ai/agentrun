@@ -5865,6 +5865,18 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     egress: { type: "string", enum: ["open"], description: "On the run read alone, never a list's: `open` when its start opened its computer's egress (RunCreate `egress`); absent when it did not.", "x-agentrun-serve": "runegress/1" },
     cap_pricing: { enum: ["expected"], description: "On the run read alone, never a list's: `expected` when its start priced its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`), so its booked spend can pass its cap by what a cache miss cost; absent when every request was priced at its worst case.", "x-agentrun-serve": "cappricing/1" },
     raises: { enum: ["never"], description: "On the run read alone, never a list's: `never` when its start said its host never raises it while it is paused at its cap (RunCreate `raises`), so a paid tool call refused for room was answered to the agent; absent when it did not.", "x-agentrun-serve": "raises/1" },
+    waiting: {
+      type: "object",
+      required: ["for", "ahead", "message"],
+      additionalProperties: false,
+      properties: {
+        for: { enum: ["runner"], description: "What it waits for." },
+        ahead: { type: "integer", minimum: 0, description: "The waiting runs that started before it." },
+        message: { type: "string", description: "The same in words, to print." },
+      },
+      description: "On the run read alone, never a list's: why a run that no runner holds is not working yet. Absent for a run a runner holds, a run nothing would start now, and one a free slot is about to take.",
+      "x-agentrun-serve": "runwaiting/1",
+    },
     paid_calls_refused: {
       type: "array",
       description: "The paid tool calls the run went on without, on a run started with `raises: \"never\"`: each a call of the agent's own that its cap had no room for, answered to the agent in words that say so (nothing sent, nothing charged), after which the run went on. One item per provider and what its allowance lacked, in the order each was first refused, each call once (a replay is the same call); its end-of-run learning turn's calls are not counted. These calls are no wind-down for the cap: `stopped_for` and `budget_refused_calls` never count them. Empty for every other run: one that may be raised pauses at its cap (`pending.kind` `budget`) instead, and a workflow run or a pane keeps none. Sent on the run read by a server that keeps it (`paidrefused/1`); absent from an earlier one's answer and from list items.",

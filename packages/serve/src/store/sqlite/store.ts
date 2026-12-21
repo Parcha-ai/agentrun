@@ -2545,9 +2545,13 @@ class SqliteStore implements Store, LeaseStore {
         const [result] = await db.write([{ sql: `UPDATE runs SET wake_at = ${n.sql} WHERE id = ? AND state = 'parked' RETURNING id`, params: [...n.params, runId] }]);
         return (result?.rows.length ?? 0) > 0;
       },
-      claimable: async ({ limit, runner } = {}) => {
+      claimable: async ({ limit, runner, parkedStops } = {}) => {
         // The claimer's name, where it is a claimer's read (a runner's memory path): a run pinned to another runner is not its.
-        const claimable = claimableIn(d, clock(), runner);
+        const n = clock();
+        // `parkedStops`: only the parked runs no claim holds that have an untaken stop or cancel.
+        const claimable = parkedStops
+          ? { sql: `state = 'parked' AND (runner IS NULL OR claimed_until < ${n.sql}) AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel'))`, params: [...n.params] }
+          : claimableIn(d, n, runner);
         const bounded = typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0;
         const rows = await db.all<{ id: string }>(`SELECT id FROM runs WHERE ${claimable.sql} ORDER BY started_at, id${bounded ? " LIMIT ?" : ""}`, ...claimable.params, ...(bounded ? [limit] : []));
         return rows.map((row) => row.id);

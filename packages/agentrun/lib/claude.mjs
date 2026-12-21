@@ -16,7 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, call, cancelUnattached, CLOSE_MS, endOf, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, call, cancelUnattached, CLOSE_MS, endOf, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
@@ -92,11 +92,11 @@ const refusal = (status) => status >= 400 && status < 500 && status !== 408 && s
  *  again, `tries` times in all, `backoffMs`, then twice that, apart, then throws. The shim takes a throw as final. */
 export function attachOf(target, path, { tries = ATTACH_TRIES, backoffMs = ATTACH_BACKOFF_MS, signal } = {}) {
   const base = new URL(target.base);
-  return async () => {
+  return async ({ wake = false } = {}) => {
     for (let n = 1; ; n++) {
       // `signal`, once the TUI has exited: no try left out, and no wait between, to hold the command.
       if (signal?.aborted) throw new Error("the TUI has exited.");
-      const { status, message, socket, rest } = await probe(base, path, target.token, signal, { refusal, keep: true });
+      const { status, message, socket, rest } = await probe(base, path, target.token, signal, { refusal, keep: true, wake });
       if (socket) return socketOf(socket, rest);
       if (refusal(status)) throw new Error(attachRefusal(status, message));
       if (n >= tries) throw new Error(`the server did not take the run's connection after ${tries} tries${status ? ` (its last answer HTTP ${status})` : ""}.`);
@@ -206,7 +206,10 @@ export const CLAUDE = {
     // the shell.
     const reads = new AbortController();
     const watch = setInterval(async () => {
-      const status = endOf((await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer);
+      const answer = (await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
+      const status = endOf(answer);
+      // A paused run a message woke: the shim dials it again, and the TUI shows it.
+      if (!status && shim.paused && wokenOf(answer)) shim.woken();
       if (status && !exited && !closed && !ended) (ended = { status }), close();
     }, WATCH_MS);
     // Its exit, never only a spawn error: a TUI that started is gone before its folder is removed.

@@ -1201,6 +1201,11 @@ export interface components {
     egress?: "open";
     cap_pricing?: "expected";
     raises?: "never";
+    waiting?: {
+      for: "runner";
+      ahead: number;
+      message: string;
+    };
     paid_calls_refused?: {
       provider: string;
       allowance: "none" | "short" | null;
