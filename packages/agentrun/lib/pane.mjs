@@ -417,9 +417,13 @@ export const againCommand = (say, values, runId, agent = values.agent) => {
 export const noRoute = ({ status, code, message }) =>
   status === 405 || status === 501 || (status === 404 && code === "not_found" && typeof message === "string" && message.startsWith("no route "));
 
+/** A pane's field or refusal made printable, the joiners U+200C and U+200D gone too: a name is compared by eye, and two
+ *  that differ only by a joiner would look the same. */
+export const panePrintable = (text) => printable(String(text).replace(/[\u200c\u200d]+/g, " "));
+
 /** A refusal in words: its code and message, printable, or "unexpected response" for a 404 with no server error in it. */
 export const paneRefusalWords = ({ status, code, message }) =>
-  status === 404 && code === "http_404" ? "unexpected response (HTTP 404)" : `${printable(code)}: ${printable(message)}`;
+  status === 404 && code === "http_404" ? "unexpected response (HTTP 404)" : `${panePrintable(code)}: ${panePrintable(message)}`;
 
 /** The panes of `agent` (GET /agents/{agent_id}/panes): `{ panes, max }` (`max` null for no maximum), `{ unsupported }`
  *  when the server has no such route (noRoute), or `{ refused }`. */

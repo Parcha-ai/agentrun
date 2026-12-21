@@ -4,9 +4,8 @@
 // `rm` removes a pane's folder once its pane has ended (DELETE /agents/{agent_id}/panes/{name}), which the server refuses
 // while it is live and for main. The agent is the one --agent names, else the one bound to this checkout's GitHub repo,
 // as for `agentrun codex`. Neither command makes one.
-import { printable } from "./follow.mjs";
 import { refusalExit } from "./login.mjs";
-import { AGENT_ID, boundAgent, call, githubRepo, ID, noRoute, originOf, paneNameRefusal, paneRefusalWords, panesOf, REFUSED, targetFlags } from "./pane.mjs";
+import { AGENT_ID, boundAgent, call, githubRepo, ID, noRoute, originOf, paneNameRefusal, panePrintable, paneRefusalWords, panesOf, REFUSED, targetFlags } from "./pane.mjs";
 
 /** The exit for a server that has no such route (cli.mjs: 5, the command not offered there). */
 const UNSUPPORTED = 5;
@@ -14,8 +13,8 @@ const UNSUPPORTED = 5;
 const AGENT_HELP = ["--agent AGENT_ID", "the agent whose panes these are (default: the agent bound to this checkout's GitHub repo)"];
 
 /** A server's string for a terminal, on one line: no control character, escape sequence, line separator or bidi override
- *  (follow.mjs printable). */
-const plain = (value) => printable(value ?? "");
+ *  (pane.mjs panePrintable). */
+const plain = (value) => panePrintable(value ?? "");
 
 /** The agent a panes command is about, said by `say`: --agent, else the one bound to this checkout's GitHub repo. */
 async function paneAgent({ values, env, io, cli, target, say }) {
