@@ -66,10 +66,24 @@ test('the CLI environment on a token: the token alone, no refresh token, no mode
   for (const name of NEVER) assert.equal(env[name], undefined, name);
   assert.ok(LOGIN_UNSET.includes('CLAUDE_CODE_OAUTH_REFRESH_TOKEN') && LOGIN_UNSET.includes('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR'), 'an app\'s refresh token or token descriptor never reaches the CLI on a login');
   assert.equal(env.CLAUDE_CODE_OAUTH_401_WAIT_MS, '0', 'no wait for a newer token on a 401: the host is asked at once');
+  assert.equal(env.CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH, '1');
   assert.equal(env.CLAUDE_SECURESTORAGE_CONFIG_DIR, '/s/config');
   assert.ok(env.ANTHROPIC_CONFIG_DIR.startsWith('/s/home/'), env.ANTHROPIC_CONFIG_DIR);
   assert.equal(env.KEEP, '1');
   assert.throws(() => durableEnv({ home: '/h', configDir: '/c', tmpDir: '/t', cacheDir: '/k', model: 'm', oauthToken: token, login: { dir: '/l', profiles: '/l/a' } }), /not both/);
+});
+
+test('only a token test can send the CLI to a loopback fake', (t) => {
+  const options = { home: '/h', configDir: '/c', tmpDir: '/t', cacheDir: '/k', model: 'm', oauthToken: fake('access') };
+  const testBaseUrl = 'http://127.0.0.1:1234';
+  for (const url of ['https://example.org', 'http://127.0.0.1.example.org', 'http://127.0.0.1@example.org', 'http://0.0.0.0', 'file:///tmp']) {
+    assert.throws(() => durableEnv({ ...options, testBaseUrl: url }), /loopback/);
+  }
+  assert.equal(durableEnv({ ...options, testBaseUrl }).ANTHROPIC_BASE_URL, testBaseUrl);
+  const before = process.env.NODE_ENV;
+  t.after(() => { if (before === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = before; });
+  process.env.NODE_ENV = 'production';
+  assert.throws(() => durableEnv({ ...options, testBaseUrl }), /test/);
 });
 
 test('a session on a login handed as its token starts its CLI with that token alone: no refresh token, no login folder, no credentials file where it looks, the token in no argument and no other option', async () => {

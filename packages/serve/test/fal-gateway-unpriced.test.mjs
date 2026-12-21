@@ -12,7 +12,7 @@ import { sessionSpendOf } from "@parcha/agentrun-kernel";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { FAL_COST_HEADER, FAL_PRICING_PATH, FAL_UNPRICED_HOLD_USD, falJob } from "../dist/fal-gateway.js";
+import { FAL_COST_HEADER, FAL_PRICING_PATH, FAL_UNPRICED_HOLD_USD, falJob, submittedUnpriced } from "../dist/fal-gateway.js";
 
 const KEY = "sk-run-key-unpriced";
 const MODEL = "google/nano-banana-3/layer-decomposition";
@@ -222,5 +222,26 @@ test("a gateway error that echoes the run's key across the words' cutoff leaves 
     const words = book.admits[0]?.basis ?? "";
     assert.ok(words.length > 0, JSON.stringify(answer));
     assert.ok(!words.includes(KEY.slice(0, 8)), `${estimate}: ${words}`);
+  }
+});
+
+// A media step's own unpriced submit is marked (submittedUnpriced) only where the gateway stated no charge for it: that
+// receipt alone may later be booked at $0 when its result states no price. One the gateway charged is booked at that
+// charge and never marked; nor is a priced job.
+test("a media step's unpriced submit is marked only where the gateway states no charge", async () => {
+  const step = "c".repeat(64);
+  const submitOnly = (stated) => {
+    const base = baseOf();
+    const gw = gateway({ [`GET ${pricing(base)}`]: REFUSED_403, [`POST ${base}/fal-submit/${MODEL}?media_step=${step}`]: json({ request_id: REQ }, 200, stated === undefined ? {} : { [FAL_COST_HEADER]: stated }) });
+    const book = ledger();
+    const deps = { base, key: () => KEY, wait: async () => {}, fetch: gw.fetch, work: work(), models: [MODEL], lengths: NO_DEFAULT, estimate: true, submitOnly: { step } };
+    return { book, answer: bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model: MODEL, input: { image_url: "https://v3b.fal.media/files/b/x/y.png" } }, deps)) };
+  };
+  for (const [stated, marked] of [[undefined, true], ["0", true], ["0.125", false]]) {
+    const { book, answer } = submitOnly(stated);
+    const out = await answer;
+    assert.equal(out.pending, true, JSON.stringify(out));
+    assert.equal(book.admits[0].holdUsd, FAL_UNPRICED_HOLD_USD, `${stated}: held at the unpriced hold`);
+    assert.equal(submittedUnpriced(out), marked, `stated ${stated}`);
   }
 });

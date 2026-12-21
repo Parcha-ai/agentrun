@@ -13,6 +13,36 @@ const use = { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 };
 /** A model request on `model`, answered at `usd`, its gateway naming `host` as the deployment that served it (or none). */
 const served = (turn, model, usd, host) => [e(7, "runner.request", { turn, model }), e(7, "runner.turn", { turn, usd, bookedUsd: usd, tableUsd: usd, usage: use, rule: "answered", ...(host ? { servedHost: host } : {}) })];
 const GATEWAY = { model: { provider: "agent-model", modelId: "gpt-5-mini" } };
+
+test("one Claude model on a host login and on a key keeps separate payers, even at zero", () => {
+  const model = "claude-sonnet-5-5";
+  const { lines, total } = usageLinesOf([
+    ...keys(),
+    e(7, "runner.request", { turn: 1, model }),
+    e(7, "runner.turn", { turn: 1, usage: use, billing: "plan", usd: null, bookedUsd: 0 }),
+    e(7, "runner.request", { turn: 2, model, plan: true }),
+    ...served(3, model, 0),
+    ...served(4, model, 0.01),
+    // A duplicate booking cannot change who paid.
+    e(7, "runner.turn", { turn: 4, billing: "plan", usd: null }),
+  ], { model: { provider: "anthropic", modelId: model } });
+  assert.equal(lines.length, 2);
+  const plan = lines.find(line => line.billing === "plan");
+  assert.deepEqual([plan.provider, plan.charged_by, plan.billable, plan.usd, plan.requests, plan.quantity],
+    ["anthropic", null, false, 0, 2, 110]);
+  const key = lines.find(line => !("billing" in line));
+  assert.deepEqual([key.charged_by, key.billable, key.usd, key.requests], ["anthropic", true, 0.01, 2]);
+  assert.equal(total.usd, 0.01);
+});
+
+test("the booking marks a plan on a local login and ChatGPT, including a cut", () => {
+  for (const [provider, model] of [["claude-login", "claude-sonnet-5-5"], ["chatgpt", "gpt-5-mini"]]) {
+    const { lines } = usageLinesOf([...keys(), e(7, "runner.request", { turn: 1, model, plan: true }),
+      e(7, "runner.turn", { turn: 1, billing: "plan", cut: true, usd: null, bookedUsd: 0 })],
+      { model: { provider, modelId: model } });
+    assert.deepEqual(lines.map(line => [line.billing, line.billable, line.usd]), [["plan", false, 0]]);
+  }
+});
 const tokens = (lines) => lines.filter((one) => one.meter === "tokens").map((one) => ({ model: one.model, charged_by: one.charged_by, fallback: one.charged_by_fallback ?? false, requests: one.requests, usd: one.usd }));
 
 test("one model behind a gateway, served by azure, then openai, then a response naming none: a line per charger, the last the primary marked a fallback", () => {

@@ -38,6 +38,9 @@ type Held = {
   readonly ws?: { end(): Promise<void> };
   /** The claim's Archil keys, dropped from memory last, once nothing more reads the disk (the CLI spec's). */
   readonly keys?: { release(): void } | undefined;
+  /** The run's model login its host supplied (host-model-login.ts), dropped at every release: a later claim asks anew,
+   *  with a key pair of its own. */
+  readonly hostLogin?: { release(): void } | undefined;
   /** The CLI's files on this machine for this claim (its private folder in the run's scratch), swept once the rest is let
    *  go: every claim lays its own again, the harness's state coming back from the run's journal. */
   readonly scratch?: { sweep(): Promise<void> } | undefined;
@@ -140,7 +143,9 @@ export class SpecHolds {
   }
 
   async #releaseAll(parked: ParkCause | undefined): Promise<ClaimReleaseOutcome> {
-    const { computer, archil, ws, scratch, keys, github } = this.#held;
+    const { computer, archil, ws, scratch, keys, github, hostLogin } = this.#held;
+    // Its host's login dropped first: nothing more is handed from it, whatever the rest of the release does.
+    hostLogin?.release();
     const log = this.#log;
     // Nothing more asked of the operator, and every token it gave revoked, best effort: started first, beside the rest of
     // the release, and waited on at its end (each revoke is bounded, operator-github.ts REVOKE_MS), so a runner that
