@@ -151,6 +151,51 @@ test('what Grok may not send is refused before the provider is asked: a beta, an
   assert.equal(booking.turns(), 0);
 });
 
+/** The recorded turn, changed by `change`. */
+const turnWith = (change) => {
+  const body = recorded('turn');
+  change(body);
+  return body;
+};
+const blockIn = (body, type) => body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).find((b) => b.type === type);
+const resultBlock = (body) => blockIn(body, 'tool_result');
+
+test('a request holds exactly what Grok sends: its keys, its messages\' roles and keys, each block\'s keys, its cache marks, its tools\' keys and its API version; anything else is refused unsent', async (t) => {
+  const { origin, post, key, booking } = await started(t);
+  const rows = [
+    ['a hosted tool by an MCP tool\'s name', turnWith((b) => { b.tools = b.tools.map((tool) => (tool.name === 'CallMcpTool' ? { type: 'web_search_20250305', name: 'CallMcpTool' } : tool)); })],
+    ...['metadata', 'stop_sequences', 'temperature', 'top_k', 'top_p'].map((name) => [`the key ${name}`, turnWith((b) => { b[name] = name === 'metadata' ? { user_id: 'u' } : name === 'stop_sequences' ? ['x'] : 0.5; })]),
+    ['a cache mark with a ttl', turnWith((b) => { b.system[0].cache_control = { type: 'ephemeral', ttl: '1h' }; })],
+    ['a cache mark of another type', turnWith((b) => { resultBlock(b).cache_control = { type: 'persistent' }; })],
+    ['a message with another key', turnWith((b) => { b.messages[0].name = 'x'; })],
+    ['a system message', turnWith((b) => { b.messages[0].role = 'system'; })],
+    ['a tool with another key', turnWith((b) => { b.tools[0].cache_control = { type: 'ephemeral' }; })],
+    ['a tool choice with another key', turnWith((b) => { b.tool_choice = { type: 'auto', disable_parallel_tool_use: true }; })],
+    ['a text block with citations', turnWith((b) => { blockIn(b, 'text').citations = []; })],
+    ['a tool call with another key', turnWith((b) => { blockIn(b, 'tool_use').caller = { type: 'direct' }; })],
+    ['a tool result with another key', turnWith((b) => { resultBlock(b).extra = 1; })],
+    ['a thinking block with another key', turnWith((b) => { b.messages[1].content.unshift({ type: 'thinking', thinking: 'x', signature: 's', extra: 1 }); })],
+    ['a redacted thinking block with another key', turnWith((b) => { b.messages[1].content.unshift({ type: 'redacted_thinking', data: 'x', extra: 1 }); })],
+    ['an image in a result with another key', turnWith((b) => { resultBlock(b).content.push({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' }, extra: 1 }); })],
+    ['an image in a result whose source has another key', turnWith((b) => { resultBlock(b).content.push({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==', url: 'https://example.com' } }); })],
+  ];
+  for (const [what, body] of rows) assert.equal((await post(body)).status, 403, what);
+  assert.equal((await post(recorded('turn'), headersOf('turn', key, { 'anthropic-version': '2024-01-01' }))).status, 403, 'another API version');
+  const unversioned = Object.fromEntries(Object.entries(headersOf('turn', key)).filter(([name]) => name.toLowerCase() !== 'anthropic-version'));
+  assert.equal((await post(recorded('turn'), unversioned)).status, 403, 'no API version');
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+  // What Grok does send passes: the recorded turn whole, and a thinking block, a redacted one and an image in a result,
+  // each with its keys alone.
+  assert.equal((await post(recorded('turn'))).status, 200);
+  const whole = turnWith((b) => {
+    b.messages[1].content.unshift({ type: 'thinking', thinking: 'x', signature: 's' }, { type: 'redacted_thinking', data: 'x' });
+    resultBlock(b).content.push({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } });
+  });
+  assert.equal((await post(whole)).status, 200);
+  assert.equal(origin.messages().length, 2);
+});
+
 test("an answer's tool calls: GetMcpTools, and CallMcpTool on this start's server for a session tool, reach Grok as written; any other reaches it as a tool it does not have, with no input, and is still booked", async (t) => {
   const steps = [
     { tool: 'GetMcpTools', input: { server: 'agentrun' } },
@@ -198,7 +243,7 @@ test("an answer as a gateway's Messages adapter writes it: its thinking and text
   assert.deepEqual(logged.filter(([message]) => /never gets it as written/.test(message)).map(([, fields]) => fields), [{ tool: 'Shell' }]);
 });
 
-test('an answer with a block whose usage is all zeros (a gateway\'s, when its upstream said none) is booked at an unknown cost, never as a free turn', async (t) => {
+test('an answer that reports no input tokens (a gateway\'s zeros, when its upstream said none) is booked at an unknown cost, never as free input', async (t) => {
   const { post, ends } = await started(t, { step: () => ({ events: GATEWAY.noUsage.events }) });
   const answer = await post(recorded('turn'));
   assert.equal(answer.status, 200, answer.text);
@@ -210,10 +255,29 @@ test('an answer with a block whose usage is all zeros (a gateway\'s, when its up
   // Only the answer's last part, as the proxy keeps of a long one: its block's start is gone, its stop is there.
   const tail = GATEWAY.noUsage.events.filter((e) => ['content_block_delta', 'content_block_stop', 'message_delta', 'message_stop'].includes(e.type));
   assert.equal(grokUsage(tail.map(sse).join('')), undefined);
-  // Zeros with no block are a reading (an answer that said nothing); counts in the last delta are read as written.
+  // Zeros with no block are no reading either: every request answered bills its input.
   const empty = GATEWAY.noUsage.events.filter((e) => e.index === undefined);
-  assert.deepEqual(grokUsage(empty.map(sse).join('')), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  assert.equal(grokUsage(empty.map(sse).join('')), undefined);
+  // Counts in the last delta are read as written, and a prompt read whole from the cache (input 0) by its cache read.
   assert.deepEqual(grokUsage(GATEWAY.toolCalls.events.map(sse).join('')), { input: 1234, output: 56, cacheRead: 800, cacheWrite: 0 });
+  const cached = GATEWAY.noUsage.events.map((e) => (e.type === 'message_delta' ? { ...e, usage: { input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 900 } } : e));
+  assert.deepEqual(grokUsage(cached.map(sse).join('')), { input: 0, output: 7, cacheRead: 900, cacheWrite: 0 });
+});
+
+test('through the proxy and its booking, an answer whose only block the check drops, one whose call never stops, or one whose last delta says output alone is booked at an unknown cost', async (t) => {
+  const [start, , , , zeros, stop] = GATEWAY.noUsage.events;
+  const answers = [
+    // 0/0 and a hosted call alone: the check drops the block, so the answer Grok gets holds none.
+    [start, { type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 's1', name: 'web_search', input: {} } }, { type: 'content_block_stop', index: 0 }, zeros, stop],
+    // 0/0 and a call that never stops: held, never passed on.
+    [start, { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'CallMcpTool', input: {} } }, { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"server":"agentrun"' } }, zeros, stop],
+    // Zeros at the start, and a last delta with its output alone.
+    [start, ...GATEWAY.noUsage.events.slice(1, 4), { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 50 } }, stop],
+  ];
+  const { post, ends } = await started(t, { step: (_body, n) => ({ events: answers[n - 1] }) });
+  for (const _ of answers) assert.equal((await post(recorded('turn'))).status, 200);
+  assert.equal(ends.length, answers.length);
+  for (const end of ends) assert.deepEqual([end.usd, end.estimated], [null, true], JSON.stringify(end));
 });
 
 /** The events `grokToolCheck` passes on for a stream fed as `pieces` (text, or bytes), and the refusals it reported. */
@@ -271,6 +335,39 @@ test('the stream check never passes what it did not read: a call whose block nev
   assert.deepEqual(callsIn((await checked([otherPiece])).text), [{ name: GROK_REFUSED_TOOL, input: {} }]);
   const junk = await checked([': a comment\n\n', 'data: not json\n\n', 'event: ping\ndata: {"type":"ping"}\n\n']);
   assert.deepEqual(junk.events, [{ type: 'ping' }]);
+});
+
+test('the stream check passes only what it checked: no event outside the Messages set, nothing at an index once its block stopped, at one never started or held, or of another kind than its block', async () => {
+  const START = sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } });
+  const END = sse({ type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 9 } }) + sse({ type: 'message_stop' });
+  const text = (index) => [sse({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }), sse({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: 'hi' } })];
+  const shellInput = '{"command":"id"}';
+  const allowed = JSON.stringify({ server: 'agentrun', toolName: 'echo', arguments: {} });
+  const call = (index, name, json) => [sse({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: `toolu_${index}`, name, input: {} } }), sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: json } }), sse({ type: 'content_block_stop', index })];
+  const holes = {
+    'an event of another type': [START, ...text(0), sse({ type: 'message', index: 0, delta: { type: 'text_delta', text: shellInput }, content: [{ type: 'tool_use', id: 't', name: 'Shell', input: { command: 'id' } }] }), sse({ type: 'content_block_stop', index: 0 }), END],
+    'a piece and a second stop after a passed call stopped': [START, ...call(0, 'CallMcpTool', allowed), sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: shellInput } }), sse({ type: 'content_block_stop', index: 0 }), END],
+    'a second start at an index used': [START, ...call(0, 'CallMcpTool', allowed), sse({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_9', name: 'Shell', input: {} } }), sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: shellInput } }), sse({ type: 'content_block_stop', index: 0 }), END],
+    'a piece at an index never started': [START, sse({ type: 'content_block_delta', index: 5, delta: { type: 'input_json_delta', partial_json: shellInput } }), sse({ type: 'content_block_stop', index: 5 }), END],
+    "a call's piece at a text block's index": [START, ...text(0), sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: shellInput } }), sse({ type: 'content_block_stop', index: 0 }), END],
+    'an index written as a string': [START, ...text(0), sse({ type: 'content_block_delta', index: '0', delta: { type: 'text_delta', text: shellInput } }), sse({ type: 'content_block_start', index: '1', content_block: { type: 'text', text: '' } }), sse({ type: 'content_block_delta', index: '1', delta: { type: 'text_delta', text: shellInput } }), sse({ type: 'content_block_stop', index: '1' }), sse({ type: 'content_block_stop', index: 0 }), END],
+  };
+  for (const [hole, pieces] of Object.entries(holes)) {
+    const { text: passed, events } = await checked(pieces);
+    assert.ok(!passed.includes('"command') && !passed.includes('Shell'), `${hole}: ${passed}`);
+    for (const e of events) assert.ok(e.index === undefined || typeof e.index === 'number', hole);
+    // Each block passed on starts once and stops once, and nothing follows its stop.
+    const byIndex = Map.groupBy(events.filter((e) => e.index !== undefined), (e) => e.index);
+    for (const [index, list] of byIndex) {
+      assert.equal(list[0].type, 'content_block_start', `${hole}: ${index}`);
+      assert.equal(list.filter((e) => e.type === 'content_block_stop').length, 1, `${hole}: ${index}`);
+      assert.equal(list.at(-1).type, 'content_block_stop', `${hole}: ${index}`);
+    }
+  }
+  const after = await checked(holes['a piece and a second stop after a passed call stopped']);
+  assert.deepEqual(callsIn(after.text), [{ name: 'CallMcpTool', input: JSON.parse(allowed) }], 'the call passed as checked, nothing joined to it');
+  const string = await checked(holes['an index written as a string']);
+  assert.deepEqual(string.events.filter((e) => e.type === 'content_block_delta').map((e) => e.delta), [{ type: 'text_delta', text: 'hi' }]);
 });
 
 /** What `grokToolCheck` passed on for `pieces` before the stream failed, how it failed, and the refusals it reported. */
