@@ -158,7 +158,10 @@ export function claudeClient(opts: ClaudeClientOptions): { receive(data: unknown
       if (!frame) return void opts.log?.("claude-run-front: a frame that is no attach event was dropped");
       if ("refused" in frame) return refuse(frame.refused, "agentrun: a terminal can send this run its messages and a stop, nothing else");
       const { ack } = frame;
-      if (ack !== undefined && waiting.has(ack)) return refuse(ack, "agentrun: a message under this id is still waiting for its answer: send it again under a new one");
+      // The same id again while its first is still waiting (a client sending again): dropped, the first's one answer
+      // coming under it. Never refused under that id: the client would take that as the first's answer and send it again
+      // under a new id while the first still runs, a second turn.
+      if (ack !== undefined && waiting.has(ack)) return void opts.log?.("claude-run-front: a frame under an id still waiting for its answer was dropped");
       if (ack !== undefined && waiting.size >= opts.askedMax) return refuse(ack, `agentrun: ${opts.askedMax} messages from this terminal are still waiting for an answer: send it again once one is answered`);
       if (frame.event.type === "user") opts.used();
       if (ack !== undefined) waiting.add(ack);

@@ -141,24 +141,31 @@ test("a Claude client's turn goes through the run's door as the person its attac
   assert.match(client.got.find((f) => f.ack === "a2").error.message, /^agentrun: a terminal can send this run its messages and a stop/);
 });
 
-test("a Claude client has at most ATTACH_ASKED_MAX turns unanswered: the next is refused, an ack still waiting is refused again, and one answered frees its place", async (t) => {
+test("a Claude client has at most ATTACH_ASKED_MAX turns unanswered: the next is refused; an id still waiting, sent again, is dropped, never a second turn nor a second answer; one answered frees its place", async (t) => {
   const answers = [];
-  const { front, turns } = await claudeFront(t, { submit: () => new Promise((resolve) => answers.push(resolve)) });
+  let at = false;
+  const { front, turns } = await claudeFront(t, { submit: () => (at ? Promise.resolve() : new Promise((resolve) => answers.push(resolve))) });
   const client = await dialClaude(t, front);
-  const turn = (ack) => client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "next" } }, ack });
+  const turn = (ack, content = ack) => client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content } }, ack });
   for (let n = 1; n <= ATTACH_ASKED_MAX; n += 1) turn(`a${n}`);
-  turn("a1");
+  turn("a1", "a1 sent again");
   turn("over");
-  await until(() => client.got.some((f) => f.ack === "over") && client.got.some((f) => f.ack === "a1"), "both refused");
+  await until(() => client.got.some((f) => f.ack === "over"), "the one past the bound refused");
   assert.match(client.got.find((f) => f.ack === "over").error.message, new RegExp(`^agentrun: ${ATTACH_ASKED_MAX} messages from this terminal are still waiting`));
-  assert.match(client.got.find((f) => f.ack === "a1").error.message, /^agentrun: a message under this id is still waiting/);
+  assert.equal(client.got.some((f) => f.ack === "a1"), false, "the one sent again is dropped: nothing under a1 before the first's answer");
   // The hub sends one client's turns one after another: the first is at the door, the rest wait behind it.
   await until(() => answers.length === 1, "the first turn at the door");
   answers.shift()();
-  await until(() => client.got.filter((f) => f.ack === "a1").length === 2 && !client.got.findLast((f) => f.ack === "a1").error, "the first answered");
+  await until(() => client.got.some((f) => f.ack === "a1"), "the first answered");
   turn("again");
   await until(() => turns.length === 2, "the next at the door");
   assert.equal(client.got.some((f) => f.ack === "again"), false, "taken, not refused");
+  // Every turn answered: the one sent again never reached the door, and a1 had one answer, the first's.
+  at = true;
+  answers.splice(0).forEach((answer) => answer());
+  await until(() => turns.length === ATTACH_ASKED_MAX + 1 && client.got.some((f) => f.ack === "again"), "every turn at the door, and answered");
+  assert.deepEqual(turns.filter((one) => one.text === "a1 sent again"), [], "never a turn");
+  assert.deepEqual(client.got.filter((f) => f.ack === "a1"), [{ ack: "a1" }], "answered once, as the first");
 });
 
 test("a Claude client that sends but never reads is dropped once what it was sent backs up past its bound; the send never waits on it", async (t) => {
