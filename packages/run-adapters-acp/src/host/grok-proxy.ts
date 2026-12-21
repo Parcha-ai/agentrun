@@ -225,8 +225,9 @@ class Over extends Error {
 }
 
 /** An answer the check fails so the proxy never reads it as less than it was: the provider's error event once its output
- *  began where Grok saw none begin (a call held, a block or an event dropped, none passed on), which passed on reads as
- *  a refusal before any output; or a whole JSON body, no event stream, which the check passes nothing of. */
+ *  began where Grok saw none begin (a call held, a block or an event dropped, none passed on) and with no usage read,
+ *  which passed on reads as a refusal before any output; or a whole JSON body, no event stream, which the check passes
+ *  nothing of (booked at its hold: only a gateway that ignores `stream` sends one). */
 class Unreadable extends Error {}
 const ERRED_ON_HELD = "acp: the provider ended a model answer in an error after its output began in what the check held or dropped; Grok gets a broken answer";
 const NOT_A_STREAM = "acp: a model answer is a JSON body, not an event stream; Grok gets a broken answer";
@@ -242,7 +243,8 @@ const NOT_A_STREAM = "acp: a model answer is a JSON body, not an event stream; G
  *  The proxy reads its answer from what the check passes on, so the check keeps that reading the provider's:
  *  - content it holds or drops goes on as a ping marked with its bytes (MARK), so what streamed counts it;
  *  - the provider's error event in an answer whose output began (outputBeganIn, read of the provider's events) where
- *    Grok saw none begin fails the answer: an answer cut after it began, never one the provider refused before any;
+ *    Grok saw none begin, its usage so far reading none (grokUsage), fails the answer: an answer cut after it began,
+ *    never one the provider refused before any. With usage read, the error passes, booked at what was reported;
  *  - an answer that is a whole JSON body fails too: the check reads only an event stream;
  *  - each piece the provider sends, once the answer began, gives one at least (a ping), so the proxy's stall bound reads
  *    the provider's pace: the check writes only as a piece comes, so it never makes a silent provider look alive. */
@@ -258,6 +260,9 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
   /** Whether the provider's events showed its output began (outputBeganIn), and whether a block's start went on to Grok. */
   let began = false;
   let told = false;
+  /** The message_start and the last message_delta passed on: the usage the proxy will read. */
+  let opened = "";
+  let lastDelta = "";
   let rest = "";
   let holding = 0;
   const release = (index: number, call: Held): string[] => {
@@ -295,15 +300,20 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     if (event.type === "message_start") {
       if (started || !isPlain(event.message)) return [];
       started = true;
-      return [written({ ...event, message: { ...event.message, content: [] } })];
+      opened = written({ ...event, message: { ...event.message, content: [] } });
+      return [opened];
     }
     if (event.type === "message_delta") {
       const delta = isPlain(event.delta) ? event.delta : {};
-      return [written({ type: event.type, delta: { stop_reason: delta.stop_reason ?? null, stop_sequence: delta.stop_sequence ?? null }, ...(isPlain(event.usage) ? { usage: event.usage } : {}) })];
+      lastDelta = written({ type: event.type, delta: { stop_reason: delta.stop_reason ?? null, stop_sequence: delta.stop_sequence ?? null }, ...(isPlain(event.usage) ? { usage: event.usage } : {}) });
+      return [lastDelta];
     }
     if (event.type === "error") {
-      if (began && !told) throw new Unreadable(ERRED_ON_HELD);
-      return [written({ type: event.type, error: event.error })];
+      const erred = written({ type: event.type, error: event.error });
+      // Its usage so far read as the proxy reads it (grokUsage, of the start and last delta passed on): real, the error
+      // passes, and the answer is booked at what the provider reported, as its own stream would be.
+      if (began && !told && grokUsage(opened + lastDelta + erred) === undefined) throw new Unreadable(ERRED_ON_HELD);
+      return [erred];
     }
     if (event.type === "message_stop" || event.type === "ping") return [written({ type: event.type })];
     const index = event.index;

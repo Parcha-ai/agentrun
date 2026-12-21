@@ -371,11 +371,11 @@ const ENDINGS = {
   'the provider gone': (events) => ({ events, cut: true }),
 };
 
-test("through the proxy, an answer the check held or dropped part of is booked as the provider's own stream would be, or above it, however it ends (the provider's error, Grok leaving, the provider gone), with no usage reported or with real usage", async (t) => {
+test("through the proxy, an answer the check held or dropped part of is booked as the provider's own stream would be (exactly, with real usage; never below it, with none), however it ends: the provider's error, Grok leaving, the provider gone", async (t) => {
   const cases = [];
   for (const [ending, end] of Object.entries(ENDINGS)) {
     for (const [held, events] of Object.entries(WITHHELD)) {
-      for (const [said, usage] of Object.entries(USAGES)) cases.push({ name: `${ending}, ${held}, usage ${said}`, ending, held, plan: end([usage.start, ...events], usage) });
+      for (const [said, usage] of Object.entries(USAGES)) cases.push({ name: `${ending}, ${held}, usage ${said}`, ending, held, usage: said, plan: end([usage.start, ...events], usage) });
     }
   }
   const step = (_body, n) => cases[n - 1].plan;
@@ -395,9 +395,14 @@ test("through the proxy, an answer the check held or dropped part of is booked a
       assert.deepEqual([checked.ended.end, checked.ended.label, raw.ended.end], ['lost', 'error_after', 'lost'], seen);
       assert.ok(Math.abs(checked.booked - raw.booked) < 1e-9, seen);
     }
-    // The provider's error once its output began where Grok saw none begin: the answer fails where Grok reads it, and is
-    // booked as one cut after it began, at the hold.
-    if (c.ending === "the provider's error" && c.held !== 'an event dropped that shows none' && c.held !== 'text passed on, then a call held') assert.deepEqual([checked.outcome, checked.ended.end], ['broken', 'lost'], seen);
+    // With real usage, booked as the provider's own stream is, however it ends.
+    if (c.usage === 'real') {
+      assert.deepEqual([checked.ended.end, checked.ended.label], [raw.ended.end, raw.ended.label], seen);
+      assert.ok(Math.abs(checked.booked - raw.booked) < 1e-9, seen);
+    }
+    // With none, the provider's error once its output began where Grok saw none begin: the answer fails where Grok reads
+    // it, and is booked as one cut after it began, at the hold.
+    if (c.usage !== 'real' && c.ending === "the provider's error" && c.held !== 'an event dropped that shows none' && c.held !== 'text passed on, then a call held') assert.deepEqual([checked.outcome, checked.ended.end], ['broken', 'lost'], seen);
   }
 });
 
