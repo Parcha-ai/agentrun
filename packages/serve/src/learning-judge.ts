@@ -412,18 +412,9 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
       await res.body?.cancel().catch(() => undefined);
       return { unjudged: `the host answered ${res.status}` };
     }
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    for (const reader = res.body?.getReader(); reader; ) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if ((size += value.length) > ANSWER_MAX_BYTES) {
-        await reader.cancel().catch(() => undefined);
-        return { unjudged: `the host answered more than ${ANSWER_MAX_BYTES} bytes` };
-      }
-      chunks.push(value);
-    }
-    return answerVerdict(Buffer.concat(chunks).toString("utf8"), ask.kind);
+    const text = await boundedText(res);
+    if (text === undefined) return { unjudged: `the host answered more than ${ANSWER_MAX_BYTES} bytes` };
+    return answerVerdict(text, ask.kind);
   } catch (error) {
     if (stop?.aborted) return { unjudged: "the server stopped before the host answered" };
     if ((error as Error).name === "TimeoutError" || signal.aborted) return { unjudged: `the host did not answer within ${budget / 1000} s` };
@@ -431,10 +422,27 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
   }
 }
 
+/** A host's answer body as text, read a chunk at a time and cancelled past ANSWER_MAX_BYTES (undefined then), so no
+ *  answer, whatever its status, is buffered whole before its size is known. */
+async function boundedText(res: Awaited<ReturnType<typeof undiciFetch>>): Promise<string | undefined> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (const reader = res.body?.getReader(); reader; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if ((size += value.length) > ANSWER_MAX_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      return undefined;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 /** A host's 422 to a `model_login` ask: `{"code": "unknown_kind"}` refused under `unknown_kind`; any other unjudged. */
 async function unknownKindOf(res: Awaited<ReturnType<typeof undiciFetch>>): Promise<HostVerdict> {
-  const text = await res.text().catch(() => "");
-  if (text.length <= ANSWER_MAX_BYTES) {
+  const text = await boundedText(res).catch(() => undefined);
+  if (text !== undefined) {
     try {
       if ((JSON.parse(text) as { code?: unknown } | null)?.code === "unknown_kind") return { refused: true, category: "unknown_kind" };
     } catch {

@@ -15,6 +15,7 @@
 //   conn-elsewhere MARKER_A sealed for another run
 //   conn-otherkey  MARKER_A sealed to another worker key
 //   conn-silent    500
+//   conn-flood     422 with a body that never ends, until the asker closes it
 // MARKER_A and MARKER_B are made here from MARKER_SEED (`not-a-secret-model-login-a-<seed>`, `-b-`), so the test's process
 // can look for them in its own heap without ever having held them; HOOK_SECRET is the launch hook's secret.
 import { createCipheriv, createHash, createHmac, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
@@ -83,6 +84,15 @@ const server = createServer((req, res) => {
         return answerWith(MARKER_A, { run_id: `${ask.run_id}-other` });
       case "conn-otherkey":
         return answerWith(MARKER_A, { worker_public_key: generateKeyPairSync("x25519").publicKey.export({ format: "der", type: "spki" }).subarray(SPKI.length).toString("base64url") });
+      case "conn-flood": {
+        say({ ask, headers: { "user-agent": req.headers["user-agent"], "webhook-id": req.headers["webhook-id"] }, verified: ok, answered: "422 flood" });
+        res.writeHead(422, { "content-type": "application/json" });
+        res.write('{"code": "unknown_kind", "pad": "');
+        const pad = "x".repeat(4096);
+        const timer = setInterval(() => res.write(pad), 5);
+        res.on("close", () => clearInterval(timer));
+        return;
+      }
       default:
         return send(500, {}, "500");
     }

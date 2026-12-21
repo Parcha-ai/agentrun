@@ -254,7 +254,7 @@ test("over the relay with a host in its own process: the worker's token comes se
   await assert.rejects(login.token(), (error) => error.code === F.unanswered);
 });
 
-test("each refusal over the relay is a typed failure of the turn: the host's error code, an earlier host's unknown_kind, an expired answer, one sealed for another run or key, no answer, the very token refused, and a server with no host", { timeout: 120_000 }, async (t) => {
+test("each refusal over the relay is a typed failure of the turn: the host's error code, an earlier host's unknown_kind, an expired answer, one sealed for another run or key, no answer, a 422 that never ends, the very token refused, and a server with no host", { timeout: 120_000 }, async (t) => {
   const { store, runnerData, sealKey, markers } = await relayed(t);
   const claim = { runId: "run_refusals", epoch: 1, turn: 0 };
   const loginOf = (connection) => hostModelLogin({ ask: (ask) => runnerModelLogin({ settings: store.settings, data: runnerData, sealKey }, claim, accessOf(connection), ask), claim, access: accessOf(connection), hold: () => {} });
@@ -273,6 +273,11 @@ test("each refusal over the relay is a typed failure of the turn: the host's err
   await assert.rejects(loginOf("conn-elsewhere").token(), refusedAs(F.unopened));
   await assert.rejects(loginOf("conn-otherkey").token(), refusedAs(F.unopened));
   await assert.rejects(loginOf("conn-silent").token(), refusedAs(F.unanswered));
+  // A 422 whose body never ends is read only to the answer's byte limit, then let go: unanswered at once, not when the
+  // ask's 10 s run out, and never buffered whole.
+  const flooded = Date.now();
+  await assert.rejects(loginOf("conn-flood").token(), refusedAs(F.unanswered));
+  assert.ok(Date.now() - flooded < 5_000, `a flooding 422 was read for ${Date.now() - flooded} ms`);
   const same = loginOf("conn-same");
   assert.equal(await same.token(), markers.a);
   await same.refused(markers.a);
