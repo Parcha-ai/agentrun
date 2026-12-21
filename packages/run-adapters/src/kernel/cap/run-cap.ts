@@ -85,8 +85,9 @@ export interface RunCapOptions {
    *  key's spend and holds. Undefined: every charge counts against it. */
   offModelKey?(provider: string): boolean;
   /** Whether a raise by its host grows the run's model key too (BeforeRequestOptions.keyGrows): a request the key cannot
-   *  hold then parks the run for room. Undefined: refused for good. */
-  keyGrows?(): boolean;
+   *  hold then parks the run for room. Undefined: refused for good. With `leastCapUsd`, whether its host raises the cap
+   *  that far: a request the cap or the key would cut then parks the run for that raise. */
+  keyGrows?(leastCapUsd?: number): boolean;
   /** How the run's model requests are priced (BeforeRequestOptions.capPricing): "expected", the input expected read
    *  from the cache at the cache-read rate. Absent: the worst case. */
   readonly capPricing?: "expected";
