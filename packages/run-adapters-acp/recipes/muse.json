@@ -17,7 +17,7 @@
   "announces": { "tool": "name", "prefix": "mcp__agentrun__" },
   "state": [".local/share/muse/sessions"],
   "declares": { "load": true, "mcp": "http" },
-  "quirks": { "permissionTie": "toolCallId", "workMarker": ".git" },
+  "quirks": { "permissionTie": "toolCallId", "tieKinds": { "write": "edit", "edit": "edit", "bash": "execute", "web_fetch": "fetch" }, "workMarker": ".git" },
   "ownTools": "refused",
   "work": "fresh",
   "billing": { "kind": "proxy" }

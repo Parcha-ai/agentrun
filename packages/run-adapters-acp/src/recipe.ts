@@ -3,7 +3,7 @@
 // these are the checks the adapter itself needs before it starts anything. Written for AgentRun.
 import { isAbsolute, normalize, sep } from "node:path";
 import { ENV_NAME, KEY_NAME, launchEnv, shellEnv } from "@parcha/agentrun-kernel";
-import { type AcpAnnounces, ANNOUNCES_EXTRA, ANNOUNCES_PATH, ANNOUNCES_PREFIX, MCP_SERVER } from "./calls.js";
+import { type AcpAnnounces, ANNOUNCES_EXTRA, ANNOUNCES_PATH, ANNOUNCES_PREFIX, MCP_SERVER, NATIVE_EFFECT_KINDS } from "./calls.js";
 
 /** Who pays for the agent's model requests. `plan`: the vendor bills the owner's plan (Cursor), no request reaches us, so
  *  the adapter itself stops the run at these limits. `proxy`: the agent's model goes through the host's proxy, which the
@@ -128,9 +128,16 @@ export interface AcpRecipe {
      *  that asks for every MCP call whatever its config says (Cursor 2026.11.13: its allowlist with allow: [], which keeps
      *  it from writing files unasked, asks for each). `toolCallId`: the same answer for a request that names its call by
      *  its toolCallId alone (Muse 1.5.1's: no title, no kind), when the recipe's announces field named that call as one
-     *  of our tools and nothing since gave it a kind with effects. Absent: every permission request goes to the host's
-     *  gate. */
+     *  of our tools and nothing since gave it a kind with effects, but the one tieKinds names for that tool. Absent: every
+     *  permission request goes to the host's gate. */
     readonly permissionTie?: "title" | "toolCallId";
+    /** With the toolCallId tie alone: for each of our tools the agent gives a kind with effects by its name alone, that
+     *  one kind (Muse 1.5.1: `write` and `edit` "edit", `bash` "execute", `web_fetch` "fetch"). A call the announces field
+     *  named as that tool, in our server of this start, whose kinds with effects (its request's and every update's since,
+     *  each kept) are that kind alone is allowed once as any other of ours is; any other kind with effects on it is still
+     *  refused. The run's gate is asked at the MCP call itself, as for every call of ours. Absent: any kind with effects
+     *  refuses the call. */
+    readonly tieKinds?: Readonly<Record<string, string>>;
     /** `unadvertised`: on MCP over http, the agent takes our server over http though its initialize does not advertise
      *  mcpCapabilities.http (Antigravity 1.5.14 advertises no mcpCapabilities, and connects to an http server session/new
      *  names). Our server is then never behind a process the agent starts, so under ownTools "refused" every process it
@@ -138,7 +145,12 @@ export interface AcpRecipe {
     readonly mcpHttp?: "unadvertised";
     /** `.git`: an empty `.git` folder in the fresh work directory (work "fresh" alone), for an agent that reads project
      *  files from every folder up to the nearest `.git` (Muse 1.5.1's AGENTS.md, once its workspace is trusted): its walk
-     *  stops at its own folder. */
+     *  stops at its own folder. The folder then holds that marker alone, both laid read-only (0555), and is checked again
+     *  just before each session/new, session/load and session/prompt: anything else in it, or a mode or owner changed
+     *  since, ends the start or the turn with ACP_CODES.workChanged, and the agent is never given the session or the
+     *  prompt (Muse 1.5.1 reads a trusted workspace's .mcp.json at session/new and session/load, AGENTS.md at
+     *  session/new, and its skills at both and again at each prompt). It is made the owner's again (0700) when the
+     *  agent's drive ends. A process of the same user can still make it writable between a check and the agent's read. */
     readonly workMarker?: ".git";
   };
   /** `refused`: the agent's own tools never run. Every permission request it makes that is not for one of our tools
@@ -156,6 +168,23 @@ export interface AcpRecipe {
    *  must then be this user's own, a real directory no one else can write. The agent works through our tools. Absent:
    *  the host's directory, kept across starts. */
   readonly work?: "fresh";
+}
+
+/** A tool name a recipe's quirks.tieKinds may name: one of our tools as the host names it. */
+const TIE_TOOL = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+
+/** What is wrong with a recipe's quirks.tieKinds: anything but a map, for the toolCallId tie, of tool names to one kind
+ *  with effects each (NATIVE_EFFECT_KINDS). */
+function tieKindsProblems(tieKinds: unknown, permissionTie: unknown): string[] {
+  if (tieKinds === undefined) return [];
+  if (permissionTie !== "toolCallId") return [`the quirk tieKinds is for the toolCallId tie (quirks.permissionTie "toolCallId") alone`];
+  if (typeof tieKinds !== "object" || tieKinds === null || Array.isArray(tieKinds) || Object.keys(tieKinds).length === 0) return [`the quirk tieKinds must map one or more of our tools to a kind with effects`];
+  const problems: string[] = [];
+  for (const [tool, kind] of Object.entries(tieKinds)) {
+    if (!TIE_TOOL.test(tool)) problems.push(`the quirk tieKinds names ${JSON.stringify(tool.slice(0, 80))}, which is no tool name`);
+    if (typeof kind !== "string" || !NATIVE_EFFECT_KINDS.has(kind)) problems.push(`the quirk tieKinds gives ${JSON.stringify(tool.slice(0, 80))} the kind ${String(JSON.stringify(kind)).slice(0, 80)}, none of ${[...NATIVE_EFFECT_KINDS].join(", ")}`);
+  }
+  return problems;
 }
 
 /** The kinds of an agent's own call that change something (ACP ToolKind): one of these the agent reports completed under
@@ -222,11 +251,12 @@ export function recipeProblems(recipe: AcpRecipe): string[] {
     if (typeof allow?.form !== "string" || !Object.hasOwn(ALLOW_FORMS, allow.form)) problems.push(`the allowFile form ${JSON.stringify(allow?.form ?? null)} is none of ${Object.keys(ALLOW_FORMS).join(", ")}`);
     if (path && Object.keys(recipe.files ?? {}).some((file) => homePath(file) === path)) problems.push(`the allowFile ${JSON.stringify(allow!.path)} is also one of the recipe's files`);
   }
-  const quirks = recipe.quirks as { mcpCall?: unknown; permissionTie?: unknown; mcpHttp?: unknown; workMarker?: unknown } | undefined;
+  const quirks = recipe.quirks as { mcpCall?: unknown; permissionTie?: unknown; mcpHttp?: unknown; workMarker?: unknown; tieKinds?: unknown } | undefined;
   if (quirks?.mcpHttp !== undefined && quirks.mcpHttp !== "unadvertised") problems.push(`the quirk mcpHttp ${JSON.stringify(quirks.mcpHttp)} is not "unadvertised"`);
   else if (quirks?.mcpHttp !== undefined && (recipe.declares as { mcp?: unknown } | undefined)?.mcp !== "http") problems.push(`the quirk mcpHttp is for a recipe on MCP over http (declares.mcp "http") alone`);
   problems.push(...announcesProblems(recipe.announces, quirks?.permissionTie));
   if (quirks?.permissionTie !== undefined && quirks.permissionTie !== "title" && quirks.permissionTie !== "toolCallId") problems.push(`the quirk permissionTie ${JSON.stringify(quirks.permissionTie)} is not "title" or "toolCallId"`);
+  problems.push(...tieKindsProblems(quirks?.tieKinds, quirks?.permissionTie));
   const { ownTools, work } = recipe as { ownTools?: unknown; work?: unknown };
   if (quirks?.workMarker !== undefined && (quirks.workMarker !== ".git" || work !== "fresh")) problems.push(`the quirk workMarker is ".git", for a recipe whose work is "fresh" alone`);
   if (ownTools !== undefined && ownTools !== "refused") problems.push(`ownTools ${JSON.stringify(ownTools)} is not "refused"`);

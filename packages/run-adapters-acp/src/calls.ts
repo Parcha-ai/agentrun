@@ -302,14 +302,16 @@ export interface AcpCallUpdate {
 const hasEffects = (kind: unknown): boolean => typeof kind === "string" && NATIVE_EFFECT_KINDS.has(kind);
 
 /** The agent's tool_call `update`, kept for the MCP call it may be: a call whose kind has effects of its own never is
- *  (a shell named as our tool never takes an MCP call's id); one the recipe's field names as another tool is the agent's
- *  own; one it names as ours is kept as that tool; one it names nothing for is matched by its arguments alone, except
- *  one with no arguments on a recipe whose field names calls, which waits for the update that names it. On a recipe
- *  without the field, one reporting no input at all is kept as a call that names nothing (CallIds.add). `declared`: for
- *  each tool, the recipe's extras its input schema declares (declaresProperty), matched with and without (addAnnounced). */
-export function announceCall(calls: CallIds, update: AcpCallUpdate, announces: StartAnnounces | undefined, tools: ReadonlySet<string>, declared?: ReadonlyMap<string, ReadonlySet<string>>): void {
-  if (hasEffects(update.kind)) return;
+ *  (a shell named as our tool never takes an MCP call's id), but one the recipe's field names as one of ours, given the
+ *  one kind `tieKinds` names for that tool (the recipe's quirks.tieKinds: Muse names our `write` "edit" by its name);
+ *  one the field names as another tool is the agent's own; one it names as ours is kept as that tool; one it names
+ *  nothing for is matched by its arguments alone, except one with no arguments on a recipe whose field names calls,
+ *  which waits for the update that names it. On a recipe without the field, one reporting no input at all is kept as a
+ *  call that names nothing (CallIds.add). `declared`: for each tool, the recipe's extras its input schema declares
+ *  (declaresProperty), matched with and without (addAnnounced). */
+export function announceCall(calls: CallIds, update: AcpCallUpdate, announces: StartAnnounces | undefined, tools: ReadonlySet<string>, declared?: ReadonlyMap<string, ReadonlySet<string>>, tieKinds?: Readonly<Record<string, string>>): void {
   const tool = announcedTool(update, announces, tools);
+  if (hasEffects(update.kind) && !(typeof tool === "string" && tieKinds !== undefined && Object.hasOwn(tieKinds, tool) && tieKinds[tool] === update.kind)) return;
   if (tool === null) return;
   // Named by nothing and reporting no arguments, on a recipe that declares the field (Cursor's untitled `MCP: tool`,
   // rawInput {}, before its late update names it): {} would tie it to any call with no arguments, of any tool, so it

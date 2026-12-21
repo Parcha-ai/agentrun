@@ -692,11 +692,15 @@ and its digest matches. Its recipe is `packages/run-adapters-acp/recipes/muse.js
   AgentRun's, names another model or carries a field Muse 1.5.1 does not send fails the run.
 - **Its permission requests**: Muse asks before each tool call, naming the call by its `toolCallId` alone. A call Muse
   announced as one of AgentRun's tools is allowed once (`quirks.permissionTie` `"toolCallId"`), and the server's gate
-  asks at the MCP call; every other is refused (`"ownTools": "refused"`). Its shell and writes are off
+  asks at the MCP call; every other is refused (`"ownTools": "refused"`). Muse gives four of AgentRun's tools a kind
+  with effects by their names (`write` and `edit` "edit", `bash` "execute", `web_fetch` "fetch"): `quirks.tieKinds`
+  names that one kind for each, and any other kind with effects refuses the call. Its shell and writes are off
   (`--disable-shell --disable-write`), and its sandbox helper points at nothing, so it starts no process of its own.
 - **Its folder**: `--trust-workspace` is what lets Muse take AgentRun's MCP server, and a trusted Muse reads `AGENTS.md`
   from every folder up to the nearest `.git`. So it starts in an emptied folder of its own (`"work": "fresh"`) that holds
-  an empty `.git` (`quirks.workMarker`), where that walk stops.
+  an empty `.git` (`quirks.workMarker`), where that walk stops. Both are read-only (0555) and checked before each
+  session and each prompt; a change ends the run with `ACP_WORK_CHANGED`. This does not stop a process of the same user
+  that writes between a check and Muse's read, such as another run's shell where runs share a user.
 - **As agy**: off where the server serves others until `AGENTRUN_SERVE_HARNESSES` names it; not started while an
   earlier runner is there (its floor in `HARNESS_FLOORS`); baked into an image by
   `node packages/serve/scripts/bake-harnesses.mjs <root> muse`, at `<root>/muse@1.5.1-R11278.1-<platform>`. Linux

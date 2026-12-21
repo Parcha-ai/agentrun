@@ -193,11 +193,11 @@ test("the loader refuses a recipe with the title tie and no announces field, in 
   assert.deepEqual(parseRecipe(JSON.stringify(recipeOf(undefined, TIED))).quirks, { permissionTie: "title" }, "with the field it loads");
 });
 
-test("an owner's recipe file sets no helpers, nor what the built-in Muse recipe alone may: the toolCallId tie, a work marker, a bare binary", () => {
+test("an owner's recipe file sets no helpers, nor what the built-in Muse recipe alone may: the toolCallId tie, the kinds it allows (tieKinds), a work marker, a bare binary", () => {
   const helpers = refusalOf(recipeOf(undefined, { helpers: ["/usr/bin/node"] }));
   assert.equal(helpers.code, RECIPE_CODES.invalid, helpers.message);
   assert.match(helpers.message, /"helpers" is not a recipe field/);
-  for (const quirks of [{ permissionTie: "toolCallId" }, { workMarker: ".git" }]) {
+  for (const quirks of [{ permissionTie: "toolCallId" }, { permissionTie: "toolCallId", tieKinds: { write: "edit" } }, { permissionTie: "title", tieKinds: { write: "edit" } }, { tieKinds: { bash: "execute" } }, { workMarker: ".git" }]) {
     const refused = refusalOf(recipeOf(undefined, { ...TIED, quirks, ownTools: "refused", work: "fresh" }));
     assert.equal(refused.code, RECIPE_CODES.invalid, refused.message);
   }

@@ -24,7 +24,9 @@ test("the recipe file runs `<binary> acp` with its shell and writes off and its 
   assert.equal(file.model, undefined, 'its settings name the model, never session/set_model');
   assert.deepEqual(file.announces, { tool: 'name', prefix: 'mcp__agentrun__' });
   assert.deepEqual(file.declares, { load: true, mcp: 'http' });
-  assert.deepEqual(file.quirks, { permissionTie: 'toolCallId', workMarker: '.git' });
+  // The kinds with effects Muse 1.5.1 gives a tool of ours by its name alone, measured on the pinned binary: the other
+  // names of ours tried there got read, search or other.
+  assert.deepEqual(file.quirks, { permissionTie: 'toolCallId', tieKinds: { write: 'edit', edit: 'edit', bash: 'execute', web_fetch: 'fetch' }, workMarker: '.git' });
   assert.deepEqual(file.billing, { kind: 'proxy' });
   assert.deepEqual(file.state, ['.local/share/muse/sessions']);
   assert.equal(file.files, undefined, 'its settings are written per start, once the proxy is up');

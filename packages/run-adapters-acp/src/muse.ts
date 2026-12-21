@@ -9,7 +9,7 @@
 //    observers;
 //  - it takes our MCP server only in a trusted workspace, and a trusted one reads AGENTS.md from every folder up to the
 //    nearest `.git`: its folder is the session's own, emptied at each start (work "fresh"), with an empty `.git` of its
-//    own (quirks.workMarker);
+//    own (quirks.workMarker), both read-only and checked again before each session and prompt;
 //  - in its default permission mode it asks over ACP before each tool call, naming the call by its toolCallId alone: a
 //    call its tool_call named as one of ours is allowed once (quirks.permissionTie "toolCallId"), the bridge asking the
 //    run's gate at the MCP call; any other is refused (ownTools "refused"). Its approval judge is off
