@@ -815,12 +815,6 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
     revoked = true;
     if (token && options.revoke) await options.revoke(token).catch(() => {});
   };
-  const failed = async (why: string): Promise<PrCheckout> => {
-    await revoke();
-    await removal().catch(() => {});
-    return noCheckout(`The repository ${repo} could not be checked out (${why}), so there is no ${CHECKOUT_DIR}/ folder: read it through the GitHub tools if you have them, else say that you could not read it.${moved}`);
-  };
-
   options.held?.({ end: removal });
   // The fetch and the copy into the run's folder share the checkout's time.
   const budget = options.timeoutMs ?? CHECKOUT_MS;
@@ -831,9 +825,22 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
     (bytes) => Buffer.from(bytes).toString("utf8").trim() === claim,
     (error: unknown) => isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT" ? false : undefined,
   );
-  const keepLanded = (): RepoCheckout => {
+  // A command can finish without its output reaching the caller. Never retry over or remove a completed checkout, and
+  // leave it alone when the marker cannot be read: the command may have completed.
+  const completedOrUncertain = async (): Promise<RepoCheckout | undefined> => {
+    const complete = await landed();
+    if (complete === false) return undefined;
     options.held?.({ end: async () => {} });
-    return { note: `The repository ${repo} was checked out in ${CHECKOUT_DIR}/, but its checkout output could not be read.`, end: async () => {} };
+    return complete
+      ? { note: `The repository ${repo} was checked out in ${CHECKOUT_DIR}/, but its checkout output could not be read.`, end: async () => {} }
+      : noCheckout(`The repository checkout could not be confirmed; ${CHECKOUT_DIR}/ was left as it is.`);
+  };
+  const failed = async (why: string): Promise<PrCheckout> => {
+    const kept = await completedOrUncertain();
+    if (kept !== undefined) return kept;
+    await revoke();
+    await removal().catch(() => {});
+    return noCheckout(`The repository ${repo} could not be checked out (${why}), so there is no ${CHECKOUT_DIR}/ folder: read it through the GitHub tools if you have them, else say that you could not read it.${moved}`);
   };
   try {
     // A warm attempt gets BORROW_SHARE of the command budget, including fetch, verification and checkout. A failed
@@ -851,12 +858,8 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
     } catch (error) {
       if (options.signal?.aborted) throw error;
       if (!mounted) return failed(`the fetch could not run: ${tail(String((error as Error)?.message ?? error), secrets)}`);
-      const complete = await landed();
-      if (complete === true) return keepLanded();
-      if (complete === undefined) {
-        options.held?.({ end: async () => {} });
-        return noCheckout(`The repository checkout could not be confirmed; ${CHECKOUT_DIR}/ was left as it is.`);
-      }
+      const kept = await completedOrUncertain();
+      if (kept !== undefined) return kept;
       lent = undefined;
       deadline = Date.now() + budget;
       try {
@@ -867,13 +870,9 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
       }
     }
     if (lent !== undefined && (result.timedOut || result.code === 13)) {
-      if (result.timedOut && mounted) {
-        const complete = await landed();
-        if (complete === true) return keepLanded();
-        if (complete === undefined) {
-          options.held?.({ end: async () => {} });
-          return noCheckout(`The repository checkout could not be confirmed; ${CHECKOUT_DIR}/ was left as it is.`);
-        }
+      if (result.timedOut) {
+        const kept = await completedOrUncertain();
+        if (kept !== undefined) return kept;
       }
       deadline = Date.now() + budget;
       try {

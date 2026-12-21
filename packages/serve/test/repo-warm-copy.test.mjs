@@ -976,6 +976,82 @@ test("a completed mounted checkout survives a lost exec output", { timeout: 60_0
   assert.equal(Buffer.from(await base.read("repo/main.txt")).toString(), "base 1\n");
 });
 
+test("a plain checkout survives lost output on the first attempt and on each retry path", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  for (const mode of ["mount", "borrow", "timeout", "plain"]) {
+    const disk = new FakeArchilDisk();
+    const base = archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${mode}/work`);
+    const calls = [];
+    let held;
+    let outputLost = false;
+    const revoked = [];
+    const workspace = new Proxy(base, {
+      get(target, prop) {
+        if (prop === "exec") return async (argv, options) => {
+          if (outputLost) { calls.push("cleanup"); return target.exec(argv, options); }
+          calls.push(options.mounts?.warm ? "warm" : "plain");
+          if (calls.length === 1 && mode === "mount") throw new Error("mount unavailable");
+          if (calls.length === 1 && (mode === "borrow" || mode === "timeout")) {
+            return { stdout: Buffer.alloc(0), stderr: "", code: mode === "borrow" ? 13 : null, signal: null, timedOut: mode === "timeout", truncated: false };
+          }
+          const result = await target.exec(argv, options);
+          assert.equal(result.code, 0, `${mode}: checkout landed`);
+          outputLost = true;
+          throw new Error("output could not be read back");
+        };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const made = await repoCheckout({ workspace, repo: "acme/widgets", web: `file://${gh}`, branch: `agentrun/${mode}`, ...(mode === "plain" ? {} : { warm: () => ({ key: "repos/acme/widgets.warm" }) }), held: (part) => { held = part; }, mint: MINT, revoke: async (token) => { revoked.push(token); } });
+    await held.end();
+    assert.deepEqual(calls, mode === "plain" ? ["plain"] : ["warm", "plain"], mode);
+    assert.match(made.note, /checked out/, mode);
+    assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), `ref: refs/heads/agentrun/${mode}\n`, mode);
+    assert.equal(Buffer.from(await base.read("repo/main.txt")).toString(), "base 1\n", mode);
+    assert.deepEqual(revoked, [TOKEN], mode);
+  }
+});
+
+test("an unreadable completion marker leaves a possibly completed plain retry alone", { timeout: 60_000 }, async (t) => {
+  const { WorkspaceError } = await import("../dist/workspace/workspace.js");
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  for (const code of ["UNAVAILABLE", "TIMEOUT"]) {
+    const disk = new FakeArchilDisk();
+    const base = archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${code.toLowerCase()}/work`);
+    let calls = 0;
+    let outputLost = false;
+    let held;
+    const workspace = new Proxy(base, {
+      get(target, prop) {
+        if (prop === "read") return async (path) => {
+          if (outputLost && path === "repo/.git/agentrun-complete") throw new WorkspaceError(code, "unavailable");
+          return target.read(path);
+        };
+        if (prop === "exec") return async (argv, options) => {
+          calls++;
+          if (calls === 1) throw new Error("mount unavailable");
+          const result = await target.exec(argv, options);
+          assert.equal(result.code, 0);
+          outputLost = true;
+          throw new Error("output unavailable");
+        };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const made = await repoCheckout({ workspace, repo: "acme/widgets", web: `file://${gh}`, branch: `agentrun/${code.toLowerCase()}`, warm: () => ({ key: "repos/acme/widgets.warm" }), held: (part) => { held = part; } });
+    await held.end();
+    assert.equal(calls, 2, code);
+    assert.match(made.note, /could not be confirmed/, code);
+    assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), `ref: refs/heads/agentrun/${code.toLowerCase()}\n`, code);
+  }
+});
+
 test("slow local verification is cut at the borrow share before the plain retry", { timeout: 40_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
