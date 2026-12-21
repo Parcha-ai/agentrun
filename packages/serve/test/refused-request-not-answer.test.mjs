@@ -11,6 +11,7 @@ import { fauxTable } from "./fixtures/faux-table.mjs";
 const OUTPUT_PRICED = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const SETTLED = ["input_required", "completed", "failed", "cancelled"];
+const ENDED = ["completed", "failed", "cancelled"];
 /** What Claude Code writes as its assistant message when the model proxy answers its request 400. */
 const CLI_WORDS = "API Error: 400 refused before it was sent: spend_cap_reached (out of budget): Not sent: the next step needs at least $0.11, and this run's cap is $0.05.";
 
@@ -86,7 +87,9 @@ for (const harness of ["claude-agent", "codex"]) test(`${harness}: a side reques
   assert.equal((await api("POST", "/agents", agent(id, { harness, instructions: 'Answer "All done.", then ask for a title.' }))).status, 201);
   // $0.15: the answer is booked at $0.10, and the title's least ($0.1024) no longer fits.
   const { run_id } = (await api("POST", `/agents/${id}/runs`, { input: { content: "go" }, max_cost_usd: 0.15 })).body;
-  const { rows } = await follow(api, run_id, SETTLED);
+  // The title's refusal can journal its pause before the turn ends, so the run may read input_required for a moment;
+  // what this row checks is how the run ENDS, so it waits for an end, never a pause (a run left parked times out here).
+  const { rows } = await follow(api, run_id, ENDED);
   const view = (await api("GET", `/runs/${run_id}`)).body;
   assert.deepEqual([view.status, view.result?.final_answer], ["completed", "All done."], JSON.stringify({ status: view.status, pending: view.pending, result: view.result, rows: rows.map((row) => [row.kind, row.summary]) }));
 });

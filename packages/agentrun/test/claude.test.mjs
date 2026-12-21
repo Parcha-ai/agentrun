@@ -62,9 +62,10 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
 
 /** The server. Agents by id (`agents`, each a definition); the run run-7, `status`, its reads answered `runAnswers` in
  *  turn first (a status each) or, with `stall`, never; the attach route answers 101 and the history, or `refused`
- *  ({ status, body }), or `answers` in turn (a status each, then 101); `closeWith` ({ code, reason, afterMs, once }) closes
- *  each socket, once the file `once` names exists when it names one, `endsWith` the status the run reads once it did. */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, cancelAfterMs = 0, unansweredAfter } = {}) {
+ *  ({ status, body }), or `answers` in turn (a status each, then 101); `historyWith101`: the 101 and the history in one
+ *  write; `closeWith` ({ code, reason, afterMs, once }) closes each socket, once the file `once` names exists when it
+ *  names one, `endsWith` the status the run reads once it did. */
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyWith101 = false, cancelAfterMs = 0, unansweredAfter } = {}) {
   const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [] };
   let status = "queued";
   const sockets = new Set();
@@ -95,9 +96,11 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
     const refusal = refused ?? (answers.length ? { status: answers.shift() } : undefined);
     if (refusal) return socket.end(`HTTP/1.1 ${refusal.status} No\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(refusal.body ?? "")}\r\n\r\n${refusal.body ?? ""}`);
     const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    const history = frame(1, JSON.stringify(HISTORY));
+    const head = Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.write(historyWith101 ? Buffer.concat([head, history]) : head);
     // `historyAfterMs`: the history sent that late (a run slow to read its conversation).
-    setTimeout(() => socket.writable && socket.write(frame(1, JSON.stringify(HISTORY))), historyAfterMs);
+    if (!historyWith101) setTimeout(() => socket.writable && socket.write(history), historyAfterMs);
     if (closeWith) setTimeout(async () => {
       while (closeWith.once !== undefined && !existsSync(closeWith.once) && socket.writable) await sleep(20);
       if (endsWith) status = endsWith;
@@ -215,9 +218,10 @@ test("a run this command started whose TUI never comes to it is cancelled, once,
   assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
 });
 
-test("a watching read the server never answers never holds the shell once the TUI is gone", { timeout: 60_000 }, async (t) => {
+test("a server gone quiet never holds the shell once the TUI is gone: not a watching read, nor the wait's own closed socket", { timeout: 60_000 }, async (t) => {
   const { dir, claude, env } = setUp("claude-stalled-read");
-  const { seen, base } = await standIn(t, { stall: true });
+  // The history in the 101's own write: nothing comes after the wait's close, so its own bound alone ends that socket.
+  const { seen, base } = await standIn(t, { stall: true, historyWith101: true });
   const began = Date.now();
   const out = await cli({ ...env, FAKE_STAY_MS: "6500" }, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude], { cwd: dir, timeout: 30_000 });
   assert.equal(out.code, 0, out.err);

@@ -1661,7 +1661,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     // made: the process names the token alone.
     codexAttachPut: async (token) => {
       if (!reads.front || !frontCli || typeof token !== "string") return false;
-      cut.hold([token]);
+      // Carried for the claim's run, which holds it too: what the process writes to the run's record is kept as
+      // written, so a token the run prints is cut from it here (journalTarget's carried cut), as from the lines the
+      // process writes.
+      cut.carry(claim.runId, [token]);
       return putAgentAttach(store, sealKey, claim, { cli: frontCli, port: reads.front.port, token, ...(reads.front.host !== undefined ? { host: reads.front.host } : {}) });
     },
     codexAttachDrop: async () => void (frontCli && (await store.agentAttaches.drop(claim, frontCli))),
