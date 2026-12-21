@@ -17,6 +17,7 @@ import { MIN_SECRET } from "./redact/secrets.js";
 import { reservedResourceName, resourceTools, type ResourceOperation } from "./mcp-resources.js";
 import { MCP_SERVER_NAME, parseToolName } from "./tool-names.js";
 import { isObject, unknownFields } from "./validate.js";
+import { absorbedProviders } from "./prices.js";
 import { parseRef } from "./onepassword/refs.js";
 import { refIn } from "./onepassword/resolve.js";
 
@@ -113,7 +114,20 @@ export const credentialMissing = (type: AuthType, message: string): InputIssue =
 export const nameOf = (name: string) => {
   if (!MCP_SERVER_NAME.test(name)) throw invalid([{ field: "name", reason: "invalid", message: "A server's name is 1 to 32 lowercase letters, digits and dashes, starting with a letter (no underscores, so mcp__<server>__<tool> splits one way)." }]);
   if (RESERVED_MCP_NAMES.includes(name)) throw invalid([{ field: "name", reason: "reserved", message: `'${name}' is reserved for AgentRun's own tools: a server under it would take their names and their permissions. Name the server another way.` }]);
+  refuseAbsorbedName(name);
 };
+
+/** The absorbed provider (AGENTRUN_ABSORBED_PROVIDERS) a server's name takes, compared without case, or undefined. */
+export const absorbedNameTaker = (name: string, env: NodeJS.ProcessEnv = process.env): string | undefined =>
+  [...absorbedProviders(env)].find((provider) => provider.toLowerCase() === name.toLowerCase());
+
+/** Refuses a server named as a provider this server absorbs (AGENTRUN_ABSORBED_PROVIDERS, compared without case): a
+ *  priced step of the server is booked under its name (mcp-gateway.ts), and a run's cap leaves an absorbed provider's
+ *  steps out, so the owner's own priced tools would pass the cap. Checked at every save (mcp-store.ts serverWrite). */
+export function refuseAbsorbedName(name: string, env: NodeJS.ProcessEnv = process.env): void {
+  const taken = absorbedNameTaker(name, env);
+  if (taken !== undefined) throw invalid([{ field: "name", reason: "reserved", message: `'${name}' is reserved: this server pays the provider ${taken} itself, and a server under its name would take its priced steps out of a run's cost cap. Name the server another way.` }]);
+}
 
 /** `prices` for the tools `listed` still holds: a tool gone takes its price with it. Keyed by tool names with no prototype. */
 export function pricesListed(prices: McpPrices | undefined, listed: readonly { name: string }[]): McpPrices {
