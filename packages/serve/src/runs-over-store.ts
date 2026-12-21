@@ -704,8 +704,9 @@ export interface StartDeps {
    *  name) read as one the host holds. `held`: the run holds its computer (hold: true), so a refusal for its model alone
    *  is returned for its launch instead of thrown (computer-held.ts). `noFolder`: a computer held with no agent
    *  (StartOptions.agentless), its computer checked as one that holds no run's folder. Answers, where it does not refuse
-   *  it, the tools the revision names that its run starts without (`leftOut`) and that held run's refusal (`refused`). */
-  runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; mediaOnly?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli; diskRegion?: string; namedDisk?: string }): Promise<StartCheck | undefined>;
+   *  it, the tools the revision names that its run starts without (`leftOut`) and that held run's refusal (`refused`). `hostLogin`: the run is on a model login its host supplies (model-access.ts), so its model
+   *  needs no key here. */
+  runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; mediaOnly?: boolean; hostLogin?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli; diskRegion?: string; namedDisk?: string }): Promise<StartCheck | undefined>;
   /** Why an agentic revision's run cannot start under `capUsd` (and its own model key's budget under `limits`, when it
    *  brings one) with `input`: its
    *  harness sends each request with room for an output its model budget cannot pay for once (cap-short.ts
@@ -1542,7 +1543,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const pinWorkspace = deps.archilRegions && pane !== undefined && !agentless;
   const workspaceDisk = pinWorkspace ? await deps.paneDiskOf?.(entry.agent.id) : undefined;
   // A computer held with no agent is checked as one that holds no run's folder (computer-held.ts NO_AGENT).
-  const checked = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: cap !== undefined, carried, held: hold !== undefined, ...(inlineMedia ? { mediaOnly: true } : {}), ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}), ...(workspaceDisk ? { diskRegion: workspaceDisk.region } : {}), ...(named !== undefined ? { namedDisk: named } : {}) });
+  const checked = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: cap !== undefined, carried, held: hold !== undefined, ...(inlineMedia ? { mediaOnly: true } : {}), ...(modelAccessOf(body.model_access) ? { hostLogin: true } : {}), ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}), ...(workspaceDisk ? { diskRegion: workspaceDisk.region } : {}), ...(named !== undefined ? { namedDisk: named } : {}) });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input
   // a held value is split across two fields of is "[redacted]", so a workflow's title is made of none of it. Only that

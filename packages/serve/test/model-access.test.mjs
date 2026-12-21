@@ -14,7 +14,7 @@ import { agent, serve } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 
 const {
-  claimRefusal, hostLoginModel, hostModelLoginOf, MODEL_ACCESS_CODES: CODES, modelAccessBodyIssues, modelAccessOf,
+  claimRefusal, hostLoginAnswers, hostLoginModel, hostModelLoginOf, MODEL_ACCESS_CODES: CODES, modelAccessBodyIssues, modelAccessOf,
   modelAccessRunIssues, modelLoginServed, withHostModelLogin,
 } = await import("../dist/model-access.js");
 const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
@@ -23,6 +23,9 @@ const { ANTHROPIC_ORIGIN, HarnessUnavailable, providerFor } = await import("../d
 const { withClaudeLogin } = await import("../dist/claude-login.js");
 const { staysInRunner } = await import("../dist/runner/run-child-host.js");
 const { openSqliteStore, sealRunLaunch } = await import("../dist/store/index.js");
+const { prepareLaunch } = await import("../dist/runs-over-store.js");
+const { webModelSpends } = await import("../dist/decisions.js");
+const { MODEL_LOGIN_FLOOR, modelLoginKnown } = await import("../dist/runner/presence.js");
 
 const ACCESS = { kind: "host_login", provider: "claude", connection_id: "conn-0001", generation: 3 };
 const HOST = { launchHook: true, isolation: "uid" };
@@ -86,6 +89,38 @@ test("a run on its host's login is pinned to Anthropic's own Claude model, one t
   ];
   for (const [change, code] of cases) assert.deepEqual(codes(modelAccessRunIssues({ ...ok, ...change }, "agent-model")), [code], JSON.stringify(change));
   assert.deepEqual(modelAccessRunIssues({ ...ok, tools: ["bash"], webSpends: true }, "agent-model"), [], "with no web tool, nothing spends on Jev");
+});
+
+test("web tools spend on the server's key only where its web would: on TypeSafe's key, the operator's route, or the operator's page check beside the run's gateway route; never on the gateway route alone, an OpenRouter key, an unavailable route, or with Jev off", () => {
+  const OPERATOR = { AGENT_MODEL_BASE_URL: GATEWAY, AGENTRUN_JEV_OPERATOR_KEY: "test-operator-key" };
+  assert.equal(webModelSpends({}, false), false, "no Jev at all");
+  assert.equal(webModelSpends({ TYPESAFE_API_KEY: "test-key" }, false), true);
+  assert.equal(webModelSpends({ TYPESAFE_API_KEY: "test-key" }, true), false, "Jev off in the run's plane");
+  assert.equal(webModelSpends({ TYPESAFE_API_KEY: "test-key", AGENTRUN_WEB_JEV_OFF: "1" }, false), false, "Jev off for web tools on the server");
+  assert.equal(webModelSpends({ OPENROUTER_API_KEY: "test-key" }, false), false, "an OpenRouter key never runs the web's Jev");
+  assert.equal(webModelSpends({ AGENT_MODEL_BASE_URL: GATEWAY }, false), false, "the gateway route spends only a run's own key");
+  assert.equal(webModelSpends({ ...OPERATOR, AGENTRUN_JEV_ROUTE: "operator_gateway" }, false), true);
+  assert.equal(webModelSpends({ ...OPERATOR, AGENTRUN_JEV_ROUTE: "run_gateway" }, false), true, "the page check beside the run's route spends the operator's key");
+  assert.equal(webModelSpends({ AGENT_MODEL_BASE_URL: GATEWAY, AGENTRUN_JEV_ROUTE: "run_gateway" }, false), false, "no operator key: only a run's own key");
+  assert.equal(webModelSpends({ AGENT_MODEL_BASE_URL: GATEWAY, AGENTRUN_JEV_ROUTE: "operator_gateway" }, false), false, "unavailable: no operator key");
+  assert.equal(webModelSpends({ TYPESAFE_API_KEY: "test-key", AGENTRUN_JEV_ROUTE: "run_gateway" }, false), false, "unavailable: no gateway, and the hosted route wins over the key");
+});
+
+test("readiness: a start on its host's login is checked as one whose model needs no key here, and a spend cap's price is still asked; any other start is checked as before", async () => {
+  assert.equal(hostLoginAnswers({ model: true }), true, "a model with no key or route here");
+  assert.equal(hostLoginAnswers({ model: true, unpriced: true }), false, "a cap still needs the model's price");
+  assert.equal(hostLoginAnswers({ tool: "web_search" }), false, "a tool is no model");
+  const revision = { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: "anthropic/claude-sonnet-5-5", tools: [] } };
+  const entry = { agent: { id: "coder", name: "coder" }, revision, version: 1 };
+  const seen = [];
+  // The start stops at its readiness check, which records what it was asked.
+  const deps = {
+    runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }), inputIssuesOf: async () => [], explainRun: async (issues) => issues,
+    told: (error) => error, readyFiles: async () => {}, planeEnv: () => ({}), fallbackPlace: async () => ({ mode: "runner" }),
+    runnable: async (_revision, _place, options) => { seen.push(options); throw new Error("stopped at readiness"); },
+  };
+  for (const body of [{}, { model_access: ACCESS }]) await assert.rejects(prepareLaunch(deps, entry, { input: { content: "hi" }, ...body }), /stopped at readiness/);
+  assert.deepEqual(seen.map((options) => options.hostLogin), [undefined, true]);
 });
 
 test("model key admission: a gateway server that holds no key never asks a run on its host's login for one (no 422 model_key_required), and a key beside the login is refused, at its start and on a message, where it would otherwise win", () => {
@@ -193,6 +228,27 @@ test("on the server: capabilities say model_login, a server token alone may send
   assert.equal(malformed.status, 422);
   assert.deepEqual(malformed.body.error.fields.map((field) => [field.field, field.reason, field.code]), [["model_access", "wrong_type", CODES.shape]]);
   assert.deepEqual((await hooked.api("GET", "/runs")).body.runs, [], "nothing was written");
+});
+
+test("a runner of an earlier build would run model_access on a key: a start with it is 503 while one is there, nothing written, and the capability waits for every runner; ordinary starts are taken", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t, { runner: false, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
+  assert.equal((await api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-sonnet-5-5" }))).status, 201);
+  const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 4 };
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1000" });
+  assert.equal(await modelLoginKnown(store.runners), false);
+  const refused = await api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: ACCESS });
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "unavailable");
+  assert.match(refused.body.error.message, /runner-old at 0\.1\.0-beta\.1000/);
+  assert.deepEqual((await api("GET", "/agents/coder/runs")).body.runs, [], "nothing was written");
+  assert.equal((await api("POST", "/agents", agent("writer"))).status, 201);
+  assert.equal((await api("POST", "/agents/writer/runs", { input: { content: "hi" } })).status, 202, "a start without it is taken");
+  // The runner rolled to the floor: the start is checked as any other (this test's server refuses it for its one user).
+  await store.runners.put({ ...runner, version: MODEL_LOGIN_FLOOR });
+  assert.equal(await modelLoginKnown(store.runners), true);
+  const checked = await api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: ACCESS });
+  assert.equal(checked.status, 422, JSON.stringify(checked.body));
+  assert.ok(codes(checked.body.error.fields).includes(CODES.isolation));
 });
 
 test("a console key may start ordinary runs but cannot send model_access (403, by name)", { timeout: 120_000 }, async (t) => {

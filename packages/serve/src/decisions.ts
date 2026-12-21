@@ -99,13 +99,17 @@ export function jevRoute(env: NodeJS.ProcessEnv) {
 }
 
 /** For a run on a model login its host supplies (model-access.ts): whether its web tools would spend a model on a key of
- *  the server's (`env`, the server's): Jev checks and ranks their pages on its own TypeSafe or OpenRouter key, or on its
- *  operator's route, unless Jev is off for web tools (on the server, or in the run's plane: `jevOff`). Jev on the gateway
- *  route spends a run's own model key alone, which such a run holds none of, so it spends nothing there. */
+ *  the server's (`env`, the server's), read from the sources the run's web would use (web-run.ts jevWebOf and
+ *  hostedGuard). Jev's page checks and ranking on the operator's route, or the page check on its operator key beside the
+ *  run's gateway route, spend the operator's key; on TypeSafe's key the server holds, that key. On the gateway route
+ *  with no operator key Jev spends only a run's own model key, which such a run holds none of; an OpenRouter key never
+ *  runs the web's Jev; an unavailable route sends nothing. None while Jev is off for web tools, on the server or in the
+ *  run's plane (`jevOff`). */
 export function webModelSpends(env: NodeJS.ProcessEnv, jevOff: boolean): boolean {
   if (jevOff || webJevOff(env)) return false;
-  const route = jevRoute(env);
-  return route !== undefined && route !== "gateway";
+  const hosted = hostedJev(env);
+  if (hosted) return hosted.route !== "unavailable" && (hosted.provider !== undefined || hosted.guard !== undefined);
+  return handedKeyOf(env, JEV_KEY_ENV) !== undefined;
 }
 
 export function pageGuardStatus(env: NodeJS.ProcessEnv) {

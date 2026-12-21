@@ -112,6 +112,11 @@ export interface ModelAccessRun {
 
 /** The tool that spends on a key of the server's whatever the run's login, refused by name. */
 const PAID_TOOLS = ["fal"] as const;
+/** A start's readiness blocker the host's login answers (server.ts runnable): its model's, for want of a key or a
+ *  route this server holds (runnable.ts Blocker.model), which the login replaces. A price a spend cap needs is no key,
+ *  and stays a blocker. */
+export const hostLoginAnswers = (blocker: { readonly model?: true; readonly unpriced?: true }): boolean => blocker.model === true && blocker.unpriced !== true;
+
 /** The tools whose page checks and ranking spend a model where the server holds a key for it. */
 const WEB_MODEL_TOOLS = ["web_search", "web_fetch", "browser"] as const;
 

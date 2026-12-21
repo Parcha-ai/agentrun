@@ -12,7 +12,7 @@ import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { MODEL_ACCESS_CODES } from "../model-access.js";
-import { refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
+import { refuseModelLoginWhileEarlierRunner, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
 import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
 import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
@@ -145,6 +145,8 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     if (isObject(body) && body.model_access !== undefined && !byServerToken(req)) {
       throw new ApiError("forbidden", "Only a server token can set model_access: the run's host supplies its model login.", { details: { reason: MODEL_ACCESS_CODES.serverToken, field: "model_access" } });
     }
+    // A runner of an earlier build would read the launch without it and run the run on a key: refused while one is there.
+    if (isObject(body) && body.model_access !== undefined) await refuseModelLoginWhileEarlierRunner(store.runners);
     // Open egress for the run's computer (RunCreate `egress`): the host's decision alone, like operator_system. A key made
     // in the console, the owner's or the console's session, and so every workspace member's key, is refused by name.
     if (isObject(body) && body.egress !== undefined && !byServerToken(req)) {
