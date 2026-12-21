@@ -11,7 +11,7 @@
 // machine through a copy at a path of the test's (WarmCopy's `path`), where files, links and FIFOs can be planted.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -536,15 +536,19 @@ test("the token is revoked exactly once on every way out: a stop during the chec
     const folder = join(dir, "runs", "m1");
     await mkdir(folder, { recursive: true });
     const stop = new AbortController();
-    const watch = setInterval(() => { if (proxy.stalled.length > 0) stop.abort(new Error("stopped")); }, 20);
+    let claim;
+    // One timer: the claim is read from the waiting git first, and the stop comes only once it is seen (the git waits on
+    // GitHub until the stop, so it is there to be seen).
+    const watch = setInterval(() => {
+      if (proxy.stalled.length === 0) return;
+      claim ??= claimWaitingOn(proxy.url.replace("http://", ""));
+      if (claim !== undefined) stop.abort(new Error("stopped"));
+    }, 20);
     t.after(() => clearInterval(watch));
     const { revoked, ...keys } = once();
     let part;
-    let claim;
-    const watchClaim = setInterval(() => { claim ??= claimWaitingOn(proxy.url.replace("http://", "")); }, 20);
-    t.after(() => clearInterval(watchClaim));
     const own = await inOwnTmp(dir, () => assert.rejects(repoCheckout({ workspace: localWorkspace(folder), repo: "acme/widgets", input: { content: "x" }, web: proxy.url, branch: "agentrun/m1", ...keys, signal: stop.signal, held: (one) => { part = one; } }), /stopped/));
-    clearInterval(watchClaim);
+    clearInterval(watch);
     assert.deepEqual(revoked, [TOKEN], "a stop during the checkout's exec");
     // The claim's end (its release) takes what the killed exec left: its private folder and its temporary one.
     assert.ok(claim, "the stopped checkout's claim was seen");
@@ -770,6 +774,47 @@ test("a failed borrow's rerun (Mode 1 path): the first attempt's temporary folde
   assert.deepEqual(revoked, [TOKEN], "revoked once, after both execs");
   assert.deepEqual(own.left(), [], "neither attempt's temporary folder is left");
   assert.deepEqual(claimFolders(claimOf(two.repo)), [], "no private folder of the claim is left");
+});
+
+test("a link planted at any name the copy step writes (the tip's, a pack's or index's temporary name, the slow mark) moves nothing: its target is untouched, and the run stays on its own branch", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const upstream = await gitHttp(t, gh);
+  const warm = join(dir, "data", "repos", "acme", "widgets.warm");
+  assert.equal((await checkout(dir, "r1", { web: upstream.url, warm })).made.copy, "built");
+  const head = pushUpstream(gh, "after");
+  // The packs a refresh brings: the same refresh on a twin of the copy names them.
+  const twin = join(dir, "twin", "repos", "acme", "widgets.warm");
+  mkdirSync(join(twin, ".."), { recursive: true });
+  execFileSync("cp", ["-a", warm, twin]);
+  const had = new Set(readdirSync(join(warm, "objects", "pack")));
+  assert.equal((await checkout(dir, "twin", { web: upstream.url, warm: twin })).made.copy, "refreshed");
+  const coming = readdirSync(join(twin, "objects", "pack")).filter((name) => !had.has(name));
+  assert.ok(coming.length > 0, "the refresh brings a pack");
+  // Links planted by a writer of the disk: the tip's old temporary name at the next run's HEAD, and each coming pack's
+  // and index's old temporary name at a victim file.
+  const victim = join(dir, "victim");
+  writeFileSync(victim, "victim\n");
+  const runHead = join(dir, "runs", "r2", CHECKOUT_DIR, ".git", "HEAD");
+  symlinkSync(runHead, join(warm, ".agentrun-tip.part"));
+  for (const name of coming) symlinkSync(victim, join(warm, "objects", "pack", `.${name}.part`));
+  const two = await checkout(dir, "r2", { web: upstream.url, warm });
+  assert.deepEqual([two.made.warm, two.made.copy], ["borrowed", "refreshed"], two.made.note);
+  assert.equal(readFileSync(runHead, "utf8"), "ref: refs/heads/agentrun/r2\n", "the run stays on its own branch");
+  assert.equal(git(two.repo, "rev-parse", "HEAD"), head);
+  assert.equal(readFileSync(victim, "utf8"), "victim\n", "nothing written through a planted link");
+  for (const name of coming) assert.ok(statSync(join(warm, "objects", "pack", name)).isFile(), `${name} landed as a file of the copy's own`);
+  assert.equal(tipOf(warm), head, "the tip is the copy's own file");
+  // The slow mark: a build stopped at its time, its mark's name a link planted at a victim.
+  const slow = await stallingProxy(t, upstream.url, isFullFetch);
+  const other = join(dir, "other", "repos", "acme", "widgets.warm");
+  mkdirSync(other, { recursive: true });
+  symlinkSync(victim, join(other, "agentrun-slow"));
+  const three = await checkout(dir, "r3", { web: slow.url, warm: other, timeoutMs: 12_000 });
+  assert.equal(three.made.copy, "slow", three.made.note);
+  assert.equal(readFileSync(victim, "utf8"), "victim\n", "the slow mark is not written through a planted link");
+  assert.ok(lstatSync(join(other, "agentrun-slow")).isFile(), "the slow mark is the copy's own file");
 });
 
 test("the copy step enters the copy's real folder once (cd -P) and checks where it landed; a link at objects or objects/pack refuses a refresh: nothing is written through a link", { timeout: 120_000 }, async (t) => {

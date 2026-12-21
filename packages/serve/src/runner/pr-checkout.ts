@@ -545,7 +545,9 @@ const READ_NOWAIT = `rd() { [ -f "$1" ] && [ ! -L "$1" ] && dd if="$1" bs=200 co
  *   - The fetch is the whole default branch, into a private repository of the exec's own (borrowing, on a refresh,
  *     through private links to the copy's packs and indexes alone, so only what is new comes), stopped at its time; then
  *     that repository's packs are copied in, each under a temporary name and renamed, a build beside the old copy and
- *     swapped in. Nothing of git runs in the copy; the token is in that one fetch's environment alone. No program of
+ *     swapped in. Every file the step writes in the copy (a pack, its index, the tip, the slow mark) is made fresh under a
+ *     name of its own (mktemp, which refuses a name already there, a link included) and renamed into place, so a link
+ *     planted at any name it writes is replaced, never written through. Nothing of git runs in the copy; the token is in that one fetch's environment alone. No program of
  *     the exec's machine beyond sh, git and coreutils is needed. */
 export const COPY_SCRIPT = `set -u
 url=$1 scope=$2 warm=$3 how=$4 bound=$5 suffix=\${6:-} claim=$7
@@ -553,6 +555,9 @@ IFS= read -r auth || true
 ${GIT_CALLS}
 ${READ_NOWAIT}
 say() { printf 'copy %s\\n' "$1"; exit 0; }
+# A file of the copy written as a fresh one (mktemp: it refuses a name already there, a link included) and renamed into
+# place (mv -T: a rename replaces a link, never writes through it), so a link planted at any name it writes moves nothing.
+put() { t=$(mktemp "./.$2.XXXXXX") && chmod 644 "$t" && printf '%s\\n' "$1" > "$t" && mv -f -T "$t" "$2" || { rm -f "$t"; return 1; }; }
 [ "$bound" -ge 1 ] 2>/dev/null || say no-time
 real() { for p in "$warm" "\${warm%/*}" "\${warm%/*/*}"; do [ ! -L "$p" ] || return 1; done; }
 real && mkdir -p "$warm" 2>/dev/null && real || say refused
@@ -597,7 +602,7 @@ dog=$!
 rc=0; wait "$pid" || rc=$?
 kill "$dog" 2>/dev/null
 if [ "$rc" -ne 0 ]; then
-  if [ -e "$T/fired" ]; then [ "$how" = build ] && printf '%s %s\\n' "$bound" "$(date +%s)" > ${WARM_SLOW}; say slow; fi
+  if [ -e "$T/fired" ]; then [ "$how" = build ] && put "$bound $(date +%s)" ${WARM_SLOW}; say slow; fi
   say failed
 fi
 tip=$(g --git-dir="$W/.git" rev-parse --verify -q 'FETCH_HEAD^{commit}') || say failed
@@ -607,10 +612,10 @@ mkdir -p "$o/pack" || say failed
 for f in "$W"/.git/objects/pack/*.pack "$W"/.git/objects/pack/*.idx; do
   [ -f "$f" ] || continue
   n=\${f##*/}
-  [ -e "$o/pack/$n" ] || { cp "$f" "$o/pack/.$n.part" && mv "$o/pack/.$n.part" "$o/pack/$n"; } || say failed
+  [ -e "$o/pack/$n" ] || { t=$(mktemp "$o/pack/.$n.XXXXXX") && cp "$f" "$t" && chmod 644 "$t" && mv -f -T "$t" "$o/pack/$n"; } || { rm -f "$t"; say failed; }
 done
 if [ "$how" = build ]; then { [ ! -e objects ] || mv objects .old; } && mv .new objects || say failed; rm -rf .old ${WARM_SLOW}; fi
-printf '%s\\n' "$tip" > .${WARM_TIP}.part && mv .${WARM_TIP}.part ${WARM_TIP} || say failed
+put "$tip" ${WARM_TIP} || say failed
 [ "$how" = build ] && say built
 say refreshed
 `;
