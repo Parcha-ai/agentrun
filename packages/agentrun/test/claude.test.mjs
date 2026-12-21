@@ -390,8 +390,13 @@ test("the Claude Code to run: --claude, then CLAUDE_BIN, then the cached pinned 
   rmSync(ran);
   assert.equal(await claudeToRun({ env, io, platform: "linux-x64" }), join(cached, "claude"));
   assert.equal(existsSync(ran), false, "the claude on PATH never run, not even for its version");
-  // A cached one someone else could have changed since it was checked is never run, nor taken as the pinned one.
-  chmodSync(join(cached, ".."), 0o770);
+  // One an older CLI unpacked under umask 002: its inner folder others may write, in a folder no one else may enter.
+  chmodSync(cached, 0o775);
+  assert.equal(await claudeToRun({ env, io, platform: "linux-x64" }), join(cached, "claude"));
+  assert.equal(await pinnedClaude({ env, io: quiet, platform: "linux-x64" }), join(cached, "claude"), "nothing fetched again");
+  // A cached one someone else could have changed since it was checked is never run, nor taken as the pinned one: every
+  // folder above the one others may write lets them in.
+  for (const path of [join(cached, "..", ".."), join(cached, "..")]) chmodSync(path, 0o755);
   assert.equal(await claudeToRun({ env, io, platform: "linux-x64" }), own, "the one on PATH at the pinned version instead");
   await assert.rejects(pinnedClaude({ env, io: quiet, platform: "linux-x64" }), (error) => error instanceof PinError && /holds no Claude Code 2\.1\.286 this user alone could have changed since it was checked: remove that folder/.test(error.message));
   assert.equal(cacheOf({ XDG_CACHE_HOME: "relative/cache" }), join(homedir(), ".cache", "agentrun"), "a relative XDG_CACHE_HOME passed over");
