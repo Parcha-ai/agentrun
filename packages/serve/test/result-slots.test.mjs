@@ -5,11 +5,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { queryObjects } from "node:v8";
 import { openSqliteStore } from "../dist/store/index.js";
 import { hookServer, until } from "./trigger-support.mjs";
 
 const { mintSecret } = await import("../dist/standard-webhooks.js");
-const { connectorResultCheckOf, RESULT_SLOTS, startLearningRelay, writeLearningJudge } = await import("../dist/learning-judge.js");
+const { askThroughStore, connectorResultCheckOf, RESULT_SLOTS, startLearningRelay, writeLearningJudge } = await import("../dist/learning-judge.js");
 const { guardResult } = await import("../dist/result-guard.js");
 const { logRecordOf } = await import("../dist/otel/logs.js");
 
@@ -145,4 +146,47 @@ for (const surface of ["web", "mcp"]) test(`a ${surface} check the host could no
     assert.equal(asked, calls);
     if (action === "withhold") assert.equal(result.text, answers[1]?.reason_class === "violence" && calls === 2 ? "LINE-B" : "LINE-A");
   }
+});
+
+/** A store with `free` result slots whose every reserved ask is answered at once. `taken` names them as they reserve. */
+function slots(free) {
+  const rows = new Map(), taken = [];
+  const settings = {
+    async putIfAbsent(key, value) {
+      if (rows.size >= pool.free) return undefined;
+      rows.set(key, value);
+      taken.push(value.ask.result_text);
+      return value;
+    },
+    async get(key) { const row = rows.get(key); return row && { ...row, state: "answered", verdict: { keep: true }, answeredAt: Date.now() }; },
+    async removeIf(key) { return rows.delete(key); },
+    async replaceIf() { return false; },
+  };
+  const pool = { free, taken };
+  let n = 0;
+  pool.ask = (name, signal) => askThroughStore(settings, { ...question("web_fetch", name), event_id: `res_${name}_${n++}` }, Date.now() + 30_000, { pollMs: 1 }, signal);
+  return pool;
+}
+
+test("waiters take slots in the order they asked, past one that stops waiting", { timeout: 20_000 }, async () => {
+  const pool = slots(0);
+  const stop = new AbortController();
+  const asks = ["a", "b", "c", "d", "e"].map(name => pool.ask(name, name === "c" ? stop.signal : undefined));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  stop.abort();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(pool.taken, []);
+  pool.free = 1;
+  await Promise.all(asks);
+  assert.deepEqual(pool.taken, ["a", "b", "d", "e"]);
+});
+
+test("a finished check leaves nothing behind in its line", { timeout: 30_000 }, async () => {
+  const pool = slots(RESULT_SLOTS);
+  const run = async count => { for (let i = 0; i < count; i++) assert.deepEqual(await pool.ask("x"), { keep: true }); pool.taken.length = 0; };
+  await run(10);
+  const before = queryObjects(Array, { format: "count" });
+  await run(1000);
+  const kept = queryObjects(Array, { format: "count" }) - before;
+  assert.ok(kept < 500, `${kept} arrays kept after 1000 checks`);
 });

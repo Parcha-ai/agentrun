@@ -538,7 +538,8 @@ const slotQueues = new Map<boolean, Promise<unknown>>();
 async function inSlotTurn(mcp: boolean, reserve: () => Promise<boolean>, until: number, now: () => number, poll: () => Promise<void>, stop?: AbortSignal): Promise<boolean> {
   const before = slotQueues.get(mcp) ?? Promise.resolve();
   let done!: () => void;
-  slotQueues.set(mcp, Promise.all([before, new Promise<void>((resolve) => { done = resolve; })]));
+  // The map holds only the last link, which resolves to nothing: a link that resolved to the ones before would keep them all.
+  slotQueues.set(mcp, Promise.all([before, new Promise<void>((resolve) => { done = resolve; })]).then(() => undefined));
   let first = false;
   void before.then(() => { first = true; });
   const last = until - RESULT_ANSWER_MS;
