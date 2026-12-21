@@ -125,7 +125,7 @@ import { heldJev } from "./held-jev.js";
 import { needsOf } from "../run-secrets.js";
 import { bindJev, hostedJev } from "../jev-operator.js";
 import { webCheckFor } from "./web-check.js";
-import { emailModeOf, type EmailSendQuestion, emailSendOf, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
+import { emailModeOf, type EmailSendQuestion, emailSendOf, readLearningJudge, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
@@ -148,6 +148,7 @@ import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
 import { runnerSendDay } from "../browser-sends.js";
 import { launchOnItsDisk, personStarted, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { claimRefusal, MODEL_ACCESS_CODES } from "../model-access.js";
+import { runnerModelLogin } from "./host-model-login.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, RunRow, Store } from "../store/store.js";
 import type { MonidPinBody } from "../store/index.js";
@@ -1419,6 +1420,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       if (!plan) return undefined;
       return { state: plan.state, models: [...plan.models], token: handed(plan).token, refused: (sent: string) => plan.refused(sent), watch: (listener: (tokens: string[]) => void) => plan.watch(listener) };
     },
+    // A run on a model login its host supplies (model-access.ts): its process's ask for the login, put to the host with
+    // what this runner reads of the claim itself (the run, its epoch and turn, its launch's connection and generation)
+    // and, from the process, its public key and a refused token's fingerprint alone, each checked for its shape. What
+    // comes back is the host's envelope sealed to that key, or a typed refusal: this runner holds no key that opens it,
+    // carries nothing of it into its redactor (none would ever forget it) and logs the outcome's code alone.
+    modelLogin: (ask) => runnerModelLogin({ settings: store.settings, data: deps.data, sealKey, log }, claim, launch.modelAccess, ask),
     // The claim's own login, as this runner reads the claim (its harness, its place, no model key of its own), whatever
     // the process names: its access token alone, read again at each ask and renewed here when it must be (near its end, or
     // refused); never its folder or its refresh token. Each token is carried into the runner's redactor for this run
@@ -1439,6 +1446,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     // no login read for the first two, LOGIN_MACHINE_NEEDS_SERVER_USER for the last), so none reaches here on a login. The
     // process reads no setting or machine id.
     claudeLogin: async () => {
+      // A run on its host's login never goes on this machine's own (model-access.ts): its claim read none.
+      if (launch.modelAccess) return undefined;
       if (keyless) return undefined;
       const at = reads.login;
       if (!at) return undefined;
@@ -2071,11 +2080,14 @@ export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data"
       isolation: isolation.kind, harness, inRunner: runsInRunner(harness, launch), personStarted: personStarted(launch),
       learns: launch.learning !== undefined, subagents: launch.subagents?.enabled === true, model: launch.model,
       modelKey: (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, runId)) !== undefined,
-      // No runner of this build fetches a host's login yet: every such claim is refused here, never run on a key.
-      source: false,
+      // This runner asks its server's launch hook for the login (heldFor modelLogin), so it has a source where the server
+      // says it has a hook to ask (its learning_judge row's relay); a row that can't be read is none.
+      source: await readLearningJudge(deps.store.settings).then((row) => row !== "unreadable" && row?.relay === true, () => false),
     });
     // Its login missing is the sign-in its harness needs (failure harness_signin); any other is the run refused here.
     if (refusal) throw new ClaimRefused(refusal.words, { failure: refusal.code === MODEL_ACCESS_CODES.noSource ? "harness_signin" : "refused" });
+    // A process of its own, on no login of this machine's and no key: its login comes from its host alone, per ask.
+    return OFF_LOGIN;
   }
   // A recipe's harness reads its install, its check's note and its owner's sign-in, each the server user's alone: never
   // opened to a slot's user (the sign-in least of all), so where each run is a user of its own it is refused here. And a

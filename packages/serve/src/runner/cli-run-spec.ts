@@ -88,6 +88,8 @@ import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
+import { hostModelLogin, type HostModelLogin } from "./host-model-login.js";
+import { withHostModelLogin } from "../model-access.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
@@ -525,6 +527,15 @@ export async function runLoginOf(deps: Pick<CliSpecDeps, "store" | "data" | "env
   return handed && heldTokenLogin(handed, hold);
 }
 
+/** The claim's model login its host supplies, asked of its runner (held.ts modelLogin) from this process alone: a run's
+ *  own process, a user of its own (claimRefusal refused it anywhere else). A runner that reached here with its seal key
+ *  holds the claim itself, where its private key would sit beside every other run's secrets: refused, never asked. */
+function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey">, access: NonNullable<RunLaunch["modelAccess"]>, claim: Claim, hold: (values: string[]) => void): HostModelLogin {
+  const seam = deps.sealKey === undefined ? runnerSeam() : undefined;
+  if (!seam) throw new ClaimRefused("This run is on a model login its host supplies, which only a run's own process asks for and opens, and this claim runs in its runner.", { failure: "harness_signin" });
+  return hostModelLogin({ ask: (ask) => seam.modelLogin(ask), claim, access, hold });
+}
+
 /**
  * One claimed CLI run's AdapterRunSpec, built from its launch record and its revision.
  *
@@ -859,8 +870,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // In a run's own process (no seal key) each login token its runner hands is carried too, as the runner carries it
   // (run-child-host.ts claudeLogin): the native journals of the run's sessions cut it before they name a record.
   const holdLogin = deps.sealKey ? hold : (values: string[]) => { hold(values); run.redact.carry(claim.runId, values); };
-  const login = sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, holdLogin);
-  const env = withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login);
+  // A run on a model login its host supplies (model-access.ts, host-model-login.ts) asks for it in this process alone, on
+  // a key pair made here for the claim, and never reads this machine's own login: its claim read none.
+  const hostLogin = launch.modelAccess && !sendsNoModelKey(launch, deps.env ?? {}) ? hostLoginOf(deps, launch.modelAccess, claim, holdLogin) : undefined;
+  if (hostLogin) holds.hold({ hostLogin });
+  const login = hostLogin || launch.modelAccess || sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, holdLogin);
+  const env = withHostModelLogin(withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login), hostLogin);
   // A plan-billed recipe's keys saved for its harness alone (harness-keys.ts), opened at each claim for this run's harness
   // and no other (a run's own process asks its runner, which opens its claim's own: held.ts harnessKeys), held by the
   // redactors, and laid on the adapter's environment alone, never enumerable (layHarnessKeys): the tools' plane copies
@@ -899,6 +914,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const window = heldRefusal === undefined ? chosenWindow(entry, env, chosen) : undefined;
   if (heldRefusal === undefined) {
     await planBeforeRun(env, chosen.model);
+    // On its host's login: one ask before the run, so a host that refuses (or answers nothing, or an envelope that does
+    // not open here) fails the claim in its typed words before the CLI starts.
+    if (hostLogin) await hostLogin.token();
     if (login && entry.priceModel(env, chosen.model).provider === CLAUDE_LOGIN_PROVIDER) {
       // On a token: one read before the run, refused in its words (signed out, near its end) as the CLI's own check is.
       if (loginByToken(login)) await login.token();
