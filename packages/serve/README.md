@@ -6588,6 +6588,32 @@ The server, the store's relay and the runner carry ciphertext alone.
    asks again when the token has under a minute left, and once after each refusal: the runner never renews a token
    itself. The token goes when the claim is let go, with the worker's process.
 
+#### A sealed model login kept on the workspace's disk
+
+EXPERIMENTAL. A host can keep the login behind each connection on the workspace's own disk (`POST /v2/workspace/disk`),
+one sealed object per connection, where `features.model_login_store` is true (this server keeps workspace disks):
+
+```sh
+curl -sX PUT "$AGENTRUN_BASE_URL/workspace/disk/model-logins/conn-0001" -H "authorization: Bearer $AGENTRUN_API_KEY" \
+  -H "content-type: application/octet-stream" --data-binary @login.sealed
+```
+
+- **Calls.** `PUT` replaces the object whole and answers `{connection_id, version, size_bytes}`; `GET` answers the bytes
+  as they were sent; `DELETE` is 204 whether or not one was there. `{connection_id}` is the id a run's `model_access`
+  names. `version` is the bytes' SHA-256, also the `ETag`. `If-Match` on a `PUT` or `DELETE` refuses another version
+  (`412 precondition_failed`, `details.version` the one there). It is read and applied in turn within one server process;
+  two processes writing one connection at once can both pass it, so a host with several writers keeps its own lease.
+- **Size.** 1 byte to 64 KiB (`limits.sealed_model_login_max_bytes`); over it is `413 payload_too_large`.
+- **Who.** The server's own token, sent for no person (no `AgentRun-Caller`). A key made in the console, a signed-in page
+  and a token sent for a person are `403 forbidden` with `details.reason` `model_login_store_server_token`.
+- **Where.** `.model-logins/` at the disk's root. The disk's file routes, its MCP tools and a pane's `desk_write` refuse
+  that folder for every verb, and no list names it.
+- **Send ciphertext alone.** A pane mounts the whole disk read-only at `/ws`, so an agent's commands can read an object,
+  and a runner holds the disk's account key, so it can overwrite, delete or put back an older one. Seal the login under a
+  key this server never holds. Name the workspace, the person, the provider, the connection, its generation and its
+  version in the seal's authenticated data, and check them against your own record when you open it. This server keeps the
+  bytes, never opens them and never hands them to a run: a run's token comes from the hook above.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:

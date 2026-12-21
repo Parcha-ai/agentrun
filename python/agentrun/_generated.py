@@ -11622,6 +11622,7 @@ class Features(_FeaturesRequired, total=False):
     run_onepassword: bool
     github_operator: bool
     model_login: bool
+    model_login_store: bool
     operator_system: bool
     egress_open: bool
     run_mcp_grants: bool
@@ -11868,6 +11869,7 @@ class _LimitsRequired(TypedDict):
 
 class Limits(_LimitsRequired, total=False):
     fal_quote_max_body_bytes: int
+    sealed_model_login_max_bytes: int
     free_model_requests: int
 
 
