@@ -61,9 +61,9 @@ test("a model priced higher past an input size gets its window under that size o
   }
 });
 
-test("a model with no price tier under its window keeps the window it had: Anthropic's own Opus 5.5 names none, so pi takes its 200k stand-in", async () => {
+test("a model with no price tier under its window keeps the window it had: Anthropic's own Opus 5.5 takes its catalog 1M", async () => {
   const route = await routeOf("anthropic/claude-opus-5-5", { ANTHROPIC_API_KEY: KEY }, "default", PI_WIRES);
-  assert.equal(route.like?.contextWindow, undefined);
+  assert.equal(route.like?.contextWindow, 1_000_000);
   assert.equal(route.contextWindow, 1_000_000);
   const sol = await routeOf("openrouter/openai/gpt-6.1-sol", ENV, "default", PI_WIRES);
   assert.equal(sol.like?.contextWindow, 272_000, "gpt-6.1-sol stays at its 272k tier");

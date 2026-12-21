@@ -101,7 +101,7 @@ export interface ModelRoute {
 }
 
 
-type PiModel = { id: string; provider: string; api: string; baseUrl?: string; cost: RouteCost; maxTokens?: number; reasoning?: boolean; contextWindow?: number; input?: readonly string[]; inputLimits?: unknown; thinkingLevelMap?: ThinkingLevelMap; toolsAs?: ToolsAs };
+type PiModel = { id: string; provider: string; api: string; baseUrl?: string; cost: RouteCost; maxTokens?: number; reasoning?: boolean; contextWindow?: number; input?: readonly string[]; inputLimits?: unknown; thinkingLevelMap?: ThinkingLevelMap; toolsAs?: ToolsAs; compat?: { readonly forceAdaptiveThinking?: boolean } };
 /** The wires a caller of routeOf speaks when it names none: Anthropic's Messages alone. */
 const MESSAGES_ONLY: readonly Wire[] = ["anthropic-messages"];
 type PiModels = { getModel(provider: string, id: string): unknown; streamSimple(model: never, context: never, options?: never): AsyncIterable<PiEvent> };
@@ -167,7 +167,10 @@ async function routeFor(model: string | PinnedModel | undefined, env: NodeJS.Pro
     const headers = gatewayHeadersAt(env, origin);
     // The server's own Anthropic key, unless the model gateway fills ANTHROPIC_API_KEY (a run's model key, or the gateway's).
     const own = env.ANTHROPIC_API_KEY && anthropicKeyIsServers(env) ? { key: "anthropic" } : {};
-    return { ...route, ...heldOn(), provider: { api: "anthropic-messages", origin, credential: () => env.ANTHROPIC_API_KEY ?? env.ANTHROPIC_AUTH_TOKEN ?? "", ...(headers ? { headers } : {}), ...own } };
+    // Its session takes the catalog's settings, or pi's stand-ins would drop its level and hold its answer to 32,000; a
+    // model the catalog marks adaptive asks its level as an effort, as it takes no token budget.
+    const like = { ...settings, ...(target.compat?.forceAdaptiveThinking ? { adaptiveThinking: true } : {}) };
+    return { ...route, ...heldOn(), provider: { api: "anthropic-messages", origin, credential: () => env.ANTHROPIC_API_KEY ?? env.ANTHROPIC_AUTH_TOKEN ?? "", ...(headers ? { headers } : {}), ...own }, like };
   }
   // A Claude model of serve's gateway (model.ts gatewayWire), for a caller that speaks Messages: the gateway itself, on
   // Messages, so the prompt cache marks pi-ai puts on the request reach it (provider.ts).
