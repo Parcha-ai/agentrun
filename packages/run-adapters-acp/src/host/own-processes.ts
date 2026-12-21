@@ -55,6 +55,13 @@ const statRead = (read: (path: string) => string, proc: string, pid: number): St
   return { state: fields[0] ?? "", forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, group: Number(fields[2]), session: Number(fields[3]), start: Number(fields[19]) };
 };
 
+/** Whether a read of a process's /proc entry failed because the process is gone (ENOENT, ESRCH). Any other failure
+ *  (EMFILE, ENFILE, ENOMEM) tells nothing about the process. */
+const goneBy = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ESRCH";
+};
+
 /** statRead, undefined when it cannot be read. */
 const statOf = (read: (path: string) => string, proc: string, pid: number): Stat | undefined => {
   try {
@@ -80,11 +87,17 @@ const readText = (path: string) => readFileSync(path, "utf8");
 export const startOf = (pid: number, proc = "/proc", read = readText): number | undefined => statOf(read, proc, pid)?.start;
 
 /** Whether the process read as started at `start` has ended since: gone, its pid another's, or a zombie its parent has
- *  not reaped. False when `start` was not read: then it cannot be told. */
+ *  not reaped. False when `start` was not read, or its stat cannot be read for any reason but its end (EMFILE): then it
+ *  cannot be told. */
 export const endedSince = (pid: number, start: number | undefined, proc = "/proc", read = readText): boolean => {
   if (start === undefined) return false;
-  const now = statOf(read, proc, pid);
-  return now === undefined || now.start !== start || now.state === "Z" || now.state === "X";
+  let now: Stat;
+  try {
+    now = statRead(read, proc, pid);
+  } catch (error) {
+    return goneBy(error);
+  }
+  return now.start !== start || now.state === "Z" || now.state === "X";
 };
 
 /** Whether this host's /proc lists a process's children (Linux with CONFIG_PROC_CHILDREN): only then are an agent's
@@ -271,33 +284,46 @@ export function launchSeen(root: number, { proc = "/proc", read = readText }: { 
 /** Adds each group a look's processes (`below`) are in to `seen`, with the session it is in and each process as a
  *  member with its start, and each session one of them leads: what a trip or a stop ends (endGroups), the agent's own
  *  group among them. A member that this look did not reach is kept while it is still the process read (a helper whose
- *  parent ended, which no walk reaches), and dropped once it has ended. A group with no member left is kept while a
- *  process is in it still, in its session (a child a supervisor left as it ended, its parent gone, that no walk
- *  reaches): Linux gives a group's id to no other group while one process is in it, so a group that holds one from read
- *  to read is the same group. The first read that finds it empty forgets it. One read of the host's processes (`list`)
- *  tells, taken only while such a group is kept, at most once each HELD_READ_EVERY_MS (by `clock`), and done once each
- *  is found; between two reads such a group is kept. Linux gives out pids in turn, so its id could go to another group
- *  in that time only if the host's pids wrapped round in full within it. */
+ *  parent ended, which no walk reaches), and dropped once a read shows it ended (endedSince). A group read again in
+ *  another session (its leader left it, then led a session of its own, which gives it its pid as group) keeps its
+ *  members: each is still ended by its pid. A group with no member left is kept while a process is in it still, in its
+ *  session (a child a supervisor left as it ended, its parent gone, that no walk reaches): Linux gives a group's id to
+ *  no other group while one process is in it, so a group that holds one from read to read is the same group. The first
+ *  read that finds it empty forgets it. One read of the host's processes (`list`) tells, taken only while such a group
+ *  is kept, at most once each HELD_READ_EVERY_MS (by `clock`), and done once each is found; between two reads such a
+ *  group is kept, and so is each after a read that fails (EMFILE, ENFILE) until one succeeds. Linux gives out pids in
+ *  turn, so its id could go to another group in that time only if the host's pids wrapped round in full within it. */
 export function groupsSeen(below: readonly OwnProcess[], seen: Seen, { proc = "/proc", read = readText, list = pidsIn(proc), clock = () => performance.now() }: Looks = {}): void {
   for (const p of below) {
     if (p.session === p.pid) seen.sessions.add(p.pid);
     if (p.group === undefined || p.session === undefined || p.start === undefined) continue;
     let group = seen.groups.get(p.group);
-    if (group === undefined || group.session !== p.session) seen.groups.set(p.group, (group = { session: p.session, members: new Map() }));
+    if (group === undefined || group.session !== p.session) seen.groups.set(p.group, (group = { session: p.session, members: group?.members ?? new Map() }));
     group.members.set(p.pid, p.start);
   }
   const reached = new Set(below.map((p) => p.pid));
-  for (const { members } of seen.groups.values()) for (const [pid, start] of members) if (!reached.has(pid) && statOf(read, proc, pid)?.start !== start) members.delete(pid);
+  for (const { members } of seen.groups.values()) for (const [pid, start] of members) if (!reached.has(pid) && endedSince(pid, start, proc, read)) members.delete(pid);
   const emptied = new Set([...seen.groups].filter(([, group]) => group.members.size === 0).map(([id]) => id));
   if (emptied.size === 0) return;
   const at = clock();
   if (seen.heldReadAt !== undefined && at - seen.heldReadAt < HELD_READ_EVERY_MS) return;
   seen.heldReadAt = at;
   const held = new Set<number>();
-  for (const pid of list()) {
-    const stat = statOf(read, proc, pid);
-    if (stat !== undefined && emptied.has(stat.group) && seen.groups.get(stat.group)?.session === stat.session) held.add(stat.group);
-    if (held.size === emptied.size) break;
+  try {
+    for (const pid of list()) {
+      let stat: Stat;
+      try {
+        stat = statRead(read, proc, pid);
+      } catch (error) {
+        if (goneBy(error)) continue;
+        throw error;
+      }
+      if (emptied.has(stat.group) && seen.groups.get(stat.group)?.session === stat.session) held.add(stat.group);
+      if (held.size === emptied.size) break;
+    }
+  } catch {
+    // Read in part, no group is known empty: each is kept.
+    return;
   }
   for (const id of emptied) if (!held.has(id)) seen.groups.delete(id);
 }
@@ -312,8 +338,7 @@ function signalIfStill(pid: number, start: number | undefined, signal: NodeJS.Si
   try {
     now = statRead(read, proc, pid).start;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (!stopped || code === "ENOENT" || code === "ESRCH") return false;
+    if (!stopped || goneBy(error)) return false;
     now = start;
   }
   if (now !== start) return false;
@@ -332,27 +357,49 @@ function signalIfStill(pid: number, start: number | undefined, signal: NodeJS.Si
  *  into a group of another session (setpgid); and all of a session's processes descend from its leader: each process in
  *  such a group is the launch's, read or not (one forked twice, or a child a supervisor left as it ended, its parent
  *  gone, that no walk reaches). Else (another session in it, or a session not made below the launch) nothing is sent to
- *  its id. Either way each member read in it that is still that process is ended on its own too: one that left for a
- *  group of its own in the same session (setpgid) is in no group ended whole. */
+ *  its id. Either way each member read in it that is still that process is ended on its own too, though the host cannot
+ *  be read: one that left for a group of its own in the same session (setpgid) is in no group ended whole. */
 export function endGroups(seen: Seen, { proc = "/proc", read = readText, kill = killProcess, list = pidsIn(proc) }: EndOptions = {}): void {
-  const now = new Map<number, number[]>();
-  for (const pid of list()) {
-    const stat = statOf(read, proc, pid);
-    if (stat !== undefined && seen.groups.has(stat.group)) now.set(stat.group, [...(now.get(stat.group) ?? []), stat.session]);
-  }
-  for (const [id, group] of seen.groups) {
-    seen.groups.delete(id);
-    if (!Number.isInteger(id) || id <= 1 || id === process.pid) continue;
-    const sessions = now.get(id) ?? [];
-    if (sessions.length > 0 && sessions.every((session) => session === group.session) && seen.sessions.has(group.session)) {
-      try {
-        kill(-id, "SIGKILL");
-      } catch {
-        // Ended already.
+  try {
+    const now = new Map<number, number[]>();
+    for (const pid of list()) {
+      const stat = statOf(read, proc, pid);
+      if (stat !== undefined && seen.groups.has(stat.group)) now.set(stat.group, [...(now.get(stat.group) ?? []), stat.session]);
+    }
+    for (const [id, group] of seen.groups) {
+      if (!Number.isInteger(id) || id <= 1 || id === process.pid) continue;
+      const sessions = now.get(id) ?? [];
+      if (sessions.length > 0 && sessions.every((session) => session === group.session) && seen.sessions.has(group.session)) {
+        try {
+          kill(-id, "SIGKILL");
+        } catch {
+          // Ended already.
+        }
       }
     }
-    for (const [pid, start] of group.members) signalIfStill(pid, start, "SIGKILL", { proc, read, kill });
+  } finally {
+    for (const { members } of seen.groups.values()) for (const [pid, start] of members) signalIfStill(pid, start, "SIGKILL", { proc, read, kill });
+    seen.groups.clear();
   }
+}
+
+/** One look of the watch (`look`), as a timer runs it: whatever it throws (a read of /proc that failed, EMFILE or
+ *  ENFILE, or any other fault) stays in it, since a throw out of a timer ends the process that serves every run. The
+ *  watch cannot see then, so the run ends (fails closed): `trip` is handed why, with the error as `say` says it. A trip
+ *  that throws stays in it too. */
+export function watchedLook(look: () => void, who: string, trip: (words: string, fields: Record<string, unknown>) => void, say: (error: unknown) => string = (error) => (error instanceof Error ? error.message : String(error))): () => void {
+  return () => {
+    try {
+      look();
+    } catch (error) {
+      try {
+        const said = say(error);
+        trip(`the watch of the processes below ${who} failed (${said}), so what it starts cannot be judged`, { error: said });
+      } catch {
+        // Ending already: nothing more can be done from a timer.
+      }
+    }
+  };
 }
 
 /** The most walks the last look below the launch takes (endBelow) before it ends what it stopped. */

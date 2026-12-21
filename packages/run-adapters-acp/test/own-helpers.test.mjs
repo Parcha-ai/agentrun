@@ -17,7 +17,7 @@ const test = (name, options, fn) => (fn === undefined ? nodeTest(name, { timeout
 const LINUX = process.platform === 'linux' && existsSync(`/proc/${process.pid}/task/${process.pid}/children`);
 const sha = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
 const { helpersAmong, resolveHelpers } = await import('../dist/host/own-helpers.js');
-const { endBelow, endedSince, endGroups, groupsSeen, launchSeen, ownProcesses, readAgain, startOf, strayOf, EXEC_GRACE_MS } = await import('../dist/host/own-processes.js');
+const { endBelow, endedSince, endGroups, groupsSeen, launchSeen, ownProcesses, readAgain, startOf, strayOf, watchedLook, EXEC_GRACE_MS } = await import('../dist/host/own-processes.js');
 
 // The recorded tree (fixtures/helper-tree.json) and the helper list that names it, as a recipe's module would write one
 // for the release it pins: the runtime's paths as installed, the scripts by their sha256.
@@ -341,6 +341,85 @@ test('groupsSeen: a group whose members read have all ended is kept while a proc
   assert.deepEqual(killed, [], 'and left alone');
 });
 
+test('groupsSeen: a read of the host that fails (EMFILE, ENFILE), whole or for one process, keeps each group kept, and the next read 2 s on that succeeds forgets an empty one; a member whose stat cannot be read is kept', () => {
+  const proc = scratch();
+  const failing = (code) => () => { throw Object.assign(new Error(code), { code }); };
+  let scans = 0;
+  const look = (seen, now, ms, list) => {
+    const at = procAt(proc, now);
+    groupsSeen([], seen, { ...at, list: () => ((scans += 1), (list ?? at.list)()), clock: () => ms });
+  };
+  // Group 80, its supervisor ended, nothing in it: a read that fails keeps it, and is not taken again within 2 s.
+  const seen = seenOf({ 80: [80, [[80, 5]]] }, [80]);
+  assert.doesNotThrow(() => look(seen, {}, 0, failing('EMFILE')));
+  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, []]], 1], 'the host unread: kept');
+  look(seen, {}, 1000, failing('ENFILE'));
+  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, []]], 1], 'within 2 s of that read: not read again, kept');
+  // Listed, but one process's stat fails with EMFILE: no group is known empty.
+  const { read } = procAt(proc, {});
+  const partly = (path) => (path === join(proc, '90', 'stat') ? failing('EMFILE')() : read(path));
+  groupsSeen([], seen, { proc, read: partly, list: () => [90], clock: () => 2100 });
+  assert.deepEqual(groupsIn(seen), [[80, 80, []]], 'a process unread: kept');
+  look(seen, {}, 4200);
+  assert.deepEqual(groupsIn(seen), [], 'the next read 2 s on that succeeds finds it empty and forgets it');
+  // A member no walk reaches whose stat read fails for another reason than its end is kept; one gone (ENOENT) is not.
+  const members = seenOf({ 70: [70, [[70, 5], [71, 6]]] }, [70]);
+  const emfile = (path) => (path === join(proc, '71', 'stat') ? failing('EMFILE')() : procAt(proc, { 70: [70, 5] }).read(path));
+  groupsSeen([], members, { proc, read: emfile, list: () => [70] });
+  assert.deepEqual(groupsIn(members), [[70, 70, [[70, 5], [71, 6]]]], 'its stat unread (EMFILE): kept');
+  groupsSeen([], members, procAt(proc, { 70: [70, 5] }));
+  assert.deepEqual(groupsIn(members), [[70, 70, [[70, 5]]]], 'gone (ENOENT): dropped');
+  // endedSince says the same: a stat that cannot be read for another reason does not say a process ended.
+  assert.equal(endedSince(71, 6, proc, emfile), false, 'EMFILE');
+  assert.equal(endedSince(71, 6, proc, procAt(proc, {}).read), true, 'ENOENT');
+});
+
+test('groupsSeen: a group read again in another session keeps the members read in it; one that left for a group of its own, its parent gone, is still ended by its pid', () => {
+  const proc = scratch();
+  // Group 50, in session 40 made below the launch: its leader 50 (started at 700) and 51 (started at 710) read in it.
+  const seen = seenOf({ 50: [40, [[50, 700], [51, 710]]] }, [40]);
+  // 51 moves to group 70 and its parent ends; 50 moves to another group, then leads a session of its own, so group 50
+  // shows up again in session 50.
+  const now = { 50: [50, 700, 50], 51: [70, 710, 40] };
+  groupsSeen([{ pid: 50, parent: 1, argv: ['x'], group: 50, session: 50, start: 700 }], seen, procAt(proc, now));
+  assert.deepEqual(groupsIn(seen), [[50, 50, [[50, 700], [51, 710]]]], 'its new session, its members kept');
+  const killed = [];
+  endGroups(seen, { ...procAt(proc, now), kill: (pid, signal) => killed.push([pid, signal]) });
+  assert.deepEqual(killed, [[-50, 'SIGKILL'], [50, 'SIGKILL'], [51, 'SIGKILL']], 'the group in its new session whole, and 51 by its pid');
+});
+
+test('endGroups: the host cannot be listed (EMFILE): each member read is still ended by its pid, and the error is thrown on', () => {
+  const proc = scratch();
+  const seen = seenOf({ 50: [50, [[50, 700], [51, 710]]] }, [50]);
+  const killed = [];
+  const emfile = () => { throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' }); };
+  assert.throws(() => endGroups(seen, { ...procAt(proc, { 50: [50, 700], 51: [50, 710] }), list: emfile, kill: (pid, signal) => killed.push([pid, signal]) }), /EMFILE/);
+  assert.deepEqual([killed, seen.groups.size], [[[50, 'SIGKILL'], [51, 'SIGKILL']], 0], 'each member by its pid; each group forgotten');
+});
+
+test('watchedLook: a look that throws, as a timer runs it, trips the run with why and throws nothing out of the timer', async () => {
+  const trips = [];
+  const look = watchedLook(() => { throw Object.assign(new Error('EMFILE: too many open files, scandir \'/proc\''), { code: 'EMFILE' }); }, 'the agent', (words, fields) => trips.push([words, fields]));
+  // Two looks, each run by a timer as the watch runs it: a throw out of one would end this process (an uncaught
+  // exception, which fails the row).
+  for (let i = 0; i < 2; i += 1) await new Promise((resolve) => setTimeout(() => {
+    resolve();
+    look();
+  }, 1));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(trips.length, 2, 'each look that throws hands the trip why (the run says it once)');
+  assert.match(trips[0][0], /^the watch of the processes below the agent failed \(EMFILE: too many open files, scandir '\/proc'\), so what it starts cannot be judged$/);
+  assert.deepEqual(trips[0][1], { error: 'EMFILE: too many open files, scandir \'/proc\'' });
+  // A trip that throws, and a `say` that cuts what it says, stay in it too; a look that throws nothing trips nothing.
+  assert.doesNotThrow(() => watchedLook(() => { throw new Error('x'); }, 'it', () => { throw new Error('ending'); })());
+  const said = [];
+  watchedLook(() => { throw new Error('a key k-123'); }, 'it', (words) => said.push(words), () => 'cut')();
+  assert.deepEqual(said, ['the watch of the processes below it failed (cut), so what it starts cannot be judged']);
+  const none = [];
+  watchedLook(() => {}, 'it', (words) => none.push(words))();
+  assert.deepEqual(none, []);
+});
+
 test('endBelow: each process below is stopped and killed, its start read as it is signalled; a signal or a read that fails leaves none stopped', () => {
   const proc = scratch();
   // The launch, 100 (started at 10), and below it 101, 102, 103, all in its group and session.
@@ -367,7 +446,7 @@ test('endBelow: each process below is stopped and killed, its start read as it i
   // endGroups throws (the pid list cannot be read): every process stopped is killed all the same.
   const failed = run({ list: () => { throw new Error('EIO'); } });
   assert.match(String(failed.thrown), /EIO/);
-  assert.deepEqual(failed.kills, [100, 101, 102, 103], 'none left stopped');
+  assert.deepEqual(failed.kills, [100, 101, 102, 103, 100, 101, 102, 103], 'each member by its pid, then each stopped: none left stopped');
   // A stopped process whose stat cannot be read as it is killed (EMFILE: no file left to open) is killed all the same; one
   // gone (ENOENT) is not.
   for (const [code, killed] of [['EMFILE', true], ['ENOENT', false]]) {

@@ -391,7 +391,7 @@ test('(ownTools refused) a watch refusal during the session write is kept for th
     },
     options: {
       log(message, fields) {
-        if (message.startsWith('acp: the agent ran something of its own')) watchedPid = fields.pid;
+        if (message.startsWith('acp: the own-process watch ends the run')) watchedPid = fields.pid;
       },
     },
   });

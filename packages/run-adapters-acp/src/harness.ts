@@ -31,7 +31,7 @@ import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
-import { agentWay, argvOf, childrenListed, endBelow, groupsSeen, launchSeen, ownProcesses, strayOf } from "./host/own-processes.js";
+import { agentWay, argvOf, childrenListed, endBelow, groupsSeen, launchSeen, ownProcesses, strayOf, watchedLook } from "./host/own-processes.js";
 import { helpersAmong, resolveHelpers, type ResolvedHelper } from "./host/own-helpers.js";
 
 /** The agent's session id, one record each time a new agent session is opened. */
@@ -419,13 +419,14 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
   /** Under ownTools "refused", why the agent ran something of its own (ACP_CODES.ownToolRan), once it has: the run ends,
    *  and this harness starts no agent again. */
   let tripped: string | undefined;
-  /** The agent ran something of its own under ownTools "refused": the turn fails in `words`, everything below the launch
-   *  ends with every group one was seen in (rt.ownEnd, run by the agent's kill before it kills, and again for an agent
-   *  that has exited), and the run is halted. Said once; a second sighting changes nothing. */
+  /** The agent ran something of its own under ownTools "refused", or the watch could not see what it ran: the turn fails
+   *  in `words`, everything below the launch ends with every group one was seen in (rt.ownEnd, run by the agent's kill
+   *  before it kills, and again for an agent that has exited), and the run is halted. Said once; a second sighting
+   *  changes nothing. */
   const trip = (rt: Runtime, words: string, fields: Record<string, unknown>) => {
     if (tripped) return;
     tripped = `${ACP_CODES.ownToolRan}: ${words}; the run ends here and the agent is not started again`;
-    log("acp: the agent ran something of its own though its own tools are refused; its process group is ended", fields);
+    log("acp: the own-process watch ends the run, its own tools being refused; everything below the agent is ended", { reason: words, ...fields });
     const turn = rt.current?.turn;
     if (turn) {
       turn.limitHit = tripped;
@@ -938,7 +939,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           // the agent's), and the sessions made below it: a trip or a stop ends them. The launch's own group and session
           // among them, for an agent that ends first and leaves a helper in it.
           const { start: rootStart, seen } = launchSeen(pid);
-          const look = () => {
+          // Run by a timer: a throw from any read in it (EMFILE, ENFILE) trips this run (watchedLook), never the runner.
+          const look = watchedLook(() => {
             const below = ownProcesses(pid);
             groupsSeen(below, seen);
             // Kept only once the start has found it (rt.ownFind, after initialize): until then it is read afresh on
@@ -951,7 +953,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
             const stray = strayOf(below, way, (p) => bridge(p) || helped.has(p.pid));
             // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
             if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid });
-          };
+          }, recipe.label ?? recipe.id, (words, fields) => trip(rt, words, fields), said);
           rt.ownLook = look;
           rt.ownFind = () => {
             rt.ownWay = agentWay(pid, argvOf(pid), ownProcesses(pid), layers, own);
