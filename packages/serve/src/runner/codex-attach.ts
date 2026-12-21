@@ -251,8 +251,50 @@ async function boxCodex(client: ComputerClient, version: string, integrity: Read
   return unb64(r.stdout).trim();
 }
 
-/** A sandbox the session holds now, with its Codex. */
-type Held = { readonly client: ComputerClient; readonly codex: string };
+/** A sandbox the session holds now, with its Codex, and the variables every model command in it is given (boxEnv). */
+type Held = { readonly client: ComputerClient; readonly codex: string; readonly env?: Readonly<Record<string, string>> };
+
+/** The dev box image's services' variables a model command is given: where its PostgreSQL and Valkey (Redis's protocol)
+ *  answer, as `agentrun-dev-services start` prints them. */
+export const DEV_SERVICES_ENV: readonly string[] = Object.freeze(["DATABASE_URL", "REDIS_URL", "PGHOST", "PGPORT", "PGUSER"]);
+/** How long the services' start may take: a first start makes the cluster. */
+export const DEV_SERVICES_MS = 90_000;
+
+/** The variables `agentrun-dev-services start` printed (`export NAME=value ...` lines), DEV_SERVICES_ENV's alone, each a
+ *  value with no space, quote or shell character. */
+export function devServicesEnv(printed: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const line of printed.split("\n")) {
+    for (const pair of line.replace(/^\s*export\s+/, "").trim().split(/\s+/)) {
+      const at = pair.indexOf("=");
+      const name = pair.slice(0, at);
+      const value = pair.slice(at + 1);
+      if (at > 0 && DEV_SERVICES_ENV.includes(name) && /^[A-Za-z0-9@:/._-]{1,512}$/.test(value)) env[name] = value;
+    }
+  }
+  return env;
+}
+
+/** The dev box image's PostgreSQL and Valkey, started once a sandbox is made, where its image has `agentrun-dev-services`:
+ *  as a process of their own that leaves them running to the sandbox's end (orphans "keep"), never inside a model's
+ *  command, whose end ends what it started (computer test/docker/dev-services-lasting.docker.test.mjs). Their variables
+ *  (devServicesEnv), or none where the image has no helper or its start fails or takes past DEV_SERVICES_MS: told in
+ *  the log, never the session's failure. */
+export async function devServices(client: ComputerClient, signal: AbortSignal, log?: (line: string) => void): Promise<Record<string, string>> {
+  try {
+    const found = await call<{ exitCode: number | null }>(client, "exec.run", { argv: ["sh", "-c", "command -v agentrun-dev-services"], timeoutMs: 10_000 }, { signal });
+    if (found.exitCode !== 0) return {};
+    const started = await call<{ id: string }>(client, "process.start", { argv: ["agentrun-dev-services", "start"], cwd: BOX_CWD, orphans: "keep" }, { signal });
+    const waited = await call<{ running: boolean; exitCode?: number | null }>(client, "process.wait", { id: started.id, timeoutMs: DEV_SERVICES_MS }, { signal });
+    const read = await call<{ data: string }>(client, "process.read", { id: started.id, stream: "stdout", offset: 0 }, { signal });
+    const env = waited.running || waited.exitCode !== 0 ? {} : devServicesEnv(unb64(read.data));
+    log?.(Object.keys(env).length ? `codex-attach: the box's PostgreSQL and Redis are up (${Object.keys(env).join(", ")})` : "codex-attach: the box's PostgreSQL and Redis did not start");
+    return env;
+  } catch (e) {
+    log?.(`codex-attach: the box's PostgreSQL and Redis did not start: ${(e as Error).message.slice(0, 200)}`);
+    return {};
+  }
+}
 
 /** The session's sandbox: one at a time, made on the first need and shared by every need until it is let go, once nothing
  *  has worked on the session's clock for `idleMs`: never while a command or a model turn runs. Each user names what it does when the
@@ -419,10 +461,13 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
       // DaemonClient would discard the reply and the only ID with which to stop the process.
       client = made.client;
       await guarded(async () => {
-        imageNames = await boxImageNames(made.client, stopped.signal, log);
+        imageNames = [...(await boxImageNames(made.client, stopped.signal, log)), ...Object.keys(made.env ?? {})];
       });
       await guarded(async () => {
-        const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true });
+        // The box's own variables (boxEnv) in exec-server's environment, which each model command's is cut from: their
+        // names are added to the command's list (imageNames).
+        const env = made.env && Object.keys(made.env).length ? { env: made.env } : {};
+        const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true, ...env });
         if (stopped.signal.aborted) {
           await call(made.client, "process.signal", { id: proc.id, signal: "KILL" }).catch(() => undefined);
           return;
@@ -891,7 +936,9 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         const found = opts.boxBinary ?? (await longCall((signal) => boxCodex(made.client, version, ATTACH_CODEX_INTEGRITY, signal)));
         if (lost || endingBridge.aborted) throw new Error("the sandbox is no longer held");
         log?.(`codex-attach: Codex ${version} in the sandbox at ${found}`);
-        self = { client: made.client, codex: found, release: () => made.release() };
+        const services = await longCall((signal) => devServices(made.client, signal, log));
+        if (lost || endingBridge.aborted) throw new Error("the sandbox is no longer held");
+        self = { client: made.client, codex: found, env: services, release: () => made.release() };
         return self;
       } catch (error) {
         await made.release().catch(() => undefined);

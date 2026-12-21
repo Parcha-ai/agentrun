@@ -1,0 +1,63 @@
+// What a hosted Codex session's box gives every model command beside the image's own (codex-attach.ts): the dev box
+// image's PostgreSQL and Valkey, started once as a process of their own that leaves them running (orphans "keep": a
+// model's command ends what it starts, computer test/docker/dev-services-lasting.docker.test.mjs), and their variables
+// in exec-server's environment with their names on each command's list.
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { test } from "node:test";
+import { activityClock } from "../dist/runner/activity-clock.js";
+import { bridgeConnection, devServices, devServicesEnv } from "../dist/runner/codex-attach.js";
+
+const b64 = (text) => Buffer.from(text, "utf8").toString("base64");
+const PRINTED = "export DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres\nexport REDIS_URL=redis://127.0.0.1:6379/0\nexport PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres\n";
+const SERVICES = { DATABASE_URL: "postgresql://postgres@127.0.0.1:5432/postgres", REDIS_URL: "redis://127.0.0.1:6379/0", PGHOST: "127.0.0.1", PGPORT: "5432", PGUSER: "postgres" };
+
+test("the services' variables are the five they print, each a plain value: nothing else printed is taken", () => {
+  assert.deepEqual(devServicesEnv(PRINTED), SERVICES);
+  assert.deepEqual(devServicesEnv("export PATH=/tmp/evil\nexport DATABASE_URL='x y'\nexport REDIS_URL=$(id)\nnoise\n"), {});
+});
+
+test("the services start once, as a process of their own that leaves them running, where the image has the helper; none where it has not", async () => {
+  const calls = [];
+  const client = (found) => ({
+    async call(method, params) {
+      calls.push({ method, params });
+      if (method === "exec.run") return { ok: true, value: { exitCode: found ? 0 : 1 } };
+      if (method === "process.start") return { ok: true, value: { id: "p1" } };
+      if (method === "process.wait") return { ok: true, value: { running: false, exitCode: 0 } };
+      if (method === "process.read") return { ok: true, value: { data: b64(PRINTED) } };
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  assert.deepEqual(await devServices(client(true), new AbortController().signal), SERVICES);
+  assert.deepEqual(calls.find(({ method }) => method === "process.start").params, { argv: ["agentrun-dev-services", "start"], cwd: "/workspace", orphans: "keep" });
+  calls.length = 0;
+  assert.deepEqual(await devServices(client(false), new AbortController().signal), {});
+  assert.deepEqual(calls.map(({ method }) => method), ["exec.run"], "no helper: nothing started");
+});
+
+test("exec-server starts with the box's variables, and each model command's list names them", { timeout: 10_000 }, async () => {
+  const starts = [];
+  let written = "";
+  const reading = Promise.withResolvers();
+  const client = {
+    async call(method, params) {
+      if (method === "process.start") return starts.push(params), { ok: true, value: { id: "x" } };
+      if (method === "process.write") return (written += Buffer.from(params.data, "base64").toString("utf8")), { ok: true, value: {} };
+      if (method === "process.read") return reading.promise;
+      if (method === "process.signal") return { ok: true, value: {} };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const box = { get: async () => ({ client, codex: "/codex", env: SERVICES }), drop: async () => {} };
+  const ws = Object.assign(new EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, send() {}, close() { this.readyState = 3; this.emit("close"); } });
+  bridgeConnection(ws, box, new Set(), { underClaim: (operation) => operation(), clock: activityClock() });
+  ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize", params: {} })));
+  ws.emit("message", Buffer.from(JSON.stringify({ id: 2, method: "process/start", params: { argv: ["true"], envPolicy: { includeOnly: ["PATH"] } } })));
+  for (let i = 0; i < 100 && !written.includes("process/start"); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(starts, [{ argv: ["/codex", "exec-server", "--listen", "stdio"], cwd: "/workspace", stdin: true, env: SERVICES }]);
+  const frame = JSON.parse(written.split("\n").find((line) => line.includes("process/start")));
+  assert.deepEqual(frame.params.envPolicy.includeOnly, ["PATH", ...Object.keys(SERVICES)]);
+  ws.close();
+  reading.resolve({ ok: true, value: { data: "", nextOffset: 0, exited: true } });
+});
