@@ -389,8 +389,8 @@ async function* events(body, heard) {
 /** The longest line `rowLine` prints, in characters; a longer one is cut and ends with an ellipsis. */
 const LINE_MAX = 200;
 /** Characters a row's text loses before it reaches a terminal: C0 and C1 controls (escape sequences among them), line
- *  and paragraph separators, and bidirectional overrides and isolates, each run of them one space. */
-export const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g;
+ *  and paragraph separators, zero-width and bidirectional controls, and tags, each run of them one space. */
+export const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]+/gu;
 /** A row's text made safe to print on one line: the run's text (a model's, a tool's, a person's) never moves the cursor
  *  or recolours the terminal. */
 export const printable = (text) => String(text).replace(UNPRINTABLE, " ").replace(/ {2,}/g, " ").trim();

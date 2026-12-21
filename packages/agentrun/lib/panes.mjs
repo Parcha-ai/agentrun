@@ -32,9 +32,17 @@ async function paneAgent({ values, env, io, cli, target, say }) {
   return agent;
 }
 
+const COLUMN_MAX = 128;
+const cell = (value, suffix = "") => {
+  const text = plain(value);
+  const limit = COLUMN_MAX - suffix.length;
+  if (text.length <= limit) return text + suffix;
+  return `${text.slice(0, limit - 1).replace(/[\ud800-\udbff]$/, "")}…${suffix}`;
+};
+
 /** The panes as a table: name, run, CLI, state (with "stopping" when a stop was asked of it) and folder, padded. */
 export function panesTable(panes) {
-  const rows = [["NAME", "RUN", "CLI", "STATE", "FOLDER"], ...panes.map((one) => [plain(one.name), plain(one.run_id), plain(one.cli ?? "?"), `${plain(one.state)}${one.stopping === true ? " (stopping)" : ""}`, plain(one.folder)])];
+  const rows = [["NAME", "RUN", "CLI", "STATE", "FOLDER"], ...panes.map((one) => [cell(one.name), cell(one.run_id), cell(one.cli ?? "?"), cell(one.state, one.stopping === true ? " (stopping)" : ""), cell(one.folder)])];
   // A loop, not Math.max(...): a server with no maximum may list more panes than a call takes arguments.
   const widths = rows[0].map(() => 0);
   for (const row of rows) row.forEach((cell, i) => (widths[i] = Math.max(widths[i], cell.length)));

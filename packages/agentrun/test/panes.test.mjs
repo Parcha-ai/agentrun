@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { againCommand, PANE_NAME } from "../lib/pane.mjs";
+import { panesTable } from "../lib/panes.mjs";
 import { checkout } from "./pane-support.mjs";
 import { cli, scratch } from "./support.mjs";
 
@@ -259,6 +260,36 @@ test("a token refused (401, 403) by the panes routes or the agent lookup exits 4
     const bound = await cli({ ...env, GIT_DIR: git }, ["panes", "ls", "--base-url", lookup.base]);
     assert.equal(bound.code, 4, `lookup ${status}: ${bound.err}`);
   }
+});
+
+test("panes ls caps each cell before one long value can widen every row", () => {
+  const long = "x".repeat(1024);
+  const short = { name: "main", run_id: "run-7", cli: "codex", state: "running", folder: "work" };
+  const rows = panesTable([{ name: long, run_id: long, cli: long, state: long, stopping: true, folder: long }, ...Array(2000).fill(short)]).split("\n");
+  assert.equal(rows.length, 2002);
+  assert.equal(rows.at(-1).length, 4 * (128 + 2) + short.folder.length);
+  const cut = `${"x".repeat(127)}…`;
+  assert.equal(rows[1], [cut, cut, cut, `${"x".repeat(116)}… (stopping)`, cut].join("  "));
+  const run = "r".repeat(128);
+  const table = panesTable([{ run_id: run, folder: `${"x".repeat(126)}🌍/more` }]);
+  assert.ok(table.includes(run));
+  assert.ok(table.endsWith(`${"x".repeat(126)}…`));
+});
+
+test("panes ls and rm clean zero-width characters, direction marks and tags from terminal output", async (t) => {
+  const { env } = scratch("panes-marks");
+  const marked = "a\u200bb\u200cc\u200dd\u200ee\u200ff\u061cg\ufeffh\u{e0001}i\u{e0020}j\u{e0041}k\u{e007f}l";
+  const { base } = await panesServer(t, {
+    panes: { panes: [{ name: marked }], max_panes: null },
+    removals: { live: [409, { error: { code: "pane_live", message: marked } }] },
+  });
+  const run = (...args) => cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["panes", ...args, "--agent", "widget", "--base-url", base]);
+  const ls = await run("ls");
+  assert.equal(ls.code, 0, ls.err);
+  assert.match(ls.out, /^a b c d e f g h i j k l  /m);
+  const rm = await run("rm", "live");
+  assert.equal(rm.code, 1);
+  assert.match(rm.err, /pane_live: a b c d e f g h i j k l\n$/);
 });
 
 test("agentrun panes ls with no maximum lists 200,000 panes as one table", { timeout: 120_000 }, async (t) => {
