@@ -1,13 +1,19 @@
 // A gateway model's output ceiling is never more than what serves it takes: a listed maximum under 32,000 is asked as it
 // is, and the cap holds the request at it.
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
-import { agent, follow, responsesEndpoint, serve, withEnv } from "./support.mjs";
+import { agent, follow, responsesEndpoint, scratch, serve, withEnv } from "./support.mjs";
 
 const { catalogPrices, GATEWAY_OUTPUT, GATEWAY_OUTPUT_MOST, gatewayOutputCeiling, providerModels } = await import("../dist/model.js");
 const { messagesFetch, routeOf } = await import("../dist/runner/model-route.js");
 const { capModelOf, PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
 const { claudeOf, loweredCeiling } = await import("../dist/adapters.js");
+const { harnessOf, HARNESS_MODULES_ENV } = await import("../dist/harness-table.js");
+const { openTierProxies } = await import("../dist/runner/adapters/pi.js");
+const { modelPortFor } = await import("@parcha/agentrun-kernel");
+const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
 const { beforeRequestOf, pricingOf } = await import("@parcha/agentrun-kernel/kernel/cap");
 
 const QWEN = 16_384;
@@ -83,3 +89,56 @@ test("Claude Code on the gateway is given a ceiling under 32,000 to hold each re
   assert.deepEqual(given.map((options) => options.maxOutputTokens), [QWEN, undefined]);
   assert.deepEqual(loweredCeiling({ ...needs("qwen3.8-27b", QWEN), model: { provider: "openrouter", modelId: "qwen/qwen3.8-27b" } }), {}, "not the gateway's");
 });
+
+test("a harness run from the table (Goose's way) is given a ceiling under 32,000 for its adapter's proxy", async (t) => {
+  const path = join(await scratch(t), "acme.mjs");
+  writeFileSync(path, `export const entries = (_builtins, kit) => ({ acme: kit.adapterEntry({
+  id: "acme", label: "Acme", wire: "anthropic-messages", steer: false, rerunsStarted: false, recoversCutAnswers: 0,
+  runMib: 64, thinking: ["high"], ownModel: false,
+  install: { npmLine: "acme install", spec: "acme@1.0.0", codes: { install: "ACME_MISSING", pins: "ACME_PINS" } },
+  nativeTools: {}, policy: () => ({ route: () => undefined }),
+}, (launch) => ({ id: "acme", launched: launch.maxOutputTokens })) });\n`);
+  const env = { ...process.env, ...gatewayEnv("http://127.0.0.1:9/v1", "agent-model/qwen3.8-27b"), [HARNESS_MODULES_ENV]: JSON.stringify([path]) };
+  const adapter = await harnessOf(env, "acme").adapter(env, { model: { provider: "agent-model", modelId: "qwen3.8-27b" }, models: { getModel: () => ({ maxTokens: QWEN }) } });
+  assert.equal(adapter.launched, QWEN);
+});
+
+for (const small of ["qwen3.8-27b", "gpt-4o", "gpt-4o-mini"]) {
+  test(`a tier's request is held to its own model's ceiling, not the session's: ${small} beside Claude`, async (t) => {
+    const endpoint = await responsesEndpoint(t, "Done.", 10);
+    const env = { ...process.env, ...gatewayEnv(endpoint.url, "claude-sonnet-5-5"), AGENT_MODEL_FAST: small, AGENT_MODEL_FAST_PRICE: "1,2", AGENT_MODEL_STRONG: "claude-opus-5-5", AGENT_MODEL_STRONG_PRICE: "3,4" };
+    const tiers = new Map();
+    for (const tier of ["fast", "strong"]) tiers.set(tier, await routeOf(undefined, env, tier, PI_WIRES));
+    const capModels = new Map([...tiers.values()].map((route) => [route.model, capModelOf(route)]));
+    const held = [];
+    const beforeRequest = beforeRequestOf({ capUsd: () => 1_000, modelOf: (id) => capModels.get(id) });
+    const booking = await modelPortFor(await (await memorySessionStore()).open("s1"), {
+      key: "s1",
+      beforeRequest: async (request) => {
+        const verdict = await beforeRequest(request);
+        held.push([request.model, verdict.holdUsd, request.inputTokensMax]);
+        return verdict;
+      },
+    });
+    const proxies = await openTierProxies(tiers, booking.models, (text) => text);
+    t.after(() => proxies.close());
+    for (const tier of ["fast", "strong"]) {
+      const port = proxies.port("node", tier);
+      // Each tier's proxy speaks its own model's wire: Claude's is Messages, the others' Responses.
+      const messages = port.api === "anthropic-messages";
+      assert.equal(messages, tier === "strong", `${port.model}'s wire is ${port.api}`);
+      const answer = await fetch(`${port.url}${messages ? "/v1/messages" : "/v1/responses"}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${port.key}`, "content-type": "application/json", ...(messages ? { "anthropic-version": "2023-06-01" } : {}) },
+        body: JSON.stringify(messages
+          ? { model: port.model, max_tokens: GATEWAY_OUTPUT, stream: true, messages: [{ role: "user", content: "Say hi." }] }
+          : { model: port.model, max_output_tokens: GATEWAY_OUTPUT, stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "Say hi." }] }] }),
+      });
+      assert.equal(answer.status, 200, `${tier} ${port.model} ${port.api} ${port.key === undefined}: ${await answer.text()}`);
+    }
+    assert.deepEqual(endpoint.bodies.map((body) => [body.model, body.max_output_tokens ?? body.max_tokens]), [[small, QWEN], ["claude-opus-5-5", GATEWAY_OUTPUT]]);
+    for (const [[model, holdUsd, input], output] of [[held[0], QWEN], [held[1], GATEWAY_OUTPUT]]) {
+      assert.ok(Math.abs(holdUsd - pricingOf(capModels.get(model).price)(input, output)) < 1e-9, `${model}: ${holdUsd}`);
+    }
+  });
+}
