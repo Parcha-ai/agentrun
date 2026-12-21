@@ -84,3 +84,18 @@ test("a services helper still running at its bound is killed, and none of its va
   assert.deepEqual(calls.find(({ method }) => method === "process.wait").params, { id: "hung", timeoutMs: 90_000 });
   assert.deepEqual(calls.find(({ method }) => method === "process.signal")?.params, { id: "hung", signal: "KILL" }, "killed at its bound");
 });
+
+test("a name the box's own environment already sets (an image built from the dev one with its own DATABASE_URL) is the image's: the services' value is never given over it", async () => {
+  const client = {
+    async call(method) {
+      if (method === "files.stat") return { ok: true, value: { type: "file" } };
+      if (method === "process.start") return { ok: true, value: { id: "p1" } };
+      if (method === "process.wait") return { ok: true, value: { running: false, exitCode: 0 } };
+      if (method === "process.read") return { ok: true, value: { data: b64(PRINTED) } };
+      if (method === "exec.run") return { ok: true, value: { exitCode: 0, stdout: b64("PATH=/usr/bin\0DATABASE_URL=postgresql://the-image/db\0") } };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const { DATABASE_URL: _image, ...rest } = SERVICES;
+  assert.deepEqual(await devServices(client, new AbortController().signal), rest);
+});

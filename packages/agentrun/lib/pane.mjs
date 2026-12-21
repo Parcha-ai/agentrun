@@ -421,6 +421,7 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
       const listedNow = ownAgentOf(again, own, name, harness, definition.instructions);
       if (listedNow) {
         io.stderr.write(`${say}: agent ${listedNow}, made for you\n`);
+        if (definition.computer) await toPaneComputer({ cli, target, io, say, agents: again, listed: listedNow, computer: definition.computer });
         return listedNow;
       }
       // Still taken, with none listed as made: the CLI's agent whose instructions were edited since, when it is the one
@@ -428,6 +429,8 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
       const edited = ownCandidates(again, own, name, harness);
       if (edited.length === 1 && AGENT_ID.test(edited[0])) {
         io.stderr.write(`${say}: agent ${edited[0]}, made for you (its instructions edited)\n`);
+        // Its instructions are the person's, its computer still the CLI's to upgrade when no one chose one (toPaneComputer).
+        if (definition.computer) await toPaneComputer({ cli, target, io, say, agents: again, listed: edited[0], computer: definition.computer });
         return edited[0];
       }
       // No agent under the id in either list: one removed (archived, then purged) still holds it, and no create under it

@@ -302,7 +302,11 @@ export async function devServices(client: ComputerClient, signal: AbortSignal, l
     // A helper still running at its bound (hung): ended, so it holds nothing of the box's, and none of its variables given.
     if (waited.running) await call(client, "process.signal", { id: started.id, signal: "KILL" }, { signal }).catch(() => undefined);
     const read = await call<{ data: string }>(client, "process.read", { id: started.id, stream: "stdout", offset: 0 }, { signal });
-    const env = waited.running || waited.exitCode !== 0 ? {} : devServicesEnv(unb64(read.data));
+    // A name the box's environment already has (an image built from the dev one that sets its own DATABASE_URL) is the
+    // image's: never given over it.
+    const box = await call<{ exitCode: number | null; stdout: string }>(client, "exec.run", { argv: ["env", "-0"], timeoutMs: IMAGE_ENV_READ_MS }, { signal }).catch(() => undefined);
+    const has = new Set(box?.exitCode === 0 ? unb64(box.stdout).split("\0").map((kv) => kv.slice(0, kv.indexOf("="))).filter(Boolean) : []);
+    const env = waited.running || waited.exitCode !== 0 ? {} : Object.fromEntries(Object.entries(devServicesEnv(unb64(read.data))).filter(([name]) => !has.has(name)));
     log?.(Object.keys(env).length ? `codex-attach: the box's PostgreSQL and Redis are up (${Object.keys(env).join(", ")})` : "codex-attach: the box's PostgreSQL and Redis did not start");
     return env;
   } catch (e) {

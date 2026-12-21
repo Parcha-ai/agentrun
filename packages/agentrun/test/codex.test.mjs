@@ -1345,6 +1345,15 @@ test("on AgentRun cloud outside a checkout, agentrun codex runs the caller's own
   assert.ok(kept.err.includes(`agentrun codex: agent ${A_AGENT}, made for you (its instructions edited)\n`), kept.err);
   assert.deepEqual(one.seen.runs.map((run) => run.agent), [A_AGENT]);
   assert.deepEqual(one.seen.created, []);
+  // Its instructions are the person's, and it chose no computer: upgraded as any of the caller's, its instructions kept.
+  assert.deepEqual(one.seen.updates.map(({ body }) => body.definition), [{ ...edited.definition, computer: DEV_COMPUTER }], "the edited agent upgraded, its words kept");
+  const filledEdited = { agent_id: A_AGENT, definition: { ...edited.definition, computer: { kind: "sandbox", provider: "archil", cpus: 1, memory_mb: 2048 } } };
+  const fill = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [filledEdited] });
+  assert.equal((await cli(three.env, ["codex", "--base-url", fill.base, "--codex", three.codex], { cwd: dir3 })).code, 0);
+  assert.deepEqual(fill.seen.updates.map(({ body }) => body.definition.computer), [DEV_COMPUTER], "and from the server's fill");
+  const chosen = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [{ agent_id: A_AGENT, definition: { ...edited.definition, computer: { kind: "sandbox", provider: "archil", cpus: 2, memory_mb: 4096 } } }] });
+  assert.equal((await cli(three.env, ["codex", "--base-url", chosen.base, "--codex", three.codex], { cwd: dir3 })).code, 0);
+  assert.deepEqual(chosen.seen.updates, [], "a computer the person chose is left alone");
   const other = `wabc-team-${A_ID}`;
   const two2 = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [edited, { agent_id: other, definition: { id: other, name: "codex", harness: "codex", instructions: "Review." } }] });
   const unsure = await cli(three.env, ["codex", "--base-url", two2.base, "--codex", three.codex], { cwd: dir3 });
