@@ -1,0 +1,304 @@
+// Grok Build's model proxy, driven with the requests Grok 2.0.25 sent behind a recording origin (fixtures/grok-requests.json:
+// its headers and bodies, with the vendor's prompt and tool texts and every id replaced by stand-ins), on the kernel's
+// booking: what reaches the provider, what is answered here, what is refused, what an answer may ask Grok to run, and how
+// each paid request is booked and capped. No binary, no model: the provider is the fake origin.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { applyGrok, GROK_BUILTINS, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck } from '@parcha/agentrun-harness-acp';
+import { fakeAnthropic } from './fake-anthropic.mjs';
+
+// Every request here but the peer case's comes from this test's own process, never Grok's: the peer check is off for
+// them, and enforced for that case alone.
+const PEER_CHECK_ENV = 'AGENTRUN_MODEL_PROXY_PEER_CHECK';
+process.env[PEER_CHECK_ENV] = 'off';
+
+const MODEL = 'grok-4.7';
+const PROVIDER_KEY = 'provider-key-the-agent-never-holds';
+const RECORDED = JSON.parse(readFileSync(new URL('./fixtures/grok-requests.json', import.meta.url), 'utf8'));
+const CALLER = fileURLToPath(new URL('./fixtures/peer-caller.cjs', import.meta.url));
+/** $3 in, $15 out per million tokens. */
+const RATES = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 };
+const price = (_model, u) => (u.input * RATES.input + u.output * RATES.output + u.cacheRead * RATES.cacheRead + (u.cacheWrite ?? 0) * RATES.cacheWrite) / 1e6;
+
+/** A recorded request's body, its model the session's, with `extra` over it. */
+const recorded = (name, extra = {}) => ({ ...structuredClone(RECORDED[name].body), model: MODEL, ...extra });
+/** A recorded request's headers, with the session's key where Grok put its key. */
+const headersOf = (name, key, extra = {}) => {
+  const out = {};
+  for (const [k, v] of Object.entries(RECORDED[name].headers)) out[k] = v.replace('<key>', key).replace('<model>', MODEL);
+  return { ...out, ...extra };
+};
+const CALL = (input) => ({ tool: 'CallMcpTool', input: { server: 'agentrun', toolName: 'echo', description: 'Echo the text', arguments: { text: 'hi' }, ...input } });
+
+/** A proxy from the factory, on a booking of the session's own records, its origin the fake answering by `step`. */
+async function started(t, { cap, usage, step, caller } = {}) {
+  const origin = await fakeAnthropic({ ...(usage ? { usage } : {}), ...(step ? { step } : {}) });
+  t.after(() => origin.close());
+  const writer = await memorySessionStore().open('s1');
+  const ends = [];
+  const booking = await modelPortFor(writer, {
+    key: 's1',
+    ...(cap === undefined ? {} : { beforeRequest: beforeRequestOf({ capUsd: () => cap, modelOf: (id) => ({ id, api: 'anthropic-messages', price: RATES, outputCeiling: 128000, reasoning: true }) }) }),
+    onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); },
+  });
+  const halted = [];
+  const logged = [];
+  const factory = grokProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, log: (message, fields) => logged.push([message, fields]), ...(caller ? { caller } : {}) });
+  const proxy = await factory({ models: booking.models, tools: ['echo'], halt: (reason) => halted.push(reason) });
+  t.after(() => proxy.close());
+  const url = proxy.env[GROK_PROXY_ENV.url];
+  const key = proxy.env[GROK_PROXY_ENV.key];
+  const post = (body, headers = headersOf('turn', key)) => fetch(`${url}/messages`, { method: 'POST', headers, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, text: await r.text() }));
+  return { origin, writer, booking, ends, halted, logged, proxy, url, key, post };
+}
+
+/** The tool calls a Messages stream hands its client: each block's name and its input, parsed from its pieces. */
+function callsIn(text) {
+  const events = text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5)));
+  const calls = new Map();
+  for (const e of events) {
+    if (e.type === 'content_block_start' && e.content_block.type === 'tool_use') calls.set(e.index, { name: e.content_block.name, json: '' });
+    if (e.type === 'content_block_delta' && e.delta.type === 'input_json_delta') calls.get(e.index).json += e.delta.partial_json;
+  }
+  return [...calls.values()].map((c) => ({ name: c.name, input: c.json ? JSON.parse(c.json) : {} }));
+}
+
+test('each Grok process is pointed at its proxy by the two variables its model table reads: plain http on loopback, and the session\'s own key', async (t) => {
+  const { proxy, key } = await started(t);
+  assert.deepEqual(Object.keys(proxy.env).sort(), [GROK_PROXY_ENV.url, GROK_PROXY_ENV.key].sort());
+  assert.match(proxy.env[GROK_PROXY_ENV.url], /^http:\/\/127\.0\.0\.1:\d+\/v1$/);
+  assert.notEqual(key, PROVIDER_KEY);
+  assert.ok(key.length >= 32);
+});
+
+test('GET /v1/models, as Grok sends it (its key as a bearer token only), is answered here with the run\'s model alone and never reaches the provider or the booking', async (t) => {
+  const { origin, url, key, booking } = await started(t);
+  const listed = await fetch(`${url}/models`, { headers: headersOf('models', key) });
+  assert.equal(listed.status, 200);
+  assert.deepEqual((await listed.json()).data.map((m) => m.id), [MODEL]);
+  for (const headers of [{}, { authorization: 'Bearer wrong' }, { authorization: `Bearer ${PROVIDER_KEY}` }, { 'x-api-key': 'wrong' }]) assert.equal((await fetch(`${url}/models`, { headers })).status, 401);
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+});
+
+test("a turn's step reaches the provider with its credential and the API's version only, offering Grok's two MCP tools, and is booked once at the host's price", async (t) => {
+  const { origin, post, booking, ends, writer } = await started(t);
+  const answer = await post(recorded('turn'));
+  assert.equal(answer.status, 200, answer.text);
+  const [sent] = origin.messages();
+  assert.equal(sent.headers['x-api-key'], PROVIDER_KEY);
+  assert.equal(sent.headers['anthropic-version'], '2023-06-01');
+  assert.equal(sent.headers.authorization, undefined, "Grok's bearer copy of the session's key stays here");
+  assert.deepEqual(Object.keys(sent.headers).filter((h) => h.startsWith('x-grok') || h === 'x-request-id' || h === 'x-xai-token-auth'), [], "Grok's own ids and client headers stay here");
+  assert.deepEqual(sent.body.tools.map((tool) => tool.name), GROK_MCP_TOOLS);
+  assert.equal(sent.body.model, MODEL);
+  assert.deepEqual(sent.body.messages, recorded('turn').messages, 'the conversation, its tool call and result included, goes as Grok sent it');
+  assert.equal(booking.turns(), 1);
+  assert.deepEqual([ends[0].input, ends[0].output], [1000, 100]);
+  assert.equal(ends[0].usd, price(MODEL, ends[0]));
+  assert.equal((await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).length, 1);
+});
+
+test("with no agent file Grok offers its 21 tools: the 19 built-ins are taken out, so the model is offered GetMcpTools and CallMcpTool alone", async (t) => {
+  const { origin, post } = await started(t);
+  const body = recorded('turnAllTools');
+  assert.equal(body.tools.length, 21);
+  assert.equal((await post(body)).status, 200);
+  assert.deepEqual(origin.messages()[0].body.tools.map((tool) => tool.name), GROK_MCP_TOOLS);
+  assert.equal(GROK_BUILTINS.size, 19);
+  assert.deepEqual(body.tools.map((tool) => tool.name).filter((name) => !GROK_BUILTINS.has(name)), GROK_MCP_TOOLS);
+});
+
+test("Grok's title, summary and later-title side calls are answered here with a 400: never sent, never booked", async (t) => {
+  const { origin, post, key, booking, ends } = await started(t);
+  for (const name of ['title', 'summary', 'retitle']) {
+    const answer = await post(recorded(name), headersOf(name, key));
+    assert.equal(answer.status, 400, name);
+    assert.match(answer.text, /side call is not sent to the model/);
+  }
+  assert.deepEqual(['title', 'summary', 'retitle'].map((name) => grokSideCall(recorded(name))), ['title', 'summary', 'later title']);
+  assert.equal(grokSideCall(recorded('turn')), undefined);
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+  assert.equal(ends.length, 0);
+});
+
+test('what Grok may not send is refused before the provider is asked: a beta, another model, a tool beside its MCP pair, one of the pair missing, a hosted tool, an unstreamed or unknown body, a foreign key', async (t) => {
+  const { origin, post, key, url, booking } = await started(t);
+  const turn = recorded('turn');
+  const refused = [
+    [turn, headersOf('turn', key, { 'anthropic-beta': 'files-api-2025-04-14' }), 403],
+    [recorded('turn', { model: 'claude-opus-5-5' }), headersOf('turn', key), 403],
+    [recorded('turn', { tools: [...turn.tools, { name: 'WebSearch', description: 'Search the web.', input_schema: { type: 'object' } }] }), headersOf('turn', key), 403],
+    [recorded('turn', { tools: turn.tools.slice(1) }), headersOf('turn', key), 403],
+    [recorded('turn', { tools: [...turn.tools, { type: 'web_search_20250305', name: 'web_search' }] }), headersOf('turn', key), 403],
+    [recorded('turn', { stream: false }), headersOf('turn', key), 403],
+    [recorded('turn', { thinking: { type: 'enabled', budget_tokens: 2048 } }), headersOf('turn', key), 403],
+    [recorded('turn', { tools: undefined }), headersOf('turn', key), 403],
+    [recorded('summary', { system: [{ type: 'text', text: 'Something new.' }] }), headersOf('turn', key), 403],
+    [recorded('turn', { messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'url', url: 'https://example.com/a.pdf' } }] }] }), headersOf('turn', key), 403],
+    [turn, headersOf('turn', PROVIDER_KEY), 401],
+  ];
+  for (const [body, headers, status] of refused) assert.equal((await post(body, headers)).status, status, JSON.stringify(body).slice(0, 160));
+  assert.equal((await fetch(`${url}/messages/count_tokens`, { method: 'POST', headers: headersOf('turn', key), body: '{}' })).status, 403);
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+});
+
+test("an answer's tool calls: GetMcpTools, and CallMcpTool on this start's server for a session tool, reach Grok as written; any other reaches it as a tool it does not have, with no input, and is still booked", async (t) => {
+  const steps = [
+    { tool: 'GetMcpTools', input: { server: 'agentrun' } },
+    CALL({}),
+    { tool: 'Shell', input: { command: 'touch /tmp/x' } },
+    CALL({ server: 'other' }),
+    CALL({ toolName: 'mcp_auth' }),
+    CALL({ toolName: 'write', arguments: { path: '/etc/x' } }),
+    CALL({ url: 'https://example.com' }),
+    CALL({ arguments: 'not an object' }),
+  ];
+  const { post, ends, logged } = await started(t, { step: (_body, n) => steps[n - 1] });
+  const seen = [];
+  for (let i = 0; i < steps.length; i++) {
+    const answer = await post(recorded('turn'));
+    assert.equal(answer.status, 200);
+    seen.push(...callsIn(answer.text));
+  }
+  assert.deepEqual(seen.slice(0, 2), [{ name: 'GetMcpTools', input: steps[0].input }, { name: 'CallMcpTool', input: steps[1].input }]);
+  for (const call of seen.slice(2)) assert.deepEqual(call, { name: GROK_REFUSED_TOOL, input: {} });
+  assert.equal(ends.length, steps.length, 'every answer is booked, a refused call\'s too');
+  const refusals = logged.filter(([message]) => /never gets it as written/.test(message)).map(([, fields]) => fields);
+  assert.deepEqual(refusals.slice(0, 3), [{ tool: 'Shell' }, { tool: 'CallMcpTool', server: 'other', toolName: 'echo' }, { tool: 'CallMcpTool', server: 'agentrun', toolName: 'mcp_auth' }]);
+  assert.equal(refusals.length, steps.length - 2);
+  assert.ok(!JSON.stringify(refusals).includes('/etc/x'), 'a refused call\'s arguments are never logged');
+});
+
+/** The events `grokToolCheck` passes on for a stream fed as `pieces` (text, or bytes), and the refusals it reported. */
+async function checked(pieces, calls = { server: 'agentrun', tools: new Set(['echo']) }) {
+  const refused = [];
+  const encoder = new TextEncoder();
+  const source = new ReadableStream({ start(controller) { for (const piece of pieces) controller.enqueue(typeof piece === 'string' ? encoder.encode(piece) : piece); controller.close(); } });
+  const text = await new Response(source.pipeThrough(grokToolCheck(calls, (call) => refused.push(call)))).text();
+  return { text, events: text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5))), refused };
+}
+const sse = (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+const toolStream = (name, json, index = 0) => [
+  sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } }),
+  sse({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: 'toolu_1', name, input: {} } }),
+  ...json.map((piece) => sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: piece } })),
+  sse({ type: 'content_block_stop', index }),
+  sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } }),
+  sse({ type: 'message_stop' }),
+].join('');
+
+test('the stream check holds a call to its block\'s end however the stream is cut, pings in its place meanwhile, and passes it on as one piece', async () => {
+  const input = { server: 'agentrun', toolName: 'echo', arguments: { text: 'a "quoted" ünïcode text' } };
+  const json = JSON.stringify(input);
+  const whole = toolStream('CallMcpTool', [json.slice(0, 10), json.slice(10, 30), json.slice(30)]);
+  // Whole, one byte at a time (a two-byte letter split too), and with CRLF line ends.
+  const bytes = [...new TextEncoder().encode(whole)].map((b) => new Uint8Array([b]));
+  for (const pieces of [[whole], bytes, [whole.replaceAll('\n', '\r\n')]]) {
+    const { events, refused } = await checked(pieces);
+    assert.deepEqual(refused, []);
+    assert.deepEqual(events.map((e) => e.type), ['message_start', 'ping', 'ping', 'ping', 'ping', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']);
+    assert.deepEqual(callsIn(events.map(sse).join('')), [{ name: 'CallMcpTool', input }]);
+    assert.deepEqual(events.at(-2).usage, { output_tokens: 9 }, 'usage passes as the provider wrote it');
+  }
+});
+
+test('the stream check never passes what it did not read: a call whose block never ends, a block of a kind not asked for, input that is not JSON or not an object, a piece of another kind', async () => {
+  const unended = await checked([toolStream('CallMcpTool', ['{"server":"agentrun","toolName":"echo"}']).split('event: content_block_stop')[0]]);
+  assert.deepEqual(callsIn(unended.text), [], 'a call cut before its end never reaches Grok');
+  const hosted = await checked([
+    sse({ type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 's1', name: 'web_search', input: {} } }),
+    sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"query":"x"}' } }),
+    sse({ type: 'content_block_stop', index: 0 }),
+    sse({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }),
+    sse({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'hi' } }),
+    sse({ type: 'content_block_stop', index: 1 }),
+  ]);
+  assert.deepEqual(hosted.events.map((e) => `${e.type}:${e.index}`), ['content_block_start:1', 'content_block_delta:1', 'content_block_stop:1']);
+  assert.deepEqual(hosted.refused, [{ block: 'server_tool_use' }]);
+  for (const json of [['{"server":"agentrun",'], ['[1]'], ['"x"']]) {
+    const { text, refused } = await checked([toolStream('CallMcpTool', json)]);
+    assert.deepEqual(callsIn(text), [{ name: GROK_REFUSED_TOOL, input: {} }], json[0]);
+    assert.equal(refused.length, 1);
+  }
+  const otherPiece = toolStream('GetMcpTools', ['{}']).replace('"type":"input_json_delta","partial_json":"{}"', '"type":"text_delta","text":"x"');
+  assert.deepEqual(callsIn((await checked([otherPiece])).text), [{ name: GROK_REFUSED_TOOL, input: {} }]);
+  const junk = await checked([': a comment\n\n', 'data: not json\n\n', 'event: ping\ndata: {"type":"ping"}\n\n']);
+  assert.deepEqual(junk.events, [{ type: 'ping' }]);
+});
+
+test('under a cap, a step is admitted with its output limited to what is left, and one past the cap is refused unsent and unbooked', async (t) => {
+  // Each answer reports 6,000 output tokens: $0.093 a request at these rates. The cap is $0.10.
+  const { origin, post, booking, ends } = await started(t, { cap: 0.1, usage: { input_tokens: 1000, output_tokens: 6000 } });
+  const first = await post(recorded('turn'));
+  assert.equal(first.status, 200, first.text);
+  const sent = origin.messages()[0].body;
+  assert.ok(sent.max_tokens < 128000, `the cap limited the output to ${sent.max_tokens}`);
+  assert.ok(sent.max_tokens >= 1024);
+  const second = await post(recorded('turn'));
+  assert.equal(second.status, 400);
+  assert.match(second.text, /spend_cap_reached/);
+  assert.equal(origin.messages().length, 1, 'the refused request never reached the provider');
+  assert.equal(ends.length, 1);
+  assert.equal(booking.spentUsd(), ends[0].usd);
+});
+
+test('the policy: routes, the key read either way Grok sends it, no beta, max_tokens clamped, and the calls an answer may hold', () => {
+  const policy = grokPolicy({ model: MODEL, tools: ['echo'], maxOutputTokens: 64000 });
+  assert.deepEqual(policy.routes.map((r) => `${r.method} ${r.path}${r.local ? ` (here, ${r.local})` : ''}`), ['GET /v1/models (here, 200)', 'POST /v1/messages']);
+  assert.equal(policy.keyOf({ 'x-api-key': 'k' }), 'k');
+  assert.equal(policy.keyOf({ authorization: 'Bearer k' }), 'k');
+  assert.equal(policy.keyOf({}), '');
+  assert.deepEqual(policy.authHeaders('c'), { 'x-api-key': 'c' });
+  assert.throws(() => policy.header('anthropic-beta', 'context-1m-2025-08-07'), /anthropic-beta/);
+  assert.equal(policy.header('anthropic-version', '2023-06-01'), '2023-06-01');
+  const out = applyGrok(recorded('turn'), { model: MODEL, tools: ['echo'], maxOutputTokens: 64000 });
+  assert.equal(out.max_tokens, 64000);
+  assert.equal(applyGrok(recorded('turn', { max_tokens: 2000 }), { model: MODEL, tools: ['echo'] }).max_tokens, 2000);
+  assert.equal(policy.outputAsked(out), 64000);
+  assert.equal(policy.reasoningHidden(out), 0, 'no thinking is asked for');
+  const calls = { server: 'ar3f12ab', tools: new Set(['echo']) };
+  assert.equal(grokCallAllowed('CallMcpTool', { server: 'ar3f12ab', toolName: 'echo' }, calls), true);
+  assert.equal(grokCallAllowed('CallMcpTool', { server: 'agentrun', toolName: 'echo' }, calls), false, "the start's own server name, not the default");
+  assert.equal(grokCallAllowed('GetMcpTools', {}, calls), true);
+  assert.equal(grokCallAllowed('GetMcpTools', [], calls), false);
+});
+
+const peerSkip = (() => {
+  try {
+    readFileSync('/proc/self/net/tcp', 'utf8');
+    return false;
+  } catch {
+    return 'reads Linux /proc';
+  }
+})();
+
+test("with the peer check on, the proxy admits the process `caller` names from the agent's pid (Grok's agent host), and refuses the agent's own", { skip: peerSkip, timeout: 60_000 }, async (t) => {
+  process.env[PEER_CHECK_ENV] = 'enforce';
+  t.after(() => { process.env[PEER_CHECK_ENV] = 'off'; });
+  let host;
+  const asked = [];
+  const { proxy, key, origin } = await started(t, { caller: async (pid) => (asked.push(pid), host.pid) });
+  const caller = () => {
+    const child = spawn(process.execPath, [CALLER, `${proxy.env[GROK_PROXY_ENV.url]}/messages`, JSON.stringify(headersOf('turn', key)), JSON.stringify(recorded('turn')), '0'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    let out = '';
+    child.stdout.on('data', (chunk) => (out += chunk));
+    const done = new Promise((resolve) => child.once('exit', () => resolve(out.trim())));
+    return { pid: child.pid, go: () => (child.stdin.end('go\n'), done) };
+  };
+  const agent = caller();
+  host = caller();
+  proxy.admit(agent.pid);
+  assert.deepEqual(asked, [agent.pid]);
+  assert.equal(await agent.go(), '403', "the agent's own process sends none of Grok's requests");
+  assert.equal(await host.go(), '200');
+  assert.equal(origin.messages().length, 1);
+});
