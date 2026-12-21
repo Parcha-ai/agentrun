@@ -22,7 +22,7 @@ type Held = {
   /** The runner's fence on the claim (LoopDeps.stillHolds): whether this runner still holds it, read at the tools' end. */
   readonly stillHolds?: () => boolean | Promise<boolean>;
   /** The run's checkout of its pull request (pr-checkout.ts), removed from its folder while the Workspace still answers. */
-  readonly checkout?: { end(): Promise<void> } | undefined;
+  readonly checkout?: { end(): Promise<void>; readonly inComputer?: true } | undefined;
   /** `park`: its release at the run's park, for its cause, true when it kept the computer (computer-for-claim.ts
    *  ClaimComputer.park). `leave`: its release at a claim lost while the runner goes on, true when it left the computer
    *  running for the runner's next claim (ClaimComputer.leave). */
@@ -65,6 +65,8 @@ export class SpecHolds {
   #releaseReported = false;
   #checkoutEnded: Promise<void> | undefined;
   #toolsEnded: Promise<void> | undefined;
+  /** A checkout of the claim's was made inside its computer (the spec holds the checkout's answer after, unmarked). */
+  #checkoutInComputer = false;
 
   /** Where a step that fails is said: the spec's own log. */
   logTo(log: (line: string) => void): void {
@@ -73,6 +75,7 @@ export class SpecHolds {
 
   /** `parts`, held from now until the release. */
   hold(parts: Held): void {
+    if (parts.checkout?.inComputer) this.#checkoutInComputer = true;
     this.#held = { ...this.#held, ...parts };
   }
 
@@ -152,7 +155,9 @@ export class SpecHolds {
     // the release, and waited on at its end (each revoke is bounded, operator-github.ts REVOKE_MS), so a runner that
     // exits once its claims are let go has sent every revoke first.
     const revoked = github?.release().catch((error: unknown) => log(`the run's GitHub tokens could not be revoked: ${words(error)}`));
-    const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true;
+    // At a shutdown, a computer the checkout was made inside is let go: the release removes the checkout, and only a new
+    // computer gets another one.
+    const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true && !(parked === "shutdown" && this.#checkoutInComputer);
     const parkedHere = parked !== undefined && keepable && computer?.park
       ? await computer.park(parked).catch((error: unknown) => {
           log(`the run's computer could not be kept: ${words(error)}`);

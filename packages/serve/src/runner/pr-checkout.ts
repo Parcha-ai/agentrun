@@ -475,11 +475,14 @@ export async function checkoutWhereNoExec(
   launch: Parameters<typeof prCheckoutForClaim>[3],
   redact: { hold(values: readonly string[]): void },
   signal: AbortSignal | undefined,
-  held: (part: { end(): Promise<void> }) => void,
+  held: (part: { end(): Promise<void>; inComputer?: true }) => void,
   kind: Checkout,
   say?: (words: string) => void,
 ): Promise<PrCheckout> {
-  if (mounted?.fresh) return prCheckoutForClaim(deps, run, mounted.workspace, launch, redact, signal, held, kind, false);
+  // A pull request's checkout made here is inside the computer, and only a claim that starts its computer makes one:
+  // marked so a shutdown lets that computer go (spec-holds.ts). A repository's checkout stays in its folder.
+  const inside = (part: { end(): Promise<void> }) => held(kind === "pull_request" ? { end: () => part.end(), inComputer: true } : part);
+  if (mounted?.fresh) return prCheckoutForClaim(deps, run, mounted.workspace, launch, redact, signal, inside, kind, false);
   const instead = kind === "pull_request" ? "Read the change through the GitHub tools if you have them." : "Read it through the GitHub tools if you have them, else say that you could not read it.";
   const where = `${NO_SHELL_WORDS}, so the server checks a repository out only in a computer that mounts the run's folder`;
   if (mounted) {
