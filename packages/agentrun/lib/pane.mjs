@@ -37,6 +37,8 @@ const CAP_READ_MS = 3_000;
 
 /** A client's WebSocket close: final, masked (a zero mask), status 1000. */
 const CLOSE_FRAME = Buffer.from([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]);
+/** How long a closed socket waits for the server's side before it is destroyed: a quiet server never holds the CLI's exit. */
+export const CLOSE_MS = 1_000;
 
 /** How many ids an agent made for a repo tries, each taken one passed over. */
 const ID_TRIES = 20;
@@ -678,7 +680,7 @@ export function probe(base, path, token, signal, { refusal = (status) => status 
     let settled = false;
     let refusedAt;
     // A session's handshake answered is closed as a WebSocket closes (a masked close, 1000), so the session reads a close
-    // and not a reset; anything after it (the session's own close) ends the socket.
+    // and not a reset; anything after it (the session's own close), or CLOSE_MS with nothing, ends the socket.
     const done = (status, message) => {
       if (settled) return void socket.destroy();
       settled = true;
@@ -688,8 +690,10 @@ export function probe(base, path, token, signal, { refusal = (status) => status 
         socket.off("data", onData).off("error", lost).off("close", closed).off("timeout", lost).setTimeout(0);
         return void resolve({ status, socket, rest: Buffer.from(head.slice(head.indexOf("\r\n\r\n") + 4), "latin1") });
       }
-      if (status === 101) socket.end(CLOSE_FRAME);
-      else socket.destroy();
+      if (status === 101) {
+        socket.end(CLOSE_FRAME);
+        setTimeout(() => socket.destroy(), CLOSE_MS).unref();
+      } else socket.destroy();
       resolve({ status, ...(message ? { message } : {}) });
     };
     const off = () => done(0);
