@@ -259,3 +259,50 @@ test("a kernel fault that closes the session while the run holds after a client'
   assert.equal(faulted, true, "the session's call faulted");
   assert.equal(opens, 2, "a pass again: the session opened anew");
 });
+
+test("a message while the run holds for its clients is the run's next turn on a harness that steers too (claude-agent's): sent as its turn, under the client's id, never steered into the idle session", { timeout: 30_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const sends = [];
+  const steers = [];
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      let state = "new";
+      return {
+        get state() { return state; },
+        async send(text, sent) {
+          sends.push({ text, id: sent?.id });
+          state = "idle";
+          io.onEvent({ type: "text", delta: "Answer." });
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        async steer(text) { steers.push(text); },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  // Held for the first client till its turn is sent; then it leaves.
+  const looked = Promise.withResolvers();
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf() {} },
+    attached: { held: () => (looked.resolve(), sends.length === 0), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  const ended = loop.start(claim);
+  await looked.promise;
+  // The client's message as the store writes it (its row: the take commits it).
+  await loop.command(await store.command("run-1", { kind: "steer", body: { text: "from the client", message_id: "11111111-2222-4333-8444-555555555555" } }));
+  await ended;
+  assert.deepEqual(steers, [], "nothing steered into the idle session");
+  assert.deepEqual(sends[0], { text: "from the client", id: "11111111-2222-4333-8444-555555555555" }, "its first turn, the client's, under its id");
+});

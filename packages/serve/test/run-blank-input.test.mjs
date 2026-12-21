@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { blankInputIssue } from "../dist/validate.js";
-import { agent, serve } from "./support.mjs";
+import { agent, serve, withEnv } from "./support.mjs";
 
 test("an input whose content is blank and that gives no other field says nothing; any other input says something", () => {
   for (const input of [{ content: "" }, { content: "   " }, { content: "\n\t \n" }, {}, { content: "", other: undefined }]) {
@@ -30,4 +30,16 @@ test("POST /agents/{id}/runs refuses a blank input 422 at input.content and star
   assert.equal((await api("GET", "/runs?agent=alpha")).body.runs.length, 0, "no run was started");
   const started = await api("POST", "/agents/alpha/runs", { input: { content: "Say hi." } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
+});
+
+test("a run on a harness whose sessions take a TUI (Codex's, claude-agent's) starts blank: its first turn is its first client's message; any other harness's is refused", { timeout: 60_000 }, async (t) => {
+  // A gateway every harness can run on (runner: false, so nothing runs): each agent below is runnable here.
+  withEnv(t, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}` });
+  const { api } = await serve(t, { runner: false });
+  for (const [id, harness] of [["coder", "codex"], ["claude", "claude-agent"], ["plain", undefined]]) assert.equal((await api("POST", "/agents", agent(id, harness ? { harness } : {}))).status, 201);
+  for (const id of ["coder", "claude"]) {
+    const started = await api("POST", `/agents/${id}/runs`, { input: { content: "" } });
+    assert.equal(started.status, 202, `${id}: ${JSON.stringify(started.body)}`);
+  }
+  assert.equal((await api("POST", "/agents/plain/runs", { input: { content: "" } })).status, 422);
 });

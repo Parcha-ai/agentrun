@@ -1254,6 +1254,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  or no turn for a named idle bound, codex-run-front.ts). True when a message waits to be sent. */
   /** Whether the last hold ended because the harness closed under it (holdForClients). */
   let heldClosed = false;
+  /** The run holds for its clients (holdForClients): no turn is in flight, so a message is the run's next turn (afterTurn),
+   *  never a steer, on a harness that steers too (claude-agent's): the hold ends on it, and it is sent as that turn. */
+  let holding = false;
   const holdForClients = async (closed: Promise<unknown>): Promise<boolean> => {
     const attached = specNow?.attached;
     if (!attached) return false;
@@ -1262,7 +1265,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // message is sent on it. A close is said in heldClosed, for the caller to end as any close of its session ends.
     heldClosed = false;
     const shut = closed.then(() => void (heldClosed = true), () => void (heldClosed = true));
-    const ended = await holdWhile(() => attached.held() && afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed, [stopping, shut]);
+    holding = true;
+    let ended: boolean;
+    try {
+      ended = await holdWhile(() => attached.held() && afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed, [stopping, shut]);
+    } finally {
+      holding = false;
+    }
     return !ended && afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted;
   };
 
@@ -1386,8 +1395,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // is the commit of its submission, once sent. A trigger's message is never pi's own follow-up: pi runs one as soon as
     // its turn would end, before this loop reads that end, so one that met a turn ending on ask_person ran in place of the
     // person's answer and the run ended with its question unasked. Held here, that turn's end parks on the question first,
-    // and the row, untaken, runs as a turn of its own after the answer.
-    if (!session.steer || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
+    // and the row, untaken, runs as a turn of its own after the answer. So is any message while the run holds for its
+    // clients (holding): no turn is in flight to steer.
+    if (!session.steer || holding || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
       if (turnsOver) return deferUntilRunEnd();
       const clientId = clientIdOf(command);
       afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(origin ? { origin } : {}) });
@@ -3414,7 +3424,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // The workflow answered, or handed back and its handback is the turn; the follow-up is the turn this claim runs,
           // or there is none.
         } else if (session!.state === "new" && firstFromClient) {
-          // Started with no input (`agentrun codex`): its first turn is its first client's message (below).
+          // Started with no input (`agentrun codex`, `agentrun claude`): its first turn is its first client's message (below).
         } else if (session!.state === "new") {
           // A trigger's first input is its origin's (the launch's), never written as the person's.
           const inputAt = stepNow();

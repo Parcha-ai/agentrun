@@ -2,7 +2,7 @@ import { raiseTurn } from "./turn-raise.js";
 import { PHONE_IN_USE } from "./computer-capacity.js";
 import { harnessAttach, paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { attachUpgradeRoutes } from "./routes/attach.js";
-import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
+import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision, runAttachHarnessOf } from "./attach-clis.js";
 import { paneNameIssues, panesPerAgentOf } from "./pane-names.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncRoutes } from "./routes/source-sync.js";
@@ -5326,7 +5326,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     pane: (runId, cli, signal) => paneAttach(store, sealKey, runId, cli, { signal }),
     harnessRun: (runId, cli) => harnessAttach(store, runId, cli),
     panes: () => process.env[CODEX_TUI_FLAG] === "1",
-    harnessOff: async (cli) => harnessRefusal(await harnessesAllowed(), paneHarnessOf(cli)),
+    // A run's own TUI's harness first: a retired pane's CLI (Claude Code's) names no pane harness.
+    harnessOff: async (cli) => harnessRefusal(await harnessesAllowed(), runAttachHarnessOf(cli) ?? paneHarnessOf(cli)),
     runOver: (runId) => runOver(store, runId),
     // A member's attach (message-check.ts memberAttach), on a server behind a launch hook's host: only while each of their
     // turns is checked and the host answers. A server with no launch hook attaches as it always did. With the check on,

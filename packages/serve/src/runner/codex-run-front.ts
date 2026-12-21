@@ -30,6 +30,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { Store } from "../store/store.js";
 import { endClients, quoted, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
 import { type AttachCaller, CALLER_PROOF_HEADER, provenCaller, SESSION_CALLER } from "../run-caller.js";
+import { claudeClient } from "./claude-run-screen.js";
 
 type RpcMessage = Record<string, unknown>;
 
@@ -108,6 +109,9 @@ export interface RunFrontOptions {
   /** The run's shell in its computer, for a person's `!command`; absent for a run with no computer, or not granted bash,
    *  where none runs. */
   readonly shell?: RunShell;
+  /** Whose protocol its clients speak: Codex's JSON-RPC (the default), or Claude Code's attach frames (claude-run-screen.ts),
+   *  for a claude-agent session's hub. */
+  readonly screen?: "codex" | "claude";
   readonly log?: (line: string) => void;
 }
 
@@ -223,6 +227,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // A client has joined once it says something: a connection that opens and closes unheard (a CLI's readiness probe)
     // leaves a run started with no input its first client's wait (firstMs), not the grace past a client.
     ws.on("pong", alive).on("ping", alive).on("message", () => ((joined = true), alive()));
+    if (opts.screen === "claude") return joinClaude(ws, caller);
     /** This client's `!command`s running (by the turn the front made for each): at most USER_SHELLS_MAX at once. */
     const active = new Set<string>();
     /** The methods of this client's requests still unanswered, by id: an answer is screened by what it answers. */
@@ -408,6 +413,37 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       }
       opts.log?.(ran ? `codex-run-front: a person's command ran in the computer (exit ${exitCode === undefined ? "unknown" : (exitCode ?? "signal")}, ${completedAt - startedAt} ms)` : "codex-run-front: a person's command was not run");
     }
+  }
+
+  /** A Claude Code client (claude-run-screen.ts): the same token, caller, liveness and hold as Codex's, its frames
+   *  screened by Claude's screen. No `!command`: the Claude Code TUI refuses one itself. */
+  function joinClaude(ws: WebSocket, caller: AttachCaller | undefined): void {
+    const client = claudeClient({
+      session: opts.session,
+      door: caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: () => opts.door.interrupt() },
+      redact: opts.redact,
+      askedMax: ATTACH_ASKED_MAX,
+      withheld: WITHHELD_ANSWER,
+      send: (text) => {
+        if (ws.readyState !== WebSocket.OPEN) return false;
+        ws.send(text);
+        if (backedUp(ws)) drop(ws, `that left over ${sendMax} bytes unread`);
+        return true;
+      },
+      used: () => void (usedAt = Date.now()),
+      ...(opts.log ? { log: opts.log } : {}),
+    });
+    let gone = false;
+    const leave = () => {
+      if (gone) return;
+      gone = true;
+      clients.delete(ws);
+      heard.delete(ws);
+      if (clients.size === 0) leftAt = Date.now();
+      client.close();
+    };
+    ws.on("close", leave).on("error", () => (leave(), ws.terminate()));
+    ws.on("message", (data, binary) => client.receive(data, binary));
   }
 
   // A client gone without a close (a laptop shut, a network dropped) is dropped once nothing is heard from it: the hold is
@@ -712,6 +748,25 @@ const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
  *  (run-caller.ts provenCaller), as the session hands it on: a turn whose proof does not hold for this run is refused,
  *  so a run's own process never names a person of its own. */
 export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string): Promise<void> {
+  try {
+    await turnOf(store, sealKey, runId, text, id, refuseHarness, said, data);
+  } catch (error) {
+    throw await toldClient(error);
+  }
+}
+
+/** What a client is told of a turn that failed: a refusal written for it as it is (the server's own, in the words a POST
+ *  answers with; a harness's; an `agentrun:` one), any other failure (a store's, a network's) as DOOR_FAILED, the failure
+ *  its cause, never sent: a client is told nothing of the server's insides. */
+export const DOOR_FAILED = "agentrun: the server failed on the message, and it was not sent: send it again";
+async function toldClient(error: unknown): Promise<unknown> {
+  const [{ ApiError }, { ClaimRefused }] = await Promise.all([import("../errors.js"), import("./loop-contract.js")]);
+  if (error instanceof ApiError || error instanceof ClaimRefused || (error as { envelope?: unknown } | null)?.envelope !== undefined) return error;
+  if (error instanceof Error && error.message.startsWith("agentrun:")) return error;
+  return new Error(DOOR_FAILED, { cause: error });
+}
+
+async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string): Promise<void> {
   // The server's own modules, loaded where this runs (the runner), never in a run's own process.
   const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js")]);
   if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a turn needs some text");

@@ -64,8 +64,8 @@ const RECENT_MAX = 1 << 20;
 /** The SDK message types a client is sent. */
 const SHOWN = new Set(['user', 'assistant', 'result']);
 
-export const NOT_OFFERED = 'agentrun: an attached client cannot ask that: the run decides it';
-export const TEXT_ONLY = 'agentrun: a turn of an attached session takes text only';
+export const NOT_OFFERED = 'agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc';
+export const TEXT_ONLY = 'agentrun: the run takes text alone from a terminal: no image or file is sent';
 
 /** The session's side of the hub: its transcript as the journal holds it, whether a turn runs, and the ids it holds. */
 export interface AttachSource {

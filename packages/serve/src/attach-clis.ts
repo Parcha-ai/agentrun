@@ -20,9 +20,9 @@ export const CODEX_WIRE = codexFacts.wire;
 
 /** pi's attach CLI: its harness's id (harness.ts HARNESSES). Its TUI is `agentrun pi`'s, built from pi's own components. */
 export const PI_CLI: AttachCli = "pi";
-/** Claude Code's attach CLI: `claude`, as the store's check takes it (0038_agent_panes). It has no protocol a TUI of ours
- *  could draw: the CLI runs whole on the runner, under the pane's terminal host (runner/claude-attach.ts), and `agentrun
- *  claude` is a terminal of it. */
+/** Claude Code's attach CLI: `claude`, as the store's check takes it (0038_agent_panes). Its stock TUI is a client of a
+ *  regular claude-agent run (RUN_ATTACH_CLIS), never a pane: its retired pane ran the CLI whole on the runner
+ *  (runner/claude-attach.ts). */
 export const CLAUDE_CLI: AttachCli = "claude";
 /** The harness whose pinned Claude Code CLI a Claude Code pane runs: claude-agent's, read from its facts (its install,
  *  harness-install.ts, and its model policy). */
@@ -49,6 +49,15 @@ export function paneModelRevision<R extends Revision>(revision: R, pane: string 
 
 /** The CLIs a pane runs. */
 export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI];
+
+/** The CLIs whose TUI is a client of a regular run of its harness, through the run's front (runner/codex-run-front.ts):
+ *  Codex's on a codex run, Claude Code's on a claude-agent run. None of them is a pane: a run's `pane` takes ATTACH_CLIS
+ *  alone. */
+export const RUN_ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, CLAUDE_CLI];
+/** The harness whose runs take `cli`'s TUI as a client (RUN_ATTACH_CLIS), or undefined. */
+export const runAttachHarnessOf = (cli: string): string | undefined => (cli === CODEX_CLI ? codexFacts.id : cli === CLAUDE_CLI ? CLAUDE_HARNESS : undefined);
+/** The CLI whose TUI a run of `harness` takes as a client, or undefined. */
+export const runAttachCliOf = (harness: string | undefined): AttachCli | undefined => RUN_ATTACH_CLIS.find((cli) => harness !== undefined && runAttachHarnessOf(cli) === harness);
 
 /** An older run can still be viewed after its CLI is retired, but cannot be started again. */
 export function requireAttachCli(cli: string): AttachCli {
