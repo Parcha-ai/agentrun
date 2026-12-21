@@ -55,6 +55,7 @@ export const NOT_OFFERED = "agentrun: the run decides this itself. From this ter
 export const NEW_RUN = "agentrun: a new conversation is a new run: start one with agentrun pi";
 export const TEXT_ONLY = "agentrun: the run takes text alone from a terminal: no image is sent";
 export const UNREAD = "agentrun: the run's conversation could not be read: attach again";
+export const EMPTY = "agentrun: an empty message is not sent";
 
 /** pi's commands on its session file, which a run has none of: a new conversation is a new run. */
 const SESSION_OPS = new Set(["new_session", "switch_session", "fork", "clone", "get_tree", "navigate_tree", "set_session_name", "export_html"]);
@@ -127,6 +128,7 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
   let last = Math.max(0, ...first.entries.map((entry) => entry.id), first.before ?? 0);
   let running = first.docs["pi.live"]?.run !== undefined;
   let queue = JSON.stringify(queueOf(first.docs["pi.inbox"]));
+  const NO_QUEUE = JSON.stringify(queueOf(undefined));
   let model: string | undefined;
   const calls = new Map<string, { name: unknown; args: unknown }>();
   const started = new Set<string>();
@@ -209,13 +211,15 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
     return { history: messages.reverse(), ...(truncated ? { truncated: true as const } : {}) };
   };
 
-  /** A client joins where the hub stands: its history up to there, then the frames kept for it meanwhile. */
+  /** A client joins where the hub stands: its history up to there, the messages waiting for the turn then, and the frames
+   *  kept for it meanwhile. */
   const join = (member: Member) => {
     if (member.gone || closed) return;
     members.add(member);
     const through = last;
     const open = running;
     const said = model;
+    const waiting = queue;
     void history(through).then(({ history, truncated, error }) => {
       if (member.gone) return;
       const kept = member.kept ?? [];
@@ -223,7 +227,11 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
       // A client whose kept frames outgrew their bound is told the conversation could not be read, and is sent what comes
       // from now on.
       if (member.overflowed) deliver(member, { history: [], open: running, error: UNREAD });
-      else deliver(member, { history, open, ...(said === undefined ? {} : { model: said }), ...(truncated ? { truncated } : {}), ...(error === undefined ? {} : { error }) });
+      else {
+        deliver(member, { history, open, ...(said === undefined ? {} : { model: said }), ...(truncated ? { truncated } : {}), ...(error === undefined ? {} : { error }) });
+        // The queue goes out only when it changes: a client that joins while messages wait is sent them here.
+        if (waiting !== NO_QUEUE) deliver(member, { message: { type: "queue_update", ...JSON.parse(waiting) } });
+      }
       for (const one of kept) deliver(member, one);
     });
   };
@@ -231,9 +239,13 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
   /** One call of the watch: the commits since the last, as pi's events, to every client. */
   const step = async (view: ConversationView) => {
     if (closed) return;
-    // Entries a window dropped before the hub saw them (more than its least size in one folded call) are read back.
+    // Entries a window dropped before the hub saw them (more than its least size in one folded call) are read back. A read
+    // back that fails leaves a hole no later commit fills: every client is told the conversation could not be read, as a
+    // client whose kept frames overflowed is, and is sent what comes from now on.
     const missed: EntryRecord[] = [];
-    if (view.before !== undefined && view.before > last) await read({ minEntryId: (last + 1) as EntryId, maxEntryId: view.before, order: "ascending" }, (entry) => void missed.push(entry)).catch(() => undefined);
+    let hole = false;
+    if (view.before !== undefined && view.before > last) await read({ minEntryId: (last + 1) as EntryId, maxEntryId: view.before, order: "ascending" }, (entry) => void missed.push(entry)).catch(() => void (hole = true));
+    if (hole) for (const member of members) toMember(member, { history: [], open: running, error: UNREAD });
     const fresh = [...missed, ...view.entries.filter((entry) => entry.id > last)];
     const live = (view.docs["pi.live"] ?? {}) as LiveState;
     const events: Frame[] = [];
@@ -286,8 +298,13 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
     attach(client, door) {
       const member: Member = { client, kept: [], keptBytes: 0, overflowed: false, gone: false };
       void onLine(() => join(member));
-      // A client's turns go to the door one after another, in the order it sent them. Its stop goes at once.
+      // A client's turns go to the door one after another, in the order it sent them. Its stop goes at once: it must reach
+      // the turn running now. The turns it sent before the stop that the door has not taken yet are stopped too, once
+      // taken: it stops what it typed, as Claude's hub does. If the door refuses them all, no second stop is sent: the
+      // turn running then may be another client's. The turns it sends after the stop wait for it.
       let turns: Promise<void> = Promise.resolve();
+      let waiting = 0;
+      let taken = 0;
       return {
         receive(frame) {
           if (member.gone || closed || !isObject(frame)) return;
@@ -303,10 +320,21 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
             if (ack === undefined) return;
             if (typeof event.message !== "string" || Object.keys(event).some((key) => key !== "type" && key !== "message")) return answer(TEXT_ONLY);
             const text = event.message;
-            turns = turns.then(() => door.submit(text, randomUUID())).then(() => answer(), refused);
+            if (text.trim() === "") return answer(EMPTY);
+            waiting += 1;
+            turns = turns
+              .then(() => door.submit(text, randomUUID()))
+              .then(() => ((taken += 1), answer()), refused)
+              .finally(() => void (waiting -= 1));
             return;
           }
-          if (type === "abort") return void Promise.resolve().then(() => door.interrupt()).then(() => answer(), refused);
+          if (type === "abort") {
+            const before = taken;
+            const stopped = Promise.resolve().then(() => door.interrupt()).then(() => answer(), refused);
+            const held = waiting > 0 ? turns.then(() => (taken > before ? door.interrupt() : undefined)).catch(() => undefined) : turns;
+            turns = Promise.all([held, stopped]).then(() => undefined);
+            return;
+          }
           answer(SESSION_OPS.has(type) ? NEW_RUN : NOT_OFFERED);
         },
         close() {

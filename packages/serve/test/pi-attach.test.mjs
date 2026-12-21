@@ -11,7 +11,8 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { piAttachHub, NEW_RUN, NOT_OFFERED, TEXT_ONLY, UNREAD } = await import("../dist/runner/adapters/pi-attach.js");
+const { piAttachHub, EMPTY, NEW_RUN, NOT_OFFERED, TEXT_ONLY, UNREAD } = await import("../dist/runner/adapters/pi-attach.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
 
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -367,14 +368,16 @@ test("a client's turns go to the door, text alone, one after another; its abort 
   attached.receive({ event: { type: "steer", message: [{ type: "text", text: "parts" }] }, ack: "i2" });
   attached.receive({ event: { type: "follow_up", message: "x", streamingBehavior: "steer" }, ack: "i3" });
   attached.receive({ event: { type: "prompt", message: "no ack" } });
+  attached.receive({ event: { type: "prompt", message: "" }, ack: "e1" });
+  attached.receive({ event: { type: "steer", message: " \n\t " }, ack: "e2" });
   const sessionOps = ["new_session", "switch_session", "fork", "clone", "get_tree", "navigate_tree", "set_session_name", "export_html"];
   const others = ["set_model", "cycle_model", "set_thinking_level", "compact", "bash", "get_state", "get_messages", "get_session_stats", "extension_ui_response", 7];
   sessionOps.forEach((type, i) => attached.receive({ event: { type }, ack: `s${i}` }));
   others.forEach((type, i) => attached.receive({ event: { type }, ack: `o${i}` }));
   attached.receive({ event: { type: "set_model" } });
-  await until(() => one.acks().length === 5 + 3 + sessionOps.length + others.length, "the refusals");
-  const refused = Object.fromEntries(one.acks().slice(5).map(({ ack, error }) => [ack, error.message]));
-  assert.deepEqual(refused, { i1: TEXT_ONLY, i2: TEXT_ONLY, i3: TEXT_ONLY, ...Object.fromEntries(sessionOps.map((_, i) => [`s${i}`, NEW_RUN])), ...Object.fromEntries(others.map((_, i) => [`o${i}`, NOT_OFFERED])) });
+  await until(() => one.acks().length === 5 + 5 + sessionOps.length + others.length, "the refusals");
+  const refused = Object.fromEntries(one.acks().slice(5).map(({ ack, error }) => [ack, error?.message]));
+  assert.deepEqual(refused, { i1: TEXT_ONLY, i2: TEXT_ONLY, i3: TEXT_ONLY, e1: EMPTY, e2: EMPTY, ...Object.fromEntries(sessionOps.map((_, i) => [`s${i}`, NEW_RUN])), ...Object.fromEntries(others.map((_, i) => [`o${i}`, NOT_OFFERED])) });
   assert.equal(own.calls.length, calls, "nothing refused reached the door");
 
   // Malformed frames are dropped, and throw nothing.
@@ -387,7 +390,7 @@ test("a client's turns go to the door, text alone, one after another; its abort 
   attached.receive({ event: { type: "abort" } });
   await until(() => own.calls.filter((call) => call.interrupt).length === 2 && one.acks().some((frame) => frame.ack === "stop"), "the stops");
   assert.deepEqual(one.acks().at(-1), { ack: "stop" });
-  assert.equal(one.acks().length, 5 + 3 + sessionOps.length + others.length + 1, "one answer for each frame with an ack, none for a frame without");
+  assert.equal(one.acks().length, 5 + 5 + sessionOps.length + others.length + 1, "one answer for each frame with an ack, none for a frame without");
   assert.deepEqual(other.acks(), [], "answers go to their own client alone");
   assert.deepEqual(theirs.calls, []);
 
@@ -425,4 +428,142 @@ test("an abort through the door stops the turn: clients see the call cut and the
   await sleep(100);
   assert.deepEqual(after.frames, []);
   assert.deepEqual(shut.calls, []);
+});
+
+/** A root conversation of the test's, for the hub alone: `entries` answers pages of `store` (the entries committed), and
+ *  `watch` hands the hub `first`, then each view `emit(view)` gives it. `fails(query)`: that read throws. */
+function fakeRoot({ store = [], first = { entries: [], docs: {} }, fails = () => false } = {}) {
+  let on;
+  const queries = [];
+  return {
+    store,
+    queries,
+    entries: async (query, size, cursor) => {
+      queries.push(query);
+      if (fails(query)) throw new Error("the store is away");
+      const order = query.order ?? "descending";
+      const items = store.filter((entry) => (query.minEntryId === undefined || entry.id >= query.minEntryId) && (query.maxEntryId === undefined || entry.id <= query.maxEntryId)).sort((a, b) => (order === "ascending" ? a.id - b.id : b.id - a.id));
+      const from = cursor?.from ?? 0;
+      return { items: items.slice(from, from + size), ...(from + size < items.length ? { next: { from: from + size } } : {}) };
+    },
+    watch: async () => ({ value: first, start: (call) => void (on = call), stop: async () => {} }),
+    emit: (view) => on({ kind: "value", value: view }),
+  };
+}
+
+const said = (id, text, kind = "pi.assistant") => ({ id, kind, model: [{ role: "assistant", content: [{ type: "text", text }] }] });
+
+test("of every kind of entry a journal holds, a client is shown only pi's user, assistant and tool result messages and the host's input, each of its own role: in the history and live alike", async (t) => {
+  const kinds = ["pi.agent", "pi.assistant", "pi.codemode.journal", "pi.codemode.run", "pi.codemode.store", "pi.compaction", "pi.durable.checkpoint", "pi.durable.entry", "pi.durable.phase", "pi.durable.phase.duration", "pi.durable.replay", "pi.durable.report", "pi.durable.reports", "pi.durable.submission", "pi.durable.submit", "pi.durable.tasks.active", "pi.generation", "pi.inbox", "pi.live", "pi.provider", "pi.reset", "pi.submission-settled", "pi.system", "pi.tool", "pi.tool-result", "pi.tool.nested-call", "pi.usage", "pi.user", ...Object.values(KINDS)];
+  const roles = ["user", "assistant", "toolResult", "system", "custom"];
+  const message = (role, text) => (role === "assistant" ? { role, content: [{ type: "text", text }] } : role === "toolResult" ? { role, toolCallId: "c1", toolName: "bash", content: [{ type: "text", text }], isError: false } : { role, content: text });
+  let id = 0;
+  const entriesOf = (where) => kinds.map((kind) => ({ id: ++id, kind, model: roles.map((role) => message(role, `${where} ${kind} ${role}`)) }));
+  const shown = { "pi.user": "user", [KINDS.input]: "user", "pi.assistant": "assistant", "pi.tool-result": "toolResult" };
+  const expected = (where) => kinds.filter((kind) => shown[kind]).map((kind) => `${shown[kind]}: ${where} ${kind} ${shown[kind]}`);
+  const old = entriesOf("history");
+  const root = fakeRoot({ store: [...old], first: { entries: [], before: id, docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  const fresh = entriesOf("live");
+  root.store.push(...fresh);
+  await root.emit({ entries: fresh, docs: {} });
+  assert.deepEqual(transcript(one), [...expected("history"), ...expected("live")]);
+});
+
+test("a history and a window's read back each end exactly where the frames begin: no message twice, none missed", async (t) => {
+  // The watch stands at 2 as the client joins; 3 is committed then, and comes live after the history.
+  const root = fakeRoot({ store: [said(1, "one"), said(2, "two"), said(3, "three")], first: { entries: [said(1, "one"), said(2, "two")], docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  await root.emit({ entries: [said(3, "three")], docs: {} });
+  // A window that dropped 4 and 5 before the hub saw them: they are read back, and 6 comes in the window.
+  root.store.push(said(4, "four"), said(5, "five"), said(6, "six"));
+  await root.emit({ entries: [said(6, "six")], before: 5, docs: {} });
+  assert.deepEqual(transcript(one), ["assistant: one", "assistant: two", "assistant: three", "assistant: four", "assistant: five", "assistant: six"]);
+  assert.deepEqual(root.queries.map((query) => [query.minEntryId, query.maxEntryId]), [[undefined, 2], [4, 5]]);
+});
+
+test("entries a window dropped that cannot be read back: every client is told the conversation could not be read, then sent what comes after", async (t) => {
+  const root = fakeRoot({ store: [said(1, "one"), said(2, "two")], first: { entries: [said(1, "one"), said(2, "two")], docs: {} }, fails: (query) => query.minEntryId !== undefined });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  root.store.push(said(3, "three"), said(4, "four"), said(5, "five"));
+  await root.emit({ entries: [said(5, "five")], before: 4, docs: {} });
+  assert.deepEqual(one.frames.slice(1).map((frame) => frame.history ? frame : frame.message.type), [{ history: [], open: false, error: UNREAD }, "message_end"]);
+  assert.deepEqual(transcript(one), ["assistant: one", "assistant: two", "assistant: five"]);
+});
+
+test("a client that joins while messages wait for the turn is sent them after its history; one that joins with none waiting is sent no queue", async (t) => {
+  const inbox = { items: [{ mode: "steer", content: "go left" }, { mode: "followUp", content: [{ type: "text", text: "then right" }] }, { mode: "write", content: "a write" }] };
+  const root = fakeRoot({ first: { entries: [], docs: { "pi.inbox": inbox, "pi.live": { run: { id: "r" } } } } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length > 0, "the history");
+  assert.deepEqual(one.frames, [{ history: [], open: true }, { message: { type: "queue_update", steering: ["go left"], followUp: ["then right"] } }]);
+  await root.emit({ entries: [], docs: { "pi.inbox": { items: [] }, "pi.live": { run: { id: "r" } } } });
+  assert.deepEqual(one.frames.at(-1), { message: { type: "queue_update", steering: [], followUp: [] } });
+  const two = client();
+  hub.attach(two, door());
+  await until(() => two.frames.length > 0, "the history");
+  await sleep(20);
+  assert.deepEqual(two.frames, [{ history: [], open: true }]);
+});
+
+test("a stop also stops the turns its client sent before it that the door takes after it, once taken, never one the door refused; the turns sent after it wait for it", async (t) => {
+  const hub = await piAttachHub(fakeRoot(), ctx);
+  t.after(() => hub.close());
+  const shape = (call) => (call.submit !== undefined ? `submit ${call.submit}` : "interrupt");
+  let take;
+  let refuse;
+  const taking = new Promise((resolve) => (take = resolve));
+  const refusing = new Promise((_, reject) => (refuse = reject));
+  const own = door({ submit: (text) => (text === "typed" ? taking : text === "refused" ? refusing : undefined) });
+  const one = client();
+  const attached = hub.attach(one, own);
+  await until(() => one.frames.length === 1, "the history");
+
+  attached.receive({ event: { type: "prompt", message: "typed" }, ack: "p1" });
+  attached.receive({ event: { type: "abort" }, ack: "s1" });
+  attached.receive({ event: { type: "prompt", message: "after" }, ack: "p2" });
+  await until(() => one.acks().some((frame) => frame.ack === "s1"), "the stop's answer");
+  assert.deepEqual(own.calls.map(shape), ["submit typed", "interrupt"], "the stop goes at once, and the turn sent after it waits");
+  take();
+  await until(() => one.acks().length === 3, "every answer");
+  assert.deepEqual(own.calls.map(shape), ["submit typed", "interrupt", "interrupt", "submit after"], "the typed turn, taken after the stop, is stopped too");
+
+  attached.receive({ event: { type: "prompt", message: "refused" }, ack: "p3" });
+  attached.receive({ event: { type: "abort" }, ack: "s2" });
+  attached.receive({ event: { type: "prompt", message: "later" }, ack: "p4" });
+  await until(() => one.acks().some((frame) => frame.ack === "s2"), "the second stop's answer");
+  refuse(new Error("the run's message check refused it"));
+  await until(() => one.acks().length === 6, "every answer");
+  assert.deepEqual(own.calls.slice(4).map(shape), ["submit refused", "interrupt", "submit later"], "no second stop for a turn the door refused");
+  assert.deepEqual(one.acks().slice(3), [{ ack: "s2" }, { ack: "p3", error: { message: "agentrun: the run's message check refused it" } }, { ack: "p4" }]);
+
+  // A stop the door takes its time over: the turn sent after it waits while it winds the running one down.
+  let stop;
+  const stopping = new Promise((resolve) => (stop = resolve));
+  const slow = door({ interrupt: () => stopping });
+  const two = client();
+  const second = hub.attach(two, slow);
+  await until(() => two.frames.length === 1, "the history");
+  second.receive({ event: { type: "abort" }, ack: "s3" });
+  second.receive({ event: { type: "prompt", message: "next" }, ack: "p5" });
+  await sleep(30);
+  assert.deepEqual(slow.calls.map(shape), ["interrupt"], "the turn waits for the stop");
+  stop();
+  await until(() => two.acks().length === 2, "both answers");
+  assert.deepEqual(slow.calls.map(shape), ["interrupt", "submit next"]);
 });
