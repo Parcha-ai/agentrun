@@ -42,6 +42,8 @@ export const NATIVE_TOOLS = {
   web_search: ["WebSearch"],
 };
 const HOST_TOOL = /^mcp__hands__(.+)$/;
+/** A model name the TUI's header may show: a run's message names it, so nothing else (no escape or control byte). */
+const MODEL_NAME = /^[\w.:@/-]{1,100}$/;
 
 /** Variables that quiet the TUI (no update, report, survey or install prompt), each checked with `--cloud`. Two are left
  *  out: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and DISABLE_TELEMETRY each stop the feature-flag read, and without it
@@ -194,9 +196,10 @@ const MAX_BODY = 16 * 1024 * 1024;
  * a passing failure itself, since a throw is final. Resolves
  * once the run's first `history` frame is in: `{ sessionId, proxyUrl, caPem, port, close(), closed }`, `closed` a promise
  * of the final close `{ code, reason }` (or `{ error }` when a redial fails). Rejects when that first frame says the
- * conversation could not be read, or the socket closes first: no TUI should open on an empty conversation.
+ * conversation could not be read, or the socket closes first, or it is not in within `firstMs`: no TUI should open on an
+ * empty conversation, nor wait on one that never comes.
  */
-export async function startClaudeShim({ runId, attach, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000 }) {
+export async function startClaudeShim({ runId, attach, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, firstMs = 60_000 }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -224,6 +227,14 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
     for (const stream of streams) stream.write(`event: client_event\nid: ${event.sequence_num}\ndata: ${JSON.stringify(event)}\n\n`);
   };
   const note = (content) => push({ type: "system", subtype: "informational", level: "warning", content, uuid: randomUUID() });
+  // The TUI's header (its model and folder) is read from a `system/init` that comes on its live stream; one in a history
+  // page is passed over. The shim's own, from the run alone: the box's folder, and the run's model as its assistant
+  // messages name it, once one has. Served on the TUI's first stream, and again at the first model seen when it named none.
+  let header; // the init last served; undefined before the TUI's first stream
+  const init = () => {
+    header = { model };
+    push({ type: "system", subtype: "init", cwd: "/workspace", ...(model ? { model } : {}), uuid: randomUUID() });
+  };
   const idle = () => push({ type: "result", subtype: "success", is_error: false, duration_ms: 0, duration_api_ms: 0, num_turns: 0, result: "", total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, uuid: randomUUID() });
   // One of the run's messages, once: a uuid already served is dropped (a reconnect's history repeats them).
   const serve = (message) => {
@@ -233,7 +244,10 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
       uuids.add(message.uuid);
     }
     const shown = shownAs(message, tools);
-    if (shown.type === "assistant" && typeof shown.message?.model === "string") model = shown.message.model;
+    if (shown.type === "assistant" && typeof shown.message?.model === "string" && MODEL_NAME.test(shown.message.model)) {
+      model = shown.message.model;
+      if (header && !header.model) init();
+    }
     push(shown, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
   };
 
@@ -331,6 +345,7 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
     for (const event of events) if (event.sequence_num > from) res.write(`event: client_event\nid: ${event.sequence_num}\ndata: ${JSON.stringify(event)}\n\n`);
     res.write(`event: session_update\ndata: ${JSON.stringify({ connection_status: "connected" })}\n\n`);
     streams.add(res);
+    if (!header) init();
     const beat = setInterval(() => res.write(": keepalive\n\n"), keepaliveMs);
     res.on("close", () => (streams.delete(res), clearInterval(beat)));
   };
@@ -435,11 +450,14 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
     endWith({ code: 1000, reason: "closed here" });
   };
   dial();
+  const late = setTimeout(() => settleFirst.reject(new Error(`agentrun: the run's conversation was not read within ${Math.round(firstMs / 1000)} s`)), firstMs);
   try {
     await first;
   } catch (error) {
     close();
     throw error;
+  } finally {
+    clearTimeout(late);
   }
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";

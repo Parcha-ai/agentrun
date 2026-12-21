@@ -16,8 +16,8 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "codex",
   label: "Codex",
   wire: "openai-responses",
-  // A message that comes mid-turn waits for the turn's end.
-  steer: false,
+  // A message that comes mid-turn steers it: Codex has it once the tool calls in flight return (`turn/steer`).
+  steer: true,
   // A call that started and ended is answered from the log on a resume, never run again. One cut off before its end runs
   // again only when it is replay-safe (the kernel released it: resumeUnstartedCalls); one that may not run twice is
   // answered interrupted. So rerunsStarted is not false.

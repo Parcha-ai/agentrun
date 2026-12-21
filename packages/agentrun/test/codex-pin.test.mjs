@@ -10,7 +10,8 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { join } from "node:path";
 import { test } from "node:test";
-import { CODEX_INTEGRITY, CODEX_TRIPLES, CODEX_VERSION, CodexPinError, pinnedCodex } from "../lib/codex-pin.mjs";
+import { CODEX_INTEGRITY, CODEX_TRIPLES, CODEX_VERSION, pinnedCodex } from "../lib/codex-pin.mjs";
+import { PinError } from "../lib/pin.mjs";
 import { scratch } from "./support.mjs";
 
 const quiet = { stderr: { write: () => true } };
@@ -66,7 +67,7 @@ test("a package whose integrity is not the pinned one is refused: nothing of it 
   const pinEnv = { ...env, XDG_CACHE_HOME: join(dir, ".cache"), npm_config_registry: url };
   const other = `sha512-${createHash("sha512").update("another package").digest("base64")}`;
   await assert.rejects(pinnedCodex({ env: pinEnv, io: quiet, platform: "linux-x64", integrity: { "linux-x64": other } }), (error) => {
-    assert.ok(error instanceof CodexPinError, String(error));
+    assert.ok(error instanceof PinError, String(error));
     assert.match(error.message, /is not the pinned one/);
     assert.ok(error.message.includes(made.integrity) && error.message.includes(other), "both integrities named");
     return true;

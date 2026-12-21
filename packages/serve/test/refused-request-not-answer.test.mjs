@@ -11,6 +11,7 @@ import { fauxTable } from "./fixtures/faux-table.mjs";
 const OUTPUT_PRICED = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const SETTLED = ["input_required", "completed", "failed", "cancelled"];
+const ENDED = ["completed", "failed", "cancelled"];
 /** What Claude Code writes as its assistant message when the model proxy answers its request 400. */
 const CLI_WORDS = "API Error: 400 refused before it was sent: spend_cap_reached (out of budget): Not sent: the next step needs at least $0.11, and this run's cap is $0.05.";
 
@@ -52,4 +53,43 @@ test("claude-agent: what the model said before the refused request stays its mes
   assert.deepEqual(rows.filter((row) => JSON.stringify(row).includes("API Error")).map((row) => [row.kind, row.summary]), [], "the CLI's words are on no row");
   const paused = rows.findIndex((row) => row.paused === true);
   assert.ok(paused > rows.indexOf(said[0]), `the model's words come before the pause: ${JSON.stringify(rows.map((row) => [row.kind, row.summary]))}`);
+});
+
+/** What agy writes as its answer when the model proxy refuses its request: its executor's error, its turn ended end_turn. */
+const AGY_WORDS = "⚠ agent executor error: generating and executing: Error 0, Message: refused before it was sent: spend_cap_reached (out of budget): Not sent.";
+
+// A CLI harness that answers a refused request agy's way (its turn ended completed, the error as its text) parks as one
+// whose turn failed: the pause landed before the harness heard of the refusal, so the run is never asked to go on (a
+// continue the closed park refuses, whose error the harness would write as the run's final answer).
+for (const harness of ["claude-agent", "codex"]) test(`${harness}: a turn that ends completed after its request was refused for room parks the run; it is never asked to go on into the closed park, and the harness's words are no answer`, { timeout: 90_000 }, async (t) => {
+  const { api } = await serve(t, { faux: OUTPUT_PRICED, harnessTable: fauxTable(FAUX_HARNESS) });
+  const id = `refused-completed-${harness}`;
+  assert.equal((await api("POST", "/agents", agent(id, { harness, instructions: `Answer a refusal as agy does: ${AGY_WORDS}` }))).status, 201);
+  const { run_id } = (await api("POST", `/agents/${id}/runs`, { input: { content: "go" }, max_cost_usd: 0.05 })).body;
+  const { rows } = await follow(api, run_id, SETTLED);
+  const view = (await api("GET", `/runs/${run_id}`)).body;
+  assert.deepEqual([view.status, view.pending?.kind], ["input_required", "budget"], JSON.stringify({ status: view.status, pending: view.pending, result: view.result, rows: rows.map((row) => [row.kind, row.summary]) }));
+  assert.equal(view.result?.final_answer ?? null, null);
+  assert.deepEqual(rows.filter((row) => JSON.stringify(row).includes("executor error")).map((row) => [row.kind, row.summary]), [], "the harness's words are on no row");
+  assert.deepEqual(rows.filter((row) => JSON.stringify(row).includes("Your last turn ended without an answer")).map((row) => row.kind), [], "no continue is sent into the park");
+  // Raised, the run goes on: the request is sent, and its answer is the run's.
+  assert.equal((await api("PATCH", `/runs/${run_id}`, { max_cost_usd: 1 })).status, 200);
+  await follow(api, run_id, ["completed", "failed", "cancelled"]);
+  const raised = (await api("GET", `/runs/${run_id}`)).body;
+  assert.deepEqual([raised.status, raised.result?.final_answer], ["completed", "Not sent."], JSON.stringify({ status: raised.status, result: raised.result, error: raised.error }));
+});
+
+// A turn whose answer came back whole before a later request of it (a title) was refused for room: the run completes with
+// that answer, as on main, never parked with its answer in hand.
+for (const harness of ["claude-agent", "codex"]) test(`${harness}: a side request refused for room after the turn's answer leaves the run completed with that answer`, { timeout: 90_000 }, async (t) => {
+  const { api } = await serve(t, { faux: OUTPUT_PRICED, harnessTable: fauxTable(FAUX_HARNESS) });
+  const id = `answered-then-titled-${harness}`;
+  assert.equal((await api("POST", "/agents", agent(id, { harness, instructions: 'Answer "All done.", then ask for a title.' }))).status, 201);
+  // $0.15: the answer is booked at $0.10, and the title's least ($0.1024) no longer fits.
+  const { run_id } = (await api("POST", `/agents/${id}/runs`, { input: { content: "go" }, max_cost_usd: 0.15 })).body;
+  // The title's refusal can journal its pause before the turn ends, so the run may read input_required for a moment;
+  // what this row checks is how the run ENDS, so it waits for an end, never a pause (a run left parked times out here).
+  const { rows } = await follow(api, run_id, ENDED);
+  const view = (await api("GET", `/runs/${run_id}`)).body;
+  assert.deepEqual([view.status, view.result?.final_answer], ["completed", "All done."], JSON.stringify({ status: view.status, pending: view.pending, result: view.result, rows: rows.map((row) => [row.kind, row.summary]) }));
 });

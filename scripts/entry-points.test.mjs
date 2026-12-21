@@ -28,6 +28,7 @@ const reviewed = new Map([
   ['packages/serve/test/opencode-project-root.test.mjs', childScript],
   ['packages/import/test/pool-oom.test.mjs', childScript],
   ['packages/agentrun/test/codex.test.mjs', childScript],
+  ['packages/agentrun/test/claude.test.mjs', childScript],
   ['examples/eve-learning/workflow.test.mjs', childScript],
   ['spec/lean/sweep/capture-dsl.mjs', label],
   ['packages/serve/test/store-target.mjs', label],

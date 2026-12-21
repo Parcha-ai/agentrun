@@ -29,10 +29,9 @@ import { exitCodeOf } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
-import { putAgentAttach } from "../agent-attach.js";
 import { CLAUDE_CLI, runAttachCliOf } from "../attach-clis.js";
-import { ATTACH_FIRST_MS, type AttachableSession, attachable, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, keptOutput, type RunFront, type RunShell, startRunFront } from "./codex-run-front.js";
-import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, type RunFront, type RunShell } from "./codex-run-front.js";
+import { openRunFront } from "./run-front-open.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
 import { stepMarks, stepNow } from "../step-marks.js";
@@ -89,6 +88,8 @@ import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
+import { hostModelLogin, type HostModelLogin } from "./host-model-login.js";
+import { withHostModelLogin } from "../model-access.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
@@ -526,6 +527,16 @@ export async function runLoginOf(deps: Pick<CliSpecDeps, "store" | "data" | "env
   return handed && heldTokenLogin(handed, hold);
 }
 
+/** The claim's model login its host supplies, asked of its runner (held.ts modelLogin) from this process alone: a run's
+ *  own process, a user of its own (claimRefusal refused it anywhere else). A runner that reached here with its seal key
+ *  holds the claim itself, where its private key would sit beside every other run's secrets: refused, never asked. */
+function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "testModelLoginBaseUrl">, access: NonNullable<RunLaunch["modelAccess"]>, claim: Claim, hold: (values: string[]) => void): HostModelLogin {
+  const seam = deps.sealKey === undefined ? runnerSeam() : undefined;
+  if (!seam) throw new ClaimRefused("This run is on a model login its host supplies, which only a run's own process asks for and opens, and this claim runs in its runner.", { failure: "harness_signin" });
+  const login = hostModelLogin({ ask: (ask) => seam.modelLogin(ask), claim, access, hold });
+  return deps.testModelLoginBaseUrl ? { ...login, testBaseUrl: deps.testModelLoginBaseUrl } : login;
+}
+
 /**
  * One claimed CLI run's AdapterRunSpec, built from its launch record and its revision.
  *
@@ -860,8 +871,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // In a run's own process (no seal key) each login token its runner hands is carried too, as the runner carries it
   // (run-child-host.ts claudeLogin): the native journals of the run's sessions cut it before they name a record.
   const holdLogin = deps.sealKey ? hold : (values: string[]) => { hold(values); run.redact.carry(claim.runId, values); };
-  const login = sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, holdLogin);
-  const env = withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login);
+  // A run on a model login its host supplies (model-access.ts, host-model-login.ts) asks for it in this process alone, on
+  // a key pair made here for the claim, and never reads this machine's own login: its claim read none.
+  const hostLogin = launch.modelAccess && !sendsNoModelKey(launch, deps.env ?? {}) ? hostLoginOf(deps, launch.modelAccess, claim, holdLogin) : undefined;
+  if (hostLogin) holds.hold({ hostLogin });
+  const login = hostLogin || launch.modelAccess || sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, holdLogin);
+  const env = withHostModelLogin(withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login), hostLogin);
   // A plan-billed recipe's keys saved for its harness alone (harness-keys.ts), opened at each claim for this run's harness
   // and no other (a run's own process asks its runner, which opens its claim's own: held.ts harnessKeys), held by the
   // redactors, and laid on the adapter's environment alone, never enumerable (layHarnessKeys): the tools' plane copies
@@ -900,6 +915,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const window = heldRefusal === undefined ? chosenWindow(entry, env, chosen) : undefined;
   if (heldRefusal === undefined) {
     await planBeforeRun(env, chosen.model);
+    // On its host's login: one ask before the run, so a host that refuses (or answers nothing, or an envelope that does
+    // not open here) fails the claim in its typed words before the CLI starts.
+    if (hostLogin) await hostLogin.token();
     if (login && entry.priceModel(env, chosen.model).provider === CLAUDE_LOGIN_PROVIDER) {
       // On a token: one read before the run, refused in its words (signed out, near its end) as the CLI's own check is.
       if (loginByToken(login)) await login.token();
@@ -921,8 +939,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const zone = seam ? await seam.runZone() : await runZone(deps.store, launch.inputOrigin);
   const adapterAt = stepNow();
   // In a run's own process, the seed of Codex's state databases its runner holds is asked for over its channel (codexOf
-  // asks; the runner answers a Codex claim alone).
-  const built = await entry.adapter(env, { zone, model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
+  // asks; the runner answers a Codex claim alone). The harness's own log lines are cut by the run's redactor and the
+  // runner's own, as everything a client of its front is sent (openFront): in the runner they go to its stderr.
+  const built = await entry.adapter(env, { zone, redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
   mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
@@ -938,77 +957,49 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const attachCli = runAttachCliOf(name);
   const attached = attachCli ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used() } : undefined;
   const openFront = async (session: AttachableSession, interrupt: () => Promise<void>): Promise<() => Promise<void>> => {
-    const sealKey = deps.sealKey;
-    const redact = (text: string) => run.redact(cut(text));
-    // In a run's own process, the listening socket its runner made (run-child-host.ts), which the hand-over names: the
-    // process never picks where the server connects. In the runner's own, its live address or loopback.
-    const fd = sealKey ? undefined : handedAttachFd(process.env);
-    const live = fd === undefined ? await claimLiveAt(deps, claim.runId) : undefined;
-    // None handed (its runner could not make one, and said so): the run goes on with no front, as its runner hands none
-    // over, so no client attaches and it holds for none.
-    if (!sealKey && fd === undefined) {
-      log("codex-run-front: no listening socket was handed to this process: the session has no front");
-      return async () => {};
-    }
     const bounds = codexStandIn(env);
-    const opened = await startRunFront({
-      session,
-      door: {
-        // A client's words are cut of what the run holds, as a console message's are, before they are written.
-        // The person the server named at the client's attach (caller) is whom the turn is checked for (message-check.ts).
-        submit: (text, id, caller) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller), DOOR_FAILED)),
-        // A person's `!command`, held to the checks a turn of theirs is (the message check for the person named at its
-        // attach among them), cut as its words would be, before it runs.
-        check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), async (harness) => (await import("./harness-loops.js")).refuseHarnessOff(deps, harness), caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),
-        interrupt,
-      },
-      // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as
-      // the model's bash call goes: asked as `bash` with its command, counted with the journal's calls of it.
-      // Claude Code's TUI refuses a `!command` itself: its screen takes none.
-      ...(attachCli === CLAUDE_CLI ? { screen: "claude" as const } : {}),
-      ...(attachCli !== CLAUDE_CLI && tools.shell === "computer" && granted.includes("bash")
-        ? {
-            shell: computerShell(tools.hands, tools.cwd, async (command) => {
-              const callId = `user-shell-${randomUUID()}`;
-              const refused = gateWords(await gate({ callId, tool: "bash" as never, args: { command } }, { ran: async (tool) => toolCalls(await agentEntriesOf(deps.journal(claim), context), tool) }));
-              return refused !== undefined ? { refused } : { release: () => gate.release(callId) };
-            }, redact, () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])]),
-            // A command that ran, on the run's root as the person's row (USER_SHELL): the command and output the front
-            // hands over are the record's, already cut; cut once more here, as every entry a person wrote is.
-            shellRow: async (row) => {
-              const data = { command: redact(row.command), output: redact(row.output), ...(row.exitCode !== undefined ? { exit_code: row.exitCode } : {}), duration_ms: row.durationMs, at: Date.now() };
-              await run.harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: USER_SHELL, data })), context);
-            },
-          }
-        : {}),
-      listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
+    const redact = (text: string) => run.redact(cut(text));
+    const opened = await openRunFront(session, interrupt, {
+      cli: attachCli!,
+      claim,
+      deps,
       redact,
-      // The values both redactors hold, read as each streamed delta comes (codex-run-front.ts streamScreen).
       held: () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])],
-      ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
-      ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
-      ...(bounds?.attachIdleMs ? { idleMs: bounds.attachIdleMs } : {}),
+      // Held by both redactors, and carried for the run as its 1Password token is: the run's record is kept as the
+      // run wrote it, and a read of it cuts the server's secrets alone, so a token the run prints is cut as the record
+      // is written.
+      hold: (values) => { hold(values); run.redact.carry(claim.runId, values); },
+      endedByPerson: () => (run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined)?.kind === "command" : false),
+      options: {
+        // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as
+        // the model's bash call goes: asked as `bash` with its command, counted with the journal's calls of it.
+        // Claude Code's TUI refuses a `!command` itself: its screen takes none.
+        ...(attachCli === CLAUDE_CLI ? { screen: "claude" as const } : {}),
+        ...(attachCli !== CLAUDE_CLI && tools.shell === "computer" && granted.includes("bash")
+          ? {
+              shell: computerShell(tools.hands, tools.cwd, async (command) => {
+                const callId = `user-shell-${randomUUID()}`;
+                const refused = gateWords(await gate({ callId, tool: "bash" as never, args: { command } }, { ran: async (tool) => toolCalls(await agentEntriesOf(deps.journal(claim), context), tool) }));
+                return refused !== undefined ? { refused } : { release: () => gate.release(callId) };
+              }, redact, () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])]),
+              // A command that ran, on the run's root as the person's row (USER_SHELL): the command and output the front
+              // hands over are the record's, already cut; cut once more here, as every entry a person wrote is.
+              shellRow: async (row) => {
+                const data = { command: redact(row.command), output: redact(row.output), ...(row.exitCode !== undefined ? { exit_code: row.exitCode } : {}), duration_ms: row.durationMs, at: Date.now() };
+                await run.harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: USER_SHELL, data })), context);
+              },
+            }
+          : {}),
+        ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
+        ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
+        ...(bounds?.attachIdleMs ? { idleMs: bounds.attachIdleMs } : {}),
+      },
       log,
     });
-    hold([opened.token]);
-    try {
-      const handed = sealKey
-        ? await putAgentAttach(deps.store, sealKey, claim, { cli: attachCli!, port: opened.port, token: opened.token, ...(live?.host !== undefined ? { host: live.host } : {}) })
-        : await heldOrThrow("a Codex session's hand-over").codexAttachPut(opened.token);
-      if (!handed) log("codex-run-front: the claim is stale: no hand-over");
-    } catch (error) {
-      await opened.close();
-      throw error;
-    }
-    front = opened;
+    front = opened.front;
     return async () => {
       front = undefined;
-      await (sealKey ? deps.store.agentAttaches.drop(claim, attachCli!) : heldOrThrow("a Codex session's hand-over").codexAttachDrop()).catch(() => undefined);
-      // A person's stop or cancel ends the run: its clients are told so (RUN_ENDED), and leave. Any other close (a pass
-      // again, the runner's shutdown, a lost claim) leaves the run to go on: they are told the session stopped, and may
-      // attach again.
-      const reason = run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined) : undefined;
-      await opened.close(reason?.kind === "command" ? RUN_ENDED : SESSION_GONE);
+      await opened.close();
     };
   };
   const adapter: typeof built = {

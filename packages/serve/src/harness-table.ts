@@ -314,7 +314,7 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
         provider: { origin: provider.origin, credential: provider.credential, ...(provider.auth ? { auth: provider.auth } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) },
         ...(provider.fetch ? { fetch: provider.fetch } : {}),
         price: priceOf({ ...needs, model: provider.priceModel }),
-        log: host.log ?? harnessLog(facts.id, env),
+        log: host.log ?? harnessLog(facts.id, env, undefined, needs.redact),
         ...(needs.confine ? { confine: needs.confine } : {}),
         ...(needs.skills?.length ? { skills: needs.skills } : {}),
         env,
@@ -445,7 +445,7 @@ function acpPlanEntryOf(options: AcpPlanEntryOptions, host: AcpEntryHost = {}): 
     const acp = acpPackage();
     if (!acp) throw new HarnessUnavailable(`${label} needs the ACP adapter (${ACP_PACKAGE}) beside this server`);
     if (needs.model.provider !== id) throw new HarnessUnavailable(`${label} runs ${label}'s models, named ${prefix}<model-id>; the run's model is ${needs.model.provider}/${needs.model.modelId}.`);
-    const log = host.log ?? harnessLog(id, env);
+    const log = host.log ?? harnessLog(id, env, undefined, needs.redact);
     try {
       const recipe = await ownKeysOnly(facts, await options.recipe({ model: needs.model.modelId, log, ...(needs.confine ? { confine: needs.confine } : {}), env, ...(probe ? { probe } : {}), ...(held !== undefined ? { held: true } : {}) }));
       const beforeStart = held !== undefined ? async () => { throw new HarnessUnavailable(held); } : options.beforeStart;

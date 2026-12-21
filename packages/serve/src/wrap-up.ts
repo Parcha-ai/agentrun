@@ -9,10 +9,12 @@
 // lost claim cut counts at its hold), so a restart or a moved claim reads the same figure, and a raise of the cap ends
 // the wrap-up from its next call.
 
-import { centsMoney, leastMoney, money } from "@parcha/agentrun-kernel/kernel/cap";
+import { BUDGET_NOT_A_REASON, centsMoney, leastMoney, money } from "@parcha/agentrun-kernel/kernel/cap";
 
-/** What a call reads once its run's cap is nearly taken: the same words every time, never a count the model could argue with. */
-export const WRAP_UP_TEXT = "Budget nearly spent: stop calling tools and answer now from what you have.";
+/** What a call reads once its run's cap is nearly taken: the same words every time, never a count the model could argue
+ *  with. It ends with the kernel's BUDGET_NOT_A_REASON, as the budget note does: a short answer, never a refusal over the
+ *  budget (a refusal right for any other reason still stands). */
+export const WRAP_UP_TEXT = `Budget nearly spent: stop calling tools and answer now from what you have. ${BUDGET_NOT_A_REASON}`;
 
 /** A main-model request's figures as the cap prices them (kernel cap requestFigures, its whole input uncached): its
  *  answer at its least, and its step-0 typical cost. */

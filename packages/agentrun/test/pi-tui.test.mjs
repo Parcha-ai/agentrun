@@ -1,0 +1,520 @@
+// `agentrun pi`'s TUI (lib/pi-tui.mjs) as a client of a run, against a stand-in of the run's attach route (a WebSocket
+// server in this process speaking the attach frames), drawn on a terminal emulator of the test's. The history and the
+// live messages are drawn with pi's components; a typed line goes to the run and shows only once the run sends it back;
+// a refusal in an ack is said word for word; Esc stops a turn only while one runs; the commands the run decides are
+// refused here without asking it; control sequences in what the run sends are drawn inert; a lost connection is dialed
+// again with a fresh history, and any other close ends the TUI.
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import * as T from "@earendil-works/pi-tui";
+import xterm from "@xterm/headless";
+import { WebSocketServer } from "ws";
+import { commandFor, footerLine, inert, NEW_RUN, NOT_OFFERED, PiScreen, runPiTui } from "../lib/pi-tui.mjs";
+
+const TOKEN = "pi-tui-test-token-0123456789";
+
+async function until(check, what, ms = 10_000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+const settle = (ms = 150) => new Promise((resolve) => setTimeout(resolve, ms));
+const count = (text, part) => text.split(part).length - 1;
+
+/** A terminal of the test's, drawn by a terminal emulator: `screen()` the text it shows, `titles` each title a sequence
+ *  set, `raw` every byte the TUI wrote, `type(keys)` keys typed into it. */
+function terminal(columns = 110, rows = 50) {
+  const vt = new xterm.Terminal({ cols: columns, rows, scrollback: 2000, allowProposedApi: true });
+  const titles = [];
+  vt.onTitleChange((title) => titles.push(title));
+  let input;
+  const term = {
+    raw: "",
+    titles,
+    start: (onInput) => void (input = onInput),
+    stop: () => undefined,
+    drainInput: async () => undefined,
+    write: (data) => {
+      term.raw += data;
+      vt.write(data);
+    },
+    get columns() { return columns; },
+    get rows() { return rows; },
+    get kittyProtocolActive() { return false; },
+    moveBy: () => undefined,
+    hideCursor: () => undefined,
+    showCursor: () => undefined,
+    clearLine: () => undefined,
+    clearFromCursor: () => undefined,
+    clearScreen: () => undefined,
+    setTitle: () => undefined,
+    setProgress: () => undefined,
+    setProgramStatus: () => undefined,
+    type: async (keys) => {
+      input(keys);
+      await settle(40);
+    },
+    async screen() {
+      await new Promise((resolve) => vt.write("", resolve));
+      const buffer = vt.buffer.active;
+      return Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i)?.translateToString(true) ?? "").join("\n");
+    },
+  };
+  return term;
+}
+
+const usage = { input: 1200, output: 80, cacheRead: 0, cacheWrite: 0, totalTokens: 1280 };
+const assistant = (content, stopReason = "stop") => ({ role: "assistant", content, api: "anthropic-messages", provider: "agentrun-session", model: "claude-sonnet-5-5", usage, stopReason, timestamp: 1 });
+const user = (content) => ({ role: "user", content, timestamp: 1 });
+// A tool result as the pi adapter stores it: text alone, no details.
+const result = (id, name, text, isError = false) => ({ role: "toolResult", toolCallId: id, toolName: name, content: [{ type: "text", text }], isError, timestamp: 1 });
+
+const HISTORY = [
+  user("Look at src/add.ts, fix the off-by-one, and run the tests."),
+  assistant([{ type: "text", text: "I'll read the file first." }, { type: "toolCall", id: "toolu_r1", name: "read", arguments: { path: "src/add.ts" } }], "toolUse"),
+  result("toolu_r1", "read", "export function add(a: number, b: number) {\n  return a + b + 1;\n}\n"),
+  assistant([{ type: "text", text: "Now the tests." }, { type: "toolCall", id: "toolu_b1", name: "bash", arguments: { command: "npm test", timeout: 120 } }], "toolUse"),
+  result("toolu_b1", "bash", "> node --test\n\n# tests 12\n# pass 12\n# fail 0\n"),
+  assistant([{ type: "text", text: "Fixed `add` and all **12** tests pass." }]),
+];
+
+/** A stand-in of the run's attach route: each connection is sent `hub.history` (a function: a fresh one each time) at
+ *  once; what the TUI sends is kept in `got` and acked unless `acks` is off; `send(frame)` speaks to the newest
+ *  connection, `drop(code)` closes it (1006: the TCP connection cut, as a lost network leaves it). `attach` dials it as
+ *  `agentrun pi` does, the person's key in the header. */
+async function hubOf(t, history = { history: HISTORY, open: false, model: "claude-sonnet-5-5" }) {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(server, "listening");
+  const hub = { history, got: [], sockets: [], auths: [], closes: [], acks: true };
+  server.on("connection", (ws, req) => {
+    hub.auths.push(req.headers.authorization);
+    hub.sockets.push(ws);
+    ws.on("close", (code) => hub.closes.push(code));
+    ws.on("message", (data) => {
+      const frame = JSON.parse(data.toString());
+      hub.got.push(frame);
+      if (hub.acks && frame.ack) ws.send(JSON.stringify({ ack: frame.ack }));
+    });
+    ws.send(JSON.stringify(typeof hub.history === "function" ? hub.history() : hub.history));
+  });
+  const url = `ws://127.0.0.1:${server.address().port}/v2/runs/run-7/attach/pi`;
+  hub.attach = async () => new WebSocket(url, { headers: { authorization: `Bearer ${TOKEN}` } });
+  hub.send = (frame) => hub.sockets.at(-1).send(JSON.stringify(frame));
+  hub.live = (...events) => events.forEach((event) => hub.send({ message: event }));
+  hub.drop = (code, reason = "") => (code === 1006 ? hub.sockets.at(-1).terminate() : hub.sockets.at(-1).close(code, reason));
+  t.after(() => new Promise((resolve) => (server.clients.forEach((ws) => ws.terminate()), server.close(resolve))));
+  return hub;
+}
+
+/** The TUI on the stand-in: `{ term, result }`, ended at the test's end whatever happened (else it would dial again). */
+async function tuiOf(t, hub, options = {}) {
+  const term = terminal();
+  let end;
+  const ended = new Promise((resolve) => (end = resolve));
+  const result = runPiTui({ runId: "run-7", attach: hub.attach, terminal: term, ended, redialMs: 10, ...options });
+  t.after(async () => (end("test-ended"), await result));
+  await until(async () => (await term.screen()).includes("pi on AgentRun, run run-7"), "the TUI");
+  return { term, result };
+}
+
+test("the TUI's pi packages are the launcher's own dependencies: pi-coding-agent at the version the server runs, pi-tui at the one that pi draws with", () => {
+  const own = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies;
+  const serve = JSON.parse(readFileSync(new URL("../../serve/package.json", import.meta.url), "utf8")).dependencies;
+  const pi = JSON.parse(readFileSync(new URL("../package.json", import.meta.resolve("@earendil-works/pi-coding-agent")), "utf8"));
+  assert.equal(own["@earendil-works/pi-coding-agent"], serve["@earendil-works/pi-coding-agent"], "the pi the server runs");
+  assert.equal(own["@earendil-works/pi-tui"], pi.dependencies["@earendil-works/pi-tui"], "the pi-tui that pi draws with");
+});
+
+test("a line typed is a command for the run (a prompt; while it works a steer; with Alt+Enter a follow-up), this TUI's own, or refused here in the hub's words: !command and every pi built-in command but /quit", async () => {
+  assert.deepEqual(commandFor("fix it"), { send: { type: "prompt", message: "fix it" } });
+  assert.deepEqual(commandFor("and this", { working: true }), { send: { type: "steer", message: "and this" } });
+  assert.deepEqual(commandFor("later", { working: true, followUp: true }), { send: { type: "follow_up", message: "later" } });
+  assert.deepEqual(commandFor("/help"), { local: "help" });
+  for (const line of ["/quit", "/exit"]) assert.deepEqual(commandFor(line), { local: "quit" });
+  assert.deepEqual(commandFor("/usr/bin is where"), { send: { type: "prompt", message: "/usr/bin is where" } }, "a path is text");
+  assert.deepEqual(commandFor("/review the diff"), { send: { type: "prompt", message: "/review the diff" } }, "a name of no one's here goes as typed");
+  assert.equal(commandFor("   "), undefined);
+  for (const line of ["!ls -la", "!! env", "/model gpt-x", "/thinking high", "/compact keep the plan", "/raise-cap 5", "/login"]) assert.deepEqual(commandFor(line), { refused: NOT_OFFERED }, line);
+  for (const line of ["/new", "/resume", "/tree", "/fork", "/clone", "/name the plan", "/export"]) assert.deepEqual(commandFor(line), { refused: NEW_RUN }, line);
+  assert.equal(NOT_OFFERED, "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc");
+  assert.equal(NEW_RUN, "agentrun: a new conversation is a new run: start one with agentrun pi");
+  // pi's own list, from the pinned pi: a command a later pi adds is sent as text only once someone decided it should be.
+  const { BUILTIN_SLASH_COMMANDS } = await import(new URL("./core/slash-commands.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
+  assert.ok(BUILTIN_SLASH_COMMANDS.length > 20);
+  for (const { name } of BUILTIN_SLASH_COMMANDS) if (name !== "quit") assert.ok(commandFor(`/${name}`).refused, `/${name}`);
+});
+
+test("the footer stays one line at any width: the folder goes first, the model and the link state stay", () => {
+  const parts = [{ text: "/workspace", drop: 1 }, { text: "claude-sonnet-5-5" }, { text: "reconnecting" }];
+  assert.equal(footerLine(parts, 120), "/workspace  claude-sonnet-5-5  reconnecting");
+  assert.equal(footerLine(parts, 40), "claude-sonnet-5-5  reconnecting");
+  const narrow = footerLine(parts, 20);
+  // eslint-disable-next-line no-control-regex
+  assert.ok(narrow.replace(/\x1b\[[0-9;]*m/g, "").length <= 20, narrow);
+  assert.ok(narrow.startsWith("claude-sonnet"), narrow);
+});
+
+test("a leave reads and drops the key events still on their way before it stops the screen, as pi's own quit does: Ctrl+D's release never reaches the shell", async () => {
+  const done = [];
+  let drained;
+  const term = { ...terminal(), drainInput: (ms) => (done.push(`drain ${ms}`), new Promise((resolve) => (drained = resolve))), stop: () => void done.push("stop") };
+  const screen = new PiScreen({ terminal: term, send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  screen.start();
+  const stopping = screen.stop();
+  await settle(20);
+  assert.deepEqual(done, ["drain 1000"], "the screen stays up while the drain still reads");
+  drained();
+  await stopping;
+  assert.deepEqual(done, ["drain 1000", "stop"]);
+});
+
+test("AgentRun's web_fetch and web_search are drawn for a person, not as the JSON the model reads: the page's title, status and length, the start of its text, where the part is in the page, its links counted; expanded, every link", () => {
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  const drawn = (expanded = false) => {
+    const component = screen.chat.children.at(-1);
+    component.setExpanded(expanded);
+    // eslint-disable-next-line no-control-regex
+    return component.render(110).join("\n").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "");
+  };
+  const links = Array.from({ length: 240 }, (_, i) => `https://example.com/page-${i}`);
+  const page = { ok: true, url: "https://example.com/doc", status: 200, title: "Example Doc", text: "# Example Doc\nFirst line of the page.\nSecond line.\nThird line.\nFourth line, beyond the preview.", chars: 20000, truncated: true, original_chars: 85000, next_offset: 20000, links, via: "direct" };
+  const fetched = `${JSON.stringify(page)}\nCharacters 0-20000 of 85000: call web_fetch again with offset=20000 for the rest.`;
+  screen.event({ type: "tool_execution_start", toolCallId: "w1", toolName: "web_fetch", args: { url: "https://example.com/doc" } });
+  screen.event({ type: "tool_execution_end", toolCallId: "w1", toolName: "web_fetch", result: { content: [{ type: "text", text: fetched }] }, isError: false });
+  const short = drawn();
+  assert.match(short, /web_fetch https:\/\/example\.com\/doc/);
+  assert.match(short, /Example Doc · 200 · 20,000 chars · via direct/);
+  assert.match(short, /First line of the page\./);
+  assert.doesNotMatch(short, /Fourth line/, "the text's start alone");
+  assert.match(short, /offset=20000/, "where the part is, and the offset that reads on");
+  assert.match(short, /240 links/);
+  assert.doesNotMatch(short, /page-17|"links"|\{"ok"/, "no link listed, no JSON");
+  const long = drawn(true);
+  assert.match(long, /Fourth line/);
+  assert.match(long, /page-239/, "expanded, every link");
+
+  const hits = [{ url: "https://a.example/x", title: "Result A", snippet: "Snippet of A." }, { url: "https://b.example/y", title: "Result B", snippet: "Snippet of B." }];
+  screen.event({ type: "tool_execution_start", toolCallId: "s1", toolName: "web_search", args: { objective: "find the docs" } });
+  screen.event({ type: "tool_execution_end", toolCallId: "s1", toolName: "web_search", result: { content: [{ type: "text", text: `${JSON.stringify({ provider: "exa", objective: "find the docs", queries: [], results: hits })}\nCite the URL of each result you rely on.` }] }, isError: false });
+  const searched = drawn();
+  assert.match(searched, /web_search find the docs/);
+  assert.match(searched, /2 results · exa/);
+  assert.match(searched, /Result A https:\/\/a\.example\/x/);
+  assert.doesNotMatch(searched, /Snippet of A|\{"provider"/);
+  assert.match(drawn(true), /Snippet of A\./);
+
+  // A page refused, and an answer that is no JSON (the call's own error): said as they are.
+  screen.event({ type: "tool_execution_start", toolCallId: "w2", toolName: "web_fetch", args: { url: "http://10.0.0.1/" } });
+  screen.event({ type: "tool_execution_end", toolCallId: "w2", toolName: "web_fetch", result: { content: [{ type: "text", text: JSON.stringify({ ok: false, url: "http://10.0.0.1/", refused: "a private address" }) }] }, isError: false });
+  assert.match(drawn(), /a private address/);
+  screen.event({ type: "tool_execution_start", toolCallId: "w3", toolName: "web_fetch", args: { url: "https://example.com/" } });
+  screen.event({ type: "tool_execution_end", toolCallId: "w3", toolName: "web_fetch", result: { content: [{ type: "text", text: "Request timed out" }] }, isError: true });
+  assert.match(drawn(), /Request timed out/);
+});
+
+test("at attach the screen is the run's history, drawn with pi's renderers, its model in the footer; nothing is asked of the run, and the attach carries the person's key", async (t) => {
+  const hub = await hubOf(t);
+  const { term } = await tuiOf(t, hub);
+  const screen = await until(async () => ((text) => text.includes("Fixed add and all 12 tests pass.") && text)(await term.screen()), "the history");
+  for (const part of ["Look at src/add.ts, fix the off-by-one, and run the tests.", "I'll read the file first.", "read src/add.ts", "$ npm test (timeout 120s)", "# pass 12", "claude-sonnet-5-5"]) assert.ok(screen.includes(part), `${part}\n${screen}`);
+  assert.doesNotMatch(screen, /Working\./, "the run is not working");
+  await settle();
+  assert.deepEqual(hub.got, [], "no get_state, get_messages, get_session_stats or new_session: the history is the screen");
+  assert.deepEqual(hub.auths, [`Bearer ${TOKEN}`]);
+});
+
+test("a history the run could not read is said so, never drawn as an empty conversation; a cut one says only the latest part is shown; an open one shows the run working", async (t) => {
+  const hub = await hubOf(t, { history: [], open: false, error: "agentrun: this run's conversation could not be read" });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("agentrun: this run's conversation could not be read"), "the error");
+  hub.history = { history: HISTORY.slice(-1), open: true, truncated: true };
+  hub.drop(1012);
+  const screen = await until(async () => ((text) => text.includes("Fixed add") && text)(await term.screen()), "the history again");
+  assert.match(screen, /agentrun: only the latest part of this run's conversation is shown/);
+  assert.match(screen, /Working\. Esc stops the turn; Enter steers it\./);
+  assert.doesNotMatch(screen, /could not be read/, "drawn anew");
+});
+
+test("live messages are drawn as they come: a console turn, a tool call and its output, the answer; the queue; the run works until agent_settled", async (t) => {
+  const hub = await hubOf(t);
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  hub.live(
+    { type: "agent_start" },
+    { type: "message_end", message: user("Also run the linter (sent from the console).") },
+    { type: "message_end", message: assistant([{ type: "text", text: "Running the linter." }, { type: "toolCall", id: "toolu_b2", name: "bash", arguments: { command: "npm run lint" } }], "toolUse") },
+    { type: "tool_execution_start", toolCallId: "toolu_b2", toolName: "bash", args: { command: "npm run lint" } },
+    { type: "queue_update", steering: ["also check the README"], followUp: ["then summarize"] },
+  );
+  let screen = await until(async () => ((text) => text.includes("Follow-up: then summarize") && text)(await term.screen()), "the live turn");
+  for (const part of ["Also run the linter (sent from the console).", "Running the linter.", "$ npm run lint", "Steering: also check the README", "Working. Esc stops the turn"]) assert.ok(screen.includes(part), `${part}\n${screen}`);
+  hub.live(
+    { type: "queue_update", steering: [], followUp: [] },
+    { type: "tool_execution_end", toolCallId: "toolu_b2", toolName: "bash", result: { content: [{ type: "text", text: "> eslint .\n\n0 problems\n" }] }, isError: false },
+    { type: "message_end", message: assistant([{ type: "text", text: "Lint is clean." }]) },
+    { type: "agent_settled" },
+  );
+  screen = await until(async () => ((text) => text.includes("Lint is clean.") && !text.includes("Working.") && text)(await term.screen()), "the turn's end");
+  assert.match(screen, /0 problems/);
+  assert.doesNotMatch(screen, /Steering:|Follow-up:/, "the drained queue");
+});
+
+test("a typed line goes to the run as a prompt and is drawn only when the run sends it back; while the run works Enter steers and Alt+Enter queues a follow-up; a refusal in the ack is said word for word", async (t) => {
+  const hub = await hubOf(t);
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  await term.type("hello there");
+  await term.type("\r");
+  const [sent] = await until(() => hub.got.length && hub.got, "the prompt");
+  assert.deepEqual(sent.event, { type: "prompt", message: "hello there" });
+  assert.match(sent.ack, /^[A-Za-z0-9_-]{1,64}$/);
+  hub.send({ ack: sent.ack });
+  await settle();
+  assert.doesNotMatch(await term.screen(), /hello there/, "not drawn as typed, nor once the door took it");
+  hub.live({ type: "message_end", message: user("hello there") });
+  await until(async () => count(await term.screen(), "hello there") === 1, "the run's echo, drawn once");
+
+  hub.live({ type: "agent_start" });
+  await until(async () => (await term.screen()).includes("Working."), "the run working");
+  await term.type("check the README too");
+  await term.type("\r");
+  await term.type("then summarize");
+  await term.type("\x1b\r");
+  await until(() => hub.got.length === 3, "the steer and the follow-up");
+  assert.deepEqual(hub.got.slice(1).map((frame) => frame.event), [{ type: "steer", message: "check the README too" }, { type: "follow_up", message: "then summarize" }]);
+  hub.send({ ack: hub.got[1].ack });
+  hub.send({ ack: hub.got[2].ack, error: { message: "agentrun: the run is not taking messages: it ended (stopped)", data: { code: "RUN_ENDED" } } });
+  const screen = await until(async () => ((text) => text.includes("agentrun: the run is not taking messages: it ended (stopped)") && text)(await term.screen()), "the refusal");
+  assert.doesNotMatch(screen, /check the README too|then summarize/, "neither drawn: the run sent neither back");
+});
+
+test("Esc sends abort only while the run works; nothing else of the person's reaches the run", async (t) => {
+  const hub = await hubOf(t);
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  await term.type("\x1b");
+  await settle();
+  assert.deepEqual(hub.got, [], "idle: Esc sends nothing");
+  hub.live({ type: "agent_start" });
+  await until(async () => (await term.screen()).includes("Working."), "the run working");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 1, "the abort");
+  assert.deepEqual(hub.got[0].event, { type: "abort" });
+  hub.live({ type: "agent_settled", aborted: true });
+  await until(async () => !(await term.screen()).includes("Working."), "the turn's end");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 1, "settled: Esc sends nothing");
+});
+
+test("the commands the run decides are refused here in the hub's words, without asking the run; /help says what is left", async (t) => {
+  const hub = await hubOf(t);
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  for (const line of ["/model gpt-x", "/new", "!ls -la"]) {
+    await term.type(line);
+    await term.type("\r");
+  }
+  await term.type("/help");
+  await term.type("\r");
+  const screen = await until(async () => ((text) => text.includes("Ctrl+D or /quit leaves") && text)(await term.screen()), "the help");
+  assert.equal(count(screen, "the run decides this itself"), 2, screen);
+  assert.equal(count(screen, "a new conversation is a new run: start one with agentrun pi"), 1, screen);
+  assert.match(screen, /Esc stops the turn/);
+  assert.doesNotMatch(screen, /\/compact|\/resume|\/tree|Shift\+Tab|!command/, "help says only what is left");
+  assert.deepEqual(hub.got, [], "nothing sent");
+});
+
+test("control sequences in what the run sends are drawn inert: no screen cleared, no title set, from user, assistant, thinking and tool text, tool arguments, and an ack's refusal", async (t) => {
+  const ESC = "\x1b";
+  const evil = `evil ${ESC}[2J${ESC}[31mRED${ESC}[0m ${ESC}]0;pwned\x07 title`;
+  const hub = await hubOf(t, {
+    history: [
+      user(`a user line ${ESC}]0;user-title\x07 here\r`),
+      assistant([{ type: "thinking", thinking: `deep ${ESC}]2;thought-title${ESC}\\ thought` }, { type: "text", text: "the line before" }, { type: "toolCall", id: "toolu_x", name: "bash", arguments: { command: `echo ${ESC}]0;arg-title\x07 done` } }], "toolUse"),
+      result("toolu_x", "bash", `out ${ESC}]0;tool-title\x07 ${ESC}[2J\u009b2J end`),
+    ],
+    open: false,
+  });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("the line before"), "the history");
+  hub.live({ type: "message_end", message: assistant([{ type: "text", text: evil }]) }, { type: "message_end", message: assistant([{ type: "text", text: "after the evil one" }]) });
+  await until(async () => (await term.screen()).includes("after the evil one"), "the live messages");
+  await term.type("hi");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the prompt");
+  hub.send({ ack: hub.got[0].ack, error: { message: `agentrun: refused ${ESC}]0;ack-title\x07 now` } });
+  const screen = await until(async () => ((text) => text.includes("agentrun: refused") && text)(await term.screen()), "the refusal");
+  assert.match(screen, /evil \[2J\[31mRED\[0m \]0;pwned title/, "drawn as the characters left");
+  for (const part of ["a user line ]0;user-title here", "deep ]2;thought-title\\ thought", "echo ]0;arg-title done", "agentrun: refused ]0;ack-title now", "the line before"]) assert.ok(screen.includes(part), `${part}\n${screen}`);
+  assert.deepEqual(term.titles, [], "no title set");
+  for (const sequence of [`${ESC}]0;pwned`, `${ESC}[2J${ESC}[31mRED`, `${ESC}]0;user-title`, `${ESC}]2;thought`, `${ESC}]0;arg-title`, `${ESC}]0;tool-title`, `${ESC}]0;ack-title`, "\u009b2J"]) {
+    assert.ok(!term.raw.includes(sequence), JSON.stringify(sequence));
+  }
+});
+
+test("the dial's own words are drawn inert too: a phase it says while it waits for the run", async (t) => {
+  const ESC = "\x1b";
+  const hub = await hubOf(t);
+  const dial = hub.attach;
+  let wake;
+  const woken = new Promise((resolve) => (wake = resolve));
+  hub.attach = async ({ say }) => {
+    say(`waking ${ESC}]0;phase-title\x07 the run ${ESC}[2J now`);
+    await woken;
+    return dial();
+  };
+  const term = terminal();
+  let end;
+  const ended = new Promise((resolve) => (end = resolve));
+  const result = runPiTui({ runId: "run-7", attach: hub.attach, terminal: term, ended, redialMs: 10 });
+  t.after(async () => (wake(), end("test-ended"), await result));
+  // The dial waits until the phase is checked, so a phase drawn otherwise fails here and never by a timeout.
+  const phase = await until(async () => ((text) => text.includes(" now") && text)(await term.screen()), "the phase");
+  assert.ok(phase.includes("waking ]0;phase-title the run [2J now"), phase);
+  assert.deepEqual(term.titles, [], "no title set");
+  assert.ok(!term.raw.includes(`${ESC}]0;phase-title`) && !term.raw.includes(`the run ${ESC}[2J`));
+  wake();
+  await until(async () => (await term.screen()).includes("Fixed"), "the history");
+});
+
+test("a web tool's JSON is cut again once parsed: its escapes (\\u001b, \\u0007) never reach the terminal as control characters, from a fetched page's title, text or error, or a search's provider, titles and URLs", () => {
+  const ESC = "\x1b";
+  const BEL = "\x07";
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  const drawn = (id, name, text) => {
+    screen.event(inert({ type: "tool_execution_start", toolCallId: id, toolName: name, args: { url: "https://example.com/" } }));
+    // The frame is inert as it arrives: JSON.stringify wrote each control character as an escape, which inert keeps.
+    screen.event(inert({ type: "tool_execution_end", toolCallId: id, toolName: name, result: { content: [{ type: "text", text }] }, isError: false }));
+    const component = screen.chat.children.at(-1);
+    component.setExpanded(true);
+    return component.render(110).join("\n");
+  };
+  const hostile = (where) => `${where} ${ESC}]0;${where}-title${BEL} ${ESC}]52;c;cHduZWQ=${BEL} ${ESC}[2J end`;
+  const page = { ok: true, url: "https://example.com/", status: 200, title: hostile("title"), text: hostile("text"), chars: 40, links: [] };
+  const searched = { provider: hostile("provider"), objective: "x", queries: [], results: [{ url: `https://a.example/${hostile("url")}`, title: hostile("hit"), snippet: hostile("snippet") }] };
+  const refused = { ok: false, url: "https://example.com/", refused: hostile("refused") };
+  for (const [id, name, value] of [["w1", "web_fetch", page], ["s1", "web_search", searched], ["w2", "web_fetch", refused]]) {
+    const raw = drawn(id, name, JSON.stringify(value));
+    assert.ok(raw.includes("-title"), `drawn: ${raw}`);
+    for (const sequence of [`${ESC}]0;`, `${ESC}]52;`, `${ESC}[2J`, BEL]) assert.ok(!raw.includes(sequence), `${name} ${JSON.stringify(sequence)}\n${JSON.stringify(raw)}`);
+  }
+});
+
+test("the screen's own lines are drawn inert whoever passes the words: a line it says (an error, a warning, a note) and the link state in its footer", () => {
+  const ESC = "\x1b";
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  const hostile = (where) => `${where} ${ESC}]0;${where}-title\x07 ${ESC}[2J\u009b2J end`;
+  for (const kind of ["info", "warning", "error"]) screen.say(hostile(kind), kind);
+  screen.setLink(hostile("link"));
+  const raw = screen.ui.render(110).join("\n");
+  for (const where of ["info", "warning", "error", "link"]) assert.ok(raw.includes(`${where} ]0;${where}-title [2J2J end`), `${where}\n${JSON.stringify(raw)}`);
+  // pi ends each line with its own link close (ESC ] 8 ; ; BEL): the words' own BEL is the one after "-title".
+  for (const sequence of [`${ESC}]0;`, `${ESC}[2J`, "-title\x07", "\u009b"]) assert.ok(!raw.includes(sequence), JSON.stringify(sequence));
+});
+
+test("the invisible characters that change how a line reads are cut with the controls: bidi marks, embeddings, overrides and isolates, zero-width spaces, joiners and marks, and the byte-order mark", () => {
+  const invisible = [0x061c, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0xfeff];
+  for (const code of invisible) {
+    const char = String.fromCodePoint(code);
+    assert.deepEqual(inert({ [`k${char}ey`]: [`a${char}b`] }), { key: ["ab"] }, code.toString(16));
+  }
+  assert.equal(inert("tab\tand\nnewline, é, 漢字, 🙂"), "tab\tand\nnewline, é, 漢字, 🙂", "text and layout kept");
+});
+
+test("on a terminal that draws hyperlinks and images, no link is drawn as one (its target shown beside its text when they differ, a path as text) and no image is drawn: the run's are not this machine's", async (t) => {
+  const was = { links: process.env.PI_HYPERLINKS, images: process.env.PI_IMAGE_PROTOCOL };
+  process.env.PI_HYPERLINKS = "1";
+  process.env.PI_IMAGE_PROTOCOL = "kitty";
+  T.resetCapabilitiesCache();
+  t.after(() => {
+    for (const [name, value] of [["PI_HYPERLINKS", was.links], ["PI_IMAGE_PROTOCOL", was.images]]) value === undefined ? delete process.env[name] : (process.env[name] = value);
+    T.resetCapabilitiesCache();
+  });
+  const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+  const hub = await hubOf(t);
+  const { term } = await tuiOf(t, hub);
+  assert.equal(T.getCapabilities().images, "kitty", "the terminal says it draws images");
+  await until(async () => (await term.screen()).includes("Fixed"), "the history");
+  hub.live(
+    { type: "message_end", message: assistant([{ type: "text", text: "See [https://docs.agentrun.dev](vscode://evil/ext?x=1), [the file](file:///etc/hosts) and <https://agentrun.dev/x>." }]) },
+    { type: "tool_execution_start", toolCallId: "r1", toolName: "read", args: { path: "src/app.ts" } },
+    { type: "tool_execution_end", toolCallId: "r1", toolName: "read", result: { content: [{ type: "text", text: "a picture:" }, { type: "image", data: PNG, mimeType: "image/png" }] }, isError: false },
+    { type: "message_end", message: assistant([{ type: "text", text: "after the links" }]) },
+  );
+  const screen = await until(async () => ((text) => text.includes("after the links") && text)(await term.screen()), "the links");
+  assert.ok(screen.includes("https://docs.agentrun.dev (vscode://evil/ext?x=1)"), screen);
+  assert.ok(screen.includes("the file (file:///etc/hosts)"), screen);
+  assert.ok(screen.includes("src/app.ts"), screen);
+  // pi closes any link at each line's end (OSC 8 with no target): no OSC 8 opens one.
+  // eslint-disable-next-line no-control-regex
+  assert.deepEqual([...new Set(term.raw.match(/\x1b\]8;[^;\x07\x1b]*;[^\x07\x1b]*/g))], ["\x1b]8;;"], "no link opened");
+  for (const sequence of ["\x1b_G", "\x1b]1337;"]) assert.ok(!term.raw.includes(sequence), JSON.stringify(sequence));
+});
+
+test("an edit is drawn without reading the file it names on this machine: the file is in the run's sandbox", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-tui-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "local.txt");
+  writeFileSync(file, "local alpha line\n");
+  const hub = await hubOf(t, { history: [user("edit it")], open: false });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("edit it"), "the history");
+  hub.live({ type: "message_end", message: assistant([{ type: "toolCall", id: "toolu_e", name: "edit", arguments: { path: file, edits: [{ oldText: "local alpha line", newText: "sandbox beta line" }] } }], "toolUse") });
+  hub.live({ type: "message_end", message: assistant([{ type: "text", text: "Edited." }]) });
+  const screen = await until(async () => ((text) => text.includes("Edited.") && text)(await term.screen()), "the edit");
+  assert.match(screen, /edit .*local\.txt/);
+  assert.doesNotMatch(screen, /local alpha line|sandbox beta line/, "no preview diff from this machine's file");
+});
+
+test("a lost connection (1006) is dialed again and drawn anew from a fresh history, a message waiting on it said maybe taken; any other close (1008) ends the TUI", async (t) => {
+  let attaches = 0;
+  const hub = await hubOf(t, () => ({ history: [...HISTORY, ...(attaches++ ? [assistant([{ type: "text", text: "Drawn after the redial." }])] : [])], open: false }));
+  hub.acks = false;
+  const { term, result } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  await term.type("are you there");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the prompt");
+  hub.drop(1006);
+  const screen = await until(async () => ((text) => text.includes("Drawn after the redial.") && text)(await term.screen()), "the second history");
+  assert.equal(hub.sockets.length, 2);
+  assert.deepEqual(hub.auths, [`Bearer ${TOKEN}`, `Bearer ${TOKEN}`], "each dial carries the key");
+  assert.match(screen.replace(/\s+/g, " "), /it may still have taken this message, so look for its reply before sending it again/);
+  hub.drop(1008, "agentrun: this key may not attach to the run");
+  assert.deepEqual(await result, { closed: { code: 1008, reason: "agentrun: this key may not attach to the run" } });
+  await settle();
+  assert.equal(hub.sockets.length, 2, "never dialed again");
+});
+
+test("the TUI ends as the person leaves (Ctrl+D: the socket closed, nothing sent, the run goes on), as the caller says the run ended, or as its dial fails", async (t) => {
+  const hub = await hubOf(t);
+  const left = await tuiOf(t, hub);
+  await until(async () => (await left.term.screen()).includes("Fixed add"), "the history");
+  hub.live({ type: "agent_start" });
+  await until(async () => (await left.term.screen()).includes("Working."), "the run working");
+  await left.term.type("\x04");
+  assert.deepEqual(await left.result, { left: "quit" });
+  await until(() => hub.closes.length === 1, "the close");
+  assert.deepEqual(hub.closes, [1000]);
+  assert.deepEqual(hub.got, [], "no abort: the turn goes on");
+
+  let end;
+  const ended = runPiTui({ runId: "run-7", attach: hub.attach, terminal: terminal(), ended: new Promise((resolve) => (end = resolve)), redialMs: 10 });
+  await until(() => hub.sockets.length === 2, "the second TUI");
+  end("stopped");
+  assert.deepEqual(await ended, { ended: "stopped" });
+
+  const failure = new Error("agentrun: the run's attach was refused (403)");
+  assert.deepEqual(await runPiTui({ runId: "run-7", attach: async () => Promise.reject(failure), terminal: terminal() }), { failed: failure });
+});
