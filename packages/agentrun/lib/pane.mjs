@@ -291,24 +291,31 @@ function nextComputer(computer, refused) {
   return { computer: undefined, words: "this server takes no box setting for it, so it keeps the server's own" };
 }
 
+/** The computer a hosted server fills into a pane box agent's definition at its save when it names none: its default size
+ *  on the box's own image, and nothing else. An agent whose computer is exactly this one chose none. */
+const SERVER_FILL = Object.freeze({ kind: "sandbox", provider: PANE_BOX, cpus: 1, memory_mb: 2048 });
+/** Whether an agent's computer is one its person never chose: none, or exactly the server's fill (SERVER_FILL). */
+const unchosen = (computer) =>
+  computer === undefined || (computer !== null && typeof computer === "object" && Object.keys(computer).length === Object.keys(SERVER_FILL).length && Object.entries(SERVER_FILL).every(([key, value]) => computer[key] === value));
+
 /** The caller's own agent `listed` (in `agents`) given `computer` (PANE_IMAGE's, at PANE_SIZES' first), when its definition
- *  names no computer at all: an agent made before its CLI named one. One a person set (an image taken off, a size
- *  changed) is theirs, and never touched. The agent's current definition is read (GET /agents/{id}) and saved again whole
- *  with its computer the one field added, on the revision read (If-Match: its home_etag), so nothing else in it changes
+ *  names no computer, or exactly the one the server filled in at its save (unchosen): an agent made before its CLI named
+ *  one. Any other computer is a person's choice (an image taken off, a size changed), and never touched. The agent's current definition is read (GET /agents/{id}) and saved again whole
+ *  with its computer the one field changed, on the revision read (If-Match: its home_etag), so nothing else in it changes
  *  and a revision saved in between is never overwritten. A refusal of the image or the size asks the next (nextComputer);
  *  each step, and the outcome, said in one line. The start goes on whatever the server answers. */
 async function toPaneComputer({ cli, target, io, say, agents, listed, computer }) {
-  if (agents.find((agent) => agent?.agent_id === listed)?.definition?.computer !== undefined) return;
+  if (!unchosen(agents.find((agent) => agent?.agent_id === listed)?.definition?.computer)) return;
   const path = `/agents/${encodeURIComponent(listed)}`;
   const read = await call(cli, target, io, "GET", path);
   const current = read.answer?.definition;
   const etag = read.answer?.home_etag;
-  if (read.refused || current === null || typeof current !== "object" || current.computer !== undefined) return;
+  if (read.refused || current === null || typeof current !== "object" || !unchosen(current.computer)) return;
   if (typeof etag !== "string" || etag === "") return void io.stderr.write(`${say}: agent ${listed} was not moved to the ${PANE_IMAGE} box image: the server gave no revision to save it on\n`);
   const { version: _version, ...kept } = current;
   for (let want = computer; want; ) {
     const moved = await call(cli, target, io, "PUT", `${path}/definition`, { definition: { ...kept, computer: want }, note: `${say}: the box's ${PANE_IMAGE} image` }, { headers: { "If-Match": etag } });
-    if (!moved.refused) return void io.stderr.write(`${say}: agent ${listed} now starts its box from the ${want.image ?? "box's own"} image${want.cpus ? ` with ${want.cpus} vCPU and ${want.memory_mb / 1024} GiB` : ""} (its computer alone added)\n`);
+    if (!moved.refused) return void io.stderr.write(`${say}: agent ${listed} now starts its box from the ${want.image ?? "box's own"} image${want.cpus ? ` with ${want.cpus} vCPU and ${want.memory_mb / 1024} GiB` : ""} (its computer alone changed)\n`);
     const next = nextComputer(want, moved.refused);
     if (!next) return void io.stderr.write(`${say}: agent ${listed} was not moved to the ${PANE_IMAGE} box image: ${printable(moved.refused.code)}: ${printable(moved.refused.message)}\n`);
     io.stderr.write(`${say}: ${next.words}, for agent ${listed}\n`);

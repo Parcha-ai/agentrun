@@ -1366,7 +1366,7 @@ test("on AgentRun cloud, the caller's own agent archived: said, with how to unar
   assert.deepEqual(seen.agents, []);
 });
 
-test("on AgentRun cloud, the caller's own agent's box starts from the dev image: one made before with no computer is saved again whole with its computer the one field added, on the revision read; one a person set is never touched; a server that offers no dev image keeps the size on the box's own image", { timeout: 60_000 }, async (t) => {
+test("on AgentRun cloud, the caller's own agent's box starts from the dev image: one made before with no computer, or the server's default fill, is saved again whole with its computer the one field changed, on the revision read; one a person set is never touched; a server that offers no dev image keeps the size on the box's own image", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-cloud-dev-image");
   mkdirSync(join(dir, "plain"));
   const { codex, env } = codexIn(dir, base0);
@@ -1381,18 +1381,27 @@ test("on AgentRun cloud, the caller's own agent's box starts from the dev image:
   assert.deepEqual(old.seen.updates[0].body.definition, { ...kept, computer: DEV_COMPUTER }, "the whole definition, its computer the one field added");
   assert.equal(old.seen.updates[0].ifMatch, "rev-0", "on the revision read");
   for (const field of ["name", "instructions", "tools", "approvals", "harness", "place"]) assert.deepEqual(old.seen.updates[0].body.definition[field], before[field], field);
-  assert.ok(moved.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the dev image with 4 vCPU and 8 GiB (its computer alone added)\n`), moved.err);
+  assert.ok(moved.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the dev image with 4 vCPU and 8 GiB (its computer alone changed)\n`), moved.err);
   assert.deepEqual(old.seen.runs.map(({ agent }) => agent), [A_AGENT]);
   const again = await start(old.base);
   assert.equal(again.code, 0, again.err);
   assert.equal(old.seen.updates.length, 1, "named once: an agent with a computer is not touched again");
 
-  // A computer a person set (the image taken off, a smaller box): theirs, never read for a change nor written.
-  const theirs = { ...before, computer: { kind: "sandbox", provider: "archil", cpus: 2, memory_mb: 4096 } };
-  const set = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [{ agent_id: A_AGENT, definition: theirs }] });
-  assert.equal((await start(set.base)).code, 0);
-  assert.deepEqual(set.seen.updates, []);
-  assert.ok(!set.seen.requests.includes(`PUT /v2/agents/${A_AGENT}/definition`));
+  // The computer the server filled in at the agent's save (its default size, the box's own image, nothing else): no
+  // person's choice, so upgraded as one with none.
+  const filled = { ...before, computer: { kind: "sandbox", provider: "archil", cpus: 1, memory_mb: 2048 } };
+  const fill = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [{ agent_id: A_AGENT, definition: filled }] });
+  assert.equal((await start(fill.base)).code, 0);
+  assert.deepEqual(fill.seen.updates.map(({ body }) => body.definition), [{ ...kept, computer: DEV_COMPUTER }], "the server's fill replaced, nothing else changed");
+
+  // Any other computer is a person's: a larger box on the box's own image, or the dev image at the default size. Never
+  // read for a change nor written.
+  for (const computer of [{ kind: "sandbox", provider: "archil", cpus: 2, memory_mb: 4096 }, { kind: "sandbox", provider: "archil", image: "dev", cpus: 1, memory_mb: 2048 }]) {
+    const set = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [{ agent_id: A_AGENT, definition: { ...before, computer } }] });
+    assert.equal((await start(set.base)).code, 0);
+    assert.deepEqual(set.seen.updates, [], JSON.stringify(computer));
+    assert.ok(!set.seen.requests.includes(`PUT /v2/agents/${A_AGENT}/definition`));
+  }
 
   // A server that offers no dev image: made, and an old one given, the size on the box's own image.
   const sized = { kind: "sandbox", provider: "archil", cpus: 4, memory_mb: 8192 };
@@ -1406,7 +1415,7 @@ test("on AgentRun cloud, the caller's own agent's box starts from the dev image:
   const left = await start(kept2.base);
   assert.equal(left.code, 0, left.err);
   assert.deepEqual(kept2.seen.updates.map(({ body }) => body.definition.computer), [DEV_COMPUTER, sized]);
-  assert.ok(left.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the box's own image with 4 vCPU and 8 GiB (its computer alone added)\n`), left.err);
+  assert.ok(left.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the box's own image with 4 vCPU and 8 GiB (its computer alone changed)\n`), left.err);
   assert.deepEqual(kept2.seen.runs.map(({ agent }) => agent), [A_AGENT], "the start goes on");
 });
 
@@ -1429,7 +1438,7 @@ test("on AgentRun cloud, the caller's own agent's box is 4 vCPU and 8 GiB, else 
   const given = await start(old.base);
   assert.equal(given.code, 0, given.err);
   assert.deepEqual(old.seen.updates.map(({ body }) => body.definition.computer), [DEV_COMPUTER, small]);
-  assert.ok(given.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the dev image with 2 vCPU and 4 GiB (its computer alone added)\n`), given.err);
+  assert.ok(given.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the dev image with 2 vCPU and 4 GiB (its computer alone changed)\n`), given.err);
   const later = await start(old.base);
   assert.equal(later.code, 0, later.err);
   assert.equal(old.seen.updates.length, 2, "with a computer now, never asked again");
