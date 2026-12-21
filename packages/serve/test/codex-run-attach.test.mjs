@@ -1269,6 +1269,25 @@ test("an attached TUI's Esc mid-turn ends the turn alone: the run reads between 
   assert.ok(JSON.stringify(rows).includes("go on after the Esc"), "on the run's own timeline");
 });
 
+test("a run whose turn an attached TUI's Esc ended pauses once idle, never ended, and a message wakes it", { timeout: 240_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  const { api, url, token, store, gw } = server;
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+  const id = run.body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+  const tui = await attachWhenUp(t, url, token, id);
+  await tui.ask("initialize", { clientInfo: { name: "codex-tui" } });
+  const thread = (await tui.ask("thread/resume", { threadId: "any" })).result.thread.id;
+  const turnId = (await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] })).result.turn.id;
+  await until(() => gw.seen.length >= 1, "the turn's model request", 60_000);
+  await tui.ask("turn/interrupt", { threadId: thread, turnId });
+  await pausedSoon(server, id);
+  const paused = await read(api, id);
+  assert.deepEqual([paused.status, paused.state, paused.ended_at], ["input_required", "idle", null], JSON.stringify(paused));
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the pause" })).status, 202);
+  await until(() => askedWith(gw, "after the pause") === 1, "the message on the model", 90_000);
+});
+
 // An Esc half a second into a run's first turn, before the session's mirror of Codex's thread (every 2 s) has read a line
 // of it: the halted drive keeps what Codex wrote (its final mirror), so the next message resumes the same thread, never a
 // new one with the conversation gone.
