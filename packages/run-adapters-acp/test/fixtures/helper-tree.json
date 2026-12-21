@@ -1,0 +1,163 @@
+{
+ "about": "The processes an ACP agent started over one session, read from /proc by the own-process watch every 100 ms: a probe at its start, a supervisor shell in a session of its own, the daemon it runs and a watchdog shell (env execs into it in the same pid) reading the agent's pipe with cat, and git per turn and at the session's start. Paths and names made neutral; the two shell scripts are stand-ins for the release's, whose sha256 a recipe pins.",
+ "home": "/srv/run/s1/home",
+ "agent": 4100,
+ "processes": [
+  {
+   "pid": 4101,
+   "parent": 4100,
+   "exe": "/usr/local/bin/node",
+   "argv": [
+    "/opt/agent/runtime/node/bin/node",
+    "--use-system-ca",
+    "--max-semi-space-size=8",
+    "--heap-growing-percent=50",
+    "-e",
+    "require('tls').createSecureContext()"
+   ],
+   "group": 4100
+  },
+  {
+   "pid": 4102,
+   "parent": 4100,
+   "exe": "/usr/bin/dash",
+   "argv": [
+    "/bin/sh",
+    "-c",
+    "<supervisor script>",
+    "agent-host-supervisor",
+    "/srv/run/s1/home/.agent/agent-host/daemon-4100.sock",
+    "/srv/run/s1/home/.agent/agent-host/daemon-4100-d69b402c305af92b-4100.remote-settings.json",
+    "99",
+    "1",
+    "/opt/agent/runtime/node/bin/node",
+    "--use-system-ca",
+    "--max-semi-space-size=8",
+    "--heap-growing-percent=50",
+    "--disable-sigusr1",
+    "/opt/agent/runtime/host-dist/bin/agent-host.cjs",
+    "--listen",
+    "unix:///srv/run/s1/home/.agent/agent-host/daemon-4100.sock",
+    "--blobs-dir",
+    "/srv/run/s1/home/.agent/agent-host",
+    "--stop-on-stdin-close",
+    "--local-loop",
+    "--model-id",
+    "proxy",
+    "--admission",
+    "local",
+    "--output-cut-off",
+    "fail",
+    "--host-server",
+    "/proc/4100/exe",
+    "--host-server-addon",
+    "/opt/agent/runtime/host-server.node",
+    "--client-hooks"
+   ],
+   "group": 4102
+  },
+  {
+   "pid": 4103,
+   "parent": 4102,
+   "exe": "/usr/local/bin/node",
+   "argv": [
+    "/opt/agent/runtime/node/bin/node",
+    "--use-system-ca",
+    "--max-semi-space-size=8",
+    "--heap-growing-percent=50",
+    "--disable-sigusr1",
+    "/opt/agent/runtime/host-dist/bin/agent-host.cjs",
+    "--listen",
+    "unix:///srv/run/s1/home/.agent/agent-host/daemon-4100.sock",
+    "--blobs-dir",
+    "/srv/run/s1/home/.agent/agent-host",
+    "--stop-on-stdin-close",
+    "--local-loop",
+    "--model-id",
+    "proxy",
+    "--admission",
+    "local",
+    "--output-cut-off",
+    "fail",
+    "--host-server",
+    "/proc/4100/exe",
+    "--host-server-addon",
+    "/opt/agent/runtime/host-server.node",
+    "--client-hooks"
+   ],
+   "group": 4102
+  },
+  {
+   "pid": 4104,
+   "parent": 4102,
+   "exe": "/usr/bin/dash",
+   "argv": [
+    "/bin/sh",
+    "-c",
+    "<watchdog script>"
+   ],
+   "group": 4102
+  },
+  {
+   "pid": 4105,
+   "parent": 4104,
+   "exe": "/usr/bin/cat",
+   "argv": [
+    "cat"
+   ],
+   "group": 4102
+  },
+  {
+   "pid": 4106,
+   "parent": 4103,
+   "exe": "/usr/bin/git",
+   "argv": [
+    "git",
+    "-c",
+    "safe.bareRepository=explicit",
+    "-c",
+    "core.fsmonitor=",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "fetch.recurseSubmodules=false",
+    "-c",
+    "diff.submodule=short",
+    "-c",
+    "status.submoduleSummary=false",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "log.diffMerges=separate",
+    "-c",
+    "gpg.openpgp.program=/dev/null",
+    "-c",
+    "gpg.x509.program=/dev/null",
+    "-c",
+    "gpg.ssh.program=/dev/null",
+    "rev-parse",
+    "--show-toplevel"
+   ],
+   "group": 4102
+  },
+  {
+   "pid": 4107,
+   "parent": 4100,
+   "exe": "/usr/bin/git",
+   "argv": [
+    "git",
+    "--no-optional-locks",
+    "rev-parse",
+    "--revs-only",
+    "HEAD",
+    "--symbolic-full-name",
+    "HEAD"
+   ],
+   "group": 4100
+  }
+ ]
+}

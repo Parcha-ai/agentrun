@@ -32,6 +32,13 @@ entries.
   note, and the conversation so far as a context note.
 - ACP has no paid-request hook: the agent's own session store (the recipe's `state` paths) is mirrored into the
   session's records at turn end and after each finished tool call, credential files left out.
+- Under `ownTools: "refused"` the agent's own permission requests are answered `reject_once` at once, and on Linux a
+  watch reads the processes it starts every 100 ms: any but the stdio bridge ends the run with `ACP_OWN_TOOL_RAN`. A
+  recipe's `helpers` name the programs the agent starts to do its own work (a daemon, the shell that supervises it), each
+  by what starts it, the real file it runs and its exact arguments (literals, `{home}`, `{agent}`, `{int}`, `{hex:N}`, a
+  script's `{ "sha256" }`, the `{ "rest" }` a supervisor hands its child); a helper's child that no entry names is
+  still the agent's own. A trip or a stop ends every process group a process below the agent leads, not only the
+  agent's.
 - A plan-billed agent (`billing: { kind: "plan", maxTurns, maxToolCalls }`) is stopped at the owner's limits with
   `ACP_TURN_LIMIT` or `ACP_TOOL_CALL_LIMIT`: the adapter counts `session/prompt` turns and tool calls itself.
 

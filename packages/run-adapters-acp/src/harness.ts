@@ -31,7 +31,8 @@ import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
-import { agentWay, argvOf, childrenListed, ownProcesses, strayOf } from "./host/own-processes.js";
+import { agentWay, argvOf, childrenListed, endGroups, groupsLed, ownProcesses, strayOf } from "./host/own-processes.js";
+import { helpersAmong, resolveHelpers, type ResolvedHelper } from "./host/own-helpers.js";
 
 /** The agent's session id, one record each time a new agent session is opened. */
 export const SESSION_STREAM = "acp.session";
@@ -162,6 +163,8 @@ export interface AcpHarnessOptions {
    *  recipe's announces.tool and the tool of ours it named), on a recipe that declares announces, and again when a later
    *  update names a call announced with no name. Ids and names only. */
   debug?: boolean;
+  /** The recipe's helpers, their programs resolved when the adapter was made (resolveHelpers). Absent: resolved here. */
+  helpers?: readonly ResolvedHelper[];
 }
 
 /** What the adapter holds of the drive in flight, to stop its turn. */
@@ -225,6 +228,8 @@ interface Runtime {
   ownWay?: ReadonlySet<number>;
   ownLook?: () => void;
   ownFind?: () => void;
+  /** Ends every process group a process below the launch leads (groupsLed): with the agent's own group on a trip. */
+  ownEnd?: () => void;
   ownIds: Set<string>;
   /** The calls an update named under another server than ours, by the recipe's server field (otherServer): the server
    *  it named, which the host gate's question about the call says. */
@@ -355,6 +360,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
   const names = new Set(listed.map((tool) => tool.name));
   /** For each tool, the recipe's announces.extras its own input schema declares: kept in its arguments (announceCall). */
   const declared = new Map(listed.map((tool) => [tool.name, new Set((recipe.announces?.extras ?? []).filter((name) => declaresProperty(tool.inputSchema, name)))]));
+  const helpers = options.helpers ?? resolveHelpers(recipe.helpers ?? [], log);
   let runtime: Runtime | undefined;
 
   /** The recipe's refusal `text` (the agent's stderr, an error it answered) says, as `<code>: <words>`; undefined when it
@@ -413,7 +419,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
    *  and this harness starts no agent again. */
   let tripped: string | undefined;
   /** The agent ran something of its own under ownTools "refused": the turn fails in `words`, the agent's process group
-   *  ends, and the run is halted. Said once; a second sighting changes nothing. */
+   *  ends with every group a process below it leads, and the run is halted. Said once; a second sighting changes nothing. */
   const trip = (rt: Runtime, words: string, fields: Record<string, unknown>) => {
     if (tripped) return;
     tripped = `${ACP_CODES.ownToolRan}: ${words}; the run ends here and the agent is not started again`;
@@ -424,6 +430,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       turn.stop.abort();
     }
     rt.agent?.kill();
+    rt.ownEnd?.();
     rt.current?.ctx.halt?.(new Error(tripped));
   };
 
@@ -909,7 +916,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         if (runs !== undefined) proxy.admit(runs);
       }
       // Under ownTools "refused", the processes the agent starts are read every OWN_WATCH_MS: any but our MCP bridge (the
-      // one process it is meant to start, for a recipe on MCP over stdio) means something of its own ran.
+      // one process it is meant to start, for a recipe on MCP over stdio) and the recipe's helpers means something of its
+      // own ran.
       if (recipe.ownTools === "refused" && agent.pid !== undefined) {
         if (!childrenListed()) log("acp: this host's /proc does not list a process's children, so the agent's own processes are not watched; its own tools are still refused");
         else {
@@ -923,14 +931,20 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           // or the start is refused (below).
           const own = [recipe.command, ...(recipe.args ?? [])];
           const layers = agent.layers;
+          // The groups processes below the launch lead, which left the agent's own (a helper that calls setsid): a trip
+          // or a stop ends them with it.
+          const groups = new Map<number, number>();
           const look = () => {
             const below = ownProcesses(pid);
+            groupsLed(below, groups);
             // Kept only once the start has found it (rt.ownFind, after initialize): until then it is read afresh on
             // each look. A launcher script read before it execs another program (`/bin/sh launch.sh`) has the shape of
             // an agent run by its #! line, and a way kept from that look would let what it runs pass for the agent.
             const way = rt.ownWay ?? agentWay(pid, argvOf(pid), below, layers, own);
             if (!way) return;
-            const stray = strayOf(below, way, bridge);
+            // The agent is the last on its way (agentWay); its helpers are matched below it, from it down.
+            const helped = helpersAmong(below, way, [...way].at(-1)!, helpers, home);
+            const stray = strayOf(below, way, (p) => bridge(p) || helped.has(p.pid));
             // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
             if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid });
           };
@@ -938,9 +952,14 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           rt.ownFind = () => {
             rt.ownWay = agentWay(pid, argvOf(pid), ownProcesses(pid), layers, own);
           };
+          rt.ownEnd = () => endGroups(groups);
           const watch = setInterval(look, OWN_WATCH_MS);
           watch.unref();
-          const stop = () => clearInterval(watch);
+          // The agent's end, or the drive's: what it started in groups of their own goes with it.
+          const stop = () => {
+            clearInterval(watch);
+            endGroups(groups);
+          };
           signal.addEventListener("abort", stop, { once: true });
           void agent.exited.then(stop, stop);
         }

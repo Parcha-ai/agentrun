@@ -17,6 +17,10 @@ export interface OwnProcess {
   readonly pending?: boolean;
   /** How long ago it started, in ms (/proc/<pid>/stat's start time against /proc/uptime); undefined when unreadable. */
   readonly ageMs?: number;
+  /** Its process group (/proc/<pid>/stat's field 5): its own pid when it leads one (setsid, setpgid). */
+  readonly group?: number;
+  /** When it started, in clock ticks since boot (field 22): with its pid, which process this is. */
+  readonly start?: number;
 }
 
 /** The kernel's per-task flag for a process forked that has not yet exec'd (include/linux/sched.h): set by fork, cleared
@@ -29,8 +33,8 @@ const USER_HZ = 100;
  *  execs, and works on its own, is found. */
 export const EXEC_GRACE_MS = 1_000;
 
-/** /proc/<pid>/stat's flags and start time; undefined when it cannot be read. */
-const statOf = (read: (path: string) => string, proc: string, pid: number): { forked: boolean; start: number } | undefined => {
+/** /proc/<pid>/stat's flags, process group and start time; undefined when it cannot be read. */
+const statOf = (read: (path: string) => string, proc: string, pid: number): { forked: boolean; group: number; start: number } | undefined => {
   let stat: string;
   try {
     stat = read(join(proc, String(pid), "stat"));
@@ -40,7 +44,7 @@ const statOf = (read: (path: string) => string, proc: string, pid: number): { fo
   // The name (field 2) is in parentheses and may hold spaces or parentheses: the fields after the last ")" are 3 on.
   const fields = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
   const flags = Number(fields[6]);
-  return { forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, start: Number(fields[19]) };
+  return { forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, group: Number(fields[2]), start: Number(fields[19]) };
 };
 
 const uptimeMs = (read: (path: string) => string, proc: string): number | undefined => {
@@ -113,8 +117,9 @@ export function ownProcesses(pid: number, { proc = "/proc", cap = 256, read = re
     const after = statOf(read, proc, child);
     const pending = Boolean(before?.forked || after?.forked) || argv.length === 0;
     const start = after?.start ?? before?.start;
+    const group = after?.group ?? before?.group;
     const ageMs = now !== undefined && start !== undefined && Number.isFinite(start) ? Math.max(0, now - (start * 1000) / USER_HZ) : undefined;
-    out.push({ pid: child, parent, exe, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}) });
+    out.push({ pid: child, parent, exe, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
     queue.push(...childrenOf(proc, child).map((grandchild): [number, number] => [grandchild, child]));
   }
   return out;
@@ -168,4 +173,28 @@ export function agentWay(root: number, rootArgv: readonly string[], below: reado
  *  still found. */
 export function strayOf(below: readonly OwnProcess[], way: ReadonlySet<number>, allowed: (p: OwnProcess) => boolean, graceMs = EXEC_GRACE_MS): OwnProcess | undefined {
   return below.find((p) => !way.has(p.pid) && !(p.pending && p.ageMs !== undefined && p.ageMs < graceMs) && !allowed(p));
+}
+
+/** The process groups led by a process below the launch (one that called setsid or setpgid: a helper's supervisor, or a
+ *  process of the agent's own), each by its id and its leader's start: what a trip or a stop ends with the agent's own
+ *  group, which they left. Added to as each look reads them. */
+export function groupsLed(below: readonly OwnProcess[], groups: Map<number, number>): void {
+  for (const p of below) if (p.group === p.pid && p.start !== undefined) groups.set(p.pid, p.start);
+}
+
+/** End every group in `groups` (groupsLed) with SIGKILL, and forget it. One whose leader is not the process read (its
+ *  start differs: the id was freed and taken again) is left alone; one whose leader has ended is ended all the same,
+ *  since the kernel holds a group's id while any process of it lives. */
+export function endGroups(groups: Map<number, number>, { proc = "/proc", read = readText, kill = (pid: number, signal: NodeJS.Signals) => void process.kill(pid, signal) }: { proc?: string; read?: (path: string) => string; kill?: (pid: number, signal: NodeJS.Signals) => void } = {}): void {
+  for (const [group, start] of groups) {
+    groups.delete(group);
+    if (!Number.isInteger(group) || group <= 1 || group === process.pid) continue;
+    const leader = statOf(read, proc, group);
+    if (leader !== undefined && leader.start !== start) continue;
+    try {
+      kill(-group, "SIGKILL");
+    } catch {
+      // Ended already.
+    }
+  }
 }

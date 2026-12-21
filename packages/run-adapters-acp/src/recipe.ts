@@ -4,6 +4,7 @@
 import { isAbsolute, normalize, sep } from "node:path";
 import { ENV_NAME, KEY_NAME, launchEnv, shellEnv } from "@parcha/agentrun-kernel";
 import { type AcpAnnounces, ANNOUNCES_EXTRA, ANNOUNCES_PATH, ANNOUNCES_PREFIX, MCP_SERVER } from "./calls.js";
+import { type AcpHelper, helperProblems } from "./host/own-helpers.js";
 
 /** Who pays for the agent's model requests. `plan`: the vendor bills the owner's plan (Cursor), no request reaches us, so
  *  the adapter itself stops the run at these limits. `proxy`: the agent's model goes through the host's proxy, which the
@@ -138,11 +139,18 @@ export interface AcpRecipe {
    *  (the title tie, quirks.permissionTie) is answered reject_once at once: never put to the host's gate, whatever the
    *  run's approvals say, and nothing is journaled for a resume to ask again. The run is told once a turn. A tripwire
    *  stands behind it: a call of the agent's own of a kind with effects (OWN_EFFECTS) that it reports completed, or a
-   *  process it starts that is not our MCP bridge (on Linux, read from /proc), ends the run with ACP_CODES.ownToolRan
-   *  and ends the agent's process group. For an agent that runs its own tools on the host it runs on (Antigravity 1.5.14:
-   *  its shell, file, workflow and subagent tools), whose settings cannot turn them off over ACP (its permissions.deny
-   *  is not held there). Absent: the host's gate answers each request. */
+   *  process it starts that is neither our MCP bridge nor one of its helpers (on Linux, read from /proc), ends the run
+   *  with ACP_CODES.ownToolRan and ends the agent's process group. For an agent that runs its own tools on the host it
+   *  runs on (Antigravity 1.5.14: its shell, file, workflow and subagent tools), whose settings cannot turn them off
+   *  over ACP (its permissions.deny is not held there). Absent: the host's gate answers each request. */
   readonly ownTools?: "refused";
+  /** Under ownTools "refused": the programs the agent itself starts to do its own work (a daemon, the shell that
+   *  supervises it), each by what starts it, the real file it runs and its exact arguments (own-helpers.ts). The process
+   *  watch takes a process that matches one as the agent's; anything else below it, a helper's child no entry names
+   *  among them, still ends the run. A trip or a stop also ends every process group a process below the agent leads (a
+   *  helper that calls setsid). For a recipe the adapter's own module builds on a pinned release, whose helpers and
+   *  their scripts were measured; a host's own recipe file never names them. */
+  readonly helpers?: readonly AcpHelper[];
   /** `fresh`: the work directory is the session's own (`<dir>/work`), never one the host lends, and each start empties
    *  it as it empties HOME and tmp, so the agent finds nothing there it was not given at this start (Antigravity 1.5.14
    *  starts, unasked, every MCP server a `.agents/mcp_config.json` in its work directory lists). The session's directory
@@ -223,6 +231,7 @@ export function recipeProblems(recipe: AcpRecipe): string[] {
   const { ownTools, work } = recipe as { ownTools?: unknown; work?: unknown };
   if (ownTools !== undefined && ownTools !== "refused") problems.push(`ownTools ${JSON.stringify(ownTools)} is not "refused"`);
   if (work !== undefined && work !== "fresh") problems.push(`work ${JSON.stringify(work)} is not "fresh"`);
+  problems.push(...helperProblems((recipe as { helpers?: unknown }).helpers, ownTools));
   const reserved = Object.keys(recipe.env ?? {}).filter((name) => RESERVED_ENV.has(name));
   if (reserved.length) problems.push(`the env names ${reserved.join(", ")}, which the adapter sets`);
   const unnamed = Object.keys(recipe.env ?? {}).filter((name) => !ENV_NAME.test(name));

@@ -1,0 +1,164 @@
+// The programs an agent starts to do its own work (a daemon, the shell that supervises it, a probe at its start), which
+// the own-process watch takes as the agent's under ownTools "refused" (recipe.helpers). Each is named by what starts it,
+// the file it runs and its exact arguments: anything else below the agent, a helper's child that no entry names among
+// them, is still a tool of the agent's own. Written for AgentRun.
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { isAbsolute, normalize } from "node:path";
+import type { OwnProcess } from "./own-processes.js";
+
+/** One of a helper's arguments, in order:
+ *  - a string: matched as written but for its holes, each in braces, a brace never anything else: `{home}` the private
+ *    HOME of the agent's start, `{agent}` the agent's own pid, `{int}` a whole number (1 to 10 digits), `{hex:N}` exactly
+ *    N lowercase hex digits (N from 1 to 128). None of them holds a `/` or a `.`, so a path written with them stays where
+ *    it is written;
+ *  - `{ sha256 }`: an argument whose UTF-8 bytes have this sha256 (a script the helper runs, pinned with its release);
+ *  - `{ rest }`: the last one, at most one, never the first: the arguments left are those of the helper it names, which
+ *    this one starts with them ("$@"). They are matched against that helper's here, and again when that process shows. */
+export type AcpHelperArg = string | { readonly sha256: string } | { readonly rest: string };
+
+/** A program the agent itself starts (recipe.helpers). */
+export interface AcpHelper {
+  /** Its name in the recipe: what a helper it starts names as its parent. Lowercase letters, digits and dashes. */
+  readonly name: string;
+  /** What starts it: `agent`, the agent's own process, or another helper by its name. */
+  readonly parent: string;
+  /** The file it runs, absolute: resolved to its real path when the adapter is made (`/bin/sh` is dash on Debian), and
+   *  matched against the file the process runs (/proc/<pid>/exe). A copy of it anywhere else is not it. */
+  readonly program: string;
+  /** Its arguments, the first among them, each matched as AcpHelperArg says. Every one is there, none more. */
+  readonly argv: readonly AcpHelperArg[];
+}
+
+/** A helper with its program resolved on this host: `exe` its real path, undefined when it is not there (no process is
+ *  then that helper). */
+export type ResolvedHelper = AcpHelper & { readonly exe: string | undefined };
+
+/** The most helpers a recipe names, and the most arguments and characters of one. */
+export const HELPERS_MOST = 32;
+const ARGS_MOST = 128;
+const ARG_CHARS = 4096;
+const NAME = /^[a-z][a-z0-9-]{0,39}$/;
+/** A hole in a string argument. */
+const HOLE = /\{(home|agent|int|hex:(?:12[0-8]|1[01][0-9]|[1-9][0-9]?))\}/g;
+const SHA256 = /^[0-9a-f]{64}$/;
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const only = (value: Record<string, unknown>, key: string) => Object.keys(value).length === 1 && Object.hasOwn(value, key);
+
+/** What is wrong with a recipe's helpers, each in words; none when the watch can read them. Only under ownTools
+ *  "refused", whose watch they are for. */
+export function helperProblems(helpers: unknown, ownTools: unknown): string[] {
+  if (helpers === undefined) return [];
+  if (!Array.isArray(helpers) || helpers.length === 0 || helpers.length > HELPERS_MOST) return [`helpers is a list of 1 to ${HELPERS_MOST} programs the agent starts`];
+  if (ownTools !== "refused") return ['helpers are the programs the own-process watch lets be: only under ownTools "refused"'];
+  const problems: string[] = [];
+  const parents = new Map<string, unknown>();
+  for (const helper of helpers) {
+    const name = isObject(helper) ? helper.name : undefined;
+    if (typeof name !== "string" || !NAME.test(name) || name === "agent") problems.push(`the helper ${JSON.stringify(name ?? null)} is not named in lowercase letters, digits and dashes (and never "agent")`);
+    else if (parents.has(name)) problems.push(`two helpers are named ${name}`);
+    else parents.set(name, (helper as Record<string, unknown>).parent);
+  }
+  for (const helper of helpers as Record<string, unknown>[]) {
+    if (!isObject(helper)) continue;
+    const at = `the helper ${JSON.stringify(String(helper.name).slice(0, 40))}`;
+    if (!Object.keys(helper).every((key) => ["name", "parent", "program", "argv"].includes(key))) problems.push(`${at} has fields other than name, parent, program and argv`);
+    // Up its parents to the agent, never round: a helper whose parents loop could be started by nothing the watch knows.
+    let up: unknown = helper.parent;
+    for (let steps = 0; typeof up === "string" && up !== "agent" && steps <= helpers.length; steps += 1) up = parents.get(up);
+    if (up !== "agent") problems.push(`${at} is started by ${JSON.stringify(helper.parent ?? null)}, which is neither the agent nor a helper started by it`);
+    const program = helper.program;
+    if (typeof program !== "string" || !isAbsolute(program) || normalize(program) !== program) problems.push(`${at} runs ${JSON.stringify(program ?? null)}, which is not an absolute path`);
+    const argv = helper.argv;
+    if (!Array.isArray(argv) || argv.length === 0 || argv.length > ARGS_MOST) {
+      problems.push(`${at} has no list of 1 to ${ARGS_MOST} arguments`);
+      continue;
+    }
+    argv.forEach((arg: unknown, i: number) => {
+      if (typeof arg === "string") {
+        if (arg.length > ARG_CHARS) problems.push(`${at}'s argument ${i} is longer than ${ARG_CHARS} characters`);
+        else if (/[{}]/.test(arg.replace(HOLE, ""))) problems.push(`${at}'s argument ${i} holds a brace that is no hole ({home}, {agent}, {int}, {hex:N})`);
+        else if (/(?:^|\/)\.\.(?:\/|$)/.test(arg)) problems.push(`${at}'s argument ${i} holds a .. path segment`);
+      } else if (isObject(arg) && only(arg, "sha256")) {
+        if (typeof arg.sha256 !== "string" || !SHA256.test(arg.sha256)) problems.push(`${at}'s argument ${i} is a sha256 that is not 64 lowercase hex digits`);
+      } else if (isObject(arg) && only(arg, "rest")) {
+        if (i === 0 || i !== argv.length - 1) problems.push(`${at}'s rest of the arguments is not its last argument, after its first`);
+        else if (typeof arg.rest !== "string" || parents.get(arg.rest) !== helper.name) problems.push(`${at}'s rest of the arguments names ${JSON.stringify(arg.rest ?? null)}, which is not a helper it starts`);
+      } else problems.push(`${at}'s argument ${i} is none of a string, { "sha256" } and { "rest" }`);
+    });
+  }
+  return problems;
+}
+
+/** Each helper with its program's real path on this host (realpath: links followed, as the kernel names the file a
+ *  process runs), read once, when the adapter is made. A program that is not there resolves to nothing, said by `log`. */
+export function resolveHelpers(helpers: readonly AcpHelper[], log: (message: string, fields?: Record<string, unknown>) => void = () => {}): ResolvedHelper[] {
+  return helpers.map((helper) => {
+    let exe: string | undefined;
+    try {
+      exe = realpathSync(helper.program);
+    } catch {
+      log("acp: a helper's program is not on this host, so no process the agent starts is taken for it", { helper: helper.name, program: helper.program });
+    }
+    return { ...helper, exe };
+  });
+}
+
+const escaped = (text: string) => text.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
+
+/** `template` (a string argument) as a pattern, its holes filled for this start: `home`, the agent's `agent` pid. */
+function patternOf(template: string, home: string, agent: number): RegExp {
+  const parts = template.split(HOLE);
+  // split with the hole's one group: text, a hole's word, text, and so on.
+  const source = parts.map((part, i) => {
+    if (i % 2 === 0) return escaped(part);
+    if (part === "home") return escaped(home);
+    if (part === "agent") return String(agent);
+    if (part === "int") return "[0-9]{1,10}";
+    return `[0-9a-f]{${Number(part.slice("hex:".length))}}`;
+  });
+  return new RegExp(`^${source.join("")}$`);
+}
+
+const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+
+/** Whether `argv` is `want`'s, all of it: each string by its pattern (`matches`), each sha256 by its digest, and a rest by
+ *  the arguments of the helper it names. */
+function argsMatch(argv: readonly string[], want: readonly AcpHelperArg[], named: ReadonlyMap<string, AcpHelper>, matches: (arg: string, template: string) => boolean): boolean {
+  for (const [i, each] of want.entries()) {
+    if (typeof each === "object" && "rest" in each) {
+      const next = named.get(each.rest);
+      return next !== undefined && argsMatch(argv.slice(i), next.argv, named, matches);
+    }
+    const arg = argv[i];
+    if (arg === undefined) return false;
+    if (typeof each === "string" ? !matches(arg, each) : sha256(arg) !== each.sha256) return false;
+  }
+  return argv.length === want.length;
+}
+
+/** The processes below the launch that are the agent's helpers, by pid, each with its helper's name. A process is a
+ *  helper when what started it is the one its entry names (the agent, at pid `agent`, or a process that is itself that
+ *  helper), it runs the entry's real file, and its arguments are the entry's. One on the launch's way (`way`), or whose
+ *  program cannot be read yet (pending: forked, not exec'd), is never one: a pending one has its grace (strayOf), and
+ *  what it starts no helper's parent. `below` lists a parent before its children, as ownProcesses does. */
+export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<number>, agent: number, helpers: readonly ResolvedHelper[], home: string): Map<number, string> {
+  const found = new Map<number, string>();
+  if (helpers.length === 0) return found;
+  const named = new Map(helpers.map((helper) => [helper.name, helper]));
+  const patterns = new Map<string, RegExp>();
+  const matches = (arg: string, template: string) => {
+    let pattern = patterns.get(template);
+    if (!pattern) patterns.set(template, (pattern = patternOf(template, home, agent)));
+    return pattern.test(arg);
+  };
+  for (const p of below) {
+    if (way.has(p.pid) || p.pending) continue;
+    const parent = p.parent === agent ? "agent" : found.get(p.parent);
+    if (parent === undefined) continue;
+    const helper = helpers.find((h) => h.parent === parent && h.exe !== undefined && h.exe === p.exe && argsMatch(p.argv, h.argv, named, matches));
+    if (helper) found.set(p.pid, helper.name);
+  }
+  return found;
+}
