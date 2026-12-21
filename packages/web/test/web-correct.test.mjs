@@ -148,7 +148,7 @@ test("a fetch's receipt names the URL asked without its user name or password, a
   assert.equal(refused.receipt.asked, "http://public.example/", "a part refused before anything is fetched too");
 });
 
-test("cuts never split a surrogate pair: clip, a snippet with no space to cut on, keyless Exa's words", async () => {
+test("cuts never split a surrogate pair: clip, a snippet with no space to cut on, keyless Exa's words, the page guard's page text, a search's objective and queries", async () => {
   const emoji = "\u{1F600}";
   assert.equal(lone(web.clip(`ab${emoji}cd`, 4)), false, "clip");
   assert.equal(web.clip(`ab${emoji}cd`, 4), "ab…");
@@ -163,6 +163,12 @@ test("cuts never split a surrogate pair: clip, a snippet with no space to cut on
   };
   const { error } = await web.exaSearch("widgets", 3, { send: failedSearch });
   assert.equal(lone(error), false, "exaSaid");
+  assert.equal(lone(web.pageGuardRequest(PUBLIC, 200, `${"x".repeat(web.GUARD_CHARS - 1)}${emoji}rest`).state.page.text), false, "pageGuardRequest");
+  const asked = web.searchArgs({ objective: `${"o".repeat(web.OBJECTIVE_MAX - 1)}${emoji}`, queries: [`${"q".repeat(web.QUERY_MAX - 1)}${emoji}`] });
+  assert.equal(lone(asked.objective), false, "searchArgs objective");
+  assert.equal(lone(asked.queries[0]), false, "searchArgs queries");
+  assert.equal(lone(web.searchArgs({ objective: `${"o".repeat(web.QUERY_MAX - 1)}${emoji}${"o".repeat(10)}` }).queries[0]), false, "searchArgs fallback query");
+  assert.equal(lone(web.searchArgs({ query: `${"q".repeat(web.QUERY_MAX - 1)}${emoji}${"q".repeat(10)}` }).queries[0]), false, "searchArgs query");
 });
 
 for (const [id, label] of [["exa", "Exa"], ["firecrawl", "Firecrawl"]]) {
