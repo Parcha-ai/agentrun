@@ -30,7 +30,7 @@ import { hostAddressesOnce } from "../docker-host-addresses.js";
 import { closeStoreAfter, renewalDrainFor, stopRenewals } from "../chatgpt-plan.js";
 import { claimInstallsStopped } from "../harness-install.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessModulesEnv, harnessModulesOf, harnessRecipesEnv, harnessRecipesOf, harnessTable } from "../harness-table.js";
-import { DEFAULT_PORT, maxRunsOf } from "../host.js";
+import { DEFAULT_PORT, MAX_RUNS_LIMIT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
 import { errLine, flushLines, LINES_FLUSH_MS, outLine, runnerLine, shipLine } from "../line-out.js";
 import { outputsWritten } from "./output-lines.js";
@@ -640,6 +640,7 @@ export function runnerArgs(argv: readonly string[]): { dataDir: string; loops?: 
       const text = value();
       loops = Number(text);
       if (!Number.isSafeInteger(loops) || loops < 1) throw new RunnerRefused(`--loops is a whole number of runs above zero, not ${JSON.stringify(text)}`);
+      if (loops > MAX_RUNS_LIMIT) throw new RunnerRefused(`--loops is at most ${MAX_RUNS_LIMIT} runs, not ${JSON.stringify(text)}`);
     } else if (arg === "--drain-timeout") {
       const text = value();
       drainMs = durationMs(text);
