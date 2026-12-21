@@ -18,8 +18,9 @@
 // the run's shell (`shell`, given only to a run granted bash), never on the runner. A command the run's cut changed is
 // never run. The client is told in Codex's own notifications for one (a turn holding one `commandExecution` item, source
 // `userShell`). The model is then given Codex's record of it (`<user_shell_command>`, `record`), cut by the run's redactor
-// as everything a client is sent is. A run with no shell for it, or a command its checks or its gate refuse, runs nothing
-// and says so as the command's output: Codex's TUI leaves on an error answer to one.
+// as everything a client is sent is, and the run's timeline gets the same parts as a row every client reads (`shellRow`).
+// A run with no shell for it, or a command its checks or its gate refuse, runs nothing and says so as the command's
+// output: Codex's TUI leaves on an error answer to one.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -28,7 +29,7 @@ import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS } from "@parcha/agentrun-computer";
 import { widestForm } from "../held-form.js";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Store } from "../store/store.js";
-import { endClients, quoted, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
+import { endClients, quoted, recordOutput, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
 import { type AttachCaller, CALLER_PROOF_HEADER, provenCaller, SESSION_CALLER } from "../run-caller.js";
 
 type RpcMessage = Record<string, unknown>;
@@ -64,6 +65,16 @@ export interface RunShell {
    *  run (`refused`). */
   admit(command: string): Promise<{ readonly refused: string } | { readonly release: () => void }>;
   run(command: string, options: { readonly timeoutMs: number; readonly signal: AbortSignal }): Promise<{ readonly exitCode: number | null; readonly output: string; readonly timedOut: boolean }>;
+}
+
+/** A person's `!command` that ran, as the model's record of it has it: the command as the checks read it and its output kept
+ *  to the record's bound, each cut by the run's redactor as the record is; its exit code (null: ended by a signal;
+ *  undefined: not known) and how long it took. Never the output as it came. */
+export interface UserShellRow {
+  readonly command: string;
+  readonly exitCode: number | null | undefined;
+  readonly durationMs: number;
+  readonly output: string;
 }
 
 /** Whether `session` takes clients (an adapter made with `attach`). */
@@ -108,6 +119,10 @@ export interface RunFrontOptions {
   /** The run's shell in its computer, for a person's `!command`; absent for a run with no computer, or not granted bash,
    *  where none runs. */
   readonly shell?: RunShell;
+  /** A person's `!command` that ran, put on the run's timeline (cli-run-spec.ts: the run's journal, USER_SHELL), so every
+   *  client of the run reads it where the model's next turn does: written when, and only when, its record goes into the
+   *  thread, from the same redacted parts. Absent: no row is written. */
+  readonly shellRow?: (row: UserShellRow) => Promise<void>;
   readonly log?: (line: string) => void;
 }
 
@@ -401,10 +416,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       toClient({ method: "item/completed", params: { item: { ...ended, status: exitCode === 0 ? "completed" : "failed", aggregatedOutput: output, exitCode: exitCode ?? null, durationMs: completedAt - startedAt, startedAtMs: startedAt, completedAtMs: completedAt }, threadId, turnId, contentTokenCount: null, completedAtMs: completedAt }, emittedAtMs: Date.now() });
       toClient({ method: "thread/status/changed", params: { threadId, status: { type: "idle" } }, emittedAtMs: Date.now() });
       toClient({ method: "turn/completed", params: { threadId, turn: turn(stop.signal.aborted ? "interrupted" : "completed", completedAt) }, emittedAtMs: Date.now() });
-      // What ran is the model's to know at its next turn; a command that never ran is not.
-      if (ran && opts.session.record) {
+      // What ran is the model's to know at its next turn, and every client's to read on the run's timeline; a command that
+      // never ran is neither, as a refused message is written nowhere.
+      if (ran) {
         // Cut by the run's redactor before the record keeps its first RECORD_CHARS, so no held value is cut in two there.
-        await opts.session.record(opts.redact(userShellRecord(toRun, exitCode, completedAt - startedAt, opts.redact(output)))).catch((error: unknown) => opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`));
+        const shown = opts.redact(output);
+        const ms = completedAt - startedAt;
+        if (opts.session.record) await opts.session.record(opts.redact(userShellRecord(toRun, exitCode, ms, shown))).catch((error: unknown) => opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`));
+        // The row takes the record's own parts, cut as the record is: never the output as it came.
+        if (opts.shellRow) await opts.shellRow({ command: opts.redact(toRun), exitCode, durationMs: ms, output: opts.redact(recordOutput(shown)) }).catch((error: unknown) => opts.log?.(`codex-run-front: a person's command's row did not reach the run's timeline: ${error instanceof Error ? error.name : "failure"}`));
       }
       opts.log?.(ran ? `codex-run-front: a person's command ran in the computer (exit ${exitCode === undefined ? "unknown" : (exitCode ?? "signal")}, ${completedAt - startedAt} ms)` : "codex-run-front: a person's command was not run");
     }

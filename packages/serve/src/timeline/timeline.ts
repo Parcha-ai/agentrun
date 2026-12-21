@@ -46,6 +46,9 @@ export type TimelineEvent = {
   /** `server` on the row of a message the server wrote into the run, `trigger` on a trigger's (origin.ts): a `phase` row,
    *  which counts, as a person's `user_message` does, as the message its turn took (`isMessageRow`). */
   origin?: "server" | "trigger";
+  /** `user_shell` on the `tool_use` and `tool_result` rows of a person's own command in the run's computer (USER_SHELL):
+   *  theirs, not the model's, and never a message the run took. */
+  source?: "user_shell";
   /** On a trigger's row (`origin: "trigger"`) alone: its trigger, from the message's origin, so a client labels the row
    *  by its source without reading its summary. `name`, the trigger's name as it is now, is serve's to add (this
    *  projector writes its id): the one the summary shows, so a client drops exactly that prefix, colons and all. */
@@ -258,6 +261,11 @@ export const REQUEST_CONTINUED = "agentrun.request_continued";
  *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. No
  *  request, no cost; one without a summary shows nothing. */
 export const HOST_PHASE = "agentrun.phase";
+/** A person's `!command` that ran in the run's computer (runner/codex-run-front.ts shellRow): `command` and `output` as the
+ *  model's record of it has them, already cut by the run's redactor, `exit_code` (a number; null when a signal ended it;
+ *  absent when not known), `duration_ms` and `at` (ms). A `tool_use` row and its `tool_result` row, `source` user_shell,
+ *  named as the person's: neither a message nor a turn, and no tool call of the model's. One with no command shows nothing. */
+export const USER_SHELL = "agentrun.user_shell";
 /** A secret granted to the run, or refused it, from the operator's vault (onepassword/resolve.ts SecretAudit): `name` (the
  *  slot: a header's or a variable's name), `to` (where it went: `mcp:<server>`, `exec`, `tool`), `source`, `outcome`, and a
  *  refusal's `reason`. Never the value, never the reference. One `phase` row: "Granted NAME from 1Password (to)", or
@@ -984,7 +992,7 @@ function createProjector(options: TimelineOptions) {
     if (row.tool_input_preview !== null) row.tool_input_preview = clean(row.tool_input_preview, caps.preview);
     if (row.tool_result_preview !== null) row.tool_result_preview = clean(row.tool_result_preview, caps.preview);
     if (row.text !== null) row.text = whole ? cut(row.text, caps.text) : clean(row.text, caps.text);
-    for (const key of ["round", "parent_tool_use_id", "session", "path", "usage", "origin"] as const) if (row[key] === undefined) delete row[key];
+    for (const key of ["round", "parent_tool_use_id", "session", "path", "usage", "origin", "source"] as const) if (row[key] === undefined) delete row[key];
     return row;
   }
 
@@ -1379,6 +1387,24 @@ function createProjector(options: TimelineOptions) {
       if (typeof at === "number" && Math.abs(at) <= 8.64e15) stamp = at;
       const summary = str(obj(entry.data)?.summary);
       if (summary) add(make("phase", conv, base, { summary: firstLine(summary) }));
+    } else if (entry.kind === USER_SHELL) {
+      // A person's command and its output, as the model's record has them: redacted by the host once more before any cut,
+      // as a person's message is. Its rows are a call's pair, the person's, so a client shows it as a command that ran.
+      const data = obj(entry.data);
+      if (typeof data?.at === "number" && Math.abs(data.at) <= 8.64e15) stamp = data.at;
+      const command = redactText(str(data?.command) ?? "");
+      if (command) {
+        const output = redactText(str(data?.output) ?? "");
+        const exit = typeof data?.exit_code === "number" ? data.exit_code : data?.exit_code === null ? null : undefined;
+        const ran = `You ran \`${cut(scrubUrls(firstLine(command)), 60)}\``;
+        const callId = `user-shell:${base}`;
+        add(make("tool_use", conv, base, { summary: ran, tool_name: "bash", tool_use_id: callId, tool_input_preview: command, source: "user_shell" }));
+        add(make("tool_result", conv, `${base}:result`, {
+          summary: exit === 0 ? ran : `${ran}: ${exit === null ? "ended by a signal" : exit === undefined ? "its end is not known" : `exit ${exit}`}`,
+          tool_name: "bash", tool_use_id: callId, tool_status: exit === 0 ? "success" : "failed",
+          tool_result_preview: output || null, tool_result_size_bytes: utf8Bytes(output), source: "user_shell",
+        }));
+      }
     } else if (entry.kind === SECRET_AUDIT) {
       const data = obj(entry.data);
       if (typeof data?.at === "number" && Math.abs(data.at) <= 8.64e15) stamp = data.at;

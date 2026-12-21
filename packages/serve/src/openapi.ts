@@ -6003,6 +6003,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "On the row of a message the person did not write: `server`, one the server wrote into the run (a raised cap's follow-up, an approval's resume), a `phase` row \"AgentRun: <its first line>\"; `trigger`, a trigger's input (a started run's first message, or a firing's message), a `phase` row \"<its source: Schedule, Webhook, Slack or GitHub> <the trigger's name as it is now, or its id once it is gone>: <its first line>\". Either is where a person's message would be a `user_message` row, and counts, as a person's does, as the message its turn took. Absent on every other row.",
       "x-agentrun-serve": "origin/1",
     },
+    source: {
+      enum: ["user_shell"],
+      description: "`user_shell` on the `tool_use` row and its `tool_result` row of a person's own `!command` that ran in the run's computer from an attached Codex client: `tool_name` `bash`, the command as `tool_input_preview`, its output as `tool_result_preview`, each as the model's record of it has them (through the run's redaction, the output kept to 10,000 characters), and `tool_status` `success` only for exit code 0. The person's, not the model's: no message, no turn and no tool call of the run's. A command its checks or the run's gate refused ran nothing and has no row. Absent on every other row.",
+      "x-agentrun-serve": "usershellrow/1",
+    },
     trigger: {
       ...closedWith({ id: { type: "string", description: "The trigger's id." }, source: { enum: [...TRIGGER_SOURCES], description: "What fired it, by the trigger's definition." }, owner: { type: "boolean", description: "True when the words are its owner's (a schedule's), false when they came from outside (a webhook's)." } }, { name: { type: "string", description: "The trigger's name as it is now, redacted as the row is: the one its summary shows after its source, so a client drops exactly \"<source> <name>: \" whatever colons the name holds. Absent once the trigger is gone (the summary names its id)." } }),
       description: "On a trigger's row (`origin` `trigger`) alone: the trigger whose input the row is, so a client labels it by its source without reading its summary. Absent on every other row.",

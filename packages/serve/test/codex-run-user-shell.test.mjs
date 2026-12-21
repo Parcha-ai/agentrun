@@ -15,6 +15,7 @@ import { tuiConfig } from "../../agentrun/lib/codex.mjs";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { ALTERED, attachCheck, NO_COMPUTER, startRunFront } from "../dist/runner/codex-run-front.js";
+import { isMessageRow } from "../dist/timeline/index.js";
 import { runFolder } from "../dist/workspace/index.js";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
@@ -42,10 +43,12 @@ import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 const SECRET = `held-${"value"}-7f3a9c`;
 const redact = (text) => text.replaceAll(SECRET, "[redacted]");
 
-/** A front on a session that answers every request it is sent and keeps each record put into its thread; `shell` (none:
- *  a run with no computer) and the door's `check` as a row gives them. `submit`: a turn's door, the row's own. */
+/** A front on a session that answers every request it is sent and keeps each record put into its thread, and each row it
+ *  writes for the run's timeline (`rows`); `shell` (none: a run with no computer) and the door's `check` as a row gives
+ *  them. `submit`: a turn's door, the row's own. */
 async function front(t, { shell, check, submit = async () => {} } = {}) {
   const records = [];
+  const rows = [];
   const reached = [];
   const interrupts = [];
   const opened = await startRunFront({
@@ -57,6 +60,7 @@ async function front(t, { shell, check, submit = async () => {} } = {}) {
     listen: { bind: "127.0.0.1" },
     redact,
     ...(shell ? { shell } : {}),
+    shellRow: async (row) => void rows.push(row),
   });
   t.after(() => opened.close());
   const ws = new WebSocket(`ws://127.0.0.1:${opened.port}`, { headers: { authorization: `Bearer ${opened.token}` } });
@@ -70,7 +74,7 @@ async function front(t, { shell, check, submit = async () => {} } = {}) {
     ws.send(JSON.stringify({ id, method, params }));
     return id;
   };
-  return { opened, ws, got, send, records, reached, interrupts };
+  return { opened, ws, got, send, records, rows, reached, interrupts };
 }
 
 const until = async (check, what, ms = 10_000) => {
@@ -716,7 +720,7 @@ async function servedShell(t, { body = { tools: ["bash"] }, runBody = {}, comput
     await until(() => got.some((m) => m.method === "turn/completed"), `${command}'s turn ends`, 30_000);
     return got.find((m) => m.method === "item/completed").params.item;
   };
-  return { id, folder, dir, hook, shell, got, ask };
+  return { id, folder, dir, hook, shell, got, ask, server };
 }
 
 for (const [name, body, said] of [
@@ -989,14 +993,16 @@ test("a held value written to standard output in three pieces, with error output
   };
   // The front's own redactor knows nothing of the token: only the shell's cut of each stream stands between it and both.
   const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), await realRedact([token]), () => [token]);
-  const { send, got, records } = await front(t, { shell, check: async (text) => text });
+  const { send, got, records, rows } = await front(t, { shell, check: async (text) => text });
   send("thread/shellCommand", { threadId: "th-1", command: "print-token" });
-  await until(() => records.length === 1, "the record");
+  await until(() => records.length === 1 && rows.length === 1, "the record and the row");
   const shown = JSON.stringify(got);
   for (const piece of pieces) {
     assert.ok(!shown.includes(piece), `the client was sent ${piece}`);
     assert.ok(!records[0].includes(piece), `the record holds ${piece}`);
+    assert.ok(!JSON.stringify(rows).includes(piece), `the row holds ${piece}`);
   }
+  assert.equal(rows[0].output, "token: [redacted]\ndone\nwarning: slow\nwarning: slower\n", "the row's output is the record's");
   assert.equal(commandTurn(got).completed.aggregatedOutput, "token: [redacted]\ndone\nwarning: slow\nwarning: slower\n", "standard output, then error output, each whole");
 });
 
@@ -1016,14 +1022,15 @@ test("a held value in wrapped base64 whose start ends standard output and whose 
   };
   // The front's own redactor knows nothing of the value: only the shell's cuts stand between it and both.
   const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), await realRedact([value]), () => [value]);
-  const { send, got, records } = await front(t, { shell, check: async (text) => text });
+  const { send, got, records, rows } = await front(t, { shell, check: async (text) => text });
   send("thread/shellCommand", { threadId: "th-1", command: "print-wrapped" });
-  await until(() => records.length === 1, "the record");
+  await until(() => records.length === 1 && rows.length === 1, "the record and the row");
   const shown = JSON.stringify(got);
   for (const line of lines) {
     const piece = line.slice(0, 16);
     assert.ok(!shown.includes(piece), `the client was sent ${piece}`);
     assert.ok(!records[0].includes(piece), `the record holds ${piece}`);
+    assert.ok(!rows[0].output.includes(piece), `the row holds ${piece}`);
   }
 });
 
@@ -1084,3 +1091,93 @@ test("a client's place frees on a throw and on an interrupt: with four held by t
   send("thread/shellCommand", { threadId: "th", command: "fifth" });
   await until(() => admitted.includes("fifth"), "the fifth ran");
 });
+
+// The run's timeline row of a person's `!command` (shellRow, written on the run's journal as USER_SHELL): the record's own
+// parts, cut as the record is, for a command that ran; none for one that did not, as a refused message is written nowhere.
+const recordParts = (record) => {
+  const found = /^<user_shell_command>\n<command>\n([\s\S]*)\n<\/command>\n<result>\nExit code: [^\n]*\nDuration: [^\n]*\nOutput:\n([\s\S]*)\n<\/result>\n<\/user_shell_command>$/.exec(record);
+  assert.ok(found, record.slice(0, 300));
+  return { command: found[1], output: found[2] };
+};
+
+test("a !command that ran writes one row: its command as checked and its output as the record keeps them, each cut by the redactor, its exit code and time", async (t) => {
+  const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 3, output: `token ${SECRET}\n`, timedOut: false }) };
+  const { send, records, rows } = await front(t, { shell, check: async (text) => text });
+  send("thread/shellCommand", { threadId: "th-1", command: `echo token ${SECRET}; exit 3` });
+  await until(() => records.length === 1 && rows.length === 1, "the record and the row");
+  assert.ok(!JSON.stringify(rows).includes(SECRET), JSON.stringify(rows));
+  const [row] = rows;
+  assert.deepEqual([row.command, row.output, row.exitCode], ["echo token [redacted]; exit 3", "token [redacted]\n", 3]);
+  assert.ok(Number.isInteger(row.durationMs) && row.durationMs >= 0);
+  assert.deepEqual({ command: row.command, output: row.output }, recordParts(records[0]), "the record's own parts");
+});
+
+test("a row's output is the record's: redacted before the record's cut, so a held value across it leaves no part of it; never the output as it came", async (t) => {
+  const RECORD_CAP = 10_000;
+  for (const at of [-4, -SECRET.length + 1, 0]) {
+    const output = `${"x".repeat(RECORD_CAP + at)}${SECRET}tail${"y".repeat(100)}\n`;
+    const shell = { cwd: "/workspace", maxMs: 600_000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 0, output, timedOut: false }) };
+    const { send, records, rows } = await front(t, { shell, check: async (text) => text });
+    send("thread/shellCommand", { threadId: "th-1", command: "cat big" });
+    await until(() => records.length === 1 && rows.length === 1, "the record and the row");
+    assert.ok(!rows[0].output.includes(SECRET.slice(0, 4)), `${at}: ${rows[0].output.slice(RECORD_CAP - 20, RECORD_CAP + 60)}`);
+    assert.equal(rows[0].output, recordParts(records[0]).output, `${at}: the record's own output`);
+    assert.ok(rows[0].output.length < output.length && /more characters not kept\]$/.test(rows[0].output), "kept to the record's bound");
+  }
+});
+
+test("a !command that does not run writes no row: a check's refusal, the gate's, a changed text, no computer, past the client's bound", async (t) => {
+  const ran = [];
+  const runs = { cwd: "/workspace", maxMs: 600_000, run: async (command) => (ran.push(command), { exitCode: 0, output: "ran\n", timedOut: false }) };
+  const cases = [
+    ["a check's refusal", { shell: { ...runs, admit: async () => ({ release: () => {} }) }, check: async () => { throw new Error("This message was not sent: Not here."); } }],
+    ["the gate's", { shell: { ...runs, admit: async () => ({ refused: "agentrun: the command was not run: bash is denied here" }) }, check: async (text) => text }],
+    ["a changed text", { shell: { ...runs, admit: async () => ({ release: () => {} }) }, check: async (text) => text.replace("words", "[redacted]") }],
+    ["no computer", { check: async (text) => text }],
+  ];
+  for (const [what, given] of cases) {
+    const { got, send, records, rows } = await front(t, given);
+    send("thread/shellCommand", { threadId: "th-1", command: "echo some words" });
+    await until(() => got.some((m) => m.method === "turn/completed"), `${what}: the turn ends`);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual([rows, records, commandTurn(got).completed.status], [[], [], "failed"], what);
+  }
+  assert.deepEqual(ran, [], "none ran");
+  // A row that cannot be written leaves the command's turn and its record as they were.
+  const shell = { ...runs, admit: async () => ({ release: () => {} }) };
+  const records = [];
+  const opened = await startRunFront({ session: { attach: (client) => ({ receive: (m) => client.send({ id: m.id, result: {} }), close: () => {} }), record: async (text) => void records.push(text) }, door: { submit: async () => {}, interrupt: async () => {}, check: async (text) => text }, listen: { bind: "127.0.0.1" }, redact, shell, shellRow: async () => { throw new Error("the journal is gone"); } });
+  t.after(() => opened.close());
+  const ws = new WebSocket(`ws://127.0.0.1:${opened.port}`, { headers: { authorization: `Bearer ${opened.token}` } });
+  t.after(() => ws.terminate());
+  await new Promise((resolve, reject) => (ws.once("open", resolve), ws.once("error", reject)));
+  const got = [];
+  ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+  ws.send(JSON.stringify({ id: "c1", method: "thread/shellCommand", params: { threadId: "th-1", command: "echo fine" } }));
+  await until(() => records.length === 1 && got.some((m) => m.method === "turn/completed"), "the record and the turn's end");
+  assert.equal(commandTurn(got).completed.status, "completed");
+});
+
+// End to end on a served run: a person's `!command` that ran is on the run's timeline as their pair of rows, read through
+// the API as any client reads it; one the message check refused is not; no message is added.
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: a !command that ran is on the run's timeline as the person's call and result, as its client saw it; a refused one is not`, { timeout: 240_000 }, async (t) => {
+    const host = (sent) => (sent.text === "touch refused-ran" ? { verdict: "refuse", message: "Not here.", category: "abuse" } : { verdict: "allow" });
+    const { id, folder, shell, server } = await servedShell(t, { host, more, envWith: { AGENTRUN_TEST_SHELL_TOKEN: SECRET } });
+    writeFileSync(join(folder, "held.txt"), `token ${SECRET}\n`);
+    const refused = await shell("touch refused-ran");
+    assert.equal(refused.status, "failed");
+    const ran = await shell("cat held.txt");
+    assert.equal(ran.status, "completed", JSON.stringify(ran));
+    let rows = [];
+    await until(async () => (rows = (await server.api("GET", `/runs/${id}/timeline`)).body.rows ?? []).filter((row) => row.source === "user_shell").length === 2, "the command's rows", 30_000);
+    const mine = rows.filter((row) => row.source === "user_shell");
+    assert.deepEqual(mine.map((row) => [row.kind, row.tool_name, row.summary]), [["tool_use", "bash", "You ran `cat held.txt`"], ["tool_result", "bash", "You ran `cat held.txt`"]]);
+    assert.deepEqual([mine[0].tool_input_preview, mine[1].tool_status, mine[1].tool_result_preview, mine[0].tool_use_id], ["cat held.txt", "success", ran.aggregatedOutput, mine[1].tool_use_id], "the output its client was shown");
+    assert.ok(rows.indexOf(mine[0]) < rows.indexOf(mine[1]));
+    assert.ok(!JSON.stringify(rows).includes("refused-ran"), "the refused command has no row");
+    assert.deepEqual(rows.filter(isMessageRow), [], "no message");
+    // The runner holds its environment's values; a run's own process holds none of them (as for a typed turn).
+    if (!more.childRuns) assert.ok(!JSON.stringify(rows).includes(SECRET) && mine[1].tool_result_preview === "token [redacted]\n", JSON.stringify(mine));
+  });
+}

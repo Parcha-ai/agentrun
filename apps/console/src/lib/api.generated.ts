@@ -2045,6 +2045,7 @@ export interface components {
     paused?: true;
     refused?: true;
     origin?: "server" | "trigger";
+    source?: "user_shell";
     trigger?: {
       id: string;
       source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device";
