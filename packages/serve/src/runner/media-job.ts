@@ -2,7 +2,8 @@
 // Even if we die immediately after that write we can only ask the gateway for a receipt.
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
-import { falChargeKey, falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForEmptyPrompt, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falChargeKey, falJob, falResultStatus, inputRefusalOf, isQueueApp, refusedAsUnserved, refusedForEmptyPrompt, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falModelIdIssue } from "../fal-gateway-models.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type LedgerRefusal, type PaidBooking, roomOf } from "../paid-calls.js";
 import { permanentDeliveryFailure } from "../tool-admission.js";
@@ -18,6 +19,24 @@ export type MediaReceipt = Intent & { request_id: string; usd: number | null; ap
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
 type JobResult = { state: "parked"; wakeAt: number } | { state: "complete"; receipt: MediaReceipt; answer: Collected };
+
+/** The end a refused submit gives its run: the caller's own call by its kind (an empty prompt, a model the agent does not
+ *  list, input fields its schema does not take, any other refusal of its input), the gateway's answer that fal does not
+ *  serve the model, else this server's or the gateway's own refusal (gateway_refused). Each says on the runner's log which
+ *  refusal it was: an input refusal by its fixed name and the model id (never the input), one of ours by its own words. */
+export function refusalOf(answer: Extract<FalAnswer, { refused: string }>, model: string): MediaProblem {
+  const input = inputRefusalOf(answer);
+  if (input) {
+    // The id is named only where it reads as one: a malformed id is the caller's text, not a model's name.
+    const id = falModelIdIssue(model) === undefined ? model : undefined;
+    const said = `input=${input.kind}${input.status !== undefined ? ` status=${input.status}` : ""}${id ? ` model=${id}` : ""}`;
+    if (refusedForEmptyPrompt(answer)) return new MediaProblem({ kind: "prompt_empty" }, undefined, said);
+    if (id && (input.kind === "model_not_listed" || input.kind === "input_fields")) return new MediaProblem({ kind: input.kind, model: id }, undefined, said);
+    return new MediaProblem({ kind: "submission" }, undefined, said);
+  }
+  if (refusedAsUnserved(answer)) return new MediaProblem({ kind: "model_unserved" });
+  return new MediaProblem({ kind: "gateway_refused" }, undefined, answer.refused);
+}
 
 /** A local admission refusal, before any submit. Only this typed outcome
  * allows a protected run to park and try the intent after a raise. */
@@ -246,10 +265,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     // one of this server's or the gateway's (its prices, keys, caps, a route it lacks) stays ours.
     if (!answer.ok && "refused" in answer) {
       if (answer.gate) throw new MediaProblem({ kind: "submission", gate: answer.gate });
-      throw budget ?? (refusedForEmptyPrompt(answer) ? new MediaProblem({ kind: "prompt_empty" })
-        : refusedForInput(answer) ? new MediaProblem({ kind: "submission" })
-        : refusedAsUnserved(answer) ? new MediaProblem({ kind: "model_unserved" })
-        : new Error("Media submission refused. No job was made for that step."));
+      throw budget ?? refusalOf(answer, model);
     }
     receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
     // A cut submit can still give a charge in its headers. Otherwise only reconciliation may know the job id.
