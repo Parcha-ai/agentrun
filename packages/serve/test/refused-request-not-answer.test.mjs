@@ -77,3 +77,16 @@ for (const harness of ["claude-agent", "codex"]) test(`${harness}: a turn that e
   const raised = (await api("GET", `/runs/${run_id}`)).body;
   assert.deepEqual([raised.status, raised.result?.final_answer], ["completed", "Not sent."], JSON.stringify({ status: raised.status, result: raised.result, error: raised.error }));
 });
+
+// A turn whose answer came back whole before a later request of it (a title) was refused for room: the run completes with
+// that answer, as on main, never parked with its answer in hand.
+for (const harness of ["claude-agent", "codex"]) test(`${harness}: a side request refused for room after the turn's answer leaves the run completed with that answer`, { timeout: 90_000 }, async (t) => {
+  const { api } = await serve(t, { faux: OUTPUT_PRICED, harnessTable: fauxTable(FAUX_HARNESS) });
+  const id = `answered-then-titled-${harness}`;
+  assert.equal((await api("POST", "/agents", agent(id, { harness, instructions: 'Answer "All done.", then ask for a title.' }))).status, 201);
+  // $0.15: the answer is booked at $0.10, and the title's least ($0.1024) no longer fits.
+  const { run_id } = (await api("POST", `/agents/${id}/runs`, { input: { content: "go" }, max_cost_usd: 0.15 })).body;
+  const { rows } = await follow(api, run_id, SETTLED);
+  const view = (await api("GET", `/runs/${run_id}`)).body;
+  assert.deepEqual([view.status, view.result?.final_answer], ["completed", "All done."], JSON.stringify({ status: view.status, pending: view.pending, result: view.result, rows: rows.map((row) => [row.kind, row.summary]) }));
+});

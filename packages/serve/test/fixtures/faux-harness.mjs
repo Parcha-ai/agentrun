@@ -326,6 +326,10 @@ export function script(spec, session = {}) {
   // end_turn), as if the model had answered. A turn it asks again answers the same way.
   const agyWords = /Answer a refusal as agy does: (.+)$/m.exec(text)?.[1];
   if (agyWords) return [{ say: "Not sent.", usd: 0.001, onRefused: { say: agyWords, ends: "completed" } }];
+  // An answer at $0.10, then a side call (a title) on the session's model that a cap under $0.21 refuses at its least:
+  // the turn ends completed with its answer.
+  const titled = /Answer "(.+?)", then ask for a title\./.exec(text)?.[1];
+  if (titled) return [{ say: titled, usd: 0.1, sideAfter: { inputTokensMax: 100 } }];
   // The same after a first request answered at $0.10 with the words the line quotes and no call: the model's text, then
   // a request a cap under $0.21 refuses.
   const saidFirst = /Say "(.+?)", then answer a refusal as the CLI does: (.+)$/m.exec(text);
