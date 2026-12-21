@@ -875,7 +875,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  servers book their priced steps under (mcp-gateway.ts: a step's charged_by is its server's saved name), so an
    *  owner's server saved under an absorbed provider's name never leaves the cap. The same set the server's room and
    *  prefixes leave out (absorbed.ts platformAbsorbed). */
-  const runAbsorbed = (): ReadonlySet<string> => claimAbsorbed(process.env, specNow?.mcp);
+  // The claim's MCP as the loop bound it (mcp.current, below), never the spec read again: reading spec.mcp binds it.
+  const runAbsorbed = (): ReadonlySet<string> => claimAbsorbed(process.env, mcp.current);
   const reports = new EndReports(deps.signal);
   /** This claim's runner: an end written with its cost or metrics unknown names it on its repair's mark (RunPatch.endRepair). */
   let runnerNow: string | undefined;

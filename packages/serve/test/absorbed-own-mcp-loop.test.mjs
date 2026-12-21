@@ -12,13 +12,16 @@ const FAUX_TOOLS = new URL("./fixtures/faux-tools-cost.mjs", import.meta.url).pa
 const RUN_MODEL = "mcp:fal/run_model";
 
 async function falRun(t, absorbed, childRuns) {
-  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: absorbed });
+  // Saved before the server absorbs fal (a save under an absorbed provider's name is refused): the owner's server from
+  // before a configuration that starts absorbing its name.
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "" });
   const { api } = await serve(t, { faux: FAUX_TOOLS, ...(childRuns ? { childRuns: {} } : {}) });
   const fake = await startFakeMcp({});
   t.after(() => fake.close());
   fake.tools.get_pricing = { description: "fal's price for an endpoint.", input: { type: "object", properties: { endpoint_id: { type: "string" } }, required: ["endpoint_id"], additionalProperties: false }, run: ({ endpoint_id }) => ({ content: [{ type: "text", text: JSON.stringify({ prices: [{ endpoint_id, unit_price: 0.5, unit: "megapixels", currency: "USD" }], next_cursor: null, has_more: false }) }] }) };
   fake.tools.run_model = { description: "Run a fal model.", input: { type: "object", properties: {} }, run: (args) => ({ content: [{ type: "text", text: JSON.stringify({ status: "completed", submission_replayed: false, endpoint_id: args.endpoint_id, request_id: "r1", result: { images: [{ url: "https://v3.fal.media/1.png", width: 1000, height: 1000 }] }, has_result: true }) }] }) };
   assert.equal((await api("PUT", "/settings/mcp-servers/fal", { url: fake.url, auth: { type: "none" }, toolkit: "fal" })).status, 200);
+  process.env.AGENTRUN_ABSORBED_PROVIDERS = absorbed;
   const made = await api("POST", "/agents", agent("art", { tools: [RUN_MODEL], tool_settings: { ...NO_WEB, [RUN_MODEL]: { permission: "allow" } } }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const ask = { endpoint_id: "fal-ai/flux/schnell", input: { prompt: "a lighthouse", image_size: { width: 1000, height: 1000 }, num_images: 1 } };
