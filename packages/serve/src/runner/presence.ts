@@ -387,6 +387,32 @@ export async function messageCheckKnown(runners: Pick<Runners, "live">, build: s
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsMessageCheck(row.version, build));
 }
 
+/** The first release whose runners run a run on a model login its host supplies (modellogin/1, model-access.ts): its
+ *  runner reads the launch's `model_access`, checks it again at each claim (claimRefusal), and asks the launch hook's
+ *  host for the login (the `model_login` kind, runner/host-model-login.ts). A runner before the field reads the launch
+ *  without it and would run the run on a key; one with the field but before the ask refuses every such claim
+ *  (harness_signin), so it is no runner to start such a run for either. By RUN_TOOL_DENIES_FLOOR's rule: two past the
+ *  newest release tag when the change lands (v0.1.0-beta.1122 when the ask was added); once it has shipped, the floor
+ *  moves down to the first release tag that carries the ask. */
+export const MODEL_LOGIN_FLOOR = "0.1.0-beta.1124";
+
+/** Whether a runner whose row says `version` knows `model_access` (MODEL_LOGIN_FLOOR), by knowsLearn's rule. */
+export function knowsModelLogin(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(MODEL_LOGIN_FLOOR, version, server);
+}
+
+/** Refuses a start with `model_access` while a runner that does not know it (knowsModelLogin) is there: such a runner
+ *  could claim the run and run it on a key. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and run it on a model key, never on its host's login");
+}
+
+/** Whether every runner seen within RUNNER_STALE_MS knows `model_access` (knowsModelLogin), or none is there: half of
+ *  features.model_login. */
+export async function modelLoginKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsModelLogin(row.version, build));
+}
+
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
 
 export function knowsOperatorSystem(version: string | null, server: string = RUNNER_VERSION): boolean {

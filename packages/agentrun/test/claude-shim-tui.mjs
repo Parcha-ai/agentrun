@@ -7,7 +7,7 @@
 // the front got, and the shim's request log.
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { claudeLaunch, startClaudeShim } from "../lib/claude-shim.mjs";
@@ -134,6 +134,18 @@ try {
 } catch {
   // Gone already.
 }
+// The TUI writes its config on its way out, so its launch folder goes only once no process runs in it (Linux's /proc,
+// where this test runs): removed before, the TUI's last write would make it again.
+const work = realpathSync(launch.cwd);
+const runsIn = () => readdirSync("/proc").some((pid) => {
+  if (!/^\d+$/.test(pid)) return false;
+  try {
+    return readlinkSync(`/proc/${pid}/cwd`) === work;
+  } catch {
+    return false;
+  }
+});
+for (const end = Date.now() + 10_000; runsIn() && Date.now() < end; ) await sleep(100);
 shim.close();
 launch.cleanup();
 front.close();

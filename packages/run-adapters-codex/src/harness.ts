@@ -905,6 +905,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       /** The drive let app-server go itself (its input ended): its exit from here is no death. */
       let finishing = false;
       let active: ActiveTurn | undefined;
+      /** The turn in flight's steers (steer), sent now: before a tool's result goes back to Codex, so its next step has
+       *  them. */
+      let steerNow: (() => Promise<void>) | undefined;
       let turnEnds = 0;
       let stream = '';
       let threadId = '';
@@ -1415,6 +1418,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
               () => invocation.inflight.delete(run)
             );
             const result: ToolResult = await run;
+            // A person's steer that came while the call ran: with Codex before the result, so the step after the call has it.
+            await steerNow?.();
             return { contentItems: [{ type: 'inputText', text: result.text }], success: !result.isError };
           }
           case 'item/tool/requestUserInput':
@@ -1669,6 +1674,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // after it does not end the turn completed.
         let hostFailure = hostFailures.has(outcome) ? outcome : undefined;
         for (let s = carry.shift(); s; s = carry.shift()) {
+          ctx.live({ type: 'message_taken', ids: [s.id] });
           outcome = await codexTurn(s.text ?? '', s.id);
           if (!hostFailure && hostFailures.has(outcome)) hostFailure = outcome;
         }
@@ -1689,6 +1695,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
                 await invocation.fg.run(() => placeSubmissions(ctx, [s]));
                 try {
                   await rpc.request('turn/steer', { threadId, expectedTurnId: t.id, clientUserMessageId: s.id, input: [{ type: 'text', text: s.text ?? '', text_elements: [] }] });
+                  // Codex holds it for the turn's next step: the host's record of the steer follows (message_taken).
+                  ctx.live({ type: 'message_taken', ids: [s.id] });
                 } catch {
                   carry.push(s);
                 }
@@ -1705,8 +1713,17 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (h.eventType === 'hook_received' || h.eventType === 'reconnect') check();
         });
         const timer = setInterval(check, options.inboxPollMs ?? (off ? 5000 : 500));
+        steerNow = async () => {
+          await running;
+          await ctx.refresh();
+          if (!stopped && ctx.pending().some((x) => x.kind === 'steer')) {
+            check();
+            await running;
+          }
+        };
         return {
           async stop() {
+            steerNow = undefined;
             stopped = true;
             off?.();
             clearInterval(timer);
@@ -1807,6 +1824,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // turn's own drive settles them first (`callsLeft`).
         if (callsLeft) break;
         await placeSubmissions(ctx, [s]);
+        // A steer that came between turns is a turn of its own: the host's record of it follows (message_taken).
+        if (s.kind === 'steer') ctx.live({ type: 'message_taken', ids: [s.id] });
         await turn(s.text ?? '', s.id);
       }
       // A model step a crash left open that no request of this drive made again: closed.

@@ -432,4 +432,51 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     for (const one of ["from the tui", "from the api"]) assert.ok(timeline.includes(one), `${one} on the timeline`);
     assert.equal(rows.findLast((row) => row.kind === "usage")?.usage?.requests, fake.messages().length);
   });
+
+  test(`${where}: a prompt the TUI sends while a turn runs steers that turn and comes back to it live and in the history under the TUI's own id, once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    // The turn's first answer is held until the second prompt is in, then makes a call, so the CLI takes the steer at
+    // the turn's next step.
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const fake = await fakeAnthropic({
+      reply: (request) => request.text.includes("mid-turn") ? { text: "Claude read the steer." } : Object.keys(request.results).length === 0 ? { hold: held, then: { tool: { name: "no_such_tool", input: {} } } } : { text: "Claude answered." },
+    });
+    t.after(() => (release(), fake.close()));
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
+    const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "start working" } }, ack: "a1" });
+    await until(() => fake.messages().length > 0, "the turn's first request, held", 120_000);
+    const uuid = randomUUID();
+    tui.send({ event: { type: "user", uuid, message: { role: "user", content: "mid-turn: check the dates too" } }, ack: "a2" });
+    await until(() => tui.got.some((f) => f.ack === "a2"), "its ack", 60_000);
+    assert.equal(tui.got.find((f) => f.ack === "a2").error, undefined, JSON.stringify(tui.got.find((f) => f.ack === "a2")));
+    // The session hands the steer to the CLI while the turn runs, and its clients are sent it then.
+    await until(() => said(tui, "user", "mid-turn"), "the steer, live", 60_000);
+    release();
+    await until(() => said(tui, "assistant", "Claude read the steer.") && results(tui) >= 1, "the turn that took the steer ends", 120_000);
+    const called = (one) => one.messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === "tool_result"));
+    assert.ok(fake.messages().some((one) => one.text.includes("mid-turn") && called(one)), "the model read the steer after the call's result, in the same turn");
+    const steers = (messages) => messages.filter((one) => one?.type === "user" && JSON.stringify(one.message).includes("mid-turn"));
+    assert.deepEqual(steers(tui.got.map((f) => f.message)).map((one) => one.uuid), [uuid], "live, under the TUI's id, once");
+    // A terminal that joins once the session's records hold the steer reads it in its history, under the TUI's id, once.
+    let history = [];
+    await until(async () => {
+      const later = await attachClaude(t, url, token, id);
+      await until(() => later.got.some((f) => Array.isArray(f.history)), "its history");
+      history = later.got.find((f) => Array.isArray(f.history)).history;
+      await later.close();
+      return steers(history).length > 0;
+    }, "the history holds the steer", 60_000);
+    assert.deepEqual(steers(history).map((one) => one.uuid), [uuid], "in the history, under the TUI's id, once");
+    await tui.close();
+    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
+    assert.ok(JSON.stringify(rows).includes("check the dates too"), "the steer on the timeline");
+  });
 }

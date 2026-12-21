@@ -662,7 +662,7 @@ test("Mode 2: a run whose checkout starts while another run's copy step holds th
   await holding;
 });
 
-test("the borrow costs the checkout only what it really takes: its command keeps the checkout's whole time, a short hold on the copy's folder is waited out and the copy borrowed, and the copy step gets the time really left", { timeout: 120_000 }, async (t) => {
+test("the borrow gets its share: a short hold on the copy's folder is waited out and the copy borrowed, and the copy step gets the time really left", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   pullRepo(gh, "acme/widgets");
@@ -692,7 +692,7 @@ test("the borrow costs the checkout only what it really takes: its command keeps
   assert.deepEqual([two.warm, two.copy, two.fetched], ["borrowed", "refreshed", 0], two.note);
   const checkouts = seen.filter((one) => one.script === "checkout");
   assert.equal(checkouts.length, 1, "no second checkout");
-  assert.deepEqual([checkouts[0].timeoutMs, checkouts[0].wait], [budget, BORROW_WAIT_MS], "the checkout's command keeps its whole time; only the hold's real wait is spent");
+  assert.deepEqual([checkouts[0].timeoutMs, checkouts[0].wait], [budget, BORROW_WAIT_MS], "the warm command has the checkout's whole time; only the hold's real wait is spent");
   const copy = seen.find((one) => one.script === "copy");
   const left = Math.floor((start + budget - copy.at) / 1000);
   assert.ok(copy.timeoutMs >= (Math.min(120, Math.floor((left - 2) / 2)) + 2) * 1000, `the copy step's time is half of what was really left: ${copy.timeoutMs} ms of ${left} s`);
@@ -946,6 +946,292 @@ test("Mode 2: a stop while the copy's mount folder is looked up sends no command
   assert.deepEqual(disk.calls.filter((call) => call.op === "exec"), [], "no command was sent after the stop");
   assert.ok(![...disk.files.keys(), ...disk.dirs].some((path) => path.includes(`/${CHECKOUT_DIR}/`) || path.endsWith(`/${CHECKOUT_DIR}`)), "no repo/ was made");
   assert.deepEqual(revoked, [TOKEN], "revoked once");
+});
+
+test("a completed mounted checkout survives a lost exec output", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const disk = new FakeArchilDisk();
+  const base = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/lost/work");
+  let calls = 0;
+  let held;
+  const workspace = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "exec") return async (argv, options) => {
+        calls++;
+        if (calls > 1) throw new Error("unexpected retry");
+        await target.exec(argv, options);
+        throw new Error("output could not be read back");
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const made = await repoCheckout({ workspace, repo: "acme/widgets", web: `file://${gh}`, branch: "agentrun/lost", warm: () => ({ key: "repos/acme/widgets.warm" }), held: (part) => { held = part; } });
+  await held.end();
+  assert.equal(calls, 1);
+  assert.match(made.note, /checked out/);
+  assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), "ref: refs/heads/agentrun/lost\n");
+  assert.equal(Buffer.from(await base.read("repo/main.txt")).toString(), "base 1\n");
+});
+
+test("a plain checkout survives lost output on the first attempt and on each retry path", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  // A borrowing exec that ran out of time is not run again (its own row below): the retries are after a mount that
+  // failed and after a borrow that failed (13).
+  for (const mode of ["mount", "borrow", "plain"]) {
+    const disk = new FakeArchilDisk();
+    const base = archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${mode}/work`);
+    const calls = [];
+    let held;
+    let outputLost = false;
+    const revoked = [];
+    const workspace = new Proxy(base, {
+      get(target, prop) {
+        if (prop === "exec") return async (argv, options) => {
+          if (outputLost) { calls.push("cleanup"); return target.exec(argv, options); }
+          calls.push(options.mounts?.warm ? "warm" : "plain");
+          if (calls.length === 1 && mode === "mount") throw new Error("mount unavailable");
+          if (calls.length === 1 && mode === "borrow") {
+            return { stdout: Buffer.alloc(0), stderr: "", code: 13, signal: null, timedOut: false, truncated: false };
+          }
+          const result = await target.exec(argv, options);
+          assert.equal(result.code, 0, `${mode}: checkout landed`);
+          outputLost = true;
+          throw new Error("output could not be read back");
+        };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const made = await repoCheckout({ workspace, repo: "acme/widgets", web: `file://${gh}`, branch: `agentrun/${mode}`, ...(mode === "plain" ? {} : { warm: () => ({ key: "repos/acme/widgets.warm" }) }), held: (part) => { held = part; }, mint: MINT, revoke: async (token) => { revoked.push(token); } });
+    await held.end();
+    assert.deepEqual(calls, mode === "plain" ? ["plain"] : ["warm", "plain"], mode);
+    assert.match(made.note, /checked out/, mode);
+    assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), `ref: refs/heads/agentrun/${mode}\n`, mode);
+    assert.equal(Buffer.from(await base.read("repo/main.txt")).toString(), "base 1\n", mode);
+    assert.deepEqual(revoked, [TOKEN], mode);
+  }
+});
+
+test("an unreadable completion marker leaves a possibly completed plain retry alone", { timeout: 60_000 }, async (t) => {
+  const { WorkspaceError } = await import("../dist/workspace/workspace.js");
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  for (const code of ["UNAVAILABLE", "TIMEOUT"]) {
+    const disk = new FakeArchilDisk();
+    const base = archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${code.toLowerCase()}/work`);
+    let calls = 0;
+    let outputLost = false;
+    let held;
+    const workspace = new Proxy(base, {
+      get(target, prop) {
+        if (prop === "read") return async (path) => {
+          if (outputLost && path === "repo/.git/agentrun-complete") throw new WorkspaceError(code, "unavailable");
+          return target.read(path);
+        };
+        if (prop === "exec") return async (argv, options) => {
+          calls++;
+          if (calls === 1) throw new Error("mount unavailable");
+          const result = await target.exec(argv, options);
+          assert.equal(result.code, 0);
+          outputLost = true;
+          throw new Error("output unavailable");
+        };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const made = await repoCheckout({ workspace, repo: "acme/widgets", web: `file://${gh}`, branch: `agentrun/${code.toLowerCase()}`, warm: () => ({ key: "repos/acme/widgets.warm" }), held: (part) => { held = part; } });
+    await held.end();
+    assert.equal(calls, 2, code);
+    assert.match(made.note, /could not be confirmed/, code);
+    assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), `ref: refs/heads/agentrun/${code.toLowerCase()}\n`, code);
+  }
+});
+
+test("a stalled check of the borrow is cut at the borrow's share: the plain checkout then runs with the whole time", { timeout: 40_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const disk = new FakeArchilDisk();
+  const key = "repos/acme/widgets.warm";
+  const ws = (run) => archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${run}/work`);
+  const web = `file://${gh}`;
+  const first = await repoCheckout({ workspace: ws("first"), repo: "acme/widgets", web, warm: () => ({ key }) });
+  assert.equal(first.copy, "built", first.note);
+  const base = ws("slow");
+  const seen = [];
+  const workspace = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "exec") return (argv, options) => {
+        if (argv[2] !== COPY_SCRIPT) {
+          seen.push({ at: Date.now(), timeout: options.timeoutMs, mounted: options.mounts?.warm !== undefined });
+          if (options.mounts?.warm) {
+            const changed = [...argv];
+            const check = 'exec git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never --git-dir="$Q/.git"';
+            assert.ok(changed[2].includes(check), "the check's fetch is in the script");
+            changed[2] = changed[2].replace(check, "exec sleep 30; " + check);
+            return target.exec(changed, options);
+          }
+        }
+        return target.exec(argv, options);
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const budget = 8_000;
+  const made = await repoCheckout({ workspace, repo: "acme/widgets", web, branch: "agentrun/slow", warm: () => ({ key }), timeoutMs: budget });
+  assert.ok(seen[1].at - seen[0].at < budget * BORROW_SHARE + 3_000, `plain retry started after ${seen[1].at - seen[0].at} ms`);
+  assert.deepEqual(seen.map(({ timeout, mounted }) => [timeout, mounted]), [[budget, true], [budget, false]], made.note);
+  assert.equal(made.warm, "none", made.note);
+  assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), "ref: refs/heads/agentrun/slow\n");
+});
+
+test("a borrowing exec that runs out of the checkout's time is not run again: a plain one would spend it again", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const disk = new FakeArchilDisk();
+  const base = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/timeout/work");
+  const calls = [];
+  const workspace = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "exec") return async (argv, options) => {
+        // The checkout's execs alone (its removal is an exec too).
+        if (!String(argv[2]).includes("verified() {")) return target.exec(argv, options);
+        calls.push(options.mounts?.warm ?? "plain");
+        if (calls.length === 1) return { stdout: Buffer.alloc(0), stderr: "", code: null, signal: "SIGTERM", timedOut: true, truncated: false };
+        return target.exec(argv, options);
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const made = await repoCheckout({ workspace, repo: "acme/widgets", web: `file://${gh}`, branch: "agentrun/timeout", warm: () => ({ key: "repos/acme/widgets.warm" }) });
+  assert.deepEqual(calls, ["repos/acme/widgets.warm"], "no second checkout exec");
+  assert.match(made.note, /could not be checked out \(the fetch took more than \d+ s\)/, made.note);
+  assert.equal(await base.stat("repo"), undefined, "nothing left in repo/");
+});
+
+test("a borrowing exec that lands its checkout and then runs out of time keeps the checkout: it is neither run again nor removed", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const disk = new FakeArchilDisk();
+  const key = "repos/acme/widgets.warm";
+  const ws = (run) => archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${run}/work`);
+  const web = `file://${gh}`;
+  const first = await repoCheckout({ workspace: ws("first"), repo: "acme/widgets", web, warm: () => ({ key }) });
+  assert.equal(first.copy, "built", first.note);
+  const base = ws("late");
+  const calls = [];
+  let held;
+  const workspace = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "exec") return async (argv, options) => {
+        // The checkout's execs alone (its removal and the copy step are execs too).
+        if (!String(argv[2]).includes("verified() {")) return target.exec(argv, options);
+        calls.push(options.mounts?.warm ?? "plain");
+        const ran = await target.exec(argv, options);
+        // The checkout landed (its marker written last), and then its exec's time ran out before it reported.
+        return calls.length === 1 ? { ...ran, stdout: Buffer.alloc(0), code: null, signal: "SIGTERM", timedOut: true } : ran;
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const made = await repoCheckout({ workspace, repo: "acme/widgets", web, branch: "agentrun/late", warm: () => ({ key }), held: (part) => { held = part; } });
+  await held.end();
+  assert.deepEqual(calls, [key], "no second checkout exec");
+  assert.match(made.note, /was checked out in repo\/, but its checkout output could not be read/, made.note);
+  assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), "ref: refs/heads/agentrun/late\n");
+  assert.equal(Buffer.from(await base.read("repo/main.txt")).toString(), "base 1\n");
+});
+
+test("a borrow that is quick and a checkout of its tree that is slow land together: the steps after the borrow have the rest of the checkout's time, not a share of it", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const disk = new FakeArchilDisk();
+  const key = "repos/acme/widgets.warm";
+  const ws = (run) => archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${run}/work`);
+  const web = `file://${gh}`;
+  const first = await repoCheckout({ workspace: ws("first"), repo: "acme/widgets", web, warm: () => ({ key }) });
+  assert.equal(first.copy, "built", first.note);
+  const base = ws("big");
+  const seen = [];
+  const workspace = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "exec") return (argv, options) => {
+        if (argv[2] === COPY_SCRIPT) return target.exec(argv, options);
+        seen.push({ timeout: options.timeoutMs, mounted: options.mounts?.warm !== undefined });
+        // A big tree: its checkout into repo/ takes 3 s, past the borrow's share (2 s of 8), well inside the whole time.
+        const changed = [...argv];
+        assert.ok(changed[2].includes("place || exit 10"));
+        changed[2] = changed[2].replace("place || exit 10", "sleep 3; place || exit 10");
+        return target.exec(changed, options);
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const budget = 8_000;
+  const made = await repoCheckout({ workspace, repo: "acme/widgets", web, branch: "agentrun/big", warm: () => ({ key }), timeoutMs: budget });
+  assert.deepEqual(seen, [{ timeout: budget, mounted: true }], made.note);
+  assert.deepEqual([made.warm, made.fetched], ["borrowed", 0], made.note);
+  assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), "ref: refs/heads/agentrun/big\n");
+});
+
+test("a checkout whose time is too short for a borrow of a second borrows nothing: one plain exec with the whole time, no copy step", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const disk = new FakeArchilDisk();
+  const key = "repos/acme/widgets.warm";
+  const ws = (run) => archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${run}/work`);
+  const web = `file://${gh}`;
+  const first = await repoCheckout({ workspace: ws("first"), repo: "acme/widgets", web, warm: () => ({ key }) });
+  assert.equal(first.copy, "built", first.note);
+  const base = ws("tiny");
+  const seen = [];
+  const workspace = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "exec") return (argv, options) => {
+        seen.push({ script: argv[2] === COPY_SCRIPT ? "copy" : "checkout", timeout: options.timeoutMs, mounted: options.mounts?.warm !== undefined });
+        return target.exec(argv, options);
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const budget = Math.floor(1_000 / BORROW_SHARE) - 1;
+  const made = await repoCheckout({ workspace, repo: "acme/widgets", web, branch: "agentrun/tiny", warm: () => ({ key }), timeoutMs: budget });
+  assert.deepEqual(seen, [{ script: "checkout", timeout: budget, mounted: false }], made.note);
+  assert.deepEqual([made.warm, made.copy], ["none", "no-time"], made.note);
+  assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), "ref: refs/heads/agentrun/tiny\n");
+});
+
+test("a refresh removes temporary packs from interrupted refreshes", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const warm = join(dir, "warm");
+  const web = `file://${gh}`;
+  assert.equal((await checkout(dir, "first", { web, warm })).made.copy, "built");
+  const pack = join(warm, "objects", "pack");
+  writeFileSync(join(pack, ".pack-123.pack.Abc123"), "partial");
+  writeFileSync(join(pack, ".pack-123.idx.Abc123"), "partial");
+  writeFileSync(join(pack, "unrelated"), "keep");
+  assert.equal((await checkout(dir, "second", { web, warm })).made.copy, "refreshed");
+  assert.equal(existsSync(join(pack, ".pack-123.pack.Abc123")), false);
+  assert.equal(existsSync(join(pack, ".pack-123.idx.Abc123")), false);
+  assert.equal(readFileSync(join(pack, "unrelated"), "utf8"), "keep");
 });
 
 test("warmCopyOf: a folder of the run's Archil disk; none for a run folder of this machine (Mode 1), nor for a name the server never builds a path from", () => {
