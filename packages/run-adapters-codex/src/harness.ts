@@ -1878,7 +1878,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // (every 2 s) is kept, bounded, on the session's close checkpoint, so the next drive resumes the thread as it stood.
       // Otherwise an Esc in a thread's first seconds leaves it no line kept, and the next message starts a new thread.
       if (ctx.signal.aborted && tail && !tailBroken && !machine.signal.aborted) await finalMirror();
-      if (linked) options.attach?.unlink(linked);
+      if (linked) options.attach?.unlink(linked, ctx.signal);
       for (const off of unlisten) off();
       if (poll) clearInterval(poll);
       for (const t of clamps.values()) clearTimeout(t);
