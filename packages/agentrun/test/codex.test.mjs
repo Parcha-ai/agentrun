@@ -898,15 +898,8 @@ const CLOUD_CAPABILITIES = { backend: "hosted", hosted: true, places: { modes: [
  *  Idempotency-Key (`seen.keys`) answers a create made under it again (409 idempotency_in_progress while it is made, which
  *  takes `hosted.createMs`), and a start of an agent not listed is 403, as an id of another workspace's is. `seen.created`:
  *  the agents a create made. */
-async function projectServer(t, { agents = [], page = 2, taken = [], missing = [], cap, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused, noDevImage, maxCpus } = {}) {
-  const seen = { requests: [], agents: [], runs: [], capabilities: 0, keys: [], created: [], callers: 0, starts: [], attaches: [], updates: [] };
-  // A server that offers no dev box image (`noDevImage`) refuses it as the hosted API does: 422 at its field.
-  // A tier that allows boxes of `maxCpus` at most refuses a larger one, at its field, as the hosted API does.
-  const devRefused = (definition) => noDevImage && definition?.computer?.image === "dev";
-  const sizeRefused = (definition) => maxCpus !== undefined && definition?.computer?.cpus > maxCpus;
-  const SIZE_REFUSAL = { error: { code: "input_invalid", message: "That box is larger than your plan allows.", fields: [{ field: "definition.computer.cpus", reason: "not_allowed" }] } };
-  const etagOf = (agent) => `rev-${agent.revisions ?? 0}`;
-  const DEV_REFUSAL = { error: { code: "input_invalid", message: "That computer image isn't offered here.", fields: [{ field: "definition.computer.image", reason: "not_allowed" }] } };
+async function projectServer(t, { agents = [], page = 2, taken = [], missing = [], cap, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused } = {}) {
+  const seen = { requests: [], agents: [], runs: [], capabilities: 0, keys: [], created: [], callers: 0, starts: [], attaches: [] };
   let runs = 0;
   const listed = [...agents];
   const kept = new Map();
@@ -933,8 +926,6 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
     if (req.method === "POST" && url.pathname === "/v2/agents") {
       const made = JSON.parse(body);
       seen.agents.push(made);
-      if (devRefused(made.definition)) return json(422, DEV_REFUSAL);
-      if (sizeRefused(made.definition)) return json(422, SIZE_REFUSAL);
       if (createRefused) return json(createRefused.status, { error: { code: createRefused.code, message: createRefused.message, ...(createRefused.details ? { details: createRefused.details } : {}) } });
       if (hosted) {
         const key = req.headers["idempotency-key"];
@@ -956,28 +947,11 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
       listed.unshift({ agent_id: made.definition.id, definition: made.definition });
       return json(201, { agent_id: made.definition.id, definition: made.definition });
     }
-    const definitionOf = /^\/v2\/agents\/([^/]+)\/definition$/.exec(url.pathname);
-    if (req.method === "PUT" && definitionOf) {
-      // The contract's write: the full definition, replacing the agent's, on the revision the caller read (If-Match).
-      const edit = JSON.parse(body);
-      const agent = listed.find((one) => one.agent_id === decodeURIComponent(definitionOf[1]));
-      seen.updates.push({ agent: decodeURIComponent(definitionOf[1]), body: edit, ifMatch: req.headers["if-match"] ?? null });
-      if (!agent) return json(404, { error: { code: "not_found", message: "no such agent" } });
-      if (req.headers["if-match"] !== etagOf(agent)) return json(412, { error: { code: "precondition_failed", message: "the agent changed since it was read" } });
-      const missingField = ["name", "harness", "instructions"].find((field) => typeof edit.definition?.[field] !== "string");
-      if (missingField) return json(422, { error: { code: "input_invalid", message: `definition.${missingField} missing`, fields: [{ field: `definition.${missingField}`, reason: "missing" }] } });
-      if (devRefused(edit.definition)) return json(422, DEV_REFUSAL);
-      if (sizeRefused(edit.definition)) return json(422, SIZE_REFUSAL);
-      agent.definition = { ...edit.definition };
-      agent.revisions = (agent.revisions ?? 0) + 1;
-      return json(200, agent);
-    }
     const one = /^\/v2\/agents\/([^/]+)$/.exec(url.pathname);
     if (req.method === "GET" && one) {
       const id = decodeURIComponent(one[1]);
       if (missing.includes(id)) return json(404, { error: { code: "not_found", message: `no agent ${id}` } });
-      const agent = listed.find((one) => one.agent_id === id);
-      return json(200, agent ? { ...agent, home_etag: etagOf(agent) } : { agent_id: id, definition: { id, ...CODEX_SANDBOX } });
+      return json(200, listed.find((agent) => agent.agent_id === id) ?? { agent_id: id, definition: { id, ...CODEX_SANDBOX } });
     }
     const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(url.pathname);
     if (req.method === "POST" && start) {
@@ -1199,8 +1173,7 @@ const A_ID = memberId("team-1", TOKEN);
 const A_AGENT = `wabc-${A_ID}`;
 const B_AGENT = `wabc-${memberId("team-1", TOKEN_B)}`;
 /** The agent `agentrun codex` makes for member A on cloud, on `place`. */
-const cloudCodex = (place, computer = place.box === "archil" ? DEV_COMPUTER : undefined) => ({ id: A_ID, name: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace.", harness: "codex", place, approvals: "never", tools: ["read", "write", "bash"], ...(computer ? { computer } : {}) });
-const DEV_COMPUTER = { kind: "sandbox", provider: "archil", image: "dev", cpus: 4, memory_mb: 8192 };
+const cloudCodex = (place) => ({ id: A_ID, name: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace.", harness: "codex", place, approvals: "never", tools: ["read", "write", "bash"] });
 const CLOUD = { prefix: "wabc-" };
 
 test("on AgentRun cloud in a GitHub checkout, agentrun codex with no --agent makes the caller's own codex agent (no repo bound, the server's model) and reuses it after", { timeout: 60_000 }, async (t) => {
@@ -1351,15 +1324,6 @@ test("on AgentRun cloud outside a checkout, agentrun codex runs the caller's own
   assert.ok(kept.err.includes(`agentrun codex: agent ${A_AGENT}, made for you (its instructions edited)\n`), kept.err);
   assert.deepEqual(one.seen.runs.map((run) => run.agent), [A_AGENT]);
   assert.deepEqual(one.seen.created, []);
-  // Its instructions are the person's, and it chose no computer: upgraded as any of the caller's, its instructions kept.
-  assert.deepEqual(one.seen.updates.map(({ body }) => body.definition), [{ ...edited.definition, computer: DEV_COMPUTER }], "the edited agent upgraded, its words kept");
-  const filledEdited = { agent_id: A_AGENT, definition: { ...edited.definition, computer: { kind: "sandbox", provider: "archil", cpus: 1, memory_mb: 2048 } } };
-  const fill = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [filledEdited] });
-  assert.equal((await cli(three.env, ["codex", "--base-url", fill.base, "--codex", three.codex], { cwd: dir3 })).code, 0);
-  assert.deepEqual(fill.seen.updates.map(({ body }) => body.definition.computer), [DEV_COMPUTER], "and from the server's fill");
-  const chosen = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [{ agent_id: A_AGENT, definition: { ...edited.definition, computer: { kind: "sandbox", provider: "archil", cpus: 2, memory_mb: 4096 } } }] });
-  assert.equal((await cli(three.env, ["codex", "--base-url", chosen.base, "--codex", three.codex], { cwd: dir3 })).code, 0);
-  assert.deepEqual(chosen.seen.updates, [], "a computer the person chose is left alone");
   const other = `wabc-team-${A_ID}`;
   const two2 = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [edited, { agent_id: other, definition: { id: other, name: "codex", harness: "codex", instructions: "Review." } }] });
   const unsure = await cli(three.env, ["codex", "--base-url", two2.base, "--codex", three.codex], { cwd: dir3 });
@@ -1379,84 +1343,6 @@ test("on AgentRun cloud, the caller's own agent archived: said, with how to unar
   assert.ok(out.err.includes(`agentrun codex: the Codex agent made for you, ${A_AGENT}, is archived. A workspace admin can unarchive it with \`agentrun agents unarchive ${A_AGENT} --base-url ${base}\`, or name another with --agent AGENT_ID.`), out.err);
   assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&archived=true"], "nothing posted");
   assert.deepEqual(seen.agents, []);
-});
-
-test("on AgentRun cloud, the caller's own agent's box starts from the dev image: one made before with no computer, or the server's default fill, is saved again whole with its computer the one field changed, on the revision read; one a person set is never touched; a server that offers no dev image keeps the size on the box's own image", { timeout: 60_000 }, async (t) => {
-  const { dir, env: base0 } = scratch("codex-cloud-dev-image");
-  mkdirSync(join(dir, "plain"));
-  const { codex, env } = codexIn(dir, base0);
-  const start = (base) => cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
-  // Made before the CLI named a computer: its definition read and written again whole, its computer added.
-  const before = { ...cloudCodex({ mode: "sandbox", box: "archil" }, null), id: A_AGENT, version: 3 };
-  const old = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [{ agent_id: A_AGENT, definition: before }] });
-  const moved = await start(old.base);
-  assert.equal(moved.code, 0, moved.err);
-  assert.equal(old.seen.updates.length, 1, moved.err);
-  const { version: _version, ...kept } = before;
-  assert.deepEqual(old.seen.updates[0].body.definition, { ...kept, computer: DEV_COMPUTER }, "the whole definition, its computer the one field added");
-  assert.equal(old.seen.updates[0].ifMatch, "rev-0", "on the revision read");
-  for (const field of ["name", "instructions", "tools", "approvals", "harness", "place"]) assert.deepEqual(old.seen.updates[0].body.definition[field], before[field], field);
-  assert.ok(moved.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the dev image with 4 vCPU and 8 GiB (its computer alone changed)\n`), moved.err);
-  assert.deepEqual(old.seen.runs.map(({ agent }) => agent), [A_AGENT]);
-  const again = await start(old.base);
-  assert.equal(again.code, 0, again.err);
-  assert.equal(old.seen.updates.length, 1, "named once: an agent with a computer is not touched again");
-
-  // The computer the server filled in at the agent's save (its default size, the box's own image, nothing else): no
-  // person's choice, so upgraded as one with none.
-  const filled = { ...before, computer: { kind: "sandbox", provider: "archil", cpus: 1, memory_mb: 2048 } };
-  const fill = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [{ agent_id: A_AGENT, definition: filled }] });
-  assert.equal((await start(fill.base)).code, 0);
-  assert.deepEqual(fill.seen.updates.map(({ body }) => body.definition), [{ ...kept, computer: DEV_COMPUTER }], "the server's fill replaced, nothing else changed");
-
-  // Any other computer is a person's: a larger box on the box's own image, or the dev image at the default size. Never
-  // read for a change nor written.
-  for (const computer of [{ kind: "sandbox", provider: "archil", cpus: 2, memory_mb: 4096 }, { kind: "sandbox", provider: "archil", image: "dev", cpus: 1, memory_mb: 2048 }]) {
-    const set = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [{ agent_id: A_AGENT, definition: { ...before, computer } }] });
-    assert.equal((await start(set.base)).code, 0);
-    assert.deepEqual(set.seen.updates, [], JSON.stringify(computer));
-    assert.ok(!set.seen.requests.includes(`PUT /v2/agents/${A_AGENT}/definition`));
-  }
-
-  // A server that offers no dev image: made, and an old one given, the size on the box's own image.
-  const sized = { kind: "sandbox", provider: "archil", cpus: 4, memory_mb: 8192 };
-  const none = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, noDevImage: true });
-  const made = await start(none.base);
-  assert.equal(made.code, 0, made.err);
-  assert.deepEqual(none.seen.agents.map(({ definition }) => definition.computer), [DEV_COMPUTER, sized], "the dev image asked, then the size alone");
-  assert.deepEqual(none.seen.created, [A_AGENT]);
-  assert.ok(made.err.includes("agentrun codex: this server offers no dev box image, so it uses the box's own, for the Codex agent made for you\n"), made.err);
-  const kept2 = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, noDevImage: true, agents: [{ agent_id: A_AGENT, definition: before }] });
-  const left = await start(kept2.base);
-  assert.equal(left.code, 0, left.err);
-  assert.deepEqual(kept2.seen.updates.map(({ body }) => body.definition.computer), [DEV_COMPUTER, sized]);
-  assert.ok(left.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the box's own image with 4 vCPU and 8 GiB (its computer alone changed)\n`), left.err);
-  assert.deepEqual(kept2.seen.runs.map(({ agent }) => agent), [A_AGENT], "the start goes on");
-});
-
-test("on AgentRun cloud, the caller's own agent's box is 4 vCPU and 8 GiB, else the largest the server allows the caller: 2 vCPU and 4 GiB, else the server's own; an agent made before with no computer is given it the same way", { timeout: 60_000 }, async (t) => {
-  const { dir, env: base0 } = scratch("codex-cloud-box-size");
-  mkdirSync(join(dir, "plain"));
-  const { codex, env } = codexIn(dir, base0);
-  const start = (base) => cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
-  const small = { kind: "sandbox", provider: "archil", image: "dev", cpus: 2, memory_mb: 4096 };
-  const two = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, maxCpus: 2 });
-  const made = await start(two.base);
-  assert.equal(made.code, 0, made.err);
-  assert.deepEqual(two.seen.agents.map(({ definition }) => definition.computer), [DEV_COMPUTER, small]);
-  assert.deepEqual(two.seen.created, [A_AGENT]);
-  assert.ok(made.err.includes("agentrun codex: this server allows it a box of 2 vCPU and 4 GiB at most, for the Codex agent made for you\n"), made.err);
-  const one = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, maxCpus: 1 });
-  assert.equal((await start(one.base)).code, 0);
-  assert.deepEqual(one.seen.agents.map(({ definition }) => definition.computer), [DEV_COMPUTER, small, { kind: "sandbox", provider: "archil", image: "dev" }], "then the server's own size");
-  const old = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, maxCpus: 2, agents: [{ agent_id: A_AGENT, definition: { ...cloudCodex({ mode: "sandbox", box: "archil" }, null), id: A_AGENT } }] });
-  const given = await start(old.base);
-  assert.equal(given.code, 0, given.err);
-  assert.deepEqual(old.seen.updates.map(({ body }) => body.definition.computer), [DEV_COMPUTER, small]);
-  assert.ok(given.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the dev image with 2 vCPU and 4 GiB (its computer alone changed)\n`), given.err);
-  const later = await start(old.base);
-  assert.equal(later.code, 0, later.err);
-  assert.equal(old.seen.updates.length, 2, "with a computer now, never asked again");
 });
 
 test("on AgentRun cloud, two agentrun codex the same member starts at once make one agent: the second create, under the same key, is answered the first's", { timeout: 60_000 }, async (t) => {
