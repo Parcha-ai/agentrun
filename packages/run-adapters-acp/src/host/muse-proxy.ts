@@ -12,10 +12,11 @@
 //    (a `muse` namespace). Each is answered 400 here (MUSE_SIDE_REFUSED), never sent and never booked: Muse does not ask
 //    one again, and its turn ends as it would have;
 //  - `GET /muse-code/models` only where its settings carry no model catalog: answered here with the run's model alone.
-// Anything else is refused: a call whose role is not one of those, a step with a parent thread (a sub-agent's), a body
-// key Muse 1.5.1 does not send, a model that is not the session's, and any tool but our namespace holding the session's
-// tools, never trimmed, so a Muse whose own tools came back on fails loudly. A step refused for its shape ends the run in
-// the refusal's words (museRefusedWords). An input part the provider would fetch (a URL, a file id) or a file is refused.
+// Anything else is refused: a call whose role is not one of those, a step with a parent thread (a sub-agent's), a step
+// not streamed (its answer would reach Muse unwatched), a body key Muse 1.5.1 does not send, a content part of a type or
+// with a key it does not send (PART_KEYS: no audio, no file, no URL the provider would fetch), a model that is not the
+// session's, and any tool but our namespace holding the session's tools, never trimmed, so a Muse whose own tools came
+// back on fails loudly. A step refused for its shape ends the run in the refusal's words (museRefusedWords).
 // `store` is always false, `include` asks for the encrypted reasoning alone, and `max_output_tokens` is clamped. Of Muse's
 // headers only `accept` goes on: its session, thread and role headers stay here.
 //
@@ -101,14 +102,25 @@ function roleOf(headers: ProxyRequestContext["headers"]): "main" | "side" | unde
   return role === "main" && headers?.[PARENT_HEADER] === undefined ? "main" : undefined;
 }
 
-/** A content list (a message's, a tool result's): an image only inline (a data URL), never a URL or a file id the
- *  provider would fetch, and no file (billed by its pages, with no stated bound). */
+/** The parts a content list may hold, each with the keys it may carry and no other: text, the model's own text, an
+ *  inline image, a reasoning summary. */
+const PART_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  input_text: new Set(["type", "text"]),
+  output_text: new Set(["type", "text", "annotations", "logprobs"]),
+  input_image: new Set(["type", "image_url", "detail"]),
+  summary_text: new Set(["type", "text"]),
+};
+
+/** A content list (a message's, a tool result's, a reasoning summary): a string, or parts of PART_KEYS alone, an image
+ *  only inline (a data URL), never a URL, a file id or a file the provider would fetch, nor audio. */
 function parts(content: unknown, where: string): void {
   if (content === undefined || typeof content === "string") return;
   if (!Array.isArray(content)) return refuse(400, `${where} must be a string or a list of parts`);
   for (const part of content as unknown[]) {
     if (!isPlain(part)) return refuse(400, `a part of ${where} must be an object`);
-    if (part.type === "input_file" || part.file_id !== undefined) refuse(403, `${where} holds a file, which this session does not send`);
+    const keys = typeof part.type === "string" && Object.hasOwn(PART_KEYS, part.type) ? PART_KEYS[part.type]! : undefined;
+    if (!keys) return refuse(403, `${where} holds a part of a type Muse does not send`);
+    if (Object.keys(part).some((key) => !keys.has(key))) refuse(403, `${where} holds a part with a key Muse does not send`);
     if (part.type === "input_image" && !(typeof part.image_url === "string" && part.image_url.startsWith("data:"))) refuse(403, `${where} holds an image the provider would fetch`);
   }
 }
@@ -141,7 +153,8 @@ export function applyMuse(body: unknown, options: MusePolicyOptions, context?: P
   if (typeof body.prompt_cache_key !== "string" || !body.prompt_cache_key.startsWith(MAIN_CACHE_KEY)) refuse(403, "not a step of Muse's turn: only its turn's steps are sent");
   if (body.model !== options.model) refuse(403, "the model is not this session's");
   if (body.instructions !== undefined && typeof body.instructions !== "string") refuse(400, "instructions must be a string");
-  if (body.stream !== undefined && typeof body.stream !== "boolean") refuse(400, "stream must be a boolean");
+  // A step's answer is watched as it streams (watchCalls): one not streamed would reach Muse unread.
+  if (body.stream !== true) refuse(403, "the pinned Muse streams every step");
   if (body.include !== undefined && !(Array.isArray(body.include) && body.include.every((item) => typeof item === "string" && INCLUDE.has(item)))) refuse(403, "include asks for an item this session does not send");
   if (body.reasoning !== undefined && !(isPlain(body.reasoning) && Object.keys(body.reasoning).every((key) => REASONING_KEYS.has(key)))) refuse(400, "reasoning carries something other than an effort and a summary");
   if (!Array.isArray(body.input)) refuse(400, "input must be a list");
@@ -149,6 +162,7 @@ export function applyMuse(body: unknown, options: MusePolicyOptions, context?: P
     if (!isPlain(item) || typeof item.type !== "string" || !INPUT_ITEMS.has(item.type)) return refuse(403, "an input item of a kind Muse does not send");
     parts(item.content, "a message's content");
     parts(item.output, "a tool's result");
+    parts(item.summary, "a reasoning summary");
   }
   ourTools(body.tools, options);
   return limitResponsesOutput({ ...body, store: false }, options.maxOutputTokens ?? MUSE_MAX_OUTPUT_TOKENS);
@@ -173,12 +187,14 @@ function straySaid(item: unknown, ours: ReadonlySet<string>): string | undefined
 /** An event that is not whole by this many characters is not read: the answer then ends the run, unread. */
 const EVENT_CAP = 4 * 1024 * 1024;
 
-/** Reads an answer's server-sent events as they pass (each line ends in LF or CRLF; an event is its `data:` lines, ended
- *  by a blank line): each output item an event names (`response.output_item.added` and `.done`, and the terminal
- *  response's output) is checked, and the first stray one is told once. Every event is parsed: an item type is never
- *  guessed from the event's text. */
-function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): { chunk(text: string): void } {
+/** Reads an answer's server-sent events as they pass (each line ends in CRLF, LF or CR, as the format allows; an event is
+ *  its `data:` lines, ended by a blank line, or by the answer's end): each output item an event names
+ *  (`response.output_item.added` and `.done`, and the terminal response's output) is checked, and the first stray one
+ *  is told once. Every event is parsed: an item type is never guessed from the event's text. */
+function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): { chunk(text: string): void; end(): void } {
   let line = "";
+  /** The last piece ended in CR: an LF that starts the next one ends no second line. */
+  let afterCr = false;
   let data: string[] = [];
   let size = 0;
   let done = false;
@@ -205,13 +221,14 @@ function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): {
     }
   };
   return {
-    chunk(text) {
-      if (done) return;
-      const lines = (line + text).split("\n");
+    chunk(piece) {
+      if (done || piece === "") return;
+      const text = afterCr && piece.startsWith("\n") ? piece.slice(1) : piece;
+      afterCr = piece.endsWith("\r");
+      const lines = (line + text).split(/\r\n|\r|\n/);
       line = lines.pop() ?? "";
       if (line.length > EVENT_CAP) return stray("an event of the answer was too long to read");
-      for (const raw of lines) {
-        const one = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+      for (const one of lines) {
         if (one === "") dispatch();
         else if (one.startsWith("data:")) {
           size += one.length;
@@ -220,6 +237,11 @@ function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): {
         }
         if (done) return;
       }
+    },
+    end() {
+      if (done) return;
+      if (line.startsWith("data:")) data.push(line.slice(line.startsWith("data: ") ? 6 : 5));
+      if (data.length) dispatch();
     },
   };
 }

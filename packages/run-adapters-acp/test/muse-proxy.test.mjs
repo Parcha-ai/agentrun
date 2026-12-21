@@ -86,6 +86,13 @@ test('a step of Muse\'s turn as recorded reaches the provider with its credentia
   assert.deepEqual(halted, []);
 });
 
+test('a step that asks the provider to keep it is sent with store off', async (t) => {
+  const { origin, post } = await started(t);
+  const step = recorded('mainFirst');
+  assert.equal((await post({ ...step, body: { ...step.body, store: true } })).status, 200);
+  assert.equal(origin.responses()[0].body.store, false);
+});
+
 test('Muse\'s side calls as recorded (its approval judge, its goal reminder) are answered 400 here, never sent, never booked, and the run goes on', async (t) => {
   const { origin, post, booking, halted } = await started(t);
   for (const name of ['judge', 'goalReminder']) {
@@ -98,7 +105,7 @@ test('Muse\'s side calls as recorded (its approval judge, its goal reminder) are
   assert.deepEqual(halted, []);
 });
 
-test('what a step may not carry is refused before the provider is asked, and ends the run: Muse\'s own tools as recorded, a tool beside ours, another model, a key Muse does not send, a role it does not send, a sub-agent\'s step', async (t) => {
+test('what a step may not carry is refused before the provider is asked, and ends the run: Muse\'s own tools as recorded, a tool beside ours, another model, a key Muse does not send, a part or a part\'s key Muse does not send, a step not streamed, a role it does not send, a sub-agent\'s step', async (t) => {
   const { origin, post, key, booking, halted } = await started(t);
   const step = recorded('mainFirst');
   const ours = step.body.tools[0];
@@ -110,6 +117,10 @@ test('what a step may not carry is refused before the provider is asked, and end
     [{ ...step, body: { ...step.body, previous_response_id: 'resp_1' } }, 403],
     [{ ...step, body: { ...step.body, include: ['web_search_call.action.sources'] } }, 403],
     [{ ...step, body: { ...step.body, input: [...step.body.input, { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/a.png' }] }] } }, 403],
+    ...[{ type: 'input_audio', input_audio: { data: 'AAAA', format: 'wav' } }, { type: 'input_text', text: 'x', file_url: 'https://example.com/a.pdf' }, { type: 'some_later_part', text: 'x' }]
+      .map((part) => [{ ...step, body: { ...step.body, input: [...step.body.input, { type: 'message', role: 'user', content: [part] }] } }, 403]),
+    [{ ...step, body: { ...step.body, stream: false } }, 403],
+    [{ ...step, body: Object.fromEntries(Object.entries(step.body).filter(([key]) => key !== 'stream')) }, 403],
     [{ ...step, headers: { ...step.headers, 'x-tbh-agent-role': 'planner' } }, 403],
     [{ ...step, headers: { ...step.headers, 'x-tbh-parent-thread-id': step.headers['x-tbh-thread-id'] } }, 403],
   ];
@@ -117,6 +128,7 @@ test('what a step may not carry is refused before the provider is asked, and end
   assert.equal(halted.length, refused.length, 'each refused step ends the run');
   for (const words of halted) assert.match(words, /^model_request_refused: the runner refused Muse's request before it was sent \(403\)/);
   assert.match(halted[0], /Muse's own tools must stay off/);
+  assert.deepEqual(halted.filter((words) => words.includes('the pinned Muse streams every step')).length, 2);
   assert.equal((await post(step, PROVIDER_KEY)).status, 401);
   assert.equal(origin.requests.length, 0);
   assert.equal(booking.turns(), 0);
@@ -135,6 +147,14 @@ test('an answer that calls a tool not ours, or holds any output item but a messa
     const other = await started(t, { step: () => ({ events: answerEvents('h', { text: 'x' }).map((e) => (e.item ? { ...e, item: { id: 'x_1', type, status: 'completed' } } : e)) }) });
     assert.equal((await other.post(recorded('mainFirst'))).status, 200);
     assert.deepEqual(other.halted, [`tool_refused: the model's answer holds an output item of type ${JSON.stringify(type ?? null)}, none of message, reasoning or a call of ours; the run ends.`]);
+  }
+  // Lines ended by a bare CR, as the format allows; a last event that the answer's end closes, with no blank line.
+  const ended = answerEvents('e', { text: 'x' });
+  ended.at(-1).response.output = [{ id: 'x_2', type: 'mcp_approval_request' }];
+  for (const raw of [sse(answerEvents('c', { call: 'muse.read_file' })).replaceAll('\n', '\r'), sse(ended).slice(0, -2)]) {
+    const other = await started(t, { step: () => ({ raw }) });
+    assert.equal((await other.post(recorded('mainFirst'))).status, 200);
+    assert.equal(other.halted.length, 1, JSON.stringify(raw.slice(-80)));
   }
 });
 

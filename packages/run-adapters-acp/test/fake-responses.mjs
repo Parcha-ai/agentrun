@@ -70,7 +70,7 @@ export async function fakeResponses({ step = defaultStep, usage: usageOf = { inp
       const plan = await step(body, n);
       const usage = typeof usageOf === 'function' ? usageOf(body, n) : usageOf;
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-      res.end(sse(plan.events ?? answerEvents(id, plan, { usage, status, model: body.model })));
+      res.end(plan.raw ?? sse(plan.events ?? answerEvents(id, plan, { usage, status, model: body.model })));
     });
   });
   server.on('connection', (socket) => {
