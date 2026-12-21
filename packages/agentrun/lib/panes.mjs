@@ -32,7 +32,9 @@ async function paneAgent({ values, env, io, cli, target, say }) {
   return agent;
 }
 
+/** The most characters a cell takes: a run id whole, and no one value makes every row as wide as itself. */
 const COLUMN_MAX = 128;
+/** `value` printable in at most COLUMN_MAX characters with `suffix` whole, a longer one cut with an ellipsis. */
 const cell = (value, suffix = "") => {
   const text = plain(value);
   const limit = COLUMN_MAX - suffix.length;

@@ -412,9 +412,12 @@ export const againCommand = (say, values, runId, agent = values.agent) => {
   return `${say}${agent !== undefined ? ` --agent ${shellWord(agent)}` : ""} --pane ${shellWord(values.pane)}${cap}${effort}${targetFlags(values)}`;
 };
 
+/** Whether a refusal (call's `refused`) says the server has no such route, as an older one's does: 405, 501, or its
+ *  router's own "no route" 404. Any other 404 is not: a proxy's says nothing of the server behind it. */
 export const noRoute = ({ status, code, message }) =>
   status === 405 || status === 501 || (status === 404 && code === "not_found" && typeof message === "string" && message.startsWith("no route "));
 
+/** A refusal in words: its code and message, printable, or "unexpected response" for a 404 with no server error in it. */
 export const paneRefusalWords = ({ status, code, message }) =>
   status === 404 && code === "http_404" ? "unexpected response (HTTP 404)" : `${printable(code)}: ${printable(message)}`;
 
