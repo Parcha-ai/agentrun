@@ -184,9 +184,8 @@ const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  Claude Opus 5.6 and Claude Sonnet 5.6 on Anthropic's provider, which pi-ai 1.8.0 does not list: the model gateway
  *  serves them, so without a price a capped run on one is refused at launch. Each is a copy of its 5.5 sibling (wire,
  *  adaptive thinking, thinking levels) at Anthropic's price and limits (CLAUDE_OPUS_5_6_PRICE), on Anthropic's provider
- *  and on OpenRouter's (`anthropic/claude-opus-5.6`, a copy of its 5.5 entry there). OpenRouter bills Anthropic's price
- *  for its Anthropic models; it had not listed either on launch day, so a run on OpenRouter's name answers no model until
- *  it does. Both are offered in the Model picker (model-form.ts FEATURED), as 5.5 is.
+ *  and on OpenRouter's (`anthropic/claude-opus-5.6`, a copy of its 5.5 entry there). OpenRouter lists
+ *  both at Anthropic's price (openrouter.ai/api/v1/models, read 2026-12-21). Both are offered in the Model picker (model-form.ts FEATURED), as 5.5 is.
  *
  *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
  *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
