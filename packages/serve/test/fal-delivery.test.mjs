@@ -105,7 +105,8 @@ async function job(t, ready, mode = "ok", child) {
         }
         if (later && mode === "cancel-poll") {
           await db.server.command("run-1", { kind: "cancel" });
-          await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+          // The runner may act on the cancel before the write above returns, and a past abort fires no event.
+          if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
           signal.throwIfAborted();
         }
         if (url.endsWith("/status")) return Response.json({ status: now >= ready * 1000 ? "COMPLETED" : "IN_PROGRESS" });
