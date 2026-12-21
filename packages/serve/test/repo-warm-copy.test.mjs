@@ -19,7 +19,7 @@ import { deflateSync } from "node:zlib";
 import { test } from "node:test";
 import { git, gitHttp, pullRepo } from "./fixtures/git-http.mjs";
 
-const { repoCheckout, warmCopyOf, checkoutEnv, CHECKOUT_DIR, COPY_SCRIPT, BORROW_WAIT_MS, COPY_WAIT_MS, WARM_PACKS } = await import("../dist/runner/pr-checkout.js");
+const { repoCheckout, warmCopyOf, checkoutEnv, CHECKOUT_DIR, COPY_SCRIPT, BORROW_SHARE, BORROW_WAIT_MS, COPY_WAIT_MS, WARM_PACKS } = await import("../dist/runner/pr-checkout.js");
 const { localWorkspace } = await import("../dist/workspace/local.js");
 const { archilWorkspace } = await import("../dist/workspace/index.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
@@ -76,8 +76,12 @@ const privateFolders = () => readdirSync("/tmp").filter((name) => name.startsWit
 /** Processes whose command line names `text`. */
 const procsNaming = (text) => execFileSync("ps", ["-eo", "args="], { encoding: "utf8" }).split("\n").filter((line) => line.includes(text) && !line.includes("ps -eo"));
 
-/** A proxy over `upstream` that holds each request `stall(req, body)` picks unanswered until `release()`. */
-async function stallingProxy(t, upstream, stall) {
+/** A fetch with no depth and no "have" lines: a copy's build, never a run's one-deep checkout. */
+const isFullFetch = (req, body) => req.method === "POST" && body.includes("command=fetch") && !body.includes("deepen");
+
+/** A proxy over `upstream` that holds each request `stall(req, body)` picks unanswered until `release()`, and answers
+ *  each other one after `delay(req, body)` ms. */
+async function stallingProxy(t, upstream, stall, delay = () => 0) {
   const { createServer, request } = await import("node:http");
   const stalled = [];
   const held = [];
@@ -87,8 +91,10 @@ async function stallingProxy(t, upstream, stall) {
     req.on("end", () => {
       const body = Buffer.concat(chunks);
       if (stall(req, body)) { stalled.push(req.url); held.push(res); return; }
-      const out = request(`${upstream}${req.url}`, { method: req.method, headers: req.headers }, (back) => { res.writeHead(back.statusCode, back.headers); back.pipe(res); });
-      out.end(body);
+      setTimeout(() => {
+        const out = request(`${upstream}${req.url}`, { method: req.method, headers: req.headers }, (back) => { res.writeHead(back.statusCode, back.headers); back.pipe(res); });
+        out.end(body);
+      }, delay(req, body));
     });
   });
   await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
@@ -307,48 +313,63 @@ test("runs that start at once on the same repository each get their checkout: on
   assert.deepEqual(readdirSync(warm).sort(), ["agentrun-tip", "objects"], "no lock or half-made copy left behind");
 });
 
-test("a repository whose history does not fit the checkout's time (a heavy history, a light tip): a tight budget still gets its checkout at once, the copy is left for a run with time to build it, and later runs borrow it", { timeout: 300_000 }, async (t) => {
+test("a repository whose history does not fit the checkout's time: a tight budget still gets its checkout at once, the copy is left for a run with time to build it, and later runs borrow it", { timeout: 300_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
-  const work = join(gh, "acme-widgets-work");
-  mkdirSync(work, { recursive: true });
-  git(work, "init", "-q", "-b", "main");
-  const env = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" };
-  // About 75 MiB of history: 300 commits of 256 KiB of random bytes, then a tip that holds main.txt alone.
-  execFileSync("sh", ["-c", 'i=0; while [ $i -lt 300 ]; do head -c 262144 /dev/urandom > blob.bin; git add blob.bin; git commit -q -m "c$i"; i=$((i+1)); done; git rm -q blob.bin; echo tip > main.txt; git add main.txt; git commit -q -m tip'], { cwd: work, env });
-  mkdirSync(join(gh, "acme"), { recursive: true });
-  git(gh, "clone", "-q", "--bare", work, join(gh, "acme/widgets.git"));
-  const head = git(join(gh, "acme/widgets.git"), "rev-parse", "main");
-  const web = `file://${gh}`;
+  const { base } = pullRepo(gh, "acme/widgets");
+  const upstream = await gitHttp(t, gh);
+  // A GitHub that answers the run's own one-deep fetch at once and the copy's full fetch never: a history that does not
+  // fit any copy step's time, with no race against the machine's speed.
+  const slow = await stallingProxy(t, upstream.url, isFullFetch);
   const warm = join(dir, "warm");
-  // Tight for a full fetch of this history, roomy for a one-deep checkout even on a loaded machine.
-  const tight = 8_000;
-  let at = Date.now();
-  const one = await checkout(dir, "r1", { web, warm, timeoutMs: tight });
+  // The copy step's time is half of what is left, so a run with half the time of an earlier one that ran out is skipped.
+  const at = Date.now();
+  const one = await checkout(dir, "r1", { web: slow.url, warm, timeoutMs: 20_000 });
   const oneMs = Date.now() - at;
   assert.ok(existsSync(join(one.repo, ".git")), `the checkout landed: ${one.made.note}`);
-  assert.equal(git(one.repo, "rev-parse", "HEAD"), head, one.made.note);
-  assert.equal(one.made.warm, "none");
-  assert.ok(["slow", "no-time"].includes(one.made.copy), `the copy's build ran out of its time: ${one.made.copy}`);
-  assert.ok(oneMs < tight, `the run's checkout stayed within its time: ${oneMs} ms`);
-  const two = await checkout(dir, "r2", { web, warm, timeoutMs: tight });
-  assert.ok(existsSync(join(two.repo, ".git")), `the checkout landed: ${two.made.note}`);
-  assert.equal(git(two.repo, "rev-parse", "HEAD"), head);
-  // Skipped where its time is no more than the one that ran out; a run whose own fetch was quicker has a little more
-  // time and tries again (slow). The skip itself is pinned by its own row (agentrun-slow), with no clock in it.
-  assert.ok(["skipped", "no-time", "slow"].includes(two.made.copy), `a run with no more time never builds it: ${two.made.copy}`);
-  // A run with time to spare builds it, after its own checkout.
-  const roomy = await checkout(dir, "r3", { web, warm, timeoutMs: 280_000 });
-  assert.ok(existsSync(join(roomy.repo, ".git")), roomy.made.note);
-  assert.equal(git(roomy.repo, "rev-parse", "HEAD"), head);
+  assert.equal(git(one.repo, "rev-parse", "HEAD"), base, one.made.note);
+  assert.deepEqual([one.made.warm, one.made.copy], ["none", "slow"], one.made.note);
+  assert.ok(existsSync(join(warm, "agentrun-slow")), "the build that ran out of its time is marked");
+  assert.ok(oneMs < 20_000, `the run's checkout and copy step stayed within its time: ${oneMs} ms`);
+  const two = await checkout(dir, "r2", { web: slow.url, warm, timeoutMs: 8_000 });
+  assert.equal(git(two.repo, "rev-parse", "HEAD"), base);
+  assert.deepEqual([two.made.warm, two.made.copy], ["none", "skipped"], "a run with no more time never builds it");
+  // A run with time to spare and a GitHub that answers builds it, after its own checkout.
+  const roomy = await checkout(dir, "r3", { web: upstream.url, warm, timeoutMs: 120_000 });
+  assert.equal(git(roomy.repo, "rev-parse", "HEAD"), base);
   assert.equal(roomy.made.copy, "built", roomy.made.note);
-  // And a tight run after it borrows.
-  at = Date.now();
-  const four = await checkout(dir, "r4", { web, warm, timeoutMs: tight });
-  assert.ok(existsSync(join(four.repo, ".git")), four.made.note);
-  assert.equal(git(four.repo, "rev-parse", "HEAD"), head);
+  assert.ok(!existsSync(join(warm, "agentrun-slow")), "a built copy drops the mark");
+  // And a tight run after it borrows, fetching nothing.
+  const four = await checkout(dir, "r4", { web: slow.url, warm, timeoutMs: 8_000 });
+  assert.equal(git(four.repo, "rev-parse", "HEAD"), base);
   assert.deepEqual([four.made.warm, four.made.fetched], ["borrowed", 0], four.made.note);
-  assert.ok(Date.now() - at < tight);
+});
+
+test("a copy whose fetch fails (git's own exit 128: refused, unreachable) is failed, never slow: no slow mark, and the next run with the same time builds it", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const upstream = await gitHttp(t, gh);
+  const { createServer, request } = await import("node:http");
+  // A GitHub that refuses the copy's full fetch (500) and answers everything else.
+  const refusing = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      if (isFullFetch(req, body)) { res.writeHead(500); res.end("no"); return; }
+      const out = request(`${upstream.url}${req.url}`, { method: req.method, headers: req.headers }, (back) => { res.writeHead(back.statusCode, back.headers); back.pipe(res); });
+      out.end(body);
+    });
+  });
+  await new Promise((resolve) => refusing.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => { refusing.closeAllConnections(); refusing.close(resolve); }));
+  const warm = join(dir, "warm");
+  const one = await checkout(dir, "r1", { web: `http://127.0.0.1:${refusing.address().port}`, warm, timeoutMs: 20_000 });
+  assert.deepEqual([one.made.warm, one.made.copy], ["none", "failed"], one.made.note);
+  assert.ok(!existsSync(join(warm, "agentrun-slow")), "no slow mark for a fetch that failed");
+  const two = await checkout(dir, "r2", { web: upstream.url, warm, timeoutMs: 20_000 });
+  assert.equal(two.made.copy, "built", two.made.note);
 });
 
 test("a build that ran out of time is skipped by a run with no more time, tried by one with more, and the mark goes with a built copy", { timeout: 120_000 }, async (t) => {
@@ -422,7 +443,7 @@ test("a FIFO at the copy's tip or its slow mark never holds a run: its checkout 
   }
 });
 
-test("a stop during the copy step ends every process of it: nothing keeps fetching or writing the copy after", { timeout: 120_000 }, async (t) => {
+test("a stop (a lost claim) during the copy step ends every process of it, nothing keeps fetching or writing the copy after, and the landed checkout stays", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   pullRepo(gh, "acme/widgets");
@@ -445,9 +466,15 @@ test("a stop during the copy step ends every process of it: nothing keeps fetchi
   t.after(() => clearInterval(watch));
   const revoked = [];
   const before = new Set(privateFolders());
-  const made = await repoCheckout({ workspace: localWorkspace(folder), repo: "acme/widgets", input: { content: "x" }, web, branch: "agentrun/r1", warm: () => ({ path: join(dir, "warm") }), mint: MINT, revoke: async (token) => { revoked.push(token); }, signal: stop.signal }).then((value) => ({ value }), (error) => ({ error }));
+  // The claim's hold on the checkout (the spec's holds): what its end runs when the claim is lost.
+  let part;
+  const made = await repoCheckout({ workspace: localWorkspace(folder), repo: "acme/widgets", input: { content: "x" }, web, branch: "agentrun/r1", warm: () => ({ path: join(dir, "warm") }), mint: MINT, revoke: async (token) => { revoked.push(token); }, signal: stop.signal, held: (one) => { part = one; } }).then((value) => ({ value }), (error) => ({ error }));
   assert.ok(stalled.length > 0, "the copy step reached its fetch");
   assert.ok(made.error, "the stop ends the call");
+  // The claim lost during the copy step: its end leaves the landed checkout, which the run's next claim keeps.
+  await part.end();
+  assert.ok(existsSync(join(folder, CHECKOUT_DIR, ".git", "agentrun-complete")), "the landed checkout stays after the lost claim's end");
+  assert.equal(readFileSync(join(folder, CHECKOUT_DIR, "main.txt"), "utf8"), "base 1\n");
   assert.deepEqual(revoked, [TOKEN], "the token is revoked once, at the stop");
   await new Promise((resolve) => setTimeout(resolve, 1500));
   const left = execFileSync("ps", ["-eo", "comm=,args="], { encoding: "utf8" }).split("\n").filter((line) => /^(git|git-remote-http|sh|sleep)\b/.test(line) && line.includes(web));
@@ -580,6 +607,64 @@ test("Mode 2: a run whose checkout starts while another run's copy step holds th
   const waits = disk.calls.slice(from).filter((call) => call.op === "exec" && call.mounts.warm !== undefined).map((call) => call.queues?.warm ?? "-");
   assert.deepEqual(waits, [BORROW_WAIT_MS, "-", COPY_WAIT_MS], "C's checkout, the holder, C's copy step");
   await holding;
+});
+
+test("the borrow costs the checkout only what it really takes: its command keeps the checkout's whole time, a short hold on the copy's folder is waited out and the copy borrowed, and the copy step gets the time really left", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const web = `file://${gh}`;
+  const disk = new FakeArchilDisk();
+  disk.queueMounts = true;
+  const key = "repos/acme/widgets.warm";
+  const ws = (run) => archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${run}/work`);
+  const first = await repoCheckout({ workspace: ws("r1"), repo: "acme/widgets", input: { content: "x" }, web, branch: "agentrun/r1", warm: () => ({ key }) });
+  assert.equal(first.copy, "built", first.note);
+  // Another exec holds the copy's folder for 1.5 s as run 2 starts.
+  const holding = ws("h").exec(["sleep", "1.5"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 20_000, mounts: { warm: key } });
+  while (!disk.calls.some((call) => call.op === "exec" && call.command.includes("sleep"))) await new Promise((resolve) => setTimeout(resolve, 20));
+  const seen = [];
+  const base = ws("r2");
+  const workspace = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "exec") return (argv, options) => { seen.push({ script: argv[2] === COPY_SCRIPT ? "copy" : "checkout", at: Date.now(), timeoutMs: options.timeoutMs, wait: options.mountsQueueMs }); return target.exec(argv, options); };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const budget = 30_000;
+  const start = Date.now();
+  const two = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web, branch: "agentrun/r2", warm: () => ({ key }), timeoutMs: budget });
+  await holding;
+  assert.deepEqual([two.warm, two.copy, two.fetched], ["borrowed", "refreshed", 0], two.note);
+  const checkouts = seen.filter((one) => one.script === "checkout");
+  assert.equal(checkouts.length, 1, "no second checkout");
+  assert.deepEqual([checkouts[0].timeoutMs, checkouts[0].wait], [budget, BORROW_WAIT_MS], "the checkout's command keeps its whole time; only the hold's real wait is spent");
+  const copy = seen.find((one) => one.script === "copy");
+  const left = Math.floor((start + budget - copy.at) / 1000);
+  assert.ok(copy.timeoutMs >= (Math.min(120, Math.floor((left - 2) / 2)) + 2) * 1000, `the copy step's time is half of what was really left: ${copy.timeoutMs} ms of ${left} s`);
+});
+
+test("a borrow that eats its whole share of the checkout's time (GitHub never answering the borrowing fetch) still lands the checkout by the one-deep fetch with no copy, in the rest of its time", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  const { base } = pullRepo(gh, "acme/widgets");
+  const upstream = await gitHttp(t, gh);
+  const warm = join(dir, "warm");
+  assert.equal((await checkout(dir, "r1", { web: upstream.url, warm })).made.copy, "built");
+  // The borrowing fetch (its "have" lines) is never answered; every other fetch of objects takes 2 s, so the checkout
+  // needs a real part of its time after the borrow's share.
+  const proxy = await stallingProxy(t, upstream.url, (req, body) => req.method === "POST" && body.includes("have "), (req, body) => (req.method === "POST" && body.includes("command=fetch") ? 2_000 : 0));
+  const budget = 16_000;
+  const at = Date.now();
+  const two = await checkout(dir, "r2", { web: proxy.url, warm, timeoutMs: budget });
+  const took = Date.now() - at;
+  assert.ok(proxy.stalled.length > 0, "the borrowing fetch was sent");
+  assert.ok(existsSync(join(two.repo, ".git")), `the checkout landed: ${two.made.note}`);
+  assert.equal(git(two.repo, "rev-parse", "HEAD"), base, two.made.note);
+  assert.equal(two.made.warm, "none", two.made.note);
+  assert.ok(took < budget, `within the checkout's time: ${took} ms`);
+  assert.ok(BORROW_SHARE <= 0.25, "the borrow's share leaves the plain fetch most of the checkout's time");
 });
 
 test("the copy step enters the copy's real folder once (cd -P) and checks where it landed; a link at objects or objects/pack refuses a refresh: nothing is written through a link", { timeout: 120_000 }, async (t) => {

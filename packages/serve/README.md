@@ -5305,8 +5305,11 @@ folders on Archil, once the run's checkout is in its folder, the server builds o
 objects on the run's disk (`repos/<owner>/<name>.warm`, in no run's folder), bounded by half the checkout's time left, so a
 later run on the same repository fetches only what is new; with runs' folders on this machine there is no copy. The copy is never trusted: a run borrows its packs alone and checks out the commit GitHub just sent, taken into a
 repository of its own. An Archil exec holds the folders it mounts, so another run's checkout or copy step can hold the
-copy: a run's checkout waits a few seconds for it at most (5 s, inside the checkout's time) and then checks out with no
-copy, and a copy step waits 2 s and leaves the copy as it is. The token is revoked once the checkout ends, whichever way
+copy: a run's checkout waits for it 5 s at most and then checks out with no copy, its command keeping the checkout's
+whole time either way, and a copy step waits 2 s and leaves the copy as it is. The borrowing fetch from GitHub gets a
+quarter of the checkout's time at most; past it, or if the copy fails its check, the checkout fetches one deep with no
+copy in the rest. A copy step that runs out of its time marks the copy, so runs with no more time skip it for a week;
+one whose fetch fails does not. The token is revoked once the checkout ends, whichever way
 it ends (a stop included).
 
 ### Suggested agents

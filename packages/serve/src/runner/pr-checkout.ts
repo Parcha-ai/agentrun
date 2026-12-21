@@ -515,11 +515,13 @@ export const WARM_MAX_S = 120;
 const WARM_TMP = "/tmp/agentrun-warm-";
 /** How long the copy step's exec waits for another run's hold on the copy's folder on Archil before it is busy. */
 export const COPY_WAIT_MS = 2_000;
-/** How long the checkout's exec waits for another run's hold on the copy's folder on Archil (an eighth of the checkout's
- *  time, at most BORROW_WAIT_MS) before the checkout runs again with no copy: inside the checkout's time, so the run's
- *  checkout lands in it either way. */
+/** How long the checkout's exec waits for another run's hold on the copy's folder on Archil before the checkout runs
+ *  again with no copy. Only the time it really waits is spent: the checkout's command keeps its whole time either way. */
 export const BORROW_WAIT_MS = 5_000;
-const borrowWait = (budget: number): number => Math.min(BORROW_WAIT_MS, Math.floor(budget / 8));
+/** The share of the checkout's time the borrowing fetch from GitHub may take (REPO_SCRIPT's watchdog) before the
+ *  checkout drops the copy and fetches one deep with none, in the rest. */
+export const BORROW_SHARE = 0.25;
+const borrowCap = (budget: number): number => Math.max(1, Math.floor((budget * BORROW_SHARE) / 1000));
 /** Where an Archil exec mounts a warm copy (ExecOptions.mounts). */
 const WARM_MOUNT = "warm";
 
@@ -588,12 +590,12 @@ fi
 ) </dev/null >/dev/null 2>&1 &
 pid=$!
 auth=
-( sleep "$bound"; kill -TERM "$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+( sleep "$bound"; : > "$T/fired"; kill -TERM "$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
 dog=$!
 rc=0; wait "$pid" || rc=$?
 kill "$dog" 2>/dev/null
 if [ "$rc" -ne 0 ]; then
-  if [ "$rc" -ge 128 ]; then [ "$how" = build ] && printf '%s %s\\n' "$bound" "$(date +%s)" > ${WARM_SLOW}; say slow; fi
+  if [ -e "$T/fired" ]; then [ "$how" = build ] && printf '%s %s\\n' "$bound" "$(date +%s)" > ${WARM_SLOW}; say slow; fi
   say failed
 fi
 tip=$(g --git-dir="$W/.git" rev-parse --verify -q 'FETCH_HEAD^{commit}') || say failed
@@ -613,7 +615,7 @@ say refreshed
 
 /** The exec's script for a repository's checkout: $1 the remote's URL (no credential), $2 the folder, $3 the URL prefix
  *  the header is for, $4 this claim's checkout id, $5 the warm copy's folder (or empty: none), $6 the run's own branch
- *  (or empty: detached). Its stdin's first line is an Authorization header, or empty. Its exit codes name the step that
+ *  (or empty: detached), $7 the seconds the borrowing fetch may take. Its stdin's first line is an Authorization header, or empty. Its exit codes name the step that
  *  failed (10 the folder, 11 the fetch, 12 the checkout); on success it prints the commit, how many files there are, the
  *  default branch's name (- when the remote did not say), whether the checkout borrowed the warm copy (borrowed or
  *  none) and how many objects came from GitHub.
@@ -623,7 +625,10 @@ say refreshed
  *      alone ($B; objects/info, loose objects, a commit-graph or a multi-pack index there are never read, and a copy
  *      holding objects/info or a loose object's folder is not borrowed), with core.alternateRefsCommand=true (no ref of
  *      it read, nothing run there), and its tip a ref of $P's: the one-deep fetch from GitHub then brings only what is
- *      new. The copy and every folder above it up to repos/ must be real folders, never links.
+ *      new. That fetch has $7 seconds at most (a share of the checkout's time, BORROW_SHARE); past it, as on any failure
+ *      of it, nothing is borrowed and the one-deep fetch runs with none in what is left, so a copy never costs the run
+ *      the time a checkout with no copy needs. The copy and every folder above it up to repos/ must be real folders,
+ *      never links.
  *   2. What is checked out is the commit GitHub just sent (FETCH_HEAD), never one the copy names, and the run's
  *      repository is a second private one ($Q) that fetches that commit, one deep, from $P through git's own transport
  *      (file://): index-pack hashes every object it takes, and $Q parses the commit and its tree from those bytes, so an
@@ -634,7 +639,7 @@ say refreshed
  *  its folder. The token is in $P's fetches alone here, in a private folder of the exec's, never in the copy or the run's
  *  .git; no git ever runs in the copy. */
 const REPO_SCRIPT = `set -u
-url=$1 dir=$2 scope=$3 claim=$4 warm=\${5:-} mine=\${6:-}
+url=$1 dir=$2 scope=$3 claim=$4 warm=\${5:-} mine=\${6:-} cap=\${7:-1}
 IFS= read -r auth || true
 ${GIT_PRELUDE}
 ${READ_NOWAIT}
@@ -658,6 +663,20 @@ borrowable() {
   [ "$n" -gt 0 ] && [ "$n" -le ${WARM_PACKS} ]
 }
 unborrow() { rm -f .git/objects/info/alternates; g update-ref -d refs/warm/have >/dev/null 2>&1; }
+# The borrowing fetch, stopped by a watchdog at its share of the checkout's time ($cap seconds): git itself is the
+# background job (exec), the header in its environment alone, so stopping it stops git, and the plain fetch has the rest.
+upb() {
+  (
+    if [ -n "\${auth:-}" ]; then export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$scope.extraheader" GIT_CONFIG_VALUE_0="$auth"; fi
+    exec git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never -c "protocol.\${url%%:*}.allow=always" -c http.sslVerify=true -c http.proxy= -c core.alternateRefsCommand=true -c core.commitGraph=false -c core.multiPackIndex=false -c maintenance.auto=false -c gc.auto=0 -c fetch.unpackLimit=1 -c transfer.unpackLimit=1 fetch -q --no-tags --no-recurse-submodules --depth=1 origin HEAD
+  ) </dev/null >/dev/null 2>&1 &
+  bp=$!
+  ( trap 'kill "$s" 2>/dev/null; exit 0' TERM; sleep "$cap" & s=$!; wait "$s"; kill -TERM "$bp" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  bd=$!
+  brc=0; wait "$bp" || brc=$?
+  kill -TERM "$bd" 2>/dev/null; wait "$bd" 2>/dev/null
+  return "$brc"
+}
 afresh() { unborrow; g update-ref -d refs/repo/head >/dev/null 2>&1; rm -f .git/shallow .git/FETCH_HEAD; for f in .git/objects/pack/*; do rm -f "$f"; done; }
 Q=$P/.agentrun-run
 verified() {
@@ -669,7 +688,7 @@ mode=none
 if borrowable && printf '%s\\n' "$B" > .git/objects/info/alternates && g -c core.alternateRefsCommand=true update-ref refs/warm/have "$have" >/dev/null 2>&1; then mode=borrowed; else unborrow; fi
 R=$P
 if [ "$mode" = borrowed ]; then
-  if up && verified; then R=$Q; else afresh; mode=none; fi
+  if upb && verified; then R=$Q; else afresh; mode=none; fi
 fi
 if [ "$mode" = none ]; then
   up || exit 11
@@ -801,24 +820,25 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
   const warm = options.warm?.(repo);
   let sha = "", count = "", branch = "", used = "", fetched = "", copy: string | undefined;
   try {
-    // The checkout's exec; on Archil, with the copy mounted: an exec holds what it mounts, so another run's checkout or
-    // copy step on the same copy can hold it. That wait is bounded (borrowWait, inside the checkout's time), and a copy
-    // not had in it costs the run nothing: its checkout runs again with no copy, one deep, in what is left.
-    const run = (lend: WarmCopy | undefined, timeoutMs: number) => where.run(
-      ["sh", "-c", REPO_SCRIPT, "sh", `${web}/${repo}.git`, CHECKOUT_DIR, `${web}/`, claim, lend === undefined ? "" : "path" in lend ? lend.path : `/mnt/archil/${WARM_MOUNT}`, options.branch ?? ""],
-      { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(lend !== undefined && "key" in lend ? { mounts: { [WARM_MOUNT]: lend.key }, mountsQueueMs: borrowWait(budget) } : {}), ...(options.signal ? { signal: options.signal } : {}) },
+    // The checkout's exec, its command given the checkout's whole time, the copy or none: on Archil with the copy
+    // mounted, and an exec holds what it mounts, so another run's checkout or copy step can hold it. The exec waits for
+    // it BORROW_WAIT_MS at most, and only what it really waits is spent; a copy not had in it costs the run nothing more:
+    // its checkout runs again with no copy, its command again given the checkout's whole time.
+    const run = (lend: WarmCopy | undefined) => where.run(
+      ["sh", "-c", REPO_SCRIPT, "sh", `${web}/${repo}.git`, CHECKOUT_DIR, `${web}/`, claim, lend === undefined ? "" : "path" in lend ? lend.path : `/mnt/archil/${WARM_MOUNT}`, options.branch ?? "", String(borrowCap(budget))],
+      { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), secretStdin: true, timeoutMs: budget, ...(lend !== undefined && "key" in lend ? { mounts: { [WARM_MOUNT]: lend.key }, mountsQueueMs: BORROW_WAIT_MS } : {}), ...(options.signal ? { signal: options.signal } : {}) },
     );
-    const held = warm !== undefined && "key" in warm;
+    const mounted = warm !== undefined && "key" in warm;
     let lent = warm;
     let result;
     try {
-      result = await run(warm, held ? budget - borrowWait(budget) : budget);
+      result = await run(warm);
     } catch (error) {
       if (options.signal?.aborted) throw error;
-      if (!held) return failed(`the fetch could not run: ${tail(String((error as Error)?.message ?? error), secrets)}`);
+      if (!mounted) return failed(`the fetch could not run: ${tail(String((error as Error)?.message ?? error), secrets)}`);
       lent = undefined;
       try {
-        result = await run(undefined, Math.max(1000, deadline - Date.now()));
+        result = await run(undefined);
       } catch (again) {
         if (options.signal?.aborted) throw again;
         return failed(`the fetch could not run: ${tail(String((again as Error)?.message ?? again), secrets)}`);
@@ -833,8 +853,11 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
     const placed = await placedOr(where, options.signal, deadline, secrets);
     if (placed !== undefined) return failed(placed);
     [sha = "", count = "", branch = "", used = "", fetched = ""] = Buffer.from(result.stdout).toString("utf8").trim().split(/\s+/);
-    // The run's checkout is in its folder: only now, with what is left of the checkout's time, the copy (copyStep). A
-    // copy the checkout could not have is held by another run's checkout or copy step: busy.
+    // The run's checkout is in its folder, and is the run's: from here a lost claim leaves it (the next claim keeps it),
+    // so its removal is no longer the claim's, before the copy step, which a lost claim cuts short.
+    options.held?.({ end: async () => {} });
+    // Only now, with what is left of the checkout's time, the copy (copyStep). A copy the checkout could not have is held
+    // by another run's checkout or copy step: busy.
     copy = warm === undefined ? undefined : lent === undefined ? "busy" : await copyStep(workspace, warm, { url: `${web}/${repo}.git`, scope: `${web}/`, header, claim, how: used === "borrowed" ? "refresh" : "build", deadline, ...(options.signal ? { signal: options.signal } : {}) });
   } finally {
     await revoke();
