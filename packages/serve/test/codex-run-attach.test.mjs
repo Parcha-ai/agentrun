@@ -768,6 +768,7 @@ test("in a run's own process, a front opened again on the handed listening socke
 
 const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
 
+/** The run's model: it answers `said`, or what `said()` gives at each request. */
 async function gateway(t, said = "Codex answered.") {
   const seen = [];
   const server = createServer(async (req, res) => {
@@ -775,7 +776,7 @@ async function gateway(t, said = "Codex answered.") {
     let body = "";
     for await (const chunk of req) body += chunk;
     seen.push({ path: req.url, body: JSON.parse(body || "{}") });
-    const events = [{ type: "response.output_text.delta", delta: said }, { type: "response.completed", response: { usage: { input_tokens: 1000, output_tokens: 100 } } }];
+    const events = [{ type: "response.output_text.delta", delta: typeof said === "function" ? said() : said }, { type: "response.completed", response: { usage: { input_tokens: 1000, output_tokens: 100 } } }];
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`);
   });
@@ -784,7 +785,8 @@ async function gateway(t, said = "Codex answered.") {
   return { seen, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
-async function codexServe(t, more = {}, bounds = {}, said = undefined) {
+/** A server whose runner runs `coder` on the stand-in for Codex's app-server, with `standInEnv` in its environment. */
+async function codexServe(t, more = {}, bounds = {}, said = undefined, standInEnv = {}) {
   const gw = await gateway(t, said);
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
@@ -792,7 +794,7 @@ async function codexServe(t, more = {}, bounds = {}, said = undefined) {
   withEnv(t, {
     AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
     AGENTRUN_CODEX_STANDIN: "1",
-    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote" }, attachGraceMs: 2_000, ...bounds }),
+    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", ...standInEnv }, attachGraceMs: 2_000, ...bounds }),
     AGENT_MODEL_BASE_URL: gw.origin,
     AGENT_MODEL: "gpt-test",
     AGENT_MODEL_API_KEY: GATEWAY_KEY,
@@ -869,6 +871,47 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     const timeline = JSON.stringify(rows);
     for (const one of ["from the tui", "again from the tui", "from the api"]) assert.ok(timeline.includes(one), `${one} on the timeline`);
     assert.equal(rows.findLast((row) => row.kind === "usage")?.usage?.requests, 3);
+  });
+}
+
+// The front's token is a secret of the run's: held in the run's redactor and the runner's own as the front opens
+// (cli-run-spec.ts hold), and in a run's own process in its runner's cut of what that process writes as well
+// (run-child-host.ts codexAttachPut). A run that prints it (a model that learned it, a line of the CLI's own) sends it to
+// no client: every frame is cut by both of the run's redactors. In a run's own process, a line of the CLI's own reaches
+// its runner's log through its runner's cut alone.
+for (const [where, child] of [["in the runner", false], ["in a run's own process", true]]) {
+  test(`${where}: a front's token the run prints reaches its TUI cut${child ? ", and its runner's log cut" : ""}`, { timeout: 240_000 }, async (t) => {
+    const logged = [];
+    const script = join(await scratch(t), "script");
+    let front;
+    const { api, url, token, store } = await codexServe(t, child ? { childRuns: { log: (line) => logged.push(line) } } : {}, {}, () => `streamed: the front's token is ${front}`, { FAKE_CODEX_SCRIPT: script });
+    const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+    front = (await readAgentAttach(store, Buffer.from(process.env.AGENTRUN_SEAL_KEY, "base64"), id, "codex"))?.token;
+    assert.match(front ?? "", /^[\w-]{43}$/, "the front's token, read from its hand-over");
+    // The turn the TUI starts prints it three ways: the model's streamed words, the run's words as the CLI ends its item
+    // (the stand-in's echo of its script, in place of the TUI's), and a line of the CLI's own on its stdout, which the
+    // harness logs.
+    writeFileSync(script, JSON.stringify([`noise the front's token is ${front}`]));
+    const tui = await attachWhenUp(t, url, token, id);
+    assert.ok((await tui.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
+    assert.ok((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
+    const turn = await tui.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "say it" }] });
+    assert.equal(typeof turn.result?.turn?.id, "string", JSON.stringify(turn));
+    await until(() => completed(tui) >= 1, "the TUI hears its turn end", 60_000);
+    await tui.close();
+    await follow(api, id, ["completed"], { deadlineMs: 90_000 });
+    assert.ok(!JSON.stringify(tui.got).includes(front), "the TUI was sent the token");
+    const streamed = tui.got.filter((m) => m.method === "item/agentMessage/delta").map((m) => m.params.delta).join("");
+    assert.equal(streamed, "streamed: the front's token is [redacted]", "the model's streamed words, the token cut");
+    const ended = tui.got.find((m) => m.method === "item/completed" && m.params.item.type === "agentMessage")?.params.item.text;
+    assert.equal(ended, "echo: noise the front's token is [redacted]", "the run's words as the CLI ended its item, the token cut");
+    if (!child) return;
+    const log = logged.join("\n");
+    assert.ok(!log.includes(front), "the runner's log carries the token");
+    assert.ok(logged.some((line) => line.startsWith(`run ${id} wrote: `) && line.includes("stdout noise") && line.includes("the front's token is [redacted]")), `the CLI's line on its runner's log, the token cut: ${log.slice(-2_000)}`);
   });
 }
 
