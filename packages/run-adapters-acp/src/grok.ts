@@ -1,0 +1,196 @@
+// Grok Build as an AgentRun harness: its recipe (recipes/grok.json), loaded and typed, and the adapter a host builds from
+// it on a pinned install (grok-install.ts). Written for AgentRun.
+//
+// What the recipe holds was measured on Grok Build 2.0.25 over ACP, behind a recording Messages origin:
+//  - `grok agent stdio` in a private HOME (its config and sessions in `~/.grok`), on a model table of its own written at
+//    each start (`.grok/config.toml`): the run's model on Anthropic's Messages API, its base and key read from the
+//    proxy's variables (GROK_PROXY_ENV), never the recipe's; its own update check and remote control off, and every other
+//    request it would send through HTTP(S)_PROXY to a dead loopback port, loopback exempt;
+//  - the agent file `.grok/agents/agentrun.md`, chosen by GROK_AGENT, keeps its model's tools to GetMcpTools and
+//    CallMcpTool (Grok's `search_tool` and `use_tool`), and Grok's registry with them: a call of any other tool is "not
+//    found" and nothing runs. The proxy takes its built-ins out of a request besides (grok-proxy.ts), and checks every
+//    call an answer holds. GROK_WORKFLOWS=0 keeps its workflows and their Deno off;
+//  - its runtime, installed read-only (GROK_AGENT_HOST_RUNTIME_DIR), so no start unpacks one; the pinned binary and the
+//    runtime are checked before each start;
+//  - the programs it starts itself (grokHelpers): a TLS probe at its start, and its agent host (the process that sends
+//    every model request) under a supervisor shell that calls setsid, with a watchdog beside it; git, to read the work
+//    folder. Anything else below it ends the run (ownTools "refused");
+//  - its sessions in `.grok/agent-host`, mirrored so another runner's Grok loads them; MCP over http, its calls tied to
+//    its permission asks by their title.
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { delimiter, join, resolve } from "node:path";
+import type { AgentAdapter } from "@parcha/agentrun-kernel";
+import { acpAdapter, type AcpAdapterOptions } from "./adapter.js";
+import { GROK_PIN, type GrokRelease } from "./grok-facts.js";
+import { checkGrokRuntime } from "./grok-install.js";
+import { recipeFile } from "./goose.js";
+import type { AcpHelper } from "./host/own-helpers.js";
+import { ownProcesses } from "./host/own-processes.js";
+import { GROK_PROXY_ENV, grokProxy, type GrokProxyOptions } from "./host/grok-proxy.js";
+import { acpPlatform, unpinned, verifyPinnedBinary, verifyPinnedBinaryAsync } from "./pinned-binary.js";
+import { recipeProblems, type AcpRecipe } from "./recipe.js";
+
+/** The variables grok.ts and the proxy set: the recipe file never names them. */
+const SET_ELSEWHERE: ReadonlySet<string> = new Set([GROK_PROXY_ENV.url, GROK_PROXY_ENV.key, "GROK_AGENT_HOST_RUNTIME_DIR", "GROK_HOME"]);
+/** The model table's name in Grok's config: its agent host is started with it (`--model-id`). */
+const MODEL_KEY = "agentrun";
+/** A model name as a gateway gives one, safe inside a TOML string. */
+const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/;
+/** The `-c` settings Grok's agent host runs git with, as recorded. */
+const SAFE_GIT = ["safe.bareRepository=explicit", "core.fsmonitor=", "core.hooksPath=/dev/null", "core.attributesFile=/dev/null", "submodule.recurse=false", "fetch.recurseSubmodules=false", "diff.submodule=short", "status.submoduleSummary=false", "log.showSignature=false", "log.diffMerges=separate", "gpg.openpgp.program=/dev/null", "gpg.x509.program=/dev/null", "gpg.ssh.program=/dev/null"].flatMap((c) => ["-c", c]);
+
+/** `name` as a shell's `command -p` finds it (the default PATH), or as `path` does: the first file there. */
+function which(name: string, path: string = "/usr/bin:/bin"): string {
+  for (const dir of path.split(delimiter)) {
+    const at = join(dir || ".", name);
+    try {
+      if (dir.startsWith("/") && statSync(at).isFile()) return at;
+    } catch {
+      /* not here */
+    }
+  }
+  return `/usr/bin/${name}`;
+}
+
+/** The programs Grok 2.0.25 starts itself, as the process watch takes them (own-helpers.ts): `rt` is its runtime folder
+ *  (`<GROK_AGENT_HOST_RUNTIME_DIR>/<hash>`), `scripts` the supervisor's and watchdog's sha256s. Each was recorded with
+ *  its exact arguments: its paths are under the start's HOME or the runtime, its ids Grok's pid or a number. */
+export function grokHelpers(rt: string, scripts: { supervisor: string; watchdog: string } = GROK_PIN.scripts, path: string = process.env.PATH ?? ""): AcpHelper[] {
+  const node = `${rt}/node/bin/node`;
+  const host = "{home}/.grok/agent-host";
+  // The recipe's proxy variables (a dead port) add Node's own proxy flags to every Node Grok starts.
+  const flags = ["--use-system-ca", "--max-semi-space-size=8", "--heap-growing-percent=50", "--use-env-proxy", "--disable-warning=UNDICI-EHPA"];
+  const [sh, env, cat, sleep, rm, git] = ["/bin/sh", which("env"), which("cat"), which("sleep"), which("rm"), which("git", path)];
+  const helpers: AcpHelper[] = [
+    { name: "tls-probe", parent: "agent", program: node, argv: [node, ...flags, "-e", "require('tls').createSecureContext()"] },
+    // With a proxy in its environment, Grok first asks its Node whether it takes --use-env-proxy.
+    { name: "proxy-probe", parent: "agent", program: node, argv: [node, "--use-env-proxy", "--disable-warning=UNDICI-EHPA", "-e", "require('http'); require('https')"] },
+    { name: "git-head", parent: "agent", program: git, argv: ["git", "--no-optional-locks", "rev-parse", "--revs-only", "HEAD", "--symbolic-full-name", "HEAD"] },
+  ];
+  // The agent host listens on a socket in HOME, or in /tmp/grok-<uid> where that path would be too long for a socket:
+  // the supervisor's family, once for each.
+  for (const [at, socket, settings] of [
+    ["", `${host}/daemon-{agent}.sock`, `${host}/daemon-{agent}-{hex:16}-{agent}.remote-settings.json`],
+    ["-tmp", "/tmp/grok-{int}/daemon-{hex:16}-{agent}.sock", `${host}/daemon-{hex:16}-{agent}-{hex:16}-{agent}.remote-settings.json`],
+  ] as const) {
+    const [supervisor, agentHost, watchdog] = [`supervisor${at}`, `agent-host${at}`, `watchdog${at}`];
+    helpers.push(
+      { name: supervisor, parent: "agent", program: sh, argv: [sh, "-c", { sha256: scripts.supervisor }, "grok-agent-host-supervisor", socket, settings, "99", "1", { rest: agentHost }] },
+      { name: agentHost, parent: supervisor, program: node, argv: [node, ...flags, "--disable-sigusr1", `${rt}/host-dist/bin/xai-grok-agent-host.cjs`, "--listen", `unix://${socket}`, "--blobs-dir", host, "--stop-on-stdin-close", "--local-loop", "--model-id", MODEL_KEY, "--admission", "local", "--output-cut-off", "fail", "--grok-host-server", "/proc/{agent}/exe", "--grok-host-server-addon", `${rt}/grok-host-server.node`, "--grok-client-hooks"] },
+      // The watchdog is `env -i ... /bin/sh -c <script>`: env, then the shell it execs in the same process.
+      { name: `watchdog-env${at}`, parent: supervisor, program: env, argv: ["env", "-i", `socket=${socket}`, `remove_after_exit=${settings}`, "stop_bound=99", "child={int}", "group={int}", "/bin/sh", "-c", { sha256: scripts.watchdog }] },
+      { name: watchdog, parent: supervisor, program: sh, argv: [sh, "-c", { sha256: scripts.watchdog }] },
+      { name: `watchdog-wait${at}`, parent: watchdog, program: cat, argv: ["cat"] },
+      { name: `watchdog-bound${at}`, parent: watchdog, program: sleep, argv: ["sleep", "99"] },
+      { name: `watchdog-clean${at}`, parent: watchdog, program: rm, argv: ["rm", "-f", "--", socket, settings] },
+      { name: `supervisor-clean${at}`, parent: supervisor, program: rm, argv: ["rm", "-f", "--", socket, settings] },
+      { name: `supervisor-sweep${at}`, parent: supervisor, program: sleep, argv: ["sleep", "0.02"] },
+      { name: `git-top${at}`, parent: agentHost, program: git, argv: ["git", ...SAFE_GIT, "rev-parse", "--show-toplevel"] },
+    );
+  }
+  return helpers;
+}
+
+/** Grok's `.grok/config.toml` for a run on `model`: one model table on the proxy's Messages API, its update off. */
+export function grokConfig(model: string, contextWindow: number): string {
+  return [
+    "[cli]", "auto_update = false", "",
+    "[models]", `default = "${MODEL_KEY}"`, "",
+    `[model.${MODEL_KEY}]`, `model = "${model}"`, 'name = "AgentRun"',
+    `base_url = "\${${GROK_PROXY_ENV.url}}"`, `env_key = "${GROK_PROXY_ENV.key}"`, 'api_backend = "messages"', `context_window = ${contextWindow}`, "",
+  ].join("\n");
+}
+
+export interface GrokRecipeOptions {
+  /** The grok binary, absolute: one that met its pin. */
+  command: string;
+  /** The installed runtime's folder (`<install>/runtime`), as GROK_AGENT_HOST_RUNTIME_DIR names it. */
+  runtime: string;
+  /** The run's model, as the gateway names it. */
+  model: string;
+  /** The model's context window in tokens. Default 200 000. */
+  contextWindow?: number;
+  /** The pinned release the runtime is: its runtime folder's name. Default this platform's in GROK_PIN. */
+  release?: GrokRelease;
+}
+
+/** Grok Build's recipe for one run: its file, with the binary, the runtime, the run's model table and its helpers. Refused
+ *  when it could not run. */
+export function grokRecipe(options: GrokRecipeOptions): AcpRecipe {
+  if (!MODEL_NAME.test(options.model)) throw new Error(`acp: ${JSON.stringify(String(options.model).slice(0, 80))} is not a model name Grok Build's config can hold`);
+  const release = options.release ?? GROK_PIN.releases[acpPlatform() ?? "linux-x86_64"];
+  if (!release?.runtime) throw unpinned("Grok Build", GROK_PIN.version);
+  const file = recipeFile("grok");
+  const named = Object.keys(file.env ?? {}).filter((name) => SET_ELSEWHERE.has(name));
+  if (named.length) throw new Error(`acp: the grok recipe file names ${named.join(", ")}, which grok.ts and the proxy set`);
+  if (file.ownTools !== "refused" || file.work !== "fresh") throw new Error('acp: the grok recipe file must refuse Grok\'s own tools (ownTools "refused") and start it in a fresh folder (work "fresh")');
+  const runtime = resolve(options.runtime);
+  const recipe: AcpRecipe = {
+    ...file,
+    command: options.command,
+    env: { ...file.env, GROK_AGENT_HOST_RUNTIME_DIR: runtime },
+    files: { ...file.files, ".grok/config.toml": grokConfig(options.model, options.contextWindow ?? 200_000) },
+    helpers: grokHelpers(join(runtime, release.runtime.hash)),
+  };
+  const problems = recipeProblems(recipe);
+  if (problems.length) throw new Error(`acp: the grok recipe cannot run: ${problems.join("; ")}`);
+  return recipe;
+}
+
+const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+
+/** Grok's agent host, the process that sends its model requests, once it shows below the agent at `pid`: the runtime's
+ *  Node on its program, started by the supervisor `script` runs, which Grok started. Undefined once Grok is gone, or
+ *  after `waitMs`. */
+export async function grokAgentHost(pid: number, rt: string, script: string, waitMs = 120_000): Promise<number | undefined> {
+  const node = realpathSync(`${rt}/node/bin/node`);
+  const program = `${rt}/host-dist/bin/xai-grok-agent-host.cjs`;
+  const until = Date.now() + waitMs;
+  while (Date.now() < until) {
+    let below;
+    try {
+      readFileSync(`/proc/${pid}/stat`);
+      below = ownProcesses(pid);
+    } catch {
+      return undefined;
+    }
+    const supervisors = new Set(below.filter((p) => p.parent === pid && p.argv[2] !== undefined && sha256(p.argv[2]) === script).map((p) => p.pid));
+    const host = below.find((p) => supervisors.has(p.parent) && !p.pending && p.exe === node && p.argv.includes(program));
+    if (host) return host.pid;
+    await new Promise((done) => setTimeout(done, 50));
+  }
+  return undefined;
+}
+
+export interface GrokAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart">, Omit<GrokProxyOptions, "log" | "caller"> {
+  /** The grok binary, absolute. Its sha256 is checked when the adapter is made and again before every start of a Grok
+   *  process, and it is never run for the check. */
+  binary: string;
+  /** The installed runtime's folder (`<install>/runtime`): checked against the pin before every start. */
+  runtime: string;
+  contextWindow?: number;
+  /** The Node the runtime was installed on. Default the one running this. */
+  node?: string;
+}
+
+/** Grok Build as a harness adapter (id `grok`): its pinned binary and runtime checked, its recipe for the run's model,
+ *  and a Messages model proxy of its own for each Grok process, on the session's booking, admitting its agent host. */
+export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
+  const { binary, runtime, contextWindow, node, model, provider, price, maxOutputTokens, fetch, ...rest } = options;
+  const release = GROK_PIN.releases[acpPlatform() ?? "linux-x86_64"];
+  if (!release?.runtime || !acpPlatform()) throw unpinned("Grok Build", GROK_PIN.version);
+  verifyPinnedBinary(binary, release.sha256);
+  const recipe = grokRecipe({ command: binary, runtime, model, release, ...(contextWindow ? { contextWindow } : {}) });
+  const rt = join(resolve(runtime), release.runtime.hash);
+  return acpAdapter({
+    ...rest,
+    recipe,
+    // Checked again before each process starts: a binary or a runtime file replaced since never runs unchecked.
+    beforeStart: async (command) => {
+      await verifyPinnedBinaryAsync(command, release.sha256);
+      await checkGrokRuntime(rt, release, node ?? process.execPath);
+    },
+    proxy: grokProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}), caller: (pid) => grokAgentHost(pid, rt, GROK_PIN.scripts.supervisor) }),
+  });
+}

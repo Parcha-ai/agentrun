@@ -200,13 +200,15 @@ export async function verifyPinnedBinaryAsync(path: string, sha256: string): Pro
  *  (`/`-separated): `<path>\0file\0<sha256>\n` for a file, `<path>\0link\0<target>\n` for a symbolic link, and
  *  `<path>\0dir\n` for a directory. Modes and times are not in it. Each file's sha256 is the kernel's, kept once per
  *  file identity in this process, so a tree checked before is read again only where a file changed. Off the event loop;
- *  rejects on anything else under `root` (a socket, a device). */
-export async function treeDigest(root: string): Promise<string> {
+ *  rejects on anything else under `root` (a socket, a device). The paths in `skip` are left out, each checked apart by
+ *  its caller. */
+export async function treeDigest(root: string, skip: ReadonlySet<string> = new Set()): Promise<string> {
   const lines: string[] = [];
   const walk = async (dir: string, prefix: string): Promise<void> => {
     for (const name of (await readdir(dir)).sort()) {
       const path = join(dir, name);
       const rel = prefix ? `${prefix}/${name}` : name;
+      if (skip.has(rel)) continue;
       const entry = await lstat(path);
       if (entry.isSymbolicLink()) lines.push(`${rel}\0link\0${await readlink(path)}\n`);
       else if (entry.isDirectory()) {
