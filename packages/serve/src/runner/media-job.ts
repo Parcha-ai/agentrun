@@ -2,7 +2,7 @@
 // Even if we die immediately after that write we can only ask the gateway for a receipt.
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
-import { falChargeKey, falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForEmptyPrompt, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falChargeKey, falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForEmptyPrompt, refusedForInput, submittedUnpriced, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type LedgerRefusal, type PaidBooking, roomOf } from "../paid-calls.js";
 import { permanentDeliveryFailure } from "../tool-admission.js";
@@ -14,7 +14,11 @@ import { MediaProblem } from "./media-failure.js";
  *  again); `saveFailures`: its collections whose outputs could not be saved and were made again, at most 3 in all
  *  (media-effects.ts), kept through every park. Two counts, so neither spends the other's. */
 type Intent = { turn_id?: string; decision_id?: string; step: string; index: number; digest: string; model: string; failures?: number; saveFailures?: number; unsaved?: readonly string[] };
-export type MediaReceipt = Intent & { request_id: string; usd: number | null; app?: string };
+/** `unpricedSubmit`: this step's own submit made the job unpriced and the gateway stated no charge for it
+ *  (submittedUnpriced), journaled with the receipt this claim wrote: its collection books a completed result with no price
+ *  evidence at $0 (FalJobDeps.receiptUnpriced), freeing its unpriced hold on the cap. Never read from a gateway's receipt
+ *  lookup: a recovered submit's receipt has no mark and stays unknown. */
+export type MediaReceipt = Intent & { request_id: string; usd: number | null; app?: string; unpricedSubmit?: true };
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
 type JobResult = { state: "parked"; wakeAt: number } | { state: "complete"; receipt: MediaReceipt; answer: Collected };
@@ -167,13 +171,15 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
         return undefined;
       }
     };
-    const receipt = job.tools ? await refresh() : receiptOf(intent, prior);
+    // The mark comes from this run's own journal (prior), never from the gateway's receipt lookup (reconcile).
+    const receipt = job.tools ? await refresh() : { ...receiptOf(intent, prior), ...(prior.unpricedSubmit === true ? { unpricedSubmit: true as const } : {}) };
     if (!receipt) return park(prior, prior.polls + 1);
     if (receipt.request_id !== prior.request_id) throw new Error("Media receipt changed.");
     if (prior.wakeAt > now()) return { state: "parked", wakeAt: prior.wakeAt };
     const answer = await bookedIn({ call: `media-${step}`, paid: job.paid }, () =>
       falJob({ model, request_id: receipt.request_id }, {
         ...gateway, signal, deadlineMs: 0, receiptStep: step, ...(receipt.app ? { receiptApp: receipt.app } : {}),
+        ...(receipt.unpricedSubmit ? { receiptUnpriced: true as const } : {}),
       }));
     signal.throwIfAborted();
     // The result read can itself publish metering. Reconcile that evidence
@@ -251,7 +257,9 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
         : refusedAsUnserved(answer) ? new MediaProblem({ kind: "model_unserved" })
         : new Error("Media submission refused. No job was made for that step."));
     }
-    receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
+    receipt = !answer.ok && "pending" in answer
+      ? { ...receiptOf(intent, { ...answer, step }), ...(submittedUnpriced(answer) ? { unpricedSubmit: true as const } : {}) }
+      : await reconcile(job, intent);
     // A cut submit can still give a charge in its headers. Otherwise only reconciliation may know the job id.
     if (receipt.usd === null && settlement) {
       receipt.usd = settlement[1];
