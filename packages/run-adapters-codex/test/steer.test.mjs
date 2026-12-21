@@ -3,7 +3,7 @@
 // goes back, so the step after the call has it. On the stand-in app-server (fake-app-server.mjs), with its model requests
 // through the session's real proxy; the code-mode row on the pinned binary (skipped without it, as code-mode-wiring's).
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { env } from 'node:process';
@@ -52,11 +52,12 @@ async function session(script, tools, standInEnv = {}) {
   const store = memorySessionStore();
   const booked = [];
   const events = [];
-  const models = { beforeRequest: async (request) => void booked.push(request), afterRequest: async () => {} };
+  const answered = [];
+  const models = { beforeRequest: async (request) => void booked.push(request), afterRequest: async (request) => void answered.push(request) };
   const open = async () => codex.open(spec, { store, writer: await store.open('k'), models, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
   const folded = async () => foldSession('k', await store.read('k'));
   const sent = () => (existsSync(methods) ? readFileSync(methods, 'utf8').split('\n') : []);
-  return { open, folded, sent, requests, booked, events, store };
+  return { open, folded, sent, requests, booked, answered, events, store, dir };
 }
 
 /** A tool that waits for the test to let it go (`release`), saying when it started (`started`). */
@@ -72,6 +73,9 @@ function waiting() {
   } };
   return { tool, begun, release };
 }
+
+/** Every line of the Codex rollouts under a session's folder (`dir`), parsed. */
+const rolloutLines = (dir) => readdirSync(dir, { recursive: true }).filter((name) => /rollout-.*\.jsonl$/.test(String(name))).flatMap((name) => readFileSync(join(dir, String(name)), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)));
 
 /** The session's turn records and the steer's placements. */
 const turnsOf = (state) => transcriptOf(state).filter((r) => r.data?.type === 'turn');
@@ -104,6 +108,31 @@ test('a steer mid-turn lands after the tool call in flight, in the same turn: jo
   // The same id again (a runner lost after the steer was written hands the row on again) writes nothing.
   await a.steer('check the totals', 'steer-1');
   assert.equal((await s.folded()).submissions.filter((x) => x.id === 'steer-1').length, 1);
+  await a.close();
+});
+
+test('a steer Codex refuses mid-turn (turn/steer answered with an error) is carried into a Codex turn of its own in the same session turn: two turn/starts, the steer once under its own id, said taken once, every model request admitted and booked through the session\'s hooks', { timeout: 60_000 }, async () => {
+  const { tool, begun, release } = waiting();
+  const s = await session(['call wait {}', 'answer after the carry'], [tool], { FAKE_CODEX_STEER: 'reject' });
+  const a = await s.open();
+  await a.send('go');
+  await begun;
+  await a.steer('check the totals', 'steer-1');
+  release();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  const state = await s.folded();
+  assert.deepEqual(state.submissions.map((x) => [x.kind, x.id === 'steer-1' ? x.id : undefined, x.text]), [['prompt', undefined, 'go'], ['steer', 'steer-1', 'check the totals']], 'the steer once, under its own id');
+  assert.ok(state.placed.has('steer-1'), 'placed');
+  assert.equal(turnsOf(state).length, 1, 'one session turn');
+  const methods = s.sent();
+  assert.equal(methods.filter((m) => m === 'turn/steer').length, 1, 'turn/steer sent once, and refused');
+  assert.equal(methods.filter((m) => m === 'turn/start').length, 2, `the refused steer carried into a Codex turn of its own: ${methods.join(',')}`);
+  // Codex's rollout holds the carried steer once, as the user's message of the second turn, under the steer's own id.
+  const said = rolloutLines(s.dir).map((line) => line.payload?.item).filter((item) => item?.type === 'UserMessage' && JSON.stringify(item.content).includes('check the totals'));
+  assert.deepEqual(said.map((item) => item.client_id), ['steer-1'], `the carried steer in Codex's rollout once, under its own id: ${JSON.stringify(said)}`);
+  assert.deepEqual(s.events.filter((e) => e.type === 'message_taken').map((e) => e.ids), [['steer-1']], 'said taken once');
+  assert.ok(s.requests.length > 0);
+  assert.deepEqual([s.booked.length, s.answered.length], [s.requests.length, s.requests.length], 'every request that reached the gateway was admitted and booked by the session\'s hooks');
   await a.close();
 });
 
