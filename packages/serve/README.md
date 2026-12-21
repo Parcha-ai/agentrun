@@ -7992,6 +7992,11 @@ and says how its figure was reached.
   Since `toolsusd/6`, nor is a paid call the run ended with no figure for (its charge unknown: cut by a stop or a lost
   claim, or settled with none): it is absorbed (`absorbed: "cut_unpriced"` on its usage line) and never billed, so an
   ended run's `tools_usd` is what its calls with a figure cost, where before it read null.
+- On `GET /runs/{id}/usage` and `GET /runs/{id}/usage/live`, a model request billed to a subscription
+  (a host-supplied login, this machine's Claude login or a ChatGPT plan) has `billing: "plan"`,
+  `billable: false` and `charged_by: null`. Its tokens count and its host cost is zero.
+  A key-paid request has no `billing` field, even at zero or on the same model. Tools and compute keep
+  their own charges.
 - `billable_usd` (on `GET /runs/{id}` alone, `billable/3`) excludes every usage line with `billable: false` from
   `usd` exactly once. For example, when a runner stops during a request and the next attempt sends it again,
   the unfinished request is excluded even without an `absorbed` tag. While the run is active the deduction uses the same snapshot as `usd`.

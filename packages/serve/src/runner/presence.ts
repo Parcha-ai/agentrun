@@ -391,10 +391,10 @@ export async function messageCheckKnown(runners: Pick<Runners, "live">, build: s
  *  runner reads the launch's `model_access`, checks it again at each claim (claimRefusal), and asks the launch hook's
  *  host for the login (the `model_login` kind, runner/host-model-login.ts). A runner before the field reads the launch
  *  without it and would run the run on a key; one with the field but before the ask refuses every such claim
- *  (harness_signin), so it is no runner to start such a run for either. By RUN_TOOL_DENIES_FLOOR's rule: two past the
- *  newest release tag when the change lands (v0.1.0-beta.1122 when the ask was added); once it has shipped, the floor
- *  moves down to the first release tag that carries the ask. */
-export const MODEL_LOGIN_FLOOR = "0.1.0-beta.1124";
+ *  (harness_signin). Even with the ask, a runner must expect the pinned SDK's OAuth refresh marker or it refuses
+ *  to start the CLI. By RUN_TOOL_DENIES_FLOOR's rule, two past the newest release tag (v0.1.0-beta.1124) until
+ *  the first release that can start the CLI on the token is known. */
+export const MODEL_LOGIN_FLOOR = "0.1.0-beta.1126";
 
 /** Whether a runner whose row says `version` knows `model_access` (MODEL_LOGIN_FLOOR), by knowsLearn's rule. */
 export function knowsModelLogin(version: string | null, server: string = RUNNER_VERSION): boolean {

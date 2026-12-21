@@ -7510,7 +7510,7 @@
                           },
                           "billable": {
                             "type": "boolean",
-                            "description": "False for model requests an attempt sent and never finished (cut in flight, or cut off by a crash) when a later attempt worked its turn again: that attempt sends them again, so their cost is the infrastructure's (the run's `infra_usd`), not the task's. Also false on an absorbed line (`absorbed`), whose cost is the infrastructure's too. True for every other part: an answered request, a paid call, browser and computer time, which the attempt that takes a turn over reuses, and every part of a run whose claims kept no attempt. `usd`, `total` and the run's `cost.usd` hold it either way: the run's cost record is whole. A bill for the run's task is the billable lines.",
+                            "description": "False for model requests an attempt sent and never finished (cut in flight, or cut off by a crash) when a later attempt worked its turn again: that attempt sends them again, so their cost is the infrastructure's (the run's `infra_usd`), not the task's. Also false on an absorbed line (`absorbed`), whose cost is the infrastructure's too. False on tokens paid by a plan. True for every other part: an answered request, a paid call, browser and computer time, which the attempt that takes a turn over reuses, and every part of a run whose claims kept no attempt. `usd`, `total` and the run's `cost.usd` hold it either way: the run's cost record is whole. A bill for the run's task is the billable lines.",
                             "x-agentrun-serve": "runusage/5"
                           },
                           "provider": {
@@ -7565,6 +7565,10 @@
                               "null"
                             ],
                             "description": "On `tokens`: the model the requests were sent on, as the run's booking names it (a workflow decision's model too, but for a decision Parallel charged, which is on the `parallel` `tools` line). One line per model and route: the same model reached two ways is two lines. Null on the other meters, and when the record names none."
+                          },
+                          "billing": {
+                            "const": "plan",
+                            "description": "Only on tokens billed to a subscription, including a host-supplied login. The host owes zero, `billable` is false and `charged_by` is null. Absent on key-paid requests, even at zero."
                           },
                           "tokens": {
                             "type": "object",
@@ -7828,6 +7832,10 @@
                             ],
                             "description": "On `tokens`: whose money the run's own model requests drew, the name a run's allowance for it is kept under (`openai`, `azure`, `anthropic`): the provider of the deployment the model gateway's response said served them (LiteLLM's api_base: `*.openai.azure.com` and `*.services.ai.azure.com` are `azure`, `api.openai.com` is `openai`, `api.anthropic.com` is `anthropic`), else the provider this server sent them to, else the model's primary provider, marked `charged_by_fallback`. The same model served by two deployments is a line each. Null for a workflow decision's and for a model no provider's money pays (a ChatGPT plan's, a Claude login's, a local or faux model). On `tools`: who charged for the calls, whose invoice they land on (`monid`, an MCP server's name, `parallel`). On `compute_time`: the computer provider, the same name as `provider`. Null on `browser_time`, and when the record names none."
                           },
+                          "billing": {
+                            "const": "plan",
+                            "description": "Only on tokens billed to a subscription, including a host-supplied login. The host owes zero, `billable` is false and `charged_by` is null. Absent on key-paid requests, even at zero."
+                          },
                           "charged_by_fallback": {
                             "const": true,
                             "description": "On `tokens`: `charged_by` is the model's primary provider, because the requests' responses named no deployment that served them. Absent when `charged_by` is the deployment's or this server's own route's.",
@@ -7871,7 +7879,7 @@
                           },
                           "billable": {
                             "type": "boolean",
-                            "description": "False for model requests an attempt sent and never finished (cut in flight, or cut off by a crash) when a later attempt worked its turn again: that attempt sends them again, so their cost is the infrastructure's (the run's `infra_usd`), not the task's. Also false on an absorbed line (`absorbed`), whose cost is the infrastructure's too. True for every other part: an answered request, a paid call, browser and computer time, which the attempt that takes a turn over reuses, and every part of a run whose claims kept no attempt. `usd`, `total` and the run's `cost.usd` hold it either way: the run's cost record is whole. A bill for the run's task is the billable lines.",
+                            "description": "False for model requests an attempt sent and never finished (cut in flight, or cut off by a crash) when a later attempt worked its turn again: that attempt sends them again, so their cost is the infrastructure's (the run's `infra_usd`), not the task's. Also false on an absorbed line (`absorbed`), whose cost is the infrastructure's too. False on tokens paid by a plan. True for every other part: an answered request, a paid call, browser and computer time, which the attempt that takes a turn over reuses, and every part of a run whose claims kept no attempt. `usd`, `total` and the run's `cost.usd` hold it either way: the run's cost record is whole. A bill for the run's task is the billable lines.",
                             "x-agentrun-serve": "runusage/5"
                           },
                           "absorbed": {
@@ -8139,7 +8147,7 @@
                           },
                           "billable": {
                             "type": "boolean",
-                            "description": "False for model requests an attempt sent and never finished (cut in flight, or cut off by a crash) when a later attempt worked its turn again: that attempt sends them again, so their cost is the infrastructure's (the run's `infra_usd`), not the task's. Also false on an absorbed line (`absorbed`), whose cost is the infrastructure's too. True for every other part: an answered request, a paid call, browser and computer time, which the attempt that takes a turn over reuses, and every part of a run whose claims kept no attempt. `usd`, `total` and the run's `cost.usd` hold it either way: the run's cost record is whole. A bill for the run's task is the billable lines.",
+                            "description": "False for model requests an attempt sent and never finished (cut in flight, or cut off by a crash) when a later attempt worked its turn again: that attempt sends them again, so their cost is the infrastructure's (the run's `infra_usd`), not the task's. Also false on an absorbed line (`absorbed`), whose cost is the infrastructure's too. False on tokens paid by a plan. True for every other part: an answered request, a paid call, browser and computer time, which the attempt that takes a turn over reuses, and every part of a run whose claims kept no attempt. `usd`, `total` and the run's `cost.usd` hold it either way: the run's cost record is whole. A bill for the run's task is the billable lines.",
                             "x-agentrun-serve": "runusage/5"
                           }
                         }
@@ -8297,7 +8305,7 @@
                           },
                           "billable": {
                             "type": "boolean",
-                            "description": "False for model requests an attempt sent and never finished (cut in flight, or cut off by a crash) when a later attempt worked its turn again: that attempt sends them again, so their cost is the infrastructure's (the run's `infra_usd`), not the task's. Also false on an absorbed line (`absorbed`), whose cost is the infrastructure's too. True for every other part: an answered request, a paid call, browser and computer time, which the attempt that takes a turn over reuses, and every part of a run whose claims kept no attempt. `usd`, `total` and the run's `cost.usd` hold it either way: the run's cost record is whole. A bill for the run's task is the billable lines.",
+                            "description": "False for model requests an attempt sent and never finished (cut in flight, or cut off by a crash) when a later attempt worked its turn again: that attempt sends them again, so their cost is the infrastructure's (the run's `infra_usd`), not the task's. Also false on an absorbed line (`absorbed`), whose cost is the infrastructure's too. False on tokens paid by a plan. True for every other part: an answered request, a paid call, browser and computer time, which the attempt that takes a turn over reuses, and every part of a run whose claims kept no attempt. `usd`, `total` and the run's `cost.usd` hold it either way: the run's cost record is whole. A bill for the run's task is the billable lines.",
                             "x-agentrun-serve": "runusage/5"
                           }
                         }
