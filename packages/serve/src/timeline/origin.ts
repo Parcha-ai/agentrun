@@ -90,6 +90,10 @@ export function originMatcher(): (entry: EntryLike) => MessageOrigin | undefined
  *  model (NOTE_SUFFIX), or a grade's words (FEEDBACK_SUFFIX: a feedback round asks no turn of the job's). A host that
  *  counts a run's messages (their arrival, where a stop stands, the turn an answer belongs to) counts these, never the
  *  kind alone. */
+/** A row of a person's own `!command` in the run's computer (timeline.ts USER_SHELL: `source` user_shell, its call and its
+ *  result): theirs, never a call of the run's model. Every reader of the model's calls, its trace, its graders' calls or
+ *  its last row passes over it. */
+export const isPersonShellRow = (row: { source?: unknown }): boolean => row.source === "user_shell";
 export const isMessageRow = (row: { id?: string; kind: string; origin?: string }): boolean =>
   (row.kind === "user_message" && !isFeedbackRow(row)) || ((row.origin === "server" || row.origin === "trigger") && !row.id?.endsWith(BESIDE_SUFFIX) && !row.id?.endsWith(NOTE_SUFFIX));
 /** The run's answer row of `rows`: the newest final answer no spawning call names (parent_tool_use_id) that `keep` keeps.

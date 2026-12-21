@@ -742,7 +742,7 @@ function createMeter() {
    *  exact charges as `so_far_usd` and the holds as `unpriced` beside it; with one
    *  of no known cost, the hold is a ceiling that bounds nothing, so it joins no `so_far_usd` and counts as `unpriced`.
    *  `beside`: requests booked beside the entries (a pi run's side requests, TimelineOptions.side), joined by that rule. */
-  function usage(read: UsageRead, beside?: SideSpend, holdsUnpriced = false): { usd: number | null; requests: number; charges: number; so_far_usd?: number; unpriced?: number; not_metered?: number; upper_bound?: true } | undefined {
+  function usage(read: UsageRead, beside?: SideSpend, holdsUnpriced = false): { usd: number | null; requests: number; charges: number; compute?: number; so_far_usd?: number; unpriced?: number; not_metered?: number; upper_bound?: true } | undefined {
     // A request marked as it left with no entry for it, other than one still in flight: counted, at a cost no one knows.
     // One in flight alone makes no row yet, so the row appears where it did before requests were marked.
     // A settled run has nothing in flight: its last request with no entry, or its open compaction, was cut by the
@@ -768,11 +768,13 @@ function createMeter() {
     const unpriced = unknown + pending.length + Math.max(0, marked - open - free - atMost - stopped - answered) + Math.max(0, compacting - (settled ? 0 : sidesOpen) - compactions) + cutCalls + (beside?.unpriced ?? 0);
     const round = (usd: number) => Math.round(usd * 1e6) / 1e6;
     const charges = paidCalls.size + cutCalls;
+    // The run's computer time: in the cost, no call, and still a cost the row says (never "no model request sent").
+    const compute = computeCharges ? { compute: computeCharges } : {};
     // A reader that says no "at most" (TimelineOptions.holdsUnpriced) reads a hold as a cost no one knows.
-    if (unpriced > 0 || (holdsUnpriced && holds > 0)) return { usd: null, requests: count, charges, so_far_usd: round(exact), unpriced: unpriced + holds, ...unmetered };
+    if (unpriced > 0 || (holdsUnpriced && holds > 0)) return { usd: null, requests: count, charges, ...compute, so_far_usd: round(exact), unpriced: unpriced + holds, ...unmetered };
     // A bound says its exact part and how many holds it counts beside it, so a reader that joins this row with more
     // charges (serve's costWordsOf over usageParts) never takes the hold for spend.
-    return { usd: round(exact + bounded), requests: count, charges, ...(holds > 0 ? { so_far_usd: round(exact), unpriced: holds, upper_bound: true as const } : {}), ...unmetered };
+    return { usd: round(exact + bounded), requests: count, charges, ...compute, ...(holds > 0 ? { so_far_usd: round(exact), unpriced: holds, upper_bound: true as const } : {}), ...unmetered };
   }
 
   // A workflow's decision requests (Jev, Parallel), from its receipts: requests of their own, beside its entries'.
@@ -1404,11 +1406,17 @@ function createProjector(options: TimelineOptions) {
         const exit = typeof data?.exit_code === "number" ? data.exit_code : data?.exit_code === null ? null : undefined;
         const ran = `You ran \`${cut(scrubUrls(firstLine(command)), 60)}\``;
         const callId = `user-shell:${base}`;
-        add(make("tool_use", conv, base, { summary: ran, tool_name: "bash", tool_use_id: callId, tool_input_preview: command, source: "user_shell" }));
+        // A read with its calls (`calls`) carries the command as the model's bash call's arguments and the output as its
+        // result, the same shapes (inputOf, resultText): a share's export reads the call's context from them
+        // (share-context.ts callContexts), so a credential file's or a dump command's output is cut as one dump, as the
+        // model's own call of it is.
+        const args = { command };
+        add(make("tool_use", conv, base, { summary: ran, tool_name: "bash", tool_use_id: callId, tool_input_preview: command, source: "user_shell", ...inputOf(args, args) }));
         add(make("tool_result", conv, `${base}:result`, {
           summary: exit === 0 ? ran : `${ran}: ${exit === null ? "ended by a signal" : exit === undefined ? "its end is not known" : `exit ${exit}`}`,
           tool_name: "bash", tool_use_id: callId, tool_status: exit === 0 ? "success" : "failed",
           tool_result_preview: output || null, tool_result_size_bytes: utf8Bytes(output), source: "user_shell",
+          ...(options.calls ? { tool_result_text: resultText("bash", output) } : {}),
         }));
       }
     } else if (entry.kind === SECRET_AUDIT) {
@@ -1532,13 +1540,13 @@ function createProjector(options: TimelineOptions) {
   function usage(nothingInFlight = false): TimelineEvent | undefined {
     const counted = meter.usage(usageRead(options.settled === true, nothingInFlight), options.side, options.holdsUnpriced === true);
     if (!counted || root === undefined) return undefined;
-    const { usd, requests, charges, so_far_usd, unpriced, not_metered, upper_bound } = counted;
+    const { usd, requests, charges, compute, so_far_usd, unpriced, not_metered, upper_bound } = counted;
     const paid = toolCallWords(charges, not_metered);
     // A cost that counts a cut request at its hold is the most the run can have cost: said so.
     const spent = usd !== null ? `${upper_bound ? "at most " : ""}${dollars(usd)}` : so_far_usd !== undefined && unpriced !== undefined ? `${dollars(so_far_usd)} known, ${unpriced} not priced,` : "unknown";
     return make("usage", root, `${root}:usage`, {
       // A run whose only request its cap refused sent none, and says so; otherwise what is known so far (costsofar/1).
-      summary: requests === 0 && !charges ? "no model request sent" : usageWords(options, spent, `${requests} model request${requests === 1 ? "" : "s"}${paid}`),
+      summary: requests === 0 && !charges && !compute ? "no model request sent" : usageWords(options, spent, `${requests} model request${requests === 1 ? "" : "s"}${paid}`),
       // The contract's TimelineUsage and its costsofar/1 fields, while the cost is unknown: no other of the meter's reaches it.
       usage: { usd, requests, ...(so_far_usd !== undefined && unpriced !== undefined ? { so_far_usd, unpriced } : {}), ...(not_metered ? { not_metered } : {}), ...(upper_bound ? { upper_bound } : {}) },
     });

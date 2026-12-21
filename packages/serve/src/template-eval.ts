@@ -37,7 +37,7 @@ import type { IcsFaux } from "./calendar/ics-faux.js";
 import type { MonidFake } from "./runner/monid-run.js";
 import { nameMapOf, settingsKeyOf, shellToolOf } from "./tool-gate.js";
 import { builtinHarness } from "./harness-table.js";
-import { CALLS_PAGE_ROWS, webShownOf } from "./timeline/index.js";
+import { CALLS_PAGE_ROWS, isPersonShellRow, webShownOf } from "./timeline/index.js";
 /** The rows a calls=whole timeline page holds at most, the page size this eval reads with: learn-bench reads its steps'
  *  timelines the same way. */
 export { CALLS_PAGE_ROWS };
@@ -1666,7 +1666,8 @@ export function callsOf(rows: readonly Json[], harness: string, toolkits: Readon
   const results = new Map(rows.filter((row) => row.kind === "tool_result" && row.tool_use_id).map((row) => [String(row.tool_use_id), row]));
   // The rows are a server's, read over its API: the names are the built-in harness's, the only facts known here.
   const names = nameMapOf(harness, builtinHarness(harness)?.facts);
-  return rows.filter((row) => row.kind === "tool_use" && typeof row.tool_name === "string").map((row) => {
+  // A person's own command (isPersonShellRow) is no call of the agent's: its graders never read it.
+  return rows.filter((row) => row.kind === "tool_use" && typeof row.tool_name === "string" && !isPersonShellRow(row)).map((row) => {
     const name = row.tool_name as string;
     const result = results.get(String(row.tool_use_id));
     const key = settingsKeyOf(harness, name, names);

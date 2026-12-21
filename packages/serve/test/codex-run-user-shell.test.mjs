@@ -1179,5 +1179,18 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     assert.deepEqual(rows.filter(isMessageRow), [], "no message");
     // The runner holds its environment's values; a run's own process holds none of them (as for a typed turn).
     if (!more.childRuns) assert.ok(!JSON.stringify(rows).includes(SECRET) && mine[1].tool_result_preview === "token [redacted]\n", JSON.stringify(mine));
+    // A credential file the person printed: once the run ends, its share export cuts the output as one dump, as it cuts the
+    // model's own `cat` of it (the call's context read from the calls read's tool_input).
+    const password = `Pw${randomBytes(9).toString("hex")}`;
+    writeFileSync(join(folder, ".pgpass"), `db.sample.zz:5432:app:svc:${password}\n`);
+    assert.equal((await shell("cat .pgpass")).status, "completed");
+    await until(async () => ((await server.api("GET", `/runs/${id}/timeline`)).body.rows ?? []).filter((row) => row.source === "user_shell").length === 4, "the second command's rows", 30_000);
+    assert.ok([200, 202].includes((await server.api("POST", `/runs/${id}/cancel`, {})).status));
+    await until(async () => (await server.api("GET", `/runs/${id}`)).body.poll_after_ms === 0, "the run ended", 60_000);
+    const exported = await server.api("GET", `/runs/${id}/export`);
+    assert.equal(exported.status, 200, JSON.stringify(exported.body).slice(0, 400));
+    const text = JSON.stringify(exported.body);
+    assert.ok(!text.includes(password), "the password is not carried");
+    assert.match(text, /\[redacted:credential-file/);
   });
 }

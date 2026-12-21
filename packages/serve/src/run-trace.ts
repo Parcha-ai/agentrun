@@ -23,7 +23,7 @@ import { type LearnedNode, learnedCallEntries } from "./learned-nodes.js";
 import { LEARNED_WORKFLOW_TOOL } from "./learned-workflow.js";
 import { FAL_TOOL } from "./fal-gateway-models.js";
 import type { Store } from "./store/store.js";
-import { answeredRequests, type EntryLike, type TimelineEvent } from "./timeline/index.js";
+import { answeredRequests, type EntryLike, isPersonShellRow, type TimelineEvent } from "./timeline/index.js";
 
 /** The most spans one read serves: the run's first, in the order they started. `dropped` counts the rest. */
 export const TRACE_SPANS_MAX = 2_000;
@@ -144,8 +144,10 @@ export function traceApprovals(entries: readonly { kind?: string; data?: unknown
  *  a row's, cut already. `approvals`: what came of each call that asked for one (traceApprovals): how such a call ended
  *  is read from there, never from its rows, which the Timeline rewords while it waits. `decisions`: a workflow run's
  *  decision receipts (store-reads/decisions.ts), each a model request of its own: a judge's, a route's, a verify's. */
-export function traceSpans(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: { redact?: (text: string) => string; approvals?: TraceApprovals; decisions?: readonly Record<string, unknown>[] } = {}): Pick<RunTrace, "model_requests" | "spans" | "dropped"> {
+export function traceSpans(given: readonly TimelineEvent[], entries: readonly EntryLike[], options: { redact?: (text: string) => string; approvals?: TraceApprovals; decisions?: readonly Record<string, unknown>[] } = {}): Pick<RunTrace, "model_requests" | "spans" | "dropped"> {
   const said = (text: string) => (options.redact ? options.redact(text) : text);
+  // A person's own command (isPersonShellRow) is no span of the run's: no request, call or charge of its model's.
+  const rows = given.filter((row) => !isPersonShellRow(row));
   const cli = isCliRecord(entries);
   const booked = costIsBooked(entries, cli);
   // A CLI harness's messages are no requests: its requests are its booking's (cliRequests), each with its own times.

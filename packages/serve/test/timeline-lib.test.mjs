@@ -553,6 +553,7 @@ test("cost: the run's computer time is in its cost and no tool call: its charges
   const paid = custom(TOOL_COST, { tool: "monid:faux/person/enrich", charged_by: "monid", usd: 0.003, call: "c1" });
   assert.equal(usageOf([a, ...time, paid]).summary, "Cost so far: $0.0160 over 1 model request and 1 metered tool call", "a paid tool's call still counts");
   assert.deepEqual(usageOf(time)?.usage, { usd: 0.003, requests: 0 }, "a cost of computer time alone still has its row");
+  assert.equal(usageOf(time).summary, "Cost so far: $0.0030 over 0 model requests", "and says its cost, never \"no model request sent\"");
 });
 
 test("cost: a paid tool's charge is summed with the requests and shown on a line of its own; an unknown one makes the cost unknown; it is no request", () => {
