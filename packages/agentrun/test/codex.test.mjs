@@ -1477,6 +1477,15 @@ test("an agent whose tools a person changed is never touched, nor read to be", {
   }
 });
 
+test("an agent already brought to today's, whose tools a person then removed, is left as it is", { timeout: 60_000 }, async (t) => {
+  const { seen, run } = await cloudWith(t, "codex-tools-removed-later", { agents: [madeBefore({ instructions: TODAY, tools: TOOLS_BEFORE })] });
+  const out = await run();
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(seen.puts, []);
+  assert.deepEqual(seen.agents, [], "none made");
+  assert.equal(seen.runs.length, 1);
+});
+
 test("tools or instructions changed between the list and the read are not saved over", { timeout: 60_000 }, async (t) => {
   for (const [at, readAs] of [{ tools: ["read"] }, { instructions: "Mine." }].entries()) {
     const { seen, run } = await cloudWith(t, `codex-tools-raced-edit-${at}`, { agents: [madeBefore()], readAs });
