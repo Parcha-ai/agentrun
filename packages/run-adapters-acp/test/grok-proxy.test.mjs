@@ -11,7 +11,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { startModelProxy } from '@parcha/agentrun-kernel/host';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { applyGrok, goosePolicy, GROK_BUILTINS, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
+import { applyGrok, checkGrokCalls, goosePolicy, GROK_BUILTINS, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 
 // Every request here but the peer case's comes from this test's own process, never Grok's: the peer check is off for
@@ -42,7 +42,7 @@ const headersOf = (name, key, extra = {}) => {
 const CALL = (input) => ({ tool: 'CallMcpTool', input: { server: 'agentrun', toolName: 'echo', description: 'Echo the text', arguments: { text: 'hi' }, ...input } });
 
 /** A proxy from the factory, on a booking of the session's own records, its origin the fake answering by `step`. */
-async function started(t, { cap, usage, step, caller, raw } = {}) {
+async function started(t, { cap, usage, step, caller, raw, stallMs } = {}) {
   const origin = await fakeAnthropic({ ...(usage ? { usage } : {}), ...(step ? { step } : {}) });
   t.after(() => origin.close());
   const writer = await memorySessionStore().open('s1');
@@ -61,7 +61,8 @@ async function started(t, { cap, usage, step, caller, raw } = {}) {
   const logged = [];
   const factory = grokProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, log: (message, fields) => logged.push([message, fields]), ...(caller ? { caller } : {}) });
   // `raw`: the same policy on the kernel's proxy with no stream check, which reads the provider's stream as it came.
-  const proxy = raw ? await rawProxy(origin, booking) : await factory({ models: booking.models, tools: ['echo'], halt: (reason) => halted.push(reason) });
+  // `stallMs`: the kernel's proxy with that stall bound, the check on it as the factory puts it (unless `raw`).
+  const proxy = raw || stallMs ? await rawProxy(origin, booking, { check: !raw, stallMs }) : await factory({ models: booking.models, tools: ['echo'], halt: (reason) => halted.push(reason) });
   t.after(() => proxy.close());
   const url = proxy.env[GROK_PROXY_ENV.url];
   const key = proxy.env[GROK_PROXY_ENV.key];
@@ -69,9 +70,9 @@ async function started(t, { cap, usage, step, caller, raw } = {}) {
   return { origin, writer, booking, ends, requestEnds, halted, logged, proxy, url, key, post };
 }
 
-/** Grok's policy on the kernel's proxy, its answers unchecked. */
-async function rawProxy(origin, booking) {
-  const server = await startModelProxy({ policy: grokPolicy({ model: MODEL, tools: ['echo'], server: 'agentrun' }), hooks: booking.models, model: MODEL, origin: origin.url, credential: async () => PROVIDER_KEY, price }, 'k'.repeat(43));
+/** Grok's policy on the kernel's proxy, its answers unchecked (or checked, `check`), at the stall bound `stallMs`. */
+async function rawProxy(origin, booking, { check, stallMs } = {}) {
+  const server = await startModelProxy({ policy: grokPolicy({ model: MODEL, tools: ['echo'], server: 'agentrun' }), hooks: booking.models, model: MODEL, origin: origin.url, credential: async () => PROVIDER_KEY, price, ...(check ? { fetch: checkGrokCalls({ server: 'agentrun', tools: new Set(['echo']) }, () => {}) } : {}), ...(stallMs ? { stallMs } : {}) }, 'k'.repeat(43));
   return { env: { [GROK_PROXY_ENV.url]: `${server.url}/v1`, [GROK_PROXY_ENV.key]: server.key }, close: () => server.close() };
 }
 
@@ -82,10 +83,10 @@ async function answerOnce(s, leaveAt) {
   const count = s.requestEnds.length;
   const leave = new AbortController();
   let outcome;
+  let text = '';
   try {
     const response = await fetch(`${s.url}/messages`, { method: 'POST', headers: headersOf('turn', s.key), body: JSON.stringify(recorded('turn')), signal: leave.signal });
     const decoder = new TextDecoder();
-    let text = '';
     for await (const piece of response.body) {
       text += decoder.decode(piece, { stream: true });
       if (leaveAt && text.includes(leaveAt)) {
@@ -102,7 +103,7 @@ async function answerOnce(s, leaveAt) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   const { ended, usage } = s.requestEnds.at(-1);
-  return { outcome, ended, usage, booked: (s.booking.spentUsd() ?? NaN) - before };
+  return { outcome, ended, usage, booked: (s.booking.spentUsd() ?? NaN) - before, text };
 }
 
 /** The tool calls a Messages stream hands its client: each block's name and its input, parsed from its pieces. */
@@ -453,6 +454,47 @@ test('through the proxy, an answer that is a whole JSON body, not the event stre
   assert.ok(checked.booked > raw.booked && Math.abs(raw.booked - price(MODEL, { input: 1000, output: 6000, cacheRead: 0, cacheWrite: 0 })) < 1e-9, `${checked.booked} ${raw.booked}`);
 });
 
+test("through the proxy, the provider's framing and pace are read as the proxy reads them: an answer over bare CR, text and a held call over bare CR, comments before message_start past the stall bound, and bytes that give no event", async (t) => {
+  const [noUsage] = GATEWAY.noUsage.events;
+  const real = USAGES.real.start;
+  const allowed = JSON.stringify({ server: 'agentrun', toolName: 'echo', description: 'Echo the text', arguments: { text: 'hi' } });
+  const framed = (events) => events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+  const textBlock = (index, words) => [{ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }, ...words.map((text) => ({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } })), { type: 'content_block_stop', index }];
+  const callBlock = (index) => [{ type: 'content_block_start', index, content_block: { type: 'tool_use', id: 'toolu_1', name: 'CallMcpTool', input: {} } }, { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: allowed } }, { type: 'content_block_stop', index }];
+  const end = (usage) => [{ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage }, { type: 'message_stop' }];
+  const cases = {
+    // 100 KB of text, 0/0 reported, every line ended by a bare CR: what streamed is the text, both ways.
+    'an answer over bare CR, 0/0': { pieces: [framed([noUsage, ...textBlock(0, Array.from({ length: 100 }, () => 'w'.repeat(1000))), ...end({ input_tokens: 0, output_tokens: 0 })]).replaceAll('\n', '\r')] },
+    'text and a held call over bare CR, 0/0': { pieces: [framed([noUsage, ...textBlock(0, ['Calling it.']), ...callBlock(1), ...end({ input_tokens: 0, output_tokens: 0 })]).replaceAll('\n', '\r')], call: true },
+    'text and a held call over bare CR, usage real': { pieces: [framed([real, ...textBlock(0, ['Calling it.']), ...callBlock(1), ...end({ output_tokens: 40 })]).replaceAll('\n', '\r')], call: true },
+    // The provider's comments, a piece each 150 ms for 750 ms, past the 400 ms bound, then its answer.
+    'comments before message_start past the stall bound': { pieces: [...Array.from({ length: 5 }, () => [': waiting\n\n', 150]).flat(), framed([real, ...textBlock(0, ['Done.']), ...end({ output_tokens: 40 })])] },
+    // Events cut by single line ends alone: no blank line, so none ends.
+    'bytes that give no event': { pieces: [framed([noUsage, ...textBlock(0, ['Done.']), ...end({ input_tokens: 0, output_tokens: 0 })]).replaceAll('\n\n', '\n')], unread: true },
+  };
+  const list = Object.entries(cases);
+  const step = (_body, n) => ({ pieces: list[n - 1][1].pieces });
+  const checkedProxy = await started(t, { cap: 1000, step, stallMs: 400 });
+  const rawProxy = await started(t, { cap: 1000, step, stallMs: 400, raw: true });
+  for (const [name, c] of list) {
+    const checked = await answerOnce(checkedProxy);
+    const raw = await answerOnce(rawProxy);
+    const seen = `${name}: checked ${JSON.stringify({ ...checked, text: undefined })} raw ${JSON.stringify({ ...raw, text: undefined })}`;
+    assert.ok(Number.isFinite(checked.booked) && checked.booked >= raw.booked - 1e-12, seen);
+    assert.ok(checked.ended.end !== 'nothing' || raw.ended.end === 'nothing', seen);
+    if (c.unread) {
+      assert.deepEqual([checked.outcome, checked.ended.end, checked.ended.label], ['broken', 'lost', 'error_after'], seen);
+      continue;
+    }
+    // Read whole: booked exactly as the provider's own stream, what streamed included.
+    assert.deepEqual([checked.outcome, checked.ended.end, checked.ended.label, checked.ended.streamedTokens], [raw.outcome, raw.ended.end, raw.ended.label, raw.ended.streamedTokens], seen);
+    assert.ok(Math.abs(checked.booked - raw.booked) < 1e-9, seen);
+    assert.equal(checked.ended.end, 'answered', seen);
+    if (c.call) assert.deepEqual(callsIn(checked.text), [{ name: 'CallMcpTool', input: JSON.parse(allowed) }], seen);
+    assert.ok(!checked.text.includes(': waiting'), "no comment of the provider's reaches Grok");
+  }
+});
+
 test('through the proxy under a cap, answers the provider ends in an error once a call began are each booked at their hold: asking again stops at the cap', async (t) => {
   const events = [GATEWAY.noUsage.events[0], ...WITHHELD['a call held'], ERRED];
   const s = await started(t, { cap: 5, step: () => ({ events }) });
@@ -520,9 +562,11 @@ test('the stream check never passes what it did not read: a call whose block nev
     sse({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'hi' } }),
     sse({ type: 'content_block_stop', index: 1 }),
   ]);
-  // The dropped block's input goes on as a ping marked with its bytes, which the policy counts as what streamed.
-  assert.deepEqual(hosted.events.map((e) => `${e.type}:${e.index}`), ['ping:undefined', 'content_block_start:1', 'content_block_delta:1', 'content_block_stop:1']);
-  assert.match(hosted.text, /^: withheld 13 0\nevent: ping\n/);
+  // The dropped block's input goes on as a ping marked with its bytes, which the policy counts as what streamed; the text
+  // after it is Grok's first block.
+  assert.deepEqual(hosted.events.map((e) => `${e.type}:${e.index}`), ['ping:undefined', 'content_block_start:0', 'content_block_delta:0', 'content_block_stop:0']);
+  // Before any message_start, the dropped block's start gave a bare comment line; its input, the marked ping.
+  assert.match(hosted.text, /^:\n\n: withheld 13 0\nevent: ping\n/);
   assert.deepEqual(hosted.refused, [{ block: 'server_tool_use' }]);
   for (const json of [['{"server":"agentrun",'], ['[1]'], ['"x"']]) {
     const { text, refused } = await checked([toolStream('CallMcpTool', json)]);
@@ -679,6 +723,95 @@ test("the proxy's stall bound reads the provider's pace through the check: each 
   const next = await Promise.race([reader.read().then(() => 'a piece'), new Promise((resolve) => setTimeout(() => resolve('nothing'), 300))]);
   assert.equal(next, 'nothing');
   await reader.cancel();
+});
+
+test('the stream check frames events as the proxy does: a line ends at CRLF, a bare CR or LF, a CR at the end of a piece waits for the next piece\'s first byte, and a blank line ends an event', async () => {
+  const allowed = JSON.stringify({ server: 'agentrun', toolName: 'echo', arguments: { text: 'hi' } });
+  const events = [
+    sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } }),
+    sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    // Its data on two lines, which the format joins with a line feed: a line end between them that read as two would
+    // end the event there.
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,\ndata: "delta":{"type":"text_delta","text":"Calling it."}}\n\n',
+    sse({ type: 'content_block_stop', index: 0 }),
+    sse({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 't1', name: 'CallMcpTool', input: {} } }),
+    sse({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: allowed } }),
+    sse({ type: 'content_block_stop', index: 1 }),
+    sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } }),
+    sse({ type: 'message_stop' }),
+  ];
+  const lf = events.join('');
+  const cr = lf.replaceAll('\n', '\r');
+  const crlf = lf.replaceAll('\n', '\r\n');
+  const bytes = (text) => [...new TextEncoder().encode(text)].map((b) => new Uint8Array([b]));
+  const framings = {
+    'bare CR': [cr],
+    CRLF: [crlf],
+    // Each event's lines end its own way.
+    mixed: [events.map((event, i) => event.replaceAll('\n', ['\r\n', '\r', '\n'][i % 3])).join('')],
+    // A CRLF cut between its CR and its LF: one line end, not two.
+    'a CRLF split across pieces': crlf.split(/(?<=\r)(?=\n)/),
+    // A bare CR at a piece's end, the next piece starting with the next line: the CR ended its line.
+    "a bare CR at a piece's end": cr.split(/(?<=\r)/),
+    'bare CR, a byte at a time': bytes(cr),
+  };
+  const want = await checked([lf]);
+  const of = (got) => got.events.filter((e) => e.type !== 'ping');
+  assert.deepEqual(of(want).find((e) => e.type === 'content_block_delta')?.delta, { type: 'text_delta', text: 'Calling it.' });
+  for (const [framing, pieces] of Object.entries(framings)) {
+    const got = await checked(pieces);
+    assert.deepEqual(of(got), of(want), framing);
+    assert.deepEqual(callsIn(got.text), [{ name: 'CallMcpTool', input: JSON.parse(allowed) }], framing);
+    assert.deepEqual(got.refused, [], framing);
+  }
+  // Bytes that give no event the check reads (events cut by single line ends alone, never a blank line) fail the
+  // answer: never passed on as an answer of nothing.
+  const unread = await cutShort([lf.replaceAll('\n\n', '\n')]);
+  assert.match(unread.failure?.message ?? '', /sent bytes but no event the check could read/);
+  assert.equal(unread.text.includes('data:'), false);
+});
+
+/** The content a client builds from a Messages stream as the SDK builds it: each block placed at the position its start
+ *  came in, each delta applied to the block at its index's position (the SDK's `content.at(index)`). */
+function assembled(text) {
+  const content = [];
+  for (const e of text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5)))) {
+    if (e.type === 'content_block_start') content.push({ ...e.content_block, ...(e.content_block.type === 'tool_use' ? { json: '' } : {}) });
+    if (e.type !== 'content_block_delta') continue;
+    const block = content.at(e.index);
+    if (e.delta.type === 'text_delta' && block?.type === 'text') block.text += e.delta.text;
+    if (e.delta.type === 'thinking_delta' && block?.type === 'thinking') block.thinking += e.delta.thinking;
+    if (e.delta.type === 'signature_delta' && block?.type === 'thinking') block.signature = e.delta.signature;
+    if (e.delta.type === 'input_json_delta' && block?.type === 'tool_use') block.json += e.delta.partial_json;
+  }
+  return content.map(({ json, ...block }) => (json === undefined ? block : { ...block, input: json ? JSON.parse(json) : {} }));
+}
+
+test("the blocks Grok gets are numbered in the order their starts reach it, a held call's when it is released, so a client that places blocks by position builds what the provider sent, less what was dropped", async () => {
+  const START = sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } });
+  const END = sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } }) + sse({ type: 'message_stop' });
+  const allowed = JSON.stringify({ server: 'agentrun', toolName: 'echo', arguments: { text: 'hi' } });
+  const text = (index, words) => [sse({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }), sse({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: words } }), sse({ type: 'content_block_stop', index })];
+  const thinking = (index) => [sse({ type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '', signature: '' } }), sse({ type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: 'mulling' } }), sse({ type: 'content_block_delta', index, delta: { type: 'signature_delta', signature: 'sig' } }), sse({ type: 'content_block_stop', index })];
+  const call = (index, id = `toolu_${index}`) => [sse({ type: 'content_block_start', index, content_block: { type: 'tool_use', id, name: 'CallMcpTool', input: {} } }), sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: allowed.slice(0, 12) } }), sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: allowed.slice(12) } }), sse({ type: 'content_block_stop', index })];
+  const hosted = (index) => [sse({ type: 'content_block_start', index, content_block: { type: 'server_tool_use', id: 's1', name: 'web_search', input: {} } }), sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: '{"query":"x"}' } }), sse({ type: 'content_block_stop', index })];
+  const answers = {
+    'a dropped hosted call, then text, then a call': [START, ...hosted(0), ...text(1, 'Calling it.'), ...call(2), END],
+    'a held call with text after it': [START, ...call(0), ...text(1, 'Called it.'), END],
+    'thinking, a dropped hosted call, text, two calls': [START, ...thinking(0), ...hosted(1), ...text(2, 'Two calls.'), ...call(3), ...call(4), END],
+  };
+  for (const [answer, pieces] of Object.entries(answers)) {
+    const got = await checked(pieces);
+    const raw = assembled(pieces.join('')).filter((block) => block.type !== 'server_tool_use');
+    assert.deepEqual(assembled(got.text), raw, answer);
+    assert.ok(assembled(got.text).every((block) => block.text !== '' && (block.type !== 'tool_use' || Object.keys(block.input).length > 0)), `${answer}: no block empty`);
+    const starts = got.events.filter((e) => e.type === 'content_block_start').map((e) => e.index);
+    assert.deepEqual(starts, starts.map((_, i) => i), `${answer}: numbered 0, 1, 2... as they start`);
+  }
+  // A call held while a text block runs (no provider is known to send them so, but the numbering holds): the text's
+  // start reaches Grok first, so the text is its block 0 and the call, released at its stop, its block 1; both whole.
+  const interleaved = [START, sse({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_0', name: 'CallMcpTool', input: {} } }), ...text(1, 'Meanwhile.'), sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: allowed } }), sse({ type: 'content_block_stop', index: 0 }), END];
+  assert.deepEqual(assembled((await checked(interleaved)).text), [{ type: 'text', text: 'Meanwhile.' }, { type: 'tool_use', id: 'toolu_0', name: 'CallMcpTool', input: JSON.parse(allowed) }]);
 });
 
 test("the stream check keeps at most GROK_EVENT_CAP of an answer: an event that never ends, or a held call's input past it, fails the answer, and the call never reaches Grok", async () => {

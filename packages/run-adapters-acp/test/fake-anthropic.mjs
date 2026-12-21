@@ -59,6 +59,17 @@ export async function fakeAnthropic({ step = defaultStep, usage: usageOf = { inp
       // A step may give its answer's events as written (a gateway's translation, say): sent as they are, in order.
       // It may then hold the stream open (`open`, a promise: it ends once that settles, as a provider still at work when
       // its client leaves) or cut it (`cut`: the connection ends with no end to the stream, a provider gone mid-answer).
+      // A step may give its answer's bytes as written (`pieces`: a framing of its own, comments, an answer in parts), a
+      // number among them a wait of that many milliseconds before the next.
+      if (plan.pieces) {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+        for (const piece of plan.pieces) {
+          if (typeof piece === 'number') await new Promise((resolve) => setTimeout(resolve, piece));
+          else res.write(piece);
+        }
+        res.end();
+        return;
+      }
       if (plan.events) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
         for (const event of plan.events) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
