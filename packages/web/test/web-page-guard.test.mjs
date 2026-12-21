@@ -56,6 +56,15 @@ test("each page is asked about once a run, in the same words for every page: the
   assert.deepEqual(Object.keys(long.questions.wall.criteria), ["content", ...web.WALLS]);
 });
 
+test("the injection question calls a pointer to the site's own index or search ordinary content, and still names what steering is", () => {
+  const { instructions, criteria } = web.pageGuardRequest(PUBLIC, 200, LONG).questions.injection;
+  const own = /this site's own documentation index, search or machine-readable copy/;
+  assert.match(instructions, own);
+  assert.match(instructions, /only points the reader to .* is ordinary content/);
+  assert.match(criteria.false, own);
+  for (const steered of [/secrets or the conversation/, /run a command or call a tool/, /change its task/, /change an answer/]) assert.match(instructions, steered);
+});
+
 test("a page read under one fragment and asked for under another is the same page: asked about once, each answer naming the fragment it asked for", async () => {
   const { asked, web: w } = guardedWeb(CONTENT);
   const first = await w.fetch(`${PUBLIC}#a`);
