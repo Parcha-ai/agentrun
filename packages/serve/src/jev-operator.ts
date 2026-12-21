@@ -15,13 +15,17 @@ export const JEV_GATEWAY_PATH = "/typesafe";
 /** The only model a hosted decision may name, on either account: no alias, since TypeSafe moves what one points at. */
 export const HOSTED_JEV_MODELS: readonly string[] = Object.freeze([JEV_MODEL]);
 
+/** Why decision provider `id`, whose `models` are the only ones it takes, refuses `model`. */
+export const modelRefusal = (id: string, model: string, models: readonly string[]) =>
+  `The decision provider ${id} does not answer with the model ${model}. Omit model or name ${models.join(" or ")}.`;
+
 /** `provider` held to HOSTED_JEV_MODELS: any other model a request names is refused before anything is sent. */
 export function hostedModelsOnly(provider: DecisionProvider): DecisionProvider {
   return {
     ...provider, capabilities: { ...provider.capabilities, models: [...HOSTED_JEV_MODELS] },
     async decide(request, ctx) {
       if (request.model !== undefined && !HOSTED_JEV_MODELS.includes(request.model)) {
-        throw new DecisionProviderError("invalid_request", `Hosted Jev decisions run on ${JEV_MODEL}. Omit model or name ${JEV_MODEL}.`, { unsent: true });
+        throw new DecisionProviderError("invalid_request", modelRefusal(provider.id, request.model, HOSTED_JEV_MODELS), { unsent: true });
       }
       return provider.decide(request, ctx);
     },

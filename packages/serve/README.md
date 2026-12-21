@@ -2605,7 +2605,8 @@ dispatch with “Web admission unavailable for this route.” The run's key incu
 
 On either route, workflow decisions run on `jev-1.16.0`. A node may omit `model` or name `jev-1.16.0`. Serve
 rejects any other model, aliases such as `jev-latest` included, before sending a request. A saved workflow that
-names another one stops before its first node: change the node's `model` to `jev-1.16.0` or remove it. Ranking
+names another one shows a run blocker and starts no run (`409 agent_not_runnable`): change the node's `model` to
+`jev-1.16.0` or remove it. Ranking
 and guard checks always use `jev-1.16.0`.
 
 Both selections keep decision and ranking receipts and spend limits. On the operator route, decisions and
