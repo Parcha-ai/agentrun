@@ -109,10 +109,11 @@ async function piRun(t, { attached, failing = false, during }) {
   });
   // Whatever the run's end left untaken, a reopen among it, has had its runner's poll.
   await sleep(200);
+  // The bill the run's end settled: its one tokens line. A run that never ended has none settled (no lines): its bill is
+  // then the lines as read, which no test's expected bill matches, and each test checks the run's end before its bill.
   const usage = await runUsageOverStore(server, "run-1");
-  const tokens = usage?.lines.filter((line) => line.meter === "tokens") ?? [];
-  assert.equal(tokens.length, 1, `one tokens line: ${JSON.stringify(usage)}`);
-  const billed = { requests: tokens[0].requests, stopped: tokens[0].stopped_requests ?? 0, stoppedUsd: eight(tokens[0].stopped_usd ?? 0), usd: eight(usage.total?.usd ?? NaN) };
+  const tokens = (usage?.lines ?? []).filter((line) => line.meter === "tokens");
+  const billed = tokens.length === 1 ? { requests: tokens[0].requests, stopped: tokens[0].stopped_requests ?? 0, stoppedUsd: eight(tokens[0].stopped_usd ?? 0), usd: eight(usage.total?.usd ?? NaN) } : { lines: usage?.lines ?? null };
   const [end] = await rootEntries(server, KINDS.end);
   return { row: await server.runs.get("run-1"), end, sent, turnEnds, billed, commands: await server.commands("run-1", 0) };
 }
