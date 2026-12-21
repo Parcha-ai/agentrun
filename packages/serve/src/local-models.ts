@@ -28,13 +28,30 @@ const GEMINI_4_HYDROGEN_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0
  *  Standard tier: Hydrogen's exactly. $1.50 input, $7.50 output (thinking included), $0.075 cache reads, implicit
  *  caching only (https://ai.google.dev/gemini-api/docs/pricing, section gemini-helium, read 2026-12-18); on Vertex's
  *  non-global endpoints 10% over it (https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing,
- *  read 2026-12-18). Vertex lists a cache write; no write is priced, as for Gemini 4: a gateway calling Vertex reports
- *  no cache-creation tokens to bill one against. A 1M-token context and 64K tokens of output, as Google and OpenRouter
- *  list them. */
+ *  read 2026-12-18). Vertex lists a cache write from 2027-01-12 (VERTEX_GEMINI_WRITES). A 1M-token context and 64K
+ *  tokens of output, as Google and OpenRouter list them. */
 const GEMINI_HELIUM_PRICE = { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 };
 const GEMINI_HELIUM_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 };
 const GEMINI_HELIUM_CONTEXT = 1_048_576;
 const GEMINI_HELIUM_OUTPUT = 65_536;
+
+/** Vertex's cache-write price of the Gemini models it lists one for, USD per million tokens, on its non-global endpoints
+ *  (the dearer, as serve's google-vertex rows carry): 1.25x the non-global input price. Vertex's Gemini pricing page marks
+ *  each "Pricing for cache write effective January 12, 2027" (read 2026-12-18, 12-20 and 12-21): Gemini Helium and Gemini
+ *  4 Hydrogen $2.0625 (global $1.875), Gemini 4 Neon $4.125 (global $3.75). Gemini 4 Argon and Carbon list none. The page
+ *  does not say whether an implicit cache's writes are billed, and neither Vertex nor a gateway calling it reports the
+ *  tokens a request writes (pi-ai's google-vertex answer counts none). So from VERTEX_GEMINI_WRITES_FROM the row carries
+ *  the write rate (withLocalModels): a hold prices each fresh input token at the dearer of input and write (the kernel
+ *  cap's pricingOf), so it is never under what Vertex bills; an answer is booked as it reports, a write only when one is
+ *  reported, and the gateway's own write rule never moves a Gemini answer (model.ts gatewayBilledCost). Before then the
+ *  rows are as they were. */
+export const VERTEX_GEMINI_WRITES: readonly { readonly provider: string; readonly id: string; readonly cacheWrite: number }[] = [
+  { provider: "google-vertex", id: "gemini-helium", cacheWrite: 2.0625 },
+  { provider: "google-vertex", id: "gemini-4-hydrogen", cacheWrite: 2.0625 },
+  { provider: "google-vertex", id: "gemini-4-neon", cacheWrite: 4.125 },
+];
+/** When Vertex starts billing VERTEX_GEMINI_WRITES: 2027-01-12T00:00Z. */
+export const VERTEX_GEMINI_WRITES_FROM = Date.parse("2027-01-12T00:00:00Z");
 
 /** OpenAI's price of GPT-5.6 Sol, USD per million tokens: $5 input, $0.50 cached input, $30 output, and a request whose
  *  input passes 272k tokens at 2x input (cached input too) and 1.5x output, with no promotion
@@ -225,17 +242,29 @@ export function isFree(model: { id: string; api?: string; cost?: ModelPrice | nu
   return freeModel({ id: model.id, api: model.api ?? "", price: model.cost ?? null, outputCeiling: null });
 }
 
+/** `list` with each VERTEX_GEMINI_WRITES row's write rate on its model's cost, from VERTEX_GEMINI_WRITES_FROM (`at`). */
+const written = <M extends { id: string }>(list: readonly M[], writes: typeof VERTEX_GEMINI_WRITES, at: number): readonly M[] =>
+  at >= VERTEX_GEMINI_WRITES_FROM
+    ? list.map((model) => {
+        const write = writes.find((entry) => entry.id === model.id);
+        const cost = (model as { cost?: Model<Api>["cost"] }).cost;
+        return write && cost ? { ...model, cost: { ...cost, cacheWrite: write.cacheWrite } } : model;
+      })
+    : list;
+
 /** `models` with serve's direct Particle provider registered, PRICE_OVERRIDES and MUST_REASON on the built-in providers'
- *  entries, and ADDED_MODELS beside them. Requests, prices and capability reads use this same catalog. */
-export function withLocalModels<M extends MutableModels>(models: M): M {
+ *  entries, ADDED_MODELS beside them, and VERTEX_GEMINI_WRITES from its date (`at`, now). Requests, prices and capability
+ *  reads use this same catalog, built per run, so a run started from the date holds at Vertex's write rate. */
+export function withLocalModels<M extends MutableModels>(models: M, at: number = Date.now()): M {
   models.setProvider(particleProvider());
-  for (const providerId of new Set([...PRICE_OVERRIDES, ...ADDED_MODELS, ...MUST_REASON].map((entry) => entry.provider))) {
+  for (const providerId of new Set([...PRICE_OVERRIDES, ...ADDED_MODELS, ...MUST_REASON, ...VERTEX_GEMINI_WRITES].map((entry) => entry.provider))) {
     const own = models.getProvider(providerId);
     if (!own) continue;
     const overrides = PRICE_OVERRIDES.filter((entry) => entry.provider === providerId);
     const adds = ADDED_MODELS.filter((entry) => entry.provider === providerId);
     const reasons = MUST_REASON.filter((entry) => entry.provider === providerId).map((entry) => entry.id);
-    const local = <L extends { id: string }>(list: readonly L[]) => added(mustReasoned(priced(list, overrides), reasons), adds);
+    const writes = VERTEX_GEMINI_WRITES.filter((entry) => entry.provider === providerId);
+    const local = <L extends { id: string }>(list: readonly L[]) => written(added(mustReasoned(priced(list, overrides), reasons), adds), writes, at);
     const listed: Provider = Object.assign(Object.create(own) as Provider, {
       getModels: () => local(own.getModels()),
       ...(own.getAllModels ? { getAllModels: () => local(own.getAllModels!()) } : {}),
