@@ -799,6 +799,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     let proc: SessionProcess | undefined;
     let tail: MachineTail | undefined;
     let tailBroken = false;
+    /** A halted drive's last rollout lines kept (set once the tail is up): nothing before then. */
+    let finalMirror: () => Promise<void> = async () => {};
     let poll: ReturnType<typeof setInterval> | undefined;
     let builtins: BuiltinCalls | undefined;
     /** This drive's app-server, as the session's attach point has it (from its thread's start to the drive's end). */
@@ -934,8 +936,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // The rollout, mirrored line by line: every 2 s while lines arrive
       // (group commit keeps that to a batch or so), and at every barrier
       // (a tool call, a turn's end), where it is drained (`SYNC`) and flushed.
-      const mirror = () => {
-        if (!tail || tailBroken || journal.poisoned || ctx.signal.aborted) return;
+      /** What Codex wrote to its rollout since the last read, into the journal. `closing`: a drive a stop halted keeps its
+       *  last lines on the session's close checkpoint (finalMirror), where the drive's own writes are over. */
+      const mirror = (closing = false) => {
+        if (!tail || tailBroken || journal.poisoned || (ctx.signal.aborted && !closing)) return;
         let fresh: string[];
         try {
           fresh = tail.read();
@@ -950,6 +954,19 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           const id = callIdOf(line);
           if (id) logged.add(id);
           if (endsTurn(line)) turnEnds++;
+        }
+      };
+      /** A halted drive's last rollout lines (mirror's `closing`), each step bounded by FINAL_MIRROR_MS: never more than that
+       *  holds the stop. Lines it can't keep are said, and left as before (the next drive resumes from what is kept). */
+      finalMirror = async () => {
+        const bound = <T>(p: Promise<T>) => Promise.race([p, sleep(FINAL_MIRROR_MS).then(() => { throw new Error(`not within ${FINAL_MIRROR_MS} ms`); })]);
+        journal.checkpointOnClose({ signal: AbortSignal.timeout(2 * FINAL_MIRROR_MS), deadline: Date.now() + 2 * FINAL_MIRROR_MS });
+        try {
+          await bound(tail!.sync());
+          mirror(true);
+          await bound(journal.flush());
+        } catch (err) {
+          log("codex: a stopped drive's last rollout lines could not be kept", { error: String((err as Error)?.message ?? err).slice(0, 200) });
         }
       };
       /** Drain the tail to the end of the file (`SYNC`), then mirror what came. */
@@ -1560,7 +1577,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         tail = await machine.tail('codex-home', path, { offset: 0 });
       }
       stream = rolloutStream(threadId);
-      poll = setInterval(mirror, 2000);
+      poll = setInterval(() => mirror(), 2000);
       mirror();
       if (options.attach) {
         // A thread with no turn yet has no rollout, and a client can't resume a thread with none: it is given one now, an
@@ -1822,6 +1839,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         await live(journal.flush());
       }
     } finally {
+      // A drive a stop halted (an attached client's Esc, a person's stop): what Codex wrote since the mirror last read it
+      // (every 2 s) is kept, bounded, on the session's close checkpoint, so the next drive resumes the thread as it stood.
+      // Otherwise an Esc in a thread's first seconds leaves it no line kept, and the next message starts a new thread.
+      if (ctx.signal.aborted && tail && !tailBroken && !machine.signal.aborted) await finalMirror();
       if (linked) options.attach?.unlink(linked);
       for (const off of unlisten) off();
       if (poll) clearInterval(poll);
@@ -1977,3 +1998,5 @@ const quote = (t: string) =>
     .map((l) => `> ${l}`)
     .join('\n');
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** How long a halted drive's final mirror may take for each of its reads and writes (finalMirror). */
+const FINAL_MIRROR_MS = 2_000;
