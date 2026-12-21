@@ -59,8 +59,15 @@ const TREE = JSON.parse(readFileSync(new URL('./fixtures/grok-tree.json', import
 const RT = `/opt/agentrun/grok/runtime/${RELEASE.runtime.hash}`;
 const HELPERS = grokHelpers(RT, { supervisor: sha('<supervisor script>'), watchdog: sha('<watchdog script>') }, '/usr/bin');
 const REAL = { '/bin/sh': '/usr/bin/dash' };
-const RESOLVED = HELPERS.map((h) => ({ ...h, exe: REAL[h.program] ?? h.program }));
-const helped = (processes, home = TREE.home) => helpersAmong(processes, new Set([TREE.agent]), TREE.agent, RESOLVED, home);
+/** Each program the list names, by a device and inode of its own, and each process's file as a walk would read it. */
+const PROGRAMS = [...new Set(HELPERS.map((h) => REAL[h.program] ?? h.program))];
+const fileAt = (exe) => (PROGRAMS.includes(exe) ? { dev: 1, ino: PROGRAMS.indexOf(exe) + 1 } : undefined);
+const RESOLVED = HELPERS.map((h) => ({ ...h, exe: REAL[h.program] ?? h.program, file: fileAt(REAL[h.program] ?? h.program) }));
+const walked = (processes) => processes.map((p) => ({ ...p, file: fileAt(p.exe) }));
+const helped = (processes, home = TREE.home) => {
+  const below = walked(processes);
+  return helpersAmong(below, new Set([TREE.agent]), TREE.agent, RESOLVED, home, { again: (pid) => below.find((p) => p.pid === pid), ended: () => false });
+};
 const strayIn = (processes) => {
   const found = helped(processes);
   return strayOf(processes, new Set([TREE.agent]), (p) => found.has(p.pid));
@@ -69,7 +76,7 @@ const strayIn = (processes) => {
 test("the helper list takes every process of the recorded tree for the helper it was, the socket in the start's own folder", () => {
   assert.deepEqual(recipeProblems({ id: 'grok', command: '/x', declares: { load: true, mcp: 'http' }, billing: { kind: 'proxy' }, ownTools: 'refused', helpers: HELPERS }), []);
   const found = helped(TREE.processes);
-  assert.deepEqual(TREE.processes.map((p) => found.get(p.pid) ?? null), TREE.processes.map((p) => p.helper));
+  assert.deepEqual(TREE.processes.map((p) => found.get(p.pid) ?? null), TREE.processes.map((p) => [p.helper]));
 });
 
 test("a supervisor or agent host on a socket in another place is not taken: HOME, /run/user/<uid>, /tmp/grok-<uid>, a folder not named as a start's", () => {
