@@ -662,7 +662,7 @@ test("Mode 2: a run whose checkout starts while another run's copy step holds th
   await holding;
 });
 
-test("the borrow costs the checkout only what it really takes: its command keeps the checkout's whole time, a short hold on the copy's folder is waited out and the copy borrowed, and the copy step gets the time really left", { timeout: 120_000 }, async (t) => {
+test("the borrow gets its share: a short hold on the copy's folder is waited out and the copy borrowed, and the copy step gets the time really left", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   pullRepo(gh, "acme/widgets");
@@ -692,7 +692,7 @@ test("the borrow costs the checkout only what it really takes: its command keeps
   assert.deepEqual([two.warm, two.copy, two.fetched], ["borrowed", "refreshed", 0], two.note);
   const checkouts = seen.filter((one) => one.script === "checkout");
   assert.equal(checkouts.length, 1, "no second checkout");
-  assert.deepEqual([checkouts[0].timeoutMs, checkouts[0].wait], [budget, BORROW_WAIT_MS], "the checkout's command keeps its whole time; only the hold's real wait is spent");
+  assert.deepEqual([checkouts[0].timeoutMs, checkouts[0].wait], [budget * BORROW_SHARE, BORROW_WAIT_MS], "the warm command gets its share; only the hold's real wait is spent");
   const copy = seen.find((one) => one.script === "copy");
   const left = Math.floor((start + budget - copy.at) / 1000);
   assert.ok(copy.timeoutMs >= (Math.min(120, Math.floor((left - 2) / 2)) + 2) * 1000, `the copy step's time is half of what was really left: ${copy.timeoutMs} ms of ${left} s`);
@@ -742,12 +742,12 @@ test("a borrow that fails (GitHub never answering the borrowing fetch) costs the
   const slowMs = Math.ceil(budget * (1 - BORROW_SHARE)) + 1_000;
   const slow = await borrowFails("r3", slowMs);
   assert.deepEqual([slow.head, slow.main, slow.made.warm], ["ref: refs/heads/agentrun/r3\n", "base 1\n", "none"], slow.made.note);
-  assert.deepEqual(slow.seen.filter(({ script }) => script === "checkout").map(({ mounted, timeoutMs }) => [mounted, timeoutMs]), [[true, budget], [false, budget]], "the fallback exec's time is the checkout's whole time");
+  assert.deepEqual(slow.seen.filter(({ script }) => script === "checkout").map(({ mounted, timeoutMs }) => [mounted, timeoutMs]), [[true, budget * BORROW_SHARE], [false, budget]], "the fallback exec's time is the checkout's whole time");
   assert.deepEqual(slow.revoked, [TOKEN]);
   // GitHub quick once the borrow is dropped: the checkout lands with no copy, then the copy step builds the copy again.
   const quick = await borrowFails("r2", 0);
   assert.deepEqual([quick.head, quick.main, quick.made.warm, quick.made.copy], ["ref: refs/heads/agentrun/r2\n", "base 1\n", "none", "built"], quick.made.note);
-  assert.deepEqual(quick.seen.map(({ script, mounted, timeoutMs }) => [script, mounted, script === "checkout" ? timeoutMs : "-"]), [["checkout", true, budget], ["checkout", false, budget], ["copy", true, "-"]], "the borrow, then the fallback in its own exec with the whole time, then the copy step");
+  assert.deepEqual(quick.seen.map(({ script, mounted, timeoutMs }) => [script, mounted, script === "checkout" ? timeoutMs : "-"]), [["checkout", true, budget * BORROW_SHARE], ["checkout", false, budget], ["copy", true, "-"]], "the borrow, then the fallback in its own exec with the whole time, then the copy step");
   assert.deepEqual(quick.seen.map(({ landed }) => landed), [false, false, true], "the copy step runs only once the checkout has landed");
   assert.deepEqual(quick.revoked, [TOKEN], "one revoke over both checkout execs and the copy step");
 });
@@ -974,6 +974,44 @@ test("a completed mounted checkout survives a lost exec output", { timeout: 60_0
   assert.match(made.note, /checked out/);
   assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), "ref: refs/heads/agentrun/lost\n");
   assert.equal(Buffer.from(await base.read("repo/main.txt")).toString(), "base 1\n");
+});
+
+test("slow local verification is cut at the borrow share before the plain retry", { timeout: 40_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = join(dir, "gh");
+  pullRepo(gh, "acme/widgets");
+  const disk = new FakeArchilDisk();
+  const key = "repos/acme/widgets.warm";
+  const ws = (run) => archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${run}/work`);
+  const web = `file://${gh}`;
+  const first = await repoCheckout({ workspace: ws("first"), repo: "acme/widgets", web, warm: () => ({ key }) });
+  assert.equal(first.copy, "built", first.note);
+  const base = ws("slow");
+  const seen = [];
+  const workspace = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "exec") return (argv, options) => {
+        if (argv[2] !== COPY_SCRIPT) {
+          seen.push({ at: Date.now(), timeout: options.timeoutMs, mounted: options.mounts?.warm !== undefined });
+          if (options.mounts?.warm) {
+            const changed = [...argv];
+            assert.ok(changed[2].includes("verified() {"));
+            changed[2] = changed[2].replace("verified() {", "verified() { sleep 30;");
+            return target.exec(changed, options);
+          }
+        }
+        return target.exec(argv, options);
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const budget = 8_000;
+  const made = await repoCheckout({ workspace, repo: "acme/widgets", web, branch: "agentrun/slow", warm: () => ({ key }), timeoutMs: budget });
+  assert.ok(seen[1].at - seen[0].at < budget * BORROW_SHARE + 3_000, `plain retry started after ${seen[1].at - seen[0].at} ms`);
+  assert.deepEqual(seen.map(({ timeout, mounted }) => [timeout, mounted]), [[budget * BORROW_SHARE, true], [budget, false]], made.note);
+  assert.equal(made.warm, "none", made.note);
+  assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), "ref: refs/heads/agentrun/slow\n");
 });
 
 test("a timed out warm attempt retries the plain checkout", { timeout: 60_000 }, async (t) => {

@@ -132,8 +132,9 @@ const GIT_PRELUDE = `${GIT_CALLS}
 here=$(pwd) || exit 10
 export GIT_CEILING_DIRECTORIES="$here"
 rm -rf "\${dir:?}" || exit 10
+# A prior attempt cut short can leave this claim's private directory behind.
 P=${PRIVATE_DIR}$claim
-mkdir -m 700 "$P" || exit 10
+rm -rf "$P" && mkdir -m 700 "$P" || exit 10
 trap 'rm -rf "$P"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -835,15 +836,12 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
     return { note: `The repository ${repo} was checked out in ${CHECKOUT_DIR}/, but its checkout output could not be read.`, end: async () => {} };
   };
   try {
-    // The checkout's exec, its command given the checkout's whole time, the copy or none: on Archil with the copy
-    // mounted, and an exec holds what it mounts, so another run's checkout or copy step can hold it. The exec waits for
-    // it BORROW_WAIT_MS at most, and only what it really waits is spent. A copy not had (the mount), or a borrow that
-    // failed (its share of the time spent, or the copy's check failed: 13), costs the run's checkout nothing: it runs
-    // again with no copy, in an exec of its own given the checkout's whole time again (the start then later by what the
-    // borrow took; a timed-out attempt can take the whole budget), and the checkout's time counts from there.
+    // A warm attempt gets BORROW_SHARE of the command budget, including fetch, verification and checkout. A failed
+    // or timed-out attempt retries without the copy in its own exec with the whole budget. Mount queueing is separate:
+    // it waits at most BORROW_WAIT_MS and only the actual wait is spent.
     const run = (lend: WarmCopy | undefined) => where.run(
       ["sh", "-c", REPO_SCRIPT, "sh", `${web}/${repo}.git`, CHECKOUT_DIR, `${web}/`, claim, lend === undefined ? "" : "path" in lend ? lend.path : `/mnt/archil/${WARM_MOUNT}`, options.branch ?? "", String(borrowCap(budget))],
-      { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), secretStdin: true, timeoutMs: budget, ...(lend !== undefined && "key" in lend ? { mounts: { [WARM_MOUNT]: lend.key }, mountsQueueMs: BORROW_WAIT_MS } : {}), ...(options.signal ? { signal: options.signal } : {}) },
+      { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), secretStdin: true, timeoutMs: lend === undefined ? budget : Math.max(1, Math.floor(budget * BORROW_SHARE)), ...(lend !== undefined && "key" in lend ? { mounts: { [WARM_MOUNT]: lend.key }, mountsQueueMs: BORROW_WAIT_MS } : {}), ...(options.signal ? { signal: options.signal } : {}) },
     );
     const mounted = warm !== undefined && "key" in warm;
     let lent = warm;
