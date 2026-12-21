@@ -29,7 +29,8 @@ Vercel's (`src/vercel.ts`), Fly.io Sprites' (`src/sprites.ts`), InstaBox's (`src
 (`src/northflank.ts`) and Freestyle's (`src/freestyle.ts`, a dial sandbox), hosted sandboxes whose unverified facts
 wait on their live runs. Maritime's row came after that count, built (`src/maritime.ts`, a dial sandbox whose
 unverified facts wait on its live run), and so did Archil's (`src/archil.ts`, a sandbox alone whose unverified facts
-wait on its live run). Tensorlake requires a certificate-capable OpenSSH client.
+wait on its live run). Cube Sandbox's row is built since too (`src/cube.ts`, E2B's host pointed at the operator's
+cluster, whose unverified facts wait on its live run). Tensorlake requires a certificate-capable OpenSSH client.
 
 | Vendor | Rents | Fit | Size (estimate) | Shared pieces it would use |
 | --- | --- | --- | --- | --- |
@@ -44,7 +45,7 @@ wait on its live run). Tensorlake requires a certificate-capable OpenSSH client.
 | [boxes.dev](https://boxes.dev/help) as a provider | devboxes, Firecracker VMs on E2B | blocked (no public create, exec or delete API; the CLI is tied to a signed-in user; exec is one-shot; a box sleeps after 5 minutes idle and stays awake 4 hours at most; the VMs are E2B's, which AgentRun already drives) | none | none |
 | [boxes.dev](https://boxes.dev/help) as a bring-your-own machine | the user's own devbox, with computerd dialing in | needs a workaround (Linux pairing, which is planned and not built; unverified: an open outbound connection keeps the box awake) | no provider file | [attach binding](../../spec/computer/attach.md) |
 | [Cloudflare Sandbox](https://developers.cloudflare.com/sandbox/) | containers in Firecracker microVMs, driven from a Worker | needs a workaround (on the dial path, a relay Worker of ours in the user's account carries create, get, list and delete, and no exec; an alarm keeps the container alive, since an open outbound socket is not activity; the image is fixed at deploy) | 250-330, plus a relay Worker | none |
-| [Cube Sandbox](https://github.com/TencentCloud/CubeSandbox) | self-hosted KVM microVMs behind an E2B-compatible API | needs a workaround (a copy of E2B's host, which takes no API URL; one arch per deployment) | about 320 | [prepareImage][pi] |
+| [Cube Sandbox](https://github.com/TencentCloud/CubeSandbox) | self-hosted KVM microVMs behind an E2B-compatible API | built (`src/cube.ts`, E2B's host given Cube's descriptor: Cube's idle timer off at create and connect, the janitor's lifetime, no extend, bake or image build; one arch per provider; unverified until the live run: envd's root user, 75 s of exec silence, root makes a network namespace, the injected envd starts in the box image) | 130, built | [prepareImage][pi] |
 | [DigitalOcean MicroVMs](https://docs.digitalocean.com/products/microvms) | a microVM running one OCI image | blocked (the idle pause can't be switched off; exec would also need a shim of ours over the pty console) | about 300 if the pause could be switched off | [packed labels][pl], [prepareImage][pi] |
 | [Fly Machines](https://docs.fly.io/machines/api/machines-resource) | KVM microVMs from an OCI image | blocked (`exec`: answers once the command ends) | n/a | none |
 | [Fly.io Sprites](https://docs.fly.io/sprites) | persistent Linux VMs that sleep when idle | built (`src/sprites.ts`, a sandbox alone: no image or snapshot a create can name, so no desktop or Archil; `extend` left out; unverified until the live run: amd64, a label string's 64 bytes, a taken name's 409, root and its network namespace, 75 s of exec silence, an exec keeping a sprite awake) | 304, built | [framedExec][fe], [packed labels][pl] |
@@ -242,17 +243,26 @@ provider spec.
 
 - **Rents:** software you run: KVM microVMs restored from template snapshots, behind a REST API that speaks E2B's
   control-plane API, with E2B's envd in the guest ([README](https://github.com/TencentCloud/CubeSandbox)).
-- **Exec:** envd, as E2B's host reads it ([exec shapes](PROVIDERS.md#exec-shapes-that-work), first row). `src/e2b.ts`
-  takes no API URL and doesn't export its host, so a Cube provider copies it.
-- **Lifetime:** the janitor's, by its label. Cube's only timer is an idle window that a call re-sets, and a create's
-  `timeout: -1` switches it off ([lifecycle](https://github.com/TencentCloud/CubeSandbox/blob/master/docs/guide/lifecycle.md)),
+- **Built:** `src/cube.ts`, a `CubeHost` that is E2B's host (`E2BHost`, exported for it) given Cube's descriptor and
+  `E2BCompatible`: the cluster's API URL and sandbox domain, the janitor's lifetime, the cluster's arch. Its keys are the
+  names Cube's SDKs read: `CUBE_API_KEY`, `CUBE_API_URL`, `CUBE_SANDBOX_DOMAIN`, `CUBE_TEMPLATE_ID`.
+- **Exec:** envd, as E2B's host reads it ([exec shapes](PROVIDERS.md#exec-shapes-that-work), first row): Cube's envd
+  serves the same process service, `SendInput`, `CloseStdin` and `SendSignal` among it
+  ([process.proto](https://github.com/TencentCloud/CubeSandbox/blob/master/cube-envd/proto/process.proto)).
+- **Lifetime:** the janitor's, by its label. Cube's only timer is an idle window that inbound traffic re-sets, and a
+  create's or connect's `timeout: -1` switches it off ([lifecycle](https://github.com/TencentCloud/CubeSandbox/blob/master/docs/guide/lifecycle.md)),
   as every timer that ends a quiet machine must be ([create](PROVIDERS.md#the-eleven-members)). With no other timer, a
-  VM whose server is gone stays until the janitor or a person deletes it.
-- **Image:** the published box image registered as a template in [prepareImage](PROVIDERS.md#wire-it-up)
-  ([templates](https://github.com/TencentCloud/CubeSandbox/blob/master/docs/guide/templates.md)). Unverified: that the
-  template API injects envd, and whether envd calls need a per-sandbox token.
-- **Open:** ours, `e2b.ts` taking an API URL and exporting its host (about 120 lines then), and a docs line for a
-  cluster of mixed arch.
+  VM whose server is gone stays until the janitor or a person deletes it. Cube's `unknown` state (booting, an unread node,
+  or an exited main process) reads as starting, so the janitor still ends it. Cube keeps no label change: no extend.
+- **Image:** the published box image registered as a template by the operator, with envd injected
+  (`cubemastercli tpl create-from-image --image <box image> --expose-port 49983 --probe 49983 --probe-path /health
+  --enable-inject-envd`, which writes `/usr/local/bin/envd`;
+  [custom images](https://github.com/TencentCloud/CubeSandbox/blob/master/docs/guide/tutorials/bring-your-own-image.md)),
+  answered by prepareImage. Cube builds templates from an image reference, not E2B's build API, and its template aliases
+  answer in another shape, so there is no image build and no bake.
+- **Open:** the live run, for what the docs don't settle: envd's root user, the exec stream through 75 s of silence,
+  root making a network namespace in a Cube guest, and the injected envd starting beside the box image's command. An
+  Archil mount waits on `/dev/fuse` in a Cube guest. A cluster of mixed arch needs one provider per arch.
 
 ### DigitalOcean MicroVMs
 

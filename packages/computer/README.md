@@ -881,6 +881,7 @@ live under:
   | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
   | `ARCHIL_API_KEY` | Archil's `apiKey`: the key serve's Archil folders take; its `region` is the `archilRegion` setting, with no default and required: serve offers no Archil sandbox until a server names it |
   | `TENSORLAKE_API_KEY` | Tensorlake's `apiKey`: the name Tensorlake's own CLI and SDK read |
+  | `CUBE_API_KEY`, `CUBE_API_URL`, `CUBE_SANDBOX_DOMAIN`, `CUBE_TEMPLATE_ID` | Cube Sandbox's `apiKey`, `apiUrl`, `domain` and `template`, all required: the names Cube's own SDKs read; `CUBE_TEMPLATE_ID` is Cube's `imageEnv` too |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -4034,6 +4035,57 @@ The provider strips the API key from the child environment. The control socket a
 Run the [conformance suite](src/conformance/tensorlake.ts) with `AGENTRUN_COMPUTER_LIVE_TENSORLAKE=1` and
 `COMPUTER_TENSORLAKE_API_KEY` for a dedicated test project. Use `--kind sandbox --concurrency 4` between
 the shared sweep's before and after checks. A project key used for normal operations never enables the suite.
+
+## Cube Sandbox
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// Every setting is the caller's to pass (serve's CUBE_API_KEY, CUBE_API_URL, CUBE_SANDBOX_DOMAIN, CUBE_TEMPLATE_ID).
+const cube = await providerFor("cube", { apiKey, apiUrl, domain, template });
+const image = await cube.prepareImage();
+const made = await cube.create({ image: image.value, lifetimeMs: 600_000, network: "none" }, { requestId: "r1#3" });
+```
+
+A Cube computer is a sandbox or a desktop on a [Cube Sandbox](https://github.com/TencentCloud/CubeSandbox) cluster you
+run: a KVM microVM restored from a template, behind an API server that speaks E2B's control-plane API, with E2B's envd in
+the guest. So `src/cube.ts` is E2B's host (`E2BHost`, `src/e2b.ts`) over the same `e2b` SDK, given Cube's descriptor
+and `E2BCompatible`: the cluster's API (`apiUrl`, https, its API server's port 3000 by default) and the domain CubeProxy
+serves each sandbox under (`domain`, `<port>-<sandbox id>.<domain>`). Exec, upload and ports are E2B's: root's process
+through envd's process service, files through envd's file API, and a port through CubeProxy with the sandbox's
+`e2b-traffic-access-token`, since every sandbox is made with its public traffic off.
+
+Three things differ from E2B, each from [Cube's docs](https://github.com/TencentCloud/CubeSandbox/tree/master/docs/guide):
+
+- **The timer is an idle window, so it is off.** Cube's `timeout` fires after that many seconds without inbound traffic,
+  and a bridge sits silent for minutes, so every create and connect passes `timeoutMs: -1000`, which the SDK sends as
+  `timeout: -1`, Cube's never. The janitor ends each computer at its deadline label (`lifetime: "janitor"`, at most 30
+  days, a day by default). A computer whose server is gone stays until a janitor's sweep or a person deletes it.
+  Cube's `unknown` state (still booting, a node it can't read for now, or a main process that exited) reads as
+  `starting`, never `gone`, so the janitor still ends it.
+- **The deadline can't move.** Cube keeps no label change: no `extend`.
+- **The image is the operator's template.** Cube builds templates from an image reference with its own CLI, not E2B's
+  build API, and its template aliases answer in another shape, so there is no image build and no bake. Register the box
+  image (`box-image.ts` `boxImageRef()`) once, with envd injected, and set its id as `CUBE_TEMPLATE_ID`:
+
+  ```sh
+  cubemastercli tpl create-from-image --image ghcr.io/parcha-ai/agentrun-box:<recipe hash> \
+    --writable-layer-size <size> --expose-port 49983 --probe 49983 --probe-path /health --enable-inject-envd
+  ```
+
+  The writable layer is the room a computer has for what it writes, its run's folder included: size it for the work.
+  `prepareImage()` answers that template, with no call. The injected envd is `/usr/local/bin/envd`, made root's alone
+  with the rest of `/usr/local` at create.
+
+`arch` is the cluster's machines' (`amd64` by default, or `arm64`), for the daemon this provider uploads; a cluster of
+both needs a provider for each. No Archil mount yet: no live run has shown a Cube guest opens `/dev/fuse`. Not yet run on
+a live cluster: envd's root user, the exec stream through 75 s of silence, root making a network namespace in a guest,
+and the injected envd starting beside the box image's command are unverified until then.
+
+Run the [conformance suite](src/conformance/cube.ts) with `AGENTRUN_COMPUTER_LIVE_CUBE=1` and the cluster's settings as
+`COMPUTER_CUBE_API_KEY`, `COMPUTER_CUBE_API_URL`, `COMPUTER_CUBE_SANDBOX_DOMAIN` and `COMPUTER_CUBE_TEMPLATE_ID`, between
+the shared sweep's before and after checks; extend is skipped. Start with the exec pre-check on one sandbox:
+`pnpm --filter @parcha/agentrun-computer run conformance --provider ./packages/computer/dist/cube.js --exec-stream --machine <sandbox id>`.
 
 ## Northflank
 

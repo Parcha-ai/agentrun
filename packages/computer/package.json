@@ -17,7 +17,8 @@
     "northflank",
     "maritime",
     "freestyle",
-    "tensorlake"
+    "tensorlake",
+    "cube"
   ],
   "type": "module",
   "license": "Apache-2.0",
@@ -123,6 +124,10 @@
     "./tensorlake": {
       "types": "./dist/tensorlake.d.ts",
       "default": "./dist/tensorlake.js"
+    },
+    "./cube": {
+      "types": "./dist/cube.d.ts",
+      "default": "./dist/cube.js"
     },
     "./orgo": {
       "types": "./dist/orgo.d.ts",
