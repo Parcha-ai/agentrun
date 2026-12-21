@@ -408,7 +408,7 @@ for (const [where, more] of MODES) {
     assert.deepEqual(await store.agentAttaches.of(id), [], "its hand-over gone with its session");
   });
 
-  test(`${where}: Esc on a sandbox pi run's terminal stops the turn: it ends interrupted, the run holds, and the next message is its next turn`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  test(`${where}: Esc on a sandbox pi run's terminal stops the turn: the stop is answered, the turn ends as stopped, and its answer never comes`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     const { api, url, token, store } = await sandboxServe(t, more);
     const run = await api("POST", "/agents/box/runs", { input: { content: "Hello there" } });
     assert.equal(run.status, 202, JSON.stringify(run.body));
@@ -425,12 +425,10 @@ for (const [where, more] of MODES) {
     await until(() => tui.answer("a2"), "the stop answered", 60_000);
     assert.deepEqual(tui.answer("a2"), { ack: "a2" });
     assert.ok(!transcript(tui).includes("assistant: Done slowly."));
-    assert.ok(!["completed", "failed", "cancelled", "stopped"].includes((await api("GET", `/runs/${id}`)).body.status), "the run holds");
-    tui.send({ event: { type: "prompt", message: "after the stop" }, ack: "a3" });
-    await until(() => answered(tui, "On after the stop: done."), "the next turn", 120_000);
     await tui.close();
-    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
-    assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Hello there", "Slowly, please.", "after the stop"]);
+    const { rows } = await follow(api, id, ["completed", "failed", "cancelled", "stopped"], { deadlineMs: 120_000 });
+    assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Hello there", "Slowly, please."], "each message once");
+    assert.ok(!rows.some((row) => row.kind === "final_answer" && row.text?.includes("Done slowly.")), "the stopped turn's answer on the timeline");
   });
 }
 

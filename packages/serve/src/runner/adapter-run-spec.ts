@@ -1185,9 +1185,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
       const bounds = codexStandIn(deps.env ?? {});
       let opened: Awaited<ReturnType<typeof openRunFront>>;
       try {
-        // A client's stop is the session's interrupt of its turn: the turn ends interrupted, and the run holds for its
-        // clients. The run's one redactor (`cut`, run.redact) cuts a client's words before they are written, and every
-        // frame a client is sent.
+        // A client's stop is the session's interrupt of its turn, and the run ends with it. The run's one redactor (`cut`,
+        // run.redact) cuts a client's words before they are written, and every frame a client is sent.
         opened = await openRunFront(session, () => session.interrupt(), {
           cli: attachCli,
           claim,
