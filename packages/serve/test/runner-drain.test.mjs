@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { sendCommand } from "../dist/runner/commands.js";
+import { createDispatchLoop } from "../dist/runner/dispatch.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { observed, queue, recorder, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
@@ -68,12 +69,12 @@ function heldTurns({ clients = false } = {}) {
 }
 
 /** A runner over its own store with run-1 queued and claimed, its loop's turn in flight. */
-async function holding(t, drainMs, { clients } = {}) {
+async function holding(t, drainMs, { clients, wrap = (createLoop) => createLoop, liveView = false } = {}) {
   const { server, runners: [store] } = await stores();
   await queue(server, "run-1");
   const turns = heldTurns({ clients });
   const events = [];
-  const runner = startRunner({ store: observed(store, recorder()), createLoop: turns.createLoop, name: "runner-a", onEvent: (event) => events.push(event), drainMs, ...TIMING });
+  const runner = startRunner({ store: { ...observed(store, recorder()), ...(liveView ? { live: store.live } : {}) }, createLoop: wrap(turns.createLoop), name: "runner-a", onEvent: (event) => events.push(event), drainMs, ...TIMING });
   t.after(() => {
     for (const loop of turns.loops) loop.finishTurn();
     return runner.close();
@@ -157,4 +158,17 @@ test("a run held for clients (a TUI's session) is stopped for a shutdown at once
   assert.deepEqual(events.filter((event) => event.type === "drained"), [], "nothing was drained");
   const row = await server.runs.get("run-1");
   assert.deepEqual([row.state, row.runner], ["running", null], "released still running, for the next claim to resume");
+});
+
+// The wrappers a real run's loop comes through: the dispatch (childLoops builds each run's loop with it) and, over it, the
+// runner's live ticker (on by default over a store with a live view). The close sees the hold only if both hand it on.
+test("a held run behind the dispatch and the live ticker is still handed back at once when its runner closes", async (t) => {
+  const launchOf = async () => ({ body: { input: { content: "hi" }, title: "t", place: { mode: "runner" }, harness: "pi" } });
+  const wrap = (createLoop) => createDispatchLoop({ launchOf, resolve: async () => createLoop });
+  const { server, runner, loop, events } = await holding(t, 600_000, { clients: true, wrap, liveView: true });
+  assert.equal(typeof loop.deps.live, "function", "the live ticker wraps the loop");
+  await within(runner.close(), 20_000, "the close resolved at once, not at the drain's 10 minute bound");
+  assert.deepEqual(loop.stopCalls.map((reason) => reason.kind), ["shutdown"]);
+  assert.deepEqual(events.filter((event) => event.type === "drained"), [], "nothing was drained");
+  assert.deepEqual([(await server.runs.get("run-1")).state, (await server.runs.get("run-1")).runner], ["running", null]);
 });

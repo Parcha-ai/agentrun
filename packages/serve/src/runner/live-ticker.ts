@@ -176,6 +176,7 @@ export function withLiveTicker(store: { readonly live: Live }, createLoop: LoopF
         command: (command) => loop.command(command),
         stop: (reason) => loop.stop(reason),
         keepsComputer: (reason) => loop.keepsComputer?.(reason) ?? false,
+        heldForClients: () => loop.heldForClients?.() ?? false,
         closing: () => loop.closing?.(),
         // The close's last kill of what a loop left running (Runner.close) reaches the loop through this one too.
         killNow: () => loop.killNow?.(),
