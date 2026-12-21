@@ -1197,7 +1197,7 @@ for (const path of ["decision", "rank", "guard"]) for (const [name, options, usd
   const held = heldJev(hostedJev(env), f.store, claim, env, runnerLedger(f.store, claim, 1), () => {}, async () => true);
   const ctx = { decisionId: "d", signal: AbortSignal.timeout(10_000), deadlineMs: 10_000 };
   const url = "https://example.test";
-  const model = path === "decision" ? "jev-1.14.0" : "jev-1.16.0";
+  const model = "jev-1.16.0";
   const request = path === "decision" ? { ...ask, model } : path === "rank" ? judgeRequest(url, "find it", ["one"]) : pageGuardRequest(url, 200, "page");
   const bytes = Buffer.byteLength(JSON.stringify({ state: request.state, questions: request.questions }));
   const reserved = Math.ceil(bytes * 0.042);

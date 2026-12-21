@@ -411,6 +411,9 @@ export interface RunView {
   finishing?: Status;
   cancel: boolean;
   working: boolean;
+  /** A runner holds the run's claim now (a running run's live claim): its loop still has the run, between turns too (a
+   *  session it holds for its attached clients). */
+  held?: boolean;
   submitted: number;
   updatedAt: string;
   rows: readonly TimelineEvent[];
@@ -616,8 +619,10 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   // An active agentrun.budget park makes the run wait for a raise.
   if (facts.budgetWaiting()) return { status: "input_required", state: "waiting" };
   // Every message's turn is over and the newest one's ended interrupted, with no stop of the person's saying so (the
-  // harness ended it on its own): the run waits for the person, as after a stop, never working for good.
-  if (run.kind === "agentic" && run.submitted === 0 && run.turns.end()?.status === "interrupted") return { status: "input_required", state: "idle" };
+  // harness ended it on its own): the run waits for the person, as after a stop, never working for good. Not while a
+  // runner still holds it: a client's interrupt (an attached TUI's Esc) ends the turn alone, and the loop holds the run
+  // for its clients as after a completed turn, so it reads as that does, between turns (adapter-loop.ts holdForClients).
+  if (run.kind === "agentic" && run.submitted === 0 && !run.held && run.turns.end()?.status === "interrupted") return { status: "input_required", state: "idle" };
   // A cap refusal recorded only in the turn's end also makes the run wait for a raise.
   if (pausedAt(run) !== undefined) return { status: "input_required", state: "waiting" };
   // Its agent asked for the person in its browser (browser-person.ts): its turn is still open, the tool call waiting for

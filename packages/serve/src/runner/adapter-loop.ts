@@ -22,7 +22,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
@@ -1312,7 +1312,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let holdIdle = false;
   /** A woken run's paused words are off its row. */
   let resumed = false;
-  const holdForClients = async (closed: Promise<unknown>): Promise<boolean> => {
+  /** `markHold`: told once, at the first look that finds the run held (a client that attached after the turn's end read
+   *  none): the hold's row (HELD_FOR_CLIENTS) written then. */
+  const holdForClients = async (closed: Promise<unknown>, markHold?: () => void): Promise<boolean> => {
     const attached = specNow?.attached;
     holdIdle = false;
     if (!attached) return false;
@@ -1334,7 +1336,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const waiting = () => afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed;
     try {
       for (;;) {
-        ended = await holdWhile(() => attached.held() && waiting(), [stopping, shut]);
+        ended = await holdWhile(() => {
+          const go = attached.held() && waiting();
+          if (go && markHold) {
+            markHold();
+            markHold = undefined;
+          }
+          return go;
+        }, [stopping, shut]);
         if (ended || !waiting() || !attached.idle?.()) break;
         // Nothing to do, unless a background command still runs or a person holds the computer.
         const busy = heldNow !== undefined || computerNow !== undefined || specNow?.neverWaits !== undefined || (await attached.busy?.()) === true;
@@ -3628,6 +3637,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           askCut.done();
           // What the model said last, on the record before the run's end.
           await record?.flushText();
+          // A turn that ended interrupted on a run its clients hold (an attached TUI's Esc): said before its end, so the run
+          // reads between turns from that end on (store-view heldForClients), never waiting on a person. Not for a live
+          // claim alone: an unattached run whose harness interrupted its turn holds for no one, and its loop ends it.
+          const [markOn, markRootId] = [harness, root.id];
+          const markHeld = () => markOn.commit((tx) => tx.appendEntry(markRootId, { kind: HOST_PHASE, data: { summary: HELD_FOR_CLIENTS, at: now() } }), context);
+          const heldMarked = outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached?.held() === true;
+          if (heldMarked) await markHeld();
           // The turn's end on the record, after its last text: a CLI run reads working until here.
           await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error));
           await harness.waitForIdle(context);
@@ -3688,7 +3704,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await harness.commit((tx) => tx.appendEntry(rootId, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "the turn gave no answer (failed)", now())] as never }), context);
             turn = sendAfterTurn(gate, afterTurn.shift()!);
             continue;
-          } else if (outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached && ((await holdForClients(harness.closed)) || heldClosed)) {
+          } else if (outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached && ((await holdForClients(harness.closed, heldMarked ? undefined : () => void markHeld().catch(() => undefined))) || heldClosed)) {
             // The session closed under the hold: as after a completed turn's hold (afterHold), a pass again on a kernel
             // fault, else the run ends as a closed session does; nothing taken is sent on it.
             if (heldClosed) {

@@ -9,8 +9,8 @@ import type { RunnerStore } from "./store-port.js";
 const harnesses = new Set<string>([...HARNESSES, ...SDK_RUNTIMES, "claude-code", "antigravity", "cursor", "goose"]);
 // Hosted catalog IDs, independent of workspace model aliases or a user's provider key.
 const models = new Set([
-  "claude-fable-5", "claude-fable-5-2", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
-  "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5-20251101", "claude-sonnet-5-5",
+  "claude-fable-5", "claude-fable-5-2", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
+  "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5-20251101", "claude-sonnet-5-6", "claude-sonnet-5-5",
   "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet-4-5-20250929", "claude-haiku-5-5",
   "claude-haiku-4-5-20251001", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol",
   "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",

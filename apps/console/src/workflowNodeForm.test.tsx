@@ -1982,6 +1982,16 @@ describe("conditions and required fields in the step panel", () => {
     expect(out.contains(document.activeElement)).toBe(true);
   });
 
+  it("opens a late advanced issue without taking the field being edited", () => {
+    const at = { initial: allKinds, path: "/root/steps/1", onDoc: vi.fn<Edit>() };
+    const host = mount(at.initial, at.path, at);
+    const label = textControl(host, "label");
+    act(() => label.focus());
+    act(() => root!.render(createElement(Host, { ...at, issues: [{ path: "/root/steps/1/out", message: "Choose a format" }] })));
+    expect(fieldOf(host, "out").closest("details")?.open).toBe(true);
+    expect(document.activeElement).toBe(label);
+  });
+
   it("does not add a rule to an existing sift, even on blur", async () => {
     const onDoc = vi.fn<Edit>();
     const original = JSON.stringify(allKinds);

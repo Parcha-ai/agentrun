@@ -8,7 +8,7 @@ import { waitingForRunner } from "./capacity.js";
 import { idlePaused } from "./idle-pause.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, withFailureReason } from "./end-evidence.js";
-import { CAPS, type EntryLike, isMessageRow, rootAnswerRow, type TimelineEvent } from "./timeline/index.js";
+import { CAPS, type EntryLike, HOST_PHASE, isMessageRow, rootAnswerRow, type TimelineEvent } from "./timeline/index.js";
 import { runLink } from "./console-links.js";
 import { redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
 import { structuredAnswer } from "./answer-json.js";
@@ -70,7 +70,7 @@ import { idleBooking, inFlightBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions, receiptIdOf } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, type CostWords, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
-import { capNowOf, type EndData, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
+import { capNowOf, type EndData, HELD_FOR_CLIENTS, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
@@ -149,6 +149,12 @@ export interface ViewDeps {
 const STATUS_OF: Record<Exclude<RunReadState, "running">, Status> = { completed: "completed", failed: "failed", escalated: "completed", stopped: "cancelled" };
 /** A settled run's v2 status from its row alone (STATUS_OF), the status its view reads (statusOf returns the outcome
  *  first); undefined for a run still going, whose status only its journal says. */
+/** Whether the run's loop holds it for its attached clients after its newest turn (adapter-loop.ts HELD_FOR_CLIENTS, written
+ *  just before that turn's end): a live claim alone is no hold (the loop ending an unattached run's interrupted turn). */
+export const heldForClients = (entries: readonly { readonly kind: string; readonly data?: unknown }[]): boolean => {
+  const held = entries.findLastIndex((entry) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === HELD_FOR_CLIENTS);
+  return held >= 0 && held > entries.findLastIndex((entry) => entry.kind === KINDS.turnStart);
+};
 export const settledStatusOf = (state: RunReadState): Status | undefined => (state === "running" ? undefined : STATUS_OF[state]);
 /** How long to wait before rebuilding a listing after an unreadable sign-in or tool report
  *  (listingOverStore), or a failed build (run-listing.ts). */
@@ -784,6 +790,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     // A cancel is the run's outcome 'cancelled', never its state alone: a person's stop is stopped too, and is no cancel.
     cancel: runRow.outcome === "cancelled" || cancelling,
     working,
+    ...(!terminal && live && heldForClients(records.entries) ? { held: true } : {}),
     submitted,
     updatedAt: iso(updatedAtMs),
     rows,
