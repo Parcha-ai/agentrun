@@ -633,6 +633,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       args: [...codex.args, 'app-server', '--stdio'],
       cwd,
       signal: ctx.signal,
+      // A platform stopping the host's container signals every process in it, and an app-server that exits takes a running
+      // script's output with it: this one is ended by the drive alone, after the host's drain.
+      holdStops: true,
       env: {
         ...(spec.env ?? {}),
         ...(spec.appServerEnv ?? {}),

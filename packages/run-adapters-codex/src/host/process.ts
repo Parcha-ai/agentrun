@@ -78,6 +78,10 @@ export interface MachineSpawn {
   cwd?: string;
   signal?: AbortSignal;
   isolatedCommands?: boolean;
+  /** The child is not ended by the stop signals a platform sends every process of a container it stops (TERM, INT, HUP):
+   *  they are blocked as it starts, where this machine can (GNU env), and its kill() sends SIGKILL. For a child whose
+   *  turn goes on while its host drains. */
+  holdStops?: boolean;
 }
 
 /** A line-complete tail of a file in one of the machine's directories. */
