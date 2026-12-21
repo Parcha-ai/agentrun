@@ -1572,9 +1572,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const keyed = launchedKey ? { modelKeyUsd: keyNow } : {};
           // With `leastCapUsd` (a request the cap or the key would cut, and the least cap that sends it whole), only while
           // the ceiling reaches that cap: past it, no raise the host makes sends the request whole, and it is cut as before.
+          // Never while the run reflects (its end-of-run step, under learning's own ceiling): a refusal there drops the
+          // learning (learningRefused), it never parks for a raise, so the request is cut as before.
           const keyGrows = (leastCapUsd?: number): boolean => {
             const cap = capNow();
             const ceiling = ceilingNow();
+            if (leastCapUsd !== undefined && claimPhase.reflecting) return false;
             return cap !== undefined && ceiling !== undefined && ceiling > cap + CAP_TOLERANCE && (leastCapUsd === undefined || leastCapUsd <= ceiling + CAP_TOLERANCE);
           };
           return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...(drainReports && { reportSignal: reports.signal }), ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, compiling: learnsPastCap, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
