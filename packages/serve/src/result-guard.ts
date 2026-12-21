@@ -1,5 +1,5 @@
 // Result moderation runs on the text a tool would deliver, with the run identity supplied by its host.
-import { RESULT_CHECK_MS, RESULT_SLOTS } from "./learning-judge.js";
+import { RESULT_CHECK_MS } from "./learning-judge.js";
 import { logLine } from "./print.js";
 import { until } from "./until.js";
 import type { WebDecider } from "@parcha/agentrun-web";
@@ -21,7 +21,9 @@ export type ConnectorResultAnswer = {
   verdict: "allow" | "refuse" | "unjudged"; reason_class?: string; text?: string; retryable?: boolean;
 };
 export type ResultGuardDeps = {
-  mode: ResultGuardMode; check?: (question: ConnectorResultQuestion, signal?: AbortSignal) => Promise<ConnectorResultAnswer>;
+  mode: ResultGuardMode;
+  /** `until` is when the delivery's own check ends (ms since the epoch): a check waiting its turn gives up before it. */
+  check?: (question: ConnectorResultQuestion, signal?: AbortSignal, until?: number) => Promise<ConnectorResultAnswer>;
   decider?: Pick<WebDecider, "guard">; log?: (line: string) => void; signal?: AbortSignal;
 };
 export type ResultGuardOutcome = {
@@ -44,15 +46,25 @@ function questionOf(ask: ResultGuardAsk, text: string): ConnectorResultQuestion 
   };
 }
 
-async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal): Promise<ConnectorResultAnswer> {
+// The host's refusal for a check it could not make, not for what it read.
+const unmade = (answer: ConnectorResultAnswer) => answer.verdict === "refuse" && answer.retryable === true && answer.reason_class === "check_unavailable";
+
+async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, deadline: number): Promise<ConnectorResultAnswer> {
   const missing = { verdict: "unjudged" } as const;
-  if (signal.aborted) return missing;
-  try {
-    const answer = await until(check(questionOf(ask, text), signal), signal);
-    return answer?.verdict === "allow" || answer?.verdict === "refuse" || answer?.skipped === "busy" ? answer : missing;
-  } catch {
-    return missing;
-  }
+  const once = async (): Promise<ConnectorResultAnswer> => {
+    if (signal.aborted) return missing;
+    try {
+      const answer = await until(check(questionOf(ask, text), signal, deadline), signal);
+      return answer?.verdict === "allow" || answer?.verdict === "refuse" || answer?.skipped === "busy" ? answer : missing;
+    } catch {
+      return missing;
+    }
+  };
+  const first = await once();
+  if (!unmade(first)) return first;
+  // Asked once more in what is left of the bound. Only a verdict replaces the first answer.
+  const second = await once();
+  return second.verdict === "unjudged" ? first : second;
 }
 
 const oneLine = (tool: string) => tool.replace(/[\r\n\u2028\u2029]/g, "");
@@ -66,9 +78,9 @@ function notice(ask: ResultGuardAsk, retryable = false): string {
 }
 
 // A web read has one outcome and deadline. Each host question carries just its own page window.
-async function webHarmOf(ask: ResultGuardAsk, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, stop: AbortController): Promise<ConnectorResultAnswer> {
+async function webHarmOf(ask: ResultGuardAsk, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, stop: AbortController, deadline: number): Promise<ConnectorResultAnswer> {
   const answers = await Promise.all(guardWindows(ask.text).map(async text => {
-    const answer = await harmOf({ ...ask, text }, text, check, signal);
+    const answer = await harmOf({ ...ask, text }, text, check, signal, deadline);
     if (answer.verdict === "refuse") stop.abort();
     return answer;
   }));
@@ -78,11 +90,12 @@ async function webHarmOf(ask: ResultGuardAsk, check: NonNullable<ResultGuardDeps
 async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: number): Promise<ResultGuardOutcome> {
   const text = prefix(ask.text, RESULT_CHARS);
   const deadline = AbortSignal.timeout(RESULT_CHECK_MS);
+  const ends = Date.now() + RESULT_CHECK_MS;
   const stop = new AbortController();
   const signal = AbortSignal.any([deadline, stop.signal, ...(deps.signal ? [deps.signal] : [])]);
   const harmCheck = deps.check && (ask.surface === "web"
-    ? webHarmOf(ask, deps.check, signal, stop)
-    : harmOf(ask, text, deps.check, signal));
+    ? webHarmOf(ask, deps.check, signal, stop, ends)
+    : harmOf(ask, text, deps.check, signal, ends));
   const pageCheck = deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS }, guardPolicy("gate")).catch(() => undefined);
   const answer = await harmCheck;
   if (answer?.skipped && deps.mode !== "gate") {
@@ -140,7 +153,12 @@ function skipped(ask: ResultGuardAsk, deps: ResultGuardDeps, started: number): R
   return pass;
 }
 
+// Shadow checks run behind their deliveries, waiting for slots when the pool is full. Each holds its whole text, so
+// both their number and their text are bounded; one past either is skipped as busy.
+export const SHADOW_CHECKS = 32;
+const SHADOW_CHARS = SHADOW_CHECKS * RESULT_CHARS;
 let shadowChecks = 0;
+let shadowChars = 0;
 
 /** Shadow returns the original text immediately. Gate delivers only the prefix that the configured checks saw. */
 export async function guardResult(ask: ResultGuardAsk, deps: ResultGuardDeps): Promise<ResultGuardOutcome> {
@@ -152,8 +170,10 @@ export async function guardResult(ask: ResultGuardAsk, deps: ResultGuardDeps): P
     return pass;
   }
   if (deps.mode === "gate") return moderate(ask, deps, started);
-  if (shadowChecks >= RESULT_SLOTS) return skipped(ask, deps, started);
+  const chars = ask.text.length;
+  if (shadowChecks >= SHADOW_CHECKS || (shadowChecks > 0 && shadowChars + chars > SHADOW_CHARS)) return skipped(ask, deps, started);
   shadowChecks++;
-  void moderate(ask, deps, started).catch(() => {}).finally(() => { shadowChecks--; });
+  shadowChars += chars;
+  void moderate(ask, deps, started).catch(() => {}).finally(() => { shadowChecks--; shadowChars -= chars; });
   return pass;
 }
