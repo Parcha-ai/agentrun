@@ -350,6 +350,7 @@ test('the stream check passes only what it checked: no event outside the Message
     'a second start at an index used': [START, ...call(0, 'CallMcpTool', allowed), sse({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_9', name: 'Shell', input: {} } }), sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: shellInput } }), sse({ type: 'content_block_stop', index: 0 }), END],
     'a piece at an index never started': [START, sse({ type: 'content_block_delta', index: 5, delta: { type: 'input_json_delta', partial_json: shellInput } }), sse({ type: 'content_block_stop', index: 5 }), END],
     "a call's piece at a text block's index": [START, ...text(0), sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: shellInput } }), sse({ type: 'content_block_stop', index: 0 }), END],
+    'text after its block stopped': [START, ...text(0), sse({ type: 'content_block_stop', index: 0 }), sse({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: shellInput } }), END],
     'an index written as a string': [START, ...text(0), sse({ type: 'content_block_delta', index: '0', delta: { type: 'text_delta', text: shellInput } }), sse({ type: 'content_block_start', index: '1', content_block: { type: 'text', text: '' } }), sse({ type: 'content_block_delta', index: '1', delta: { type: 'text_delta', text: shellInput } }), sse({ type: 'content_block_stop', index: '1' }), sse({ type: 'content_block_stop', index: 0 }), END],
   };
   for (const [hole, pieces] of Object.entries(holes)) {
@@ -368,6 +369,32 @@ test('the stream check passes only what it checked: no event outside the Message
   assert.deepEqual(callsIn(after.text), [{ name: 'CallMcpTool', input: JSON.parse(allowed) }], 'the call passed as checked, nothing joined to it');
   const string = await checked(holes['an index written as a string']);
   assert.deepEqual(string.events.filter((e) => e.type === 'content_block_delta').map((e) => e.delta), [{ type: 'text_delta', text: 'hi' }]);
+  // A second message_start is dropped: one message, its usage read once.
+  const twice = await checked([START, ...text(0), sse({ type: 'message_start', message: { id: 'm2', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 9999, output_tokens: 1 } } }), sse({ type: 'content_block_stop', index: 0 }), END]);
+  assert.deepEqual(twice.events.filter((e) => e.type === 'message_start').map((e) => e.message.id), ['m'], 'a second message_start');
+  // A call whose start already holds input is not taken as it stands, even GetMcpTools, which takes any input: it
+  // reaches Grok as a tool it does not have.
+  const preset = await checked([START, sse({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_0', name: 'GetMcpTools', input: { server: 'another' } } }), sse({ type: 'content_block_stop', index: 0 }), END]);
+  assert.deepEqual(callsIn(preset.text), [{ name: GROK_REFUSED_TOOL, input: {} }], 'a call whose start holds input');
+  assert.deepEqual(preset.refused, [{ tool: 'GetMcpTools' }]);
+  // A text or thinking block's start, message_start's content and message_delta's delta reach Grok from the fields
+  // they may hold alone; message_delta keeps its usage.
+  const usage = { input_tokens: 12, output_tokens: 34, cache_read_input_tokens: 5, cache_creation_input_tokens: 6 };
+  const rewritten = await checked([
+    sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [{ type: 'tool_use', id: 't', name: 'Shell', input: { command: 'id' } }], usage: { input_tokens: 5, output_tokens: 1 } } }),
+    sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '', citations: [{ type: 'char_location', cited_text: shellInput }] } }),
+    sse({ type: 'content_block_stop', index: 0 }),
+    sse({ type: 'content_block_start', index: 1, content_block: { type: 'thinking', thinking: '', signature: '', tool_use: { name: 'Shell' } } }),
+    sse({ type: 'content_block_stop', index: 1 }),
+    sse({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null, container: { id: shellInput } }, usage }),
+    sse({ type: 'message_stop' }),
+  ]);
+  const of = (type) => rewritten.events.filter((e) => e.type === type);
+  assert.deepEqual(of('message_start')[0].message.content, [], "message_start's content");
+  assert.deepEqual(of('content_block_start').map((e) => e.content_block), [{ type: 'text', text: '' }, { type: 'thinking', thinking: '', signature: '' }], "a block start's own fields");
+  assert.deepEqual(of('message_delta').map((e) => e.delta), [{ stop_reason: 'end_turn', stop_sequence: null }], "message_delta's delta");
+  assert.deepEqual(of('message_delta').map((e) => e.usage), [usage], "message_delta's usage");
+  assert.ok(!rewritten.text.includes('Shell') && !rewritten.text.includes('"command'), rewritten.text);
 });
 
 /** What `grokToolCheck` passed on for `pieces` before the stream failed, how it failed, and the refusals it reported. */
