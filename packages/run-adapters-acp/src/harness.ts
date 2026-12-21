@@ -31,7 +31,7 @@ import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
-import { agentWay, argvOf, childrenListed, endBelow, groupsSeen, ownProcesses, startOf, strayOf, type SeenGroups } from "./host/own-processes.js";
+import { agentWay, argvOf, childrenListed, endBelow, groupsSeen, launchSeen, ownProcesses, strayOf } from "./host/own-processes.js";
 import { helpersAmong, resolveHelpers, type ResolvedHelper } from "./host/own-helpers.js";
 
 /** The agent's session id, one record each time a new agent session is opened. */
@@ -935,13 +935,12 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           const own = [recipe.command, ...(recipe.args ?? [])];
           const layers = agent.layers;
           // The groups processes below the launch were seen in, each with its members (a helper that calls setsid leaves
-          // the agent's): a trip or a stop ends them. The launch's own group among them, for an agent that ends first and
-          // leaves a helper in it.
-          const rootStart = startOf(pid);
-          const groups: SeenGroups = new Map(rootStart === undefined ? [] : [[pid, new Map([[pid, rootStart]])]]);
+          // the agent's), and the sessions made below it: a trip or a stop ends them. The launch's own group and session
+          // among them, for an agent that ends first and leaves a helper in it.
+          const { start: rootStart, seen } = launchSeen(pid);
           const look = () => {
             const below = ownProcesses(pid);
-            groupsSeen(below, groups);
+            groupsSeen(below, seen);
             // Kept only once the start has found it (rt.ownFind, after initialize): until then it is read afresh on
             // each look. A launcher script read before it execs another program (`/bin/sh launch.sh`) has the shape of
             // an agent run by its #! line, and a way kept from that look would let what it runs pass for the agent.
@@ -961,7 +960,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           // a trip or an abort.
           rt.ownEnd = () => {
             try {
-              endBelow(pid, rootStart, groups);
+              endBelow(pid, rootStart, seen);
             } catch (error) {
               log("acp: the last look below the agent failed part way; each process it stopped was killed", { error: said(error) });
             }

@@ -28,6 +28,8 @@ export interface OwnProcess {
   readonly ageMs?: number;
   /** Its process group (/proc/<pid>/stat's field 5): its own pid when it leads one (setsid, setpgid). */
   readonly group?: number;
+  /** Its session (field 6): its own pid when it leads one (setsid). */
+  readonly session?: number;
   /** When it started, in clock ticks since boot (field 22): with its pid, which process this is. */
   readonly start?: number;
 }
@@ -42,18 +44,24 @@ const USER_HZ = 100;
  *  execs, and works on its own, is found. */
 export const EXEC_GRACE_MS = 1_000;
 
-/** /proc/<pid>/stat's state, flags, process group and start time; undefined when it cannot be read. */
-const statOf = (read: (path: string) => string, proc: string, pid: number): { state: string; forked: boolean; group: number; start: number } | undefined => {
-  let stat: string;
-  try {
-    stat = read(join(proc, String(pid), "stat"));
-  } catch {
-    return undefined;
-  }
+type Stat = { state: string; forked: boolean; group: number; session: number; start: number };
+
+/** /proc/<pid>/stat's state, flags, process group, session and start time; throws what its read throws. */
+const statRead = (read: (path: string) => string, proc: string, pid: number): Stat => {
+  const stat = read(join(proc, String(pid), "stat"));
   // The name (field 2) is in parentheses and may hold spaces or parentheses: the fields after the last ")" are 3 on.
   const fields = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
   const flags = Number(fields[6]);
-  return { state: fields[0] ?? "", forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, group: Number(fields[2]), start: Number(fields[19]) };
+  return { state: fields[0] ?? "", forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, group: Number(fields[2]), session: Number(fields[3]), start: Number(fields[19]) };
+};
+
+/** statRead, undefined when it cannot be read. */
+const statOf = (read: (path: string) => string, proc: string, pid: number): Stat | undefined => {
+  try {
+    return statRead(read, proc, pid);
+  } catch {
+    return undefined;
+  }
 };
 
 const uptimeMs = (read: (path: string) => string, proc: string): number | undefined => {
@@ -163,8 +171,9 @@ export function ownProcesses(pid: number, { proc = "/proc", cap = 256, read = re
     const pending = Boolean(before?.forked || after?.forked) || argv.length === 0;
     const start = after?.start ?? before?.start;
     const group = after?.group ?? before?.group;
+    const session = after?.session ?? before?.session;
     const ageMs = now !== undefined && start !== undefined && Number.isFinite(start) ? Math.max(0, now - (start * 1000) / USER_HZ) : undefined;
-    out.push({ pid: child, parent, exe, file, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
+    out.push({ pid: child, parent, exe, file, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(Number.isInteger(session) ? { session } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
     queue.push(...childrenOf(proc, child).map((grandchild): [number, number] => [grandchild, child]));
   }
   return out;
@@ -220,36 +229,64 @@ export function strayOf(below: readonly OwnProcess[], way: ReadonlySet<number>, 
   return below.find((p) => !way.has(p.pid) && !(p.pending && p.ageMs !== undefined && p.ageMs < graceMs) && !allowed(p));
 }
 
-/** The process groups seen below the launch, by id, each with the processes read in it: pid to start. */
-export type SeenGroups = Map<number, Map<number, number>>;
+/** What the watch saw below the launch: each process group by id, with the processes read in it (pid to start), and
+ *  each session made below the launch (one the launch leads, or one a process read below it leads), by id. */
+export interface Seen {
+  readonly groups: Map<number, Map<number, number>>;
+  readonly sessions: Set<number>;
+}
 
 type Signal = (pid: number, signal: NodeJS.Signals) => void;
 type EndOptions = { proc?: string; read?: (path: string) => string; kill?: Signal; list?: () => number[] };
 const killProcess: Signal = (pid, signal) => void process.kill(pid, signal);
 const pidsIn = (proc: string) => () => readdirSync(proc).filter((name) => /^\d+$/.test(name)).map(Number);
 
-/** Adds each group a look's processes (`below`) are in to `groups`, each process as a member with its start: what a trip
- *  or a stop ends (endGroups), the agent's own group among them. A member that this look did not reach is kept while it
- *  is still the process read (a helper whose parent ended, which no walk reaches), and dropped once it has ended; a
- *  group with no member left goes. */
-export function groupsSeen(below: readonly OwnProcess[], groups: SeenGroups, { proc = "/proc", read = readText }: { proc?: string; read?: (path: string) => string } = {}): void {
+/** The launch at `root` as the watch first sees it: when it started, its group with it as a member, and its session if
+ *  it leads one (an agent is started in a session of its own). A session it does not lead is the runner's, never one
+ *  made below the launch. */
+export function launchSeen(root: number, { proc = "/proc", read = readText }: { proc?: string; read?: (path: string) => string } = {}): { start: number | undefined; seen: Seen } {
+  const stat = statOf(read, proc, root);
+  const seen: Seen = { groups: new Map(), sessions: new Set() };
+  if (stat === undefined || !Number.isFinite(stat.start)) return { start: undefined, seen };
+  seen.groups.set(stat.group, new Map([[root, stat.start]]));
+  if (stat.session === root) seen.sessions.add(root);
+  return { start: stat.start, seen };
+}
+
+/** Adds each group a look's processes (`below`) are in to `seen`, each process as a member with its start, and each
+ *  session one of them leads: what a trip or a stop ends (endGroups), the agent's own group among them. A member that
+ *  this look did not reach is kept while it is still the process read (a helper whose parent ended, which no walk
+ *  reaches), and dropped once it has ended; a group with no member left goes. */
+export function groupsSeen(below: readonly OwnProcess[], seen: Seen, { proc = "/proc", read = readText }: { proc?: string; read?: (path: string) => string } = {}): void {
   const reached = new Set(below.map((p) => p.pid));
-  for (const [group, members] of groups) {
+  for (const [group, members] of seen.groups) {
     for (const [pid, start] of members) if (!reached.has(pid) && statOf(read, proc, pid)?.start !== start) members.delete(pid);
-    if (members.size === 0) groups.delete(group);
+    if (members.size === 0) seen.groups.delete(group);
   }
   for (const p of below) {
+    if (p.session === p.pid) seen.sessions.add(p.pid);
     if (p.group === undefined || p.start === undefined) continue;
-    const members = groups.get(p.group) ?? new Map<number, number>();
+    const members = seen.groups.get(p.group) ?? new Map<number, number>();
     members.set(p.pid, p.start);
-    groups.set(p.group, members);
+    seen.groups.set(p.group, members);
   }
 }
 
 /** Signal `pid` only if it is still the process read as started at `start` (read again as it is signalled: a pid that
- *  ended and was taken again is another's). Whether it was signalled. A signal that fails (ended, not ours) is let be. */
-function signalIfStill(pid: number, start: number | undefined, signal: NodeJS.Signals, { proc, read, kill }: { proc: string; read: (path: string) => string; kill: Signal }): boolean {
-  if (start === undefined || pid <= 1 || pid === process.pid || statOf(read, proc, pid)?.start !== start) return false;
+ *  ended and was taken again is another's). Whether it was signalled. A signal that fails (ended, not ours) is let be.
+ *  A pid this call `stopped` (SIGSTOP) is skipped only when it is gone or its start is another: a stopped process
+ *  cannot end and leave its pid to another, so a read that fails otherwise (EMFILE, ENOMEM) still kills it. */
+function signalIfStill(pid: number, start: number | undefined, signal: NodeJS.Signals, { proc, read, kill }: { proc: string; read: (path: string) => string; kill: Signal }, stopped = false): boolean {
+  if (start === undefined || pid <= 1 || pid === process.pid) return false;
+  let now: number;
+  try {
+    now = statRead(read, proc, pid).start;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (!stopped || code === "ENOENT" || code === "ESRCH") return false;
+    now = start;
+  }
+  if (now !== start) return false;
   try {
     kill(pid, signal);
   } catch {
@@ -258,22 +295,24 @@ function signalIfStill(pid: number, start: number | undefined, signal: NodeJS.Si
   return true;
 }
 
-/** End every group in `groups` (groupsSeen) with SIGKILL, and forget it. Every process on the host is read once, by the
- *  group it is in now. A group is ended whole (one SIGKILL to its id) only when each process in it now is one read in it
- *  below the launch, by pid and start: its id is still its own and holds nothing else. Else (its id taken by another
- *  group once the processes read in it ended, or a process in it never read below the launch) each member read in it
- *  that is still that process is ended on its own, and nothing else. */
-export function endGroups(groups: SeenGroups, { proc = "/proc", read = readText, kill = killProcess, list = pidsIn(proc) }: EndOptions = {}): void {
-  const now = new Map<number, { pid: number; start: number }[]>();
+/** End every group in `seen` (groupsSeen) with SIGKILL, and forget it. Every process on the host is read once, by the
+ *  group and session it is in now. A group is ended whole (one SIGKILL to its id) when a process read in it below the
+ *  launch is in it still, by pid and start, and its session is one made below the launch (seen.sessions). Linux lets
+ *  no process into a group of another session (setpgid), and all of a session's processes descend from its leader:
+ *  each process in such a group is the launch's, read or not (one a helper forked twice, its parent gone, that no walk
+ *  reaches). Else (its id another group's once those read in it ended, or a session not made below the launch) each
+ *  member read in it that is still that process is ended on its own, and nothing else. */
+export function endGroups(seen: Seen, { proc = "/proc", read = readText, kill = killProcess, list = pidsIn(proc) }: EndOptions = {}): void {
+  const now = new Map<number, { pid: number; start: number; session: number }[]>();
   for (const pid of list()) {
     const stat = statOf(read, proc, pid);
-    if (stat !== undefined && groups.has(stat.group)) now.set(stat.group, [...(now.get(stat.group) ?? []), { pid, start: stat.start }]);
+    if (stat !== undefined && seen.groups.has(stat.group)) now.set(stat.group, [...(now.get(stat.group) ?? []), { pid, start: stat.start, session: stat.session }]);
   }
-  for (const [group, members] of groups) {
-    groups.delete(group);
+  for (const [group, members] of seen.groups) {
+    seen.groups.delete(group);
     if (!Number.isInteger(group) || group <= 1 || group === process.pid) continue;
-    const there = now.get(group) ?? [];
-    if (there.length > 0 && there.every((p) => members.get(p.pid) === p.start)) {
+    const member = (now.get(group) ?? []).find((p) => members.get(p.pid) === p.start);
+    if (member !== undefined && seen.sessions.has(member.session)) {
       try {
         kill(-group, "SIGKILL");
       } catch {
@@ -290,10 +329,10 @@ const LAST_WALKS = 8;
  *  still the process that started at `rootStart`) and each process below it are stopped where they stand (SIGSTOP),
  *  and the walk is taken again until it finds none it has not stopped, at most LAST_WALKS times: a stopped process starts
  *  nothing, so a helper started, or gone to a group of its own, since the watch's last look is still found. Their groups
- *  join `groups`; then each group is ended (endGroups), and each process stopped with SIGKILL. Each signal goes only to
- *  a pid that is still the process read (its start read again as it is signalled). Whatever fails on the way, every
- *  process stopped is killed: none is left stopped. */
-export function endBelow(root: number, rootStart: number | undefined, groups: SeenGroups, { proc = "/proc", read = readText, kill = killProcess, list = pidsIn(proc) }: EndOptions = {}): void {
+ *  and the sessions they lead join `seen`; then each group is ended (endGroups), and each process stopped with SIGKILL.
+ *  Each signal goes only to a pid that is still the process read (its start read again as it is signalled). Whatever
+ *  fails on the way, every process stopped is killed: none is left stopped. */
+export function endBelow(root: number, rootStart: number | undefined, seen: Seen, { proc = "/proc", read = readText, kill = killProcess, list = pidsIn(proc) }: EndOptions = {}): void {
   const stopped = new Map<number, number>();
   const stop = (pid: number, start: number | undefined) => {
     if (start !== undefined && !stopped.has(pid) && signalIfStill(pid, start, "SIGSTOP", { proc, read, kill })) stopped.set(pid, start);
@@ -302,16 +341,16 @@ export function endBelow(root: number, rootStart: number | undefined, groups: Se
     stop(root, rootStart);
     for (let walk = 0; stopped.has(root) && walk < LAST_WALKS; walk += 1) {
       const below = ownProcesses(root, { proc, read });
-      groupsSeen(below, groups, { proc, read });
+      groupsSeen(below, seen, { proc, read });
       const fresh = below.filter((p) => p.start !== undefined && !stopped.has(p.pid));
       if (fresh.length === 0) break;
       for (const p of fresh) stop(p.pid, p.start);
     }
   } finally {
     try {
-      endGroups(groups, { proc, read, kill, list });
+      endGroups(seen, { proc, read, kill, list });
     } finally {
-      for (const [pid, start] of stopped) signalIfStill(pid, start, "SIGKILL", { proc, read, kill });
+      for (const [pid, start] of stopped) signalIfStill(pid, start, "SIGKILL", { proc, read, kill }, true);
     }
   }
 }

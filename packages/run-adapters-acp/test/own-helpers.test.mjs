@@ -17,7 +17,7 @@ const test = (name, options, fn) => (fn === undefined ? nodeTest(name, { timeout
 const LINUX = process.platform === 'linux' && existsSync(`/proc/${process.pid}/task/${process.pid}/children`);
 const sha = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
 const { helpersAmong, resolveHelpers } = await import('../dist/host/own-helpers.js');
-const { endBelow, endedSince, endGroups, groupsSeen, ownProcesses, readAgain, strayOf, EXEC_GRACE_MS } = await import('../dist/host/own-processes.js');
+const { endBelow, endedSince, endGroups, groupsSeen, launchSeen, ownProcesses, readAgain, startOf, strayOf, EXEC_GRACE_MS } = await import('../dist/host/own-processes.js');
 
 // The recorded tree (fixtures/helper-tree.json) and the helper list that names it, as a recipe's module would write one
 // for the release it pins: the runtime's paths as installed, the scripts by their sha256.
@@ -182,12 +182,13 @@ test('a copy of a helper\'s program at another path is a stray, whatever its arg
   assert.equal(strayIn(swap(DAEMON.pid, () => ({ file: undefined })))?.pid, DAEMON.pid, 'its file unreadable, and it still runs');
 });
 
-/** A /proc whose stat files `now` holds (pid to [group, start]), every other read failing, and its pid list. */
+/** A /proc whose stat files `now` holds (pid to [group, start, session], the session the group's id by default), every
+ *  other read failing, and its pid list. */
 const procAt = (proc, now) => ({
   proc,
   read: (path) => {
     const [pid, file] = path.slice(proc.length + 1).split('/');
-    if (file === 'stat' && now[pid]) return `${pid} (sh) S 1 ${now[pid][0]} ${now[pid][0]} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 ${now[pid][1]} 0 0`;
+    if (file === 'stat' && now[pid]) return `${pid} (sh) S 1 ${now[pid][0]} ${now[pid][2] ?? now[pid][0]} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 ${now[pid][1]} 0 0`;
     if (file === 'cmdline' && now[pid]) return 'sleep\0';
     throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
   },
@@ -262,39 +263,49 @@ test('resolveHelpers: a program by its real path on this host, links followed; o
   assert.deepEqual(said[0].fields, { helper: 'none', program: '/nonexistent/agentrun-helper' });
 });
 
-test('endGroups: a group is ended whole only while each process in it now is one read in it; else each member still itself, one by one', () => {
+/** What the watch saw: `groups` (id to [pid, start] pairs) and the sessions made below the launch. */
+const seenOf = (groups, sessions) => ({ groups: new Map(Object.entries(groups).map(([id, members]) => [Number(id), new Map(members)])), sessions: new Set(sessions) });
+
+test('endGroups: a group is ended whole while a process read in it is in it still, in a session made below the launch; else each member still itself, one by one', () => {
   const proc = scratch();
-  // Group 50 as seen: 50 (started at 700) and 51 (started at 710) read in it.
-  const ended = (now, groups = new Map([[50, new Map([[50, 700], [51, 710]])]])) => {
+  // Group 50 as seen: 50 (started at 700) and 51 (started at 710) read in it; session 50 made below the launch.
+  const ended = (now, seen = seenOf({ 50: [[50, 700], [51, 710]] }, [50])) => {
     const killed = [];
-    endGroups(groups, { ...procAt(proc, now), kill: (pid, signal) => killed.push([pid, signal]) });
-    assert.equal(groups.size, 0, 'each once');
+    endGroups(seen, { ...procAt(proc, now), kill: (pid, signal) => killed.push([pid, signal]) });
+    assert.equal(seen.groups.size, 0, 'each once');
     return killed;
   };
   assert.deepEqual(ended({ 50: [50, 700], 51: [50, 710] }), [[-50, 'SIGKILL']], 'both run, in it still');
   assert.deepEqual(ended({ 51: [50, 710] }), [[-50, 'SIGKILL']], 'its leader ended, a member in it still');
+  assert.deepEqual(ended({ 50: [50, 700], 51: [50, 710], 60: [50, 950] }), [[-50, 'SIGKILL']], 'a process in its session never read (forked twice, its parent gone): the launch\'s, the group whole');
   assert.deepEqual(ended({ 50: [50, 900], 52: [50, 910] }), [], 'the id reused: another leader at 50, another process in its group');
   assert.deepEqual(ended({ 52: [50, 910] }), [], 'the id reused, its new leader gone: a process no one read is in it');
-  assert.deepEqual(ended({ 50: [50, 700], 51: [50, 710], 60: [50, 950] }), [[50, 'SIGKILL'], [51, 'SIGKILL']], 'a process never read below the launch in it: ours one by one, never the group');
+  assert.deepEqual(ended({ 50: [50, 900, 77], 60: [50, 950, 77] }), [], 'the id another session\'s now: left alone');
+  assert.deepEqual(ended({ 50: [50, 700, 77], 51: [50, 710, 77] }), [[50, 'SIGKILL'], [51, 'SIGKILL']], 'read in a session not made below the launch: each member, never the group');
   assert.deepEqual(ended({ 51: [51, 710] }), [[51, 'SIGKILL']], 'its member left for a group of its own: it alone');
-  assert.deepEqual(ended({ 1: [1, 1] }, new Map([[1, new Map([[1, 1]])], [process.pid, new Map([[process.pid, 1]])]])), [], 'never init\'s group, nor this process\'s');
-  // groupsSeen: every group a process read is in, each process a member with its start; one no longer read and ended is
-  // dropped, and so is a group with none left.
+  assert.deepEqual(ended({ 1: [1, 1] }, seenOf({ 1: [[1, 1]], [process.pid]: [[process.pid, 1]] }, [1, process.pid])), [], 'never init\'s group, nor this process\'s');
+  // groupsSeen: every group a process read is in, each process a member with its start, and each session one leads; one
+  // no longer read and ended is dropped, and so is a group with none left.
   const { read } = procAt(proc, {});
-  const groups = new Map();
-  groupsSeen([{ pid: 70, parent: 1, argv: ['x'], group: 70, start: 5 }, { pid: 71, parent: 70, argv: ['y'], group: 70, start: 6 }, { pid: 72, parent: 1, argv: ['z'], group: 72 }], groups, { proc, read });
-  assert.deepEqual([...groups].map(([id, members]) => [id, [...members]]), [[70, [[70, 5], [71, 6]]]], 'a process read with no start is no member');
-  groupsSeen([{ pid: 71, parent: 1, argv: ['y'], group: 70, start: 6 }], groups, { proc, read });
-  assert.deepEqual([...groups.get(70)], [[71, 6]], 'its leader, ended, dropped; its member kept');
-  groupsSeen([], groups, procAt(proc, { 71: [70, 6] }));
-  assert.deepEqual([...groups.get(70)], [[71, 6]], 'a member no walk reaches, still the process read, kept');
-  groupsSeen([], groups, { proc, read });
-  assert.equal(groups.size, 0, 'a group with no member left goes');
+  const seen = seenOf({}, []);
+  groupsSeen([{ pid: 70, parent: 1, argv: ['x'], group: 70, session: 70, start: 5 }, { pid: 71, parent: 70, argv: ['y'], group: 70, session: 70, start: 6 }, { pid: 72, parent: 1, argv: ['z'], group: 72, session: 1 }], seen, { proc, read });
+  assert.deepEqual([...seen.groups].map(([id, members]) => [id, [...members]]), [[70, [[70, 5], [71, 6]]]], 'a process read with no start is no member');
+  assert.deepEqual([...seen.sessions], [70], 'the session 70 leads; not one 72 is in and does not lead');
+  groupsSeen([{ pid: 71, parent: 1, argv: ['y'], group: 70, start: 6 }], seen, { proc, read });
+  assert.deepEqual([...seen.groups.get(70)], [[71, 6]], 'its leader, ended, dropped; its member kept');
+  groupsSeen([], seen, procAt(proc, { 71: [70, 6] }));
+  assert.deepEqual([...seen.groups.get(70)], [[71, 6]], 'a member no walk reaches, still the process read, kept');
+  groupsSeen([], seen, { proc, read });
+  assert.equal(seen.groups.size, 0, 'a group with no member left goes');
+  // launchSeen: the launch's group, and its session only when it leads it (an agent started in a session of its own).
+  const at = (session) => launchSeen(100, procAt(proc, { 100: [100, 10, session] }));
+  assert.deepEqual([at(100)].map(({ start, seen: s }) => [start, [...s.groups].map(([id, m]) => [id, [...m]]), [...s.sessions]]), [[10, [[100, [[100, 10]]]], [100]]]);
+  assert.deepEqual([...at(4).seen.sessions], [], 'a session it does not lead is the runner\'s');
 });
 
 test('endBelow: each process below is stopped and killed, its start read as it is signalled; a signal or a read that fails leaves none stopped', () => {
   const proc = scratch();
-  // The launch, 100 (started at 10), and below it 101, 102, 103, all in its group.
+  // The launch, 100 (started at 10), and below it 101, 102, 103, all in its group and session.
   mkdirSync(join(proc, '100', 'task', '100'), { recursive: true });
   writeFileSync(join(proc, '100', 'task', '100', 'children'), '101 102 103');
   const now = { 100: [100, 10], 101: [100, 11], 102: [100, 12], 103: [100, 13] };
@@ -306,19 +317,32 @@ test('endBelow: each process below is stopped and killed, its start read as it i
     };
     let thrown;
     try {
-      endBelow(100, 10, new Map([[100, new Map([[100, 10]])]]), { ...procAt(proc, now), kill, ...more });
+      endBelow(100, 10, seenOf({ 100: [[100, 10]] }, [100]), { ...procAt(proc, now), kill, ...more });
     } catch (error) {
       thrown = error;
     }
-    return { sent, thrown };
+    return { sent, thrown, kills: sent.filter(([, s]) => s === 'SIGKILL').map(([pid]) => pid) };
   };
-  const { sent } = run();
+  const { sent, kills } = run();
   assert.deepEqual(sent.filter(([, s]) => s === 'SIGSTOP').map(([pid]) => pid), [100, 101, 102, 103], 'the launch first, then each below');
-  assert.deepEqual(sent.filter(([, s]) => s === 'SIGKILL').map(([pid]) => pid), [-100, 100, 101, 102, 103], 'the group whole (each in it read), then each stopped, 102\'s failure aside');
+  assert.deepEqual(kills, [-100, 100, 101, 102, 103], 'the group whole, then each stopped, 102\'s failure aside');
   // endGroups throws (the pid list cannot be read): every process stopped is killed all the same.
   const failed = run({ list: () => { throw new Error('EIO'); } });
   assert.match(String(failed.thrown), /EIO/);
-  assert.deepEqual(failed.sent.filter(([, s]) => s === 'SIGKILL').map(([pid]) => pid), [100, 101, 102, 103], 'none left stopped');
+  assert.deepEqual(failed.kills, [100, 101, 102, 103], 'none left stopped');
+  // A stopped process whose stat cannot be read as it is killed (EMFILE: no file left to open) is killed all the same; one
+  // gone (ENOENT) is not.
+  for (const [code, killed] of [['EMFILE', true], ['ENOENT', false]]) {
+    const { read } = procAt(proc, now);
+    const sent = [];
+    const stopped = () => sent.some(([pid, signal]) => pid === 101 && signal === 'SIGSTOP');
+    const failing = (path) => {
+      if (stopped() && path === join(proc, '101', 'stat')) throw Object.assign(new Error(code), { code });
+      return read(path);
+    };
+    endBelow(100, 10, seenOf({}, []), { ...procAt(proc, now), read: failing, kill: (pid, signal) => sent.push([pid, signal]) });
+    assert.equal(sent.some(([pid, signal]) => pid === 101 && signal === 'SIGKILL'), killed, code);
+  }
   // A launch that is no longer the process started (its pid another's) is not stopped, nor walked below.
   assert.deepEqual(run({ read: procAt(proc, { ...now, 100: [100, 99] }).read }).sent, [], 'its start differs');
 });
@@ -335,12 +359,12 @@ test('groupsSeen and endGroups on this host: a process in a session of its own a
     const read = ownProcesses(process.pid).filter((p) => p.pid === leader.pid || p.parent === leader.pid);
     return read.length === 2 && read.every((p) => !p.pending) && read;
   }, 'the leader and its child');
-  assert.ok(below.every((p) => p.group === leader.pid), JSON.stringify(below));
-  const groups = new Map();
-  groupsSeen(below, groups);
-  assert.deepEqual([...groups.keys()], [leader.pid]);
+  assert.ok(below.every((p) => p.group === leader.pid && p.session === leader.pid), JSON.stringify(below));
+  const seen = seenOf({}, []);
+  groupsSeen(below, seen);
+  assert.deepEqual([[...seen.groups.keys()], [...seen.sessions]], [[leader.pid], [leader.pid]]);
   const child = below.find((p) => p.pid !== leader.pid).pid;
-  endGroups(groups);
+  endGroups(seen);
   await until(() => [leader.pid, child].every(gone), 'the group to end');
 });
 
@@ -463,6 +487,65 @@ function sessionOf(pid) {
   }
 }
 
+/** The live processes in sessions `sids`: pid to its group. */
+function inSessions(sids) {
+  const found = new Map();
+  for (const d of readdirSync('/proc').filter((d) => /^\d+$/.test(d))) {
+    try {
+      const fields = readFileSync(`/proc/${d}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ');
+      if (fields[0] !== 'Z' && sids.has(Number(fields[3]))) found.set(Number(d), Number(fields[2]));
+    } catch {}
+  }
+  return found;
+}
+
+/** Starts `script` (sh -c, in a session of its own, as an agent is started) with the files it touches once it is up, and
+ *  ends it with endBelow alone, no look before. Its signals go only to processes in the sessions made below it (the
+ *  launch's, and each a process below it leads); any other's is kept back and returned. A guard in a session of its own
+ *  stays up. Resolves once nothing in those sessions runs. */
+async function endTree(t, script, files) {
+  const dir = scratch();
+  const marks = Array.from({ length: files }, (_, i) => join(dir, `up-${i}`));
+  const root = spawn('/bin/sh', ['-c', script, 'agentrun-test-tree', ...marks], { detached: true, stdio: 'ignore' });
+  const guard = spawn(SLEEP, ['30'], { detached: true, stdio: 'ignore' });
+  let sids = new Set([root.pid]);
+  t.after(() => {
+    for (const pid of [...inSessions(sids).keys(), guard.pid]) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    }
+  });
+  sids = await until(() => marks.every((m) => existsSync(m)) && new Set([root.pid, ...ownProcesses(root.pid).filter((p) => p.session === p.pid).map((p) => p.pid)]), 'the tree to be up');
+  const tree = inSessions(sids);
+  const groups = new Set(tree.values());
+  const kept = [];
+  const kill = (target, signal) => {
+    if (target > 0 ? !tree.has(target) : !groups.has(-target)) return void kept.push([target, signal]);
+    process.kill(target, signal);
+  };
+  const { start, seen } = launchSeen(root.pid);
+  endBelow(root.pid, start, seen, { kill });
+  await until(() => inSessions(sids).size === 0, 'every process in the sessions made below the launch to end');
+  assert.ok(!gone(guard.pid), 'the guard, in a session of its own, runs');
+  return { kept, ran: tree.size };
+}
+
+test('endBelow on this host: a sleep forked twice in a session made below the launch, its parent gone and no walk reaching it, ends with its group', { skip: skip || (!existsSync('/usr/bin/setsid') && 'needs /usr/bin/setsid') }, async (t) => {
+  const { kept, ran } = await endTree(t, 'setsid sh -c \'sleep 30 & (sleep 30 &); touch "$0"; wait\' "$1" & wait', 1);
+  assert.equal(ran, 4, 'the launch, the session leader, its sleep and the one forked twice');
+  assert.deepEqual(kept, [], 'nothing outside those sessions signalled');
+});
+
+test('endBelow on this host: a tree past what one walk reads (256), in the launch\'s group and in a session made below it, ends whole', { skip: skip || (!existsSync('/usr/bin/setsid') && 'needs /usr/bin/setsid') }, async (t) => {
+  // A session of 120 sleeps and 20 forked twice, then 160 sleeps in the launch's group: one walk reads the launch's two
+  // children, the session's 120 and 134 of the 160; the 26 left and the 20 forked twice are never read.
+  const fan = (n, twice = 0) => `i=0; while [ $i -lt ${n} ]; do sleep 30 & i=$((i+1)); done; i=0; while [ $i -lt ${twice} ]; do (sleep 30 &); i=$((i+1)); done; touch "$0"; wait`;
+  const { kept, ran } = await endTree(t, `setsid sh -c '${fan(120, 20)}' "$1" & sh -c '${fan(160)}' "$2" & wait`, 2);
+  assert.equal(ran, 303);
+  assert.deepEqual(kept, [], 'nothing outside those sessions signalled');
+});
+
 test('(ownTools refused, helpers) a helper that leaves for a session of its own right before the drive stops, no look between, is ended with the run', { skip: skip || (!existsSync('/usr/bin/setsid') && 'needs /usr/bin/setsid') }, async (t) => {
   const dir = scratch();
   const pidFile = join(dir, 'late.pid');
@@ -490,6 +573,42 @@ test('(ownTools refused, helpers) a helper that leaves for a session of its own 
   writeFileSync(go, '');
   const by = Date.now() + 10_000;
   while (sessionOf(pid) !== pid && Date.now() < by);
+  assert.equal(sessionOf(pid), pid, 'in a session of its own');
+  stop(new Error('done'));
+  await until(() => gone(pid), 'the helper to end with the drive');
+});
+
+test('(ownTools refused, helpers) a helper started after the last look, in a session of its own from its start and never read, is ended with the stop: the last look runs before the agent is killed', { skip: skip || (!existsSync('/usr/bin/setsid') && 'needs /usr/bin/setsid') }, async (t) => {
+  const dir = scratch();
+  const pidFile = join(dir, 'unseen.pid');
+  const go = join(dir, 'unseen.go');
+  // Waits in the agent's group until `go` shows, then starts a sleep in a session of its own: a pid no look reads.
+  const script = 'while [ ! -e "$2" ]; do sleep 0.01; done; setsid sleep 30 & echo $! > "$1"; wait';
+  const helpers = [
+    { name: 'unseen-sh', parent: 'agent', program: '/bin/sh', argv: ['/bin/sh', '-c', { sha256: sha(script) }, 'agentrun-test-unseen', pidFile, go] },
+    { name: 'tick', parent: 'unseen-sh', program: SLEEP, argv: ['sleep', '0.01'] },
+  ];
+  const recipe = fakeRecipe(dir, { script: [{ native: 'other', title: 'a helper', input: {}, spawn: ['/bin/sh', '-c', script, 'agentrun-test-unseen', pidFile, go], spawnWaitMs: 500 }, { say: 'after' }], style: 'antigravity', askNative: [] }, { ...REFUSED, helpers });
+  const { session, stop } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+  await session.send('go');
+  const end = await ended(session);
+  assert.equal(end.status, 'completed', end.error);
+  const written = () => {
+    try {
+      return Number(readFileSync(pidFile, 'utf8')) || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  // This thread holds the event loop from `go` to the stop, so no look of the watch runs between them.
+  writeFileSync(go, '');
+  let pid;
+  for (const by = Date.now() + 10_000; Date.now() < by; ) if ((pid = written()) !== undefined && sessionOf(pid) === pid) break;
+  t.after(() => {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {}
+  });
   assert.equal(sessionOf(pid), pid, 'in a session of its own');
   stop(new Error('done'));
   await until(() => gone(pid), 'the helper to end with the drive');
