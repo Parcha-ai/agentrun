@@ -53,7 +53,7 @@ export async function hostedOutcomeFields(
   const pinned = launched?.model;
   const configured = isObject(pinned) ? pinned.modelId : binding?.model ?? body.model;
   const id = typeof configured === "string" ? configured.split("/").at(-1) : undefined;
-  const model = id ? [id, id.replace(/(?<=\d)\.(?=\d)/g, "-"), id.replace(/(?<=\d)-(?=\d)/g, ".")]
+  const model = id ? [id, id.replace(/(?<=\d)\.(?=\d)/g, "-"), id.replace(/(?<=\d)-(?=\d)/g, "."), id.replace(/(?<=\d)p(?=\d)/g, ".")]
     .find((candidate) => models.has(candidate)) : undefined;
 
   // Pane and attached runtimes can make requests outside the runner's model hook.
