@@ -1366,3 +1366,51 @@ test("a finishing computer hold refuses a steer while an active hold accepts it"
   await commit([{ kind: "computer.held", data: { state: "started", minutes: 1, at: Date.now() } }]);
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "Continue.", expect_mode: "steer" })).status, 202);
 });
+
+
+test("a desktop hand-back refuses a steer until a new computer comes up", async (t) => {
+  const { journalHold } = await import("../dist/runner/computer-journal.js");
+  const { computerHold } = await import("../dist/workspace/computer-hold.js");
+  const { store, api } = await serve(t, { runner: false });
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
+  const id = "run-1";
+  await store.runs.create({ id, agentId: "a1", revisionId: "r1" }, { body: { input: { content: "Start." } } });
+  const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const root = 1;
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: root } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: root, kind: "pi.user", model: [{ role: "user", content: "Start." }] } },
+  ], BACKGROUND_CONTEXT);
+  const commit = async (entries) => commitWrites(journal, await Promise.all(entries.map(async ({ kind, data }) => ({
+    type: "entry", value: { id: await journal.mintId(), conversationId: root, kind, data },
+  }))), BACKGROUND_CONTEXT);
+  const hold = computerHold();
+  const writer = journalHold(id, { kind: "desktop", hold }, commit);
+  await writer.up();
+  assert.equal(hold.take(), true);
+  await writer.settled();
+  let cut;
+  const waiting = writer.heldAtEnd(new Promise((resolve) => { cut = resolve; }));
+  try {
+    await writer.settled();
+    assert.equal(hold.state(), "person");
+    const refused = await api("POST", `/runs/${id}/messages`, { content: "Check.", expect_mode: "steer" });
+    assert.deepEqual([refused.status, refused.body.error?.details], [412, { reason: "mode_not_expected", mode: "follow_up" }]);
+    assert.deepEqual(await commandsOf(store, id), []);
+  } finally {
+    cut();
+    await waiting;
+    writer.detach();
+    hold.close();
+  }
+  const nextHold = computerHold();
+  const next = journalHold(id, { kind: "desktop", hold: nextHold }, commit);
+  try {
+    await next.up();
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "Continue.", expect_mode: "steer" })).status, 202);
+  } finally {
+    next.detach();
+    nextHold.close();
+  }
+});

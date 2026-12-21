@@ -655,9 +655,9 @@ export interface RunMoment {
   readonly working: boolean;
   /** The run is held live between turns: an agentic run, not a pane, that a runner holds now (live) and reads working and
    *  idle (statusOf: every turn over, nothing waited on), and not finishing with a held computer, as a Codex run held for
-   *  its attached client is. A message the
-   *  caller names a steer (expect_mode steer, takesAs) is taken as its next turn in the same run, under its cap: by
-   *  this claim, or by the run's next claim when this one is released without the run ending. It never opens the run
+   *  its attached client is. A message the caller names a steer (expect_mode steer, takesAs) is taken as its next turn in
+   *  the same run, under its cap: by this claim, or by the run's next claim when this one is released without the run
+   *  ending. It never opens the run
    *  again (reopens: false), so one the run ends before taking is refused. A run no runner holds now (released, live
    *  false) is not held: it takes no steer. */
   readonly heldIdle?: boolean;
