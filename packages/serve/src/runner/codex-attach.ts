@@ -648,6 +648,10 @@ export function paneShellExclude(names: readonly string[]): string[] {
   return [...new Set([...SHELL_ENVIRONMENT_POLICY.exclude, ...names.filter((name) => !excludedName(name))])];
 }
 
+/** What every thread of a session is told of its box, after the agent's own words: Codex gives a shell call the time
+ *  limit the model names, and work in a fresh box takes minutes; and where the box's PostgreSQL and Redis are. */
+export const BOX_NOTES = "Commands in this box can take minutes: give clones, installs, builds and test runs a timeout_ms of at least 600000, or run them in the background and poll. Where the box runs PostgreSQL and Redis, DATABASE_URL and REDIS_URL (and PGHOST, PGPORT and PGUSER) say where: point a repository's test settings at them.";
+
 /** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
  *  `keyEnv`), and the box as its sandbox and trusted folder. `openEgress`: the run's computer has open egress, so nothing
  *  in the box's folder, which callers who may not drive the pane can write (the workspace disk's file routes), is read
@@ -671,7 +675,7 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     // TUI's), and no feature that runs or installs one where it runs: hooks, plugins, apps, a browser or the computer, a
     // daemon, dependency installs.
     "notify = []",
-    ...(opts.instructions ? [`developer_instructions = ${toml(opts.instructions)}`] : []),
+    `developer_instructions = ${toml(opts.instructions ? `${opts.instructions}\n\n${BOX_NOTES}` : BOX_NOTES)}`,
     "",
     "[features]",
     ...RUNNER_FEATURES_OFF.map((feature) => `${feature} = false`),
