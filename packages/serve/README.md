@@ -6512,6 +6512,82 @@ once read; a background process's log) is not cut, and holds a token that stops 
 - A Codex pane's command that names a 1Password key `GH_TOKEN` with `agentrun-secret` gets the operator's token in that
   variable instead, as a pi or Claude Code pane's does.
 
+#### A run's model login from its host
+
+A host that supplies a model login (for example, a person's own Claude plan) starts a run with `model_access` (a server
+token's start alone; `features.model_login` says where it is taken). The run's model requests then go to Anthropic on a
+login token the host hands for that run, never on a key. This server keeps no credential for it: each token is asked of
+the launch hook at the moment the run needs it, sealed by the host to a key pair that only the run's own process holds.
+The server, the store's relay and the runner carry ciphertext alone.
+
+1. **Where.** Only on a runner whose runs are each a user of their own (`run_isolation` `uid`): the run's own process
+   (its worker) makes a new X25519 key pair at each claim and keeps the private key in memory, never on disk or in an
+   argument. A claim anywhere else is refused (`claim-refused`, cause `refused`), and one on a server with no launch
+   hook is refused with cause `harness_signin` and code `model_login_no_host`.
+2. **The ask.** Before the run's Claude Code CLI starts, and again after Anthropic refused the token it holds, the
+   runner POSTs to the hook, signed as every hook ask is (`user-agent: agentrun-serve-model-login/1`), and waits at most
+   10 s:
+
+   ```json
+   { "kind": "model_login", "event_id": "6f1c2a8e-...", "run_id": "run_...", "epoch": 3, "turn": 2,
+     "provider": "claude", "connection_id": "<model_access.connection_id>", "generation": 7,
+     "worker_public_key": "<43 base64url characters>", "refused_fingerprint": "sha256:<64 hex>" }
+   ```
+
+   `webhook-id` is the `event_id`, a new UUID per ask. `epoch` is the claim's (it grows at each claim of the run);
+   `turn` is the turn the claim works; `connection_id` and `generation` are the run's `model_access`. `refused_fingerprint`
+   is present only on the ask after a refusal: `sha256:` and the hex SHA-256 of the refused token's UTF-8 bytes, so the
+   host can tell which token was refused without being sent it. A runner apart from the server asks through it, so the
+   hook's secret never leaves the server.
+3. **The answer.** `200 {"envelope": {...}, "expires_at": "<RFC 3339, UTC>"}` hands the run its token (item 4).
+   `200 {"error": "<code>"}` refuses it, with a code of the host's (lower case, digits and `_`, at most 64; for example
+   `connection_unknown`, `connection_revoked`, `generation_stale`, `not_allowed`, `renewal_failed`, `unavailable`).
+   A host that does not know the kind answers `422 {"code": "unknown_kind"}`, read as a refusal of its own.
+4. **The envelope** (version 1; Node's `crypto` and Python's `cryptography` both have every primitive):
+   - The host makes a new X25519 key pair for each answer: `epk` is its raw 32-byte public key.
+   - `shared = X25519(host private key, worker_public_key)` (the worker's key decoded from base64url, 32 bytes). An
+     all-zero `shared` is refused.
+   - `key = HKDF-SHA256(ikm = shared, salt = epk || worker_public_key (64 raw bytes), info = "agentrun model_login
+     envelope v1", length = 32)`.
+   - `ciphertext = AES-256-GCM(key, nonce, plaintext = the token's UTF-8 bytes, aad = the binding's UTF-8 bytes)`, the
+     16-byte tag after the ciphertext; `nonce` is 12 random bytes.
+   - The binding is these lines, joined by `\n` with none after the last; each value as the ask wrote it, and
+     `expires_at` exactly as the answer writes it:
+
+     ```text
+     agentrun-model-login/1
+     event_id=<event_id>
+     run_id=<run_id>
+     epoch=<epoch>
+     turn=<turn>
+     provider=<provider>
+     connection_id=<connection_id>
+     generation=<generation>
+     worker_public_key=<worker_public_key>
+     expires_at=<expires_at>
+     ```
+
+   - On the wire: `{"v": 1, "epk": "...", "nonce": "...", "ciphertext": "..."}`, each value base64url (RFC 4648
+     section 5) with no padding.
+
+   `packages/serve/test/fixtures/model-login-envelope.json` holds a vector to check an implementation with: fixed keys and
+   nonce, the binding's text, the shared secret, the derived key, the envelope they make, and bindings and a key it must
+   not open under.
+5. **Fail closed.** The turn fails, before its CLI starts or mid-turn, with cause `harness_signin` and a typed code as
+   the first words of the run's error, when: the server has no launch hook (`model_login_no_host`); the host does not
+   know the kind (`model_login_host_unsupported`); it refused (`model_login_refused`, with its code); it gave no answer in
+   10 s, another status, an answer not in its shape, or one the server did not seal for this ask on its way through the
+   store (`model_login_unanswered`); the envelope does not open, because it was sealed for another run, claim, turn,
+   connection, generation or key, or was changed on its way (`model_login_unopened`); `expires_at` is past or within a
+   minute (`model_login_expired`); what opened is not a token in its shape (`model_login_malformed`); or the host
+   answered with the very token that was refused (`model_login_token_refused`). A run never falls back to a key or this
+   machine's own Claude Code login, and never runs on none.
+6. **Held.** The worker hands the token to the run's Claude Code CLI in its environment (`CLAUDE_CODE_OAUTH_TOKEN`),
+   never in the run's start environment or an argument, and holds it in its own redactors, so the run's native journal
+   is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The worker
+   asks again when the token has under a minute left, and once after each refusal: the runner never renews a token
+   itself. The token goes when the claim is let go, with the worker's process.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:

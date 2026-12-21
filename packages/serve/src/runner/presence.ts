@@ -387,12 +387,14 @@ export async function messageCheckKnown(runners: Pick<Runners, "live">, build: s
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsMessageCheck(row.version, build));
 }
 
-/** The first release whose runners know a run on a model login its host supplies (modellogin/1, model-access.ts): its
- *  runner reads the launch's `model_access` and checks it again at each claim (claimRefusal). A runner before it reads
- *  the launch without it and would run the run on a key. By RUN_TOOL_DENIES_FLOOR's rule: two past the newest release
- *  tag when the change lands (v0.1.0-beta.1120 when this was written); once it has shipped, the floor moves down to the
- *  first release tag that carries it. */
-export const MODEL_LOGIN_FLOOR = "0.1.0-beta.1122";
+/** The first release whose runners run a run on a model login its host supplies (modellogin/1, model-access.ts): its
+ *  runner reads the launch's `model_access`, checks it again at each claim (claimRefusal), and asks the launch hook's
+ *  host for the login (the `model_login` kind, runner/host-model-login.ts). A runner before the field reads the launch
+ *  without it and would run the run on a key; one with the field but before the ask refuses every such claim
+ *  (harness_signin), so it is no runner to start such a run for either. By RUN_TOOL_DENIES_FLOOR's rule: two past the
+ *  newest release tag when the change lands (v0.1.0-beta.1122 when the ask was added); once it has shipped, the floor
+ *  moves down to the first release tag that carries the ask. */
+export const MODEL_LOGIN_FLOOR = "0.1.0-beta.1124";
 
 /** Whether a runner whose row says `version` knows `model_access` (MODEL_LOGIN_FLOOR), by knowsLearn's rule. */
 export function knowsModelLogin(version: string | null, server: string = RUNNER_VERSION): boolean {
