@@ -56,6 +56,7 @@ export const ENTRIES = {
   // (its templates step reads readPackages; its bake check reads the harness installs).
   adapters: "scripts/bake-harnesses.mjs",
   "harness-agy": "scripts/bake-harnesses.mjs",
+  "harness-muse": "scripts/bake-harnesses.mjs",
   "harness-install": "scripts/bake-harnesses.mjs and a derived image's bake check",
   "computer-record": "docker/ffmpeg-check.mjs",
   "computer-attach": "scripts/dial-conformance.mjs",

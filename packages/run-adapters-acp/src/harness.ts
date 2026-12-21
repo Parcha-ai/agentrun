@@ -22,7 +22,7 @@ import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, withdrawnSince } fro
 import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { askGate, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, toolKey, transcriptOf, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host";
-import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, otherServer, ourTool, ownToolRefused, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
+import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, NATIVE_EFFECT_KINDS, otherServer, ourTool, ownToolRefused, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
 import { ACP_CODES } from "./facts.js";
 import { allowFileText, homePath, OWN_EFFECTS, type AcpRecipe } from "./recipe.js";
 import { restoreState, STATE_STREAM, StateMirror, type StateRecord } from "./state.js";
@@ -149,9 +149,9 @@ export interface AcpHarnessOptions {
   /** What the session's model can take of one tool result (its context window): the tool bridge holds every result to
    *  it (boundResult's budget). Absent: the host's bound alone (HOST_RESULT_MAX_CHARS). */
   resultBudget?: ResultBudget;
-  /** Proxy billing: what each agent process gets to reach the host's model proxy (its variables), closed with it.
-   *  `halt` ends the drive the process serves. */
-  proxy?: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => Promise<{ env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void }>;
+  /** Proxy billing: what each agent process gets to reach the host's model proxy (its variables, and `files` written
+   *  into its HOME once the proxy is up), closed with it. `halt` ends the drive the process serves. */
+  proxy?: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; admit?(pid: number): void }>;
   /** Run before every start of the agent's process, a restart included: the host's check of the binary it runs. A throw
    *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. */
   beforeStart?: (command: string) => Promise<void>;
@@ -611,17 +611,24 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const turn = cur?.turn;
     if (!cur || !turn || turn.stop.signal.aborted) return turn?.limitHit ? choose("reject_once") : cancelled;
     if (turn.limitHit) return choose("reject_once");
-    // Our own tool, on a recipe that declares the title tie (quirks.permissionTie: Cursor's and Antigravity's): the gate
-    // is the bridge's, asked at the MCP call itself, so the request is allowed once, never always. Cursor needs it: its
-    // allowlist with allow: [] (which keeps it from writing files unasked) asks for every MCP call, ours included, and
-    // agy asks for every MCP call. The
-    // title is the agent's text, so the tie takes both: a request whose kind has no effects of its own and whose title
-    // names our tool, for a call the recipe's announces field named as that same tool under the request's own id (a
-    // title never sets that: CallIds.announced comes from the field alone). Without the
-    // quirk (Goose, which asks nothing for our tools: its allowFile) every request is the host gate's, journaled.
+    // Our own tool, on a recipe that declares a tie (quirks.permissionTie: Cursor's and Antigravity's by title, Muse's by
+    // toolCallId): the gate is the bridge's, asked at the MCP call itself, so the request is allowed once, never always.
+    // Cursor needs it: its allowlist with allow: [] (which keeps it from writing files unasked) asks for every MCP call,
+    // ours included, and agy and Muse ask for every MCP call. The title is the agent's text, so the title tie takes both:
+    // a request whose kind has no effects of its own and whose title names our tool, for a call the recipe's announces
+    // field named as that same tool under the request's own id (a title never sets that: CallIds.announced comes from
+    // the field alone). Without the quirk (Goose, which asks nothing for our tools: its allowFile) every request is the
+    // host gate's, journaled.
     if (recipe.quirks?.permissionTie === "title") {
       const mine = ourTool(request.toolCall as { title?: string | null; name?: string | null; kind?: string | null }, names, rt.server);
       if (mine && rt.calls.announced(request.toolCall.toolCallId) === mine) return choose("allow_once");
+    }
+    // The toolCallId tie (Muse's request names its call by its id alone): the call the recipe's field announced as one of
+    // our tools, under that id, of no kind with effects, neither in the request nor in any update since.
+    if (recipe.quirks?.permissionTie === "toolCallId") {
+      const id = request.toolCall.toolCallId;
+      const kinds = [request.toolCall.kind, rt.kinds.get(id)].filter((kind): kind is string => typeof kind === "string");
+      if (rt.calls.announced(id) !== undefined && !kinds.some((kind) => NATIVE_EFFECT_KINDS.has(kind))) return choose("allow_once");
     }
     // A tool of our server the agent is not given (ungrantedTool): no grant to ask a person for, so it is refused at
     // once, before anything is journaled (a resume has nothing to ask again), and the run is told which tool.
@@ -778,6 +785,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
     mkdirSync(root, { recursive: true, mode: 0o700 });
+    // The recipe's marker (quirks.workMarker), in a work directory emptied above: where a walk up for project files stops.
+    if (fresh && recipe.quirks?.workMarker) mkdirSync(join(root, recipe.quirks.workMarker), { mode: 0o700 });
     const records = (await journal.read<StateRecord>(STATE_STREAM)).map((r) => r.data);
     restoreState(home, records);
     // Our server's name (server-name.ts): under a per-start name and a recipe that lists the configs its agent reads
@@ -809,14 +818,18 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     // The recipe's allowFile (Goose's permission file): the tools this start lists, in the agent's own form, and nothing
     // else, so the agent runs them unasked and our gate asks at the MCP call.
     const allowed = recipe.allowFile ? { [recipe.allowFile.path]: allowFileText(recipe.allowFile.form, listed.map((tool) => tool.name), serverName) } : {};
-    for (const [path, text] of [...Object.entries(recipe.files ?? {}), ...Object.entries(allowed)]) {
-      const clean = homePath(path);
-      if (!clean) throw new Error(`acp: the file ${JSON.stringify(path)} must be inside the private HOME`);
-      const file = join(home, clean);
-      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-      writeFileSync(file, text, { mode: 0o600 });
-      own.add(clean.split("\\").join("/"));
-    }
+    /** Writes `files` into HOME, each ours (never mirrored): the recipe's, its allowFile, and what its proxy names. */
+    const writeHome = (files: Readonly<Record<string, string>>) => {
+      for (const [path, text] of Object.entries(files)) {
+        const clean = homePath(path);
+        if (!clean) throw new Error(`acp: the file ${JSON.stringify(path)} must be inside the private HOME`);
+        const file = join(home, clean);
+        mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+        writeFileSync(file, text, { mode: 0o600 });
+        own.add(clean.split("\\").join("/"));
+      }
+    };
+    writeHome({ ...(recipe.files ?? {}), ...allowed });
     // The credentials the recipe names are never written: each path is an empty folder the agent cannot write a file at,
     // so an agent that tolerates a failed save (Cursor 2026.11.13 says so on stderr and runs on the key in its env) holds
     // its credential in memory alone, and a hard kill leaves none on disk. Nor are they mirrored, whatever their names and
@@ -833,7 +846,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const key = randomBytes(32).toString("base64url");
     const rt = { ctx, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), kinds: new Map(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words })) } as unknown as Runtime;
     const mcp = await startMcpServer({ tools: listed.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema as Record<string, unknown> })), key, log, call: (name, args, callSignal) => onMcpCall(rt, name, args, callSignal) });
-    let proxy: { env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void } | undefined;
+    let proxy: Awaited<ReturnType<NonNullable<AcpHarnessOptions["proxy"]>>> | undefined;
     let agent: AgentProcess | undefined;
     let disposed: Promise<void> | undefined;
     /** Close the proxy this start holds, once: whoever comes first (the drive's end, or a start the stop overtook). */
@@ -874,6 +887,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           await closeProxy();
           throw signal.reason ?? new Error("acp: the drive ended while the proxy started");
         }
+        // What the agent reads the proxy's address from where no variable names it (Muse's settings.json).
+        writeHome(proxy.files ?? {});
       }
       agent = startAgent({
         command: recipe.command,

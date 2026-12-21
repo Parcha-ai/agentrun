@@ -342,7 +342,7 @@ if (process.argv[2] === "install-harness") {
   // The harnesses it installs by name, and the one list of them: the owner-installed harnesses (harness-owned.ts), each
   // one's id, label, install and what its install checks, then the recipes the ACP package ships. `--list` prints their
   // names, one a line, so the agentrun command names what its own server installs and keeps no list of its own.
-  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR), import("./harness-agy.js").then((m) => m.AGY)]);
+  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR), import("./harness-agy.js").then((m) => m.AGY), import("./harness-muse.js").then((m) => m.MUSE)]);
   const installable = [...installers.map((each) => each.id), ...(shipping()?.BUNDLED_RECIPES ?? [])];
   if (values.list) {
     if (values.recipe !== undefined || positionals.length) usage("--list takes nothing else.");

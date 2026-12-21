@@ -126,13 +126,20 @@ export interface AcpRecipe {
     /** `title`: a permission request whose title names one of our tools (ourTool), for a call the agent announced as
      *  that tool, is answered allow_once without the host's gate, which the bridge asks at the MCP call. For an agent
      *  that asks for every MCP call whatever its config says (Cursor 2026.11.13: its allowlist with allow: [], which keeps
-     *  it from writing files unasked, asks for each). Absent: every permission request goes to the host's gate. */
-    readonly permissionTie?: "title";
+     *  it from writing files unasked, asks for each). `toolCallId`: the same answer for a request that names its call by
+     *  its toolCallId alone (Muse 1.5.1's: no title, no kind), when the recipe's announces field named that call as one
+     *  of our tools and nothing since gave it a kind with effects. Absent: every permission request goes to the host's
+     *  gate. */
+    readonly permissionTie?: "title" | "toolCallId";
     /** `unadvertised`: on MCP over http, the agent takes our server over http though its initialize does not advertise
      *  mcpCapabilities.http (Antigravity 1.5.14 advertises no mcpCapabilities, and connects to an http server session/new
      *  names). Our server is then never behind a process the agent starts, so under ownTools "refused" every process it
      *  starts is its own. Only with declares.mcp "http". Absent: an agent that does not advertise http is refused. */
     readonly mcpHttp?: "unadvertised";
+    /** `.git`: an empty `.git` folder in the fresh work directory (work "fresh" alone), for an agent that reads project
+     *  files from every folder up to the nearest `.git` (Muse 1.5.1's AGENTS.md, once its workspace is trusted): its walk
+     *  stops at its own folder. */
+    readonly workMarker?: ".git";
   };
   /** `refused`: the agent's own tools never run. Every permission request it makes that is not for one of our tools
    *  (the title tie, quirks.permissionTie) is answered reject_once at once: never put to the host's gate, whatever the
@@ -186,7 +193,7 @@ export function announcesProblems(announces: unknown, permissionTie: unknown): s
     const extras = said?.extras === undefined || (Array.isArray(said.extras) && said.extras.length > 0 && said.extras.every((name) => typeof name === "string" && ANNOUNCES_EXTRA.test(name)));
     if (!said || !shaped || !path(said.tool) || (said.server !== undefined && !path(said.server)) || (said.args !== undefined && !path(said.args)) || !prefixed || !extras) problems.push('announces is { "tool": a dotted path into the agent\'s tool_call (`_meta.goose.toolCall.toolName`) that does not start at its title, toolCallId, kind, status, rawOutput, content, locations or sessionUpdate, "server"?: one, "prefix"?: our server\'s name as the agent writes it before a tool\'s (`mcp_agentrun_`; the default `agentrun__`, never with "server"), "args"?: one, "extras"?: field names beside the arguments, left out before they are matched }');
   }
-  if (permissionTie === "title" && announces === undefined) problems.push("the title tie (quirks.permissionTie) needs announces: it answers only a request for a call that field named");
+  if ((permissionTie === "title" || permissionTie === "toolCallId") && announces === undefined) problems.push(`the ${permissionTie} tie (quirks.permissionTie) needs announces: it answers only a request for a call that field named`);
   return problems;
 }
 
@@ -215,12 +222,13 @@ export function recipeProblems(recipe: AcpRecipe): string[] {
     if (typeof allow?.form !== "string" || !Object.hasOwn(ALLOW_FORMS, allow.form)) problems.push(`the allowFile form ${JSON.stringify(allow?.form ?? null)} is none of ${Object.keys(ALLOW_FORMS).join(", ")}`);
     if (path && Object.keys(recipe.files ?? {}).some((file) => homePath(file) === path)) problems.push(`the allowFile ${JSON.stringify(allow!.path)} is also one of the recipe's files`);
   }
-  const quirks = recipe.quirks as { mcpCall?: unknown; permissionTie?: unknown; mcpHttp?: unknown } | undefined;
+  const quirks = recipe.quirks as { mcpCall?: unknown; permissionTie?: unknown; mcpHttp?: unknown; workMarker?: unknown } | undefined;
   if (quirks?.mcpHttp !== undefined && quirks.mcpHttp !== "unadvertised") problems.push(`the quirk mcpHttp ${JSON.stringify(quirks.mcpHttp)} is not "unadvertised"`);
   else if (quirks?.mcpHttp !== undefined && (recipe.declares as { mcp?: unknown } | undefined)?.mcp !== "http") problems.push(`the quirk mcpHttp is for a recipe on MCP over http (declares.mcp "http") alone`);
   problems.push(...announcesProblems(recipe.announces, quirks?.permissionTie));
-  if (quirks?.permissionTie !== undefined && quirks.permissionTie !== "title") problems.push(`the quirk permissionTie ${JSON.stringify(quirks.permissionTie)} is not "title"`);
+  if (quirks?.permissionTie !== undefined && quirks.permissionTie !== "title" && quirks.permissionTie !== "toolCallId") problems.push(`the quirk permissionTie ${JSON.stringify(quirks.permissionTie)} is not "title" or "toolCallId"`);
   const { ownTools, work } = recipe as { ownTools?: unknown; work?: unknown };
+  if (quirks?.workMarker !== undefined && (quirks.workMarker !== ".git" || work !== "fresh")) problems.push(`the quirk workMarker is ".git", for a recipe whose work is "fresh" alone`);
   if (ownTools !== undefined && ownTools !== "refused") problems.push(`ownTools ${JSON.stringify(ownTools)} is not "refused"`);
   if (work !== undefined && work !== "fresh") problems.push(`work ${JSON.stringify(work)} is not "fresh"`);
   const reserved = Object.keys(recipe.env ?? {}).filter((name) => RESERVED_ENV.has(name));

@@ -69,9 +69,11 @@ export interface AcpProxySession {
   readonly runId?: string;
 }
 
-/** A proxy for one agent process: the variables that point it at the proxy, and the proxy's close. `admit`, when the proxy
- *  checks who calls it (ModelProxyOptions.peers), is told the agent's pid as soon as the process is spawned. */
-export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void }>;
+/** A proxy for one agent process: the variables that point it at the proxy, and the proxy's close. `files`: written into
+ *  the agent's HOME once the proxy is up, for an agent that reads the proxy's address from a file (Muse's settings.json).
+ *  `admit`, when the proxy checks who calls it (ModelProxyOptions.peers), is told the agent's pid as soon as the process
+ *  is spawned. */
+export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; admit?(pid: number): void }>;
 
 /** The adapter's event for a harness live event, if it has one. */
 function adapterEvent(event: unknown): AdapterEvent | undefined {

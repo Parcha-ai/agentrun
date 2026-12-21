@@ -39,7 +39,7 @@ const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
  *  no API-only, no public URL. */
 const RUNNER_SHAPE = { AGENTRUN_STORE_URL: "postgres://db.invalid:5432/agentrun", AGENTRUN_SUPERVISOR_ROLE: "runner", AGENTRUN_MAX_RUNS: "1" };
 /** The harnesses off by default on a server that serves others. */
-const OFF = ["opencode", "goose", "cursor", "antigravity", "agy"];
+const OFF = ["opencode", "goose", "cursor", "antigravity", "agy", "muse"];
 /** An API-only server's tokens here: a backend's, scoped to a workspace, and its operator's. No real ones. */
 const SCOPED = `fake-test-key-${"scoped"}-0123456789abcdef`;
 const OPERATOR = `fake-test-key-${"operator"}-0123456789abcdef`;

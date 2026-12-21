@@ -13,7 +13,9 @@
 //          `agentrun: <tool, its underscores as spaces>`), or "antigravity" (an MCP call as agy 1.5.14 announces and asks
 //          about it: named `mcp_<server>_<tool>`, titled `Run mcp_<server>_<tool>`, <server> the name the client gave
 //          its MCP server, its rawInput the call's arguments with agy's own `toolSummary` beside them, which the MCP
-//          call itself never carries, unless the arguments have a toolSummary of their own; options Allow and Deny);
+//          call itself never carries, unless the arguments have a toolSummary of their own; options Allow and Deny), or
+//          "muse" (as Muse 1.5.1: named and titled `mcp__<server>__<tool>`, every call asks, its request naming the call
+//          by its toolCallId alone; a call step's `kindAfter` is a kind a later update gives the call before it asks);
 //   titleSummary: with style "goose-1.59", the summary Goose 1.59.2 writes after such a title for a call whose
 //                 arguments it summarizes (a path): `agentrun: <tool> · <titleSummary>`;
 //   (styles "goose" and "goose-1.59" read $HOME/.config/goose/permission.yaml at start, as Goose 1.59.2's permission
@@ -163,12 +165,12 @@ const pgid = (() => {
 })();
 said({ type: "start", env: Object.keys(process.env).sort(), home, cwd: process.cwd(), pgid, ...(config.cursorDirs ? { cursorDir, deniesWrite } : {}) });
 /** The title of a call of our `tool`, the client's MCP server given as `server` (agy names it in its title). */
-const titleOf = (tool, server = "agentrun") => (style === "cursor" ? `${server}-${tool}: ${tool}` : style === "antigravity" ? `Run mcp_${server}_${tool}` : style === "goose-1.59" ? `agentrun: ${tool.replace(/_/g, " ")}${config.titleSummary ? ` · ${config.titleSummary}` : ""}` : `${server}__${tool}`);
+const titleOf = (tool, server = "agentrun") => (style === "cursor" ? `${server}-${tool}: ${tool}` : style === "antigravity" ? `Run mcp_${server}_${tool}` : style === "muse" ? `mcp__${server}__${tool}` : style === "goose-1.59" ? `agentrun: ${tool.replace(/_/g, " ")}${config.titleSummary ? ` · ${config.titleSummary}` : ""}` : `${server}__${tool}`);
 const late = style === "cursor" && config.announce !== "early";
 /** Goose's field naming a tool_call's tool, on its first tool_call only, in the shape goose-acp's goose_tool_call_meta
  *  builds (conversion.rs:65-91 at v1.59.2): `toolName` the name the model called, `extensionName` the part before `__`
  *  (left out when there is none). Its permission request carries no _meta. Cursor and agy send none. */
-const gooseMeta = (toolName) => (style === "cursor" || style === "antigravity" ? {} : { _meta: { goose: { toolCall: { toolName, ...(toolName.includes("__") ? { extensionName: toolName.split("__")[0] } : {}) } } } });
+const gooseMeta = (toolName) => (style === "cursor" || style === "antigravity" || style === "muse" ? {} : { _meta: { goose: { toolCall: { toolName, ...(toolName.includes("__") ? { extensionName: toolName.split("__")[0] } : {}) } } } });
 const models = config.models ? { currentModelId: config.models[0].modelId, availableModels: config.models } : undefined;
 /** The credential Cursor derives from its key, in its private HOME: here the key's sha256, never the key. */
 function writeAuth() {
@@ -305,6 +307,8 @@ async function permitted(client, session, update) {
     ? [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "allow-always", name: "Always allow", kind: "allow_always" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }]
     : style === "antigravity"
     ? [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+    : style === "muse"
+    ? [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }, { optionId: "allow_session", name: "Allow for this session", kind: "allow_always" }, { optionId: "abort", name: "Reject", kind: "reject_once" }]
     : [{ optionId: "allow_always", name: "Always Allow", kind: "allow_always" }, { optionId: "allow_once", name: "Allow Once", kind: "allow_once" }, { optionId: "reject_once", name: "Deny Once", kind: "reject_once" }, { optionId: "reject_always", name: "Always Deny", kind: "reject_always" }];
   const answer = await client.request("session/request_permission", { sessionId: session.id, toolCall: update, options });
   const chosen = answer.outcome.outcome === "selected" ? options.find((o) => o.optionId === answer.outcome.optionId) : undefined;
@@ -364,6 +368,8 @@ async function takeTurn(client, session, prompt, signal) {
       const reported = "toolSummary" in args ? args : { ...args, toolSummary: `Call ${s.call}` };
       const update = style === "antigravity"
         ? { toolCallId: id, name: `mcp_${session.server}_${s.call}`, title: titleOf(s.call, session.server), kind: "other", status: "pending", rawInput: reported, args: reported }
+        : style === "muse"
+        ? { toolCallId: id, name: titleOf(s.call, session.server), title: titleOf(s.call, session.server), kind: "other", status: "pending", rawInput: args }
         : { toolCallId: id, title: titleOf(s.call, session.server), kind: "other", status: "pending", rawInput: args };
       const entry = { kind: "call", id, tool: s.call, args, status: "pending" };
       session.history.push(entry);
@@ -374,7 +380,9 @@ async function takeTurn(client, session, prompt, signal) {
         await notify({ sessionUpdate: "tool_call_update", toolCallId: id, title: config.lateTitle ?? `${session.server}: ${s.call}`, rawInput: { providerIdentifier: session.server, toolName: s.call, args } });
         await notify({ sessionUpdate: "tool_call_update", toolCallId: id, status: "in_progress" });
       } else await notify({ sessionUpdate: "tool_call", ...update, ...gooseMeta(`${session.server}__${s.call}`) });
-      if (askMcp && !alwaysAllowed.has(`${session.server}__${s.call}`) && !(await permitted(client, session, { ...(late ? { toolCallId: id, title: titleOf(s.call, session.server), kind: "other", status: "pending" } : update), ...(s.ask ?? {}) }))) {
+      if (s.kindAfter) await notify({ sessionUpdate: "tool_call_update", toolCallId: id, kind: s.kindAfter });
+      const asks = late ? { toolCallId: id, title: titleOf(s.call, session.server), kind: "other", status: "pending" } : style === "muse" ? { toolCallId: id } : update;
+      if (askMcp && !alwaysAllowed.has(`${session.server}__${s.call}`) && !(await permitted(client, session, { ...asks, ...(s.ask ?? {}) }))) {
         if (signal.aborted) return { stopReason: "cancelled" };
         entry.status = "failed";
         entry.result = "the client refused the call";
@@ -417,7 +425,7 @@ async function takeTurn(client, session, prompt, signal) {
       const again = s.retitled?.length ? tally(step - 1) : 0;
       const named = (value) => JSON.parse(JSON.stringify(value).replaceAll("<server>", session.server));
       const title = again > 0 ? s.retitled[Math.min(again, s.retitled.length) - 1] : named(s.title ?? s.native);
-      const update = { toolCallId: id, title, kind: s.native, status: "pending", rawInput: again > 0 ? { ...(s.input ?? {}), command: title } : (s.input ?? {}), ...(style === "antigravity" ? { name: s.toolName ?? s.native } : {}) };
+      const update = { toolCallId: id, title, kind: s.native, status: "pending", rawInput: again > 0 ? { ...(s.input ?? {}), command: title } : (s.input ?? {}), ...(style === "antigravity" || style === "muse" ? { name: s.toolName ?? s.native } : {}) };
       const entry = { kind: "native", id, title: update.title, status: "pending" };
       session.history.push(entry);
       save(session);
@@ -426,7 +434,7 @@ async function takeTurn(client, session, prompt, signal) {
       if (s.lateInput) await notify({ sessionUpdate: "tool_call_update", toolCallId: id, rawInput: named(s.lateInput) });
       if (s.narrate) await notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: s.narrate } });
       // Goose runs a tool its permission file always allows by the name it calls it (s.toolName), unasked.
-      const allowed = deniesWrite && EDITS.has(s.native) ? false : s.toolName !== undefined && alwaysAllowed.has(s.toolName) ? true : askNative.has(s.native) ? await permitted(client, session, update) : true;
+      const allowed = deniesWrite && EDITS.has(s.native) ? false : s.toolName !== undefined && alwaysAllowed.has(s.toolName) ? true : askNative.has(s.native) ? await permitted(client, session, style === "muse" ? { toolCallId: id } : update) : true;
       if (signal.aborted) return { stopReason: "cancelled" };
       if (allowed && config.nativeLog) appendFileSync(config.nativeLog, `${update.title}\n`);
       if (allowed && Array.isArray(s.spawn)) {

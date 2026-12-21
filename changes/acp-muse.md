@@ -1,0 +1,7 @@
+---
+packages: @parcha/agentrun, @parcha/agentrun-harness-acp, @parcha/agentrun-serve
+kind: feature
+---
+A built-in `muse` harness runs Muse Code (1.5.1, pinned) over ACP on Meta models of the server's model gateway, Muse Spark 1.3 by default. Its owner installs it with `agentrun harness install muse`, which downloads the pinned binary, checks its sha256 and puts it in place read-only. Each Muse process gets its own Responses model proxy (`museProxy`), and each start writes Muse's settings to point at it with the run's model alone and AgentRun's tools as its whole toolset. Its telemetry, web search, feedback, contributor mode and reminders are off. Muse names a permission request's call by its `toolCallId` alone: a call it announced as one of AgentRun's tools is allowed once and the server's gate asks at the MCP call, and every other is refused. Its shell and writes are off, it starts in an emptied folder that holds an empty `.git`, and it is off on a server that serves others until `AGENTRUN_SERVE_HARNESSES` names it.
+- An ACP recipe may tie a permission request to its call by `toolCallId` (`quirks.permissionTie: "toolCallId"`) and put an empty `.git` in its fresh work folder (`quirks.workMarker`). `announces.prefix` may join a word to our server's name with two separators (`mcp__agentrun__`), and a proxy may name files written into the agent's HOME once it is up.
+- An owner-installed harness may pin a bare binary (`format: "binary"`): the download is the binary.
