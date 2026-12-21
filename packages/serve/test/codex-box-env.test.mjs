@@ -22,7 +22,7 @@ test("the services start once, as a process of their own that leaves them runnin
   const client = (found) => ({
     async call(method, params) {
       calls.push({ method, params });
-      if (method === "exec.run") return { ok: true, value: { exitCode: found ? 0 : 1 } };
+      if (method === "files.stat") return found ? { ok: true, value: { type: "file" } } : { ok: false, error: { code: "not_found" } };
       if (method === "process.start") return { ok: true, value: { id: "p1" } };
       if (method === "process.wait") return { ok: true, value: { running: false, exitCode: 0 } };
       if (method === "process.read") return { ok: true, value: { data: b64(PRINTED) } };
@@ -30,10 +30,10 @@ test("the services start once, as a process of their own that leaves them runnin
     },
   });
   assert.deepEqual(await devServices(client(true), new AbortController().signal), SERVICES);
-  assert.deepEqual(calls.find(({ method }) => method === "process.start").params, { argv: ["agentrun-dev-services", "start"], cwd: "/workspace", orphans: "keep" });
+  assert.deepEqual(calls.find(({ method }) => method === "process.start").params, { argv: ["/usr/local/bin/agentrun-dev-services", "start"], cwd: "/workspace", orphans: "keep" });
   calls.length = 0;
   assert.deepEqual(await devServices(client(false), new AbortController().signal), {});
-  assert.deepEqual(calls.map(({ method }) => method), ["exec.run"], "no helper: nothing started");
+  assert.deepEqual(calls.map(({ method }) => method), ["files.stat"], "no helper: nothing started");
 });
 
 test("exec-server starts with the box's variables, and each model command's list names them", { timeout: 10_000 }, async () => {

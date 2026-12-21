@@ -268,6 +268,8 @@ export function gitIdentity(runId: string): Record<string, string> {
   return { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email };
 }
 
+/** Where the dev box image has its services' helper (computer box/dev/install-dev.sh). */
+export const DEV_SERVICES_HELPER = "/usr/local/bin/agentrun-dev-services";
 /** How long the services' start may take: a first start makes the cluster. */
 export const DEV_SERVICES_MS = 90_000;
 
@@ -293,9 +295,9 @@ export function devServicesEnv(printed: string): Record<string, string> {
  *  the log, never the session's failure. */
 export async function devServices(client: ComputerClient, signal: AbortSignal, log?: (line: string) => void): Promise<Record<string, string>> {
   try {
-    const found = await call<{ exitCode: number | null }>(client, "exec.run", { argv: ["sh", "-c", "command -v agentrun-dev-services"], timeoutMs: 10_000 }, { signal });
-    if (found.exitCode !== 0) return {};
-    const started = await call<{ id: string }>(client, "process.start", { argv: ["agentrun-dev-services", "start"], cwd: BOX_CWD, orphans: "keep" }, { signal });
+    // An image without the helper: a stat refused, and nothing started.
+    if (!(await call(client, "files.stat", { path: DEV_SERVICES_HELPER }, { signal }).then(() => true, () => false))) return {};
+    const started = await call<{ id: string }>(client, "process.start", { argv: [DEV_SERVICES_HELPER, "start"], cwd: BOX_CWD, orphans: "keep" }, { signal });
     const waited = await call<{ running: boolean; exitCode?: number | null }>(client, "process.wait", { id: started.id, timeoutMs: DEV_SERVICES_MS }, { signal });
     const read = await call<{ data: string }>(client, "process.read", { id: started.id, stream: "stdout", offset: 0 }, { signal });
     const env = waited.running || waited.exitCode !== 0 ? {} : devServicesEnv(unb64(read.data));

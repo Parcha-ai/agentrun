@@ -60,7 +60,9 @@ describe("the dev box image's services, started as a process of their own", { sk
 	});
 
 	it("started with orphans kept, Postgres and Valkey answer across commands that each end, and outlive a killed long-lived process", async () => {
-		const start = await started(["agentrun-dev-services", "start"], { orphans: "keep" });
+		// As the session finds and starts them: the helper's path stat'd, then run by it.
+		await call("files.stat", { path: "/usr/local/bin/agentrun-dev-services" });
+		const start = await started(["/usr/local/bin/agentrun-dev-services", "start"], { orphans: "keep", cwd: "/tmp" });
 		assert.match(start.out, /^export DATABASE_URL=postgresql:\/\/postgres@127\.0\.0\.1:5432\//m, start.out);
 		assert.match(start.out, /^export REDIS_URL=redis:\/\/127\.0\.0\.1:6379/m, start.out);
 		// Three shell calls, each its own process that ends.
