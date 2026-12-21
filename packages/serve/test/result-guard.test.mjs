@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { logRecordOf } from "../dist/otel/logs.js";
-import { guardResult } from "../dist/result-guard.js";
+import { guardResult, SHADOW_CHECKS } from "../dist/result-guard.js";
 
 const ask = { surface: "mcp", server: "example", tool: "mcp:example/list", runId: "run-a", agentId: "agent-a", labels: { team: "blue" }, arguments: { query: "ARG-A" }, text: "RESULT-A" };
 const unavailable = "this tool result was withheld: result moderation is unavailable right now. The call itself already ran; run it again only if it only reads data mcp:example/list";
@@ -224,15 +224,35 @@ test("a full shadow pool skips both checks and logs only busy for that result", 
   const deps = { mode: "shadow", check: () => { calls++; return waiting.promise; },
     decider: { guard: async () => { calls++; return { wall: null, injection: 0 }; } }, log: line => lines.push(line) };
   try {
-    for (let i = 0; i < 9; i++) assert.equal((await guardResult(ask, deps)).text, ask.text);
-    assert.equal(calls, 16);
+    for (let i = 0; i <= SHADOW_CHECKS; i++) assert.equal((await guardResult(ask, deps)).text, ask.text);
+    assert.equal(calls, 2 * SHADOW_CHECKS);
     assert.equal(lines.length, 1);
     assert.equal(logRecordOf(lines[0], "info").attributes["agentrun.skipped"], "busy");
   } finally {
     waiting.resolve({ verdict: "allow" });
     await new Promise(resolve => setImmediate(resolve));
   }
-  assert.equal(lines.length, 9);
+  assert.equal(lines.length, SHADOW_CHECKS + 1);
+});
+
+test("shadow holds a bounded amount of text across its checks, and always takes a first one", async () => {
+  const waiting = Promise.withResolvers(), lines = [];
+  let calls = 0;
+  const deps = { mode: "shadow", check: () => { calls++; return waiting.promise; }, log: line => lines.push(line) };
+  const long = { ...ask, text: "a".repeat(SHADOW_CHECKS * 64_000) };
+  try {
+    await guardResult(long, deps);
+    assert.equal(calls, 1);
+    await guardResult(ask, deps);
+    assert.equal(calls, 1);
+    assert.equal(logRecordOf(lines[0], "info").attributes["agentrun.skipped"], "busy");
+  } finally {
+    waiting.resolve({ verdict: "allow" });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await guardResult(ask, deps);
+  assert.equal(calls, 2, "ended checks give their room back");
+  await new Promise(resolve => setImmediate(resolve));
 });
 
 test("a busy relay releases a pending shadow page check and gate withholds retryably", async () => {

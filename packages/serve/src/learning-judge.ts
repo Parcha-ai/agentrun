@@ -96,6 +96,8 @@ const RESULT_POOL = { prefix: "result_ask:", limit: RESULT_SLOTS };
 const HOST_POOL = { prefix: LEARNING_ASK_PREFIX, limit: LEARNING_ASKS_MAX };
 const poolFor = (ask: HostAsk) => ask.kind === "connector_result" ? RESULT_POOL : HOST_POOL;
 const RESULT_BUSY = "the result check pool is full";
+/** A result check with less than this left stops waiting for a slot: too little to ask in, and its caller still hears busy. */
+const RESULT_ANSWER_MS = 1_000;
 /** The most bytes of the host's answer read. */
 const ANSWER_MAX_BYTES = 16 * 1024;
 /** A category as the host may name it: lower case, digits and underscores; any other is left out. */
@@ -528,6 +530,34 @@ async function moveAsk(key: string, ...move: AskMove): Promise<boolean | TakenAs
   }
 }
 
+/** The last waiter in this process for a result slot, web and MCP apart so a backlog of one never holds the other. */
+const slotQueues = new Map<boolean, Promise<unknown>>();
+
+/** `reserve`, tried again each `poll` until it takes a slot, `until` or `stop`. Waiters in one process go in turn and only
+ *  the first reads the store, so a long wait costs one reservation a poll however many wait. */
+async function inSlotTurn(mcp: boolean, reserve: () => Promise<boolean>, until: number, now: () => number, poll: () => Promise<void>, stop?: AbortSignal): Promise<boolean> {
+  const before = slotQueues.get(mcp) ?? Promise.resolve();
+  let done!: () => void;
+  slotQueues.set(mcp, Promise.all([before, new Promise<void>((resolve) => { done = resolve; })]));
+  let first = false;
+  void before.then(() => { first = true; });
+  const last = until - RESULT_ANSWER_MS;
+  try {
+    // The first try is made whatever time is left: only waiting is bounded.
+    await Promise.resolve();
+    while (!stop?.aborted) {
+      if (first && await reserve()) return true;
+      if (now() >= last) break;
+      const wait = first ? poll() : Promise.race([before, poll()]);
+      if (stop) await untilAbort(wait, stop).catch(() => undefined);
+      else await wait;
+    }
+    return false;
+  } finally {
+    done();
+  }
+}
+
 /** A runner apart's ask: written as a row the server's relay answers, read until `until`, then taken back. A verdict the
  *  relay wrote past `until`, or with no time written, is unjudged however it is read. Never throws. */
 export async function askThroughStore(settings: AskStore, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}, signal?: AbortSignal): Promise<HostVerdict> {
@@ -540,8 +570,12 @@ export async function askThroughStore(settings: AskStore, ask: HostAsk, until: n
   // The bound as words say it: the whole ask's, from now.
   const bound = `${Math.max(1, Math.round((until - now()) / 1000))} s`;
   const asked: AskIn<"asked"> = { v: 1, state: "asked", until, ask };
+  const poll = () => sleep(Math.max(1, Math.min(clock.pollMs ?? LEARNING_ANSWER_POLL_MS, until - now())));
+  const reserve = async () => (await moveAsk(key, "reserve", settings, asked)) === true;
   try {
-    if (!(await moveAsk(key, "reserve", settings, asked))) return { unjudged: ask.kind === "connector_result" ? RESULT_BUSY : `${LEARNING_ASKS_MAX} asks are already waiting for the host` };
+    if (ask.kind === "connector_result") {
+      if (!(await inSlotTurn(ask.tool.startsWith("mcp:"), reserve, until, now, poll, stop))) return stop?.aborted ? cancelled : { unjudged: RESULT_BUSY };
+    } else if (!(await reserve())) return { unjudged: `${LEARNING_ASKS_MAX} asks are already waiting for the host` };
   } catch {
     return { unjudged: "the ask could not be written" };
   }
@@ -560,7 +594,7 @@ export async function askThroughStore(settings: AskStore, ask: HostAsk, until: n
   };
   while (now() < until) {
     if (stop?.aborted) return cancel();
-    const wait = sleep(Math.max(1, Math.min(clock.pollMs ?? LEARNING_ANSWER_POLL_MS, until - now())));
+    const wait = poll();
     if (stop) await untilAbort(wait, stop).catch(() => undefined);
     else await wait;
     if (stop?.aborted) return cancel();
@@ -744,8 +778,8 @@ export async function connectorResultCheckOf(
   const row = await readLearningJudge(settings);
   if (row === "unreadable") return async () => ({ verdict: "unjudged" });
   if (!row?.relay) return undefined;
-  return async (question, signal) => {
-    const until = (clock.now ?? Date.now)() + RESULT_CHECK_MS;
+  return async (question, signal, deadline = Infinity) => {
+    const until = Math.min(deadline, (clock.now ?? Date.now)() + RESULT_CHECK_MS);
     const answer = await asked(settings, data, { ...question, event_id: `res_${randomUUID().replaceAll("-", "")}` }, until, clock, signal);
     if ("keep" in answer) return { verdict: "allow" };
     if ("refused" in answer) return answer.result ?? { verdict: "refuse" };
