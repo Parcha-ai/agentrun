@@ -3466,3 +3466,37 @@ test("after a final sync that failed, a moved project's sync still runs: a faile
   await a.syncProject();
   assert.equal(text(one.disk.files.get(`${RUN_ROOT}/late.log`)), "x", "the capture's sync landed what the final one did not");
 });
+
+// A kept row that cannot be read or taken may still be there: a delete of its machine could land after a later claim
+// took it back.
+const failsOnce = (settings, method) => {
+  const real = settings[method];
+  let failed = false;
+  settings[method] = async (key, ...rest) => {
+    if (failed || key !== keptKeyOf("run-1")) return real(key, ...rest);
+    failed = true;
+    throw new Error("the store did not answer");
+  };
+};
+// A claim of a runner lost mid-run: its sandbox is started at the claim.
+const RESUMED = { claim: { runId: "run-1", epoch: 5, from: "running" } };
+for (const [name, method, hadOne, options, launch = {}] of [
+  ["a desktop, its row's read failing", "get", true, {}],
+  ["a desktop, its row's take failing", "replaceIf", true, {}],
+  ["a resumed sandbox, its row's read failing", "get", true, { setting: SANDBOX.setting, groups: SANDBOX.groups, keys: {} }, RESUMED],
+  ["a sandbox made at its first call, its row's read failing", "get", false, { setting: SANDBOX.setting, groups: SANDBOX.groups, keys: {} }],
+]) {
+  test(`a claim that cannot tell whether a computer is kept lets no earlier claim's computer go: ${name}`, async () => {
+    const one = await server(options);
+    assert.equal(await (await one.claim(3)).park(), true, "kept");
+    const row = await readKept(one.store.settings, "run-1");
+    failsOnce(one.store.settings, method);
+    const logged = [];
+    const resumed = await one.claim(5, { hadComputer: async () => hadOne, log: (line) => void logged.push(line) }, launch);
+    assert.deepEqual(creates(one.account), ["c1", "c2"], "it goes on on a new one");
+    assert.deepEqual(deletes(one.account), [], "the earlier claim's computer is left");
+    assert.deepEqual(await readKept(one.store.settings, "run-1"), row, "its row as the park wrote it");
+    assert.ok(logged.some((line) => line.includes("lets no earlier claim's computer go")), logged.join("\n"));
+    await resumed.release();
+  });
+}
