@@ -15,7 +15,7 @@
 //     `<into>/runtime/<hash>`, read-only: Node 0555, every other file 0444, every folder 0555.
 // Before each start the adapter checks the same digest, and every file `.unpacked` lists against it (checkGrokRuntime).
 import { spawn } from "node:child_process";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ACP_CODES } from "./facts.js";
 import type { GrokRelease } from "./grok-facts.js";
@@ -114,10 +114,17 @@ export async function installGrok(options: GrokInstallOptions): Promise<{ binary
       }
     }
     const kept = async (path: string) => !!(await lstat(join(dir, path)).catch(() => undefined));
+    // Each file the list keeps is set to its time's whole second, and listed so: a copy that keeps times to the second
+    // (an image's layers, `cp -p`) keeps the install as its list says, where one that drops nanoseconds would not.
     const lines: string[] = [];
     for (const line of (await readFile(join(dir, LIST), "utf8")).split("\n")) {
       const path = line.split(" ").slice(2).join(" ");
-      if (path && (await kept(path))) lines.push(line);
+      if (!path || !(await kept(path))) continue;
+      const at = join(dir, path);
+      const seconds = Number((await stat(at, { bigint: true })).mtimeNs / 1_000_000_000n);
+      await utimes(at, seconds, seconds);
+      const { size, mtimeNs } = await stat(at, { bigint: true });
+      lines.push(`${size} ${mtimeNs} ${path}`);
     }
     await writeFile(join(dir, LIST), `${lines.join("\n")}\n`);
     const sums: string[] = [];

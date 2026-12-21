@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkGrokRuntime, GROK_PIN, GROK_PROXY_ENV, grokConfig, grokFacts, grokHelpers, grokRecipe, installGrok, recipeProblems } from '@parcha/agentrun-harness-acp';
@@ -144,9 +144,14 @@ test('the install unpacks the runtime by running the binary once, drops what the
   rmSync(join(node, 'node/bin/node'));
   writeFileSync(join(node, 'node/bin/node'), 'another node\n');
   await assert.rejects(checkGrokRuntime(node, release), /ACP_BINARY_MISMATCH: .*tree sha256/);
-  // The same files, at other times (a copy keeps them to the microsecond, and its list holds nanoseconds): Grok would
-  // unpack again, into a folder it can't write.
-  await assert.rejects(checkGrokRuntime(copy('stale'), release), /holds \S+ at another size or time than its list says/);
+  // Each listed file's time is a whole second, so a copy that keeps times (to the second, as an image's layers do) is
+  // still the install its list says.
+  for (const line of readFileSync(join(rt, '.unpacked'), 'utf8').trim().split('\n')) assert.equal(BigInt(line.split(' ')[1]) % 1_000_000_000n, 0n, line);
+  await checkGrokRuntime(copy('kept'), release);
+  // A file at another time than its list holds: Grok would unpack again, into a folder it can't write.
+  const stale = copy('stale');
+  utimesSync(join(stale, 'node/LICENSE'), 1_000_000_000, 1_000_000_000);
+  await assert.rejects(checkGrokRuntime(stale, release), /holds node\/LICENSE at another size or time than its list says/);
   await assert.rejects(installGrok({ binary: join(dir, 'first', 'nothing'), release, into: join(dir, 'third') }), /ACP_BINARY_UNREADABLE/);
   mkdirSync(join(dir, 'other'));
   const other = join(dir, 'other', 'grok');
