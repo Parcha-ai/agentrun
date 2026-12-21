@@ -110,7 +110,8 @@ test("a person's !command runs in the run's computer, is told the client as Code
 test("a person's first !command on the run's timeline tells their client once, as Codex's warning line, that every reader of the run can see it; a second does not, and the line is in no record, row or turn", async (t) => {
   const { SHELL_TIMELINE_NOTICE } = await import("../dist/runner/codex-run-front.js");
   const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 0, output: "bang-out\n", timedOut: false }) };
-  const { got, send, records, rows } = await front(t, { shell, check: async (text) => text });
+  const submitted = [];
+  const { got, send, records, rows, reached } = await front(t, { shell, check: async (text) => text, submit: async (text) => void submitted.push(text) });
   const notices = () => got.filter((m) => m.method === "warning");
   send("thread/shellCommand", { threadId: "th-1", command: "echo one" });
   await until(() => rows.length === 1 && notices().length === 1, "the first command's row and its line");
@@ -120,8 +121,12 @@ test("a person's first !command on the run's timeline tells their client once, a
   await until(() => rows.length === 2 && records.length === 2, "the second command's row and record");
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(notices().length, 1, "told once");
-  const kept = JSON.stringify({ records, rows });
-  assert.ok(!kept.includes("timeline") && !kept.includes(SHELL_TIMELINE_NOTICE), "the line is in no record and no row");
+  // The client's alone: not the thread (nothing the session was sent), not the model's record, not the timeline's rows,
+  // not the run's messages.
+  assert.ok(!reached.includes("warning"), "never sent to the session, so never in its thread");
+  assert.ok(!records.some((one) => one.includes(SHELL_TIMELINE_NOTICE)), "not in the model's record");
+  assert.ok(!JSON.stringify(rows).includes(SHELL_TIMELINE_NOTICE), "not on the timeline");
+  assert.deepEqual(submitted, [], "not a message of the run's");
   const turns = got.filter((m) => m.method === "turn/started").length;
   assert.equal(turns, 2, "one turn for each command, none for the line");
 });

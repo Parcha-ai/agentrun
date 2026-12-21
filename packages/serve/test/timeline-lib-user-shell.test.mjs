@@ -84,3 +84,16 @@ test("neither a message nor a turn nor the model's call: message rows, the turn'
   assert.equal(before?.kind, "error", "the model's error is the turn's last row");
   assert.equal(rootModelError(timelineOf(after, { settled: true }))?.id, before.id, "a person's command after it continues no turn");
 });
+
+test("read with its calls, a !command's rows carry the command as the call's input and its redacted output as the result's text, as the model's own bash call does", () => {
+  const entries = [shell({ command: `echo ${SECRET}`, output: `token ${SECRET}\nsecond line\n`, exit_code: 0 }, 0)];
+  const rows = mine(timelineOf(entries, { redact, calls: true }));
+  const use = rows.find((row) => row.kind === "tool_use");
+  const done = rows.find((row) => row.kind === "tool_result");
+  assert.deepEqual(use.tool_input, { command: "echo [redacted]" });
+  assert.equal(done.tool_result_text, "token [redacted]\nsecond line\n", "the output as the record has it, redacted");
+  assert.ok(!JSON.stringify(rows).includes(SECRET));
+  // Read without its calls, neither carries them.
+  const plain = mine(timelineOf(entries, { redact }));
+  assert.ok(plain.every((row) => row.tool_input === undefined && row.tool_result_text === undefined));
+});
