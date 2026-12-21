@@ -351,10 +351,14 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
 
 function Advanced({ issue, children }: { issue?: string; children: React.ReactNode }) {
   const ref = React.useRef<HTMLDetailsElement>(null);
+  const shown = React.useRef(false);
   React.useEffect(() => {
+    // A check can answer while someone edits another field. That field keeps the focus.
+    const editing = shown.current && ref.current?.closest("[data-node-form]")?.contains(document.activeElement);
+    shown.current = true;
     if (!issue || !ref.current) return;
     ref.current.open = true;
-    ref.current.querySelector<HTMLElement>(`[data-field="${issue}"] :is(input, textarea, button):not(:disabled)`)?.focus();
+    if (!editing) ref.current.querySelector<HTMLElement>(`[data-field="${issue}"] :is(input, textarea, button):not(:disabled)`)?.focus();
   }, [issue]);
   return <details ref={ref}>{children}</details>;
 }

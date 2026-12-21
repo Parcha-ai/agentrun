@@ -11,7 +11,7 @@ import { riskyPatterns } from "./pattern-screen.js";
 import { formatPointerWarning, parsePointerWarning } from "./pointer-warning.js";
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
-import { codeOutputKeys } from "./code-output.js";
+import { codeOutput } from "./code-output.js";
 import { stateReadChecks } from "./workflow-state-reads.js";
 import { interruptionOf, moveEffectAttempt, type EffectAttempt, type EffectAttemptEvent, type InterruptedAttempt } from "./workflow-effect-attempt.js";
 import { missingOutputFields, predicatePathMiss } from "./workflow-probe-results.js";
@@ -1016,9 +1016,9 @@ function checkDocument(
           // Authoring only. At run time the host can supply runCode and afterNode patches.
           // Keep those contracts and the existing checks for reads after code unchanged.
           if (authoring && workflow.output?.path) {
-            const names = node.as ? [node.as] : codeOutputKeys(node.code);
-            if (names) for (const key of names) written.add(key);
-            else dynamicPatch = true;
+            const { keys, closed } = node.as ? { keys: [node.as], closed: true } : codeOutput(node.code);
+            for (const key of keys) written.add(key);
+            if (!closed) dynamicPatch = true;
           }
           const patches = probeCodePatches(node.code, { path, label: node.label });
           const keys = new Set(patches.flatMap((patch) => Object.keys(patch)));
