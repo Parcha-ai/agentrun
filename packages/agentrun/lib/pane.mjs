@@ -264,16 +264,38 @@ const PANE_BOX = "archil";
 const PANE_IMAGE = "dev";
 /** Whether a refusal is the server's of the computer's image. */
 const imageRefused = (refused) => refused?.status === 422 && JSON.stringify(refused).includes("definition.computer.image");
+/** The box sizes a pane CLI's own agent asks for on PANE_BOX, largest first: a server whose tier allows less refuses
+ *  the size (422 at definition.computer.cpus or memory_mb), and the next is asked; past the last, the server's own. */
+const PANE_SIZES = [{ cpus: 4, memory_mb: 8192 }, { cpus: 2, memory_mb: 4096 }];
+const sizeRefused = (refused) => refused?.status === 422 && /definition\.computer\.(?:cpus|memory_mb)/.test(JSON.stringify(refused));
+/** `computer` at the size after its own in PANE_SIZES (none named past the last: the server's own), and the words. */
+function smallerBox(computer) {
+  const { cpus: _cpus, memory_mb: _memory, ...rest } = computer;
+  const next = PANE_SIZES[PANE_SIZES.findIndex((size) => size.cpus === computer.cpus) + 1];
+  return next ? { computer: { ...rest, ...next }, words: `a box of ${next.cpus} vCPU and ${next.memory_mb / 1024} GiB` } : { computer: rest, words: "the server's own box size" };
+}
 
 /** The caller's own agent `listed` (in `agents`) moved to `computer` (PANE_IMAGE's), the one field changed, when its box
  *  is PANE_BOX and names no image: an agent made before its CLI named one. Said in one line, whatever the server
  *  answers; a refusal leaves the agent as it is and the start goes on. */
 async function toPaneImage({ cli, target, io, say, agents, listed, computer }) {
   const had = agents.find((agent) => agent?.agent_id === listed)?.definition?.computer;
-  const fits = had === undefined || (had !== null && typeof had === "object" && had.kind === computer.kind && had.provider === computer.provider && had.image === undefined);
+  // Its size too, where it is smaller than PANE_SIZES' (a size refused, the next asked, smallerBox).
+  const smaller = (want) => (want.cpus ?? 0) > (had?.cpus ?? 0) || (want.memory_mb ?? 0) > (had?.memory_mb ?? 0);
+  const fits = had === undefined || (had !== null && typeof had === "object" && had.kind === computer.kind && had.provider === computer.provider && (had.image === undefined || (had.image === computer.image && smaller(computer))));
   if (!fits) return;
-  const moved = await call(cli, target, io, "PUT", `/agents/${encodeURIComponent(listed)}/definition`, { definition: { computer: { ...had, ...computer } }, note: `${say}: the box's ${PANE_IMAGE} image` });
-  if (!moved.refused) io.stderr.write(`${say}: agent ${listed} now starts its box from the ${PANE_IMAGE} image (its computer's image, nothing else changed)\n`);
+  let moved;
+  let want = computer;
+  for (;;) {
+    moved = await call(cli, target, io, "PUT", `/agents/${encodeURIComponent(listed)}/definition`, { definition: { computer: { ...had, ...want } }, note: `${say}: the box's ${PANE_IMAGE} image` });
+    if (want.cpus === undefined || !sizeRefused(moved.refused)) break;
+    const next = smallerBox(want);
+    // As large as the server allows already: nothing more to ask, nor to say.
+    if (had?.image === computer.image && !smaller(next.computer)) return;
+    io.stderr.write(`${say}: this server allows agent ${listed} ${next.words} at most\n`);
+    want = next.computer;
+  }
+  if (!moved.refused) io.stderr.write(`${say}: agent ${listed} now starts its box from the ${PANE_IMAGE} image (its computer's image${want.cpus ? " and size" : ""}, nothing else changed)\n`);
   else if (imageRefused(moved.refused)) io.stderr.write(`${say}: this server offers no ${PANE_IMAGE} box image, so agent ${listed} keeps the box's own\n`);
   else io.stderr.write(`${say}: agent ${listed} was not moved to the ${PANE_IMAGE} box image: ${printable(moved.refused.code)}: ${printable(moved.refused.message)}\n`);
 }
@@ -327,7 +349,7 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
   const own = ownAgentId(name, typeof workspace === "string" ? workspace : "", target.token);
   const given = capabilities?.places?.default_place;
   const place = given?.mode === "sandbox" && typeof given.box === "string" ? { mode: "sandbox", box: given.box } : { mode: "sandbox", box: PANE_BOX };
-  const computer = place.box === PANE_BOX ? { kind: "sandbox", provider: PANE_BOX, image: PANE_IMAGE } : undefined;
+  const computer = place.box === PANE_BOX ? { kind: "sandbox", provider: PANE_BOX, image: PANE_IMAGE, ...PANE_SIZES[0] } : undefined;
   const base = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };
   let definition = computer ? { ...base, computer } : base;
   const keyOf = (made) => `agentrun-${name}-${createHash("sha256").update(JSON.stringify(made)).digest("hex").slice(0, 32)}`;
@@ -358,6 +380,14 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     if (definition.computer && imageRefused(made.refused)) {
       io.stderr.write(`${say}: this server offers no ${PANE_IMAGE} box image, so the ${label} agent made for you uses the box's own\n`);
       definition = base;
+      key = keyOf(definition);
+      continue;
+    }
+    // A box larger than the server allows the caller: the next size asked, said once each.
+    if (definition.computer?.cpus !== undefined && sizeRefused(made.refused)) {
+      const next = smallerBox(definition.computer);
+      io.stderr.write(`${say}: this server allows the ${label} agent made for you ${next.words} at most\n`);
+      definition = { ...base, computer: next.computer };
       key = keyOf(definition);
       continue;
     }

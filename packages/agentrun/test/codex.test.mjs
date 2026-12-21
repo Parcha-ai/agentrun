@@ -892,10 +892,13 @@ const CLOUD_CAPABILITIES = { backend: "hosted", hosted: true, places: { modes: [
  *  Idempotency-Key (`seen.keys`) answers a create made under it again (409 idempotency_in_progress while it is made, which
  *  takes `hosted.createMs`), and a start of an agent not listed is 403, as an id of another workspace's is. `seen.created`:
  *  the agents a create made. */
-async function projectServer(t, { agents = [], page = 2, taken = [], missing = [], cap, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused, noDevImage } = {}) {
+async function projectServer(t, { agents = [], page = 2, taken = [], missing = [], cap, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused, noDevImage, maxCpus } = {}) {
   const seen = { requests: [], agents: [], runs: [], capabilities: 0, keys: [], created: [], callers: 0, starts: [], attaches: [], updates: [] };
   // A server that offers no dev box image (`noDevImage`) refuses it as the hosted API does: 422 at its field.
+  // A tier that allows boxes of `maxCpus` at most refuses a larger one, at its field, as the hosted API does.
   const devRefused = (definition) => noDevImage && definition?.computer?.image === "dev";
+  const sizeRefused = (definition) => maxCpus !== undefined && definition?.computer?.cpus > maxCpus;
+  const SIZE_REFUSAL = { error: { code: "input_invalid", message: "That box is larger than your plan allows.", fields: [{ field: "definition.computer.cpus", reason: "not_allowed" }] } };
   const DEV_REFUSAL = { error: { code: "input_invalid", message: "That computer image isn't offered here.", fields: [{ field: "definition.computer.image", reason: "not_allowed" }] } };
   let runs = 0;
   const listed = [...agents];
@@ -924,6 +927,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
       const made = JSON.parse(body);
       seen.agents.push(made);
       if (devRefused(made.definition)) return json(422, DEV_REFUSAL);
+      if (sizeRefused(made.definition)) return json(422, SIZE_REFUSAL);
       if (createRefused) return json(createRefused.status, { error: { code: createRefused.code, message: createRefused.message, ...(createRefused.details ? { details: createRefused.details } : {}) } });
       if (hosted) {
         const key = req.headers["idempotency-key"];
@@ -950,6 +954,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
       const edit = JSON.parse(body);
       seen.updates.push({ agent: decodeURIComponent(definitionOf[1]), body: edit });
       if (devRefused(edit.definition)) return json(422, DEV_REFUSAL);
+      if (sizeRefused(edit.definition)) return json(422, SIZE_REFUSAL);
       const agent = listed.find((one) => one.agent_id === decodeURIComponent(definitionOf[1]));
       if (agent) agent.definition = { ...agent.definition, ...edit.definition };
       return json(200, agent ?? {});
@@ -1181,7 +1186,7 @@ const A_AGENT = `wabc-${A_ID}`;
 const B_AGENT = `wabc-${memberId("team-1", TOKEN_B)}`;
 /** The agent `agentrun codex` makes for member A on cloud, on `place`. */
 const cloudCodex = (place, computer = place.box === "archil" ? DEV_COMPUTER : undefined) => ({ id: A_ID, name: "codex", instructions: "You are Codex, run by agentrun codex: you work in /workspace.", harness: "codex", place, approvals: "never", tools: ["read", "write", "bash"], ...(computer ? { computer } : {}) });
-const DEV_COMPUTER = { kind: "sandbox", provider: "archil", image: "dev" };
+const DEV_COMPUTER = { kind: "sandbox", provider: "archil", image: "dev", cpus: 4, memory_mb: 8192 };
 const CLOUD = { prefix: "wabc-" };
 
 test("on AgentRun cloud in a GitHub checkout, agentrun codex with no --agent makes the caller's own codex agent (no repo bound, the server's model) and reuses it after", { timeout: 60_000 }, async (t) => {
@@ -1364,8 +1369,8 @@ test("on AgentRun cloud, the caller's own agent's box starts from the dev image:
   const old = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [{ agent_id: A_AGENT, definition: before }] });
   const moved = await start(old.base);
   assert.equal(moved.code, 0, moved.err);
-  assert.deepEqual(old.seen.updates, [{ agent: A_AGENT, body: { definition: { computer: { ...sized, image: "dev" } }, note: "agentrun codex: the box's dev image" } }], "one field");
-  assert.ok(moved.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the dev image (its computer's image, nothing else changed)\n`), moved.err);
+  assert.deepEqual(old.seen.updates, [{ agent: A_AGENT, body: { definition: { computer: { ...sized, ...DEV_COMPUTER } }, note: "agentrun codex: the box's dev image" } }], "one field");
+  assert.ok(moved.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the dev image (its computer's image and size, nothing else changed)\n`), moved.err);
   assert.deepEqual(old.seen.runs.map(({ agent }) => agent), [A_AGENT]);
   const again = await start(old.base);
   assert.equal(again.code, 0, again.err);
@@ -1385,6 +1390,34 @@ test("on AgentRun cloud, the caller's own agent's box starts from the dev image:
   assert.equal(kept.seen.updates.length, 1);
   assert.ok(left.err.includes(`agentrun codex: this server offers no dev box image, so agent ${A_AGENT} keeps the box's own\n`), left.err);
   assert.deepEqual(kept.seen.runs.map(({ agent }) => agent), [A_AGENT], "the start goes on");
+});
+
+test("on AgentRun cloud, the caller's own agent's box is 4 vCPU and 8 GiB, else the largest the server allows the caller: 2 vCPU and 4 GiB, else the server's own; an agent made before is raised the same way", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-cloud-box-size");
+  mkdirSync(join(dir, "plain"));
+  const { codex, env } = codexIn(dir, base0);
+  const start = (base) => cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
+  const small = { kind: "sandbox", provider: "archil", image: "dev", cpus: 2, memory_mb: 4096 };
+  const two = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, maxCpus: 2 });
+  const made = await start(two.base);
+  assert.equal(made.code, 0, made.err);
+  assert.deepEqual(two.seen.agents.map(({ definition }) => definition.computer), [DEV_COMPUTER, small]);
+  assert.deepEqual(two.seen.created, [A_AGENT]);
+  assert.ok(made.err.includes("agentrun codex: this server allows the Codex agent made for you a box of 2 vCPU and 4 GiB at most\n"), made.err);
+  const one = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, maxCpus: 1 });
+  assert.equal((await start(one.base)).code, 0);
+  assert.deepEqual(one.seen.agents.map(({ definition }) => definition.computer), [DEV_COMPUTER, small, { kind: "sandbox", provider: "archil", image: "dev" }], "then the server's own size");
+  // Made before, at the server's default size: raised to the largest allowed, its image named with it.
+  const sized = { kind: "sandbox", provider: "archil", cpus: 1, memory_mb: 2048 };
+  const old = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, maxCpus: 2, agents: [{ agent_id: A_AGENT, definition: { ...cloudCodex({ mode: "sandbox", box: "archil" }, sized), id: A_AGENT } }] });
+  const raised = await start(old.base);
+  assert.equal(raised.code, 0, raised.err);
+  assert.deepEqual(old.seen.updates.map(({ body }) => body.definition.computer), [DEV_COMPUTER, small]);
+  assert.ok(raised.err.includes(`agentrun codex: agent ${A_AGENT} now starts its box from the dev image (its computer's image and size, nothing else changed)\n`), raised.err);
+  const later = await start(old.base);
+  assert.equal(later.code, 0, later.err);
+  assert.deepEqual(old.seen.updates.map(({ body }) => body.definition.computer), [DEV_COMPUTER, small, DEV_COMPUTER], "the larger box asked again, refused, and nothing more");
+  assert.doesNotMatch(later.err, /allows|now starts/, "at the largest allowed: nothing said");
 });
 
 test("on AgentRun cloud, two agentrun codex the same member starts at once make one agent: the second create, under the same key, is answered the first's", { timeout: 60_000 }, async (t) => {
