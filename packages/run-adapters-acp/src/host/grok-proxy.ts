@@ -50,13 +50,29 @@ export const GROK_REFUSED_TOOL = "agentrun_refused_call";
  *  proxy's base, with the API's `/v1`, and the session's key. Grok expands a variable in its config. */
 export const GROK_PROXY_ENV = Object.freeze({ url: "AGENTRUN_PROXY_URL", key: "AGENTRUN_PROXY_KEY" });
 
-/** The keys a request may carry: those Grok sends, and the API's own sampling ones. No thinking or output config. */
-const KEYS: ReadonlySet<string> = new Set(["model", "messages", "system", "max_tokens", "stream", "tools", "tool_choice", "metadata", "stop_sequences", "temperature", "top_k", "top_p"]);
-/** The content blocks a Grok session sends: text, tool calls and their results, and a model's thinking it was given. */
-const BLOCKS: ReadonlySet<string> = new Set(["text", "thinking", "redacted_thinking", "tool_use", "tool_result"]);
+/** The keys a request may carry: exactly those Grok 2.0.25 was recorded sending. */
+const KEYS: ReadonlySet<string> = new Set(["model", "messages", "system", "max_tokens", "stream", "tools", "tool_choice"]);
+/** The content blocks a Grok session sends, each by the keys it may carry: text, tool calls and their results, and a
+ *  model's thinking it was given. */
+const BLOCKS: Readonly<Record<string, ReadonlySet<string>>> = {
+  text: new Set(["type", "text", "cache_control"]),
+  tool_use: new Set(["type", "id", "name", "input"]),
+  tool_result: new Set(["type", "tool_use_id", "content", "cache_control", "is_error"]),
+  thinking: new Set(["type", "thinking", "signature"]),
+  redacted_thinking: new Set(["type", "data"]),
+};
 const IMAGE_TYPES: ReadonlySet<string> = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
-/** The blocks an answer may hold besides tool calls: any other is dropped. */
-const ANSWER_BLOCKS: ReadonlySet<string> = new Set(["text", "thinking", "redacted_thinking"]);
+/** The keys of a tool Grok offers, of a message and of a tool choice. */
+const TOOL_KEYS: ReadonlySet<string> = new Set(["name", "description", "input_schema", "type"]);
+const MESSAGE_KEYS: ReadonlySet<string> = new Set(["role", "content"]);
+const CHOICE_KEYS: ReadonlySet<string> = new Set(["type", "name"]);
+/** The Messages API version Grok sends. */
+const API_VERSION = "2023-06-01";
+const IMAGE_KEYS: ReadonlySet<string> = new Set(["type", "source"]);
+const SOURCE_KEYS: ReadonlySet<string> = new Set(["type", "media_type", "data"]);
+const CACHE_KEYS: ReadonlySet<string> = new Set(["type"]);
+/** The events of a Messages stream: any other is dropped. */
+const STREAM_EVENTS: ReadonlySet<string> = new Set(["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop", "ping", "error"]);
 /** The keys of a CallMcpTool call's input. */
 const CALL_KEYS: ReadonlySet<string> = new Set(["server", "toolName", "description", "arguments"]);
 
@@ -77,6 +93,8 @@ const isPlain = (v: unknown): v is Record<string, unknown> => typeof v === "obje
 const refuse = (status: number, message: string): never => {
   throw new ProxyRefusal(status, message);
 };
+/** Whether `value` is an object holding no key outside `keys`. */
+const only = (value: unknown, keys: ReadonlySet<string>): value is Record<string, unknown> => isPlain(value) && Object.keys(value).every((key) => keys.has(key));
 const textOf = (content: unknown): string => (typeof content === "string" ? content : Array.isArray(content) ? content.map((b) => (isPlain(b) && typeof b.text === "string" ? b.text : "")).join("") : "");
 
 /** A content list: only the blocks a Grok session sends, and an image only inline inside a tool result. */
@@ -87,10 +105,14 @@ function blocks(content: unknown, where: string, inResult = false): void {
     if (!isPlain(block) || typeof block.type !== "string") return refuse(400, `a block in ${where} must be an object with a type`);
     if (inResult && block.type === "image") {
       const source = block.source;
-      if (!isPlain(source) || source.type !== "base64" || typeof source.media_type !== "string" || !IMAGE_TYPES.has(source.media_type) || typeof source.data !== "string") refuse(403, `${where} holds a block of a type this session does not send`);
+      if (!only(block, IMAGE_KEYS) || !only(source, SOURCE_KEYS) || source.type !== "base64" || typeof source.media_type !== "string" || !IMAGE_TYPES.has(source.media_type) || typeof source.data !== "string") refuse(403, `${where} holds a block of a type this session does not send`);
       continue;
     }
-    if (!BLOCKS.has(block.type)) refuse(403, `${where} holds a block of a type this session does not send`);
+    const type = block.type;
+    const keys = Object.hasOwn(BLOCKS, type) ? BLOCKS[type] : undefined;
+    if (!keys) return refuse(403, `${where} holds a block of a type this session does not send`);
+    if (!only(block, keys)) refuse(403, `${where} holds a ${type} block with a key Grok does not send`);
+    if (block.cache_control !== undefined && !(only(block.cache_control, CACHE_KEYS) && block.cache_control.type === "ephemeral")) refuse(403, `${where} holds a cache mark Grok does not send`);
     if (block.type === "tool_result") blocks(block.content, "a tool result's content", true);
   }
 }
@@ -113,8 +135,8 @@ export function applyGrok(body: unknown, options: GrokPolicyOptions): Record<str
   if (body.stream !== true) refuse(403, "the pinned Grok streams every request");
   if (!Array.isArray(body.messages)) refuse(400, "messages must be a list");
   for (const message of body.messages as unknown[]) {
-    if (!isPlain(message)) refuse(400, "a message must be an object");
-    blocks((message as Record<string, unknown>).content, "a message's content");
+    if (!only(message, MESSAGE_KEYS) || (message.role !== "user" && message.role !== "assistant")) return refuse(403, "a message holds a key or a role Grok does not send");
+    blocks(message.content, "a message's content");
   }
   blocks(body.system, "system");
   if (!Array.isArray(body.tools)) return refuse(403, "a request with no tools is not one the pinned Grok sends");
@@ -122,11 +144,13 @@ export function applyGrok(body: unknown, options: GrokPolicyOptions): Record<str
   for (const tool of body.tools as unknown[]) {
     if (!isPlain(tool) || typeof tool.name !== "string") return refuse(400, "a tool must be an object with a name");
     if (tool.type !== undefined && tool.type !== "custom") refuse(403, "a provider-hosted tool is not offered to this session's model");
+    if (!only(tool, TOOL_KEYS)) refuse(403, "a tool holds a key Grok does not send");
     if (!GROK_BUILTINS.has(tool.name)) kept.push(tool);
   }
   const names = kept.map((t) => t.name);
   if (names.length !== GROK_MCP_TOOLS.length || !GROK_MCP_TOOLS.every((name) => names.includes(name))) refuse(403, "the tools offered are not Grok's MCP tools alone: a tool this session does not have is offered");
   const choice = body.tool_choice;
+  if (choice !== undefined && !only(choice, CHOICE_KEYS)) refuse(403, "tool_choice holds a key Grok does not send");
   if (isPlain(choice) && choice.type === "tool" && !(typeof choice.name === "string" && GROK_MCP_TOOLS.includes(choice.name))) refuse(403, "tool_choice names a tool this session does not have");
   const most = options.maxOutputTokens ?? 128_000;
   const asked = typeof body.max_tokens === "number" && Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : most;
@@ -162,6 +186,23 @@ const cut = (value: unknown): string => String(value).slice(0, 64);
 const EVENT_END = /\r?\n\r?\n/g;
 type Held = { block: Record<string, unknown>; json: string; bad: boolean; size: number };
 
+/** A text or thinking block's start as Grok gets it, from the fields that block holds; undefined for any other block. */
+function answerBlock(type: string, block: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (type === "text") return { type, text: typeof block.text === "string" ? block.text : "" };
+  if (type === "thinking") return { type, thinking: typeof block.thinking === "string" ? block.thinking : "", signature: typeof block.signature === "string" ? block.signature : "" };
+  if (type === "redacted_thinking") return typeof block.data === "string" ? { type, data: block.data } : undefined;
+  return undefined;
+}
+
+/** A delta of a text or thinking block as Grok gets it: only one of its own kind, from the field it holds. */
+function answerDelta(type: string, delta: unknown): Record<string, unknown> | undefined {
+  if (!isPlain(delta)) return undefined;
+  if (type === "text" && delta.type === "text_delta" && typeof delta.text === "string") return { type: "text_delta", text: delta.text };
+  if (type === "thinking" && delta.type === "thinking_delta" && typeof delta.thinking === "string") return { type: "thinking_delta", thinking: delta.thinking };
+  if (type === "thinking" && delta.type === "signature_delta" && typeof delta.signature === "string") return { type: "signature_delta", signature: delta.signature };
+  return undefined;
+}
+
 /** An answer past GROK_EVENT_CAP: in one event (`event`), or in the calls held at once (`input`). */
 class Over extends Error {
   constructor(readonly kind: "event" | "input") {
@@ -169,31 +210,37 @@ class Over extends Error {
   }
 }
 
-/** A Messages stream with its tool calls checked (grokCallAllowed). A call is held from its block's start to its stop
- *  (a ping goes on for each piece held, so the stream is never silent), then passed on as one piece, or renamed
- *  GROK_REFUSED_TOOL with no input. A block of another type than text and thinking is dropped. Every other event is
- *  passed on rewritten whole (one `event:` and one `data:` line); one that does not parse is dropped, and a call whose
- *  block never stopped never reaches Grok. */
+/** A Messages stream with its tool calls checked (grokCallAllowed). Only the Messages events pass (STREAM_EVENTS), each
+ *  rewritten whole (one `event:` and one `data:` line) from the fields it may hold; one that does not parse is dropped. A
+ *  call is held from its block's start to its stop (a ping goes on for each piece held, so the stream is never silent),
+ *  then passed on as one piece, or renamed GROK_REFUSED_TOOL with no input; a call whose block never stopped never
+ *  reaches Grok. A block of another type than text and thinking is dropped. A delta or a stop passes only for a text or
+ *  thinking block passed on and still open, at its own index, and only a delta of its kind: nothing passes at an index
+ *  once its block stopped. */
 export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall) => void): TransformStream<Uint8Array, Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  const held = new Map<unknown, Held>();
-  const dropped = new Set<unknown>();
+  const held = new Map<number, Held>();
+  /** The text and thinking blocks passed on and not yet stopped, by index, with their type. */
+  const open = new Map<number, string>();
+  /** Every index a block started at: none starts there again. */
+  const used = new Set<number>();
+  let started = false;
   let rest = "";
   let holding = 0;
-  const release = (index: unknown, call: Held): string[] => {
+  const release = (index: number, call: Held): string[] => {
     holding -= call.size;
     let input: unknown;
     try {
-      input = call.json ? JSON.parse(call.json) : (call.block.input ?? {});
+      input = call.json ? JSON.parse(call.json) : {};
     } catch {
       input = undefined;
     }
-    const name = call.block.name;
-    const ok = !call.bad && grokCallAllowed(name, input, calls);
+    const { id, name } = call.block;
+    const ok = !call.bad && typeof id === "string" && grokCallAllowed(name, input, calls);
     if (!ok) refused({ tool: cut(name), ...(name === "CallMcpTool" && isPlain(input) ? { server: cut(input.server), toolName: cut(input.toolName) } : {}) });
-    const block = ok ? { ...call.block, input: {} } : { type: "tool_use", id: call.block.id, name: GROK_REFUSED_TOOL, input: {} };
-    return [written({ type: "content_block_start", index, content_block: block }), written({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(ok ? input : {}) } })];
+    const block = { type: "tool_use", id: typeof id === "string" ? id : "", name: ok ? name : GROK_REFUSED_TOOL, input: {} };
+    return [written({ type: "content_block_start", index, content_block: block }), written({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(ok ? input : {}) } }), written({ type: "content_block_stop", index })];
   };
   const onEvent = (text: string): string[] => {
     if (text.length > GROK_EVENT_CAP) throw new Over("event");
@@ -203,42 +250,63 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     } catch {
       return [];
     }
-    if (!isPlain(event) || typeof event.type !== "string") return [];
+    if (!isPlain(event) || typeof event.type !== "string" || !STREAM_EVENTS.has(event.type)) return [];
+    if (event.type === "message_start") {
+      if (started || !isPlain(event.message)) return [];
+      started = true;
+      return [written({ ...event, message: { ...event.message, content: [] } })];
+    }
+    if (event.type === "message_delta") {
+      const delta = isPlain(event.delta) ? event.delta : {};
+      return [written({ type: event.type, delta: { stop_reason: delta.stop_reason ?? null, stop_sequence: delta.stop_sequence ?? null }, ...(isPlain(event.usage) ? { usage: event.usage } : {}) })];
+    }
+    if (event.type === "error") return [written({ type: event.type, error: event.error })];
+    if (event.type === "message_stop" || event.type === "ping") return [written({ type: event.type })];
     const index = event.index;
-    if (event.type === "message_start" && isPlain(event.message)) return [written({ ...event, message: { ...event.message, content: [] } })];
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) return [];
     if (event.type === "content_block_start") {
-      const type = isPlain(event.content_block) ? event.content_block.type : undefined;
+      const block = event.content_block;
+      const type = isPlain(block) ? block.type : undefined;
+      if (used.has(index)) {
+        if (type === "tool_use") refused({ tool: cut(isPlain(block) ? block.name : undefined) });
+        return [];
+      }
+      used.add(index);
       if (type === "tool_use") {
-        const previous = held.get(index);
-        if (previous) holding -= previous.size;
-        held.set(index, { block: event.content_block as Record<string, unknown>, json: "", bad: false, size: text.length });
+        held.set(index, { block: block as Record<string, unknown>, json: "", bad: !isPlain((block as Record<string, unknown>).input) || Object.keys((block as Record<string, unknown>).input as object).length > 0, size: text.length });
         hold(text.length);
         return [PING];
       }
-      if (typeof type !== "string" || !ANSWER_BLOCKS.has(type)) {
-        dropped.add(index);
+      const start = typeof type === "string" ? answerBlock(type, block as Record<string, unknown>) : undefined;
+      if (!start) {
         refused({ block: cut(type) });
         return [];
       }
+      open.set(index, type as string);
+      return [written({ type: "content_block_start", index, content_block: start })];
     }
-    if (event.type === "content_block_delta" || event.type === "content_block_stop") {
-      if (dropped.has(index)) return [];
-      const call = held.get(index);
-      if (call && event.type === "content_block_delta") {
-        const delta = event.delta;
-        if (isPlain(delta) && delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
-          call.json += delta.partial_json;
-          call.size += delta.partial_json.length;
-          hold(delta.partial_json.length);
-        } else call.bad = true;
-        return [PING];
-      }
-      if (call) {
-        held.delete(index);
-        return [...release(index, call), written(event)];
-      }
+    const call = held.get(index);
+    if (call && event.type === "content_block_delta") {
+      const delta = event.delta;
+      if (isPlain(delta) && delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+        call.json += delta.partial_json;
+        call.size += delta.partial_json.length;
+        hold(delta.partial_json.length);
+      } else call.bad = true;
+      return [PING];
     }
-    return [written(event)];
+    if (call) {
+      held.delete(index);
+      return release(index, call);
+    }
+    const type = open.get(index);
+    if (type === undefined) return [];
+    if (event.type === "content_block_stop") {
+      open.delete(index);
+      return [written({ type: "content_block_stop", index })];
+    }
+    const delta = answerDelta(type, event.delta);
+    return delta ? [written({ type: "content_block_delta", index, delta })] : [];
   };
   const hold = (more: number) => {
     holding += more;
@@ -315,21 +383,25 @@ export function grokPolicy(options: GrokPolicyOptions): ProviderPolicy {
       if (name === "anthropic-beta" && value.trim()) refuse(403, "an anthropic-beta value is not one the pinned Grok sends");
       return value;
     },
-    apply: (body) => applyGrok(body, options),
+    // The API version is pinned here, not in `header`, which is asked only about a header the request carries: a request
+    // without one is refused too.
+    apply: (body, _route, context) => {
+      if (context?.host === undefined && context?.headers?.["anthropic-version"] !== API_VERSION) refuse(403, `the pinned Grok sends anthropic-version ${API_VERSION}`);
+      return applyGrok(body, options);
+    },
     usageOf: grokUsage,
   };
 }
 
 /** The usage a Grok answer reports, read as Goose's is (the last message_delta's counts over message_start's), except
- *  that 0 input and 0 output tokens on an answer that holds a block is no reading: a gateway that translates another API
- *  writes zeros at message_start, and in its last delta too when its upstream said none, for an answer that ran all
- *  the same. Undefined books it at an unknown cost, never as a free turn. */
+ *  that an answer with no input tokens read (none at its start or in its last delta, no cache read or write) is no
+ *  reading: a gateway that translates another API writes zeros at message_start, and in its last delta too when its
+ *  upstream said none, for an answer that ran all the same. Undefined books it at an unknown cost, never as free input. */
 export function grokUsage(text: string): ProxyUsage | undefined {
   const usage = gooseUsage(text);
-  // Any block event (start, delta or stop), since `text` may be only the answer's last part, where a block's stop still
-  // sits before the last delta. The stream check writes each event anew, so it reads exactly so; inside a text it would
-  // be escaped.
-  if (usage && usage.input === 0 && usage.output === 0 && text.includes('"type":"content_block_')) return undefined;
+  // Every request answered bills its input: none read (input, cache reads and cache writes all 0) is none reported. Read
+  // from the answer as the check passed it on, whose dropped blocks no longer show, so never from what it holds.
+  if (usage && usage.input + usage.cacheRead + (usage.cacheWrite ?? 0) === 0) return undefined;
   return usage;
 }
 
