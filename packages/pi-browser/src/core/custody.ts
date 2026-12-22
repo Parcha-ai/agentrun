@@ -135,6 +135,14 @@ export type FenceMark = { fence: number; failure: BrowserFailure };
 
 /** A fenced driver's refusal: the call was made after the session moved past the driver's fence, so it never reached the page. */
 export class FenceRefusal extends BrowserFailureError {}
+
+/** Snapshot invalidation is synchronous. Page operations return promises even when refused. */
+export function refuseDriverCall(key: PropertyKey, failure: BrowserFailure): Promise<never> {
+  const error = new FenceRefusal(failure);
+  if (key === "forgetSnapshots") throw error;
+  return Promise.reject(error);
+}
+
 const PASSED = Symbol("calls that passed the fence");
 /** How many calls a fenced driver has let through; null for a driver that is not fenced. */
 export const passedThrough = (driver: object): number | null => (driver as { [PASSED]?: number })[PASSED] ?? null;
@@ -146,11 +154,12 @@ export function fenced<D extends BrowserDriver>(driver: D, fence: number, mark: 
       if (key === PASSED) return passed;
       const value = Reflect.get(target, key);
       if (typeof value !== "function") return value;
+      // The last action's local result stays readable. The next action must pass the fence itself.
+      if (key === "movedTab") return value.bind(target);
       return (...args: unknown[]) => {
         const moved = mark();
-        if (moved && moved.fence > fence) return Promise.reject(new FenceRefusal(moved.failure));
-        const refused = refusal?.();
-        if (refused) return Promise.reject(new FenceRefusal(refused));
+        const refused = moved && moved.fence > fence ? moved.failure : refusal?.();
+        if (refused) return refuseDriverCall(key, refused);
         passed += 1;
         return value.apply(target, args);
       };

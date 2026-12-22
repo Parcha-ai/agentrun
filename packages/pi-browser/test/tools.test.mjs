@@ -13,11 +13,14 @@ import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durab
 import { imageSize, pageTools, workspaceFiles } from "@parcha/pi-browser";
 import { createBrowserExtension } from "@parcha/pi-browser/durable";
 import { FakeBackend, fakeDriver, fixturePage } from "@parcha/pi-browser/testing";
-import { custodyTools, sessionSpec } from "../dist/core/custody.js";
+import { custodyTools, fenced, FenceRefusal, passedThrough, sessionSpec } from "../dist/core/custody.js";
+import { drivingGuard } from "../dist/core/driving-guard.js";
+import { createDrivingGates } from "../dist/core/driving.js";
 import { pageDriver } from "../dist/driver/page-driver.js";
 import { fakeStagehand, nameOf, png, unanswered } from "./fixtures/fake-stagehand.mjs";
 import { folderWorkspace } from "./fixtures/folder-workspace.mjs";
 import { startFakeCdp } from "./fixtures/fake-cdp-wire.mjs";
+import { callOf, portOf } from "./fixtures/page-call.mjs";
 import { BrowserFailureError, browserFailure, pageTools as pageToolsOf } from "@parcha/pi-browser";
 
 const START = "https://example.test/start";
@@ -1474,7 +1477,6 @@ test("a run that reached the page before a hold fenced its later driver call kee
 });
 
 test("a fenced driver counts the calls it lets through; a call made after the fence moved is a FenceRefusal and is not counted", async () => {
-  const { fenced, FenceRefusal, passedThrough } = await import("../dist/core/custody.js");
   let mark;
   const seen = [];
   const driver = fenced({ run: async (input) => { seen.push(input); return input; } }, 1, () => mark);
@@ -1485,6 +1487,67 @@ test("a fenced driver counts the calls it lets through; a call made after the fe
   await assert.rejects(driver.run("b"), (error) => error instanceof FenceRefusal && error.failure.code === "waiting_for_human");
   assert.deepEqual([passedThrough(driver), seen], [1, ["a"]]);
   assert.equal(passedThrough({ run: async () => {} }), null, "a driver that is not fenced counts nothing");
+});
+
+for (const code of ["browser_unavailable", "waiting_for_human"]) {
+  test(`a batch fenced after the first action reports partial progress (${code})`, async () => {
+    const sent = [];
+    const failure = browserFailure(code, "The browser is busy.");
+    const mark = () => sent.length > 0 && code === "waiting_for_human" ? { fence: 1, failure } : undefined;
+    const refusal = () => sent.length > 0 && code === "browser_unavailable" ? failure : undefined;
+    const driver = fenced({
+      async run({ actions }) { sent.push(...actions); return "[ok] click"; },
+      movedTab: () => false,
+      url: async () => START,
+    }, 0, mark, refusal);
+    const actions = [{ op: "click", id: "0-1" }, { op: "click", id: "0-2" }];
+    const run = drivingGuard(pageTools().run, createDrivingGates());
+    const out = await run({ actions }, portOf(driver), callOf());
+    assert.deepEqual(sent, actions.slice(0, 1));
+    assert.equal(out.isError, true, out.content[0].text);
+    const result = JSON.parse(out.content[0].text);
+    assert.deepEqual([result.code, result.effect, result.completed], [code, "partial", 1]);
+    assert.equal(passedThrough(driver), 1);
+  });
+}
+
+test("a tab change is still reported when the observer stops holding during the action", async () => {
+  let holding = true;
+  const driver = fenced({
+    async run() { holding = false; return "[tab] new tab\n[stopped] 1 more action not run"; },
+    movedTab: () => true,
+    url: async () => START,
+  }, 0, () => undefined, () => holding ? undefined : browserFailure("browser_unavailable", "Observer unavailable."));
+  const run = drivingGuard(pageTools().run, createDrivingGates());
+  const out = await run({ actions: [{ op: "click", id: "0-1" }, { op: "click", id: "0-2" }] }, portOf(driver), callOf());
+  assert.notEqual(out.isError, true, out.content[0].text);
+  assert.match(out.content[0].text, /\[stopped\] 1 more action not run/);
+  assert.equal(passedThrough(driver), 1);
+});
+
+test("synchronous driver methods retain their contracts after a fence or live-view takeover", async () => {
+  const gates = createDrivingGates();
+  let forgotten = 0;
+  const raw = { movedTab: () => false, forgetSnapshots() { forgotten++; }, snapshot: async () => "page" };
+  const failure = browserFailure("waiting_for_human", "Browser handed over.");
+  const inspect = drivingGuard(async (_, port) => {
+    const { driver, tag } = await port.session();
+    assert.equal(driver.forgetSnapshots(), undefined);
+    const gate = gates(tag);
+    gate.take();
+    gate.give();
+    return driver;
+  }, gates);
+  for (const driver of [
+    fenced(raw, 0, () => ({ fence: 1, failure })),
+    fenced(raw, 0, () => undefined, () => browserFailure("browser_unavailable", "Observer unavailable.")),
+    await inspect({}, portOf(raw), callOf()),
+  ]) {
+    assert.equal(driver.movedTab(), false);
+    assert.throws(() => driver.forgetSnapshots(), FenceRefusal);
+    await assert.rejects(driver.snapshot(), FenceRefusal);
+  }
+  assert.equal(forgotten, 1);
 });
 
 test("a journal entry in the shape an earlier build wrote (no prior, no toldBy) still resumes: told once, and one that build marked told is told once more", async (t) => {
@@ -2011,8 +2074,6 @@ test("a reused session meets the navigation allow list the policy sets now: a se
 });
 
 test("a run of several actions whose connection drops partway is a dropped browser still: the driver is let go (the next call reconnects), and the model hears partial, with how many ran", async () => {
-  const { drivingGuard } = await import("../dist/core/driving-guard.js");
-  const { createDrivingGates } = await import("../dist/core/driving.js");
   const record = { lastUrl: START, navigation: [{ at: "2026-10-16T00:00:00.000Z", url: START }] };
   const call = { callId: "call-run", conversationId: 1, signal: undefined, label: "node-a", redact: (text) => text, evidence: { file: async () => null } };
   const acts = [];
