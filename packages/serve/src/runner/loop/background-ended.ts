@@ -6,7 +6,8 @@ import { KINDS, toolCalls } from "../journal-kinds.js";
  *  names the processes it told, so the run's journal says which were told and a later claim tells none twice. */
 export const BACKGROUND_ORIGIN = { kind: "server", reason: "background_ended" } as const satisfies MessageOrigin;
 const REQUEST = "agentrun:background-ended:";
-export const backgroundRequest = (keys: readonly string[]): string => `${REQUEST}${keys.join(",")}`;
+/** Joined by no comma: a harness that lists the ids a recovery carried splits them at one (codex's owedSubmissions). */
+export const backgroundRequest = (keys: readonly string[]): string => `${REQUEST}${keys.join("+")}`;
 /** How often the runner looks at the run's background processes while one may be running. */
 export const BACKGROUND_LOOK_MS = 5_000;
 
@@ -18,7 +19,7 @@ export function backgroundIn(entries: readonly Row[]): { told: Set<string>; star
   for (const entry of entries) {
     const data = entry.kind === KINDS.input ? (entry.data as { origin?: unknown; requestId?: unknown } | undefined) : undefined;
     if (originOf(data?.origin)?.kind !== "server" || typeof data?.requestId !== "string" || !data.requestId.startsWith(REQUEST)) continue;
-    for (const key of data.requestId.slice(REQUEST.length).split(",")) told.add(key);
+    for (const key of data.requestId.slice(REQUEST.length).split("+")) told.add(key);
   }
   return { told, started: toolCalls(entries, "bash_background").ran.size > 0 };
 }

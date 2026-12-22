@@ -41,9 +41,9 @@ const wordsOf = (error: unknown): string => (error instanceof Error ? error.mess
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 /** What the tools have shown of each computer's processes: `armed` while a start says one may still run (the runner looks
- *  only then), `starts` how many there were (a look that a start came in during keeps it armed), `read` the ids whose end a
- *  tool's answer told the model. */
-const watched = new WeakMap<Processes, { armed: boolean; starts: number; read: Set<string>; alive: { id: string; command: string }[]; listeners: Set<() => void> }>();
+ *  only then), `starts` how many there were (a look that a start came in during keeps it armed), `quiet` since when none
+ *  runs and an end only waits to be told, `read` the ids whose end a tool's answer told the model. */
+const watched = new WeakMap<Processes, { armed: boolean; starts: number; quiet?: number; read: Set<string>; alive: { id: string; command: string }[]; listeners: Set<() => void> }>();
 const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, starts: 0, read: new Set(), alive: [], listeners: new Set() }).get(processes)!;
 /** A start or a signal through the tools: whoever watches the run's processes looks now, not at its next turn of the clock. */
 const changed = (processes: Processes) => watchOf(processes).listeners.forEach((listen) => listen());
@@ -343,10 +343,14 @@ export async function endBackground(hands: Hands): Promise<number> {
   return running.length;
 }
 
-/** Whether the runner's look has reason to think a background process still runs or an end is untold: set by a start, kept
- *  by each look while one runs or an end waits to be told. Costs no look; false before any start. */
-export function backgroundWatched(hands: Hands): boolean {
-  return hands.processes !== undefined && watched.get(hands.processes)?.armed === true;
+/** How long an end that waits to be told is a reason to hold the run: one that cannot be told (a run at its cap) is none. */
+const UNTOLD_HOLD_MS = 30_000;
+
+/** Whether the run has a reason to hold for its background processes, as the last look left it: one runs (or a start is not
+ *  looked at yet), or an end waits to be told, for UNTOLD_HOLD_MS at most. Costs no look; false before any start. */
+export function backgroundWatched(hands: Hands, now = Date.now()): boolean {
+  const watch = hands.processes && watched.get(hands.processes);
+  return watch?.armed === true && (watch.quiet === undefined || now - watch.quiet < UNTOLD_HOLD_MS);
 }
 
 /** The background processes the last look found running (id and one line of the command): the one answer to "which are
@@ -400,7 +404,9 @@ export async function lookBackground(hands: Hands, told: ReadonlySet<string>, no
   const listed = await backgrounds(processes).catch(() => undefined);
   if (!listed) return undefined;
   const ended = listed.filter((info) => !info.running && !told.has(keyOf(info)) && !watch.read.has(idIn(info)));
-  watch.armed = watch.starts !== starts || listed.some((info) => info.running) || ended.length > 0;
+  const running = watch.starts !== starts || listed.some((info) => info.running);
+  watch.armed = running || ended.length > 0;
+  watch.quiet = running || ended.length === 0 ? undefined : (watch.quiet ?? now);
   watch.alive = listed.filter((info) => info.running).map((info) => ({ id: idIn(info), command: commandOf(info).replace(/\s+/g, " ").slice(0, 120) }));
   const ends: BackgroundEnd[] = [];
   for (const info of ended) {

@@ -1343,6 +1343,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
 
   /** The runner's look at the run's background processes (started with each pass), ended with the claim. */
   let stopLooking: (() => void) | undefined;
+  /** The ends this claim told, one still waiting for its turn (afterTurn) too: no later pass tells it again. */
+  const toldNow = new Set<string>();
   /** The runner's own text that background processes ended, placed as a person's message is, with no row to take: into the
    *  turn in flight where its session steers, else as the run's next turn (afterTurn, which ends a hold for clients). Never
    *  as the answer to a question the run waits on, and not while the run is parking, ending or stopping. False: not placed,
@@ -3542,6 +3544,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (spec.hands && record) {
           const hands = spec.hands;
           const { told, started } = backgroundIn(await entriesOf(gate.journal, root.id, context));
+          for (const key of told) toldNow.add(key);
           if (started) armBackground(hands);
           let looking = false;
           let shown: string | undefined;
@@ -3557,11 +3560,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (looking) return;
             looking = true;
             try {
-              const ends = await lookBackground(hands, told);
+              const ends = await lookBackground(hands, toldNow);
               showTasks();
               if (!ends?.length || (await wrapUp()) !== undefined) return;
               const keys = ends.map((end) => end.key);
-              if (await tellBackground(backgroundWords(ends, deps.redact), keys)) for (const key of keys) told.add(key);
+              if (await tellBackground(backgroundWords(ends, deps.redact), keys)) for (const key of keys) toldNow.add(key);
             } catch (error) {
               options.log?.(`run ${claim.runId}: the look at its background processes failed: ${(error as Error).message}`);
             } finally {

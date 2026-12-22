@@ -10,7 +10,7 @@ import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { backgroundIn, backgroundRequest, backgroundWords } from "../dist/runner/loop/background-ended.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
-import { KINDS } from "../dist/runner/journal-kinds.js";
+import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -44,8 +44,15 @@ function computer() {
   return state;
 }
 
+/** What a priced turn costs: one request of 1,000 tokens in and out, at $1 a million each. */
+const PRICED = { id: "held-model", api: "anthropic-messages", price: { input: 1, output: 1 }, outputCeiling: 4_096 };
+async function pricedTurn(models) {
+  const ticket = await models.beforeRequest({ key: "root", label: "root", model: PRICED.id, turn: 1, maxTurns: null, spentUsd: 0, inFlight: [], inputTokensMax: 1_000, outputTokensAsked: 1_000, outputTokensLeast: 1_000 });
+  await models.afterRequest({ input: 1_000, output: 1_000, cacheRead: 0, usd: 0.002 }, ticket);
+}
+
 /** A CLI session that is idle between turns (or has its first turn open, `open`), and the run's loop over it, a client
- *  attached until `state.release()`. */
+ *  attached until `state.release()`. `cap`: the run's cap as it is read, each turn then one priced request. */
 async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
@@ -70,7 +77,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
           state.sends.push({ text, how });
           // The first turn stays open until the test finishes it; a later one answers at once.
           turn = new Promise((resolve) => {
-            const done = () => (answer("Answer."), (phase = "idle"), resolve({ status: "completed" }));
+            const done = async () => (cap && (await pricedTurn(io.models)), answer("Answer."), (phase = "idle"), resolve({ status: "completed" }));
             if (open && state.sends.length === 1) state.finish = done;
             else queueMicrotask(done);
           });
@@ -85,7 +92,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
   const loop = createAdapterLoop(() => ({
     adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
     session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
-    runCap: { capUsd: () => cap, modelOf() {} },
+    runCap: { capUsd: () => cap?.(), modelOf: () => (cap ? PRICED : undefined) },
     // `nobody`: no terminal is attached, and only a background command still running (the front's `alive`) holds the run.
     attached: { tasks: (list) => state.lists.push(list), held: () => (nobody ? state.held && backgroundWatched(box.hands) : state.held), used: () => {} },
     hands: box.hands, backgroundLookMs: LOOK_MS,
@@ -225,12 +232,18 @@ test("a run at its cap starts no turn for it, and the process stays untold", { t
   const box = computer();
   box.start("1", "bash suite.sh", "");
   armBackground(box.hands);
-  const run = await scenario(t, { box, cap: 0 });
-  await until(() => run.sends.length === 1, "the job's turn");
+  let capUsd = 5;
+  const run = await scenario(t, { box, cap: () => capUsd });
+  await until(async () => (await run.entries()).some((entry) => entry.kind === HOLD_TURN), "the job's turn over, the run held");
+  capUsd = 0.003;
   box.end("1", 1, "failed\n");
-  await quiet(LOOK_MS * 12);
+  // Longer than the hold's own look (HOLD_LOOK_MS), which would send a text that was placed.
+  await quiet(1_200);
   assert.equal(run.sends.length, 1);
   assert.deepEqual(await run.told(), []);
+  // Raised, it has room again: the end that waited is told.
+  capUsd = 5;
+  await until(() => run.sends.length === 2, "the end told after the raise");
   await run.release();
 });
 
@@ -265,6 +278,7 @@ test("the journal says what was told: a later claim reads the ids, and a record 
   ];
   const { told, started } = backgroundIn(entries);
   assert.deepEqual([...told], ["1@10", "3@30"]);
+  assert.ok(!backgroundRequest(["1@10", "3@30"]).includes(","), "one id to a harness that splits a recovery's list of ids at each comma");
   assert.equal(started, true);
   assert.deepEqual(backgroundIn([]), { told: new Set(), started: false });
 });

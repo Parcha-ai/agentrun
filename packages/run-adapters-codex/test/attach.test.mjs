@@ -114,6 +114,17 @@ test("a client's turn is the session's own submission: placed and journaled as a
   assert.ok(s.booked.at(-1) > 0);
 });
 
+test("the runner's own text sent as a turn between turns keeps an id that says it is the runner's, the same id sent again too", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  for (const id of ['agentrun:background-ended:1@10', 'agentrun:continue', 'agentrun:continue']) {
+    await s.session.send('the runner says', { id });
+    assert.equal((await s.session.turnEnd()).status, 'completed');
+  }
+  const [first, second, again] = (await s.folded()).submissions.map((x) => x.id);
+  assert.deepEqual([first, second], ['agentrun:background-ended:1@10', 'agentrun:continue']);
+  assert.match(again, /^agentrun:continue:[0-9a-f-]{36}$/);
+});
+
 test("an attached session's first turn, a client's, reaches the model on the drive's own key; its app-server runs on the harness's one config, with the shared shell policy, which a client cannot change", { timeout: 30_000 }, async (t) => {
   const s = await attachedSession(t, { script: ['shell env'], env: { SESSION_LOOPBACK_TOKEN: 'loopback-secret' } });
   const tui = client(s.session, s.door);

@@ -112,3 +112,19 @@ test("a process started while a look is being made stays watched, though that lo
   assert.deepEqual(await lookBackground(hands, new Set([found[0].key])), [], "the look's own list had none running");
   assert.equal(backgroundWatched(hands), true, "the start made meanwhile keeps the next look");
 });
+
+test("an end that waits to be told holds the run for 30 s, never for good; a command that runs holds it as long as it runs", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  const r = registry();
+  await r.invoke("bash_background", { command: "exit 1" }, { hands });
+  await until(async () => (await hands.processes.list()).every((one) => !one.running), "the end");
+  const at = Date.now();
+  for (const now of [at, at + 20_000]) assert.equal((await lookBackground(hands, new Set(), now)).length, 1);
+  assert.equal(backgroundWatched(hands, at + 29_000), true, "counted from the first look that found it");
+  assert.equal(backgroundWatched(hands, at + 31_000), false);
+  assert.equal((await lookBackground(hands, new Set(), at + 40_000)).length, 1, "still looked at: a raise lets it be told");
+  await r.invoke("bash_background", { command: "sleep 30" }, { hands });
+  await lookBackground(hands, new Set(), at + 50_000);
+  assert.equal(backgroundWatched(hands, at + 3_000_000), true);
+});
