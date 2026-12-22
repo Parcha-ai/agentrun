@@ -528,6 +528,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     assert.deepEqual([fake.messages().length, results(tui)], [requests, 1], "no request and no turn for it");
     tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "go on after the Esc" } }, ack: "a2" });
     await until(() => said(tui, "assistant", "Claude went on.") && results(tui) >= 2, "the next message's turn ends", 120_000);
+    await until(() => tui.got.some((f) => f.ack === "a2"), "the next message acknowledged");
     assert.equal(tui.got.find((f) => f.ack === "a2").error, undefined);
     assert.equal(fake.messages().length, requests + 1, "one request for the next turn, none sent twice");
     assert.ok(JSON.stringify(fake.messages().at(-1).messages).includes("start working"), "the same conversation");
