@@ -25,6 +25,8 @@ export type ProcessInfo = {
   readonly signal: string | null;
   /** Epoch milliseconds. */
   readonly startedAt: number;
+  /** Epoch milliseconds, once it has ended and the computer says when. */
+  readonly endedAt?: number;
   readonly pty: boolean;
 };
 

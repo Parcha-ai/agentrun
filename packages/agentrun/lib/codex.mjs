@@ -26,7 +26,7 @@ import { join } from "node:path";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { PinError, cacheOf } from "./pin.mjs";
-import { AGENT_ID, againCommand, attachPath, call, cancelUnattached, dial, endOf, goOn, ID, paneUp, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, backgroundLine, call, cancelUnattached, dial, endOf, goOn, ID, paneUp, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
  *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard. */
@@ -582,7 +582,7 @@ export const CODEX = {
     // Said before Codex drew its screen, which hid it: said again, now the TUI is gone.
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand("agentrun codex", values, runId, agent);
-    io.stderr.write(`agentrun codex: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n`);
+    io.stderr.write(`agentrun codex: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);
     return code === 0 ? 0 : 1;
   },
 };

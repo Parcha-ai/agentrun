@@ -1878,6 +1878,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
 
       // Done: let app-server exit, keep whatever it wrote last (its exit is no failure now).
       finishing = true;
+      // A client that comes from here on waits for the next drive: this app-server answers nothing more.
+      if (linked) options.attach?.unlink(linked, ctx.signal);
       child.end();
       await Promise.race([child.exited, sleep(2000)]);
       if (!ctx.signal.aborted && !machine.signal.aborted) {

@@ -26,6 +26,8 @@ import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNow
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
+import { armBackground, backgroundAlive, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
+import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
@@ -359,7 +361,12 @@ export interface AdapterRunSpec {
   readonly neverWaits?: string;
   /** Clients attached to the run's session (a Codex session's front, codex-run-front.ts): while `held`, the run waits
    *  between turns for their next message instead of ending; `used` marks a turn's end, from which a named idle bound counts. */
-  readonly attached?: { held(now?: number): boolean; used(): void };
+  readonly attached?: { held(now?: number): boolean; used(): void; /** The run's background commands alive now, for its terminal's list. */ tasks?(tasks: readonly { task_id: string; description: string }[]): boolean | void };
+  /** The run's hands (a CLI's, record "loop"): the runner looks at the run's background processes through them while one
+   *  may run, and tells the model when one ends (loop/background-ended.ts). Absent: it looks at none. */
+  readonly hands?: Hands;
+  /** For tests: how often that look is made (default BACKGROUND_LOOK_MS). */
+  readonly backgroundLookMs?: number;
   /** The run is a learning child of another run (a check's replay, an audit's shadow): its cap is already its share of
    *  that run's learning bound, so its own end-of-run step (its grader's request) is held to its cap, never given
    *  learning's runaway bound past it again (capAdmitting). Absent: a run of the job. */
@@ -999,7 +1006,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: Placement | undefined;
-  const { steeredIn, tookNow, steerCli, cliSteerAnswered, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
+  const { steeredIn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
     get cliRecord() { return cliRecord; },
@@ -1353,6 +1360,23 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       await told;
     }
     return !ended && afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted;
+  };
+
+  /** The runner's look at the run's background processes (started with each pass), ended with the claim. */
+  let stopLooking: (() => void) | undefined;
+  /** The ends this claim told, one still waiting for its turn (afterTurn) too: no later pass tells it again. */
+  const toldNow = new Set<string>();
+  /** The runner's own text that background processes ended, placed as a person's message is, with no row to take: into the
+   *  turn in flight where its session steers, else as the run's next turn (afterTurn, which ends a hold for clients). Never
+   *  as the answer to a question the run waits on, and not while the run is parking, ending or stopping. False: not placed,
+   *  the next look tells it again. */
+  const tellBackground = async (words: string, keys: readonly string[]): Promise<boolean> => {
+    if (!gate || !session || !cliRecord || gate.sealed || askParking || turnsOver || session.state === "new" || claimPhase.reflecting || handingBack || loopStop.snapshot.reason || deps.signal.aborted) return false;
+    if (session.state === "idle" && root !== undefined && turnEndedOnAsk((await entriesOf(gate.journal, root.id, context)) as never) !== undefined) return false;
+    const requestId = backgroundRequest(keys);
+    if (session.steer && !holding) return "taken" in (await placed(steerCli(session, cliRecord, gate, undefined, words, requestId, BACKGROUND_ORIGIN)));
+    afterTurn.push({ text: words, requestId, origin: BACKGROUND_ORIGIN });
+    return true;
   };
 
   /** A person's message placed (steer): as the run's next turn, into the turn in flight, or after it. */
@@ -3526,6 +3550,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           await session!.send(spec.input, spec.inputOrigin ? { origin: spec.inputOrigin } : undefined);
         }
         else if (session!.state === "open_turn") await session!.recover();
+        // Read before inputSent: from there to the hold for a first client nothing may wait, or a message placed between the
+        // two is steered into a session with no turn, and the hold ends as if none had come.
+        const background = spec.hands && record ? backgroundIn(await entriesOf(gate.journal, root.id, context)) : undefined;
         // A message handed over while the session was new is placed from here on, after what was just sent.
         inputSent();
         // The turn this claim waits on: the first, then each the person's answer starts while the run waits in its claim on
@@ -3534,6 +3561,48 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A feedback round (feedbackNow) asks no turn either: the run goes to its end-of-run turn. Nor does a claim that found
         // that turn open (lookingBack).
         const alone = served?.outcome === "answered" || (served?.outcome === "handed_back" && spec.workflowFirst?.replay === true) || feedbackNow !== undefined || lookingBack;
+        // The runner's look at the run's background processes: one `list` every few seconds while one may run (a start in this
+        // claim, or in the record of an earlier one), never a model request. What ended and no tool answer or earlier text told
+        // is put to the model once (tellBackground), unless the run is at its cap: its turn then waits as any does.
+        stopLooking?.();
+        if (spec.hands && background) {
+          const hands = spec.hands;
+          for (const key of background.told) toldNow.add(key);
+          if (background.started) armBackground(hands);
+          let looking = false;
+          let shown: string | undefined;
+          // The terminal's list of background commands: each look's alive set, redacted, sent when it changed (the first look of a pass always sends).
+          const showTasks = (): void => {
+            const alive = backgroundAlive(hands);
+            const text = JSON.stringify(alive);
+            if (text === shown) return;
+            const tasks = alive.map((one) => ({ task_id: one.id, description: commandLine(one.command, deps.redact) }));
+            // Kept as sent only once a front took it: one not open yet is sent the same list at the next look.
+            if (spec.attached?.tasks?.(tasks) !== false) shown = text;
+          };
+          const tick = async (): Promise<void> => {
+            if (looking) return;
+            looking = true;
+            try {
+              const ends = await lookBackground(hands, toldNow, backgroundAhead(deps.redact.heldValues?.() ?? []));
+              showTasks();
+              if (!ends?.length || (await wrapUp()) !== undefined) return;
+              const keys = ends.map((end) => end.key);
+              if (await tellBackground(backgroundWords(ends, deps.redact), keys)) for (const key of keys) toldNow.add(key);
+            } catch (error) {
+              options.log?.(`run ${claim.runId}: the look at its background processes failed: ${(error as Error).message}`);
+            } finally {
+              looking = false;
+            }
+          };
+          const look = setInterval(() => void tick(), spec.backgroundLookMs ?? BACKGROUND_LOOK_MS);
+          look.unref();
+          // A start or a signal through the tools is looked at now; a run found with a start in its record, at once.
+          // The start's answer says the end is told only while the run would stay open for it.
+          const unsubscribe = onBackgroundChange(hands, () => void tick(), () => (spec.attached?.held() === true ? TOLD_AT_END : undefined));
+          void tick();
+          stopLooking = () => (clearInterval(look), unsubscribe());
+        }
         let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : placed ? session!.turnEnd() : idleTurnOf(harness, root);
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
@@ -3629,6 +3698,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const markHeld = () => markOn.commit((tx) => tx.appendEntry(markRootId, { kind: HOST_PHASE, data: { summary: HELD_FOR_CLIENTS, at: now() } }), context);
           const heldMarked = outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached?.held() === true;
           if (heldMarked) await markHeld();
+          // One still being placed as the turn stopped is in steeredIn by then (settlePlacing).
+          if (heldMarked && placing.size > 0) await settlePlacing();
+          let stoppedSteer: string | undefined;
           // The turn's end on the record, after its last text: a CLI run reads working until here.
           await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error));
           await harness.waitForIdle(context);
@@ -3688,6 +3760,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const rootId = root.id;
             await harness.commit((tx) => tx.appendEntry(rootId, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "the turn gave no answer (failed)", now())] as never }), context);
             turn = sendAfterTurn(gate, afterTurn.shift()!);
+            continue;
+          } else if (heldMarked && (stoppedSteer = steerAfterStop()) !== undefined) {
+            turn = cliSteerAnswered(session!, stoppedSteer);
             continue;
           } else if (outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached && ((await holdForClients(harness.closed, heldMarked ? undefined : () => void markHeld().catch(() => undefined))) || heldClosed)) {
             // The session closed under the hold: as after a completed turn's hold (afterHold), a pass again on a kernel
@@ -3991,6 +4066,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       heldNow = undefined;
       channelNow = undefined;
       handingBack = false;
+      stopLooking?.();
       claimPhase.move({ type: "cleanup" });
       learningRefused = undefined;
       deps.live?.(() => undefined);
