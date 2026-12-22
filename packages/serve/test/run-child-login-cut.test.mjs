@@ -24,8 +24,15 @@ const posts = () => {
   return { sent, channel: { post: (to, method, args) => void sent.push({ to, method, args }), tryPost: (to, method, args) => sent.push({ to, method, args }) > 0, call: async (to, method, args) => (sent.push({ to, method, args }), undefined) } };
 };
 
+/** The most characters of `form` in a row that `text` holds. */
+const shownOf = (text, form) => {
+  let most = 0;
+  for (let from = 0; from < form.length; from++) while (text.includes(form.slice(from, from + most + 1)) && from + most < form.length) most++;
+  return most;
+};
+
 test("the held state a run's process posts is cut of what it carries, read at each tick; with nothing carried it is posted as it is", () => {
-  const state = { text: `the login is ${token}`, rows: [{ say: Buffer.from(token).toString("base64") }] };
+  const state = { tools: [{ callId: "c-1", name: "Bash", args: { command: `echo ${token}`, n: 1 } }], partial: { text: `the login is ${token}, and more words follow it. ${"so on ".repeat(100)}` } };
   let cut;
   const sent = [];
   const channel = { tryPost: (to, method, args) => sent.push(args) > 0 };
@@ -33,13 +40,35 @@ test("the held state a run's process posts is cut of what it carries, read at ea
   tick();
   assert.equal(sent[0][0], state, "nothing carried: the same object goes out");
   cut = carriedOf();
-  state.n = 1;
+  state.tools[0].args.n = 2;
   tick();
-  assert.equal(sent[1][0].text, "the login is [redacted]");
-  assert.ok(!JSON.stringify(sent[1][0]).includes(Buffer.from(token).toString("base64").slice(0, 40)), "its base64 form is cut");
-  assert.equal(sent[1][0].n, 1);
-  assert.match(state.text, /Qe83Vn5LpZx9/, "the process's own state is not changed");
+  assert.deepEqual(sent[1][0].tools, [{ callId: "c-1", name: "Bash", args: { command: "echo [redacted]", n: 2 } }]);
+  assert.ok(sent[1][0].partial.text.startsWith("the login is [redacted], and more words follow it. so on "), sent[1][0].partial.text);
+  assert.match(state.partial.text, /Qe83Vn5LpZx9/, "the process's own state is not changed");
+  cut = Object.defineProperty((text) => text, "heldValues", { value: () => { throw new Error("no values"); } });
+  state.tools[0].args.n = 3;
+  tick();
+  assert.deepEqual(sent[2][0], { tools: [] }, "a state that cannot be cut is not posted");
 });
+
+for (const form of ["base64", "base64url", "hex", "utf8"]) {
+  test(`while a run writes its login (${form}), no tick posts a readable piece of it, as an answer or a tool's output`, () => {
+    const said = Buffer.from(token).toString(form);
+    const before = "Here is what I was asked for. ".repeat(20);
+    let text = "";
+    const sent = [];
+    const tick = liveTick({ tryPost: (to, method, args) => sent.push(args) > 0 }, () => ({ tools: [{ callId: "c-1", name: "Bash", output: text }], partial: { text } }), () => false, carriedOf);
+    for (let n = 1; n <= said.length; n++) {
+      text = before + said.slice(0, n);
+      tick();
+    }
+    assert.equal(sent.length, said.length, "one post for each character written");
+    for (const [state] of sent) {
+      assert.match(state.partial.text, /^Here is what I was asked for\. /, "what came long before is shown");
+      for (const shown of [state.partial.text, state.tools[0].output]) assert.ok(shownOf(shown, said) < 4, shown.slice(-80));
+    }
+  });
+}
 
 test("a log line, a harness's line and a span of a run's process are cut of what it carries; a question to the runner's check too; none before it carries one", async (t) => {
   t.after(() => harnessLogTo(undefined));

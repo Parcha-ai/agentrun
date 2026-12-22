@@ -33,6 +33,7 @@ import { askBudgetsVia } from "../fetch-budget.js";
 import { askBrowserSendDayVia } from "../browser-sends.js";
 import type { Store } from "../store/store.js";
 import { stepLine } from "../step-marks.js";
+import { readLaunchBody } from "../run-launch.js";
 import { startSecretlint } from "../secret-cut.js";
 
 /** When this module's body began, after every import (secrets.js's too), on the process's own clock from its start
@@ -97,8 +98,9 @@ const refused = (error: unknown): never => {
   throw error;
 };
 
-/** The cut of what the run carries, once its start made it. A model login its host supplied is held in this process alone,
- *  so what leaves it is cut here, read at each use: its runner never holds the login. */
+/** The cut of what the run carries, once the start of a run on a model login its host supplies made it, read at each use:
+ *  that login is held in this process alone, so what leaves it is cut here. Any other run's values its runner holds too,
+ *  and cuts. */
 let carried: () => Redact | undefined = () => undefined;
 
 /** The run's journal, the runner's of the claim: every write and read made there, under its fence. */
@@ -146,7 +148,8 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
       const readJournal = (runId: string) => readerOf(runId, (read, args) => channel.call("store", "readJournal", [runId, read, args]));
       const store = channel.remote<Store>("store", { where: init.where, readJournal });
       const own = runProcessRedactor(init.claim.runId);
-      carried = () => own.redact.carried(init.claim.runId);
+      const launch = init.read && readLaunchBody(init.read.launchBody);
+      if (!launch || launch.modelAccess) carried = () => own.redact.carried(init.claim.runId);
       const journal = remoteJournal(init.claim);
       const deps = childDeps(init, store, journal, held, channel, carried);
       // The process's start to its first line (step-marks.ts), ended when its imports were: posted to its runner's log.
@@ -163,7 +166,7 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
         delivered: (channel.call("runner", "delivered", []) as Promise<void>).catch(() => undefined),
         deliverNow: () => channel.call("runner", "deliverNow", []) as Promise<void>,
         // A row this process's dispatch took for now and its loop then refused: written refused by the runner, under its claim.
-        refuse: (commandId, reason) => channel.call("runner", "refuse", [commandId, reason]) as Promise<void>,
+        refuse: (commandId, reason) => channel.call("runner", "refuse", [commandId, carried()?.(reason) ?? reason]) as Promise<void>,
         // The runner's fence on the claim, asked at the run's end: a channel that no longer answers is no answer (SpecHolds
         // sweeps nothing then).
         stillHolds: async () => (await channel.call("runner", "stillHolds", [])) === true,
