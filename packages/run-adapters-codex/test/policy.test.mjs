@@ -413,7 +413,24 @@ test("with collaboration, a sub-agent's own request (Codex's x-openai-subagent a
   assert.deepEqual(toolsOf(off.forwarded.at(-1).body), ['lookup', 'multi_agent_v1', 'spawn_agent']);
 });
 
-test("a code-mode request has parallel tool calls off: written false when the CLI says nothing, false kept, true refused; a classic request is as sent", async () => {
+test("an additional_tools item left with no tool of the session's is dropped, and a namespace left with none: the provider refuses an empty list", async () => {
+  // What a thread resumed on another Codex release adds: a tool of Codex's own that changed, announced again.
+  const again = (id, ...tools) => ({ type: 'additional_tools', id, role: 'developer', tools });
+  const asks = { type: 'namespace', name: 'functions', description: '', tools: [{ type: 'function', name: 'request_user_input', parameters: { type: 'object', properties: {} } }] };
+  const other = { type: 'namespace', name: 'collaboration', description: '', tools: [{ type: 'function', name: 'a_tool_a_later_codex_adds', parameters: { type: 'object', properties: {} } }] };
+  for (const collaboration of [false, true]) {
+    const { p, forwarded } = await proxy({ collaboration });
+    const input = [CODE_MODE_CARRIER, ...RECORDED_REQUEST.input, again('at_2', asks), again('at_3', other), again('at_4', asks, other)];
+    const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input } });
+    assert.equal(r.status, 200, r.text);
+    const sent = forwarded[0].body.input;
+    assert.deepEqual(sent.filter((item) => item.type === 'additional_tools').map((item) => item.id), ['at_1'], 'the first alone holds a tool');
+    assert.ok(sent.filter((item) => item.type === 'additional_tools').every((item) => item.tools.length && item.tools.every((t) => t.tools.length)));
+    assert.deepEqual(sent.filter((item) => item.type !== 'additional_tools'), RECORDED_REQUEST.input, 'every other item is as sent');
+  }
+});
+
+test("a code-mode request has parallel tool calls off: written false whether the CLI says nothing, false or true; a value that is no boolean is refused; a classic request is as sent", async () => {
   const { p, forwarded } = await proxy();
   const codeMode = { ...RECORDED_REQUEST, input: [...RECORDED_REQUEST.input, CODE_MODE_CARRIER] };
   const { parallel_tool_calls: _, ...without } = codeMode;
@@ -421,8 +438,11 @@ test("a code-mode request has parallel tool calls off: written false when the CL
   assert.equal(forwarded.at(-1).body.parallel_tool_calls, false, 'written when absent');
   assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: false } })).status, 200);
   assert.equal(forwarded.at(-1).body.parallel_tool_calls, false);
+  // A code-mode thread resumed by a Codex whose catalog lacks the model: it asks for parallel calls.
+  assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: true } })).status, 200);
+  assert.equal(forwarded.at(-1).body.parallel_tool_calls, false, 'turned off when asked for');
   const before = forwarded.length;
-  for (const value of [true, 'yes', 1, null]) assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: value } })).status, 400, String(value));
+  for (const value of ['yes', 1, null]) assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: value } })).status, 400, String(value));
   assert.equal(forwarded.length, before, 'nothing was forwarded');
   assert.equal(RECORDED_REQUEST.parallel_tool_calls, true, 'the recorded classic request allows them');
   assert.equal((await send(p.url, { body: RECORDED_REQUEST })).status, 200);
