@@ -508,13 +508,15 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             if (woken) wakeFailures += 1;
             if (woken && !current.signal.aborted) options.log?.("codex: an attached session's drive failed", { error: String((error as Error)?.message ?? error).slice(0, 200) });
           })
-          // Clients still here (the hold reached the invocation's end): the next drive now, not at their next request. A
-          // woken one that ended at once (it failed, or had no time left to hold) starts none: its clients' requests that
-          // wait for it are refused now, and their next request asks again.
-          .finally(() => {
+          // Clients still here (the hold reached the invocation's end, or one joined as a turn's drive ended, however short):
+          // the next drive now, not at their next request, once the turn is over (none is woken in a turn). A woken one that
+          // ended at once (it failed, or had no time left to hold) starts none: its clients' requests that wait for it are
+          // refused now, and their next request asks again.
+          .finally(async () => {
             if (!hub?.size || driving) return;
-            if (Date.now() - startedAt >= REWAKE_AFTER_MS) wake();
-            else if (woken) hub.refuseWaiting(DRIVE_DOWN);
+            if (woken && Date.now() - startedAt < REWAKE_AFTER_MS) return hub.refuseWaiting(DRIVE_DOWN);
+            await session.running?.catch(() => {});
+            if (hub.size && !driving) wake();
           });
         return entry;
       };

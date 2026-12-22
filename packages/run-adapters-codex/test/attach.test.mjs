@@ -582,15 +582,18 @@ test("a client attaching to an idle session whose woken drive fails at once is a
   tui.close();
 });
 
-test('a client that joins while a drive with no client is ending is answered by the next drive, not by the app-server that is exiting', { timeout: 30_000 }, async (t) => {
+// The short one's whole drive is under the 2 s below which a drive a client woke is not followed by another (REWAKE_AFTER_MS).
+for (const [which, linger] of [['long', '1'], ['short', '400']]) test(`a client that joins while a ${which} drive with no client is ending is answered by the next drive, not by the app-server that is exiting`, { timeout: 30_000 }, async (t) => {
   // FAKE_CODEX_LINGER: app-server outlives its closed stdin, answering nothing, so the drive's end is there to join.
-  const s = await attachedSession(t, { graceMs: 100, env: (dir) => ({ FAKE_CODEX_LINGER: '1', FAKE_CODEX_LOG: join(dir, 'methods') }) });
+  const s = await attachedSession(t, { graceMs: 100, env: (dir) => ({ FAKE_CODEX_LINGER: linger, FAKE_CODEX_LOG: join(dir, 'methods') }) });
   await s.session.send('first');
   const closed = () => existsSync(join(s.dir, 'methods')) && readFileSync(join(s.dir, 'methods'), 'utf8').includes('stdin closed');
   await until(closed);
   const tui = client(s.session, s.door);
+  const asked = Date.now();
   const resumed = await tui.ask('thread/resume', {});
   assert.ok(resumed.result?.thread?.id, JSON.stringify(resumed));
+  assert.ok(Date.now() - asked < 10_000, `answered by the next drive, not after the 20 s link wait: ${Date.now() - asked} ms`);
   tui.close();
 });
 

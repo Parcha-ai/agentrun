@@ -1479,13 +1479,9 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     assert.equal((await api("POST", `/runs/${id}/messages`, { content: "wake words", expect_mode: "steer" })).status, 202);
     await until(() => askedWith(gw, "wake words") === 1, "the message's turn on the model", 60_000);
     assert.equal((await read(api, id)).idle_paused, undefined, "gone once woken");
-    const again = await (async () => {
-      for (;;) {
-        const one = await dial(t, server, id);
-        if (one) return one;
-        await new Promise((resolve) => setTimeout(resolve, 200));
-      }
-    })();
+    // Asking for a wake: on a slow machine the woken run may have paused again by now.
+    let again;
+    await until(async () => (again = await dial(t, server, id, { "agentrun-wake": "1" })) !== undefined, "attached again", 60_000);
     await again.turn("after the wake");
     // The thread as a TUI that attaches now reads it: the one conversation.
     const thread = JSON.stringify((await dial(t, server, id)).resumed.result);
