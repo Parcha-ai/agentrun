@@ -19,14 +19,10 @@ export const MODEL_CATALOG_FILE = 'model-catalog.json';
  *  would change those runs, so theirs stay as they were. What a run sets itself is sent as before. */
 export const RAN_UNLISTED: ReadonlySet<string> = new Set(['gpt-6.3-astra']);
 
-/**
- * Codex's bundled model catalog with `apply_patch_tool_type` null on every
- * model and, on those of RAN_UNLISTED, the defaults they ran with before,
- * every other field as Codex ships it; undefined when the text is not
- * a catalog (an object whose `models` is a non-empty list of objects, each
- * with a `slug`).
- */
-export function withoutApplyPatch(bundled: string): string | undefined {
+/** Codex's bundled model catalog with `fields` set on every model and, on those of RAN_UNLISTED, the defaults they ran with
+ *  before, every other field as Codex ships it; undefined when the text is not a catalog (an object whose `models` is a
+ *  non-empty list of objects, each with a `slug`). */
+function edited(bundled: string, fields: Record<string, unknown>): string | undefined {
   let catalog: unknown;
   try {
     catalog = JSON.parse(bundled);
@@ -39,10 +35,16 @@ export function withoutApplyPatch(bundled: string): string | undefined {
   if (!Array.isArray(models) || models.length === 0 || !models.every((m) => isObject(m) && typeof m.slug === 'string')) return undefined;
   return JSON.stringify({ ...catalog, models: models.map((m) => ({
     ...m,
-    apply_patch_tool_type: null,
+    ...fields,
     ...(RAN_UNLISTED.has(m.slug) ? { default_reasoning_level: null, default_verbosity: null, default_reasoning_summary: 'auto' } : {}),
   })) });
 }
+
+/** The catalog with `apply_patch_tool_type` null on every model: a hosted run's, with the built-ins off. */
+export const withoutApplyPatch = (bundled: string): string | undefined => edited(bundled, { apply_patch_tool_type: null });
+
+/** The catalog with RAN_UNLISTED's defaults alone put back: the terminal session's, which keeps apply_patch. */
+export const withDefaultsAsBefore = (bundled: string): string | undefined => edited(bundled, {});
 
 /** The binary a session runs: its command and the arguments before Codex's own. */
 export interface CodexCommand {

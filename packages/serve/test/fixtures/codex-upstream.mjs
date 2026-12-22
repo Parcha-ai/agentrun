@@ -35,7 +35,11 @@ export async function removeCodexHome(app, home, signal = AbortSignal.timeout(5_
   rmSync(home, { recursive: true, force: true });
 }
 
-export async function startCodex(t, command, args) {
+/** A config whose provider is never called: nothing listens on its port, for a test that runs no turn. */
+const NO_TURN = 'model = "stand-in"\nmodel_provider = "none"\n[model_providers.none]\nname = "none"\nbase_url = "http://127.0.0.1:9/v1"\nenv_key = "NONE_KEY"\nwire_api = "responses"\n';
+
+/** `configOf(home)`: the config.toml of a Codex in `home`, its provider's key in NONE_KEY. */
+export async function startCodex(t, command, args, configOf = () => NO_TURN) {
   const { mkdtempSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -45,8 +49,7 @@ export async function startCodex(t, command, args) {
     for (const pipe of app?.stdio ?? []) pipe.destroy();
     await removeCodexHome(app, home);
   });
-  // No turn runs, so the provider is never called: nothing listens on its port.
-  writeFileSync(join(home, "config.toml"), 'model = "stand-in"\nmodel_provider = "none"\n[model_providers.none]\nname = "none"\nbase_url = "http://127.0.0.1:9/v1"\nenv_key = "NONE_KEY"\nwire_api = "responses"\n');
+  writeFileSync(join(home, "config.toml"), await configOf(home));
   // A watcher inside the detached group owns the read end of fd 3. EOF on CLI exit,
   // teardown or worker death stops the group while the watcher still belongs to it.
   const watched = '(read -r _; kill -KILL -$$) <&3 >/dev/null 2>&1 & exec 3<&-; exec "$@"';
@@ -58,8 +61,8 @@ export async function startCodex(t, command, args) {
   return { app, home };
 }
 
-export async function openCodex(t, command, args, wellFormed) {
-  const { app, home } = await startCodex(t, command, args);
+export async function openCodex(t, command, args, wellFormed, configOf) {
+  const { app, home } = await startCodex(t, command, args, configOf);
   const stderr = [];
   app.stderr.setEncoding("utf8").on("data", (chunk) => stderr.push(chunk));
   const upstream = startUpstream({ input: app.stdin, output: app.stdout, version: "0.179.0", wellFormed });

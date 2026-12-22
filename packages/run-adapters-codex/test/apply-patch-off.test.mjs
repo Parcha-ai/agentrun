@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { processAlive } from '@parcha/agentrun-kernel/host';
-import { MODEL_CATALOG_FILE, patchlessCatalog, withoutApplyPatch } from '../dist/catalog.js';
+import { MODEL_CATALOG_FILE, patchlessCatalog, withDefaultsAsBefore, withoutApplyPatch } from '../dist/catalog.js';
 import { checkConfig } from '../dist/config.js';
 import { localMachine } from '../dist/host/machine.js';
 import { CODEX_ROUTES, gatewayHandler } from '../dist/host/process.js';
@@ -39,6 +39,8 @@ test("a model people ran before Codex's catalog listed it keeps what it ran with
     entry('gpt-6.3-astra', { ...defaults, apply_patch_tool_type: null, default_reasoning_level: null, default_verbosity: null, default_reasoning_summary: 'auto' }),
     entry('gpt-6.2-astra', { ...defaults, apply_patch_tool_type: null }),
   ]);
+  const terminal = JSON.parse(withDefaultsAsBefore(JSON.stringify({ models: [entry('gpt-6.3-astra', defaults), entry('gpt-6.2-astra', defaults)] })));
+  assert.deepEqual(terminal.models, [entry('gpt-6.3-astra', { ...defaults, default_reasoning_level: null, default_verbosity: null, default_reasoning_summary: 'auto' }), entry('gpt-6.2-astra', defaults)], 'the terminal session keeps apply_patch');
 });
 
 /** A spawn whose Codex prints `stdout` and exits `code`: each start it was asked for. */

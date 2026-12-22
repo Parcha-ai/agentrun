@@ -715,7 +715,7 @@ test("the session's config names the model by its own id (a gateway's provider/m
   assert.match(config, /^model = "gpt-6\.1-sol"\nmodel_reasoning_effort = "high"\nmodel_provider = "agentrun"$/m, "Codex shows and sizes the model it knows, at the run's effort");
   assert.match(config, /^base_url = "http:\/\/127\.0\.0\.1:9\/v1"\nenv_key = "K"$/m, "every request through the run's model proxy");
   assert.match(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://x", keyEnv: "K" }), /^model = "gpt-6-luna"\nmodel_provider = "agentrun"$/m, "no effort: the model's own default, none written");
-  assert.match(sessionConfig({ model: "openai/gpt-6.3-astra", proxyUrl: "http://x", keyEnv: "K" }), /^model = "gpt-6\.3-astra"\nmodel_reasoning_summary = "auto"\nmodel_provider = "agentrun"$/m, "a model its panes ran before Codex listed it keeps its thinking summaries");
+  assert.match(sessionConfig({ model: "openai/gpt-6.3-astra", catalogFile: "/pane/model-catalog.json", proxyUrl: "http://x", keyEnv: "K" }), /^model = "gpt-6\.3-astra"\nmodel_catalog_json = "\/pane\/model-catalog\.json"\nmodel_provider = "agentrun"$/m, "the session's own model catalog, when it has one");
 });
 
 test("the session's config turns Codex's sub-agents off with no setting or one that says off, so a V2 model is never told it can spawn agents the policy never offers", () => {
