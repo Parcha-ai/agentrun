@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-kernel, @parcha/agentrun-harness-claude, @parcha/agentrun-harness-codex, @parcha/agentrun
+kind: feature
+---
+A Claude or Codex run is told when a background command it started has ended. The runner writes one short message with the process id, its command, how it ended, how long it ran and the last 2 KB of its output (marked as output from the box, and cut of secrets like any tool result), and the model gets it between turns, at its next step, or right after its turn, so it need not poll. It is told once, and not at all when it already read the end from `bash_output`, `bash_signal` or `bash_list`. The look is one process listing every 5 seconds, only while a background process runs. The attached terminal draws this message, and the runner's own "Continue." nudge, as a notice from AgentRun instead of a prompt you typed.

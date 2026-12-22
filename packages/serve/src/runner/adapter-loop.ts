@@ -26,6 +26,8 @@ import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNow
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
+import { armBackground, type Hands, lookBackground } from "@parcha/agentrun-kernel/kernel";
+import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundIn, backgroundRequest, backgroundWords } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
@@ -359,6 +361,11 @@ export interface AdapterRunSpec {
   /** Clients attached to the run's session (a Codex session's front, codex-run-front.ts): while `held`, the run waits
    *  between turns for their next message instead of ending; `used` marks a turn's end, from which a named idle bound counts. */
   readonly attached?: { held(now?: number): boolean; used(): void };
+  /** The run's hands (a CLI's, record "loop"): the runner looks at the run's background processes through them while one
+   *  may run, and tells the model when one ends (loop/background-ended.ts). Absent: it looks at none. */
+  readonly hands?: Hands;
+  /** For tests: how often that look is made (default BACKGROUND_LOOK_MS). */
+  readonly backgroundLookMs?: number;
   /** The run is a learning child of another run (a check's replay, an audit's shadow): its cap is already its share of
    *  that run's learning bound, so its own end-of-run step (its grader's request) is held to its cap, never given
    *  learning's runaway bound past it again (capAdmitting). Absent: a run of the job. */
@@ -1332,6 +1339,21 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       await told;
     }
     return !ended && afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted;
+  };
+
+  /** The runner's look at the run's background processes (started with each pass), ended with the claim. */
+  let stopLooking: (() => void) | undefined;
+  /** The runner's own text that background processes ended, placed as a person's message is, with no row to take: into the
+   *  turn in flight where its session steers, else as the run's next turn (afterTurn, which ends a hold for clients). Never
+   *  as the answer to a question the run waits on, and not while the run is parking, ending or stopping. False: not placed,
+   *  the next look tells it again. */
+  const tellBackground = async (words: string, ids: readonly string[]): Promise<boolean> => {
+    if (!gate || !session || !cliRecord || gate.sealed || askParking || turnsOver || session.state === "new" || claimPhase.reflecting || handingBack || loopStop.snapshot.reason || deps.signal.aborted) return false;
+    if (session.state === "idle" && root !== undefined && turnEndedOnAsk((await entriesOf(gate.journal, root.id, context)) as never) !== undefined) return false;
+    const requestId = backgroundRequest(ids);
+    if (session.state === "open_turn" && session.steer && !holding) return "taken" in (await placed(steerCli(session, cliRecord, gate, undefined, words, requestId, BACKGROUND_ORIGIN)));
+    afterTurn.push({ text: words, requestId, origin: BACKGROUND_ORIGIN });
+    return true;
   };
 
   /** A person's message placed (steer): as the run's next turn, into the turn in flight, or after it. */
@@ -3513,6 +3535,32 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A feedback round (feedbackNow) asks no turn either: the run goes to its end-of-run turn. Nor does a claim that found
         // that turn open (lookingBack).
         const alone = served?.outcome === "answered" || (served?.outcome === "handed_back" && spec.workflowFirst?.replay === true) || feedbackNow !== undefined || lookingBack;
+        // The runner's look at the run's background processes: one `list` every few seconds while one may run (a start in this
+        // claim, or in the record of an earlier one), never a model request. What ended and no tool answer or earlier text told
+        // is put to the model once (tellBackground), unless the run is at its cap: its turn then waits as any does.
+        stopLooking?.();
+        if (spec.hands && record) {
+          const hands = spec.hands;
+          const { told, started } = backgroundIn(await entriesOf(gate.journal, root.id, context));
+          if (started) armBackground(hands);
+          let looking = false;
+          const look = setInterval(() => void (async () => {
+            if (looking) return;
+            looking = true;
+            try {
+              const ends = await lookBackground(hands, told);
+              if (!ends?.length || (await wrapUp()) !== undefined) return;
+              const ids = ends.map((end) => end.id);
+              if (await tellBackground(backgroundWords(ends, deps.redact), ids)) for (const id of ids) told.add(id);
+            } catch (error) {
+              options.log?.(`run ${claim.runId}: the look at its background processes failed: ${(error as Error).message}`);
+            } finally {
+              looking = false;
+            }
+          })(), spec.backgroundLookMs ?? BACKGROUND_LOOK_MS);
+          look.unref();
+          stopLooking = () => clearInterval(look);
+        }
         let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : placed ? session!.turnEnd() : idleTurnOf(harness, root);
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
@@ -3970,6 +4018,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       heldNow = undefined;
       channelNow = undefined;
       handingBack = false;
+      stopLooking?.();
       claimPhase.move({ type: "cleanup" });
       learningRefused = undefined;
       deps.live?.(() => undefined);

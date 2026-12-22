@@ -238,7 +238,8 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
   const idle = () => push({ type: "result", subtype: "success", is_error: false, duration_ms: 0, duration_api_ms: 0, num_turns: 0, result: "", total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, uuid: randomUUID() });
   // One of the run's messages, once: a uuid already served is dropped (a reconnect's history repeats them).
   const serve = (message) => {
-    if (!isObject(message) || typeof message.type !== "string" || message.type === "system" || message.type === "stream_event") return;
+    // A notice from the run (its own words, never the person's) is drawn as one; no other system message is.
+    if (!isObject(message) || typeof message.type !== "string" || (message.type === "system" && message.subtype !== "informational") || message.type === "stream_event") return;
     if (typeof message.uuid === "string") {
       if (uuids.has(message.uuid)) return;
       uuids.add(message.uuid);

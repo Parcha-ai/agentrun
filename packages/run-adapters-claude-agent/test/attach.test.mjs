@@ -626,3 +626,33 @@ test('a session made without attach offers none, and keeps its own ids', async (
   const { foldSession } = await import('@parcha/agentrun-kernel/kernel');
   assert.notEqual(foldSession(spec.key, await store.read(spec.key)).submissions[0].id, 'client-id');
 });
+
+test('the runner\'s own messages (a background process\'s end, its nudge, a recovery that carries no prompt) are a notice to a client, live and in the history, never a prompt the person typed', async () => {
+  const wake = 'agentrun:background-ended:1';
+  const words = 'Background process 1 ended: exited with code 1.';
+  const lines = [
+    { type: 'user', uuid: uuidFrom('typed'), sessionId: 's', message: { role: 'user', content: 'run the suite' } },
+    { type: 'user', uuid: uuidFrom(wake), sessionId: 's', message: { role: 'user', content: words } },
+    { type: 'attachment', uuid: 'a1', sessionId: 's', attachment: { type: 'queued_command', prompt: 'Continue.', source_uuid: uuidFrom('agentrun:continue') } },
+  ];
+  const ids = submissionsByUuid(['typed', wake, 'agentrun:continue']);
+  const hub = hubOn({ history: async () => ({ lines, submissionOf: (uuid) => ids.get(uuid) }) });
+  const live = client();
+  hub.join(live, door());
+  await tick();
+  const notice = (content, uuid) => ({ type: 'system', subtype: 'informational', level: 'info', content, uuid, session_id: 's' });
+  assert.deepEqual(live.frames[0].history, [
+    { type: 'user', message: { role: 'user', content: 'run the suite' }, uuid: uuidFrom('typed'), session_id: 's', parent_tool_use_id: null },
+    notice(words, uuidFrom(wake)),
+    notice('Continue.', uuidFrom('agentrun:continue')),
+  ]);
+  // Live, as the harness sends them: under the runner's submission id, or none at all for a recovery with no prompt.
+  hub.message({ type: 'user', message: { role: 'user', content: words }, parent_tool_use_id: null, uuid: 'u1', session_id: 's' }, wake);
+  hub.message({ type: 'user', message: { role: 'user', content: 'Continue.' }, parent_tool_use_id: null, uuid: 'u2', session_id: 's' }, 'note:');
+  hub.message({ type: 'user', message: { role: 'user', content: 'a person typed this' }, parent_tool_use_id: null, uuid: 'u3', session_id: 's' }, 'host-id');
+  assert.deepEqual(live.frames.slice(1).map((f) => f.message), [
+    notice(words, 'u1'),
+    notice('Continue.', 'u2'),
+    { type: 'user', message: { role: 'user', content: 'a person typed this' }, parent_tool_use_id: null, uuid: 'u3', session_id: 's' },
+  ]);
+});

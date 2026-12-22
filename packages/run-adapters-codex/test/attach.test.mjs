@@ -912,3 +912,17 @@ test("a person's command's record goes into the run's thread as Codex keeps one,
   assert.deepEqual(replies.map((r) => r.error?.code), [-32601, -32601]);
   assert.equal(asked.length, 1);
 });
+
+test('the runner\'s own user message (a recovery note, a nudge, a background process\'s end) is a warning to a client, never a user message it is shown as typed', () => {
+  const hub = new CodexAttachHub();
+  hub.link({ init: {}, threadId: 'th', request: async () => ({ thread: { id: 'th' } }) });
+  const sent = [];
+  hub.join({ send: (message) => sent.push(message) }, { submit: async () => {}, interrupt: async () => {} }).receive({ id: 1, method: 'thread/resume', params: {} });
+  const item = (method, id, text) => ({ method, params: { threadId: 'th', item: { type: 'userMessage', id, content: [{ type: 'text', text }] } } });
+  return new Promise((resolve) => setTimeout(resolve, 50)).then(() => {
+    hub.runnerMessage();
+    for (const [method, id, text] of [['item/started', 'i1', 'Background process 1 ended.'], ['item/completed', 'i1', 'Background process 1 ended.'], ['item/started', 'i2', 'a person typed this'], ['item/completed', 'i2', 'a person typed this']]) hub.notify(item(method, id, text));
+    const got = sent.filter((message) => message.method);
+    assert.deepEqual(got.map((message) => [message.method, message.params.item?.id ?? message.params.message]), [['warning', 'Background process 1 ended.'], ['item/started', 'i2'], ['item/completed', 'i2']]);
+  });
+});

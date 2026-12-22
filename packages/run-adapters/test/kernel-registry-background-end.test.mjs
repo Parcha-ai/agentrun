@@ -1,0 +1,94 @@
+// What the runner looks at, to tell the model a background process ended: one `list`, only while a start armed it; each
+// end once, with how it ended, how long it ran and the log's last lines; none for an end a tool's answer already gave.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { armBackground, createRegistry, liveBackground, lookBackground } from "@parcha/agentrun-kernel/kernel";
+import { localHands, until } from "./registry-support.mjs";
+
+const answer = (text) => async () => ({ text });
+const registry = () => createRegistry({ maxExecS: 600, shell: "computer", executors: { read: answer("r"), write: answer("w"), edit: answer("e"), bash: answer("b") } });
+/** The hands, with each `list` of its processes counted. */
+function counted(hands) {
+  const state = { lists: 0 };
+  const list = hands.processes.list.bind(hands.processes);
+  hands.processes.list = async () => ((state.lists += 1), list());
+  return state;
+}
+const ended = (hands, told, count = 1) => until(async () => ((await lookBackground(hands, told))?.length ?? 0) >= count, `${count} end(s)`);
+
+test("a run that started no background process is never looked at: no list at all", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  const seen = counted(hands);
+  assert.equal(await lookBackground(hands, new Set()), undefined);
+  await registry().invoke("bash_list", {}, { hands });
+  const before = seen.lists;
+  assert.equal(await lookBackground(hands, new Set()), undefined);
+  assert.equal(seen.lists, before, "the look listed nothing");
+});
+
+test("an end is found once with its id, how it ended, its command and the log's last lines; then the look stops", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  const seen = counted(hands);
+  const r = registry();
+  await r.invoke("bash_background", { command: "echo first; echo boom >&2; exit 1" }, { hands });
+  const told = new Set();
+  let found;
+  await until(async () => ((found = await lookBackground(hands, told)), found?.length === 1), "the end");
+  assert.deepEqual({ ...found[0], ranMs: typeof found[0].ranMs }, { id: "1", command: "echo first; echo boom >&2; exit 1", how: "exited with code 1", ranMs: "number", tail: "first\nboom\n", log: "background/1/output.log" });
+  assert.equal(await liveBackground(hands), false);
+  told.add("1");
+  assert.deepEqual(await lookBackground(hands, told), [], "told once: nothing more to say");
+  const lists = seen.lists;
+  assert.equal(await lookBackground(hands, told), undefined, "nothing runs and every end is told: no look");
+  assert.equal(seen.lists, lists);
+});
+
+test("two that ended are both found by one look, in id order", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  const r = registry();
+  await r.invoke("bash_background", { command: "echo a; exit 2" }, { hands });
+  await r.invoke("bash_background", { command: "echo b" }, { hands });
+  await until(async () => (await hands.processes.list()).every((one) => !one.running), "both to end");
+  const found = await lookBackground(hands, new Set());
+  assert.deepEqual(found.map((one) => [one.id, one.how]), [["1", "exited with code 2"], ["2", "exited with code 0"]]);
+});
+
+test("an end the model read itself (bash_output, bash_signal, bash_list) is not found", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  const r = registry();
+  await r.invoke("bash_background", { command: "exit 3" }, { hands });
+  await r.invoke("bash_background", { command: "sleep 30" }, { hands });
+  await r.invoke("bash_background", { command: "exit 4" }, { hands });
+  await until(async () => (await hands.processes.list()).filter((one) => !one.running).length === 2, "two to end");
+  await r.invoke("bash_output", { id: "1" }, { hands });
+  assert.deepEqual((await lookBackground(hands, new Set())).map((one) => one.id), ["3"]);
+  await r.invoke("bash_list", {}, { hands });
+  assert.deepEqual(await lookBackground(hands, new Set()), []);
+  await r.invoke("bash_signal", { id: "2", signal: "TERM" }, { hands });
+  assert.deepEqual(await lookBackground(hands, new Set()), [], "a signal's answer said it ended");
+});
+
+test("a run found with a start in its record is looked at once, as a restart does (armBackground)", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  await hands.processes.start({ argv: ["bash", "-c", "echo late; exit 5", "agentrun-background", "1", "echo late; exit 5"], cwd: ".", log: "background/1/output.log", waitGroup: true, orphans: "keep" });
+  assert.equal(await lookBackground(hands, new Set()), undefined);
+  armBackground(hands);
+  await ended(hands, new Set());
+  assert.equal(await liveBackground(hands), false);
+});
+
+test("a log's end is cut to whole lines, about 2 KB", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  await registry().invoke("bash_background", { command: "for i in $(seq 1 400); do echo line-$i-é; done; exit 1" }, { hands });
+  let found;
+  await until(async () => ((found = await lookBackground(hands, new Set())), found?.length === 1), "the end");
+  assert.ok(found[0].tail.length <= 2048 && found[0].tail.length > 1500, String(found[0].tail.length));
+  assert.match(found[0].tail, /^line-\d+-é\n/);
+  assert.match(found[0].tail, /line-400-é\n$/);
+});

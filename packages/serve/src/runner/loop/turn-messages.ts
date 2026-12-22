@@ -43,6 +43,7 @@ export function createTurnMessages(live: {
   readonly cliRecord: {
     sending(commandId: number): Promise<boolean>;
     message(text: string, origin?: MessageOrigin): Promise<void>;
+    followUp(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
   } | undefined;
   readonly session: AdapterSession | undefined;
   readonly specNow: { readonly hooks?: { afterMessageSent?(): Promise<void>; afterSteerPlaced?(): Promise<void> } } | undefined;
@@ -56,8 +57,9 @@ export function createTurnMessages(live: {
   /** The messages a harness with no mid-turn steer (a CLI's: claude-agent, codex, opencode) took while its turn ran, in the
    *  order they came: each is sent as a turn of its own once the turn in flight ends, its row taken once the session holds
    *  it (sendAfterTurn) (#2174: refused here, a message the API had accepted was lost). Kept across a pass's restart; a row still here
-   *  when the claim ends is untaken, so the run's next claim takes it again, or the run's end refuses it in the end's words. */
-  const afterTurn: { commandId: number; text: string; requestId: string; sendId?: string; origin?: MessageOrigin }[] = [];
+   *  when the claim ends is untaken, so the run's next claim takes it again, or the run's end refuses it in the end's words.
+   *  The runner's own text (no `commandId`: no row to take) is written on the record under its request id. */
+  const afterTurn: { commandId?: number; text: string; requestId: string; sendId?: string; origin?: MessageOrigin }[] = [];
 
   /** The ids of the messages placed as steers into a turn in flight, in order: pi's request ids, a CLI's steer ids
    *  (steerCli). pi answers one in the turn it steered, or, placed as that turn answered, in a run of its own right after
@@ -89,11 +91,11 @@ export function createTurnMessages(live: {
    *  request id. A runner lost before the record leaves the row untaken, and both ids come from the row: the next claim's
    *  steer() of the same row places nothing again, its resumed turn carries the steer if the CLI never had it, and the
    *  record is written once. Neither lost nor sent twice. */
-  const steerCli = async (theSession: AdapterSession, theRecord: SteerRecord, theGate: Gate, commandId: number, text: string, requestId: string, origin?: MessageOrigin, clientId?: string): Promise<CommandOutcome> => {
+  const steerCli = async (theSession: AdapterSession, theRecord: SteerRecord, theGate: Gate, commandId: number | undefined, text: string, requestId: string, origin?: MessageOrigin, clientId?: string): Promise<CommandOutcome> => {
     if (live.turnsOver) return deferUntilRunEnd();
     const steerId = clientId ?? requestId;
-    const taken = theGate.expect(writesCliMessage(origin, requestId), { take: [commandId] });
-    taken.catch(() => undefined);
+    // The runner's own text has no row to take: its record entry is all it writes.
+    if (commandId !== undefined) theGate.expect(writesCliMessage(origin, requestId), { take: [commandId] }).catch(() => undefined);
     // Waited on before it is placed: the model may take it before steer() resolves.
     const took = modelTook(steerId);
     try {
@@ -174,7 +176,7 @@ export function createTurnMessages(live: {
   const sendAfterTurn = async (theGate: Gate, next: (typeof afterTurn)[number]): Promise<TurnEnd> => {
     // Its intent mark, durable before the send (the flush): a runner lost between the send and the take leaves the mark,
     // and the next claim's send of the same row says it is sent again (CliRecord.sending), never silently paid twice.
-    if (live.cliRecord) {
+    if (live.cliRecord && next.commandId !== undefined) {
       await live.cliRecord.sending(next.commandId);
       await live.flush();
     }
@@ -184,12 +186,12 @@ export function createTurnMessages(live: {
       : origin !== undefined
         ? writesEntry(KINDS.input, (data) => JSON.stringify(data.origin) === origin)
         : writesEntry(KINDS.message, (data) => data.role === "person" && data.text === next.text);
-    const taken = theGate.expect(match, { take: [next.commandId] });
-    taken.catch(() => undefined);
+    if (next.commandId !== undefined) theGate.expect(match, { take: [next.commandId] }).catch(() => undefined);
+    else await live.cliRecord?.followUp(next.text, next.requestId, next.origin);
     // A client's message (sendId, adapter-loop.ts clientIdOf) goes under the client's id, which its turn/start waits on.
     await live.session!.send(next.text, { id: next.sendId ?? next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
     await live.specNow?.hooks?.afterMessageSent?.();
-    await live.cliRecord?.message(next.text, next.origin);
+    if (next.commandId !== undefined) await live.cliRecord?.message(next.text, next.origin);
     return live.session!.turnEnd();
   };
 

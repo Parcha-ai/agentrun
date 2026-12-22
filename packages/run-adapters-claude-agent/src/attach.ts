@@ -86,6 +86,20 @@ export interface AttachSource {
  *  own line wins over another's recovery line under the same uuid (an id that is another's `note:` form). */
 export const submissionsByUuid = (ids: readonly string[]): Map<string, string> => new Map([...ids.map((id): [string, string] => [uuidFrom(`note:${id}`), id]), ...ids.map((id): [string, string] => [uuidFrom(id), id])]);
 
+/** What the drive's live frame names for a recovery message that carries no person's prompt: the runner's own words. (One
+ *  that carries a prompt is shown under that prompt's id, as the person typed it.) */
+export const NOTE = 'note:';
+/** The prefix of the ids the runner gives its own messages ("agentrun:continue", "agentrun:background-ended:1"). */
+const RUNNER_ID = 'agentrun:';
+const fromRunner = (submission: string | undefined): boolean => submission === NOTE || submission?.startsWith(RUNNER_ID) === true;
+
+/** A message of the runner's (a recovery's "Continue.", its nudge, a background process's end) as a client is shown it: a
+ *  notice from agentrun, never a prompt the person typed. */
+function notice(uuid: unknown, content: unknown, sessionId: unknown): Frame {
+  const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((block) => ((block as { type?: unknown; text?: unknown })?.type === 'text' ? String((block as { text?: unknown }).text) : '')).join('\n') : '';
+  return { type: 'system', subtype: 'informational', level: 'info', content: text, uuid, session_id: sessionId };
+}
+
 /** A user message's id on the wire: its submission's id when that is a client's (a UUID, as a TUI makes), so the TUI
  *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own. */
 const wireId = (uuid: unknown, submission: string | undefined): unknown => (submission && UUID.test(submission) ? submission : uuid);
@@ -98,9 +112,11 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
   if (l.isSidechain === true || l.isMeta === true) return undefined;
   const queued = l.type === 'attachment' ? l.attachment : undefined;
   if (queued?.type === 'queued_command' && queued.isMeta !== true && typeof queued.source_uuid === 'string' && (typeof queued.prompt === 'string' || Array.isArray(queued.prompt))) {
+    if (fromRunner(submissionOf(queued.source_uuid))) return notice(queued.source_uuid, queued.prompt, l.sessionId);
     return { type: 'user', message: { role: 'user', content: queued.prompt }, uuid: wireId(queued.source_uuid, submissionOf(queued.source_uuid)), session_id: l.sessionId, parent_tool_use_id: null };
   }
   if ((l.type !== 'user' && l.type !== 'assistant') || !l.message || typeof l.uuid !== 'string') return undefined;
+  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, (l.message as { content?: unknown }).content, l.sessionId);
   return {
     type: l.type,
     message: l.message,
@@ -117,7 +133,7 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
 export function liveMessage(message: Frame, submission?: string): Frame | undefined {
   if (typeof message.type !== 'string' || !SHOWN.has(message.type)) return undefined;
   if (message.parent_tool_use_id !== undefined && message.parent_tool_use_id !== null) return undefined;
-  if (message.type === 'user') return { ...message, uuid: wireId(message.uuid, submission) };
+  if (message.type === 'user') return fromRunner(submission) ? notice(message.uuid, (message.message as { content?: unknown } | undefined)?.content, message.session_id) : { ...message, uuid: wireId(message.uuid, submission) };
   if (message.type === 'result') {
     const { total_cost_usd: _cost, modelUsage: _models, ...rest } = message;
     return { ...rest, total_cost_usd: 0 };

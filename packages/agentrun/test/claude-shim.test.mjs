@@ -522,3 +522,15 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.deepEqual(readdirSync(home, { recursive: true }), [], "the TUI wrote to its HOME");
   assert.deepEqual(readdirSync(tmp), [], "nothing left in its temp folder: the TUI's files were in its launch folder, removed once it had exited");
 });
+
+test("a notice from the run (a system informational message) is drawn as a notice, never as a typed prompt; no other system message is shown", async (t) => {
+  const hub = standIn();
+  const { events } = await shimOf(t, hub);
+  hub.send({ message: { type: "system", subtype: "informational", level: "info", content: "Background process 1 ended: exited with code 1.", uuid: "n1", session_id: "s" } });
+  hub.send({ message: { type: "system", subtype: "init", cwd: "/x", uuid: "n2", session_id: "s" } });
+  hub.send({ message: { type: "user", message: { role: "user", content: "typed" }, uuid: "u1", session_id: "s", parent_tool_use_id: null } });
+  await new Promise((resolve) => setImmediate(resolve));
+  const shown = (await events("sort_order=asc")).data.filter((event) => ["n1", "n2", "u1"].includes(event.payload.uuid));
+  assert.deepEqual(shown.map((event) => [event.payload.uuid, event.event_type, event.payload.subtype, event.source]), [["n1", "system", "informational", "worker"], ["u1", "user", undefined, "client"]]);
+  assert.equal(shown[0].payload.content, "Background process 1 ended: exited with code 1.");
+});

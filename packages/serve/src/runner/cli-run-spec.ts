@@ -1313,6 +1313,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   return {
     adapter,
     ...(attached ? { attached } : {}),
+    hands: tools.hands,
     facts: factsOn(ownerFacts, chosen.model),
     session,
     input,

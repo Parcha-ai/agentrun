@@ -64,6 +64,9 @@ export interface AttachPoint {
   notify(notification: { method: string; params?: unknown }): void;
   /** The drive started the Codex turn of submission `id` (app-server's answer to its turn/start), or it ended unstarted. */
   started(id: string, answer: unknown): void;
+  /** The next user message app-server announces is the runner's own words (a recovery note, a nudge, a background process's
+   *  end): its clients are shown a notice. */
+  runnerMessage?(): void;
 }
 
 /** How long a session holds app-server after its last client left. */
@@ -198,7 +201,32 @@ export class CodexAttachHub implements AttachPoint {
     waited.reject(new Refused(INVALID_REQUEST, reason));
   }
 
-  notify(notification: { method: string; params?: unknown }): void {
+  /** User messages the runner wrote that app-server has yet to announce, and the ids of those it announced. */
+  private runnerPending = 0;
+  private readonly runnerItems = new Set<unknown>();
+  runnerMessage(): void {
+    this.runnerPending += 1;
+  }
+
+  /** `notification`, or for the runner's own user message a `warning` (its client draws a notice, never a typed prompt),
+   *  or none: its start is not sent, its end is the notice. */
+  private shown(notification: { method: string; params?: unknown }): { method: string; params?: unknown } | undefined {
+    const params = notification.params as { threadId?: unknown; item?: { type?: unknown; id?: unknown; content?: unknown } } | undefined;
+    const item = params?.item;
+    if ((notification.method !== 'item/started' && notification.method !== 'item/completed') || item?.type !== 'userMessage') return notification;
+    if (!this.runnerItems.has(item.id)) {
+      if (this.runnerPending === 0) return notification;
+      this.runnerPending -= 1;
+      this.runnerItems.add(item.id);
+    }
+    if (notification.method === 'item/started') return undefined;
+    const content = Array.isArray(item.content) ? (item.content as { type?: unknown; text?: unknown }[]) : [];
+    return { method: 'warning', params: { threadId: params?.threadId, message: content.map((one) => (one?.type === 'text' ? String(one.text) : '')).join('\n') } };
+  }
+
+  notify(sent: { method: string; params?: unknown }): void {
+    const notification = this.shown(sent);
+    if (!notification) return;
     const turn = (notification.params as { turn?: { id?: unknown } } | undefined)?.turn?.id;
     if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
     else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
