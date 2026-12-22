@@ -31,7 +31,7 @@ import { BOUND_TOOLS, toolOf } from "./tools.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { MOVE_FIELD } from "./trigger-composio.js";
 import { firedInput, sampleFiredInput, takesEvent, triggerBodyIssues } from "./triggers.js";
-import { eventToCome, workflowAwaitedEventIssues, workflowEventToCome } from "./routes/run-input.js";
+import { eventToCome, withEventToCome, workflowAwaitedEventIssues, workflowEventToCome } from "./routes/run-input.js";
 import { budgetProviders } from "./prices.js";
 import { definitionBodyIssues, inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF, MODEL_TIER_NAMES, unknownFields } from "./validate.js";
 import { MAX_FILES_PER_RUN, MESSAGE_FILE, pathProblem } from "./uploads.js";
@@ -1227,8 +1227,8 @@ export function madeTriggerIssues(made: Json[], now: number, inputSchema?: Json,
     // A target's allowance names a provider as this process prices it; the apply's POST /triggers checks it again.
     const issues = triggerBodyIssues(TRIGGER_ADAPTERS, { ...trigger, target: { ...(trigger.target as Json), agent_id: SAMPLE_AGENT } }, now, () => budgetProviders(process.env));
     const input = isObject(trigger.target) ? trigger.target.input : undefined;
-    const awaits = isObject(input) && isObject(trigger.source) && typeof trigger.source.kind === "string" && takesEvent(TRIGGER_ADAPTERS, trigger as never);
-    if (isObject(input) && !workflow) issues.push(...inputIssues(input, awaits ? eventToCome(schema) : schema, "target.input"));
+    const awaits = isObject(input) && input.event === undefined && isObject(trigger.source) && typeof trigger.source.kind === "string" && takesEvent(TRIGGER_ADAPTERS, trigger as never);
+    if (isObject(input) && !workflow) issues.push(...(awaits ? inputIssues(withEventToCome(input), eventToCome(schema), "target.input") : inputIssues(input, schema, "target.input")));
     return issues.map((issue) => ({ ...issue, field: `triggers.${i}.${issue.field}` }));
   });
 }
@@ -1252,7 +1252,7 @@ export async function workflowTriggerInputIssues(workflow: Json, made: readonly 
     const inputs = takesEvent(TRIGGER_ADAPTERS, trigger as never) ? [byHand] : [sampleFiredInput(TRIGGER_ADAPTERS, trigger as never), byHand];
     const checkedOn = awaits ? workflowEventToCome(workflow) : workflow;
     const why = [...new Set(inputs.flatMap((input) => {
-      const checked = validateWorkflow(checkedOn as never, { executeCode: false, input });
+      const checked = validateWorkflow(checkedOn as never, { executeCode: false, input: awaits ? withEventToCome(input as Json) : input });
       return checked.ok ? [] : checked.issues.map((issue) => `${issue.message}${issue.path ? ` (at ${issue.path})` : ""}`);
     }))];
     return why.length ? [{ field: `triggers.${i}.target.input`, reason: "invalid" as const, message: `the workflow does not take it: ${why.join("; ")}` }] : [];

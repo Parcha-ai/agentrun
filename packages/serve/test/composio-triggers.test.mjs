@@ -458,6 +458,40 @@ test("a workflow with structured input is given the event as `event`: required o
   assert.deepEqual(await input(await s.api("POST", "/triggers", eventTrigger("open", {}, "c"))), { event: { title: "fix the build", number: 7 } });
 });
 
+test("a workflow whose step reads the event, and an agent whose only input is the event, save a trigger with no sample of it", async (t) => {
+  const s = await setup(t);
+  // A step that reads the event by its path: the save checks that something gives each path a step reads.
+  const reads = eventFlow({ type: "object", required: ["event"], properties: { event: ISSUE } });
+  const copy = (label, code) => ({ node: "code", label, code, as: "seen" });
+  reads.root.steps = [{ node: "route", label: "by-title", valuePath: "event.title", otherwise: "other", branches: {
+    "fix the build": { description: "The build.", body: copy("build", "(s) => ({ event: s.event.number })") },
+    other: { description: "Any other.", body: copy("other", "(s) => ({ event: null })") },
+  } }];
+  for (const definition of [
+    { id: "reads", version: 1, name: "reads", workflow: reads },
+    { id: "only-event", version: 1, name: "only-event", place: { mode: "runner" }, instructions: "Say what happened.", input_schema: { type: "object", required: ["event"], properties: { event: ISSUE } } },
+  ]) {
+    const made = await s.api("POST", "/agents", { definition });
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+  }
+  for (const [id, repo] of [["reads", "a"], ["only-event", "b"]]) {
+    const trigger = await s.api("POST", "/triggers", eventTrigger(id, {}, repo));
+    assert.equal(trigger.status, 201, `${id}: ${JSON.stringify(trigger.body)}`);
+    await deliver(s.baseUrl, hookOf(s), delivery(trigger.body.source.instance_id, { title: "fix the build", number: 7 }), s.composio.subscriptions[0].secret);
+    const [firing] = await firings(s.api, trigger.body.id, 1);
+    assert.equal(firing.status, "started", `${id}: ${JSON.stringify(firing)}`);
+    assert.deepEqual((await s.api("GET", `/runs/${firing.run_id}`)).body.input, { event: { title: "fix the build", number: 7 } });
+  }
+  // A run started with neither is still refused: only a trigger's event is still to come.
+  for (const id of ["reads", "only-event"]) assert.equal((await s.api("POST", `/agents/${id}/runs`, { input: {} })).status, 422, id);
+  // A template's triggers are checked by the same rule.
+  const { madeTriggerIssues, workflowTriggerInputIssues } = await import("../dist/templates.js");
+  const { target: _target, ...made } = issueTrigger({ owner: "many-drop", repo: "a" }, {});
+  const templated = [{ ...made, target: { kind: "start_run", input: {}, max_cost_usd: 0.5 } }];
+  assert.deepEqual(await workflowTriggerInputIssues(reads, templated), []);
+  assert.deepEqual(madeTriggerIssues(templated, 0, { type: "object", required: ["event"], properties: { event: ISSUE } }), []);
+});
+
 test("a host its launch hook hands the firing to is given the event as an object too", async (t) => {
   const hook = await hookServer(t);
   const s = await setup(t, { server: { launchHook: { url: hook.url, secret: `whsec_${randomBytes(24).toString("base64")}` } } });
