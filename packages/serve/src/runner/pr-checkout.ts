@@ -444,7 +444,7 @@ export async function prCheckoutForClaim(
   launch: { readonly input: unknown; readonly repo?: string | undefined; readonly inputOrigin?: { readonly kind: string; readonly source?: string } | undefined; /** The run can push its branch (RepoCheckoutOptions.push). */ readonly push?: boolean },
   redact: { hold(values: readonly string[]): void },
   signal?: AbortSignal,
-  held?: (part: { end(): Promise<void> }) => void,
+  held?: (part: { end(): Promise<void>; needsNewComputer?: true }) => void,
   kind: Checkout = "pull_request",
   warm = true,
 ): Promise<PrCheckout> {
@@ -455,7 +455,7 @@ export async function prCheckoutForClaim(
   // (Archil's exec): never in Mode 1 (warmCopyOf), nor in a computer, whose exec mounts nothing else. It is made on the
   // run's own branch either way.
   if (kind === "repository") return repoCheckout({ ...common, ...(launch.repo !== undefined ? { repo: launch.repo } : {}), branch: `agentrun/${run}`, ...(launch.push ? { push: true } : {}), ...(warm ? { warm: (repo: string) => warmCopyOf(workspace, repo) } : {}) });
-  return prCheckout(common);
+  return prCheckout({ ...common, ...(held ? { held: (part) => held({ end: () => part.end(), needsNewComputer: true }) } : {}) });
 }
 
 /** A claim's checkout on a Mode 2 server whose Archil region has no serverless exec (archil-settings.ts
@@ -475,14 +475,11 @@ export async function checkoutWhereNoExec(
   launch: Parameters<typeof prCheckoutForClaim>[3],
   redact: { hold(values: readonly string[]): void },
   signal: AbortSignal | undefined,
-  held: (part: { end(): Promise<void>; inComputer?: true }) => void,
+  held: (part: { end(): Promise<void>; needsNewComputer?: true }) => void,
   kind: Checkout,
   say?: (words: string) => void,
 ): Promise<PrCheckout> {
-  // A pull request's checkout made here is inside the computer, and only a claim that starts its computer makes one:
-  // marked so a shutdown lets that computer go (spec-holds.ts). A repository's checkout stays in its folder.
-  const inside = (part: { end(): Promise<void> }) => held(kind === "pull_request" ? { end: () => part.end(), inComputer: true } : part);
-  if (mounted?.fresh) return prCheckoutForClaim(deps, run, mounted.workspace, launch, redact, signal, inside, kind, false);
+  if (mounted?.fresh) return prCheckoutForClaim(deps, run, mounted.workspace, launch, redact, signal, held, kind, false);
   const instead = kind === "pull_request" ? "Read the change through the GitHub tools if you have them." : "Read it through the GitHub tools if you have them, else say that you could not read it.";
   const where = `${NO_SHELL_WORDS}, so the server checks a repository out only in a computer that mounts the run's folder`;
   if (mounted) {
