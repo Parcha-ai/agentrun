@@ -427,15 +427,14 @@ function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls:
 
 const turnsIn = (drive: Drive) => transcriptOf(drive.state()).filter((r) => r.data?.type === "turn");
 
-/** Root keywords Anthropic's API takes in no tool: measured, a root `{ "type": "object", "anyOf": [...] }` (or allOf,
- *  oneOf) is a 400 for the whole request, whatever else it offers, and the pinned CLI sends such a tool as it is (2.1.286
- *  left it out, with no word to the model or the host). */
-const REFUSED_ROOT = ["anyOf", "allOf", "oneOf"] as const;
+/** Root keywords the pinned CLI (2.1.355) drops a tool for, with no word to the model or the host: measured, a root
+ *  `{ "type": "object", "anyOf": [...] }` (or allOf, oneOf) never reaches the model while the session's other tools do. */
+const CLI_DROPS_ROOT = ["anyOf", "allOf", "oneOf"] as const;
 
 /** What the Claude path refuses in a tool's input schema beyond `toolSchemaProblems`, measured on the pinned CLI and
  *  Anthropic's API (tuple `items`, the one shape the API rejects, is already invalid 2020-12). */
 function claudeSchemaProblems(tool: string, schema: Record<string, unknown>): string[] {
-  return REFUSED_ROOT.filter((key) => key in schema).map((key) => `${tool}: /${key}: Claude takes no tool whose root has ${key}; put the alternatives under a property`);
+  return CLI_DROPS_ROOT.filter((key) => key in schema).map((key) => `${tool}: /${key}: the Claude Agent CLI drops a tool whose root has ${key}; put the alternatives under a property`);
 }
 
 export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAdapter {
