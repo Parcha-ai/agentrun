@@ -142,6 +142,10 @@ test("an end whose log reached its cap says so", async (t) => {
   const { read } = hands.processes;
   hands.processes.read = async (...args) => ({ ...(await read.apply(hands.processes, args)), capped: true });
   assert.deepEqual((await lookBackground(hands, new Set())).map((one) => [one.tail, one.capped]), [["the last line kept\n", true]]);
+  // Its size read, its end not: the cap is known all the same.
+  let reads = 0;
+  hands.processes.read = async (...args) => { if (reads++ > 0) throw new Error("the computer did not answer"); return { ...(await read.apply(hands.processes, args)), capped: true }; };
+  assert.deepEqual((await lookBackground(hands, new Set())).map((one) => [one.tail, one.capped]), [[undefined, true]]);
 });
 
 test("a log the computer does not give is said to be unread, never empty", async (t) => {

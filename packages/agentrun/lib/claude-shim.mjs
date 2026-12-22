@@ -211,9 +211,10 @@ const MAX_BODY = 16 * 1024 * 1024;
  * knows it: the run's until its history names one. A connection lost and back within `quietMs` is not spoken of.
  * `idlePaused()` reads whether the run is paused with nothing to do: asked when a dial after a lost connection finds
  * no session (the throw's `status` 404), as one of a run that paused meanwhile does (a laptop asleep through the pause never
- * hears it said). Any other refusal (access taken away) is final, paused or not.
+ * hears it said). Any other refusal (access taken away) is final, paused or not. `capped()` reads what is said of a run that
+ * waits at its cap, else undefined: asked when a woken run has no session, as one that went straight to its cap has none.
  */
-export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, firstMs = 60_000, wakeMs = 120_000, idlePaused = async () => false }) {
+export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, firstMs = 60_000, wakeMs = 120_000, idlePaused = async () => false, capped = async () => undefined }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -229,6 +230,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // The run paused with nothing to do: nothing dials it until a turn typed here (`wake(true)`) or a message has woken it
   // (`woken()`, which `wake(false)` answers). `live`: told once the session's history is in again.
   let paused = false;
+  // What was said of the cap a woken run waits at: said once, however often it is dialed, and to each turn typed meanwhile.
+  let atCap;
   let wake;
   let live = [];
   const untilWoken = () => new Promise((resolve) => (wake = (asked) => ((wake = undefined), resolve(asked))));
@@ -301,6 +304,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (frame.open === false && last !== "result") idle();
       started = true;
       paused = false;
+      atCap = undefined;
       for (const resolve of live.splice(0)) resolve();
       return settleFirst.resolve();
     }
@@ -328,8 +332,15 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         clearTimeout(lost);
         const noSession = error.status === 404;
         if (paused && noSession && !shut) {
-          // Not up yet (a woken run still waiting for a runner): paused still, and tried again when asked.
-          note(error.message);
+          // Not up yet (a woken run still waiting for a runner), or woken straight to its cap: paused still, and tried again
+          // when asked.
+          const waits = await capped().catch(() => undefined);
+          if (shut) return;
+          if (!waits) note(error.message);
+          else if (waits !== atCap) note(`agentrun: the run ${waits}`);
+          atCap = waits;
+          // A turn that waits for the wake is answered now: no session comes before the cap is raised.
+          if (atCap) for (const resolve of live.splice(0)) resolve();
           asked = await untilWoken();
           continue;
         }
@@ -382,7 +393,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       wake?.(true);
       await back;
       clearTimeout(timer);
-      if (paused) return "agentrun: the run is still waking: send it again in a moment";
+      if (paused) return atCap ? `agentrun: the run ${atCap}` : "agentrun: the run is still waking: send it again in a moment";
     }
     const ack = ACK_ID();
     const answer = await new Promise((resolve) => {

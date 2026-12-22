@@ -391,17 +391,18 @@ const TAIL_BYTES = 2048;
 /** The end of a log, from a whole character and, when it is cut, a whole line; and up to `ahead` bytes before it. */
 async function tailOf(processes: Processes, info: ProcessInfo, ahead: number): Promise<Pick<BackgroundEnd, "before" | "tail" | "capped">> {
   const { size, capped } = (await logSize(processes, info)) ?? {};
+  const cap = capped ? { capped } : {};
   if (size === 0) return { before: "", tail: "" };
   if (size === undefined) return { before: "", tail: undefined };
   const at = Math.max(0, size - TAIL_BYTES - ahead);
   const bytes = (await processes.read(info.handle, { offset: at, maxBytes: TAIL_BYTES + ahead }).catch(() => undefined))?.data;
-  if (!bytes) return { before: "", tail: undefined };
+  if (!bytes) return { before: "", tail: undefined, ...cap };
   const long = size > TAIL_BYTES;
   let from = long ? size - TAIL_BYTES - at : 0;
   while (long && from < bytes.length && (bytes[from]! & 0xc0) === 0x80) from++;
   const line = long ? bytes.indexOf(10, from) + 1 : 0;
   const cut = line > 0 && line < bytes.length ? line : from;
-  return { before: new TextDecoder().decode(bytes.subarray(0, cut)), tail: new TextDecoder().decode(bytes.subarray(cut)), ...(capped ? { capped } : {}) };
+  return { before: new TextDecoder().decode(bytes.subarray(0, cut)), tail: new TextDecoder().decode(bytes.subarray(cut)), ...cap };
 }
 
 /** One look for the runner, which the model's request never pays for: the background processes that ended and whose end

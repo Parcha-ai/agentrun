@@ -536,8 +536,8 @@ export const CODEX = {
     mkdirSync(work, { mode: 0o700 });
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     let room, terminal, signals, code, signal, paused;
-    // The person left a paused run's terminal (Ctrl-C, a signal).
-    let left = false;
+    // The signal that ended a paused run's wait (Ctrl-C among them).
+    let left;
     for (let again = false; ; again = true) {
       const asked = again ? wakeArgs(args) : args;
       room = leaveRoom(io.stdout, asked, sock, env.AGENTRUN_CODEX_HOME !== undefined);
@@ -591,7 +591,7 @@ export const CODEX = {
       signals.off();
       const next = await waiting;
       if (next.over) ended = { status: next.over };
-      if (next.left) left = true;
+      if (next.left) left = next.left;
       if (!next.wake) break;
       // Stopped while it wakes: the relay and the folder go, and the run is left as it is.
       starting = startingSignals((by) => by !== "SIGHUP" && io.stderr.write(`agentrun codex: to attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`));
@@ -620,8 +620,8 @@ export const CODEX = {
     }
     if (signal && !paused) terminal?.restore();
     if (left) {
-      io.stderr.write(`agentrun codex: run ${runId} stays paused; a message wakes it. To attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`);
-      return 0;
+      if (left !== "SIGHUP") io.stderr.write(`agentrun codex: run ${runId} stays paused; a message wakes it. To attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`);
+      return signalled(left);
     }
     if (refusedWith !== undefined) {
       if (refusedUnattached) await ownRun?.();

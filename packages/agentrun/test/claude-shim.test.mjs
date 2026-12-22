@@ -632,6 +632,34 @@ test("a run paused with nothing to do: the TUI stays, nothing dials by itself, a
   assert.deepEqual(asked, [false, false, true]);
 });
 
+test("a paused run woken straight to its cap: the cap is said once however often it is dialed, a turn typed is answered with it at once, and the raise brings the session back", async (t) => {
+  const hub = standIn();
+  const attach = hub.attach;
+  let waits;
+  hub.attach = async () => {
+    if (waits) throw Object.assign(new Error("no session yet"), { status: 404 });
+    return attach();
+  };
+  const { shim, post, events } = await shimOf(t, hub, { capped: async () => waits });
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  waits = "is paused at its cap. To go on: agentrun runs amend run-7, then send it again";
+  const refused = await post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } });
+  assert.notEqual(refused.status, 200);
+  assert.match(JSON.stringify(refused.body ?? (await refused.text?.())), /is paused at its cap\. To go on: agentrun runs amend run-7/);
+  for (let n = 0; n < 3; n++) {
+    shim.woken();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const said = JSON.stringify(await events());
+  assert.equal(said.match(/the run is paused at its cap/g)?.length, 1, said);
+  assert.doesNotMatch(said, /no session yet/);
+  assert.equal(shim.paused, true);
+  waits = undefined;
+  shim.woken();
+  await until(() => !shim.paused);
+});
+
 test("a run that pauses before a lost connection's history is back: said paused, and never after that said lost", async (t) => {
   const hub = standIn();
   const { shim, events } = await shimOf(t, hub, { quietMs: 200 });

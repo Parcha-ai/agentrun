@@ -78,8 +78,9 @@ export function pausedWait({ read, stdin = process.stdin, pollMs = PAUSED_POLL_M
 }
 /** How to go on with run `runId`, ended as `over` (endOf): a line, empty for an end no message opens again. */
 export const goOn = (over, runId, flags) => (over === "completed" || over === "stopped" ? `\n  To continue it: agentrun runs message ${runId} --content TEXT${flags}, then attach again` : "");
-/** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests; else undefined. */
-export const atCap = (run, runId, flags) => (run?.pending?.kind === "budget" ? `is paused at its cap. To go on: ${capPause(runId, run.pending).command}${flags}, then attach again` : undefined);
+/** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests and what
+ *  to do `then`; else undefined. */
+export const atCap = (run, runId, flags, then = "attach again") => (run?.pending?.kind === "budget" ? `is paused at its cap. To go on: ${capPause(runId, run.pending).command}${flags}, then ${then}` : undefined);
 /** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
 const CAP_READ_MS = 3_000;
 

@@ -2398,6 +2398,26 @@ test("a paused run whose Enter is refused says so and gives the shell back, its 
   assert.deepEqual(readdirSync(join(dir, ".cache", "agentrun")).filter((name) => name.startsWith("codex-")), [], "its folder removed");
 });
 
+test("a signal at a paused run's prompt ends the command as that signal does: said how to attach again, but for a hung-up terminal", { timeout: 60_000 }, async (t) => {
+  await Promise.all(["SIGINT", "SIGTERM", "SIGHUP"].map(async (signal) => {
+    const { dir, env } = scratch(`codex-paused-${signal.toLowerCase()}`);
+    const { seen, base } = await standIn(t, { pausedAfterMs: 500 });
+    const codex = join(dir, "codex");
+    writeFileSync(codex, PAUSED_CODEX);
+    chmodSync(codex, 0o755);
+    const job = codexJob(t, { ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+    await until(() => /Press Enter to wake it/.test(job.err));
+    // The prompt is written just before the wait's own handlers are in place.
+    await sleep(100);
+    job.child.kill(signal);
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals[signal], job.err);
+    assert.equal(/stays paused; a message wakes it\. To attach again: agentrun codex --run run-7/.test(job.err), signal !== "SIGHUP", job.err);
+    assert.deepEqual(readdirSync(join(dir, ".cache", "agentrun")).filter((name) => name.startsWith("codex-")), [], "its folder removed");
+    assert.equal(seen.cancels, undefined, "the run not cancelled");
+  }));
+});
+
 test("a Ctrl-C while a paused run wakes ends the command, its folder removed, the run left as it is", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-paused-stopped");
   const { seen, base } = await standIn(t, { pausedAfterMs: 500, slowOncePaused: true });
