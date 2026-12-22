@@ -294,7 +294,7 @@ test("the stream: from_sequence_num or Last-Event-ID, then live messages as they
   back.destroy();
 });
 
-test("the TUI's header: a system/init of the shim's own on its first stream, with the box's folder and the run's model; a run with no reply yet names its model at the first", async (t) => {
+test("the TUI's header: the box's folder in a system/init of the shim's own on its first stream, the run's model in a second one once the TUI has had time to take the folder; a run with no reply yet names its model at the first", async (t) => {
   const inits = (text) => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((payload) => payload?.type === "system" && payload.subtype === "init");
   const streamOf = async (call) => {
     const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream`, undefined, { stream: true });
@@ -303,13 +303,21 @@ test("the TUI's header: a system/init of the shim's own on its first stream, wit
     res.on("data", (chunk) => (text += chunk));
     return () => text;
   };
-  const { call, events } = await shimOf(t);
+  const talking = standIn();
+  const { call, events } = await shimOf(t, talking, { folderMs: 1_500 });
   assert.deepEqual((await events()).data.filter((event) => event.payload.subtype === "init"), [], "none in a history page, which the TUI passes over");
   const text = await streamOf(call);
   await until(() => inits(text()).length === 1);
-  assert.deepEqual(inits(text())[0], { type: "system", subtype: "init", cwd: "/workspace", model: "claude-opus-5-5", uuid: inits(text())[0].uuid, session_id: SESSION });
+  // A reply that names the model in the folder's time does not bring the model forward: the TUI would draw its header
+  // again with no folder to put in it.
+  talking.send({ message: { type: "assistant", uuid: "u-early", message: { id: "msg_early", role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "early" }] } } });
+  await until(() => text().includes("u-early"));
+  const own = (init) => ({ type: "system", subtype: "init", uuid: init.uuid, session_id: SESSION });
+  assert.deepEqual(inits(text()), [{ ...own(inits(text())[0]), cwd: "/workspace" }], "the folder first, alone");
+  await until(() => inits(text()).length === 2, 10_000);
+  assert.deepEqual(inits(text())[1], { ...own(inits(text())[1]), model: "claude-opus-5-5" }, "then the model, with no folder: the TUI drops a lookup still running when another folder is named");
   const hub = standIn({ history: [], open: false });
-  const fresh = await shimOf(t, hub);
+  const fresh = await shimOf(t, hub, { folderMs: 0 });
   const freshText = await streamOf(fresh.call);
   await until(() => inits(freshText()).length === 1);
   assert.equal(inits(freshText())[0].model, undefined, "no reply yet: no model of this machine's in its place");
@@ -320,12 +328,13 @@ test("the TUI's header: a system/init of the shim's own on its first stream, wit
   hub.send({ message: { type: "assistant", uuid: "u-first", message: { id: "msg_first", role: "assistant", model: "claude-sonnet-5-5", content: [{ type: "text", text: "hi" }] } } });
   await until(() => inits(freshText()).length === 2);
   assert.equal(inits(freshText())[1].model, "claude-sonnet-5-5");
-  assert.ok(freshText().indexOf('"subtype":"init","cwd":"/workspace","model"') < freshText().indexOf("u-first"), "named before the reply is drawn");
+  assert.ok(freshText().indexOf('"subtype":"init","model"') < freshText().indexOf("u-first"), "named before the reply is drawn");
   // The model the run was started on, known before any reply; what the run's history names goes first.
   const inited = async (hub, started) => {
-    const text = await streamOf((await shimOf(t, hub, { started })).call);
-    await until(() => inits(text()).length === 1);
-    return inits(text())[0].model;
+    const text = await streamOf((await shimOf(t, hub, { started, folderMs: 0 })).call);
+    await until(() => inits(text()).length >= 1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return inits(text())[1]?.model;
   };
   assert.deepEqual([await inited(standIn({ history: [], open: false }), "claude-x-1"), await inited(standIn(), "claude-x-1"), await inited(standIn({ history: [], open: false }), "\u001b]0;title\u0007")], ["claude-x-1", "claude-opus-5-5", undefined]);
 });
@@ -542,6 +551,8 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   const steps = [
     ["wait", "please run the tests", 40_000],
     ["wait", "Bash\\(npm test\\)"],
+    // The header drawn again, with the run's folder: a moment after the history, never missing.
+    ["wait", " /workspace *\\n"],
     ["sleep", 1500],
     ["cap", "history"],
     ["type", "hello from the tui"],

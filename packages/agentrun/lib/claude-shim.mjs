@@ -214,7 +214,7 @@ const MAX_BODY = 16 * 1024 * 1024;
  * hears it said). Any other refusal (access taken away) is final, paused or not. `capped()` reads what is said of a run that
  * waits at its cap, else undefined: asked when a woken run has no session, as one that went straight to its cap has none.
  */
-export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, firstMs = 60_000, wakeMs = 120_000, idlePaused = async () => false, capped = async () => undefined }) {
+export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, wakeMs = 120_000, idlePaused = async () => false, capped = async () => undefined }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -254,12 +254,22 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const note = (content) => push({ type: "system", subtype: "informational", level: "warning", content, uuid: randomUUID() });
   // The TUI's header (its model and folder) is read from a `system/init` that comes on its live stream; one in a history
   // page is passed over. The shim's own, from the run alone: the box's folder, and the run's model, the one it was started
-  // on or as its assistant messages name it. Served on the TUI's first stream, and again at the first model seen when it
-  // named none.
-  let header; // the init last served; undefined before the TUI's first stream
-  const init = () => {
-    header = { model };
-    push({ type: "system", subtype: "init", cwd: "/workspace", ...(model ? { model } : {}), uuid: randomUUID() });
+  // on or as its assistant messages name it. Two of them, since the TUI draws the header again only when the model's name
+  // changes, and takes a folder only once it has looked the path up on this machine's disk: named together, a slow lookup
+  // left this machine's folder there for good. The folder on the TUI's first stream, the model `folderMs` later, or at the
+  // first one seen after that when none was known.
+  let header; // undefined before the TUI's first stream, then { settled: the folder has had its time, named: the model is sent }
+  const init = (said) => push({ type: "system", subtype: "init", ...said, uuid: randomUUID() });
+  const nameModel = () => {
+    if (!header?.settled || header.named || !model) return;
+    header.named = true;
+    init({ model });
+  };
+  let settling;
+  const startHeader = () => {
+    header = { settled: false, named: false };
+    init({ cwd: "/workspace" });
+    settling = setTimeout(() => ((header.settled = true), nameModel()), folderMs);
   };
   // What `/bashes` lists, read from the live stream alone too: each one said takes the place of the last.
   const background = () => push({ type: "system", subtype: "background_tasks_changed", tasks, uuid: randomUUID() });
@@ -281,7 +291,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const shown = shownAs(message, tools);
     if (shown.type === "assistant" && typeof shown.message?.model === "string" && MODEL_NAME.test(shown.message.model)) {
       model = shown.message.model;
-      if (header && !header.model) init();
+      nameModel();
     }
     push(shown, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
   };
@@ -431,7 +441,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     res.write(`event: session_update\ndata: ${JSON.stringify({ connection_status: "connected" })}\n\n`);
     streams.add(res);
     if (!header) {
-      init();
+      startHeader();
       if (tasks) background();
     }
     const beat = setInterval(() => res.write(": keepalive\n\n"), keepaliveMs);
@@ -528,6 +538,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (shut) return;
     shut = true;
     clearTimeout(lost);
+    clearTimeout(settling);
     wake?.(false);
     for (const resolve of live.splice(0)) resolve();
     for (const settle of acks.values()) settle({ error: { message: "agentrun: closed" } });
@@ -571,8 +582,8 @@ const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EX
  *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
  *  data, state, cache and temporary files, and the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
  *  ANTHROPIC_* and CLAUDE_* go. ANTHROPIC_MODEL is the run's model (the shim's), so the header is right as first drawn, in
- *  its 1M spelling: the TUI draws its header again only when the model's name changes, and the shim's init, which brings
- *  the plain name and the box's folder, must change it. Its files are written new ("wx"), never over one already there. */
+ *  its 1M spelling: the TUI draws its header again only when the model's name changes, and the shim's init with the plain
+ *  name, sent after the one with the box's folder, must change it. Its files are written new ("wx"), never over one already there. */
 export function claudeLaunch(shim, { env = process.env } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-claude-"));
   const config = join(dir, "config");
