@@ -683,7 +683,8 @@ and its digest matches. Its recipe is `packages/run-adapters-acp/recipes/muse.js
 
 - **Its models**: one of `agent-model/muse-spark-1.3` (the default), `muse-ember-1.1` and `muse-ember-1.0`, on the
   gateway at `AGENT_MODEL_BASE_URL` with its key, over the Responses API. Any other model is refused before anything
-  starts.
+  starts. Capabilities offer these three whatever models the host names. Muse asks 128,000 output tokens of each; its
+  proxy holds a request to the model's ceiling on the server's gateway.
 - **Its settings and proxy**: each start writes Muse's `settings.json` once its proxy is up: the proxy's URL with
   `auth: "bearer"` (Muse sends `META_API_KEY`, a key that only opens the proxy), the run's model alone in its catalog,
   its toolset AgentRun's tools alone (`mcp__<server>__*`), and its telemetry, web search and fetch, feedback, contributor

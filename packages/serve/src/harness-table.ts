@@ -18,7 +18,7 @@ import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
 import { AGY_FACTS, CURSOR_FACTS, GOOSE_FACTS, MUSE_FACTS } from "./adapter-facts.js";
 import { agyHidden, agyMissing, agyModel, agyOwnedLook } from "./harness-agy.js";
-import { museHidden, museMissing, museModel, museOwnedLook } from "./harness-muse.js";
+import { museHidden, museMissing, museModel, museModels, museOwnedLook } from "./harness-muse.js";
 import { ACP_PACKAGE, acpPackage } from "./acp-package.js";
 import { gooseHidden, gooseMissing } from "./harness-goose.js";
 import type { OwnerMissing } from "./harness-owned.js";
@@ -88,6 +88,9 @@ export interface HarnessEntry {
   /** Its model for `ref` (a revision's; none, this host's default for it). Undefined where its model is its own and it
    *  does not run here (`available` false): the harness says why. */
   model(env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean): Promise<ModelChoice | undefined>;
+  /** The models a person may pick for it (model-form.ts pickerCandidates), as `provider/model-id`, for a harness that runs
+   *  a list of its own (Muse's) whatever models this host names. Absent: those this host's keys and settings give it. */
+  offers?(env: NodeJS.ProcessEnv): readonly string[];
   /** The catalog entry a run of `model` is capped and priced by. */
   priceModel(env: NodeJS.ProcessEnv, model: AdapterNeeds["model"]): AdapterNeeds["model"];
   /** Why it cannot run here, of the model `given` names (with none, a model of its wire's vendor): its package and pins,
@@ -138,6 +141,10 @@ export interface ModuleLaunch {
   /** The most output tokens a request may ask, for a gateway model that takes less than a harness asks (adapters.ts
    *  loweredCeiling): a module hands it to its model proxy, which holds each request to it. */
   readonly maxOutputTokens?: number;
+  /** The most output tokens this server lets a request of a gateway model ask (adapters.ts routedLimits), whatever it
+   *  is: for a harness that asks more than 32,000 of its own, whose model proxy holds each request to it. Absent for a
+   *  model that is not the gateway's. */
+  readonly gatewayCeiling?: number;
   readonly price: (model: string, usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }) => number | null;
   readonly log: (message: string, fields?: Record<string, unknown>) => void;
   readonly confine?: AdapterNeeds["confine"];
@@ -297,7 +304,7 @@ function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs:
  *  throws is a HarnessUnavailable with the fix its code names in the facts (fixOf: install, pins). */
 function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => AgentAdapter | Promise<AgentAdapter>, { missing }: ModuleChecks, host: AcpEntryHost = {}) {
   return async (env: NodeJS.ProcessEnv, needs: AdapterNeeds): Promise<AgentAdapter> => {
-    const { fixOf, harnessLog, loweredCeiling, priceOf, providerOf } = await import("./adapters.js");
+    const { fixOf, harnessLog, loweredCeiling, priceOf, providerOf, routedLimits } = await import("./adapters.js");
     const unavailable = (error: unknown) => (error instanceof HarnessUnavailable ? error : new HarnessUnavailable((error as Error).message, fixOf(facts, error)));
     // What no key fixes is said first (a binary): a refusal for it names no key.
     let lacks: string | undefined;
@@ -311,12 +318,14 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
     // A person's Claude Code login is its CLI's alone (claude-login.ts): no request of this harness goes on it; a key of
     // its wire's vendor's, or OpenRouter's, runs it.
     if (provider.login) throw new HarnessUnavailable(`${facts.label} runs on a model key: Claude Code's login on this machine is its CLI's alone.`, undefined, [wireOf(facts.wire)!.key, "OPENROUTER_API_KEY"]);
+    const ceiling = routedLimits({}, needs).maxOutputTokens;
     try {
       return await build({
         model: provider.modelId,
         provider: { origin: provider.origin, credential: provider.credential, ...(provider.auth ? { auth: provider.auth } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) },
         ...(provider.fetch ? { fetch: provider.fetch } : {}),
         ...loweredCeiling(needs),
+        ...(ceiling ? { gatewayCeiling: ceiling } : {}),
         price: priceOf({ ...needs, model: provider.priceModel }),
         log: host.log ?? harnessLog(facts.id, env, undefined, needs.redact),
         ...(needs.confine ? { confine: needs.confine } : {}),
@@ -579,12 +588,14 @@ function agyEntryOf(facts: AdapterFacts): HarnessEntry {
 
 /** Muse's adapter for one run: as agy's (agyLaunch), its package's museAdapter on the binary its owner installed
  *  (`agentrun harness install muse`), looked up and verified again. Its model goes to serve's gateway on the Responses
- *  API (providerFor), through a model proxy of its own. */
+ *  API (providerFor), through a model proxy of its own, which holds each request to the model's ceiling here: Muse asks
+ *  128,000 tokens of every model. */
 async function museLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
   const found = await museMissing(launch.env);
   if ("missing" in found) throw ownerRefused(found.missing);
   return acpPackage()!.museAdapter!({
     binary: found.binary, sha256: found.sha256, model: launch.model, provider: launch.provider, price: launch.price, log: launch.log,
+    ...(launch.gatewayCeiling ? { maxOutputTokens: launch.gatewayCeiling } : {}),
     ...(launch.confine ? { confine: launch.confine } : {}),
   });
 }
@@ -605,6 +616,7 @@ function museEntryOf(facts: AdapterFacts): HarnessEntry {
   return Object.freeze({
     ...base,
     runs: (env: NodeJS.ProcessEnv, model: string) => "model" in museModel(env, model),
+    offers: () => museModels().map((id) => `${MODEL_PROVIDER}/${id}`),
     model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? museModel(env, ref) : undefined),
     refusal: (env: NodeJS.ProcessEnv, given: AdapterNeeds | undefined, options: { atStart: boolean }) => {
       const chosen = given ? undefined : museModel(env, undefined);
