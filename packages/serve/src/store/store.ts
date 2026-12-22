@@ -19,6 +19,8 @@ import { decodeRunLife } from "./run-life.js";
 import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
 import type { LedgerRow, SpendRow } from "../learn/ledger.js";
 import type { PauseRequest } from "../run-pause-state.js";
+import type { operatorDecisions } from "../runner/jev-allowance.js";
+import type { ReceiptReports } from "../runner/runner-ledger.js";
 
 /** A run's state. queued: a row, no runner yet. running: a runner holds the claim. parked: waiting for a person (an
  *  approval, a raised cap) with no claim held; a command row or its wake_at makes it claimable again. ended, stopped and
@@ -268,6 +270,26 @@ export interface LastWorkingRun {
   readonly behind: boolean;
   /** A runner holds the run now. */
   readonly held: boolean;
+}
+/** What a run has booked outside its transcript (Runs.bookings): its paid-tools session's entries and the first entry of
+ *  its decisions' session, its operator-paid decisions by claim (none: undefined), and, of a run whose paid calls
+ *  kept a receipt, the charge mismatches its runner ledger row records (null: the row could not be read). */
+export interface RunBookings {
+  readonly entries: readonly { readonly id: number; readonly conversationId: number; readonly kind: string; readonly data?: unknown }[];
+  readonly operator: NonNullable<Awaited<ReturnType<typeof operatorDecisions>>> | undefined;
+  readonly mismatches: ReceiptReports["mismatches"] | null;
+}
+/** Where a reader of a run's root conversation got to (Runs.rootMarks): the highest entry id read and how many entries
+ *  were at or below it. */
+export interface RootCursor {
+  readonly last: number;
+  readonly count: number;
+}
+/** What one rootMarks read gives a run: its cursor now, and the end and end-of-run-turn entries past the one given;
+ *  `again`: an entry landed at or below that one since (its count moved), so these are all the run's, from the start. */
+export interface RootMarks extends RootCursor {
+  readonly again: boolean;
+  readonly marks: readonly { readonly id: number; readonly kind: string; readonly data?: unknown }[];
 }
 /** A run as a list reads it (Runs.listed): its row, its agent's archive time, and its listing as kept (null: none built). */
 export interface ListedRun {
@@ -1505,6 +1527,17 @@ export interface Runs {
    *  parked), and, when its listing is behind, only while a runner holds it: one let go since (it waits on a person, or
    *  its runner was lost) may read otherwise now, and the lister builds it next. `workspace` as `listed` takes it. */
   lastWorking(filter: { limit: number; offset?: number; workspace?: string }): Promise<{ readonly rows: readonly LastWorkingRun[]; readonly more: boolean }>;
+  /** Each of the runs' bookings (RunBookings), read for all of them at once. A session is found by its first entry, by
+   *  index: what is read never grows with a run's transcript. Every run asked for is in the map. All in one snapshot, but
+   *  for a ledger read that fails, whose runs answer mismatches null beside what the snapshot had already read. */
+  bookings(runIds: readonly string[]): Promise<Map<string, RunBookings>>;
+  /** The runs whose root conversation may hold an end-of-run turn, each with the turn's input submissions, by index: a pi
+   *  run with none is not in the map. */
+  reflectInputs(runIds: readonly string[]): Promise<Map<string, { readonly type?: string; readonly requestId?: string; readonly entry?: unknown }[]>>;
+  /** Each run's root conversation past its cursor (none: the start), in two reads for all of them. Ids are minted before
+   *  their commit, so one may land below one already read: the count at or below the cursor tells, and the run is then
+   *  read again from the start. Only the two kinds reflectRanges reads are read as records. */
+  rootMarks(cursors: ReadonlyMap<string, RootCursor | undefined>): Promise<Map<string, RootMarks>>;
   /** The listings of the runs `runIds`, in one read: each run there is that is not purged, with its listing as its row
    *  keeps it, its mark, whether it is behind and its agent's archive time, as `listed` gives them. Whatever the run
    *  otherwise: a built-in learning run and an audit's shadow run too, which the Agent Factory's active scope shows
@@ -2024,6 +2057,8 @@ export interface ComputerIntervals {
   booked(provider: string, providerId: string, ms: number): Promise<void>;
   /** The run's computers, by when each was made. */
   forRun(runId: string): Promise<ComputerIntervalRow[]>;
+  /** The same for each of the runs, in one read; a run with none is not in the map. */
+  forRuns(runIds: readonly string[]): Promise<Map<string, ComputerIntervalRow[]>>;
   /** A claim held the computer from `from` to `to` (ms, the runner's clock, as its ledger steps named the stretch), its
    *  resources priced as `priced`, and its run's ledger refused to book it: kept owed (once per stretch) for the run's next
    *  claim, while the run has not ended. False, with nothing written, where it is not kept: the run has ended (no claim

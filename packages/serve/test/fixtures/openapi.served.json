@@ -3837,6 +3837,19 @@
               ]
             },
             "x-agentrun-serve": "runslight/1"
+          },
+          {
+            "name": "spend",
+            "in": "query",
+            "required": false,
+            "description": "`true`, with `view=light` only: each entry of `working` also carries `spend`, what the run has booked so far on paid tools and computer time, under `tools` and `time` as `GET /runs/{run_id}/usage` names them. Browser time and model tokens are not in it. A server of an earlier build refuses the request (400).",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true"
+              ]
+            },
+            "x-agentrun-serve": "runslight/2"
           }
         ],
         "responses": {
@@ -72863,6 +72876,124 @@
                 "held": {
                   "type": "boolean",
                   "description": "A runner holds the run now. False between runners, and for a run no runner is left to take."
+                },
+                "spend": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "turn",
+                    "tools",
+                    "time"
+                  ],
+                  "description": "Present only with `spend=true`. Decimal figures are strings.",
+                  "properties": {
+                    "turn": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "The turn the run is on."
+                    },
+                    "tools": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "lines",
+                        "incomplete"
+                      ],
+                      "description": "Paid tool calls booked so far, by turn and who charged them. A call still out is not booked yet, and, as in `GET /runs/{run_id}/usage`, the calls of the end-of-run learning turn are not in it. A run with workflow decisions is `incomplete`: their spend is not read here.",
+                      "properties": {
+                        "lines": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "turn",
+                              "charged_by",
+                              "usd"
+                            ],
+                            "properties": {
+                              "turn": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "charged_by": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "usd": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "incomplete": {
+                          "type": "boolean",
+                          "description": "Something the run has booked is left out of `lines` (they are what is known), so its total is not all known."
+                        }
+                      }
+                    },
+                    "time": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "lines",
+                        "incomplete"
+                      ],
+                      "description": "Computer time up to now, by turn, provider and resource. `quantity` is all of it. `unheld_quantity` is the part not (or not yet) booked against the run, so `quantity` less `unheld_quantity` is what the run is held to. While a computer works, its time is booked in stretches of up to 300 seconds, so the held figure lags by that much (longer while the run's start is still being prepared). Summed over all turns it is never over what it ends at. One turn's figure can be over or under: time not booked yet is spread over all the turns by their length. Computer time of the end-of-run learning turn is included, as in `GET /runs/{run_id}/usage`.",
+                      "properties": {
+                        "lines": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "turn",
+                              "provider",
+                              "resource",
+                              "gpu_type",
+                              "unit",
+                              "quantity",
+                              "unheld_quantity"
+                            ],
+                            "properties": {
+                              "turn": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "provider": {
+                                "type": "string"
+                              },
+                              "resource": {
+                                "type": "string"
+                              },
+                              "gpu_type": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "unit": {
+                                "type": "string"
+                              },
+                              "quantity": {
+                                "type": "string"
+                              },
+                              "unheld_quantity": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "incomplete": {
+                          "type": "boolean",
+                          "description": "Something the run has booked is left out of `lines` (they are what is known), so its total is not all known."
+                        }
+                      }
+                    }
+                  },
+                  "x-agentrun-serve": "runslight/2"
                 }
               }
             },
