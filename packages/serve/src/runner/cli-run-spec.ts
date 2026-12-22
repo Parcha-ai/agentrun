@@ -76,7 +76,7 @@ import { type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig 
 import { adapterRunGate, type AdapterSpecDeps, answersCut, BROWSER_TOOL, browserHostTools, browserListed, browserSkillLaid, buildToolHost, capModelOf as capModelOfRoute, claimLiveAt, graderRouteOf, heldModelOf, hostToolCtxOf, type LearnedTier, learnedTierRoutes, learnedTiers, learnedWorkflowHostTool, learnsWorkflows, mcpReachOf, modelAskOf, PI_WIRES, seedEvalFiles, webHostTools } from "./adapter-run-spec.js";
 import { childLearningOf } from "./child-learning.js";
 import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
-import { withRunToken } from "../onepassword/run-token.js";
+import { withRunToken, withRunTokenNote } from "../onepassword/run-token.js";
 import { openTierProxies, type TierProxies } from "./adapters/pi.js";
 import type { ModelRoute } from "./model-route.js";
 import { signInReads } from "../sign-ins-store.js";
@@ -1325,7 +1325,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // The web tools and the learned workflow's call nodes run on the claim's keys: their answers pass the runner's one
   // redactor, as pi's do. Listed in the order the agent grants them, as main lists a CLI run's tools.
   const sessionTools = inGrantOrder([...tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() }),...[...webTools, ...browserTools, ...(askTool ? [askTool] : []), ...(learnedTool ? [learnedTool] : [])].map((tool) => answersCut(tool, held))], granted);
-  const instructions = withFalVoice(baseInstructions, written, sessionTools, keyed && gate.permissions.policy("fal") !== "deny");
+  // A bash policy hands its commands no token (workspace/run-tools.ts), so its agent is told nothing of one.
+  const instructions = withRunTokenNote(withFalVoice(baseInstructions, written, sessionTools, keyed && gate.permissions.policy("fal") !== "deny"), bashPolicy === undefined ? onepassword : undefined);
   // The browser's section, pi's own text, where the session's tools hold the browser's: no CLI harness renders an
   // extension's section, so the system prompt carries it, once.
   const browserSection = browserText(sessionTools.map((tool) => tool.name));

@@ -49,6 +49,16 @@ export function withRunToken(inner: CommandEnv | undefined, token: string | unde
   return async (env) => ({ ...(inner ? await inner(env) : env), [TOKEN_ENV]: token });
 }
 
+/** What a run whose commands get its token is told of it, once, after its instructions. A value the 1Password CLI fetches
+ *  is never the runner's to know, so its redactor cannot cut one a command prints: `op run` hands it to the program. */
+export const RUN_TOKEN_NOTE = "When you use 1Password, prefer `op run` to `op read`, and never print, save or repeat a secret value.";
+
+/** `instructions` with RUN_TOKEN_NOTE after them; as they are for a run whose commands get no `token`. */
+export function withRunTokenNote(instructions: string, token: string | undefined): string {
+  if (token === undefined) return instructions;
+  return instructions ? `${instructions}\n\n${RUN_TOKEN_NOTE}` : RUN_TOKEN_NOTE;
+}
+
 /** What reads a run's launch sealed column. */
 export type RunLaunchReader = { launch(runId: string): Promise<{ readonly sealed: Uint8Array | null }> };
 
