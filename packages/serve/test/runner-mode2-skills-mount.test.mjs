@@ -26,7 +26,7 @@ const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { keptBefore, mayRefuseWrites } = await import("../dist/runner/kept-folder.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { firstToolCall, KEY, mode2Run, putsOf, RUN, SKILL, SKILL_KEY } = await import("./fixtures/mode2-mounted-run.mjs");
-const { keptKeyOf } = await import("../dist/workspace/computer-kept.js");
+const { endKept, keptKeyOf, takeKept } = await import("../dist/workspace/computer-kept.js");
 
 test("a kept computer may refuse the disk's writes unless its row says its folder is bound or synced", async () => {
   assert.deepEqual([undefined, {}, { folder: "archil" }, { folder: "sync" }, { folder: "bind" }].map(mayRefuseWrites), [true, true, true, false, false]);
@@ -42,6 +42,18 @@ test("a kept row is the run's only when it says the run's own start", async () =
   assert.equal(await of({ ...row, started: 4 }, 5), undefined, "an earlier run of the same id");
   assert.equal(await of({ ...row, started: 5 }, undefined), undefined, "a start that cannot be read");
   assert.equal(await of(row, undefined), undefined, "neither says a start");
+});
+
+test("a claim's every mark of a kept row as ending is made under it, the one after a row that changed too", async () => {
+  const row = { provider: "e2b", kind: "sandbox", id: "c1", name: "c1", epoch: 1, until: Date.now() + 60_000, started: 5 };
+  const claim = { runId: "run-1", epoch: 2 };
+  const under = [];
+  const settings = {
+    get: async () => ({ ...row, taking: 1 }),
+    replaceIf: async (_key, _was, _value, given) => (under.push(given), under.length > 1),
+  };
+  await endKept(settings, "run-1", row, async () => {}, claim);
+  assert.deepEqual(under.slice(0, 2), [claim, claim]);
 });
 
 for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch]]) {
@@ -155,6 +167,73 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
       assert.deepEqual(disk.refusedByDelegation, [], "nothing was written under the kept computer's mount");
       assert.equal(run.mounts.length, 1, "the same computer");
       assert.equal(run.mounts[0].releasedAt, undefined, "never ended");
+    });
+  }
+
+  // A claim that must write lets the kept computer go; one the run has moved past deletes nothing.
+  const SEEN = `${KEY}/.agents/skills/cite/SKILL.md`;
+  const keptAndStale = async (t) => {
+    const disk = new FakeArchilDisk();
+    const run = await mode2Run(t, { harness, disk });
+    const first = await run.claimNext(build, { leaseMs: 5_000, run: { incarnation: "inc-a" } });
+    await firstToolCall(first.spec);
+    disk.files.set(SEEN, Buffer.from("Edited by the run.\n"));
+    await first.spec.release({ parked: "shutdown" });
+    run.time.skewMs += 6_000;
+    const { settings, runs } = run.deps.store;
+    const row = () => settings.get(keptKeyOf(RUN));
+    return { disk, run, settings, runs, row };
+  };
+  for (const [what, before, moved] of [
+    ["the next claim marked it taking", undefined, "taking"],
+    ["the next claim has not taken it yet", undefined, undefined],
+    ["it already reads ending", "ending", undefined],
+  ]) {
+    test(`${name} in Mode 2: a claim that lost the run after it read the kept row deletes nothing: ${what}`, async (t) => {
+      const { disk, run, settings, runs, row } = await keptAndStale(t);
+      if (before) await settings.put(keptKeyOf(RUN), { ...(await row()), ending: true });
+      const real = run.deps.computerForClaim;
+      let left;
+      // The run moves on between the claim's read of the row and its first write of it.
+      run.deps.computerForClaim = (launch, store, given) => {
+        if (!given.turnedOff || left) return real(launch, store, given);
+        const get = async (key) => {
+          const read = await store.settings.get(key);
+          if (key === keptKeyOf(RUN) && !left) {
+            left = read;
+            run.time.skewMs += 120_000;
+            const [next] = await runs.claimMany("runner-b", 1, { leaseMs: 5_000 });
+            assert.equal(next.epoch, 3);
+            if (moved) left = await takeKept(settings, RUN, read, next.epoch, next);
+          }
+          return read;
+        };
+        const over = (target, name, value) => new Proxy(target, { get: (of, asked) => (asked === name ? value : Reflect.get(of, asked)) });
+        return real(launch, over(store, "settings", over(store.settings, "get", get)), given);
+      };
+      await assert.rejects(run.claimNext(build, { run: { incarnation: "inc-b" } }), /is no longer the run's/);
+      assert.deepEqual(await row(), left, "the row is as the run's claim left it");
+      assert.equal(run.mounts[0].releasedAt, undefined, "nothing was deleted");
+      if (before || moved) return;
+      run.deps.computerForClaim = real;
+      disk.files.set(SEEN, Buffer.from(SKILL));
+      run.time.skewMs += 6_000;
+      const next = await run.claimNext(build, { run: { incarnation: "inc-c" } });
+      await firstToolCall(next.spec);
+      assert.equal(run.mounts.length, 1, "the next claim takes the computer back");
+      assert.equal(run.mounts[0].releasedAt, undefined);
+    });
+  }
+  for (const state of ["taking", "ending"]) {
+    test(`${name} in Mode 2: the run's own claim still lets go of a computer a crashed claim left ${state}`, async (t) => {
+      const { disk, run, settings, runs, row } = await keptAndStale(t);
+      const [crashed] = await runs.claimMany("runner-a", 1, { leaseMs: 1 });
+      await settings.put(keptKeyOf(RUN), { ...(await row()), ...(state === "taking" ? { taking: crashed.epoch } : { ending: true }) });
+      run.time.skewMs += 6_000;
+      await run.claimNext(build, { run: { incarnation: "inc-c" } });
+      assert.ok(run.mounts[0].releasedAt !== undefined, "the computer was let go");
+      assert.deepEqual(disk.refusedByDelegation, []);
+      assert.equal(Buffer.from(disk.files.get(SEEN)).toString("utf8"), SKILL, "and the skill written");
     });
   }
 

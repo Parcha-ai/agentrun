@@ -2497,7 +2497,7 @@ export async function computerForClaim(
       }
     };
     try {
-      await endKept(settings, launch.runId, record, () => bounded(KEPT_DELETE_MS, remove(), deps.signal), oldRegion === undefined ? undefined : fence);
+      await endKept(settings, launch.runId, record, () => bounded(KEPT_DELETE_MS, remove(), deps.signal), fence, oldRegion !== undefined);
     } catch (error) {
       if (error instanceof Fenced) throw error;
       const why = redactedProviderText(error instanceof Error ? error : String(error), [...secrets]);

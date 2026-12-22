@@ -466,8 +466,8 @@ test("Mode 2, a claim whose desktop is off loses its park's kept desktop to a la
     }
     return replaceIf(key, ...rest);
   };
-  const off = await one.claim(5, { turnedOff: "desktop", hadComputer: async () => true, ...b });
-  assert.deepEqual([off.computer, off.off], [undefined, true]);
+  // Claim 5 lost the run to claim 6: its end of the desktop is refused under its claim.
+  await assert.rejects(one.claim(5, { turnedOff: "desktop", hadComputer: async () => true, ...b }), /is no longer the run's/);
   assert.equal(later?.made, "desktop", "claim 6 took the kept desktop back");
   assert.deepEqual(deletes(one.account), [], "nothing deleted");
   // Claim 5 lost: archil-claim.ts lost() revokes.
@@ -579,6 +579,25 @@ test("reclaim after a stand-alone Archil region change ends the old box there an
   assert.equal(await resumed.park("approval"), true);
   assert.equal((await readKept(one.store.settings, "run-1")).region, "aws-us-west-2");
 });
+
+for (const [state, mark] of [["taking", { taking: 4 }], ["ending", { ending: true }]]) {
+  test(`reclaim after a region change leaves a kept row already ${state} as it is`, async () => {
+    const { archilProviderSettings } = await import("../dist/archil-settings.js");
+    const groups = ["exec", "files", "processes"];
+    const one = await server({ setting: { provider: "archil", kind: "sandbox" }, groups });
+    const east = one.account, west = vendor(scratch(), groups);
+    const providers = { archil: options => (options.region === "aws-us-east-1" ? east.provider : west.provider) };
+    const claim = (epoch, env) => one.claim(epoch, { providers, noFolder: true, startNow: true,
+      keyOf: async name => env[name], archilCleanup: () => ({ env }), settings: archilProviderSettings(undefined, env) });
+    const first = await claim(3, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: EAST_KEY, ARCHIL_API_KEY_AWS_US_WEST_2: WEST_KEY });
+    assert.equal(await first.park("approval"), true);
+    const left = { ...(await readKept(one.store.settings, "run-1")), ...mark };
+    await one.store.settings.put(keptKeyOf("run-1"), left);
+    await claim(5, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2", ARCHIL_API_KEY: WEST_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: EAST_KEY });
+    assert.deepEqual(deletes(east), []);
+    assert.deepEqual(await readKept(one.store.settings, "run-1"), left);
+  });
+}
 
 for (const source of ["stand-alone", "legacy disk", "unchanged"]) {
   test(`run end checks the default Archil account when no disk region was recorded (${source})`, async () => {

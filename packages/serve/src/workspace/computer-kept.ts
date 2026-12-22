@@ -430,17 +430,19 @@ export async function restoreKept(settings: Pick<KeptSettings, "get" | "putIfAbs
  *  it since (the row gone) or a park that wrote another has it. A row already ending (a process that died mid-way, a
  *  delete that failed, a claim that gave it back, a park that kept nothing else or a stop: restoreKept, keepKept,
  *  endingKept) is deleted again. A delete that fails leaves the row ending, for the janitor's next pass, and throws its
- *  words. A reclaim changing regions can retire the box before expiry only under its live claim,
- *  while no other claim is taking or ending it. True when this call ended it. */
-export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, kept: Kept, end: () => Promise<void>, claim?: Claim): Promise<boolean> {
+ *  words. With `claim` (a claim letting the computer go before its time) every mark of the row as ending is made under
+ *  it, so one that lost the run is refused (Fenced, thrown) and deletes nothing. `untouched` (a reclaim changing
+ *  regions): only a row no claim is taking or ending. True when this call ended it. */
+export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, kept: Kept, end: () => Promise<void>, claim?: Claim, untouched = false): Promise<boolean> {
   const key = keptKeyOf(runId);
   const ending = rowOf(kept, "ending");
-  if (claim && (kept.ending || kept.ended || kept.taking !== undefined)) return false;
-  if (!kept.ending && !(await settings.replaceIf(key, rowOf(kept), ending, claim))) {
-    if (claim) return false;
+  if (untouched && (kept.ending || kept.ended || kept.taking !== undefined)) return false;
+  // A row already ending is written over itself by a claim: its fence, before the delete.
+  if ((!kept.ending || claim) && !(await settings.replaceIf(key, rowOf(kept), ending, claim))) {
+    if (untouched) return false;
     const was = await settings.get(key);
     const now = keptOf(was);
-    if (JSON.stringify(was) !== JSON.stringify(ending) && !(now?.taking !== undefined && sameKeep(now, kept) && (await settings.replaceIf(key, was, ending)))) return false;
+    if (JSON.stringify(was) !== JSON.stringify(ending) && !(now?.taking !== undefined && sameKeep(now, kept) && (await settings.replaceIf(key, was, ending, claim)))) return false;
   }
   await end();
   return settings.replaceIf(key, ending, rowOf(kept, "ended"));
