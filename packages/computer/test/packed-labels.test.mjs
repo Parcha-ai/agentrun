@@ -107,14 +107,14 @@ test("hosted labels with random UUID run and agent ids and the default allow lis
 	}
 });
 
-test("a map past its room both ways is still refused in words, naming what it packs into and what the host keeps", () => {
+test("a map past its room every way is still refused in words, naming what it packs into and what the host keeps", () => {
 	// Random bytes don't deflate, with or without a dictionary.
 	const labels = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`note.${i}`, randomBytes(48).toString("base64url")]));
 	const refused = packLabels(labels, "computer-0123456789ab", MODAL);
 	assert.equal(refused.labels, undefined);
 	assert.match(refused.problem, /^its labels pack into \d+ labels of \d+ bytes in all, past the 10 labels and 512 bytes it keeps$/);
-	const counted = packLabels(OLD_FULL, OLD_FULL["agentrun.computer.name"], { count: 6, packed: { valueBytes: 63 } });
-	assert.match(counted.problem, /^its labels pack into 7 labels of \d+ bytes in all, past the 6 labels it keeps$/);
+	const counted = packLabels(OLD_FULL, OLD_FULL["agentrun.computer.name"], { count: 3, packed: { valueBytes: 63 } });
+	assert.match(counted.problem, /^its labels pack into \d labels of \d+ bytes in all, past the 3 labels it keeps$/);
 });
 
 test("a stored map with mixed, unknown or broken wrappers is no packed map (undefined), never a wrong one", () => {
@@ -164,4 +164,35 @@ test("the dictionary a \"d\" map is packed against is frozen: its bytes are the 
 	assert.equal(packed["agentrun-0"][0], "d");
 	const payload = Object.keys(packed).filter((key) => key !== "agentrun").sort((a, b) => Number(a.slice(9)) - Number(b.slice(9))).map((key) => packed[key].slice(1, -1)).join("");
 	assert.deepEqual(JSON.parse(inflateRawSync(Buffer.from(payload, "base64url"), { dictionary }).toString()), labels);
+});
+
+// The default list's own dictionary ("l"), for a map past Modal's room in "d" too: a long image name of the caller's, by
+// digest, beside the default list and an Archil mount, and a volume's hash.
+const OWN_IMAGES = ["123456789012.dkr.ecr.us-east-1.amazonaws.com/platform/agent-sandbox", "us-docker.pkg.dev/acme-prod-418822/ml-images/training-runner"];
+/** A map as this change first stored it in "l". Never regenerate it: it is what a running sandbox holds. */
+const LIST_MAP = {
+	...hostedLabels("90a4f993-94c8-4560-85ae-b1321fd26bf8", "4b341909-fca8-4a97-b5bf-746cbcbf68d3"),
+	"agentrun.computer.image": `${OWN_IMAGES[0]}@sha256:6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d`,
+	"agentrun.computer.volumes": "0f1e2d3c4b5a6978",
+};
+const LIST_MAP_STORED = {"agentrun":"computer-ca60bef5b787","agentrun-0":"l1dRNToNBCIDhE80nMMAMXXkIV-5gfmKi_Ulbo_H0JnVhotYaXckB2PC8fDJj4DzNcjJuNbEopCo-UmAmnJ00Zv3KFZ6FxVpUuaP3Ns4hw2JFhOA0f6LQXCHGlCi1XGZBmpASwQ3IKtOKbalEt99iQcosWqoB0tLv98to--XxkIYfjgkXX_vLduNPp36vdg9-nNv9-uq0Lx1802P7fH24cxJdKYJ0ba2oTwbIJMO4S61tCGIMidkjSg7OpTfB0ZyzYenFOY_cf-R29z-f2YWmYOKgnhuHuFqpv20M3mc6DzjT3NtxP5THkRkNLM3mNbFbSSExU2Ft0WJq7TlFNlAik-KzxZBTda8l"};
+
+test("hosted labels with a long image name of the caller's own, by digest, fit Modal's room beside the default list, with and without a volume, and read back exactly", () => {
+	const seen = new Set();
+	for (const image of OWN_IMAGES)
+		for (const volume of [false, true])
+			for (let i = 0; i < 200; i++) {
+				const labels = { ...hostedLabels(randomUUID(), randomUUID()), "agentrun.computer.image": `${image}@sha256:${randomBytes(32).toString("hex")}`, ...(volume ? { "agentrun.computer.volumes": randomBytes(8).toString("hex") } : {}) };
+				const packed = packLabels(labels, labels["agentrun.computer.name"], MODAL);
+				assert.equal(packed.problem, undefined, JSON.stringify(labels));
+				assert.ok(bytesOf(packed.labels) <= 512, `${bytesOf(packed.labels)} bytes`);
+				assert.deepEqual(unpackLabels(packed.labels), labels);
+				for (const wrap of wrapsOf(packed.labels)) seen.add(wrap);
+			}
+	assert.ok(seen.has("l"), "some of them need the list's dictionary");
+});
+
+test("a map stored in \"l\" reads back on every later version: the list's dictionary is frozen", () => {
+	assert.deepEqual(unpackLabels(LIST_MAP_STORED), LIST_MAP);
+	assert.deepEqual(unpackLabels(packLabels(LIST_MAP, LIST_MAP["agentrun.computer.name"], MODAL).labels), LIST_MAP);
 });
