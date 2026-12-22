@@ -79,6 +79,8 @@ test('each message the CLI emits goes to every client; no stream event, no syste
     const result = live.at(-1);
     assert.equal(result.total_cost_usd, 0);
     assert.equal(result.modelUsage, undefined);
+    // The CLI's estimate under any other name (2.1.355 repeats it by model in model_usage_since_last_result).
+    assert.doesNotMatch(JSON.stringify({ ...result, total_cost_usd: undefined }), /"[^"]*cost[^"]*":/i);
     assert.equal(result.subtype, 'success');
   }
   assert.ok(SDK.some((m) => m.type === 'stream_event') && SDK.some((m) => m.type === 'system'), 'the fixture has both');
