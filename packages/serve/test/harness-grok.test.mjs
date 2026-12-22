@@ -59,6 +59,10 @@ test("its model: grok-4.7 when the agent names none, any other the gateway lists
   assert.equal(unlisted.needs, "model");
   assert.match(unlisted.why, /agent-model\/grok-9 is not one: the gateway does not list grok-9/);
   assert.match((await grokModel(env, "anthropic/claude-sonnet-5-5")).why, /anthropic\/claude-sonnet-5-5 is not one\.$/);
+  // Nothing answers there: a list that can't be read refuses no model of the gateway's, and still none of another provider's.
+  const unread = { ...env, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9" };
+  assert.deepEqual(await grokModel(unread, undefined), { model: { provider: "agent-model", modelId: "grok-4.7" } });
+  assert.equal("model" in (await grokModel(unread, "anthropic/claude-sonnet-5-5")), false);
   assert.deepEqual(await grokModel({}, undefined), { why: GROK_NO_GATEWAY, host: true });
   const entry = harnessOf(env, "grok");
   assert.equal(entry.runs(env, "agent-model/anything-it-may-list"), true);

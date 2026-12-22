@@ -56,7 +56,8 @@ export function grokGatewayId(ref: string): string | undefined {
 }
 
 /** Grok's model for `ref` (none: grokDefault), or why there is none: a model of serve's gateway, one it lists at GET
- *  <base>/v1/models (model-gateway.ts gatewayLists, read once and kept, read again on a miss). */
+ *  <base>/v1/models (model-gateway.ts gatewayLists, read once and kept, read again on a miss). A list that can't be read
+ *  now refuses none, as Muse's (harness-muse.ts museServed). */
 export async function grokModel(env: NodeJS.ProcessEnv, ref: string | undefined): Promise<ModelChoice> {
   if (!env.AGENT_MODEL_BASE_URL) return { why: GROK_NO_GATEWAY, host: true };
   const named = ref ?? `${MODEL_PROVIDER}/${grokDefault()}`;
@@ -64,7 +65,7 @@ export async function grokModel(env: NodeJS.ProcessEnv, ref: string | undefined)
   if (!id) return { why: `Grok Build runs a model of AgentRun's model gateway (${MODEL_PROVIDER}/<id>); ${named} is not one.`, host: false, needs: "model" };
   // Read when called: model-gateway's imports reach the harness table, which imports this module.
   const listed = await (await import("./model-gateway.js")).gatewayLists(env, id);
-  if (!listed.listed) return { why: `Grok Build runs the models AgentRun's model gateway lists, and ${MODEL_PROVIDER}/${id} is not one: ${listed.why}.`, host: false, needs: "model" };
+  if (!listed.listed && !listed.unread) return { why: `Grok Build runs the models AgentRun's model gateway lists, and ${MODEL_PROVIDER}/${id} is not one: ${listed.why}.`, host: false, needs: "model" };
   return { model: { provider: MODEL_PROVIDER, modelId: id } };
 }
 
