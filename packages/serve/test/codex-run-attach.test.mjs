@@ -1107,6 +1107,17 @@ test("a client's stop-like frames, and a turn whose answer says the run was stop
   assert.deepEqual([code, String(reason)], [1000, "the run ended"]);
 });
 
+test("a message sent while a run with no input still starts is its first turn, once, in the same claim", { timeout: 180_000 }, async (t) => {
+  const { api, gw, store } = await codexServe(t, {}, { attachFirstMs: 8_000 });
+  const id = (await api("POST", "/agents/coder/runs", { input: { content: "" } })).body.run_id;
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "very first" })).status, 202);
+  const { rows } = await follow(api, id, ["completed"], { deadlineMs: 90_000 });
+  assert.equal(gw.seen.length, 1);
+  assert.match(JSON.stringify(gw.seen[0].body.input), /very first/);
+  assert.doesNotMatch(JSON.stringify(rows), /No message came while the run waited/, "the hold for a first client saw it");
+  assert.equal((await store.runs.get(id)).epoch, 2, "one claim, given back once");
+});
+
 test("a run started with no input whose TUI never comes stops once its first wait lapses (idle, waiting on a message), with no turn; a message starts it then", { timeout: 180_000 }, async (t) => {
   const { api, gw } = await codexServe(t, {}, { attachFirstMs: 1_500 });
   const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
