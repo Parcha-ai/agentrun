@@ -26,10 +26,13 @@ const quiet = { stderr: { write: () => true } };
 /** A claude that says its version (2.1.286, or what a `<itself>.version` file says) and writes, beside itself, the names
  *  of the env it was given for that (`<itself>.ran`); or writes what
  *  it was launched with (SAW, once its signal handlers are in place), writes in its temp folder as the TUI does
- *  ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS, and on SIGTERM or SIGHUP writes there again a moment before it exits. */
+ *  ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS (FAKE_LEAVES: having left its session at once), and on SIGTERM or SIGHUP
+ *  writes there again a moment before it exits. */
 const FAKE_CLAUDE = `#!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
+import { connect as connectTls } from "node:tls";
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
   writeFileSync(process.argv[1] + ".ran", JSON.stringify(Object.keys(process.env)));
@@ -44,6 +47,15 @@ mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true });
 writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/telemetry", "x");
 writeFileSync(process.env.SAW, JSON.stringify({ args, self: process.argv[1], cwd: process.cwd(), env: process.env, pid: process.pid }));
 setTimeout(() => process.exit(0), Number(process.env.FAKE_STAY_MS || 0));
+// Left as the TUI leaves a session: said to the shim through the proxy, and the program goes on (to its agents screen).
+if (process.env.FAKE_LEAVES) {
+  const proxy = new URL(process.env.HTTPS_PROXY);
+  const body = '{"client_id":"c","clear":true}';
+  const socket = connect(Number(proxy.port), "127.0.0.1", () => socket.write("CONNECT api.anthropic.com:443 HTTP/1.1\\r\\nProxy-Authorization: Basic " + Buffer.from(proxy.username + ":" + proxy.password).toString("base64") + "\\r\\n\\r\\n"));
+  socket.once("data", () => {
+    const tls = connectTls({ socket, servername: "api.anthropic.com", ca: readFileSync(process.env.NODE_EXTRA_CA_CERTS) }, () => tls.write("POST /v1/code/sessions/" + args[1] + "/client/presence HTTP/1.1\\r\\nHost: api.anthropic.com\\r\\nContent-Length: " + body.length + "\\r\\n\\r\\n" + body));
+  });
+}
 `;
 
 const fakeClaude = (dir, name = "claude") => {
@@ -60,14 +72,14 @@ const frame = (op, payload) => {
 };
 const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user", content: "hello" } }], open: false };
 
-/** The server. Agents by id (`agents`, each a definition); the run run-7, `status`, its reads answered `runAnswers` in
+/** The server. Agents by id (`agents`, each a definition); the run run-7, `first` its status (or read), its reads answered `runAnswers` in
  *  turn first (a status each) or, with `stall`, never; the attach route answers 101 and the history, or `refused`
  *  ({ status, body }), or `answers` in turn (a status each, then 101); `historyWith101`: the 101 and the history in one
  *  write; `closeWith` ({ code, reason, afterMs, once }) closes each socket, once the file `once` names exists when it
- *  names one, `endsWith` the status the run reads once it did. */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, cloud } = {}) {
+ *  names one, `endsWith` the status the run reads once it did, or its read, whose attach route then answers 404. */
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, cloud } = {}) {
   const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [] };
-  let status = "queued";
+  let status = first;
   const sockets = new Set();
   const server = createServer(async (req, res) => {
     let body = "";
@@ -80,13 +92,19 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
     if (cloud && req.method === "GET" && req.url === "/v2/caller") return json(200, { workspace: { id: "team-1" } });
     if (cloud && req.method === "GET" && req.url.startsWith("/v2/agents?")) return json(200, { agents: req.url.includes("archived") ? [] : [{ agent_id: cloud.own, definition: agents[cloud.own] }], next_cursor: null });
     if (cloud && req.method === "PUT") return (agents[cloud.own] = JSON.parse(body).definition), seen.puts.push(agents[cloud.own].model), json(200, { agent_id: cloud.own, definition: agents[cloud.own] });
+    if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return json(200, { agents: Object.entries(agents).map(([id, definition]) => ({ agent_id: id, definition })), next_cursor: null });
+    if (req.method === "POST" && req.url === "/v2/agents") {
+      const { definition } = JSON.parse(body);
+      agents[definition.id] = definition;
+      return json(201, { agent_id: definition.id, definition });
+    }
     const agent = /^\/v2\/agents\/([^/]+)(\/runs)?$/.exec(req.url);
     if (agent && !Object.hasOwn(agents, agent[1])) return json(404, { error: { code: "not_found", message: `no agent ${agent[1]}` } });
     if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]], home_etag: '"rev-1"' });
     if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && stall) return seen.stalled.push(res);
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && runAnswers.length) return json(runAnswers.shift(), { error: { code: "internal", message: "stand-in" } });
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, { run_id: "run-7", status });
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, { run_id: "run-7", ...(typeof status === "string" ? { status } : status) });
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
     // `cancelAfterMs`: a cancel answered that late (seen.cancelAnswered, when).
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), void setTimeout(() => ((seen.cancelAnswered = Date.now()), json(202, { already_terminal: false })), cancelAfterMs);
@@ -109,6 +127,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
     if (closeWith) setTimeout(async () => {
       while (closeWith.once !== undefined && !existsSync(closeWith.once) && socket.writable) await sleep(20);
       if (endsWith) status = endsWith;
+      if (typeof endsWith === "object") refused = { status: 404 };
       if (socket.writable) socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)])));
     }, closeWith.afterMs);
   });
@@ -158,22 +177,55 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
 test("a plain start on AgentRun cloud is on the model a plain claude would start on: ANTHROPIC_MODEL, else the user settings' model, its [1m] mark off", { timeout: 60_000 }, async (t) => {
   const { ownModel } = await import("../lib/claude.mjs");
   const { ownAgentId, ownInstructions } = await import("../lib/pane.mjs");
-  const { dir, claude, env } = setUp("claude-model");
+  const { dir, claude, env, saw } = setUp("claude-model");
   const own = ownAgentId("claude", "team-1", TOKEN);
-  const { seen, base } = await standIn(t, { cloud: { own }, agents: { [own]: { name: "claude", harness: "claude-agent", instructions: ownInstructions("claude", "Claude Code") } } });
+  const { seen, base } = await standIn(t, { cloud: { own }, agents: { [own]: { name: "claude", harness: "claude-agent", instructions: ownInstructions("claude", "Claude Code") }, coder: { harness: "claude-agent", model: "gateway/claude-y-1" }, plain: { harness: "claude-agent" } } });
   mkdirSync(join(dir, ".claude"));
   writeFileSync(join(dir, ".claude", "settings.json"), JSON.stringify({ model: "claude-x-1[1m]" }));
-  for (const more of [{}, {}, { ANTHROPIC_MODEL: "claude-x-2" }]) {
-    const out = await cli({ ...env, ...more }, ["claude", "--base-url", base, "--claude", claude], { cwd: dir });
+  // Each with the model the TUI is launched on: the run's, so its header names it before any reply.
+  const start = async (more, ...flags) => {
+    const out = await cli({ ...env, ...more }, ["claude", ...flags, "--base-url", base, "--claude", claude], { cwd: dir });
     assert.equal(out.code, 0, out.err);
-  }
+    return saw().env.ANTHROPIC_MODEL;
+  };
+  assert.deepEqual([await start({}), await start({}), await start({ ANTHROPIC_MODEL: "claude-x-2" })], ["claude-x-1[1m]", "claude-x-1[1m]", "claude-x-2[1m]"]);
   assert.deepEqual(seen.puts, ["gateway/claude-x-1", "gateway/claude-x-2"], "the second start had nothing to save");
   assert.equal(seen.creates.length, 3);
+  assert.deepEqual([await start({}, "--agent", "coder"), await start({}, "--agent", "plain"), await start({}, "--run", "run-7")], ["claude-y-1[1m]", undefined, undefined], "an agent the person names: its own model, and none said where none is known");
   const at = (settings) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir }));
   assert.deepEqual([at('{"model":"opus[1m]"}'), at('{"model":"default"}'), at('{"model":7}'), at("{}"), at("null"), at("not json"), ownModel({ CLAUDE_CONFIG_DIR: join(dir, "none") })], ["opus", undefined, undefined, undefined, undefined, undefined, undefined]);
   const byDefault = (settings, more) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir, ANTHROPIC_DEFAULT_MODEL: "claude-x-3[1m]", ...more }));
   assert.deepEqual([byDefault("{}"), byDefault('{"model":"default"}'), byDefault("not json"), byDefault('{"model":"opus"}'), byDefault("{}", { ANTHROPIC_MODEL: "claude-x-2" })], ["claude-x-3", "claude-x-3", "claude-x-3", "opus", "claude-x-2"], "ANTHROPIC_DEFAULT_MODEL names what no setting, or default, means");
   assert.deepEqual([byDefault('{"model":"opus","env":{"ANTHROPIC_MODEL":"claude-x-4"}}', { ANTHROPIC_MODEL: "claude-x-2" }), byDefault('{"env":{"ANTHROPIC_DEFAULT_MODEL":"claude-x-5"}}'), byDefault('{"model":"opus","env":7}')], ["claude-x-4", "claude-x-5", "opus"], "the settings' env goes over the shell's");
+});
+
+test("left while its program goes on (Claude Code's own agents screen, whose sessions no run has): the TUI is ended, and the CLI says how to come back", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env, saw } = setUp("claude-left");
+  const { base } = await standIn(t);
+  const at = Date.now();
+  const out = await cli({ ...env, FAKE_LEAVES: "1", FAKE_STAY_MS: "50000" }, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  assert.ok(Date.now() - at < 30_000, "not waited out");
+  assert.throws(() => process.kill(saw().pid, 0), "the program is gone");
+  assert.match(out.err, /holds a short while for a client, then ends; its conversation is kept\. To attach again meanwhile: agentrun claude --run run-7/);
+});
+
+test("in a GitHub checkout on a server of one's own, the TUI is launched on the model of the repo's agent, one bound to it or one made now, with no read of the agent for it", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env, saw } = setUp("claude-repo-model");
+  execFileSync("git", ["init", "-q", dir], { env, stdio: "ignore" });
+  execFileSync("git", ["-C", dir, "remote", "add", "origin", "https://github.com/acme/widget.git"], { env, stdio: "ignore" });
+  const start = async (agents) => {
+    const { seen, base } = await standIn(t, { agents });
+    const out = await cli(env, ["claude", "--base-url", base, "--claude", claude], { cwd: dir });
+    assert.equal(out.code, 0, out.err);
+    assert.deepEqual(seen.creates.map((create) => [create.agent, create.body.repo]), [["widget", "acme/widget"]]);
+    assert.ok(!seen.requests.includes("GET /v2/agents/widget"), "its model comes from the list or from its making");
+    return saw().env.ANTHROPIC_MODEL;
+  };
+  const bound = { harness: "claude-agent", repo: "acme/widget", checkout: "repository" };
+  assert.deepEqual([await start({ widget: { ...bound, model: "gateway/claude-y-2" } }), await start({ widget: bound })], ["claude-y-2[1m]", undefined], "bound");
+  assert.equal(await start({ widget: { ...bound, model: "anthropic/claude-opus-5.5" } }), "claude-opus-5-5[1m]", "by Claude Code's own id: a dotted one it reads as Opus 5");
+  assert.deepEqual([await start({ claude: { harness: "claude-agent", model: "gateway/claude-y-3" } }), await start({})], ["claude-y-3[1m]", undefined], "made now, on the default agent's model");
 });
 
 test("agentrun claude refuses flags before any request, and an agent on another harness before any run; one on claude-agent needs no sandbox", { timeout: 60_000 }, async (t) => {
@@ -243,6 +295,11 @@ test("a run this command started whose TUI never comes to it is cancelled, once,
   assert.match(out.err, /run run-7: cancellation requested, as its terminal never attached, so nothing more runs or bills\./);
   assert.equal(seen.cancels, 1);
   assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
+  // One that waits at its cap before its session is up is left as it is: a raise goes on with it.
+  const capped = await standIn(t, { answers: [404], first: { status: "input_required", pending: { kind: "budget", cap_usd: 1.06, suggested_cap_usd: 5 } } });
+  const told = await cli(env, ["claude", "--agent", "coder", "--base-url", capped.base, "--claude", claude], { cwd: dir });
+  assert.match(told.err, /Run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5/);
+  assert.deepEqual([told.code, capped.seen.cancels], [1, 0], told.err);
 });
 
 test("a server gone quiet never holds the shell once the TUI is gone: not a watching read, nor the wait's own closed socket", { timeout: 60_000 }, async (t) => {
@@ -273,6 +330,15 @@ test("the shim's attach: passing failures (a 5xx, no server) are tried again wit
   await assert.rejects(attachOf(target(`http://127.0.0.1:${port}/v2`), "/v2/runs/run-7/attach/claude", { tries: 3, backoffMs: 100 })(), /did not take the run's connection after 3 tries/);
   assert.ok(Date.now() - started >= 300, "waited 100 ms, then 200 ms");
 
+  // Once attached, a network gone for longer than those tries is waited out: the TUI stays, and the run's work with it.
+  const answers = [];
+  const cut = await standIn(t, { answers });
+  const attach = attachOf(target(cut.base), "/v2/runs/run-7/attach/claude", { tries: 2, backoffMs: 20 });
+  (await attach()).close();
+  answers.push(503, 502, 503, 504, 503);
+  (await attach()).close();
+  assert.equal(cut.seen.upgrades.length, 7, "one socket, five passing failures, then the socket again");
+
   // Its signal (the TUI exited) ends a try still out, and a wait between tries, at once.
   const silent = createServer();
   silent.on("upgrade", () => {});
@@ -302,6 +368,19 @@ test("the run's end closes the TUI and says so; a message too large for the run'
   const tooBig = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--run", "run-7", "--base-url", big.base, "--claude", claude], { cwd: dir });
   assert.equal(tooBig.code, 1, tooBig.err);
   assert.ok(tooBig.err.includes(`agentrun claude: a message was too large for the run's connection, so the server closed it. The run goes on.\n  To attach again: agentrun claude --run run-7 --base-url ${big.base}\n`), tooBig.err);
+
+  // A session that went and is refused since: a run that waits at its cap is said to, with the raise its server suggests;
+  // one that ended meanwhile is said to have. Neither gets the refusal's bare 404.
+  const waiting = { status: "input_required", pending: { kind: "budget", cap_usd: 1.06, suggested_cap_usd: 5 } };
+  for (const [endsWith, words, code] of [[waiting, /run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5 --base-url \S+, then attach again\n {2}To attach again: agentrun claude --run run-7/, 1], [{ status: "cancelled" }, /run run-7 ended \(cancelled\): its Claude Code session with it\n$/, 0]]) {
+    const gone = await standIn(t, { closeWith: { code: 1001, reason: "", afterMs: 300 }, endsWith });
+    const said = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--run", "run-7", "--base-url", gone.base, "--claude", claude], { cwd: dir });
+    assert.match(said.err, words);
+    assert.doesNotMatch(said.err, /refused/);
+    assert.equal(said.code, code, said.err);
+    // Named with --run then, it says the same at once, and is not waited for.
+    if (code) assert.match((await cli(env, ["claude", "--run", "run-7", "--base-url", gone.base, "--claude", claude], { cwd: dir })).err, /Run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5/);
+  }
 
   // A TUI that takes no SIGTERM is made to end (a SIGKILL after 5 s): the run's end never leaves the command waiting. The
   // run ends only once the TUI's handler that ignores SIGTERM is in place (it wrote its own SAW), so the SIGTERM alone

@@ -2905,7 +2905,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** How many entries the file held that the start did not keep (expired, or never answered): the file is written again
    *  without them at the start, so no body an older server kept stays on disk past it. */
   const keptDropped = (kept?.entries?.length ?? 0) - idempotency.size;
-  const { keep, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked, cachedMaskedGone, storedTriggers, importKept } = createIdempotency({
+  const { keep, keepSettled, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked, cachedMaskedGone, storedTriggers, importKept } = createIdempotency({
     idempotency, keptFile, fingerprintOf, settings: store.settings,
     // On Postgres the store keeps every server's answers (store/replay-records.ts); the file is still written, for a
     // rollback to a build that reads only the file. SQLite keeps the file alone.
@@ -5541,6 +5541,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await new Promise((done) => (server.close(done), server.closeAllConnections()));
     // No request is left to use a key: its last-use writes end before the store they write to closes.
     await apiKeys.close();
+    // The kept answers' file, which a request on Postgres does not wait for: a write queued by then lands before the stop
+    // ends. A handler still awaiting the store past this point can queue one more, which a clean stop may not wait for.
+    await keepSettled();
     await mcpStopped;
     await githubStopped;
     // --faux-github's fake GitHub API, once nothing asks it anything.
