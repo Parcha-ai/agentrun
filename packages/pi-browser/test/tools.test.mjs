@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import vm from "node:vm";
-import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT as ctx, withAbortSignal } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
@@ -23,7 +24,7 @@ const START = "https://example.test/start";
 const ARTICLE = { url: START, title: "Filing", text: "Menu Home Acme Corp file number 7741234 Footer", html: "<html><body><nav>Menu Home</nav><article><h1>Acme Corp</h1><p>File number <b>7741234</b></p></article><footer>Footer</footer></body></html>" };
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff, sends, openSendWatch } = {}) {
+async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff, sends, openSendWatch, onObserver, snapshotSignal } = {}) {
   const filed = [];
   const browser = createBrowserExtension({
     provider: () => (typeof provider === "function" ? provider() : provider ?? backend.provider), driver: driver ?? fakeDriver(backend),
@@ -39,6 +40,7 @@ async function session(t, calls, { backend = new FakeBackend({ start: START, pag
     ...(handoff ? { handoff } : {}),
     ...(sends ? { sends } : {}),
     ...(openSendWatch ? { openSendWatch } : {}),
+    ...(onObserver ? { onObserver } : {}),
   });
   const model = fauxProvider({ models: [{ id: "faux-1" }] });
   model.setResponses(Array.from({ length: calls.length + 1 }, (_, turn) => async () => {
@@ -48,7 +50,12 @@ async function session(t, calls, { backend = new FakeBackend({ start: START, pag
   const models = createModels();
   models.setProvider(model.provider);
   const registry = createRegistry();
-  registry.install(browser.extension);
+  registry.install(!snapshotSignal ? browser.extension : {
+    ...browser.extension,
+    tools: browser.extension.tools.map(tool => tool.name !== "snapshot" ? tool : {
+      ...tool, execute: (args, api, context) => tool.execute(args, api, withAbortSignal(snapshotSignal, context)),
+    }),
+  });
   const harness = await Harness.open(new MemoryStorage(), { models, registry }, ctx);
   t.after(() => harness.close(ctx));
   const config = { label: "node-a", run: "run-tools", policy: { proxies: false, verified: false, captcha: false, geolocation: null, region: null, contextId: null, sessionTimeoutS: 1800, idleReleaseS: 0, batchTimeoutMs: 60_000, ...policy } };
@@ -639,6 +646,79 @@ async function interceptedBrowser(t, answer) {
   } };
   return { wire, backend, provider };
 }
+
+/** Accept the connection but leave its WebSocket upgrade pending until the client cancels. */
+async function pendingUpgrade(t, onUpgrade) {
+  const server = http.createServer();
+  const closed = Promise.withResolvers();
+  let connection;
+  server.once("upgrade", (_request, socket) => {
+    connection = socket;
+    socket.once("end", () => socket.end());
+    socket.once("close", closed.resolve);
+    onUpgrade?.();
+  });
+  t.after(() => { connection?.destroy(); server.close(); });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  return { url: `ws://127.0.0.1:${server.address().port}/`, closed: closed.promise };
+}
+
+test("allow cancels a snapshot during the observer handshake and the next read attaches cleanly", { timeout: 5000 }, async (t) => {
+  const controller = new AbortController();
+  const pending = await pendingUpgrade(t, () => controller.abort());
+  const { backend, provider } = await interceptedBrowser(t);
+  const watches = [], notices = [];
+  const openSendWatch = async () => {
+    const watch = { closed: false, told: () => [], close() { this.closed = true; } };
+    watches.push(watch);
+    return watch;
+  };
+  let afterAbort;
+  const { texts, browser } = await session(t, [["snapshot"], ["browser_read"]], {
+    backend, policy: { actions: "allow" }, snapshotSignal: controller.signal,
+    sends: { holds: true }, openSendWatch, onObserver: row => notices.push(row.code),
+    provider: { ...provider, attach: async (ref, signal) => {
+      const target = await provider.attach(ref, signal);
+      return controller.signal.aborted ? target : { sdkCdpUrl: `${pending.url}?sessionId=${ref.id}` };
+    } },
+    between: { 1: () => { afterAbort = { calls: backend.dispatched.map(row => row.op), closed: watches[0].closed }; } },
+  });
+  t.after(() => browser.close());
+  await pending.closed;
+  assert.deepEqual(afterAbort, { calls: ["close"], closed: true });
+  assert.equal(failure(texts[0]).code, "aborted");
+  assert.deepEqual(notices, [], "cancellation is not an observer outage");
+  assert.match(texts[1], /Acme Corp/);
+  assert.deepEqual(watches.map(w => w.closed), [true, false]);
+  assert.equal(backend.tally().creates, 1);
+  assert.equal(backend.tally().attaches, 2);
+});
+
+test("allow tolerates an observer refusal but never dispatches a read after the reconnect budget expires", { timeout: 5000 }, async (t) => {
+  const pending = await pendingUpgrade(t);
+  const { backend, provider } = await interceptedBrowser(t, (m, { send }) => {
+    if (m.method !== "Target.setAutoAttach") return false;
+    send({ id: m.id, error: { message: "observer unavailable" } });
+    return true;
+  });
+  const net = droppingOnce(backend);
+  const notices = [];
+  const snapshot = pageTools({ reconnect: { budgetMs: 400, tryMs: 50, backoffMs: [] } }).snapshot;
+  const { texts, sessions } = await session(t, [["browser_read"], ["snapshot"]], {
+    backend, policy: { actions: "allow" }, tools: { snapshot }, settle: true,
+    onObserver: row => notices.push(row.code), between: { 1: () => net.drop() },
+    provider: { ...provider, attach: async (ref, signal) => {
+      const target = await provider.attach(ref, signal);
+      return backend.tally().attaches === 1 ? target : { sdkCdpUrl: `${pending.url}?sessionId=${ref.id}` };
+    } },
+  });
+  await pending.closed;
+  assert.match(texts[0], /Acme Corp/);
+  assert.deepEqual(backend.dispatched.map(row => row.op), ["read", "close", "close"]);
+  assert.deepEqual(notices, ["cdp_error"]);
+  assert.equal(failure(texts[1]).code, "browser_unavailable");
+  assert.equal(sessions.sessions[0].releaseReason, "lost");
+});
 
 for (const actions of ["ask", "deny"]) {
   test(`durable ${actions} refuses dispatch when the browser declines interception`, { timeout: 10000 }, async (t) => {

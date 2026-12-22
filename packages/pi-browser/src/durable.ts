@@ -405,9 +405,9 @@ async function connect<D extends PageDriver>(c: Custody<D>, scope: Scope, provid
     try { await observer.waitForInterception(signal); }
     catch (error) { dropWatch(); await closeDriver(driver); throw error; }
   }
-  // A policy that holds requests never degrades to browsing without the hold.
-  if (scope.released?.aborted || (needsHold(policy) && (!observer?.holding || observer.closed))) {
-    if (observer !== kept || !observer?.inUse) observer?.close();
+  // Allow can tolerate an observer outage. Cancellation or an expired reconnect budget ends the whole attach.
+  if (signal.aborted || (needsHold(policy) && (!observer?.holding || observer.closed))) {
+    if (observer !== kept || (!signal.aborted && !observer?.inUse)) observer?.close();
     dropWatch();
     await closeDriver(driver);
     signal.throwIfAborted();
