@@ -69,12 +69,12 @@ function heldTurns({ clients = false } = {}) {
 }
 
 /** A runner over its own store with run-1 queued and claimed, its loop's turn in flight. */
-async function holding(t, drainMs, { clients, wrap = (createLoop) => createLoop, liveView = false, timing = {} } = {}) {
+async function holding(t, drainMs, { clients, wrap = (createLoop) => createLoop, liveView = false, timing = {}, watched = true } = {}) {
   const { server, runners: [store] } = await stores();
   await queue(server, "run-1");
   const turns = heldTurns({ clients });
   const events = [];
-  const runner = startRunner({ store: { ...observed(store, recorder()), ...(liveView ? { live: store.live } : {}) }, createLoop: wrap(turns.createLoop), name: "runner-a", onEvent: (event) => events.push(event), drainMs, ...TIMING, ...timing });
+  const runner = startRunner({ store: { ...observed(store, recorder()), ...(liveView ? { live: store.live } : {}), ...(watched ? {} : { watchCommands: () => () => {} }) }, createLoop: wrap(turns.createLoop), name: "runner-a", onEvent: (event) => events.push(event), drainMs, ...TIMING, ...timing });
   t.after(() => {
     for (const loop of turns.loops) loop.finishTurn();
     return runner.close();
@@ -175,8 +175,8 @@ test("a held run behind the dispatch and the live ticker is still handed back at
 
 for (const kind of ["stop", "cancel"]) {
   test(`a person's ${kind} saved just before the runner closes, which no delivery had handed on, ends a run held for clients: never handed back running`, async (t) => {
-    // No command poll comes: the row is still untaken when the close begins.
-    const { server, runner, loop } = await holding(t, 600_000, { clients: true, timing: { commandPollMs: 600_000 } });
+    // No command poll comes, and no word of the row's write: only the close's own read finds it.
+    const { server, runner, loop } = await holding(t, 600_000, { clients: true, timing: { commandPollMs: 600_000 }, watched: false });
     const row = await sendCommand(server, "run-1", { kind });
     assert.deepEqual(loop.stopCalls, [], "nothing has handed it on yet");
     await within(runner.close(), 20_000, "the close resolved at once");
