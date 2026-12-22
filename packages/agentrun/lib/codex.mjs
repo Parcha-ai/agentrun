@@ -112,12 +112,22 @@ export function tuiConfig(own) {
   return [...top, SESSION_CONFIG.trimEnd(), "", "[analytics]", "enabled = false", ...rest, ""].join("\n");
 }
 
+/** TOML's comments and strings, whichever starts first: a quote in a comment, or a # in a string, starts nothing. */
+const TOML_TOKENS = /#.*|"""(?:\\[\s\S]|[^\\])*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'/g;
+
+/** The person's own top-level setting `key`, a one-line string, in their Codex config (`own`), its key bare or quoted, or
+ *  undefined. A line inside a multi-line string, a comment or a table is no setting. */
+function ownSetting(own, key) {
+  const lines = (own ?? "").replace(TOML_TOKENS, (token) => (/^(#|"""|''')/.test(token) ? "" : token));
+  return new RegExp(`^[ \\t]*(["']?)${key}\\1[ \\t]*=[ \\t]*(["'])([^"'\\n]+)\\2`, "m").exec(lines.split(/^\s*\[/m)[0])?.[3];
+}
+
 /** The run's effort from the person's own Codex config (model_reasoning_effort): a run takes low, medium or high, so
  *  minimal goes as low and xhigh as high; none, or another word, leaves the agent's. */
-export function ownEffort(own) {
-  const m = /^\s*model_reasoning_effort\s*=\s*"([a-z]+)"/m.exec((own ?? "").split(/^\s*\[/m)[0]);
-  return m ? ({ minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "high" })[m[1]] : undefined;
-}
+export const ownEffort = (own) => ({ minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "high" })[ownSetting(own, "model_reasoning_effort")];
+
+/** The model the person's own Codex config names (model), or undefined. */
+export const ownModel = (own) => ownSetting(own, "model");
 
 /** The person's Codex config.toml, or undefined when there is none or it can't be read. */
 function ownConfig(env) {
@@ -419,7 +429,7 @@ export const CODEX = {
   summary: "Your own Codex TUI on a new run whose agent loop and tools run in AgentRun (its tools in the run's sandbox)",
   route: "POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/codex",
   help: [
-    ["--agent AGENT_ID", "the agent to start a run of, on Codex's harness (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex; on AgentRun cloud, AGENTRUN_CODEX_AGENT, else the codex agent made for you in the workspace (one each member, keyed by your key), made when there is none; teammates in the workspace can run it like any agent)"],
+    ["--agent AGENT_ID", "the agent to start a run of, on Codex's harness (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex; on AgentRun cloud, AGENTRUN_CODEX_AGENT, else the codex agent made for you in the workspace (one each member, keyed by your key), on the model your Codex config names when the server offers it, made when there is none; teammates in the workspace can run it like any agent)"],
     ["--run RUN_ID", "attach to a run on Codex's harness that is still going, at its conversation"],
     ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message)"],
     ["--max-cost-usd USD", "the run's cap"],
@@ -452,7 +462,7 @@ export const CODEX = {
     let agent;
     // Whether this command made the run: a run it joined (one the server answered with as existing) is not its own.
     let made = false;
-    if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "codex", harness: "codex", label: "Codex", variable: "AGENTRUN_CODEX_AGENT", extra: effort ? { effort } : {} }));
+    if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "codex", harness: "codex", label: "Codex", variable: "AGENTRUN_CODEX_AGENT", model: ownModel(ownConfig(env)), extra: effort ? { effort } : {} }));
     // A run this command did not start keeps the cap it has: a --max-cost-usd given is said not applied.
     const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say: "agentrun codex", runId, cap }) : undefined;
     const base = new URL(target.base);

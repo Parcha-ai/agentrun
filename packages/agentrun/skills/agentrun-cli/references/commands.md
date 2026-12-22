@@ -251,7 +251,7 @@ The Claude Code TUI, pinned and unmodified, as a client of a new run on the clau
 
 Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/claude`.
 
-- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the claude-agent harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude; on AgentRun cloud, AGENTRUN_CLAUDE_AGENT, else the claude agent made for you in the workspace, made when there is none)
+- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the claude-agent harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude; on AgentRun cloud, AGENTRUN_CLAUDE_AGENT, else the claude agent made for you in the workspace, made when there is none, on the model your Claude Code settings name when the server offers it)
 - `--run RUN_ID` (string, this CLI's own): attach to a run on the claude-agent harness that is still going, at its conversation
 - `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
@@ -342,7 +342,7 @@ Your own Codex TUI on a new run whose agent loop and tools run in AgentRun (its 
 
 Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/codex`.
 
-- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on Codex's harness (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex; on AgentRun cloud, AGENTRUN_CODEX_AGENT, else the codex agent made for you in the workspace (one each member, keyed by your key), made when there is none; teammates in the workspace can run it like any agent)
+- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on Codex's harness (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex; on AgentRun cloud, AGENTRUN_CODEX_AGENT, else the codex agent made for you in the workspace (one each member, keyed by your key), on the model your Codex config names when the server offers it, made when there is none; teammates in the workspace can run it like any agent)
 - `--run RUN_ID` (string, this CLI's own): attach to a run on Codex's harness that is still going, at its conversation
 - `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap

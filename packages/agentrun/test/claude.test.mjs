@@ -65,8 +65,8 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
  *  ({ status, body }), or `answers` in turn (a status each, then 101); `historyWith101`: the 101 and the history in one
  *  write; `closeWith` ({ code, reason, afterMs, once }) closes each socket, once the file `once` names exists when it
  *  names one, `endsWith` the status the run reads once it did. */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyWith101 = false, cancelAfterMs = 0, unansweredAfter } = {}) {
-  const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [] };
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, cloud } = {}) {
+  const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [] };
   let status = "queued";
   const sockets = new Set();
   const server = createServer(async (req, res) => {
@@ -75,9 +75,14 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
     seen.requests.push(`${req.method} ${req.url}`);
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     const json = (code, value) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(value));
+    // `cloud`: AgentRun cloud, whose one agent `cloud.own` is the caller's; its saves kept in `seen.puts`.
+    if (cloud && req.method === "GET" && req.url === "/v2/capabilities") return json(200, { hosted: true, models: { route_prefix: "gateway" } });
+    if (cloud && req.method === "GET" && req.url === "/v2/caller") return json(200, { workspace: { id: "team-1" } });
+    if (cloud && req.method === "GET" && req.url.startsWith("/v2/agents?")) return json(200, { agents: req.url.includes("archived") ? [] : [{ agent_id: cloud.own, definition: agents[cloud.own] }], next_cursor: null });
+    if (cloud && req.method === "PUT") return (agents[cloud.own] = JSON.parse(body).definition), seen.puts.push(agents[cloud.own].model), json(200, { agent_id: cloud.own, definition: agents[cloud.own] });
     const agent = /^\/v2\/agents\/([^/]+)(\/runs)?$/.exec(req.url);
     if (agent && !Object.hasOwn(agents, agent[1])) return json(404, { error: { code: "not_found", message: `no agent ${agent[1]}` } });
-    if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]] });
+    if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]], home_etag: '"rev-1"' });
     if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && stall) return seen.stalled.push(res);
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && runAnswers.length) return json(runAnswers.shift(), { error: { code: "internal", message: "stand-in" } });
@@ -116,7 +121,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
 /** A scratch HOME with a temp folder of its own (TMPDIR), the stand-in claude, and what it saw once it ran. */
 function setUp(name) {
   const { dir, env } = scratch(name);
-  for (const key of ["CLAUDE_BIN", "AGENTRUN_CLAUDE_AGENT"]) delete env[key];
+  for (const key of ["CLAUDE_BIN", "AGENTRUN_CLAUDE_AGENT", "CLAUDE_CONFIG_DIR", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL"]) delete env[key];
   mkdirSync(join(dir, "tmp"));
   return { dir, claude: fakeClaude(dir), env: { ...env, TMPDIR: join(dir, "tmp"), AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, saw: () => JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")) };
 }
@@ -147,6 +152,27 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   const again = await cli(env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
   assert.equal(again.code, 0, again.err);
   assert.equal(seen.creates.length, 1, "--run starts nothing");
+});
+
+test("a plain start on AgentRun cloud is on the model a plain claude would start on: ANTHROPIC_MODEL, else the user settings' model, its [1m] mark off", { timeout: 60_000 }, async (t) => {
+  const { ownModel } = await import("../lib/claude.mjs");
+  const { ownAgentId, ownInstructions } = await import("../lib/pane.mjs");
+  const { dir, claude, env } = setUp("claude-model");
+  const own = ownAgentId("claude", "team-1", TOKEN);
+  const { seen, base } = await standIn(t, { cloud: { own }, agents: { [own]: { name: "claude", harness: "claude-agent", instructions: ownInstructions("claude", "Claude Code") } } });
+  mkdirSync(join(dir, ".claude"));
+  writeFileSync(join(dir, ".claude", "settings.json"), JSON.stringify({ model: "claude-x-1[1m]" }));
+  for (const more of [{}, {}, { ANTHROPIC_MODEL: "claude-x-2" }]) {
+    const out = await cli({ ...env, ...more }, ["claude", "--base-url", base, "--claude", claude], { cwd: dir });
+    assert.equal(out.code, 0, out.err);
+  }
+  assert.deepEqual(seen.puts, ["gateway/claude-x-1", "gateway/claude-x-2"], "the second start had nothing to save");
+  assert.equal(seen.creates.length, 3);
+  const at = (settings) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir }));
+  assert.deepEqual([at('{"model":"opus[1m]"}'), at('{"model":"default"}'), at('{"model":7}'), at("{}"), at("null"), at("not json"), ownModel({ CLAUDE_CONFIG_DIR: join(dir, "none") })], ["opus", undefined, undefined, undefined, undefined, undefined, undefined]);
+  const byDefault = (settings, more) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir, ANTHROPIC_DEFAULT_MODEL: "claude-x-3[1m]", ...more }));
+  assert.deepEqual([byDefault("{}"), byDefault('{"model":"default"}'), byDefault("not json"), byDefault('{"model":"opus"}'), byDefault("{}", { ANTHROPIC_MODEL: "claude-x-2" })], ["claude-x-3", "claude-x-3", "claude-x-3", "opus", "claude-x-2"], "ANTHROPIC_DEFAULT_MODEL names what no setting, or default, means");
+  assert.deepEqual([byDefault('{"model":"opus","env":{"ANTHROPIC_MODEL":"claude-x-4"}}', { ANTHROPIC_MODEL: "claude-x-2" }), byDefault('{"env":{"ANTHROPIC_DEFAULT_MODEL":"claude-x-5"}}'), byDefault('{"model":"opus","env":7}')], ["claude-x-4", "claude-x-5", "opus"], "the settings' env goes over the shell's");
 });
 
 test("agentrun claude refuses flags before any request, and an agent on another harness before any run; one on claude-agent needs no sandbox", { timeout: 60_000 }, async (t) => {
