@@ -90,22 +90,24 @@ class SealedSettingsOverStore {
   /** `scope`'s fields as the store holds them now: another server on it may have written or removed them since this one
    *  last did. A value this server held that is gone or replaced stays on its redaction list. */
   refresh(scope: string): Promise<void> {
-    return this.serial(scope, async () => {
-      const fresh: Record<string, string> = {};
-      const unopened: string[] = [];
-      for (const row of await this.store.triggerSettings.get(this.adapterId, scope)) {
-        try {
-          fresh[row.field] = unseal(this.key, Buffer.from(row.sealed, "base64"), aad(this.adapterId, row.scope, row.field)).toString("utf8");
-        } catch {
-          unopened.push(pair(scope, row.field));
-        }
+    return this.serial(scope, () => this.readNow(scope));
+  }
+
+  private async readNow(scope: string): Promise<void> {
+    const fresh: Record<string, string> = {};
+    const unopened: string[] = [];
+    for (const row of await this.store.triggerSettings.get(this.adapterId, scope)) {
+      try {
+        fresh[row.field] = unseal(this.key, Buffer.from(row.sealed, "base64"), aad(this.adapterId, row.scope, row.field)).toString("utf8");
+      } catch {
+        unopened.push(pair(scope, row.field));
       }
-      for (const [field, value] of Object.entries(this.opened[scope] ?? {})) if (fresh[field] !== value) this.remember(field, value);
-      for (const key of [...this.unopened]) if (key.startsWith(`${scope}\0`)) this.unopened.delete(key);
-      for (const key of unopened) this.unopened.add(key);
-      if (Object.keys(fresh).length) this.opened[scope] = fresh;
-      else delete this.opened[scope];
-    });
+    }
+    for (const [field, value] of Object.entries(this.opened[scope] ?? {})) if (fresh[field] !== value) this.remember(field, value);
+    for (const key of [...this.unopened]) if (key.startsWith(`${scope}\0`)) this.unopened.delete(key);
+    for (const key of unopened) this.unopened.add(key);
+    if (Object.keys(fresh).length) this.opened[scope] = fresh;
+    else delete this.opened[scope];
   }
 
   /** A new secret for `scope`'s `field` (one the spec mints), written sealed before it is answered: its only showing. */
@@ -198,6 +200,8 @@ class SealedSettingsOverStore {
   }
 
   private async removeNow(scope: string): Promise<void> {
+    // What another server on the store kept for it goes too: this one may never have read the scope.
+    await this.readNow(scope);
     // A scope whose settings did not open here is removed all the same: its rows go with it.
     const unopened = [...this.unopened].filter((key) => key.startsWith(`${scope}\0`));
     if (!(scope in this.opened) && !unopened.length) return;

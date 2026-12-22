@@ -2455,6 +2455,25 @@ test("two servers whose timers fire for one time: a polled source is polled once
   }
 });
 
+test("a poll whose cursor the store does not give is a failed check, and the source is not read", async (t) => {
+  let polls = 0;
+  const kept = new Map();
+  const settings = {
+    mint: () => "unused", remove: async () => {}, get: (_, field) => kept.get(field), set: async (_, field, value) => void kept.set(field, value),
+    refresh: async () => { throw new Error("connection lost"); },
+  };
+  const watch = {
+    id: "watch", label: "watch trigger", delivery: "clock", owner: false, describe: '{kind: "watch"}', fires: "a change", schemas: [],
+    parse: () => ({ kind: "watch" }), wellFormed: () => true, clock: () => ({ step: 60_000, latest: (at) => at, next: (at) => at + 60_000 }),
+    poll: async () => (polls++, { check: { ok: true, message: "Read." } }),
+  };
+  const { triggers } = await engine(t, { adapters: [watch], settings: () => settings });
+  const made = await triggers.create({ ...body({}), source: { kind: "watch" } });
+  assert.equal(polls, 0);
+  assert.equal(made.last_check.ok, false);
+  assert.doesNotMatch(made.last_check.message, /connection lost/);
+});
+
 test("a time another server took, or an edit moved, is not taken again: nothing is recorded and the later time stands", async (t) => {
   const { store } = await engine(t, {});
   const first = Date.parse("2026-06-01T01:00:00Z");

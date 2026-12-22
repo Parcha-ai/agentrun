@@ -1269,16 +1269,14 @@ export class Triggers {
     // Turned on again while it polled (off and on): its cursor was forgotten, and nothing this poll found is its own.
     const generation = this.restarts.get(trigger.id);
     const restarted = () => this.restarts.get(trigger.id) !== generation;
-    // Its cursor and last check as the store holds them: another server may have made it, or polled it last. One not read
-    // is no poll, never one from an old cursor or from none.
-    try {
-      await settings?.refresh(trigger.id);
-    } catch (error) {
-      this.deps.say({ condition: "trigger_poll_unrecorded", trigger: trigger.id, error: String((error as Error)?.message ?? error), level: "error" });
-      return true;
-    }
     let result: PollResult;
     try {
+      // Its cursor and last check as the store holds them: another server may have made it, or polled it last. One not
+      // read is a failed check, never a poll from an old cursor or from none.
+      await settings?.refresh(trigger.id).catch((error: unknown) => {
+        this.deps.say({ condition: "trigger_cursor_unread", trigger: trigger.id, error: String((error as Error)?.message ?? error), level: "error" });
+        throw new Error("Where this trigger last read to could not be read, so its source was not checked this time.");
+      });
       result = await adapter.poll!(trigger.source, { trigger: trigger.id, setting: (field) => settings?.get(trigger.id, field), credentials: async () => this.deps.credentials?.(adapter.id) });
     } catch (error) {
       result = { check: { ok: false, message: String((error as Error)?.message ?? error) } };

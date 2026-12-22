@@ -204,3 +204,14 @@ test("a scope read again is as another server on the store left it: a value set,
   assert.equal(two.get("trg_a", "token"), undefined);
   assert.ok(two.values().includes("the-second-token"));
 });
+
+test("a scope another server made is removed by one that never read it", async (t) => {
+  const { store } = await storeOn(t);
+  const two = sealedSettingsOverStore(store, "slackish", spec, KEY, () => {});
+  await two.load();
+  const one = sealedSettingsOverStore(store, "slackish", spec, KEY, () => {});
+  await one.set("trg_a", "token", "a-token-of-server-one");
+  await two.remove("trg_a");
+  assert.deepEqual((await store.triggerSettings.get("slackish", "trg_a")), []);
+  assert.ok(two.values().includes("a-token-of-server-one"));
+});
