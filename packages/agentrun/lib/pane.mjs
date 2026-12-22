@@ -695,8 +695,8 @@ export async function cancelUnattached({ cli, target, io, say, runId, ownMessage
     const read = await within("GET", run);
     if (read.late) return unconfirmed(late);
     if (!read.answer) return unconfirmed(read.refused?.message ?? "its state could not be read");
-    // Ended already: nothing to cancel, and nothing more to say.
-    if (endOf(read.answer)) return;
+    // Ended already: nothing to cancel, and nothing more to say. Nor for one that waits at its cap: paneUp said how to go on.
+    if (endOf(read.answer) || read.answer.pending?.kind === "budget") return;
     // Its person's messages, page by page: more than its own is work another client gave it.
     let messages = 0;
     let after = 0;

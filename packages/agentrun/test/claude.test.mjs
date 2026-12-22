@@ -72,14 +72,14 @@ const frame = (op, payload) => {
 };
 const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user", content: "hello" } }], open: false };
 
-/** The server. Agents by id (`agents`, each a definition); the run run-7, `status`, its reads answered `runAnswers` in
+/** The server. Agents by id (`agents`, each a definition); the run run-7, `first` its status (or read), its reads answered `runAnswers` in
  *  turn first (a status each) or, with `stall`, never; the attach route answers 101 and the history, or `refused`
  *  ({ status, body }), or `answers` in turn (a status each, then 101); `historyWith101`: the 101 and the history in one
  *  write; `closeWith` ({ code, reason, afterMs, once }) closes each socket, once the file `once` names exists when it
  *  names one, `endsWith` the status the run reads once it did, or its read, whose attach route then answers 404. */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, cloud } = {}) {
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, cloud } = {}) {
   const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [] };
-  let status = "queued";
+  let status = first;
   const sockets = new Set();
   const server = createServer(async (req, res) => {
     let body = "";
@@ -223,6 +223,7 @@ test("in a GitHub checkout on a server of one's own, the TUI is launched on the 
   };
   const bound = { harness: "claude-agent", repo: "acme/widget", checkout: "repository" };
   assert.deepEqual([await start({ widget: { ...bound, model: "gateway/claude-y-2" } }), await start({ widget: bound })], ["claude-y-2[1m]", undefined], "bound");
+  assert.equal(await start({ widget: { ...bound, model: "anthropic/claude-opus-5.5" } }), "claude-opus-5-5[1m]", "by Claude Code's own id: a dotted one it reads as Opus 5");
   assert.deepEqual([await start({ claude: { harness: "claude-agent", model: "gateway/claude-y-3" } }), await start({})], ["claude-y-3[1m]", undefined], "made now, on the default agent's model");
 });
 
@@ -293,6 +294,11 @@ test("a run this command started whose TUI never comes to it is cancelled, once,
   assert.match(out.err, /run run-7: cancellation requested, as its terminal never attached, so nothing more runs or bills\./);
   assert.equal(seen.cancels, 1);
   assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
+  // One that waits at its cap before its session is up is left as it is: a raise goes on with it.
+  const capped = await standIn(t, { answers: [404], first: { status: "input_required", pending: { kind: "budget", cap_usd: 1.06, suggested_cap_usd: 5 } } });
+  const told = await cli(env, ["claude", "--agent", "coder", "--base-url", capped.base, "--claude", claude], { cwd: dir });
+  assert.match(told.err, /Run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5/);
+  assert.deepEqual([told.code, capped.seen.cancels], [1, 0], told.err);
 });
 
 test("a server gone quiet never holds the shell once the TUI is gone: not a watching read, nor the wait's own closed socket", { timeout: 60_000 }, async (t) => {

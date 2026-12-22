@@ -201,7 +201,8 @@ export const CLAUDE = {
     let shim;
     const attaching = new AbortController();
     try {
-      shim = await startClaudeShim({ runId, attach: attachOf(target, path, { signal: attaching.signal }), started: model?.split("/").at(-1) });
+      // Claude Code's own id for it: a dotted version ("claude-opus-5.5") it would read as the model before (Opus 5).
+      shim = await startClaudeShim({ runId, attach: attachOf(target, path, { signal: attaching.signal }), started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
     } catch (error) {
       // The dials the shim was still making (a first history that never came in time): none goes on after.
       attaching.abort();
