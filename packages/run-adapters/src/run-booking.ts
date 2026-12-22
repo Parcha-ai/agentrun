@@ -51,7 +51,7 @@
 // - Nothing is admitted once its signal is aborted: a step that comes, or reaches its turn, after its client went or the
 //   run stopped is refused with the signal's reason, before any read, so no call starts or is charged after a stop. Money
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
-import { type BeforeRequest, chargersOf, metersOf, modelMeter, paidMeter, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
+import { type BeforeRequest, chargersOf, metersOf, modelMeter, paidMeter, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, type ServedBy, sessionSpendOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
 import { DECISION_KEY } from "./kernel/cap/port.js";
 import type { PendingCharges } from "./reported-charge.js";
@@ -71,7 +71,7 @@ export interface RunSessions {
 
 export interface RunBookingOptions {
   /** Read provider records once when the key and the run can count a request at different rates. */
-  keyPricing?: { turn: RateOf; key: RateOf; servedBy?(host: string): string | undefined };
+  keyPricing?: { turn: RateOf; key: RateOf; servedBy?: ServedBy };
   /** Include the journal identity when reconciling local holds with a saved cut. */
   readonly identifyFlights?: boolean;
   /** Reports on this cap that must land before reading the sessions for an admission. */
@@ -92,7 +92,10 @@ export interface RunBookingOptions {
   /** The provider whose money a model request drew, by the host of the deployment its gateway's response said served it
    *  (the runner.turn's `servedHost`): undefined for a host it does not name. A turn it names is booked to that provider,
    *  whoever its admission held it against (the model's primary); one it does not keeps its runner.request's `charged_by`. */
-  servedBy?(host: string): string | undefined;
+  servedBy?: ServedBy;
+  /** Whether the host pays a provider's charges itself (runCap's `absorbs`): a model request admitted against one is
+   *  booked to it whatever deployment served it, a lost one too, so its model key is never charged for it. */
+  absorbs?(provider: string): boolean;
 }
 
 /** How soon a waiter reads the run's records again, first and at the slowest (it doubles between them). */
@@ -110,7 +113,7 @@ const idOf = (key: string, turn: number) => `${key}\u0000${turn}`;
 /** `sessions` as a run's cap reads them on a run with rates (ratedRecords): each session's records at their providers'
  *  rates, and what was spent beside them at `rateOf(undefined)`, the rate of a charge naming no provider. Read only by the
  *  cap (runCap's booking, and its host's readers of the spend it judges: the end past the cap, the wrap-up). */
-export function ratedSessions(sessions: RunSessions, rateOf: RateOf, servedBy?: (host: string) => string | undefined): RunSessions {
+export function ratedSessions(sessions: RunSessions, rateOf: RateOf, servedBy?: ServedBy): RunSessions {
   const beside = sessions.beside;
   return {
     keys: () => sessions.keys(),
@@ -139,15 +142,17 @@ export function bookingNumbersValid(turns: readonly number[]): boolean {
 const gone = (signal: AbortSignal): Error => (signal.reason instanceof Error ? signal.reason : new Error("the request's client went while it waited for room under the run's cap"));
 
 /** A lost model answer proves no serving rate unless the gateway named a known deployment.
- *  Keep the primary for attribution. Only the model key's check needs the highest rate. */
-function lostRoutes(records: readonly SessionRecord[], turns: readonly number[], servedBy: NonNullable<RunBookingOptions["servedBy"]>) {
+ *  Keep the primary for attribution. Only the model key's check needs the highest rate. One admitted against a provider
+ *  the host absorbs is not rerouted at all: the host pays for it whatever served it. */
+function lostRoutes(records: readonly SessionRecord[], turns: readonly number[], servedBy: ServedBy, absorbs?: (provider: string) => boolean) {
   const lost = new Map<number, string | undefined>();
   const models = new Set<number>();
   let index = 0;
   for (const record of records) {
     if (record.kind === RUNNER_RECORDS.request) {
-      const { paid, model } = (record.data ?? {}) as { paid?: unknown; model?: unknown };
+      const { paid, model, charged_by } = (record.data ?? {}) as { paid?: unknown; model?: unknown; charged_by?: unknown };
       const turn = turns[index++]!;
+      if (typeof charged_by === "string" && absorbs?.(charged_by)) continue;
       if (!paid && typeof model === "string" && !model.startsWith(DECISION_KEY)) models.add(turn);
     } else if (record.kind === RUNNER_RECORDS.turn) {
       const { turn, rule, servedHost } = (record.data ?? {}) as { turn?: unknown; rule?: unknown; servedHost?: unknown };
@@ -208,7 +213,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         let own: number | null = 0;
         const chargers = charging || prices ? chargersOf(records, options.servedBy) : undefined;
         if (prices) {
-          const lost = prices.servedBy && lostRoutes(raw, spend.turns, prices.servedBy);
+          const lost = prices.servedBy && lostRoutes(raw, spend.turns, prices.servedBy, options.absorbs);
           const meters = metersOf(raw);
           for (const { turn, usd } of sessionSpendOf(raw).figures) {
             if (usd === null || (!spend.answered.has(turn) && admitted.has(idOf(key, turn)))) continue;
