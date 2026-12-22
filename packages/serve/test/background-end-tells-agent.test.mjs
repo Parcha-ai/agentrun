@@ -107,19 +107,18 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
           // As the real sessions read while a turn runs: open_turn is a turn a stop or a crash left (session-controller.ts).
           phase = "idle";
         },
-        ...(steers ? { async steer(text, id, mode, how) {
-          // Placed again after a stop: a person's message starts the next turn, the runner's own text starts none (claude-agent's session).
-          if (phase === "open_turn" && how?.origin?.kind !== "server" && state.steers.some((one) => one.id === id)) {
-            state.sends.push({ text, how, again: true });
-            turn = Promise.resolve({ status: "completed" });
-            phase = "idle";
-            io.onEvent({ type: "message_taken", ids: [id] });
-            return answer("Answer.");
-          }
-          state.steers.push({ text, id, mode, how }); if (PLACED_AFTER[steers] && state.steers.length === 1) await turn.then(() => quiet(PLACED_AFTER[steers])); if (steers === "taken" || steers === true) io.onEvent({ type: "message_taken", ids: [id] });
-        } } : {}),
+        ...(steers ? { async steer(text, id, mode, how) { if (phase === "open_turn" && how?.origin?.kind !== "server" && state.steers.some((one) => one.id === id)) return; state.steers.push({ text, id, mode, how }); if (PLACED_AFTER[steers] && state.steers.length === 1) await turn.then(() => quiet(PLACED_AFTER[steers])); if (steers === "taken" || steers === true) io.onEvent({ type: "message_taken", ids: [id] }); } } : {}),
         turnEnd: () => turn,
-        async recover() {}, async interrupt() {}, async close() {},
+        // The turn a stop left open goes on with the person's messages its model never read; the runner's own text starts none.
+        async recover() {
+          const unread = state.steers.filter(({ how }) => how?.origin?.kind !== "server");
+          state.sends.push({ text: unread.map(({ text }) => text).join("\n"), again: true });
+          turn = Promise.resolve({ status: "completed" });
+          phase = "idle";
+          io.onEvent({ type: "message_taken", ids: unread.map(({ id }) => id) });
+          await answer("Answer.");
+        },
+        async interrupt() {}, async close() {},
       };
     },
   };

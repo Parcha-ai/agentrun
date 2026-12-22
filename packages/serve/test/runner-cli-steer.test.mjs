@@ -134,6 +134,27 @@ test("a missed steer is re-placed with its origin and retained if the turn ends 
   assert.deepEqual(calls, [retry, "end", retry, "end"]);
 });
 
+for (const [name, by, has, want] of [
+  ["a person's message it never read starts the recovery of that turn", undefined, false, ["placed", "recovered"]],
+  ["a person's message it turns out to have read starts nothing", undefined, true, ["placed"]],
+  ["the runner's own text starts no recovery", { kind: "server" }, false, ["placed"]],
+]) {
+  test("after a stop that left the model's turn open, " + name, async () => {
+    const claim = createTurnMessages({});
+    await place(claim, async () => {}, id, session, by);
+    const calls = [];
+    const on = {
+      state: "open_turn",
+      async steer() { calls.push("placed"); if (has) claim.tookNow([id]); },
+      async recover() { calls.push("recovered"); on.state = "idle"; claim.tookNow([id]); },
+      turnEnd: async () => end,
+    };
+    assert.equal(claim.steerAfterStop(), id);
+    assert.equal(await claim.cliSteerAnswered(on, id), end);
+    assert.deepEqual(calls, want);
+  });
+}
+
 for (const during of [false, true]) {
   test("the answer waits for the write when receipt comes " + (during ? "as the turn ends" : "before the race"), async () => {
     const claim = createTurnMessages({});

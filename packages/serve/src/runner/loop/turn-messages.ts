@@ -114,11 +114,14 @@ export function createTurnMessages(live: {
 
   /** The end of the turn that answers a CLI's steer (steerCli): the turn in flight, or the next one its session started for
    *  it. One the turn that ended never took (it ended as the steer was placed) is placed again, which writes nothing twice
-   *  and starts the session's next turn. A turn that ends without the model taking it is that end: its row stays untaken. */
+   *  and starts the session's next turn. A person's that a stop left unread in an open turn is carried by that turn's
+   *  recovery. A turn that ends without the model taking it is that end: its row stays untaken. */
   const cliSteerAnswered = async (theSession: AdapterSession, steerId: string): Promise<TurnEnd> => {
     const steer = cliSteers.get(steerId);
     if (!steer) return theSession.turnEnd();
     if (!takenIds.has(steerId)) await theSession.steer!(steer.text, steerId, "steer", steer.origin ? { origin: steer.origin } : undefined);
+    // Placed again, its session says so if the model has it after all: the stopped turn stays stopped then.
+    if (!takenIds.has(steerId) && theSession.state === "open_turn" && steer.origin?.kind !== "server") await theSession.recover();
     const end = await Promise.race([steer.recorded.then(() => undefined), theSession.turnEnd()]);
     if (end !== undefined && !takenIds.has(steerId)) return end;
     await steer.recorded;
@@ -127,8 +130,8 @@ export function createTurnMessages(live: {
   };
 
   /** A client stopped the turn (its Esc): what the model took of what was steered into it went with the turn, and holds the
-   *  run back no longer. One it never took is given back, to be placed again (cliSteerAnswered): a person's message starts
-   *  the next turn, on the run as it stands; the runner's own text waits for the person's next message. */
+   *  run back no longer. One it never took is given back, to be placed again (cliSteerAnswered): a person's message is
+   *  the next turn, on the run as it stands; the runner's own text never brings the stopped turn back. */
   const steerAfterStop = (): string | undefined => {
     steeredIn.splice(0, steeredIn.length, ...steeredIn.filter((id) => !takenIds.has(id)));
     return steeredIn.shift();
