@@ -66,3 +66,12 @@ test("registered, a ruled-out case is skipped saying it is by design; the rest r
   assert.match(skipOf("replay-safe tool reruns after a crash"), /does not do this by design: a CLI never reruns/);
   assert.equal(skipOf("park on ask; resume on the command row"), undefined, "case 10 runs");
 });
+
+test("the claude-agent subject runs steer-placed-crash: its loop keeps a CLI's record, so a runner can be lost between a steer's placement and its take", async () => {
+  const { claudeAgentSubject } = await import("./conformance-claude-agent.mjs");
+  const registered = [];
+  registerHarnessConformance(claudeAgentSubject, { test: (name, options) => registered.push([name, options.skip]) });
+  const crash = registered.filter(([name]) => name.includes("a steer placed by a runner lost before its row was taken"));
+  assert.equal(crash.length, 1);
+  assert.equal(crash[0][1], undefined, `steer-placed-crash is not skipped: ${crash[0][1]}`);
+});
