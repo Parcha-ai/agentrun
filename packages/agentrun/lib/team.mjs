@@ -251,7 +251,7 @@ async function startOne(cli, target, io, agent, body, key, timeout, prefix, othe
     const req = { method: "POST", path: `/agents/${encodeURIComponent(agent)}/runs`, headers: { "Idempotency-Key": heldKey(key, held.n) }, body: JSON.stringify(body), type: "application/json" };
     const { client, kept, flush } = lineClient(cli, target, io, prefix);
     try {
-      const code = await cli.startAndWait(client, req, agent, timeout);
+      const code = await cli.startAndWait(client, req, agent, timeout, { turnEnd: false });
       let again = rateWait(kept.refusal, tries);
       if (heldElsewhere(kept.refusal)) {
         held.n++;
@@ -520,7 +520,7 @@ export const TEAM_RUN = {
     for (let tries = 1; !reduced; tries++) {
       const req = { method: "POST", path: `/agents/${encodeURIComponent(values.reduce)}/runs`, headers: { "Idempotency-Key": heldKey(reduceKey, held.n) }, body: JSON.stringify(body), type: "application/json" };
       const { client, kept } = reduceClient(cli, target, reduceIo);
-      code = values.wait ? await cli.startAndWait({ ...client, ...print }, req, values.reduce, timeout) : await cli.keyedStart(client, req);
+      code = values.wait ? await cli.startAndWait({ ...client, ...print }, req, values.reduce, timeout, { turnEnd: false }) : await cli.keyedStart(client, req);
       let again = rateWait(kept.refusal, tries);
       if (heldElsewhere(kept.refusal)) {
         held.n++;
