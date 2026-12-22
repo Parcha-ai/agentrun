@@ -11404,6 +11404,25 @@
                                   },
                                   "description": "The images the provider offers for the kind, as an agent's `computer.image` names them (Orgo's desktop: `linux`, `windows`); the kind's default first when it is one of them. Absent when it offers none to choose."
                                 },
+                                "own_images": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "names",
+                                    "builds"
+                                  ],
+                                  "properties": {
+                                    "names": {
+                                      "type": "string",
+                                      "description": "What a name is there, in words: a registry ref it pulls, an image or snapshot it holds by id or name; on Docker, one this server's operator lists (AGENTRUN_DOCKER_IMAGES)."
+                                    },
+                                    "builds": {
+                                      "type": "boolean",
+                                      "description": "Whether it builds an image from a spec (`computer.image` as an object)."
+                                    }
+                                  },
+                                  "description": "A sandbox provider that starts an agent's computer from an image of the agent's own (`computer.image` by name, beyond `images`): what a name is there, and whether it builds one from a spec. Absent where it takes none, and on another kind."
+                                },
                                 "persistent": {
                                   "type": "object",
                                   "additionalProperties": false,
@@ -17251,6 +17270,25 @@
                         "type": "string"
                       },
                       "description": "The images the provider offers for the kind, as an agent's `computer.image` names them (Orgo's desktop: `linux`, `windows`); the kind's default first when it is one of them. Absent when it offers none to choose."
+                    },
+                    "own_images": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "names",
+                        "builds"
+                      ],
+                      "properties": {
+                        "names": {
+                          "type": "string",
+                          "description": "What a name is there, in words: a registry ref it pulls, an image or snapshot it holds by id or name; on Docker, one this server's operator lists (AGENTRUN_DOCKER_IMAGES)."
+                        },
+                        "builds": {
+                          "type": "boolean",
+                          "description": "Whether it builds an image from a spec (`computer.image` as an object)."
+                        }
+                      },
+                      "description": "A sandbox provider that starts an agent's computer from an image of the agent's own (`computer.image` by name, beyond `images`): what a name is there, and whether it builds one from a spec. Absent where it takes none, and on another kind."
                     },
                     "persistent": {
                       "type": "object",
