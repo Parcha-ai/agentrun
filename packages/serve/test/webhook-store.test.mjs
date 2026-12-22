@@ -225,22 +225,57 @@ test("a message queued before a server starts with no webhook is left in the que
   assert.equal((await store.channels.get("msg_kept")).state, "queued");
 });
 
-test("a new receiver whose save failed after its setting was written is not taken up: messages still go to the one set before", { timeout: 15_000 }, async (t) => {
-  const { store, server } = await shared(t);
-  const [before, refused] = [await receiver(t), await receiver(t)];
-  const one = await server({ rescanMs: 10 });
-  const { secret } = await one.save({ url: before.url });
+/** The next webhook setting written reaches the store, and the write that makes it durable fails. */
+function failsAfterPut(t, store) {
   const put = store.settings.put.bind(store.settings);
   t.mock.method(store.settings, "put", async (...args) => {
     await put(...args);
     t.mock.method(store, "flush", async () => { throw new Error("the store is down"); }, { times: 1 });
   }, { times: 1 });
+}
+
+test("a new receiver whose save failed after its setting was written is taken back: every server still sends to the one set before", { timeout: 15_000 }, async (t) => {
+  const { store, server } = await shared(t);
+  const [before, refused] = [await receiver(t), await receiver(t)];
+  const one = await server({ rescanMs: 10 });
+  const { secret } = await one.save({ url: before.url });
+  const two = await server({ rescanMs: 10 });
+  failsAfterPut(t, store);
   await assert.rejects(one.save({ url: refused.url }), /the store is down/);
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(await one.emit("run.ended", notice, ended()), "queued");
   await before.when(1);
-  assert.ok(signs(secret, before.got[0]));
+  assert.equal(await two.emit("run.ended", notice, new Date(Date.now() + 1000).toISOString()), "queued");
+  await before.when(2);
+  assert.ok(before.got.every((request) => signs(secret, request)));
   assert.equal(refused.got.length, 0);
+});
+
+test("a first webhook whose save failed after its setting was written is not set, on any server", async (t) => {
+  const { store, server } = await shared(t);
+  const hook = await receiver(t);
+  const one = await server({ rescanMs: 10 });
+  const two = await server({ rescanMs: 10 });
+  failsAfterPut(t, store);
+  await assert.rejects(one.save({ url: hook.url }), /the store is down/);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual([one.view().configured, two.view().configured], [false, false]);
+});
+
+test("a webhook a 410 turned off stays off when turning it on again failed after its setting was written", async (t) => {
+  const { store, server } = await shared(t);
+  const gone = createServer((_req, res) => res.writeHead(410).end());
+  await new Promise((resolve) => gone.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => (gone.close(resolve), gone.closeAllConnections())));
+  const url = `http://127.0.0.1:${gone.address().port}/hook`;
+  const one = await server({ rescanMs: 10 });
+  await one.save({ url });
+  await one.emit("run.ended", notice, ended());
+  await until(() => one.view().disabled !== null);
+  failsAfterPut(t, store);
+  await assert.rejects(one.save({ url }), /the store is down/);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.notEqual(one.view().disabled, null);
 });
 
 test("a message's claim runs from when it is taken, not from before a wait for a change being made", async (t) => {

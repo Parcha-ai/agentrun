@@ -361,12 +361,7 @@ export class Webhooks {
       if (isDeepStrictEqual(kept, held)) return;
       // One a 410 turned off here, which the store would not write, stays off until it is set again.
       if (held?.disabled && kept && !kept.disabled && kept.url === held.url && kept.updated_at === held.updated_at) return;
-      if (kept && kept.secret_scope !== held?.secret_scope) {
-        await this.secrets.load();
-        // A setting whose write was refused after it reached the store: its new secret is gone, and the webhook is still
-        // the one held here, whose secret is not.
-        if (this.signingSecret(kept) === undefined && held && this.signingSecret(held) !== undefined) return;
-      }
+      if (kept && kept.secret_scope !== held?.secret_scope) await this.secrets.load();
       this.config = kept;
     });
   }
@@ -459,13 +454,22 @@ export class Webhooks {
     } catch (error) {
       // A secret made here and never shown signs nothing: removed (retired, still cut), so the next PUT that needs one makes
       // one and shows it, and no one keeps a secret no one was given.
-      if (secret) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
+      await this.putBack(was, secret ? scope : undefined);
       throw error;
     }
     // The secret it replaces goes, retired: a run that echoes it is still cut. One not removed now is removed at the next
     // start (load).
     if (rotates && was && was.secret_scope !== scope) await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
     return { created: !was, view: this.view(), ...(secret ? { secret } : {}) };
+  }
+
+  /** After a change whose write failed. The store may hold the new setting all the same (a put that landed, its flush
+   *  failed), and every server on the store would take it up (refresh). The old one, or none, goes back first, and only
+   *  once it is durable does the new secret (`scope`) go: the store never names a secret that is gone. If it can't go
+   *  back, the new secret stays, and the next start removes whichever secret the setting does not name (load). */
+  private async putBack(was: Config | undefined, scope: string | undefined): Promise<void> {
+    const restored = await (was ? this.write(was) : this.unwrite()).then(() => true, () => false);
+    if (restored && scope) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
   }
 
   /** POST .../secret: a new secret for the URL set now, answered once; the webhook is otherwise as it was (its URL, when
@@ -484,12 +488,7 @@ export class Webhooks {
       try {
         await this.write({ ...was, secret_at: new Date().toISOString(), secret_scope: scope });
       } catch (error) {
-        // The store may hold the setting that names the new secret (a put that landed, its flush failed). The old setting
-        // goes back first, and only once it is durable does the new secret go: the store never names a secret that is gone.
-        // If it can't go back, the new secret stays, and the next start removes whichever secret the setting does not name
-        // (load).
-        const restored = await this.write(was).then(() => true, () => false);
-        if (restored) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
+        await this.putBack(was, scope);
         throw error;
       }
       await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
