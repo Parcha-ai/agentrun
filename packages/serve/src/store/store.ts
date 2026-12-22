@@ -269,6 +269,12 @@ export interface LastWorkingRun {
   /** A runner holds the run now. */
   readonly held: boolean;
 }
+/** What a run has booked outside its transcript (Runs.bookings): its paid-tools session's entries and the first entry of
+ *  its decisions' session, and its operator-paid decisions by claim (none: undefined). */
+export interface RunBookings {
+  readonly entries: readonly { readonly id: number; readonly conversationId: number; readonly kind: string; readonly data?: unknown }[];
+  readonly operator: Readonly<Record<string, { readonly billable: boolean }>> | undefined;
+}
 /** A run as a list reads it (Runs.listed): its row, its agent's archive time, and its listing as kept (null: none built). */
 export interface ListedRun {
   readonly row: RunRow;
@@ -1505,6 +1511,9 @@ export interface Runs {
    *  parked), and, when its listing is behind, only while a runner holds it: one let go since (it waits on a person, or
    *  its runner was lost) may read otherwise now, and the lister builds it next. `workspace` as `listed` takes it. */
   lastWorking(filter: { limit: number; offset?: number; workspace?: string }): Promise<{ readonly rows: readonly LastWorkingRun[]; readonly more: boolean }>;
+  /** Each of the runs' bookings (RunBookings), read for all of them at once. A session is found by its first entry, by
+   *  index: what is read never grows with a run's transcript. Every run asked for is in the map. */
+  bookings(runIds: readonly string[]): Promise<Map<string, RunBookings>>;
   /** The listings of the runs `runIds`, in one read: each run there is that is not purged, with its listing as its row
    *  keeps it, its mark, whether it is behind and its agent's archive time, as `listed` gives them. Whatever the run
    *  otherwise: a built-in learning run and an audit's shadow run too, which the Agent Factory's active scope shows
@@ -2024,6 +2033,8 @@ export interface ComputerIntervals {
   booked(provider: string, providerId: string, ms: number): Promise<void>;
   /** The run's computers, by when each was made. */
   forRun(runId: string): Promise<ComputerIntervalRow[]>;
+  /** The same for each of the runs, in one read; a run with none is not in the map. */
+  forRuns(runIds: readonly string[]): Promise<Map<string, ComputerIntervalRow[]>>;
   /** A claim held the computer from `from` to `to` (ms, the runner's clock, as its ledger steps named the stretch), its
    *  resources priced as `priced`, and its run's ledger refused to book it: kept owed (once per stretch) for the run's next
    *  claim, while the run has not ended. False, with nothing written, where it is not kept: the run has ended (no claim

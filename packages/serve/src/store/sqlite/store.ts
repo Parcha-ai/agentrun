@@ -29,7 +29,7 @@ import { AGENT_ATTACHES, AGENT_NAMED_PANES, USAGE_CUTS, EFFECT_KEY_KINDS, effect
 import {
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type DeviceAdmission, type NewFiring, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
-  type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
+  type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunBookings, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
   type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels,
@@ -2228,6 +2228,36 @@ class SqliteStore implements Store, LeaseStore {
           more: rows.length > limit,
         };
       },
+      bookings: async (runIds) => {
+        const out = new Map(runIds.map((id) => [id, { entries: [] as RunBookings["entries"][number][], operator: undefined as RunBookings["operator"] }]));
+        if (runIds.length === 0) return out;
+        const marks = runIds.map(() => "?").join(", ");
+        const model = d.jsonText(readableJson(d, "f.record"), ["data", "model"]);
+        // Two reads, each by index in either database (one join reads whole transcripts on one of them): first each
+        // side conversation's first entry, then the entries of the paid-tools ones. CROSS JOIN holds SQLite to that order.
+        const firsts = await db.all<{ run_id: string; record: string }>(
+          `SELECT f.run_id, f.record FROM pi_conversations c CROSS JOIN pi_entries f
+            WHERE c.run_id IN (${marks}) AND c.id <> 1
+              AND f.run_id = c.run_id AND f.id = (SELECT id FROM pi_entries WHERE run_id = c.run_id AND conversation_id = c.id ORDER BY id LIMIT 1)
+              AND (${model} LIKE 'paid:%' OR ${model} LIKE 'decision:%')`,
+          ...runIds,
+        );
+        const paid: (string | number)[] = [];
+        for (const row of firsts) {
+          const first = JSON.parse(row.record);
+          if (String(first.data.model).startsWith("paid:")) paid.push(row.run_id, first.conversationId);
+          else out.get(row.run_id)!.entries.push(first);
+        }
+        if (paid.length > 0) {
+          const pairs = Array(paid.length / 2).fill("(run_id = ? AND conversation_id = ?)").join(" OR ");
+          for (const row of await db.all<{ run_id: string; record: string }>(`SELECT run_id, record FROM pi_entries WHERE ${pairs} ORDER BY run_id, id`, ...paid)) out.get(row.run_id)!.entries.push(JSON.parse(row.record));
+        }
+        const keys = new Map(runIds.map((id) => [jevAllowanceKey(id), id]));
+        for (const row of await db.all<{ key: string; value: string }>(`SELECT key, value FROM settings WHERE key IN (${marks})`, ...keys.keys())) {
+          out.get(keys.get(row.key)!)!.operator = JSON.parse(row.value).decisions;
+        }
+        return out;
+      },
       // The same columns `listed` reads beside a row, for the runs named: one read, whatever their journals. A purged run
       // is a tombstone, as it is to `listed`: it keeps no listing, and none is built for it.
       listings: async (runIds) => {
@@ -3325,6 +3355,17 @@ class SqliteStore implements Store, LeaseStore {
       },
       forRun: async (runId) =>
         (await db.all<ComputerIntervalRecord>("SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms FROM computer_intervals WHERE run_id = ? ORDER BY started_at, provider, provider_id", runId)).map(intervalOf),
+      forRuns: async (runIds) => {
+        const out = new Map<string, ComputerIntervalRow[]>();
+        if (runIds.length === 0) return out;
+        const rows = await db.all<ComputerIntervalRecord>(`SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms FROM computer_intervals WHERE run_id IN (${runIds.map(() => "?").join(", ")}) ORDER BY started_at, provider, provider_id`, ...runIds);
+        for (const row of rows.map(intervalOf)) {
+          const own = out.get(row.runId);
+          if (own) own.push(row);
+          else out.set(row.runId, [row]);
+        }
+        return out;
+      },
       owe: async (provider, providerId, from, to, priced) => {
         if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to <= from) return false;
         // Only for a computer with a row (one made before intervals were kept is owed by no run), and only while its run

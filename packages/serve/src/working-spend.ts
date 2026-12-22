@@ -1,0 +1,89 @@
+// What working runs have booked so far on paid tools and computer time (runslight/2), for the light list: their paid-tools
+// sessions and computers, read once for the whole page, never a transcript. Browser time is not in it.
+import { reportedTurns, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { COMPUTE_TOOL } from "./cap.js";
+import { redacted } from "./key-refusal.js";
+import { attemptTags, computeLinesOf, usageLinesOf } from "./run-usage.js";
+import { KINDS } from "./runner/journal-kinds.js";
+import type { ComputerIntervalRow, RunAttemptRow, RunBookings, Store } from "./store/store.js";
+
+export interface RunSpend {
+  readonly turn: number;
+  readonly tools: { lines: { turn: number; charged_by: string | null; usd: string }[]; incomplete: boolean };
+  readonly time: { lines: { turn: number; provider: string; resource: string; gpu_type: string | null; unit: string; quantity: string; unheld_quantity: string }[]; incomplete: boolean };
+}
+
+export async function workingSpend(store: Store, runIds: readonly string[], secrets: readonly string[]): Promise<Map<string, RunSpend>> {
+  const [bookings, attempts, computers] = await Promise.all([store.runs.bookings(runIds), store.runAttempts.forRuns(runIds), store.computerIntervals.forRuns(runIds)]);
+  const at = Date.now();
+  const named = (name: string) => redacted(name, secrets);
+  return new Map(runIds.map((id) => [id, spendOf(bookings.get(id)!, attempts.get(id) ?? [], computers.get(id) ?? [], at, named)]));
+}
+
+const decimal = (value: number) => value.toFixed(12).replace(/\.?0+$/, "");
+
+function spendOf({ entries, operator }: RunBookings, attempts: readonly RunAttemptRow[], rows: readonly ComputerIntervalRow[], at: number, named: (name: string) => string): RunSpend {
+  // Each claim's turn in the place of its attempt: the usage read's own claim windows then split by turn.
+  const tags = attemptTags(attempts.map((row) => ({ ...row, attempt: row.turn })));
+  return { turn: attempts.at(-1)?.turn ?? 1, tools: toolsOf(entries, operator, tags, named), time: timeOf(rows, at, tags.spans, named) };
+}
+
+type Data = { turn?: number; model?: string; tool?: string };
+const dataOf = (entry: RunBookings["entries"][number]) => (entry.data ?? {}) as Data;
+
+/** The paid calls booked so far, by turn and charger, as GET /usage's `tools` lines would bill them now. A call still out
+ *  is not booked. One with no figure, and any workflow decision (its receipt is not read), leave the list incomplete. */
+function toolsOf(entries: RunBookings["entries"], operator: RunBookings["operator"], tags: ReturnType<typeof attemptTags>, named: (name: string) => string): RunSpend["tools"] {
+  const decisions = new Set(entries.filter((e) => dataOf(e).model?.startsWith("decision:")).map((e) => e.conversationId));
+  const records = reportedTurns(entries.filter((e) => !decisions.has(e.conversationId)));
+  const settled = new Set(records.filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => dataOf(e).turn));
+  const steps = new Map<number, Set<number | undefined>>();
+  for (const e of records) {
+    const { turn: step, tool } = dataOf(e);
+    if (e.kind !== RUNNER_RECORDS.request || tool === COMPUTE_TOOL || tool === "browser" || !settled.has(step)) continue;
+    const turn = tags.atEntry(e.id).attempt ?? 1;
+    steps.set(turn, (steps.get(turn) ?? new Set()).add(step));
+  }
+  const decided = Object.values(operator ?? {});
+  let incomplete = decisions.size > 0 || decided.length > 0;
+  const lines: RunSpend["tools"]["lines"] = [];
+  for (const [turn, own] of steps) {
+    const booked = records.filter((e) => own.has(dataOf(e).turn));
+    const session = { id: 0, conversationId: 1, kind: KINDS.sessionKey, data: { key: TOOL_SESSION, conversation: booked[0]!.conversationId } };
+    const sums = new Map<string | null, number>();
+    // Read as an ended run's, so a call cut with no figure is absorbed, as the final usage read has it.
+    for (const line of usageLinesOf([session, ...booked], undefined, undefined, undefined, undefined, undefined, { ended: true }).lines) {
+      if (line.absorbed === "cut_unpriced") incomplete = true;
+      if (!line.billable || line.absorbed || line.on_model_key || (line.charged_by === "typesafe" && decided.some((one) => !one.billable))) continue;
+      const unknown = line.usd === null || line.upper_bound === true;
+      incomplete ||= unknown;
+      const usd = unknown ? (line.so_far_usd ?? 0) : line.usd!;
+      if (!unknown || usd > 0) sums.set(line.charged_by, (sums.get(line.charged_by) ?? 0) + usd);
+    }
+    for (const [charger, usd] of sums) lines.push({ turn, charged_by: charger === null ? null : named(charger), usd: decimal(usd) });
+  }
+  return { lines, incomplete };
+}
+
+/** Computer time by turn, provider and resource, as GET /usage counts it up to `at`: `quantity` is all of it,
+ *  `unheld_quantity` the part no claim has booked (yet, while its stretch runs). A computer of unknown size is left out. */
+function timeOf(rows: readonly ComputerIntervalRow[], at: number, spans: ReturnType<typeof attemptTags>["spans"], named: (name: string) => string): RunSpend["time"] {
+  const sums = new Map<string, { line: Omit<RunSpend["time"]["lines"][number], "quantity" | "unheld_quantity">; quantity: number; unheld: number }>();
+  let incomplete = false;
+  for (const row of rows) {
+    for (const one of computeLinesOf([row], at, new Map(), spans)) {
+      if (one.quantity === null || one.unheld_quantity == null) {
+        incomplete = true;
+        continue;
+      }
+      const line = { turn: one.attempt ?? 1, provider: named(one.provider!), resource: one.resource!, gpu_type: one.gpu_type ?? null, unit: one.unit };
+      const key = JSON.stringify(line);
+      const sum = sums.get(key) ?? { line, quantity: 0, unheld: 0 };
+      sum.quantity += one.quantity;
+      sum.unheld += one.unheld_quantity;
+      sums.set(key, sum);
+    }
+  }
+  return { lines: [...sums.values()].map(({ line, quantity, unheld }) => ({ ...line, quantity: decimal(quantity), unheld_quantity: decimal(unheld) })), incomplete };
+}
