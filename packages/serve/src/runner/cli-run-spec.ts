@@ -25,7 +25,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec } from "@parcha/agentrun-kernel";
-import { exitCodeOf } from "@parcha/agentrun-kernel/kernel";
+import { backgroundWatched, exitCodeOf } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
@@ -987,15 +987,18 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // closed takes its front and hand-over with it.
   let front: RunFront | undefined;
   const attachCli = runAttachCliOf(name);
-  const attached = attachCli ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used() } : undefined;
+  let frontSession: AttachableSession | undefined;
+  const attached = attachCli ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) } : undefined;
   const openFront = async (session: AttachableSession, interrupt: () => Promise<void>): Promise<() => Promise<void>> => {
     const bounds = codexStandIn(env);
+    frontSession = session;
     const redact = (text: string) => run.redact(cut(text));
     const opened = await openRunFront(session, interrupt, {
       cli: attachCli!,
       claim,
       deps,
       redact,
+      layers: [cut, run.redact],
       held: () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])],
       // Held by both redactors, and carried for the run as its 1Password token is: the run's record is kept as the
       // run wrote it, and a read of it cuts the server's secrets alone, so a token the run prints is cut as the record
@@ -1024,6 +1027,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
           : {}),
         ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
         ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
+        // A background command still running holds the run past the grace: the loop's look says so (adapter-loop.ts).
+        alive: () => backgroundWatched(tools.hands),
+        ...(bounds?.attachBackgroundMs ? { backgroundMs: bounds.attachBackgroundMs } : {}),
         ...(bounds?.attachIdleMs ? { idleMs: bounds.attachIdleMs } : {}),
         notice: computerLine.notice,
         ...(run.clientsAttached ? { onClients: run.clientsAttached } : {}),
@@ -1348,6 +1354,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   return {
     adapter,
     ...(attached ? { attached } : {}),
+    hands: tools.hands,
     facts: factsOn(ownerFacts, chosen.model),
     session,
     input,

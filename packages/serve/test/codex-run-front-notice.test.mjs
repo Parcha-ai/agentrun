@@ -8,12 +8,13 @@ import { onceNotice, startRunFront } from "../dist/runner/codex-run-front.js";
 
 const KEPT = "The sandbox is ready: Linux (amd64), from Daytona. It's the same sandbox, as the wait left it.";
 
-/** A front on a session that answers a thread's start or resume with thread th-1, and every other request empty. */
-async function front(t, notice) {
+/** A front on a session that answers a thread's start or resume with thread th-1 (`more` in it), and every other request
+ *  empty. */
+async function front(t, notice, { more, ...options } = {}) {
   const opened = await startRunFront({
     session: {
       attach: (client) => ({
-        receive: (m) => client.send({ id: m.id, result: m.method === "thread/resume" || m.method === "thread/start" ? { thread: { id: "th-1", cwd: "/workspace" } } : {} }),
+        receive: (m) => client.send({ id: m.id, result: m.method === "thread/resume" || m.method === "thread/start" ? { thread: { id: "th-1", cwd: "/workspace", ...more } } : {} }),
         close: () => {},
       }),
     },
@@ -21,6 +22,7 @@ async function front(t, notice) {
     listen: { bind: "127.0.0.1" },
     redact: (text) => text,
     ...(notice ? { notice } : {}),
+    ...options,
   });
   t.after(() => opened.close());
   return opened;
@@ -41,7 +43,7 @@ async function client(t, opened) {
     // Whatever the front sends right after the answer has reached the client too.
     await new Promise((resolve) => setTimeout(resolve, 50));
   };
-  return { got, ask, warnings: () => got.filter((one) => one.method === "warning") };
+  return { ws, got, ask, warnings: () => got.filter((one) => one.method === "warning") };
 }
 
 const until = async (check, what, ms = 10_000) => {
@@ -51,7 +53,6 @@ const until = async (check, what, ms = 10_000) => {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 };
-
 
 test("a TUI attached after its claim took the kept computer back is told so once, on its thread, right after the answer that opened it; never again, to it or another client", async (t) => {
   const line = onceNotice();
@@ -115,3 +116,36 @@ test("the notice is told once per claim across its fronts: a client of the front
   await back.ask("thread/resume");
   assert.deepEqual(back.warnings(), [], "told once in the claim");
 });
+
+// A thread too large to redact at once goes out in its turn, off the event loop (run-front-queue.ts), and the notice waits
+// behind it: it counts as told once it was sent, never once it was taken.
+for (const [name, leaves] of [["the first client goes meanwhile: the next one is told", true], ["both stay: the first alone is told", false]]) {
+  test(`a notice that waits behind a large thread, ${name}, once`, async (t) => {
+    const line = onceNotice();
+    line.say(KEPT);
+    let release;
+    const cut = new Promise((resolve) => (release = resolve));
+    const opened = await front(t, line.notice, { more: { preview: "word ".repeat(5_000) }, ahead: async (make) => (await cut, make((text) => text)) });
+    line.bind(opened);
+    const [first, second] = [await client(t, opened), await client(t, opened)];
+    const asks = [first.ask("thread/resume")];
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    asks.push(second.ask("thread/resume"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(line.notice.words(), KEPT, "taken into a queue is not told");
+    if (leaves) {
+      asks.shift().catch(() => {});
+      first.ws.terminate();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(line.notice.words(), KEPT, "nor when its client went");
+    }
+    release();
+    await Promise.all(asks);
+    const [told, other] = leaves ? [second, first] : [first, second];
+    await until(() => told.warnings().length === 1, "told");
+    assert.ok(told.got.findIndex((one) => one.method === "warning") > told.got.findIndex((one) => one.result?.thread), "after its thread");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual([told.warnings().length, other.warnings().length], [1, 0]);
+    assert.equal(line.notice.words(), undefined);
+  });
+}
