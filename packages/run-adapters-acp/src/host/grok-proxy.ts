@@ -24,7 +24,7 @@
 // The proxy asks the session's booking before each paid request and books it once it answers, priced by the host's
 // `price`, as Goose's does (goosePolicy, whose reading of usage, limits and notes this policy keeps).
 import { randomBytes } from "node:crypto";
-import { outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, wordsErrorOf } from "@parcha/agentrun-kernel/host";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
 import { deltaBytesOf, goosePolicy, gooseRoutes, gooseUsage, type GooseProvider } from "./goose-proxy.js";
@@ -247,7 +247,8 @@ const NOT_A_STREAM = "acp: a model answer is a JSON body, not an event stream; G
 const NO_EVENT = "acp: a model answer sent bytes but no event the check could read; Grok gets a broken answer";
 
 /** A Messages stream with its tool calls checked (grokCallAllowed). Only the Messages events pass (STREAM_EVENTS), each
- *  rewritten whole (one `event:` and one `data:` line) from the fields it may hold; one that does not parse is dropped. A
+ *  rewritten whole (one `event:` and one `data:` line) from the fields it may hold; one that does not parse is dropped,
+ *  but an error event whose data is words, not JSON (a translation's failure, wordsErrorOf), which goes on as its words. A
  *  call is held from its block's start to its stop (a ping goes on for each piece held, so the stream is never silent),
  *  then passed on as one piece, or renamed GROK_REFUSED_TOOL with no input; a call whose block never stopped never
  *  reaches Grok. A block of another type than text and thinking is dropped. A delta or a stop passes only for a text or
@@ -301,7 +302,7 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
   let came = false;
   let looked = false;
   let read = false;
-  /** Whether a terminal event (the provider's error, or message_stop) went on to Grok. */
+  /** Whether a terminal event (the provider's error, a translation's in words too, or message_stop) went on to Grok. */
   let ended = false;
   let holding = 0;
   const release = (call: Held): string[] => {
@@ -328,7 +329,13 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     try {
       event = JSON.parse(text.split("\n").filter((each) => each.startsWith("data:")).map((each) => each.slice(5)).join("\n"));
     } catch {
-      return [];
+      // A translation's failure in words (wordsErrorOf, as the proxy reads one): it goes on as those words, so Grok is told
+      // why its answer ended and the booking says it ended in an error. Words are never an event Grok could act on.
+      const words = wordsErrorOf(text);
+      if (words === undefined) return [];
+      read = true;
+      ended = true;
+      return [`event: error\n${words.split("\n").map((each) => `data: ${each}`).join("\n")}\n\n`];
     }
     if (!isPlain(event)) return [];
     read = true;

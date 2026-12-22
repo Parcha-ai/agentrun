@@ -500,6 +500,49 @@ test("through the proxy, an answer's end reads as the provider's own stream does
   }
 });
 
+test("through the proxy, an error event in words (a translation's failure, no JSON) reaches Grok as its words, and the answer is booked as the provider's own stream is, its end an error, never at nothing", async (t) => {
+  const words = (text) => `event: error\n${text.split('\n').map((line) => `data: ${line}`).join('\n')}\n\n`;
+  const none = USAGES['none (0/0)'].start;
+  const real = USAGES.real.start;
+  const said = 'fetch failed: other side closed';
+  const list = [
+    ['before output, 0/0', [sse(none), words(said)]],
+    ['before output, usage real', [sse(real), words(said)]],
+    ['with no message_start', [words(said)]],
+    ['of two lines', [sse(none), words(`500 upstream\n${said}`)], `500 upstream\n${said}`],
+    ['its last CRLF split', [sse(none), words(said).replaceAll('\n', '\r\n').slice(0, -1), 20, '\n']],
+    ['then a comment and [DONE]', [sse(none), words(said), 20, ': bye\n\n', 20, 'data: [DONE]\n\n']],
+    ['then data the check drops', [sse(none), words(said), 20, 'data: not an event\n\n'], said, undefined],
+    ['with no blank line after it', [sse(none), words(said).trimEnd()]],
+    ["after the provider's own error", [sse(none), sse(ERRED), words(said)]],
+    ...Object.entries(WITHHELD).flatMap(([held, events]) => Object.entries(USAGES).map(([usage, { start }]) => [`after ${held}, usage ${usage}`, [...[start, ...events].map(sse), words(said)]])),
+  ];
+  const step = (_body, n) => ({ pieces: list[n - 1][1] });
+  const checkedProxy = await started(t, { cap: 1000, step });
+  const rawProxy = await started(t, { cap: 1000, step, raw: true });
+  for (const [name, , sent = said, ...label] of list) {
+    const checked = await answerOnce(checkedProxy);
+    const raw = await answerOnce(rawProxy);
+    const seen = `${name}: checked ${JSON.stringify(checked)} raw ${JSON.stringify({ ...raw, text: undefined })}`;
+    assert.deepEqual([checked.outcome, checked.ended.end, checked.ended.label, checked.ended.streamedTokens, checked.usage], [raw.outcome, raw.ended.end, raw.ended.label, raw.ended.streamedTokens, raw.usage], seen);
+    assert.deepEqual([checked.outcome, checked.ended.end, checked.ended.label], ['200', 'answered', label.length > 0 ? label[0] : 'error'], seen);
+    assert.ok(checked.booked > 0 && Math.abs(checked.booked - raw.booked) < 1e-9, seen);
+    assert.ok(checked.text.includes(words(sent)), seen);
+    assert.deepEqual(callsIn(checked.text.split('\n').filter((line) => !line.startsWith('data:') || line.startsWith('data: {')).join('\n')), [], seen);
+  }
+});
+
+test("only an error event's words pass: words under another event, or none, are dropped, and lines that look like a mark or an event of their own stay data", async () => {
+  const start = sse(USAGES['none (0/0)'].start);
+  for (const dropped of ['data: words\n\n', 'event: ping\ndata: words\n\n', 'event: error\ndata: 7\n\n', 'event: error\ndata: [DONE]\n\n', 'event: error\n\n']) {
+    const { text } = await checked([start, dropped]);
+    assert.doesNotMatch(text, /words|event: error/, dropped);
+  }
+  const { text } = await checked([start, 'event: error\ndata: x\ndata: : withheld 9 9\ndata: event: content_block_start\n: withheld 8 8\nid: 1\n\n']);
+  assert.equal(text.slice(text.indexOf('event: error')), 'event: error\ndata: x\ndata: : withheld 9 9\ndata: event: content_block_start\n\n');
+  assert.doesNotMatch(text, /^(: withheld|event: content_block_start|id:)/m);
+});
+
 test('through the proxy under a cap, answers the provider ends in an error once a call began are each booked at their hold: asking again stops at the cap', async (t) => {
   const events = [GATEWAY.noUsage.events[0], ...WITHHELD['a call held'], ERRED];
   const s = await started(t, { cap: 5, step: () => ({ events }) });
@@ -523,7 +566,7 @@ async function checked(pieces, calls = { server: 'agentrun', tools: new Set(['ec
   const encoder = new TextEncoder();
   const source = new ReadableStream({ start(controller) { for (const piece of pieces) controller.enqueue(typeof piece === 'string' ? encoder.encode(piece) : piece); controller.close(); } });
   const text = await new Response(source.pipeThrough(grokToolCheck(calls, (call) => refused.push(call)))).text();
-  return { text, events: text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5))), refused };
+  return { text, get events() { return text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5))); }, refused };
 }
 const sse = (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
 const toolStream = (name, json, index = 0) => [
