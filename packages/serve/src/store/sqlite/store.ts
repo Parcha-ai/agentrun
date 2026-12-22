@@ -2225,8 +2225,8 @@ class SqliteStore implements Store, LeaseStore {
         const listing = readableJson(d, "runs.listing"); // its title is a run's own text
         const item = (...path: string[]) => ["item", ...path];
         // Paused with nothing to do, from the row alone (idle-pause.ts), so it is listed from the moment it parks, before
-        // any list builds its listing again. A message waiting for a runner has woken it.
-        const paused = `(runs.state = 'parked' AND runs.summary = ? AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.kind = 'steer'
+        // any list builds its listing again. A message or a stop waiting for a runner has woken it.
+        const paused = `(runs.state = 'parked' AND runs.summary = ? AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.kind IN ('steer', 'stop')
                 AND commands.taken_at IS NULL AND commands.refused IS NULL))`;
         const rows = await db.all<{ id: string; agent_id: string; state: string | null; cost_usd: number | string | null; cap_usd: number | string | null; behind: number; held: number; paused: number }>(
           `SELECT runs.id, runs.agent_id, ${d.jsonText(listing, item("state"))} AS state, ${d.jsonNumber(listing, item("cost", "usd"))} AS cost_usd,

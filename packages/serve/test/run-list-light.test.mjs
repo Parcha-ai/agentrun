@@ -165,10 +165,9 @@ test("a workspace's light list holds its own runs alone", { timeout: 120_000 }, 
   assert.notEqual((await read(scoped)).status, 200, "a workspace token names its workspace");
 });
 
-test("a run paused idle is in the light list from the moment it parks, idle_paused, until a message waits for it", { timeout: 120_000 }, async (t) => {
-  const { api, store, seen, listingSettled } = await lightServer(t);
-  const { claim } = await working(store, "idle", 1);
-  // Its turn over, as a run paused idle always is.
+/** A run `id` paused idle: its turn over, as one always is, then parked and let go. */
+async function pausedIdle(store, id, startedAt, listingSettled) {
+  const { claim } = await working(store, id, startedAt);
   const journal = store.journal(claim);
   const after = async (kind, model) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, model: [{ ...model, timestamp: 0 }] } });
   await commitWrites(journal, [
@@ -178,6 +177,11 @@ test("a run paused idle is in the light list from the moment it parks, idle_paus
   await listingSettled();
   await store.runs.update(claim, { state: "parked", summary: IDLE_PAUSED_WORDS });
   await store.release(claim);
+}
+
+test("a run paused idle is in the light list from the moment it parks, idle_paused, until a message waits for it", { timeout: 120_000 }, async (t) => {
+  const { api, store, seen, listingSettled } = await lightServer(t);
+  await pausedIdle(store, "idle", 1, listingSettled);
   seen.on = true;
   const paused = await api("GET", LIGHT);
   seen.on = false;
@@ -191,6 +195,20 @@ test("a run paused idle is in the light list from the moment it parks, idle_paus
   await store.command("idle", { kind: "steer", body: { content: "go on", answers: false } });
   assert.deepEqual((await api("GET", LIGHT)).body.working.filter((run) => run.idle_paused), [], "a message waiting has woken it");
   assert.equal((await api("GET", "/runs/idle")).body.idle_paused, undefined, "and the run's own read says so");
+});
+
+test("a run paused idle leaves the light list from a person's stop on, with no runner there to end it", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await lightServer(t);
+  await pausedIdle(store, "idle", 1, listingSettled);
+  await pausedIdle(store, "other", 2, listingSettled);
+  const listed = async () => (await api("GET", LIGHT)).body.working.map((run) => [run.run_id, run.idle_paused]);
+  assert.deepEqual(await listed(), [["other", true], ["idle", true]]);
+  assert.equal((await api("POST", "/runs/idle/stop", {})).status, 200);
+  assert.deepEqual(await listed(), [["other", true]], "right after the stop");
+  const read = (await api("GET", "/runs/idle")).body;
+  assert.deepEqual([read.status, read.idle_paused], ["input_required", undefined], "as the run's own read says");
+  await listingSettled();
+  assert.deepEqual(await listed(), [["other", true]], "once its listing is built again");
 });
 
 test("a run's read says it waits for a runner only while one is up and it reads queued or working", { timeout: 120_000 }, async (t) => {
