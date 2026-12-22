@@ -480,6 +480,39 @@ test("a workflow step is given no structured content that result moderation has 
   assert.deepEqual([failed.isError, textOf(failed)], [true, "1 deal."]);
 });
 
+test("a workflow step is given no answer the run's redactor cut into, and an answer's length is its own, not the redactor's", async (t) => {
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  const HELD = `not-a-secret-${"held-value-0123456789"}`;
+  // A mail as a mail API answers it, its attachment base64url: one run the redactor can't read through.
+  const blob = Buffer.from("%PDF-1.7 invoice line ".repeat(6_000)).toString("base64url");
+  const mail = { id: "m1", subject: "Invoice", attachment: { filename: "invoice.pdf", data: blob } };
+  const answers = {
+    compact: JSON.stringify(mail),
+    laid_out: JSON.stringify(mail, null, 2),
+    over: JSON.stringify({ ...mail, attachment: { ...mail.attachment, data: blob.repeat(4) } }),
+    held: JSON.stringify({ note: `the key is ${HELD}` }),
+  };
+  for (const [name, text] of Object.entries(answers)) fake.tools[name] = { description: name, input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text }] }) };
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const redact = heldRedactor(keepText);
+  redact.hold([HELD]);
+  const gateway = mcpGateway({ redact, pin: { fake: { url: fake.url, tools: Object.keys(answers).map((name) => ({ name, inputSchema: schema })) } }, credentials: { fake: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } }, work: () => tmpdir() });
+  const call = (tool, whole = true) => gateway.call("fake", tool, {}, { signal: signal(), whole });
+  for (const tool of ["compact", "laid_out"]) {
+    const said = await call(tool);
+    assert.equal(said.isError, true, `${tool}: ${textOf(said).slice(0, 200)}`);
+    assert.match(textOf(said), new RegExp(`^mcp:fake/${tool} ran, and the run withheld its answer from the step`));
+  }
+  const over = await call("over");
+  assert.equal(over.isError, true, textOf(over).slice(0, 200));
+  assert.match(textOf(over), new RegExp(`^mcp:fake/over ran, and its answer is ${answers.over.length} characters, more than the 500000`));
+  // A held value is cut where it stands, and the rest of the answer is the step's, whole.
+  const held = await call("held");
+  assert.equal(held.isError, undefined, textOf(held));
+  assert.deepEqual(JSON.parse(textOf(held)), { note: "the key is [redacted]" });
+});
+
 test("a token refreshed while a call is out is scrubbed too: its request carries the new one, and a server that echoes it never shows it in the answer, the error or the run's files", async (t) => {
   const OLD = `not-a-secret-${"refresh-old-0123456"}`;
   const NEW = `not-a-secret-${"refresh-new-6543210"}`;

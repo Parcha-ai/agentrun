@@ -219,6 +219,17 @@ test("an answer with an image beside its JSON gives the step the JSON whole, and
   assert.match(unread.error.message, /save_note ran, and its answer is not JSON and holds 1 block that is not text/);
 });
 
+test("an answer the run's redactor can't show whole fails its step, never handed on as words", { timeout: 60_000 }, async (t) => {
+  const { api, fake } = await connected(t);
+  // A mail with an attachment, as a mail API answers it: base64url the run's redactor can't read through.
+  const blob = Buffer.from("%PDF-1.7 invoice line ".repeat(6_000)).toString("base64url");
+  fake.tools.save_note.run = ({ line }) => ({ content: [{ type: "text", text: JSON.stringify({ successful: true, data: { line, attachment: blob } }) }] });
+  await saved(api, "attached", oneStep(callStep(WRITE, { line: "{note}" }), { type: "object" }), allow(WRITE));
+  const view = await ran(api, "attached");
+  assert.equal(view.status, "failed", JSON.stringify(view.result));
+  assert.match(view.error.message, /mcp:fake\/save_note ran, and the run withheld its answer from the step/);
+});
+
 test("a tool that only reads runs without asking where its server's reads are allowed, and one that writes still asks", { timeout: 60_000 }, async (t) => {
   const { api, calls } = await connected(t);
   assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "ask", allow_reads: true } })).status, 200);
