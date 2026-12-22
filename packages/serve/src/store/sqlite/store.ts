@@ -22,7 +22,7 @@ import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { randomUUID } from "node:crypto";
 import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
 import { JournalPositionChanged, TurnConflict } from "../store.js";
-import { commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
+import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
@@ -1153,12 +1153,14 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
 }
 
 /** An agent's own rows no tombstone keeps (its learning, under its learning locks: dropAgentLearning; its saved sign-ins
- *  and their tombstones), gone: what an agent's purge (Agents.purge) and its delete (Agents.remove) both drop. */
+ *  and their tombstones; the receipt of the keyed create that made it), gone: what an agent's purge (Agents.purge) and its
+ *  delete (Agents.remove) both drop. */
 async function dropAgentPrivate(tx: Tx, agentId: string): Promise<void> {
   await tx.run("DELETE FROM learning WHERE agent_id = ?", agentId);
   await dropAgentLearning(tx, agentId);
   await tx.run("DELETE FROM sign_ins WHERE agent_id = ?", agentId);
   await tx.run("DELETE FROM sign_in_tombstones WHERE agent_id = ?", agentId);
+  await tx.run(`DELETE FROM idempotency WHERE scope = ? AND ${tx.dialect.jsonText("response", ["answer", "body", "id"])} = ?`, AGENT_CREATES, agentId);
 }
 
 /** The suffix, after the database file's name, of the marker secureRewrite writes before a rewrite (and a purge before its
@@ -1377,8 +1379,9 @@ class SqliteStore implements Store, LeaseStore {
           await tx.run("INSERT INTO agents (id, name, description, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, description = excluded.description", id, name, description, now());
         });
       },
-      create: async (agent, firstRevision) => {
+      create: async (agent, firstRevision, receipt) => {
         await db.transaction(async (tx) => {
+          if (receipt) await claimCreate(tx, receipt, agent.id, now);
           const at = now();
           await insertAgent(tx, agent, at);
           await insertRevision(tx, agent.id, firstRevision, at);
@@ -1558,9 +1561,10 @@ class SqliteStore implements Store, LeaseStore {
       },
       list: async (agentId) => (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE agent_id = ? ORDER BY name`, agentId)).map(triggerOf),
       all: async () => (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers ORDER BY created_at, id`)).map(triggerOf),
-      create: async (t, scopes = []) => {
+      create: async (t, scopes = [], receipt) => {
         const at = now();
         const row = await db.transaction(async (tx) => {
+          if (receipt) await claimCreate(tx, receipt, t.id, now);
           // A trigger belongs to an agent the store holds: refused in words, never a bare foreign-key failure.
           if (!(await tx.get<{ id: string }>("SELECT id FROM agents WHERE id = ?", t.agentId))) throw new StoreConstraint(`no agent ${t.agentId}: a trigger belongs to an agent the store holds`);
           // None for an agent being deleted, off too: an off trigger may hold a registration upstream (Composio's) that
