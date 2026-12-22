@@ -6594,7 +6594,10 @@ login token the host hands for that run, never on a key. This server keeps no cr
 the launch hook at the moment the run needs it, sealed by the host to a key pair that only the run's own process holds.
 The server, the store's relay and the runner carry ciphertext alone.
 
-1. **Where.** Only on a runner whose runs are each a user of their own (`run_isolation` `uid`): the run's own process
+1. **Where.** Only on a runner whose runs are each a user of their own (`run_isolation` `uid`). Each runner says so in the
+   store, and a server with no runner of its own (`--no-runner`) goes by that: it refuses the start while a live runner
+   runs its runs as one user (422 `model_login_isolation`) or has not said (503, one of an earlier build, or one that is
+   starting). While none is there the run queues, as any run does. The runner checks again at its claim. The run's own process
    (its worker) makes a new X25519 key pair at each claim and keeps the private key in memory, never on disk or in an
    argument. A claim anywhere else is refused (`claim-refused`, cause `refused`), and one on a server with no launch
    hook is refused with cause `harness_signin` and code `model_login_no_host`.
@@ -8917,7 +8920,8 @@ carries no cost at all, as from a provider that does not price the model. The te
   remaining object or the check fails. The helper leaves the objects alone. A restarted runner checks again before
   using the slot. Per-run users require the matching helper and readable tables under `/proc/sysvipc`. If the helper
   cannot read their headers at startup, the runner refuses to claim work.
-  `GET /v2/capabilities` says `run_isolation: "uid"`. A runner shared by many customers: see the threat model,
+  `GET /v2/capabilities` says `run_isolation: "uid"`, on a server with no runner of its own as its live runners say it
+  of theirs. A runner shared by many customers: see the threat model,
   [docs/multi-tenant-runners.md](../../docs/multi-tenant-runners.md).
 - The AgentRun image defaults to `AGENTRUN_RUN_USER=slot` even when the setting is empty. If the image is missing
   `agentrun-runas`, its runner refuses to claim runs. Restore the helper or reinstall the image.

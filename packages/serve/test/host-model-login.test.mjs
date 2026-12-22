@@ -28,6 +28,7 @@ import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe,
 const envelope = await import("../dist/model-login-envelope.js");
 const { modelAccessOf, MODEL_LOGIN_FAILURES: F } = await import("../dist/model-access.js");
 const { HOST_LOGIN_MARGIN_MS, HostModelLoginRefused, hostModelLogin, runnerModelLogin } = await import("../dist/runner/host-model-login.js");
+const { keepPresence, MODEL_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
 const { mintSecret } = await import("../dist/standard-webhooks.js");
 const { launchBody } = await import("../dist/run-launch.js");
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
@@ -420,6 +421,61 @@ test("a host login reaches the local Messages fake through the pinned CLI and re
     assert.deepEqual([line.billing, line.billable, line.usd, line.charged_by], ["plan", false, 0, null]);
     assert.ok(line.quantity > 0);
   }
+});
+
+/** A server with no runner of its own, its host and an agent; `start` starts a run on the host's login over the API, once
+ *  the server says it takes one. */
+async function apartServer(t) {
+  withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+  const made = await relayed(t);
+  const api = client(made.server.baseUrl, made.server.token);
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5" })))).status, 201);
+  // This checkout's version is the last release's, which a server reads as a build before model_access: say one after it.
+  const released = async () => { for (const row of await made.store.runners.live(60_000)) await made.store.runners.put({ ...row, version: MODEL_LOGIN_FLOOR }); };
+  const start = async () => {
+    for (const end = Date.now() + 15_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+      await released();
+      const { run_isolation: isolation, features } = (await api("GET", "/capabilities")).body;
+      if (isolation === "uid" && features.model_login) break;
+      assert.ok(Date.now() < end, `${isolation}, ${features.model_login}`);
+    }
+    const run = await whenFree(() => api("POST", "/agents/coder/runs", { input: { content: "Do the task." }, model_access: { kind: "host_login", provider: "claude", connection_id: "conn-ok", generation: 5 } }));
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    return run.body.run_id;
+  };
+  return { ...made, api, start };
+}
+
+test("a server with no runner of its own takes a start with model_access while its runner says its runs are users of their own, and the run gets its host's login", {
+  timeout: 240_000, skip: !claudeAgentExecutable() && "no pinned Claude CLI here",
+}, async (t) => {
+  const { api, start, data, runnerData, host, dir } = await apartServer(t);
+  const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
+  t.after(() => fake.close());
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
+  t.after(() => close());
+  const runId = await start();
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.equal(host.asks[0].answered, "sealed A");
+});
+
+test("a runner that runs its runs as one user, there only after the start was taken, refuses the run at its claim and asks for no login", { timeout: 120_000 }, async (t) => {
+  const { api, start, store, data, runnerData, host } = await apartServer(t);
+  const before = keepPresence(store.runners, "before", null, { settings: store.settings, isolation: "uid" });
+  t.after(() => before.close());
+  const runId = await start();
+  await before.close();
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "process", why: "a test's runner" } } });
+  t.after(() => close());
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "failed", JSON.stringify(view));
+  assert.match(JSON.stringify(view.error), /a user of its own/);
+  assert.deepEqual(host.asks, [], "the host was asked for nothing");
 });
 
 for (const connection of ["conn-ok", "conn-revoked"]) {

@@ -110,6 +110,9 @@ export const modelAccessBody = (access: ModelAccess): Json => ({ kind: access.ki
 
 const issue = (code: string, message: string, reason = "not_allowed", fix?: string): InputIssue => ({ field: MODEL_ACCESS_FIELD, reason, code, message, ...(fix ? { fix } : {}) });
 
+/** The refusal where `why`: a run on its host's login would share its user with other runs. */
+export const isolationIssue = (why: string): InputIssue => issue(MODEL_ACCESS_CODES.isolation, `model_access needs each run to run as a user of its own (run isolation uid), so no other run reads its login, and ${why}.`, "not_allowed", "Remove model_access, or start the run on a server where capabilities.features.model_login is true.");
+
 /** What this server lacks to take a run on its host's login: its host (a launch hook) and a user of its own per run. */
 export type ModelLoginHost = { readonly launchHook: boolean; readonly isolation: "uid" | "process" };
 
@@ -126,7 +129,7 @@ export function modelAccessBodyIssues(body: Record<string, unknown>, host: Model
   }
   const out: InputIssue[] = [];
   if (!host.launchHook) out.push(issue(MODEL_ACCESS_CODES.noHost, "model_access runs the run on a model login its host supplies, and this server has no host to supply one (no launch hook: AGENTRUN_LAUNCH_HOOK_URL and AGENTRUN_LAUNCH_HOOK_SECRET).", "not_allowed", "Remove model_access, or start the run on a server where capabilities.features.model_login is true."));
-  if (host.isolation !== "uid") out.push(issue(MODEL_ACCESS_CODES.isolation, "model_access needs each run to run as a user of its own (run isolation uid), so no other run reads its login, and this server runs every run as one user.", "not_allowed", "Remove model_access, or start the run on a server where capabilities.features.model_login is true."));
+  if (host.isolation !== "uid") out.push(isolationIssue("this server runs every run as one user"));
   const modes = (["pane", "hold", "hold_minutes", "media_program", "trigger_firing"] as const).filter((field) => body[field] !== undefined);
   for (const field of modes) out.push(issue(MODEL_ACCESS_CODES.mode, `A run on its host's model login runs as one agent's run on the runner, so it takes no ${field}.`, "not_allowed", `Remove ${field}, or model_access.`));
   if (body.learning !== undefined) out.push(issue(MODEL_ACCESS_CODES.learning, "A run on its host's model login never learns: learning spends model requests on a key, never on the login.", "not_allowed", "Remove learning, or model_access."));
