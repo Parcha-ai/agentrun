@@ -68,13 +68,13 @@ export const conformance = () => import("./conformance/cube.js");
 
 /**
  * Cube's machines as a MachineHost (./host.ts): E2B's host over the cluster's API, made with Cube's descriptor, the
- * janitor's lifetime and the cluster's arch (E2BCompatible). Nothing else of its own.
+ * janitor's lifetime, the provider's configured cap (what the janitor reads a deadline against) and the cluster's arch (E2BCompatible). Nothing else of its own.
  */
 class CubeHost extends E2BHost implements MachineHost {
 	readonly descriptor: HostDescriptor = CUBE;
 
-	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, arch: "amd64" | "arm64") {
-		super(Sandbox, connection, requestMs, "exec", fetch, undefined, { descriptor: CUBE, maxLifetimeMs: MAX_LIFETIME_MS, arch });
+	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, arch: "amd64" | "arm64", sweepCapMs?: number) {
+		super(Sandbox, connection, requestMs, "exec", fetch, undefined, { descriptor: CUBE, maxLifetimeMs: MAX_LIFETIME_MS, arch, ...(sweepCapMs === undefined ? {} : { sweepCapMs }) });
 	}
 }
 
@@ -105,7 +105,7 @@ export class CubeProvider extends HostedProvider {
 		const named = typeof template === "string" ? template.trim() : template;
 		if (typeof named !== "string" || !TEMPLATE.test(named)) throw new Error(`the Cube template (CUBE_TEMPLATE_ID) is the id of a template registered on the cluster, such as "tpl-0123abcd", not ${JSON.stringify(template)}`);
 		if (arch !== "amd64" && arch !== "arm64") throw new Error(`options.arch is amd64 or arm64, the cluster's machines', not ${JSON.stringify(arch)}`);
-		super(new CubeHost(Sandbox, connectionOptions({ apiKey, domain, apiUrl: api }), timeoutsOf(rest.timeouts).requestMs, arch), { ...rest, kind, maxLifetimeMs });
+		super(new CubeHost(Sandbox, connectionOptions({ apiKey, domain, apiUrl: api }), timeoutsOf(rest.timeouts).requestMs, arch, maxLifetimeMs), { ...rest, kind, maxLifetimeMs });
 		this.#template = named;
 	}
 }

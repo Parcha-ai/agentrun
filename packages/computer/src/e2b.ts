@@ -121,6 +121,11 @@ export interface E2BCompatible {
 	/** The longest the janitor lets a machine live, with no vendor cap above it. */
 	maxLifetimeMs: number;
 	arch: "amd64" | "arm64";
+	/**
+	 * The provider's configured cap, at most maxLifetimeMs: the one the janitor's sweep reads a deadline against
+	 * (capabilities().maxLifetimeMs), so an unknown machine's deadline is read the same way here (machineOf).
+	 */
+	sweepCapMs?: number;
 }
 
 const DEFAULT_DOMAIN = "e2b.app";
@@ -316,14 +321,14 @@ export class E2BHost implements MachineHost {
 	readonly #sandboxes = new Map<string, Sandbox>();
 	/** A compatible cloud's: the janitor ends its machines, and its timer is off (E2BCompatible). */
 	readonly #janitor: boolean;
-	/** The most a compatible cloud's computer may live, when #janitor: what its deadline is read against (machineOf). */
+	/** The cap a compatible cloud's deadline is read against, when #janitor, as the janitor reads it (machineOf). */
 	readonly #janitorMs: number | undefined;
 
 	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, connect: "exec" | "dial", fetcher: typeof fetch, TemplateSdk?: E2BTemplateClass, compatible?: E2BCompatible) {
 		this.#Sandbox = Sandbox as SdkSandboxClass;
 		if (compatible) this.descriptor = compatible.descriptor;
 		this.#janitor = compatible !== undefined;
-		this.#janitorMs = compatible?.maxLifetimeMs;
+		this.#janitorMs = compatible ? (compatible.sweepCapMs ?? compatible.maxLifetimeMs) : undefined;
 		const templates = TemplateSdk as Partial<Pick<SdkTemplate, "build" | "exists">> | undefined;
 		// A caller's image from a spec, where the SDK's Template builds one: exec alone, as a dial machine's start is the box
 		// template's agentrun-dial. E2B's alone: a compatible cloud builds its templates its own way.

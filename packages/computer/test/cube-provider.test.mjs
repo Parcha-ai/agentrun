@@ -228,6 +228,24 @@ test("a sandbox Cube reads unknown past its deadline stays in provider.list(), a
 	assert.ok(rec.calls.some(([name, id]) => name === "Sandbox.kill" && id === "sbx-unknown"), "the sandbox itself was killed");
 });
 
+test("an unknown sandbox whose deadline is past the provider's configured cap (the janitor's reading) is stopped and swept, not waited on", async () => {
+	const { sweep } = await import("../dist/janitor.js");
+	const deadline = new Date(Date.now() + 2 * 86_400_000).toISOString();
+	const labels = { [COMPUTER]: "1", "agentrun.computer.name": "computer-0123456789ab", "agentrun.computer.deadline": deadline };
+	const info = { sandboxId: "sbx-over", templateId: TEMPLATE, metadata: labels, startedAt: new Date(), state: "unknown" };
+	let killed = false;
+	const gone = () => { throw Object.assign(new Error("sandbox not found"), { name: "SandboxNotFoundError" }); };
+	const { provider } = setup({ maxLifetimeMs: 86_400_000 }, {
+		list: () => (killed ? [] : [info]),
+		"Sandbox.getInfo": () => (killed ? gone() : info),
+		"Sandbox.kill": () => (killed = true),
+	});
+	assert.equal((await provider.host.get("sbx-over", { timeoutMs: 1_000 })).state, "stopped", "two days out is past a one-day cap: unreadable to the janitor");
+	const swept = await sweep(provider);
+	assert.equal(swept.ok, true, JSON.stringify(swept));
+	assert.deepEqual(swept.value.deleted, ["computer-0123456789ab"]);
+});
+
 test("check() refuses an image that is not a template's id or name, in Cube's words, with no call", () => {
 	const { provider, rec } = setup();
 	const spec = { image: TEMPLATE, lifetimeMs: 600_000, network: "none" };
