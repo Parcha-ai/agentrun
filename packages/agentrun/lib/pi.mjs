@@ -9,13 +9,14 @@
 // while a client is attached and a short while after the last one leaves, then ends as any run does; a message (the
 // console's, `agentrun runs message`) continues one that ended. The agent is chosen as `agentrun claude` chooses its own
 // (pane.mjs startPaneRun), on the pi harness. The server attaches a terminal to a pi run only on a sandbox, so every
-// agent this runs is checked for one, and the one made for the person names one, on PI_MODEL.
+// agent this runs is checked for one, and the one made for the person names one (on AgentRun cloud, on PI_MODEL).
 import { attachOf, refusal } from "./claude.mjs";
 import { endedFirst, QUIET, startingSignals } from "./codex.mjs";
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, attachPath, call, cancelUnattached, endOf, goOn, ID, paneUp, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
-/** The model of the agent this command makes when there is none to run. */
+/** The model of the agent this command makes on AgentRun cloud when there is none to run. Any other server's own model is
+ *  the one its agents are made on: it may reach no other. */
 export const PI_MODEL = "particle-1";
 /** How long the CLI reads a run whose socket closed, for its status's words alone. */
 const END_READ_MS = 2_000;
@@ -26,7 +27,7 @@ export const PI = {
   summary: "pi's TUI as a client of a new run on the pi harness, on a sandbox (its loop and tools run in AgentRun)",
   route: "POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/pi",
   help: [
-    ["--agent AGENT_ID", `the agent to start a run of, on the pi harness with a sandbox computer (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi; on AgentRun cloud, AGENTRUN_PI_AGENT, else the pi agent made for you in the workspace, made when there is none. One made runs on a sandbox, on ${PI_MODEL})`],
+    ["--agent AGENT_ID", `the agent to start a run of, on the pi harness with a sandbox computer (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi; on AgentRun cloud, AGENTRUN_PI_AGENT, else the pi agent made for you in the workspace, made when there is none. One made runs on a sandbox; on AgentRun cloud, on ${PI_MODEL})`],
     ["--run RUN_ID", "attach to a run on the pi harness, on a sandbox, that is still going, at its conversation"],
     ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message)"],
     ["--max-cost-usd USD", "the run's cap"],
@@ -106,8 +107,10 @@ export const PI = {
     let heard = false;
     // Each dial is claude.mjs attachOf's: this CLI's token in the handshake's header, and a refusal thrown in the server's
     // words, which ends the TUI. Node's WebSocket would close a refused handshake as 1006, which the TUI dials again at.
+    // One for the whole TUI: it knows the run was attached, so a server gone for a while is dialed until it is back.
+    let dial;
     const attach = async ({ signal }) => {
-      const ws = await attachOf(target, path, { signal })();
+      const ws = await (dial ??= attachOf(target, path, { signal }))();
       ws.addEventListener("message", () => void (heard = true), { once: true });
       return ws;
     };

@@ -240,8 +240,8 @@ export async function checkPaneAgent({ cli, target, io, say, agent, harness = "c
  *  else one made now. Agents bound to it on other harnesses alone refuse the start, in words, before any run: a run of
  *  one runs its own harness, which the CLI's client never attaches to. A new one runs `harness` on a sandbox with the repo bound (the pane checks it out in its workspace),
  *  on the computer of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is a sandbox
- *  (a pane needs one), else an E2B sandbox; on that agent's model when it names one, whatever its computer, else `madeOn`
- *  (none: the server's). Its id is the repo's name, made unique
+ *  (a pane needs one), else an E2B sandbox; on that agent's model when it names one, whatever its computer, else the
+ *  server's. Its id is the repo's name, made unique
  *  (agentIdOf); an id taken meanwhile (by an archived agent, or another pane CLI in the same checkout) reads the list
  *  again, which may now hold the repo's agent, before the next is tried. `pane`, the pane the start asks for (--pane):
  *  a name other than main is checked against the server before an agent is made (namedPaneCheck), so a start the server
@@ -249,7 +249,7 @@ export async function checkPaneAgent({ cli, target, io, say, agent, harness = "c
  *  any listed. A server with none listed is read for the new agent's id, which tells an older server (no such route)
  *  apart; a current one answers that read with a 404 of its own, which says nothing of its panes, and no other route
  *  says how many an agent may have: the start is refused, no agent made. So is a start whose read is refused otherwise. */
-export async function repoAgent({ cli, target, io, repo, name, harness, fallback, pane, madeOn }) {
+export async function repoAgent({ cli, target, io, repo, name, harness, fallback, pane }) {
   const say = `agentrun ${name}`;
   let checked = false;
   for (let tries = 0, taken = new Set(); tries < ID_TRIES; tries++) {
@@ -281,7 +281,7 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
     const base = agents.find((agent) => agent?.agent_id === fallback)?.definition;
     const computer = base?.computer?.kind === "sandbox" ? base.computer : { kind: "sandbox", provider: SANDBOX_PROVIDER };
     // `checkout: repository`: the server checks the repo out in each run's folder before its first turn (runner/pr-checkout.ts).
-    const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace/repo.`, harness, computer, ...(typeof base?.model === "string" ? { model: base.model } : madeOn ? { model: madeOn } : {}), repo, checkout: "repository" };
+    const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace/repo.`, harness, computer, ...(typeof base?.model === "string" ? { model: base.model } : {}), repo, checkout: "repository" };
     const made = await call(cli, target, io, "POST", "/agents", { definition });
     if (made.refused?.code === "agent_exists") {
       taken.add(id);
@@ -655,8 +655,8 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
  *  `made` false for a run the server answered with as existing (one joined, not this command's), `model` the one a run of
  *  this command's was started on, when known. The agent: --agent; else the one
  *  bound to this checkout's GitHub repo (repoAgent); else `variable`, else the agent named `name`. On AgentRun cloud, which
- *  binds no repo and scopes ids to the workspace: `variable`, else the caller's own (ownAgent). An agent made here is made
- *  on `madeOn`, when given (repoAgent and ownAgent say how). Every agent but the repo's
+ *  binds no repo and scopes ids to the workspace: `variable`, else the caller's own (ownAgent). The caller's own is made
+ *  on `madeOn`, when given. Every agent but the repo's
  *  (which repoAgent checked from the list it read) is read before any run, the caller's own on AgentRun cloud too, and
  *  refused in words unless it suits the TUI (checkPaneAgent). A read that fails refuses: no run starts unchecked. The
  *  caller's own is put on `model`, the one their own settings name, if any (onOwnModel), and the run starts on the revision
@@ -669,7 +669,7 @@ export async function startPaneRun({ cli, target, io, values, env, name, harness
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env[variable] || name;
   const hosted = values.agent === undefined && (repo || !env[variable]) ? await hostedCapabilities({ cli, target, io }) : undefined;
-  const bound = repo && !hosted ? await repoAgent({ cli, target, io, repo, name, harness, fallback, madeOn }) : undefined;
+  const bound = repo && !hosted ? await repoAgent({ cli, target, io, repo, name, harness, fallback }) : undefined;
   const agent = values.agent ?? bound?.id ?? (hosted ? env[variable] || (await ownAgent({ cli, target, io, name, harness, label, capabilities: hosted, flags: targetFlags(values), madeOn })) : fallback);
   if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `${variable} ${agent}: not an id.`);
   // The default agent, chosen with no checkout to go by: a server without it is told how to name one.

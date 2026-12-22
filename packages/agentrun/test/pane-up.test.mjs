@@ -154,6 +154,9 @@ for (const name of ["codex", "claude", "pi"]) {
   });
 }
 
+/** Text whose joiners are part of it: a Persian word and a joined emoji. */
+const JOINED = "\u0645\u06cc\u200c\u0631\u0648\u0645 \u{1f469}\u200d\u{1f4bb}";
+
 test("a TUI command's refused start says the server's words on one line, cut, at most 300 characters; a run ended before its TUI has its answer printed cut of every control and invisible mark, its lines kept", { timeout: 30_000 }, async (t) => {
   const { startPane } = await import("../lib/pane.mjs");
   const { endedFirst } = await import("../lib/codex.mjs");
@@ -161,7 +164,7 @@ test("a TUI command's refused start says the server's words on one line, cut, at
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     const json = (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
     if (req.method === "POST" && req.url === "/v2/agents/box/runs") return json(409, { error: { code: `conflict${HOSTILE}`, message: HOSTILE } });
-    if (req.method === "GET" && req.url === "/v2/runs/run-9") return json(200, { run_id: "run-9", status: "completed", result: { final_answer: `first‮ line‏\n${HOSTILE}` } });
+    if (req.method === "GET" && req.url === "/v2/runs/run-9") return json(200, { run_id: "run-9", status: "completed", result: { final_answer: `first‮ line‏\n${HOSTILE}\n${JOINED}` } });
     json(404, { error: { code: "not_found", message: "no such thing" } });
   });
   server.listen(0, "127.0.0.1");
@@ -184,7 +187,8 @@ test("a TUI command's refused start says the server's words on one line, cut, at
   assert.equal(await go((cli, target, io) => endedFirst({ cli, target, io, runId: "run-9", status: "completed", flags: "", say: "agentrun claude" })), 0);
   const answer = out.join("");
   assert.ok(answer.startsWith("first line\nbootevil\nnext line x"), JSON.stringify(answer.slice(0, 80)));
-  assert.doesNotMatch(answer.replace(/\n/g, ""), ACTED_ON, "the answer's lines kept, nothing a terminal acts on");
+  assert.ok(answer.includes(`\n${JOINED}`), "the joiners are part of the text");
+  assert.doesNotMatch(answer.replace(JOINED, "").replace(/\n/g, ""), ACTED_ON, "the answer's lines kept, nothing a terminal acts on");
 });
 
 test("a wait for a session says once why the run's read says it waits, and goes on until the session is up", { timeout: 30_000 }, async (t) => {

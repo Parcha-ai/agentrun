@@ -141,14 +141,14 @@ test("agentrun pi with no flags on AgentRun cloud: the pi agent made for you on 
   assert.ok(run.err().includes(`To continue it later: agentrun runs message run-7 --content TEXT --base-url ${base}, or the console\n`), run.err());
 });
 
-test("agentrun pi's own agent for a GitHub checkout runs on a sandbox, on particle-1; an agent with no sandbox is refused before any run", { timeout: 60_000 }, async (t) => {
+test("agentrun pi's own agent for a GitHub checkout runs on a sandbox, on the server's own model; an agent with no sandbox is refused before any run", { timeout: 60_000 }, async (t) => {
   const { dir } = scratch("pi-repo");
   const { seen, base } = await standIn(t);
   const run = pi(t, ["--base-url", base], { gitDir: checkout(dir, "git@github.com:acme/widget.git") });
   await drawn(run);
   run.term.type("\x04");
   assert.equal(await within(run.code), 0, run.err());
-  assert.deepEqual(seen.made.map(({ id, harness, computer, model, repo }) => ({ id, harness, computer, model, repo })), [{ id: "widget", harness: "pi", computer: { kind: "sandbox", provider: "e2b" }, model: PI_MODEL, repo: "acme/widget" }]);
+  assert.deepEqual(seen.made.map(({ id, harness, computer, model, repo }) => ({ id, harness, computer, model, repo })), [{ id: "widget", harness: "pi", computer: { kind: "sandbox", provider: "e2b" }, model: undefined, repo: "acme/widget" }]);
   assert.deepEqual(seen.creates.map((create) => create.agent), ["widget"]);
 
   const plain = await standIn(t, { agents: { plain: { harness: "pi", computer: { kind: "none" } }, unplaced: {} } });
@@ -168,6 +168,20 @@ test("agentrun pi --run attaches to the run with no start, and its leave cancels
   assert.equal(await within(run.code), 0, run.err());
   assert.deepEqual(seen.requests.filter((request) => request.startsWith("POST")), [], "nothing started or cancelled");
   for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/pi", authorization: `Bearer ${TOKEN}` });
+});
+
+test("a server gone for longer than a first attach is tried is dialed until it is back: the TUI stays, its typed text kept", { timeout: 60_000 }, async (t) => {
+  // The wait's probe and the TUI's first socket taken, that one closed as a restart does, then five dials refused in passing.
+  const { seen, base } = await standIn(t, { answers: [undefined, undefined, 503, 503, 503, 503, 503], closeWith: { code: 1012, reason: "restarting" } });
+  const run = pi(t, ["--run", "run-7", "--base-url", base]);
+  await drawn(run);
+  run.term.type("half a thought");
+  await until(() => run.over() || seen.upgrades.length >= 8, "a dial taken again", 45_000);
+  assert.equal(run.over(), false, run.err());
+  assert.ok((await run.term.screen()).includes("half a thought"), "the editor's text");
+  run.term.type("\x03");
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
 });
 
 test("a refused attach ends agentrun pi in the server's words made inert, never dialed again; the command's own run is cancelled, a --run one never", { timeout: 90_000 }, async (t) => {
