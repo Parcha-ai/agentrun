@@ -983,16 +983,24 @@ export class PgConnection implements StoreConnection {
     });
   }
 
-  /** `statement` on its own (#single), sent once more on another client when it is a plain read (pureRead) and its first
-   *  client was found dead as it was sent (deadConnection): a pooled connection the database dropped while it sat idle
-   *  (a restart, a failover). A second failure is the call's. Anything else is sent once: a write, or a statement that may
-   *  act, could have landed before the connection died. */
+  /** `statement` on its own (#single), sent once more when it is a plain read (pureRead) and its first client was found
+   *  dead as it was sent (deadConnection): a pooled connection the database dropped while it sat idle (a restart, a
+   *  failover). The retry runs on a connection opened for it, in a pool of its own: after a failover every idle client of
+   *  the pool may be dead, and the pool would hand out the next one. A second failure is the call's. Anything else is sent
+   *  once: a write, or a statement that may act, could have landed before the connection died. */
   async #read(statement: Statement): Promise<StatementResult> {
     try {
       return await this.#single(statement);
     } catch (error) {
       if (!pureRead(statement.sql) || !deadConnection(error)) throw error;
-      return this.#single(statement);
+      const fresh = new StorePool({ ...this.#pool.options, max: 1 }, this.#connectMs);
+      fresh.on("error", () => undefined);
+      fresh.on("connect", (client) => client.on("error", () => undefined));
+      try {
+        return await this.#single(statement, fresh);
+      } finally {
+        await fresh.end().catch(() => undefined);
+      }
     }
   }
 

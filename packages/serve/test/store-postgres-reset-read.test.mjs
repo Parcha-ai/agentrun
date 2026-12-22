@@ -13,20 +13,26 @@ const { openPostgresStore, PgConnection } = await import("../dist/store/index.js
 const ONLY = postgresOnly("a pooled Postgres connection reset under a statement");
 
 /** A loopback link to the test Postgres whose next `armed` chunks from a client each reset that client's connection
- *  instead of reaching the database: a statement (or a new connection's startup) sent on a connection already dead. */
+ *  instead of reaching the database: a statement (or a new connection's startup) sent on a connection already dead.
+ *  `failover()` makes every connection open now dead (each reset at its next chunk), as a failover leaves a pool's idle
+ *  clients; connections opened after it are fine. */
 async function resettingLink(t) {
   const target = new URL(PG_URL);
   const sockets = new Set();
-  const link = { armed: 0, resets: 0 };
+  const clients = new Set();
+  const dead = new Set();
+  const link = { armed: 0, resets: 0, open: () => clients.size, failover: () => clients.forEach((each) => dead.add(each)) };
   const server = createServer((socket) => {
     const upstream = connect(Number(target.port || 5432), target.hostname);
     for (const each of [socket, upstream]) {
       sockets.add(each);
       each.on("error", () => undefined);
     }
+    clients.add(socket);
+    socket.on("close", () => clients.delete(socket));
     socket.on("data", (chunk) => {
-      if (link.armed > 0) {
-        link.armed--;
+      if (dead.has(socket) || link.armed > 0) {
+        if (!dead.delete(socket)) link.armed--;
         link.resets++;
         upstream.destroy();
         return void socket.resetAndDestroy();
@@ -50,11 +56,11 @@ async function resettingLink(t) {
 
 /** A run in a store of the test's own, and a runner's store on its schema through a resetting link, its pool of one
  *  connection warmed by a first read. */
-async function readerThroughLink(t) {
+async function readerThroughLink(t, poolSize = 1) {
   const { store, file } = await storeOn(t);
   await queued(store);
   const link = await resettingLink(t);
-  const reader = await openPostgresStore({ url: link.url, schema: schemaOf(file), role: "runner", poolSize: 1 });
+  const reader = await openPostgresStore({ url: link.url, schema: schemaOf(file), role: "runner", poolSize });
   t.after(() => reader.close());
   assert.equal((await reader.runs.get("run-1"))?.id, "run-1");
   return { link, reader, schema: schemaOf(file) };
@@ -71,6 +77,17 @@ test("a read whose pooled connection is reset as it is sent answers from a fresh
   link.armed = 1;
   assert.deepEqual(await answer(reader.runs.list({}).then((runs) => runs.map((run) => run.id))), ["run-1"]);
   assert.equal(link.resets, 3, "each read met a reset connection first");
+});
+
+test("after a failover that left every idle client of a pool of three dead, a read answers: its retry is on a connection opened for it, never the next dead one", ONLY, async (t) => {
+  const { link, reader } = await readerThroughLink(t, 3);
+  // Three reads at once, until the pool holds three clients (each read takes one while it runs).
+  for (let tries = 0; link.open() < 3 && tries < 50; tries++) await Promise.all([1, 2, 3].map(() => reader.runs.get("run-1")));
+  assert.equal(link.open(), 3, "the pool holds three warmed clients");
+  link.failover();
+  const answer = await reader.runs.get("run-1").then((run) => run?.id, (error) => error.message);
+  assert.equal(answer, "run-1");
+  assert.equal(link.resets, 1, "one dead client met, then the fresh connection");
 });
 
 test("a read reset twice in a row fails as it did before: the store's Postgres error for the reset, tried no third time", ONLY, async (t) => {
