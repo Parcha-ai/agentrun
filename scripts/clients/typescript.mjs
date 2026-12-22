@@ -178,6 +178,10 @@ export function clientText(ops, map, commandOf) {
     if (late && (download || rawBody || !params.length || params.some((p) => p.required) || params.some((p) => OPTION_KEYS.includes(p.name)))) {
       throw new Error(`${id} is x-agentrun-options-second, which takes no download, optional parameters alone and none named as an option (${OPTION_KEYS.join(', ')})`);
     }
+    if (late && op.body && !op.browserOnly) {
+      const collision = pathParams.find(param => ['args', 'first', 'second', 'third', 'defined'].includes(argName(param)));
+      if (collision) throw new Error(`${id} path parameter ${collision} collides with the optional body overload's ${argName(collision)} binding`);
+    }
     if (late) optionsSecond = true;
     // Keep both shipped signatures while allowing an optional JSON body before the parameters.
     const method = late && op.body

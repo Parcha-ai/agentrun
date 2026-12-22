@@ -78,7 +78,8 @@ import { atRunEnd } from "../learning-work.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
-import { catalogSessionNames, claimMetering, type ClaimMcp, mcpWhereHeld } from "./mcp-run.js";
+import { resultGuardFrom } from "../env-switch.js";
+import { catalogSessionNames, claimMetering, type ClaimMcp, mcpWhereHeld, resultGuardForClaim } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
@@ -211,6 +212,7 @@ export async function runAndRevision(deps: Pick<AdapterSpecDeps, "store" | "clai
  *  agent and run reads, and the live-viewer seam the browser tool writes through), the data directory a Mode 1 run folder
  *  sits in, the model route, and the key the live-viewer tokens are sealed under. One per runner, not per claim. */
 export interface AdapterSpecDeps extends DirectDeps {
+  readonly testModelLoginBaseUrl?: string;
   readonly mcpTools?: import("./mcp-run.js").McpToolsFor;
   /** The same trusted sink used by mediaTools, available even without a media workspace or run key. */
   readonly mediaOutcomeHost?: Pick<import("../tool-admission.js").ToolHost, "toolOutcome">;
@@ -1336,7 +1338,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   if (launch.features?.tool_admission_v1 && visibleMonid && Object.keys(visibleMonid).length) {
     throw new Error("Protected direct tool route is unavailable.");
   }
-  const monid = monidWhereHeld(visibleMonid, toolEnv, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
+  const monid = monidWhereHeld(visibleMonid, toolEnv, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}),
+    ...(deps.sealKey ? { check: { mode: resultGuardFrom(deps.env), guard: () => resultGuardForClaim({ claim, store: deps.store, sealKey: deps.sealKey!, data: deps.data, media: { env: deps.env } }), redact: cut } } : {}) });
   const catalog = withMonid(mcp, monid && { ...monid, tools: monid.tools.map((tool) => answersCut(tool, cut)) });
   const nonHandTools = (await bindNonHandTools(host, revision.kind, granted, run, context, results, root, launch, workflows, native, gate.permissions, tiers, catalog, () => route.model, replay)).map((tool) => answersCut(tool, cut));
   const sessionTools = [...handTools, ...nonHandTools];

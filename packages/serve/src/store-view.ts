@@ -6,7 +6,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, withFailureReason } from "./end-evidence.js";
-import { CAPS, type EntryLike, isMessageRow, rootAnswerRow, type TimelineEvent } from "./timeline/index.js";
+import { CAPS, type EntryLike, HOST_PHASE, isMessageRow, rootAnswerRow, type TimelineEvent } from "./timeline/index.js";
 import { runLink } from "./console-links.js";
 import { redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
 import { structuredAnswer } from "./answer-json.js";
@@ -68,7 +68,7 @@ import { idleBooking, inFlightBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions, receiptIdOf } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, type CostWords, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
-import { capNowOf, type EndData, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
+import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
@@ -90,7 +90,8 @@ import { Turns } from "./turns.js";
 import { harnessOfBody } from "./harness.js";
 import { LOGIN_HARNESS } from "./claude-login.js";
 import { browserAsk as browserAskOf, BROWSER_HANDOVER_KIND } from "./browser-commands.js";
-import { computerAsk as computerAskOf, COMPUTER_HANDOVER_KIND } from "./computer-commands.js";
+import { computerAsk as computerAskOf, COMPUTER_HANDOVER_KIND, holdFinishingIn } from "./computer-commands.js";
+import { heldIn } from "./computer-held.js";
 import type { PendingAsk } from "./browser-person.js";
 import { approvalsOf, type Approvals } from "./approvals.js";
 import { type Command, FINAL_STATES, type KeptListing, type RunListing, type RunRow, stoppedByPerson, type Store } from "./store/store.js";
@@ -146,6 +147,12 @@ export interface ViewDeps {
 const STATUS_OF: Record<Exclude<RunReadState, "running">, Status> = { completed: "completed", failed: "failed", escalated: "completed", stopped: "cancelled" };
 /** A settled run's v2 status from its row alone (STATUS_OF), the status its view reads (statusOf returns the outcome
  *  first); undefined for a run still going, whose status only its journal says. */
+/** Whether the run's loop holds it for its attached clients after its newest turn (adapter-loop.ts HELD_FOR_CLIENTS, written
+ *  just before that turn's end): a live claim alone is no hold (the loop ending an unattached run's interrupted turn). */
+export const heldForClients = (entries: readonly { readonly kind: string; readonly data?: unknown }[]): boolean => {
+  const held = entries.findLastIndex((entry) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === HELD_FOR_CLIENTS);
+  return held >= 0 && held > entries.findLastIndex((entry) => entry.kind === KINDS.turnStart);
+};
 export const settledStatusOf = (state: RunReadState): Status | undefined => (state === "running" ? undefined : STATUS_OF[state]);
 /** How long to wait before rebuilding a listing after an unreadable sign-in or tool report
  *  (listingOverStore), or a failed build (run-listing.ts). */
@@ -298,7 +305,7 @@ const reviewAt = (review: SavedReview | null, endedAt: string): (SavedReview & {
 /** A run's facts as statusOf and momentOf read them, built from the run's journal: whether it stands parked at its cap
  *  (an active agentrun.budget park), and the browser ask it waits on (wired next). A terminal run reaches none of them
  *  (its outcome answers first). */
-const factsOf = (run: StoreRun): RunFacts => ({ budgetWaiting: () => run.budget !== undefined, paused: () => run.pause.applied === "paused", browserAsk: () => run.browserAsk, computerAsk: () => run.computerAsk });
+const factsOf = (run: StoreRun): RunFacts => ({ budgetWaiting: () => run.budget !== undefined, paused: () => run.pause.applied === "paused", browserAsk: () => run.browserAsk, computerAsk: () => run.computerAsk, holdFinishing: () => run.holdFinishing });
 
 /** The run read from the store: the row, its launch, its timeline, its agent's revision count for the version, its
  *  learning end, and the sign-in cut it serves through. Undefined for an unknown run. */
@@ -356,6 +363,7 @@ interface StoreRun {
   /** The agent's ask on its desktop or phone the run waits on (computer-commands.ts), or undefined. Also the `computerAsk`
    *  fact. */
   readonly computerAsk: ComputerAsk | undefined;
+  readonly holdFinishing: boolean;
   /** Whether the run ran unattended, as its revision kept it (approvals "never"), else the default (ask): the run read's
    *  `approvals` field, as runs.ts serves it. Named to stand apart from the approval-request map on the view. */
   readonly approvalsMode: Approvals;
@@ -407,6 +415,9 @@ interface StoreRun {
   /** The run looks back after its job's end (`row` and `runRow` read as that end): nothing of it is settled until the
    *  look-back's own end is in (poll_after_ms 1000, the timeline not final). */
   readonly lookingBack?: true;
+  /** A runner holds the run for its attached client after a turn: the newest HOLD_TURN entry is newer than the newest turn
+   *  start. Read with `working` and `idle` as the one case a working run has a result (viewOfRun). */
+  readonly turnHeld?: true;
   /** What its view's learning_work reads of the run's own learning (learning-work.ts learningWorkOf), from the reads above. */
   readonly ownLearning: OwnLearning;
   /** While the run is at work: the non-billable part of its cost (nonBillableOfRecords), read from the same journal records
@@ -780,6 +791,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     // A cancel is the run's outcome 'cancelled', never its state alone: a person's stop is stopped too, and is no cancel.
     cancel: runRow.outcome === "cancelled" || cancelling,
     working,
+    ...(!terminal && live && heldForClients(records.entries) ? { held: true } : {}),
     submitted,
     updatedAt: iso(updatedAtMs),
     rows,
@@ -836,8 +848,13 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     github: unshown ? null : factoryGithub(launch, (text) => withoutLoopback(redacted(text, values))),
     children: terminal || FINAL_STATES.includes(runRow.state) || unshown ? [] : await factoryChildren(store, runId, records, (text) => withoutLoopback(redacted(text, values))),
   } : undefined;
+  const holdEntries = records.entries.map(({ kind, data }) => ({ kind, data }));
+  const holdFinishing = heldIn(holdEntries)?.state === "ended" || holdFinishingIn(holdEntries);
+  // A turn's hold lasts until the next turn starts or the run ends: a message that reopens an ended run is not answered by
+  // the turn held before that end.
+  const turnHeld = live && !lookingBack && !launch?.pane && row.kind === "agentic" && records.entries.findLast(({ kind }) => kind === HOLD_TURN || kind === KINDS.turnStart || kind === KINDS.end)?.kind === HOLD_TURN;
   const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -1367,7 +1384,10 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // Check the served failure after the specific decoders and the sign-in cut.
   // A changed summary with no paid text still has a null result.
   const keepsAnswer = keepsCut || showsCapAnswer(error, capAnswer);
-  const result = !served ? null : status === "completed" ? { output: servedOutput, final_answer: servedFinal, ...outputError, ...cut, ...(artifact ? { artifact } : {}) } : keepsAnswer ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
+  // A turn that ended while the run stays open for its attached client: its answer is served as a completed run's is, the
+  // run still working and idle. A run's next turn (a newer turn start) or its end takes the hold away.
+  const heldResult = served && !withheld && run.turnHeld && status === "working" && state === "idle" ? { output: null, final_answer: servedAnswer(answerOf(run.rows)) } : null;
+  const result = !served ? null : status === "completed" ? { output: servedOutput, final_answer: servedFinal, ...outputError, ...cut, ...(artifact ? { artifact } : {}) } : keepsAnswer ? { output: null, final_answer: servedAnswer(capAnswer) } : heldResult;
   const review = endedAtMs === null ? null : servedReviewWith(shownWords, unshown, reviewAt(reviewOfRow(row.state, row.summary ?? null, kept), iso(endedAtMs)));
   // The card the run shows while it waits, in the order the file-backed view (runs.ts) picks them: a tool call parked for a
   // person's approval (approvalOf, its arguments shown through the run's redactor), else a run parked at its cap (the budget

@@ -37,17 +37,17 @@ test("claude-agent's own facts rule out the four cases: it steers mid-turn, so i
   assert.match(factsRuleOut(claudeFacts)["length-ends-completed"], /up to 3 times in one turn/);
 });
 
-test("codex's own facts rule out the seven cases: it takes no message mid-turn; a cut ends its turn, so no later step of the turn follows one; it runs scripts in its own code mode, so the host's codemode is not offered", () => {
-  assert.deepEqual(Object.keys(factsRuleOut(codexFacts)).sort(), ["length-mid-run", "meta-codemode-crash", "meta-codemode-park", "meta-codemode-stop", "steer-mid-turn", "steer-origin", "steer-placed-crash"]);
+test("codex's own facts rule out the four cases: a cut ends its turn, so no later step of the turn follows one; it runs scripts in its own code mode, so the host's codemode is not offered; it steers mid-turn, so none of the steer cases", () => {
+  assert.deepEqual(Object.keys(factsRuleOut(codexFacts)).sort(), ["length-mid-run", "meta-codemode-crash", "meta-codemode-park", "meta-codemode-stop"]);
   assert.match(factsRuleOut(codexFacts)["meta-codemode-park"], /ownCodemode/);
 });
 
-test("codex on a model it runs no code mode for (its adapter's ownCodemode false) runs the host's codemode cases: only its other four stay ruled out", async () => {
+test("codex on a model it runs no code mode for (its adapter's ownCodemode false) runs the host's codemode cases: only its cut case stays ruled out", async () => {
   const { codexRunsCodeMode } = await import("@parcha/agentrun-harness-codex");
   const { codexSubject, MODEL } = await import("./conformance-codex.mjs");
   assert.equal(codexRunsCodeMode(MODEL), false, "the suite's Codex model is one Codex runs no code mode for");
   assert.equal(codexSubject.ownCodemode, false, "the subject says so, from its adapter's answer for its model");
-  assert.deepEqual(Object.keys(factsRuleOut(codexFacts, codexSubject.ownCodemode)).sort(), ["length-mid-run", "steer-mid-turn", "steer-origin", "steer-placed-crash"]);
+  assert.deepEqual(Object.keys(factsRuleOut(codexFacts, codexSubject.ownCodemode)).sort(), ["length-mid-run"]);
   assert.match(factsRuleOut(codexFacts, true)["meta-codemode-park"], /its own code mode on this model/);
 });
 

@@ -5,9 +5,11 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { recordedClient } from "../computer-calls.js";
 import { heldInstall, type HeldComputerAsk, type Held } from "./held.js";
 import type { ComputeLedger } from "../compute-cost.js";
+import { cutError } from "./plane-browser.js";
+import { cutDeep, type Redact } from "./redact.js";
 import type { Claim, Journal } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
-import type { Channel } from "./run-channel.js";
+import type { Channel, Dispatch } from "./run-channel.js";
 import { remoteSaveSlots } from "./save-slots.js";
 import { GUARD_CHARS } from "@parcha/agentrun-web/server";
 import type { PageAnswers } from "@parcha/agentrun-web";
@@ -28,6 +30,7 @@ import type { HostVerdict } from "../learning-judge.js";
 /** What the runner hands the run's process at the start (run-child-host.ts): the claim, the data directory, the claim's
  *  abort and the options of the runner's own deps. */
 export interface ChildInit {
+  readonly testModelLoginBaseUrl?: string;
   readonly claim: Claim;
   readonly data: string;
   readonly signal: AbortSignal;
@@ -185,8 +188,28 @@ export async function computerHere(got: ClaimComputer, log: (line: string) => vo
   } as ClaimComputer;
 }
 
+/** `call` with its answer, or the error it threw, cut of what the run carries: an end's words, and an error's, are the
+ *  runner's to write (runner.ts), and it never holds a login this process alone does. */
+export const cutAnswers = (call: Dispatch, carried: () => Redact | undefined): Dispatch => async (method, args) => {
+  try {
+    const answer = await call(method, args);
+    const cut = carried();
+    return cut ? cutDeep(answer, cut) : answer;
+  } catch (error) {
+    const cut = carried();
+    throw cut ? cutError(error, cut) : error;
+  }
+};
+
 /** The deps the run's loop runs with in this process: the runner's, with each thing it holds asked over the channel. */
-export function childDeps(init: ChildInit, store: Store, journal: Journal, held: Held, channel: Pick<Channel, "post" | "tryPost" | "call">): AdapterSpecDeps {
+export function childDeps(init: ChildInit, store: Store, journal: Journal, held: Held, channel: Pick<Channel, "post" | "tryPost" | "call">, carried: () => Redact | undefined = () => undefined): AdapterSpecDeps {
+  // What this process hands its runner of the run's own words (a log line, a span, a check's question) is cut of what the
+  // run carries (a model login is held here alone), read at each use.
+  const said = (line: string): string => carried()?.(line) ?? line;
+  const cutOf = <T>(data: T): T => {
+    const cut = carried();
+    return cut ? cutDeep(data, cut, true) : data;
+  };
   const computerForClaim = (async (_launch: unknown, _store: unknown, given: Record<string, unknown>) => {
     const recordings = given.recordings as { say?: (words: string) => void } | undefined;
     // The run's ledger is this process's: handed to the runner, whose meter books the claim's computers' time on it. Its
@@ -207,11 +230,11 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       ...(typeof given.onMade === "function" ? { onMade: given.onMade as HeldComputerAsk["onMade"] } : {}),
       ...(given.startNow === true ? { startNow: true as const } : {}),
     };
-    return await computerHere((await held.computer(ask)) as ClaimComputer, (line) => void channel.tryPost("runner", "log", [line]));
+    return await computerHere((await held.computer(ask)) as ClaimComputer, (line) => void channel.tryPost("runner", "log", [said(line)]));
   }) as unknown as AdapterSpecDeps["computerForClaim"];
   // A harness's lines (its model proxy's) to the runner's log, as this process's own lines go: its stderr is collected
   // by no log. tryPost: a line past the channel's frame is not logged, never a throw into the writer.
-  harnessLogTo((line) => void channel.tryPost("runner", "log", [line]));
+  harnessLogTo((line) => void channel.tryPost("runner", "log", [said(line)]));
   return {
     env: childJev(runEnv(process.env), init.jev && { ...init.jev, relayed: true,
       async guard(_url, _status, text, { signal }) {
@@ -224,7 +247,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     store: store as AdapterSpecDeps["store"],
     sealKey: undefined,
     routeOf,
-    log: (line) => void channel.tryPost("runner", "log", [line]),
+    log: (line) => void channel.tryPost("runner", "log", [said(line)]),
     // What its provider said of the server's own model key: told to its runner, which keeps it (run-child-host.ts keyHeard).
     keyHeardFor: () => (key, heard) => channel.post("runner", "keyHeard", [key, heard]),
     computerForClaim,
@@ -235,10 +258,10 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     // A checked tool call is put to the host by the runner (run-child-host.ts checkedCallOf): the rows its ask reads and
     // writes are the server's, which this process may not read. A channel that fails leaves the call unchecked, unrun.
     toolCheck: (question) =>
-      (channel.call("runner", "toolCheck", [{ tool: question.tool, arguments: question.arguments }]) as Promise<HostVerdict>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
+      (channel.call("runner", "toolCheck", [cutOf({ tool: question.tool, arguments: question.arguments })]) as Promise<HostVerdict>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
     // An absent hook leaves the check disabled. Never consult the runner's relay rows through the child store.
     resultCheck: init.resultCheck ? ({ tool, arguments: args, result_text }, signal) =>
-      channel.call("runner", "resultCheck", [{ tool, arguments: args, result_text }, ...(signal ? [signal] : [])]) as Promise<ConnectorResultAnswer> : undefined,
+      channel.call("runner", "resultCheck", [cutOf({ tool, arguments: args, result_text }), ...(signal ? [signal] : [])]) as Promise<ConnectorResultAnswer> : undefined,
     // And what the run is about to be given of what its agent learned (run-child-host.ts servedAskOf): a channel that fails
     // withholds it all.
     servedCheck: (question) =>
@@ -247,6 +270,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     ...(init.read ? { claimRead: { run: init.read.run, revision: init.read.revision } } : {}),
     ...(init.githubApi ? { githubApi: init.githubApi } : {}),
     ...(init.githubWeb ? { githubWeb: init.githubWeb } : {}),
+    ...(init.testModelLoginBaseUrl ? { testModelLoginBaseUrl: init.testModelLoginBaseUrl } : {}),
     ...(init.githubMcpOrigin ? { githubMcpOrigin: init.githubMcpOrigin } : {}),
     ...(init.composioMcpOrigin ? { composioMcpOrigin: init.composioMcpOrigin } : {}),
     ...(init.mcpLoopback ? { mcpLoopback: true, mcpOwn: init.mcpOwn ?? [] } : {}),
@@ -256,6 +280,6 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     serverFacts: () => (init.servesOwner === true ? {} : KNOWS_NOTHING),
     // The run's trace, posted to the runner, which exports it: never one of this process's own (no OTLP setting reaches
     // it, and nothing here flushes). tryPost: an event past the channel's frame is not traced, never a throw into the run.
-    tracing: Promise.resolve(init.traced ? postedTracing((method, args) => void channel.tryPost("trace", method, args), init.content === true) : undefined),
+    tracing: Promise.resolve(init.traced ? postedTracing((method, args) => void channel.tryPost("trace", method, cutOf(args)), init.content === true) : undefined),
   };
 }

@@ -11,8 +11,8 @@ import { fetchAskOf, fetchFor, WEB_FETCH_TOOL } from "../web-fetch.js";
 import { fetchOptions } from "../web-run.js";
 import { searchFor } from "../web-search.js";
 
-export async function paneSearch(env: NodeJS.ProcessEnv, args: Record<string, unknown>, signal: AbortSignal): Promise<{ ok: boolean; text: string }> {
-  const answer = await searchFor(env, args, signal);
+export async function paneSearch(env: NodeJS.ProcessEnv, args: Record<string, unknown>, signal: AbortSignal, redactGuard?: (text: string) => string): Promise<{ ok: boolean; text: string }> {
+  const answer = await searchFor(env, args, signal, undefined, redactGuard);
   return { ok: !("error" in answer), text: searchText(answer) };
 }
 

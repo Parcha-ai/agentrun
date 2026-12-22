@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { Harness } from "@earendil-works/pi-durable";
+import { watchCommandsAt } from "../dist/store/command-wake.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { heldRedactor } from "../dist/runner/redact.js";
@@ -24,7 +25,7 @@ async function drive(t, mode) {
   const started = Promise.withResolvers();
   const resume = Promise.withResolvers();
   const opens = t.mock.method(Harness, "open");
-  t.after(store.watchCommands((event) => wakes.push(event)));
+  t.after(watchCommandsAt(store.where, (event) => wakes.push(event)));
   const journal = () => {
     const j = store.journal(claim);
     const commit = j.commit.bind(j);

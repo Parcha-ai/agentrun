@@ -1242,6 +1242,12 @@ export type RunCreateInline = {
   };
   github?: "operator";
   egress?: "open";
+  model_access?: {
+    kind: "host_login";
+    provider: "claude";
+    connection_id: string;
+    generation: number;
+  };
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1369,6 +1375,12 @@ export type RunCreate = {
   };
   github?: "operator";
   egress?: "open";
+  model_access?: {
+    kind: "host_login";
+    provider: "claude";
+    connection_id: string;
+    generation: number;
+  };
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1843,6 +1855,8 @@ export type Features = {
   message_check?: boolean;
   run_onepassword?: boolean;
   github_operator?: boolean;
+  model_login?: boolean;
+  model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
   run_mcp_grants?: boolean;
@@ -1977,6 +1991,7 @@ export type Limits = {
     max: Usd;
   } | null;
   fal_quote_max_body_bytes?: number;
+  sealed_model_login_max_bytes?: number;
   free_model_requests?: number;
 };
 
@@ -7231,6 +7246,7 @@ export type GetRunUsageResponse = {
     model: string | null;
     provider: string | null;
     charged_by: string | null;
+    billing?: "plan";
     charged_by_fallback?: true;
     quantity: number | null;
     unit: "token" | "call" | "second" | "vcpu_second" | "gib_second" | "gpu_second" | "gb_month";

@@ -36,14 +36,14 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 // lines say so (`billable: false`, its `attempt` beside it), apart from the attempt that finished the turn, and the run's
 // `infra_usd` is their sum: the cost of the infrastructure's own redo, not of the run's task. Data only: `total` and
 // `cost.usd` still hold every line, billable or not, as the run was charged before. A run whose claims kept no attempt
-// (one made before them) reads each line's `attempt` as null and every line billable.
+// (one made before them) reads each line's `attempt` as null. Plan tokens are never billable to the host.
 //
 // The time of browsers a create race left running that the run never held (charged under browser-cost.ts unheldTag) is
 // a `browser_time` line of its own, `absorbed: "create_race"` and not billable: booked on the run's ledger and in `total`
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
 import { LIGHT_JOURNAL } from "./store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AwaitingCharge, bookingNumbersValid, rebooked, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AwaitingCharge, billedToPlan, bookingNumbersValid, rebooked, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf } from "@parcha/agentrun-kernel";
 import { operatorDecisions } from "./runner/jev-allowance.js";
 import { type ReceiptReports, receiptReports, journalBookings, keptCharges, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -64,6 +64,7 @@ import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
 import { routedGeminiId } from "./provider.js";
+import { absorbedProviders } from "./absorbed.js";
 import { modelChargedBy } from "./model-charger.js";
 import type { RunLaunch } from "./run-launch.js";
 import { ApiError } from "./errors.js";
@@ -92,6 +93,8 @@ export type UsageMeter = "tokens" | "tools" | "browser_time" | "compute_time";
  *  runs by group): a line of one run. */
 export type RunUsageLine = {
   meter: UsageMeter;
+  /** Only on model requests paid by a subscription. The host owes nothing for these tokens. */
+  billing?: "plan";
   model: string | null;
   provider: string | null;
   charged_by: string | null;
@@ -104,8 +107,8 @@ export type RunUsageLine = {
   /** The attempt at its turn the line's requests were made in (1 the first, 2 its first redo, …); null for a run whose
    *  claims kept no attempt. */
   attempt: number | null;
-  /** False for an attempt that was cut and whose turn another attempt worked again: its requests were made again, the
-   *  infrastructure's cost (the run's `infra_usd`), not the task's; and for an absorbed line (`absorbed`). */
+  /** False for a cut request another attempt repeated, an absorbed line (`absorbed`) or plan tokens.
+   *  Only the first two can contribute to the run's infrastructure cost (`infra_usd`). */
   billable: boolean;
   /** Why the line's cost is the infrastructure's own, absorbed and never billed, though booked on the run's ledger and in
    *  `total`: `create_race`, on `browser_time`, the time of browsers a create race left running that the run never held
@@ -413,7 +416,7 @@ function priceRanks(entries: EntryLike[], pending: Set<string>, attempts: readon
 }
 
 export type OperatorOverlap = { rankTags: Map<number, Set<string>>; pending: Set<RunUsageLine> };
-type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; pendingReport?: true; absorbed?: Absorbed; onModelKey?: true };
+type Group = { meter: UsageMeter; billing?: "plan"; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; pendingReport?: true; absorbed?: Absorbed; onModelKey?: true };
 
 /** A workflow decision's receipt as the lines read it (store-reads/decisions.ts): by its `decision_id`, which its
  *  request's booking names (`decision:<id>`), the model and provider that answered it, and how its cost was reached. */
@@ -484,7 +487,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // A line is one meter, one name and, on `tokens`, one route: a model reached two ways (the run's own requests behind a
   // gateway, a decision on its provider) is two lines, never one labelled with either's provider.
   // A model's requests charged to two providers (two deployments served them) are a line each.
-  const keyOf = (group: Group) => `${group.meter}\u0000${group.name ?? ""}\u0000${group.provider ?? ""}\u0000${group.chargedBy ? `${group.chargedBy.provider}${group.chargedBy.fallback ? "?" : ""}` : ""}\u0000${group.tag ?? ""}\u0000${attemptKey(group.at)}\u0000${group.pendingReport ? "pending" : group.absorbed ?? ""}\u0000${group.onModelKey ? "key" : ""}`;
+  const keyOf = (group: Group) => `${group.meter}\u0000${group.name ?? ""}\u0000${group.provider ?? ""}\u0000${group.chargedBy ? `${group.chargedBy.provider}${group.chargedBy.fallback ? "?" : ""}` : ""}\u0000${group.tag ?? ""}\u0000${attemptKey(group.at)}\u0000${group.pendingReport ? "pending" : group.absorbed ?? ""}\u0000${group.onModelKey ? "key" : group.billing ?? ""}`;
   // A browser a create race left running that the run never held (its charge's tag, browser-cost.ts unheldTag): its time
   // is on a line of its own, booked and in `total`, and not billable (absorbed).
   const browserGroup = (name: string | null, tag: unknown, at: AttemptTag): Group => (unheldBrowserTag(tag) ? { meter: "browser_time", name, at: { ...at, billable: false }, absorbed: "create_race" } : { meter: "browser_time", name, at });
@@ -554,10 +557,28 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const hostDecisions = new Set<string>();
   // The host of the deployment each model request's gateway said served it, by its turn (its booking's `servedHost`).
   const servedHosts = new Map<string, unknown>();
+  // Match bookedSpend: the first booking decides the payer. Only an open request
+  // takes it from its admission. A model name or a zero price proves neither.
+  const planByTurn = new Map<string, boolean>();
   for (const e of entries) {
-    const host = e.kind === RUNNER_RECORDS.turn ? (e.data as { servedHost?: unknown } | undefined)?.servedHost : undefined;
+    if (e.kind !== RUNNER_RECORDS.turn) continue;
+    const booking = e.data as { servedHost?: unknown; billing?: unknown } | undefined;
+    if (!planByTurn.has(turnOf(e))) planByTurn.set(turnOf(e), booking?.billing === "plan");
+    const host = booking?.servedHost;
     if (host !== undefined) servedHosts.set(turnOf(e), host);
   }
+  const absorbed = absorbedProviders(process.env);
+  const modelGroup = (e: EntryLike, name: string | null, provider: string | null): Group => {
+    const group = { meter: "tokens" as const, name, provider };
+    if (planByTurn.get(turnOf(e)) ?? billedToPlan(e.data)) {
+      return { ...group, billing: "plan", at: { ...at(e), billable: false } };
+    }
+    // A request admitted against a provider this server absorbs is the server's to pay whatever deployment served it: its
+    // line keeps that provider, as the run's cap does.
+    const admitted = named((e.data as { charged_by?: unknown } | undefined)?.charged_by);
+    const chargedBy = e.kind === RUNNER_RECORDS.request && (admitted && absorbed.has(admitted) ? { provider: admitted, fallback: false } : chargedByOf(name, provider, servedHosts.get(turnOf(e)), launch));
+    return { ...group, ...(chargedBy ? { chargedBy } : {}), at: at(e) };
+  };
   for (const e of entries) {
     if (e.kind !== RUNNER_RECORDS.request) continue;
     const d = (e.data ?? {}) as { model?: unknown; tool?: unknown; charged_by?: unknown; reported?: unknown; tag?: unknown; on_model_key?: unknown };
@@ -585,8 +606,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     } else {
       const model = named(d.model);
       const upstream = upstreamOf(model, launch);
-      const chargedBy = chargedByOf(model, upstream, servedHosts.get(turnOf(e)), launch);
-      groups.set(turnOf(e), { meter: "tokens", name: model, provider: upstream, ...(chargedBy ? { chargedBy } : {}), at: at(e) });
+      groups.set(turnOf(e), modelGroup(e, model, upstream));
     }
     // Attribute the journal copy before grouping. Two claims can have the same attempt
     // number and different payers, for example after a change to the server's absorption list.
@@ -624,7 +644,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const noUsage = new Set<string>();
   for (const e of entries) {
     if (e.kind !== RUNNER_RECORDS.request && e.kind !== RUNNER_RECORDS.turn) continue;
-    const group = groups.get(turnOf(e)) ?? (conv(e) === paidConv ? { meter: "tools" as const, name: null, at: at(e) } : { meter: "tokens" as const, name: null, provider: null, at: at(e) });
+    const group: Group = groups.get(turnOf(e)) ?? (conv(e) === paidConv ? { meter: "tools" as const, name: null, at: at(e) } : modelGroup(e, null, null));
     if (!found.has(keyOf(group))) found.set(keyOf(group), group);
     turnKeys.set(turnOf(e), keyOf(group));
     const d = (e.data ?? {}) as { givenBack?: unknown; unsent?: unknown; usage?: unknown };
@@ -737,7 +757,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const unmetered = Math.max(0, booked.unmetered - told.filter((turn) => noUsage.has(turn)).length);
       // A decision's booking keeps no price table's mark: its receipt says how its cost was reached.
       const priced = { reported: booked.priced.reported + turns.filter((turn) => reported.has(turn)).length, estimated: booked.priced.estimated + turns.filter((turn) => estimated.has(turn)).length };
-      lines.push({ meter: "tokens", model: group.name, provider: group.provider ?? null, charged_by: group.chargedBy?.provider ?? null, ...(group.chargedBy?.fallback ? { charged_by_fallback: true as const } : {}), quantity: input + output + cacheRead + cacheWrite, unit: "token", basis: costBasisOf({ priced }), ...group.at, ...costWordsOf(booked.parts), requests: booked.requests, tokens: { input, output, cache_read: cacheRead, cache_write: cacheWrite }, unmetered_requests: unmetered, ...(booked.stopped.requests > 0 ? { stopped_requests: booked.stopped.requests, stopped_usd: Math.round(booked.stopped.usd * 1e12) / 1e12 } : {}) });
+      lines.push({ meter: "tokens", ...(group.billing && { billing: group.billing }), model: group.name, provider: group.provider ?? null, charged_by: group.chargedBy?.provider ?? null, ...(group.chargedBy?.fallback ? { charged_by_fallback: true as const } : {}), quantity: input + output + cacheRead + cacheWrite, unit: "token", basis: costBasisOf({ priced }), ...group.at, ...costWordsOf(booked.parts), requests: booked.requests, tokens: { input, output, cache_read: cacheRead, cache_write: cacheWrite }, unmetered_requests: unmetered, ...(booked.stopped.requests > 0 ? { stopped_requests: booked.stopped.requests, stopped_usd: Math.round(booked.stopped.usd * 1e12) / 1e12 } : {}) });
     } else if (group.meter === "tools") {
       // `reported` when every charge with a figure was settled at its provider's own (monid's answer says what it
       // charged); `estimate` when any was settled at a price this server holds (an MCP tool's owner's, Parallel's, a
@@ -1724,7 +1744,7 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     for (const line of usage?.lines ?? []) {
       if (line.meter !== "tokens" && line.meter !== "tools") continue;
       const { meter, provider, model, charged_by, charged_by_fallback, unit, basis, attempt, billable,
-        absorbed, tokens, not_metered_calls, on_model_key } = line;
+        billing, absorbed, tokens, not_metered_calls, on_model_key } = line;
       originals.push(line);
       const { turnId: attributed, pendingReport } = line as RunUsageLine & { turnId?: string; pendingReport?: boolean };
       if (!attributed && boundaries.length > 1) complete = false;
@@ -1734,11 +1754,12 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
       const group = [meter, provider, model, charged_by, charged_by_fallback, attempt, billable, absorbed, on_model_key, turnId];
       // An unknown report and a priced call to the same provider are
       // separate lines, so the known amount stays visible.
+      if (billing) group.push(billing);
       if (pendingReport) group.push("pending");
       const sourceLineId = createHash("sha256").update(JSON.stringify(group)).digest("hex");
       lines.push({
         sourceLineId, turnId, meter, provider, model, charged_by, charged_by_fallback, unit, basis, attempt, billable,
-        absorbed, tokens, not_metered_calls, on_model_key, providerMicros,
+        ...(billing && { billing }), absorbed, tokens, not_metered_calls, on_model_key, providerMicros,
         quantity: line.quantity === null ? null : String(line.quantity),
       });
     }

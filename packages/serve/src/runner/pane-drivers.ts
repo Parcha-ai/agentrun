@@ -9,10 +9,10 @@ import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import type { PaneSlot } from "./run-child-host.js";
 import type { PaneGithub } from "./pane-bridge.js";
 import { chmod, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { join, sep } from "node:path";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
-import { AGY_CLI, CLAUDE_CLI, CLAUDE_HARNESS, CODEX_CLI, CODEX_WIRE, PI_CLI, type AttachCli } from "../attach-clis.js";
+import { AGY_CLI, CLAUDE_CLI, CLAUDE_HARNESS, CODEX_CLI, CODEX_WIRE, type AttachCli } from "../attach-clis.js";
 import type { ModelRef } from "../model.js";
 import { modelOn, providerFor } from "../provider.js";
 import type { RunLaunch } from "../run-launch.js";
@@ -28,11 +28,7 @@ import { askRouteOf, type AskRoute } from "./sdk-ask.js";
 import { PANE_STATE, ROLLOUT } from "./pane-rollout.js";
 import type { SubagentPolicy } from "../subagents-setting.js";
 
-const MARK = "agentrun.pane";
 export { PANE_STATE, ROLLOUT };
-/** The pi session a pane was switched to (its path under sessions/), as pi said it at the switch: a woken claim goes on
- *  with it, the last one that grew when it has no file yet. */
-export const PI_SESSION = `${MARK}.pi_session`;
 
 /** The most bytes one claim of a pane's run adds to its snapshot records, as an ACP session's (its STATE_BUDGET). Past it
  *  the snapshot stops for the rest of the claim and says so, and the next claim gets the files as of its last good take. */
@@ -53,7 +49,6 @@ export type PaneHost = AdapterSpecDeps & {
   readonly takePaneSlot?: () => Promise<PaneSlot | undefined>;
   readonly paneTimes?: PaneTimes;
   readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string>; readonly jail?: string };
-  readonly panePi?: { readonly binary?: string };
   /** Claude Code's pane: its CLI (else the claude-agent install's, harness-install.ts), its working directory on the runner
    *  (else pane-workspace in the run's scratch folder, claudeCwd), and a test's spawn of its terminals. */
   readonly paneClaude?: { readonly binary?: string; readonly cwd?: string; readonly spawn?: unknown };
@@ -147,8 +142,6 @@ export type PaneStart<M, P> = {
   readonly host: PaneHost;
   /** The run the claim is of. */
   readonly run: PaneRun;
-  /** Appends an entry of the driver's own to the run's journal (pi's session switch). */
-  readonly journal: (kind: string, data: Record<string, unknown>) => Promise<void>;
 };
 
 /** The run a pane's claim is of. */
@@ -237,42 +230,6 @@ export const codexDriver: PaneDriver<CodexAttachModel, string | undefined> = {
       ...(host.paneCodex?.boxBinary ? { boxBinary: host.paneCodex.boxBinary } : {}),
       ...(host.paneCodex?.jail ? { jail: host.paneCodex.jail } : {}),
       ...(mcp ? { mcp: { name: mcp.name, url: mcp.url, tokenEnv: mcp.tokenEnv, token: mcp.token, toolTimeoutSec: mcp.timeoutSec, servers: mcp.servers } } : {}),
-    });
-  },
-};
-
-/** pi (pi-attach.ts): `pi --mode rpc` on the runner on the run's route, as a native pi run reaches it; `agentrun pi`'s TUI
- *  attached. Its session files are under its agent folder's sessions/. It goes on with the one it was switched to last (a
- *  /resume to an older one with no turn since leaves another file the last that grew), else the last one that grew, as
- *  the journal holds them. */
-export const piDriver: PaneDriver<ModelRoute, undefined> = {
-  cli: PI_CLI,
-  name: "pi",
-  home: "pi-agent",
-  sessions: "sessions",
-  model: async ({ launch, revisionModel, env, host, redact }) => {
-    const route = await host.routeOf(modelAskOf(launch.model, revisionModel), env, "default", PI_WIRES, undefined, redact);
-    return { model: route, name: route.model, plan: Boolean(route.provider.plan), route };
-  },
-  start: async ({ common, home, previous, restored, model, mcp, host, journal }) => {
-    const { startPiAttach } = await import("./pi-attach.js");
-    const pathOf = (kind: string) => (previous.filter((e) => e.kind === kind).at(-1)?.data as { path?: unknown } | undefined)?.path;
-    const on = [pathOf(PI_SESSION), pathOf(ROLLOUT)].find((path): path is string => typeof path === "string" && restored.has(path));
-    const sessions = join(home, piDriver.sessions!);
-    const resume = on !== undefined ? join(sessions, on) : undefined;
-    const onSession = (file: string) => {
-      const path = relative(sessions, file);
-      if (!path || path.startsWith("..") || isAbsolute(path)) return;
-      void journal(PI_SESSION, { path }).catch((error: unknown) => common.log(`the session pi switched to could not be journaled: ${(error as Error)?.message ?? error}`));
-    };
-    return startPiAttach({
-      ...common,
-      agentDir: home,
-      ...(resume ? { session: resume } : {}),
-      onSession,
-      route: model,
-      ...(host.panePi?.binary ? { binary: host.panePi.binary } : {}),
-      ...(mcp ? { mcp: { name: mcp.name, url: mcp.url, token: mcp.token, tools: mcp.tools, timeoutSec: mcp.timeoutSec, servers: mcp.servers } } : {}),
     });
   },
 };
@@ -461,7 +418,7 @@ export const agyDriver: PaneDriver<AgyRoute, string> = {
 export const claudeMcpOf = (mcp: PaneMcpHandle) => ({ name: mcp.name, url: mcp.url, token: mcp.token, tools: mcp.tools, timeoutSec: mcp.timeoutSec, servers: mcp.servers });
 
 /** The driver of each CLI a pane runs. */
-export const PANE_DRIVERS: Readonly<Record<AttachCli, PaneDriver<any, any>>> = { [CODEX_CLI]: codexDriver, [PI_CLI]: piDriver, [CLAUDE_CLI]: claudeDriver, [AGY_CLI]: agyDriver } as Record<AttachCli, PaneDriver<any, any>>;
+export const PANE_DRIVERS: Readonly<Record<AttachCli, PaneDriver<any, any>>> = { [CODEX_CLI]: codexDriver, [CLAUDE_CLI]: claudeDriver, [AGY_CLI]: agyDriver } as Record<AttachCli, PaneDriver<any, any>>;
 
 /** The driver of a launch's pane. Throws for a CLI no driver runs (a launch written by a newer server). */
 export function paneDriverOf(cli: unknown): PaneDriver<any, any> {

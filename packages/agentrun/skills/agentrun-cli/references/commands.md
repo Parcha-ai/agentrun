@@ -243,6 +243,20 @@ Whether this server's process is up and its event loop turns.
 
 Route: `GET /live`.
 
+## claude
+
+### `agentrun claude`
+
+The Claude Code TUI, pinned and unmodified, as a client of a new run on the claude-agent harness (its loop and tools run in AgentRun).
+
+Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/claude`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the claude-agent harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude; on AgentRun cloud, AGENTRUN_CLAUDE_AGENT, else the claude agent made for you in the workspace, made when there is none, on the model your Claude Code settings name when the server offers it)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on the claude-agent harness that is still going, at its conversation
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap
+- `--claude PATH` (string, this CLI's own): the Claude Code CLI to run (default: CLAUDE_BIN, else claude on PATH when it is the harness's version, 2.1.286, else that version's npm package, fetched once into ~/.cache/agentrun/claude/ and checked against its pinned integrity)
+
 ## cli-learning
 
 ### `agentrun cli-learning complete RUN_ID`
@@ -328,7 +342,7 @@ Your own Codex TUI on a new run whose agent loop and tools run in AgentRun (its 
 
 Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/codex`.
 
-- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on Codex's harness (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex; on AgentRun cloud, AGENTRUN_CODEX_AGENT, else the codex agent made for you in the workspace (one each member, keyed by your key), made when there is none; teammates in the workspace can run it like any agent)
+- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on Codex's harness (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex; on AgentRun cloud, AGENTRUN_CODEX_AGENT, else the codex agent made for you in the workspace (one each member, keyed by your key), on the model your Codex config names when the server offers it, made when there is none; teammates in the workspace can run it like any agent)
 - `--run RUN_ID` (string, this CLI's own): attach to a run on Codex's harness that is still going, at its conversation
 - `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
@@ -1454,7 +1468,7 @@ Route: `POST /runs/{run_id}/messages`.
 - `--onepassword-token STRING` (string): The run's own 1Password service account token, for a host that keeps one service account per workspace: each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account, and the run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token. On a message it replaces the run's token in the message's own write, handed from the run's next claim on; a message without one keeps the token the run holds, which is none once the run ended.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json.
-- `--wait` (boolean, this CLI's own): then wait for this message's turn to end or wait on a person, and print the run as runs wait does. The timeline is read before the message is sent, so the turn before it never counts, on a server that still answers the ended run for a while too. A retry the server replays (Idempotent-Replayed) is waited for as runs wait --message waits
+- `--wait` (boolean, this CLI's own): then wait for this message's turn to end (or the run to end or wait on a person), and print the run as runs wait does. The timeline is read before the message is sent, so the turn before it never counts, on a server that still answers the ended run for a while too. A retry the server replays (Idempotent-Replayed) is waited for as runs wait --message waits
 - `--timeout SECONDS` (number, this CLI's own): with --wait: stop waiting after this long, exit 1 (the run goes on)
 
 ### `agentrun runs pause RUN_ID`
@@ -1537,7 +1551,7 @@ Route: `POST /agents/{agent_id}/runs`.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json.
 - `--attach PATH` (string, this CLI's own): upload a local file (POST /files, its bytes in one request) and add its file_id to the body's file_ids: the run finds it at inputs/<its name>. Repeat it for each file. A refusal of an upload starts no run
-- `--wait` (boolean, this CLI's own): then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting, a gateway's 5xx) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key, after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else 120 s); past that it exits 1, naming the key, and the run when the server named one. A start over the concurrency limit (429) waits for a free slot the same way, until --timeout, else for as long as it takes. The wait reads the run at most 11 times a minute, and a read refused for now (a 429 marked retryable: a read limit) is read again after the wait it names
+- `--wait` (boolean, this CLI's own): then wait until the run ends, waits on a person, or ends a turn a terminal attached to it keeps open, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting, a gateway's 5xx) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key, after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else 120 s); past that it exits 1, naming the key, and the run when the server named one. A start over the concurrency limit (429) waits for a free slot the same way, until --timeout, else for as long as it takes. The wait reads the run at most 11 times a minute, and a read refused for now (a 429 marked retryable: a read limit) is read again after the wait it names
 - `--timeout SECONDS` (number, this CLI's own): with --wait: stop waiting after this long, exit 1 (the run goes on). No start is sent past it, but the answer to one already sent is waited for until 45 s after the command began when --timeout is shorter, so the run it made is named
 
 ### `agentrun runs start-held RUN_ID`
@@ -1597,7 +1611,7 @@ Route: `GET /runs/{run_id}/usage`.
 
 ### `agentrun runs wait RUN_ID`
 
-Wait until the run ends or waits on a person, and print it.
+Wait until the run ends, waits on a person, or ends a turn a terminal attached to it keeps open, and print it.
 
 Route: `GET /runs/{run_id}/timeline, long-polled, then GET /runs/{run_id}`.
 
@@ -1699,7 +1713,7 @@ Route: none, it runs on this machine.
 - `--port N` (string, this CLI's own): the port to listen on (default: the first free from 7340; 7340 with --tailscale)
 - `--data DIR` (string, this CLI's own): the data directory (default ~/.agentrun)
 - `--tailscale` (boolean, this CLI's own): also serve it over HTTPS on your own tailnet only (tailscale serve, never Funnel); --no-tailscale takes it off
-- `--env KEY=VALUE` (string, this CLI's own): a model gateway's variable or where Ollama listens, a start-time switch, the marketplace the server reads or the usage counts' switch: AGENT_MODEL_BASE_URL, AGENT_MODEL_GATEWAY_IDS, AGENT_MODEL, AGENT_MODEL_PRICE, AGENT_MODEL_CODEX, AGENT_MODEL_CODEX_PRICE, AGENT_MODEL_PI, AGENT_MODEL_PI_PRICE, OLLAMA_HOST, OLLAMA_CONTEXT_LENGTH, AGENTRUN_MCP_ALLOW_LOOPBACK (1), AGENTRUN_WEBHOOK_PRIVATE_TARGETS (1), AGENTRUN_MARKETPLACE, AGENTRUN_TELEMETRY, DO_NOT_TRACK; kept until KEY= removes it; repeatable
+- `--env KEY=VALUE` (string, this CLI's own): a model gateway's variable or where Ollama listens, a start-time switch, the marketplace the server reads or the usage counts' switch: AGENT_MODEL_BASE_URL, AGENT_MODEL_GATEWAY_IDS, AGENT_MODEL, AGENT_MODEL_PRICE, AGENT_MODEL_PRICES, AGENT_MODEL_CODEX, AGENT_MODEL_CODEX_PRICE, AGENT_MODEL_PI, AGENT_MODEL_PI_PRICE, OLLAMA_HOST, OLLAMA_CONTEXT_LENGTH, AGENTRUN_MCP_ALLOW_LOOPBACK (1), AGENTRUN_WEBHOOK_PRIVATE_TARGETS (1), AGENTRUN_MARKETPLACE, AGENTRUN_TELEMETRY, DO_NOT_TRACK; kept until KEY= removes it; repeatable
 - `--public-url URL` (string, this CLI's own): the https address people open it at, through a proxy you run in front of it (your own tailscale serve, a reverse proxy); kept for every restart
 
 ### `agentrun service logs`

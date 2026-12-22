@@ -453,7 +453,9 @@ const NO_BOUND: ReadonlyMap<string, string> = new Map([
   ["minimax/h3-max/reframe-video", "per second of video generated, and a source over a short length is \"processed in overlapping windows, and generated overlap seconds are also billable\": its page states neither the windows nor their overlap, so a source of up to 300 s has no bound"],
   ["google/gemini-omni-flash/v1.2/reference-to-video", "per second of its output at its resolution's rate, for its input tokens at $1.50 per million, and for the \"text and thought output tokens\" it makes, at a rate its model page does not state, so no hold is known to cover them"],
   ...["openai/gpt-image-2", "openai/gpt-image-2/edit"].map((endpoint) => [endpoint, "by its token usage, and its reasoning, billed as text output at $10 per 1M tokens, has no limit: its model page (read 2026-12-10) says it thinks \"for variable amounts of time depending on the complexity of the prompt\", and neither that page, its OpenAPI nor OpenAI's model page states a most"] as const),
-  ...["flare", "sunburst"].flatMap((tier) => ["text-to-image", "edit"].map((path) => [`openai/gpt-image-2.6/${tier}/${path}`, "by its token usage, \"reported text output, including reasoning\" among it at $10 per 1M tokens (its model page, read 2026-12-10), and no reasoning_effort caps that reasoning: neither the page, its OpenAPI nor OpenAI's model page states a most"] as const)),
+  // Sunburst's text to image is priced (GPT_IMAGE_26_SUNBURST_TEXT): its reasoning is held at a stated allowance.
+  ...["flare", "sunburst"].flatMap((tier) => ["text-to-image", "edit"].map((path) => [`openai/gpt-image-2.6/${tier}/${path}`, "by its token usage, \"reported text output, including reasoning\" among it at $10 per 1M tokens (its model page, read 2026-12-10), and no reasoning_effort caps that reasoning: neither the page, its OpenAPI nor OpenAI's model page states a most"] as const))
+    .filter(([endpoint]) => endpoint !== "openai/gpt-image-2.6/sunburst/text-to-image"),
   ...["flare", "sunburst"].map((tier) => [`openai/gpt-image-2.5/${tier}/edit`, "by its token usage, and each of its reference images (image_urls, which it needs, up to 16) as image input at $8 per 1M tokens: its model page (read 2026-12-10) gives only \"about $0.012\" for a 3840x2160 one, and neither it, its OpenAPI nor OpenAI's image docs state how an input image is resized or the most tokens it takes"] as const),
   // Image models fal states in "units" whose output follows an input image's size, which is not read here (their model
   // pages and OpenAPI, read 2026-12-10).
@@ -1558,8 +1560,11 @@ const ROUNDING_USD = 0.0001;
  *  ("1920x1080 ... is generated as 1920x1072"); one the table names is held at its row. Any other, and "auto" (the
  *  model picks), is held at 2880x2880, the largest square its sizes allow (at most 3840 a side and 8,294,400 pixels),
  *  whose row GPT Image 2.6's page states: square sizes take the most tokens, and 2.5's image tokens are 2.6's at high
- *  and above and fewer at low and medium. Its prompt is held at promptTokens. Its output reports no usage: booked at
+ *  and above and fewer at low and medium. Its prompt is held at promptTokens, a token a byte, for a prompt of at most
+ *  GPT_IMAGE_25_PROMPT_BYTES (2,048) bytes: English runs about 4 bytes a token, so a longer prompt's hold would bill up
+ *  to 2.65 times its cost (at fal's 32,000 characters), and it is left unpriced. Its output reports no usage: booked at
  *  its hold. */
+const GPT_IMAGE_25_PROMPT_BYTES = 2048;
 const GPT_IMAGE_QUALITY = ["low", "medium", "high", "xhigh", "max"];
 const GPT_IMAGE_25: Readonly<Record<string, readonly number[]>> = {
   "1024x768": [0.00402, 0.00903, 0.03612, 0.0642, 0.14445],
@@ -1579,6 +1584,7 @@ const GPT_IMAGE_25_TEXT: Bound = byDollars(TOKEN_UNIT, 1, (input) => {
   if ("why" in count) return count;
   const prompt = promptTokens(input, "prompt");
   if ("why" in prompt) return prompt;
+  if (prompt.n - PROMPT_FRAMING > GPT_IMAGE_25_PROMPT_BYTES) return { why: `is priced here for a prompt of at most ${GPT_IMAGE_25_PROMPT_BYTES} bytes, held at a token a byte: a longer one would bill well over its cost` };
   const size = input.image_size ?? "landscape_4_3";
   const left = input.image_size === undefined ? ", its default" : "";
   let row: readonly number[] | undefined;
@@ -1594,6 +1600,57 @@ const GPT_IMAGE_25_TEXT: Bound = byDollars(TOKEN_UNIT, 1, (input) => {
   const image = (row ?? GPT_IMAGE_LARGEST)[column]!;
   const usd = image * count.n + prompt.n * 5e-6 + ROUNDING_USD;
   return { usd, words: `$${image} an image at ${quality.words} (its column ${GPT_IMAGE_QUALITY[column]}), ${at}${row ? "" : ", held at 2880x2880"}, ${count.from}, up to ${prompt.n} prompt tokens (${prompt.from}) at $5 per 1M, and $${ROUNDING_USD} for its rounding` };
+});
+
+/** GPT Image 2.6 Sunburst, text to image (fal's model page and OpenAPI, read 2026-12-21), in "units" of $1: billed by
+ *  token usage, text $5 per 1M input and $10 per 1M output ("reported text output, including reasoning"), image $30 per
+ *  1M output, "rounded up to the closest hundredth of a cent ($0.0001)". Its output reports no usage, so a job is booked
+ *  at its quote, which is meant to sit close to fal's bill:
+ *  - its images at GPT Image 2.5's table (GPT_IMAGE_25), as 2.5's image tokens are 2.6's at high and above (2.6's page,
+ *    read 2026-12-10), at a size the table names exactly (whole multiples of 16, as fal generates them; landscape_4_3,
+ *    its default, is 1024x768), or 1920x1080, which the page says is generated as 1920x1072, and quality high, xhigh or
+ *    max, times num_images (1 to 10);
+ *  - its prompt at promptTokens, at $5 per 1M, for a prompt of at most GPT_IMAGE_26_PROMPT_BYTES (2,048) bytes: held at
+ *    a token a byte, a longer one would bill up to 2.65 times its cost (about 4 bytes a token in English), so it is left
+ *    unpriced;
+ *  - its reasoning at GPT_IMAGE_26_REASONING_TOKENS, a stated allowance at $10 per 1M: no input caps it, and reasoning
+ *    past it is fal's to bill and this quote's to miss (the job is not refused for it). 41 jobs at the default (high,
+ *    landscape_4_3, one image) billed at most $0.0363 against the table's $0.03612, so its reasoning was near nothing;
+ *  - $0.0001 for its rounding.
+ *  Not priced, so sent unpriced as before, since a job is booked at its quote and a worst case would be its bill: low
+ *  and medium quality (2.6's image tokens there are more than 2.5's, by an amount no page read states); "auto" quality
+ *  (the model's pick, up to the max column) and "auto" size, and a size the table does not name (held at 2880x2880, it
+ *  would bill up to five times its cost); and gif and svg output (gif renders 2 to 16 frames, and svg is written by
+ *  another model, svg_model). */
+const GPT_IMAGE_26_REASONING_TOKENS = 500;
+const GPT_IMAGE_26_PROMPT_BYTES = 2048;
+const GPT_IMAGE_26_FORMATS = ["png", "jpeg", "webp"];
+const GPT_IMAGE_26_SUNBURST_TEXT: Bound = byDollars(TOKEN_UNIT, 1, (input) => {
+  const quality = settingOf(input, "quality", ["high", "xhigh", "max"], "high");
+  if ("why" in quality) return { why: `has a rate its quality sets, and only high, xhigh and max are priced here: 2.6's image tokens at low and medium are more than 2.5's table states, by an amount not read, and "auto" may reach the max column` };
+  const format = settingOf(input, "output_format", GPT_IMAGE_26_FORMATS, "png");
+  if ("why" in format) return { why: `is priced here for png, jpeg and webp output only: gif renders up to 16 frames and svg is written by another model` };
+  const column = GPT_IMAGE_QUALITY.indexOf(quality.value as string);
+  const count = imagesUpTo(input, 10);
+  if ("why" in count) return count;
+  const prompt = promptTokens(input, "prompt");
+  if ("why" in prompt) return prompt;
+  if (prompt.n - PROMPT_FRAMING > GPT_IMAGE_26_PROMPT_BYTES) return { why: `is priced here for a prompt of at most ${GPT_IMAGE_26_PROMPT_BYTES} bytes, held at a token a byte: a longer one would bill well over its cost` };
+  const size = input.image_size ?? "landscape_4_3";
+  const left = input.image_size === undefined ? ", its default" : "";
+  if (size === "auto") return { why: `is priced here at a size its table names, and image_size "auto" is the model's pick` };
+  const sized = sizeOf(size, GPT_IMAGE_SIDE);
+  if ("why" in sized) return sized;
+  // Only a size the table names exactly, or 1920x1080, which the page says is generated as 1920x1072: how fal rounds any
+  // other size onto a row is not stated.
+  const [shownWidth, shownHeight] = sized.pixels;
+  const [width, height] = shownWidth === 1920 && shownHeight === 1080 ? [1920, 1072] : [shownWidth, shownHeight];
+  const row = GPT_IMAGE_25[`${width}x${height}`];
+  if (!row) return { why: `is priced here at a size its table names, and ${sized.words} (${shownWidth}x${shownHeight}) is not one of them` };
+  const image = row[column]!;
+  const reasoning = GPT_IMAGE_26_REASONING_TOKENS * 10e-6;
+  const usd = image * count.n + prompt.n * 5e-6 + reasoning + ROUNDING_USD;
+  return { usd, words: `$${image} an image at ${quality.words} (its column ${GPT_IMAGE_QUALITY[column]}), ${sized.words}${left}, generated at ${width}x${height}, ${count.from}, up to ${prompt.n} prompt tokens (${prompt.from}) at $5 per 1M, ${GPT_IMAGE_26_REASONING_TOKENS} reasoning tokens at $10 per 1M (a stated allowance: no input caps its reasoning), and $${ROUNDING_USD} for its rounding` };
 });
 
 /** MAI Image 2.7 and its Flash, text to image (fal's model pages and OpenAPI, read 2026-12-10), in "units" of $1:
@@ -2558,6 +2615,7 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...INPUT_IMAGE_SIZED,
   ...AUDIO_LENGTH,
   ...["flare", "sunburst"].map((tier) => [`openai/gpt-image-2.5/${tier}/text-to-image`, GPT_IMAGE_25_TEXT] as const),
+  ["openai/gpt-image-2.6/sunburst/text-to-image", GPT_IMAGE_26_SUNBURST_TEXT],
   ["microsoft/mai-image-2.7/text-to-image", maiImage({ text: 5, image: 34 })],
   ["microsoft/mai-image-2.7/flash/text-to-image", maiImage({ text: 1.75, image: 10 })],
   ["fal-ai/moondream3-preview/segment", MOONDREAM3_SEGMENT],

@@ -10,6 +10,7 @@ vi.mock("@dsl/edit", async (actual) => {
 });
 import { workflowGraph } from "@dsl/graph";
 import { WORKFLOW_NODE_KINDS } from "@dsl/vocabulary";
+import { resultPathMissing } from "@dsl/workflow-predicate-diagnostics";
 import { Checkbox as ConsoleCheckbox, Field as ConsoleField, Input as ConsoleInput, Textarea as ConsoleTextarea } from "@/components/ui/field";
 import { Picker as ConsolePicker } from "@/components/ui/picker";
 import { Switch as ConsoleSwitch } from "@/components/ui/switch";
@@ -19,7 +20,7 @@ import { Checkbox, Field, Input, Textarea } from "@/workflow-ui/ui/field";
 import { Picker } from "@/workflow-ui/ui/picker";
 import { Switch } from "@/workflow-ui/ui/switch";
 import { editField, nodeFields, writesUnderLabel } from "@/workflow-ui/lib/nodeFields";
-import { completions } from "@/workflow-ui/lib/stateNames";
+import { completions, placeholderCompletions } from "@/workflow-ui/lib/stateNames";
 import { optionsOf, pick, picker, wordsOf } from "@/test/picker";
 import * as stories from "@/components/WorkflowNodeForm.stories";
 // The edit module's own fixtures, read as text so the console's build never reads them (a `?raw` read in a test is
@@ -264,7 +265,7 @@ describe("NodeForm, its edits", () => {
     const mentions = host.querySelector("[data-mentions]");
     expect(mentions?.textContent).toContain("draft");
     expect(mentions?.textContent).toContain("tally");
-    expect(mentions?.textContent).toContain("/root/steps/2");
+    expect(mentions?.textContent, "a step goes by its label, not its path").not.toContain("/root");
     expect(textControl(host, "label").value).toBe("note");
   });
   it("renames an `as` the node writes through renameKey, so its readers follow", async () => {
@@ -330,7 +331,7 @@ describe("NodeForm, its edits", () => {
     const [next] = onDoc.mock.calls[0]!;
     expect(at(next, "/root/steps/0")).toMatchObject({ label: "draft", as: "note" });
     expect(at(next, "/root/steps/1").state).toMatchObject({ text: "{note.summary}" });
-    expect(host.querySelector("[data-mentions]")?.textContent).toContain("tally (/root/steps/2)");
+    expect(host.querySelector("[data-mentions]")?.textContent).toMatch(/: tally\.$/);
   });
   it("keeps shut the `as` of a code node with none, which writes a result that is no record under its label", async () => {
     // The code node "tally" has no `as`, and the code after it reads {tally}.
@@ -1853,6 +1854,21 @@ describe("NodeForm, a node's state", () => {
     drop(agent);
     expect(buttonNamed(mount(setField(allKinds, "/root/steps/6", "state", { a: "{topic}" }).doc, "/root/steps/6"), "Use all available inputs")).toBeNull();
   });
+  it("names the step that sets a value by its label, with its path only where another step has the same label", () => {
+    const code = (label: string, as: string) => ({ node: "code", label, code: "s => 1", as });
+    const said = (...labels: [string, string]) => completions({ v: 2, name: "n", schemas: {}, root: { node: "chain", steps: [
+      code(labels[0], "a"), code(labels[1], "b"), { node: "agent", label: "read", instructions: "Read." }] } } as unknown as WorkflowDocument, "/root/steps/2", "state", "").map(({ from }) => from);
+    expect(said("Add up lines", "Sum")).toEqual(["Add up lines", "Sum"]);
+    expect(said("Sum", "Sum")).toEqual(["Sum (/root/steps/0)", "Sum (/root/steps/1)"]);
+  });
+  it("leaves out a name no placeholder can hold: a code step's label with spaces in it", async () => {
+    const doc = insert(allKinds, "/root", "steps", 1, placeholderNode(allKinds, "code")).doc;
+    const labelled = setField(setField(doc, "/root/steps/1", "code", "s => 3").doc, "/root/steps/1", "label", "Add up lines").doc;
+    const reader = "/root/steps/7";
+    expect(completions(labelled, reader, "state", "").map(({ name }) => name)).toContain("Add up lines");
+    expect(placeholderCompletions(labelled, reader, "state", "").map(({ name }) => name)).toEqual(
+      completions(labelled, reader, "state", "").map(({ name }) => name).filter((name) => name !== "Add up lines"));
+  });
   it("offers a map body's item and its place, and writes the name picked as its placeholder", async () => {
     // What the server's check makes of these documents (an import of the validator would pull typebox into the console)
     // is probed outside the console: see the pull request.
@@ -1893,10 +1909,10 @@ describe("NodeForm, a node's state", () => {
   it("completes a typed placeholder with paths only once a . is typed, saying each one's type", () => {
     expect(completions(paged, READ, "state", "ca").map(({ name }) => name)).toEqual(["call"]);
     expect(completions(paged, READ, "state", "call.p")).toEqual([
-      { name: "call.pages", from: "array, in call (/root/steps/0/body/steps/0)" },
-      { name: "call.pages.0", from: "object, in call (/root/steps/0/body/steps/0)" },
-      { name: "call.pages.0.page", from: "integer, in call (/root/steps/0/body/steps/0)" },
-      { name: "call.pages.0.image", from: "string, in call (/root/steps/0/body/steps/0)" },
+      { name: "call.pages", from: "array, in call" },
+      { name: "call.pages.0", from: "object, in call" },
+      { name: "call.pages.0.page", from: "integer, in call" },
+      { name: "call.pages.0.image", from: "string, in call" },
     ]);
     // A writer whose out names no schema of the workflow gives no paths.
     expect(completions(setField(paged, "/root/steps/0/body/steps/0", "out", "Nope").doc, READ, "state", "call.")).toEqual([]);
@@ -1980,6 +1996,27 @@ describe("conditions and required fields in the step panel", () => {
     const out = fieldOf(agent, "out");
     expect(out.closest("details")?.open).toBe(true);
     expect(out.contains(document.activeElement)).toBe(true);
+  });
+
+  it("opens a late advanced issue without taking the field being edited", () => {
+    const at = { initial: allKinds, path: "/root/steps/1", onDoc: vi.fn<Edit>() };
+    const host = mount(at.initial, at.path, at);
+    const label = textControl(host, "label");
+    act(() => label.focus());
+    act(() => root!.render(createElement(Host, { ...at, issues: [{ path: "/root/steps/1/out", message: "Choose a format" }] })));
+    expect(fieldOf(host, "out").closest("details")?.open).toBe(true);
+    expect(document.activeElement).toBe(label);
+  });
+
+  it("offers a loop the field its own code step returns, with no warning", async () => {
+    const host = mount(allKinds, "/root/steps/11");
+    const until = fieldOf(host, "until");
+    expect(until.querySelector("[data-unset]")).toBeNull();
+    const field = picker(until, "Field")!;
+    expect(field.getAttribute("data-value")).toBe("flag");
+    const offered = (await optionsOf(field)).map((option) => option.value);
+    expect(offered).toContain("flag");
+    expect(offered).not.toContain("tick");
   });
 
   it("does not add a rule to an existing sift, even on blur", async () => {
@@ -2071,6 +2108,17 @@ describe("conditions and required fields in the step panel", () => {
     expect(at(onDoc.mock.lastCall![0], gate).when).toEqual({ ...rule, values: [20, 3] });
   });
 
+  it("offers a poll only the paths into its result that the server's check accepts, a list's items among them", async () => {
+    const path = "/root/steps/0";
+    const Job = { type: "object", properties: { state: { type: "string" }, page: { $ref: "#/definitions/Page" }, pages: { type: "array", items: { $ref: "#/definitions/Page" } } } };
+    const Page = { type: "object", properties: { ready: { type: "boolean" } } };
+    const doc = { v: 2, name: "poll", schemas: { Job, Page }, output: { schemaId: "Job", path: "job" }, root: { node: "chain", steps: [
+      { node: "call", label: "job", via: "tool", tool: "jobs.get", out: "Job", as: "job", deadline_s: 5, poll: { until: { predicate: "field_true", path: "" }, interval_s: 1, deadline_s: 5 } },
+    ] } } as WorkflowDocument;
+    const offered = (await optionsOf(picker(fieldOf(mount(doc, path), "poll"), "Field")!)).map((option) => option.value);
+    expect(offered).toEqual(expect.arrayContaining(["state", "page.ready", "pages.0.ready"]));
+    expect(offered.filter((name) => name && name !== "$other" && resultPathMissing(Job, name))).toEqual([]);
+  });
   it("keeps both poll tests mechanical and preserves the interval and deadline", async () => {
     const path = "/root/steps/1";
     const call = { node: "call", label: "fetch", via: "tool", tool: "fetch", as: "result", out: "Verdict", deadline_s: 60 };

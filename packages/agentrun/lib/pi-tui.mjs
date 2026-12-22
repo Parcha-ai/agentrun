@@ -1,0 +1,576 @@
+// `agentrun pi`'s TUI: a regular pi run drawn on this machine with pi's own components (its editor, its messages, its
+// tool calls and their renderers). The run's agent loop and its tools run in AgentRun. This is a client alone: it holds
+// no model key, runs no tool and reads no file of this machine's. What the person types goes to the run's one door, as
+// a console message does, over the run's attach WebSocket, and the run's conversation is drawn as it comes, in the
+// attach frames: a `history` first, then each live `message`, and an `ack` for each thing this TUI sent.
+//
+// At each attach (the first, and each again after the connection went) the screen is drawn anew from the history the
+// run sends first, and the live messages after it are drawn on top. A typed line is drawn only when the run sends it
+// back, as it sends a line from the console, MCP or another terminal: nothing shows twice, and nothing shows that the
+// run did not take. The editor is this machine's: while the run is away (reconnecting), what is typed stays in it.
+//
+// Every frame is cut of its control characters as it is read (inert), before any part of it reaches a component: the
+// conversation is the model's words and the tools' output, and a terminal runs the escape sequences it is written.
+// pi's components (`P`) and its terminal UI (`T`), this package's own dependencies at the version of the pi the server
+// runs (release-preflight.mjs launcherPins: one copy of each in an install).
+import { setTimeout as sleep } from "node:timers/promises";
+import * as P from "@earendil-works/pi-coding-agent";
+import * as T from "@earendil-works/pi-tui";
+
+/** The folder the run's tools work in (the sandbox's): paths are drawn relative to it. */
+export const CWD = "/workspace";
+
+/** The words for a command the run takes from no terminal (the hub's NOT_OFFERED), said here without asking the run. */
+export const NOT_OFFERED = "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc";
+/** The words for one that would open, fork, name or export a conversation (the hub's NEW_RUN): a run is one conversation. */
+export const NEW_RUN = "agentrun: a new conversation is a new run: start one with agentrun pi";
+/** pi's built-in commands on a conversation of its own (pi 1.8.0's slash commands), refused in NEW_RUN's words as the hub
+ *  refuses their RPC commands. */
+const NEW_RUN_COMMANDS = new Set(["new", "resume", "tree", "fork", "clone", "import", "name", "export", "share"]);
+/** pi's other built-in commands, and the pane TUI's /raise-cap: the run decides each itself (NOT_OFFERED). */
+const RUN_DECIDES = new Set(["model", "thinking", "compact", "settings", "scoped-models", "login", "logout", "reload", "trust", "session", "copy", "changelog", "hotkeys", "bug", "raise-cap"]);
+
+/** The close codes after which the TUI dials the run again (the connection lost, the server going away or restarting),
+ *  as Claude's shim does. Any other close (the run's end, a refusal) is final. */
+export const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
+/** The longest wait between dials while the run's attach closes before it sends a history. */
+const REDIAL_MAX_MS = 5_000;
+/** What a message still waiting on the run's answer gets when the connection goes. */
+const LOST = "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again";
+
+const DIM = (text) => `\x1b[2m${text}\x1b[22m`;
+const RED = (text) => `\x1b[31m${text}\x1b[39m`;
+const YELLOW = (text) => `\x1b[33m${text}\x1b[39m`;
+
+/** C0 and C1 control characters but newline and tab (ESC, BEL, CR, CSI, DEL and the rest of Unicode's Cc), and the
+ *  invisible ones that change how a line reads: bidi marks (U+061C, U+200E-200F), embeddings, overrides and isolates
+ *  (U+202A-202E, U+2066-2069), zero-width spaces and joiners (U+200B-200D) and the byte-order mark (U+FEFF). */
+// eslint-disable-next-line no-control-regex, no-misleading-character-class
+const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+
+/** `value` with every string in it (a key or a value, at any depth) cut of its control characters, newline and tab kept.
+ *  pi's components write a message's text to the terminal as it is, so a model's `ESC [2J` would clear the person's
+ *  screen and an OSC would set its title; cut, each is drawn as the plain characters left. */
+export function inert(value) {
+  if (typeof value === "string") return value.replace(CONTROLS, "");
+  if (Array.isArray(value)) return value.map(inert);
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [inert(key), inert(item)]));
+  return value;
+}
+
+/** The keys of pi's interactive mode this TUI has, on pi's default keys. */
+const APP_KEYS = {
+  "app.interrupt": { defaultKeys: "escape", description: "Stop the turn" },
+  "app.clear": { defaultKeys: "ctrl+c", description: "Clear the editor (twice: leave)" },
+  "app.exit": { defaultKeys: "ctrl+d", description: "Leave, the run going on" },
+  "app.tools.expand": { defaultKeys: "ctrl+o", description: "Show tools' whole output" },
+  "app.message.followUp": { defaultKeys: "alt+enter", description: "Queue a message for after the turn" },
+};
+
+const HELP = [
+  "Enter sends a message to the run; while it works, Enter steers its turn and Alt+Enter queues a message for after it.",
+  "Esc stops the turn. Ctrl+O shows tools' whole output. Ctrl+D or /quit leaves, and the run goes on.",
+  "The run decides its model, thinking and context itself, and a new conversation is a new run: agentrun pi.",
+].join("\n");
+
+/** What a submitted line asks: `{ send }` a command for the run (`prompt`, `steer` while it works, `follow_up` with
+ *  Alt+Enter), `{ local }` this TUI's own (help, quit), `{ refused }` the words for a command the run takes from no
+ *  terminal, or undefined for nothing. A slash command of no one's here goes as typed, text for the model (a path, a
+ *  prompt's name). */
+export function commandFor(text, { working = false, followUp = false } = {}) {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  // pi's `!command` runs a command beside pi: here that is the run's sandbox, which takes commands from its agent alone.
+  if (trimmed.startsWith("!")) return { refused: NOT_OFFERED };
+  const name = /^\/([^\s/]+)(?:\s|$)/.exec(trimmed)?.[1];
+  if (name === "help") return { local: "help" };
+  if (name === "quit" || name === "exit") return { local: "quit" };
+  if (NEW_RUN_COMMANDS.has(name)) return { refused: NEW_RUN };
+  if (RUN_DECIDES.has(name)) return { refused: NOT_OFFERED };
+  return { send: { type: followUp ? "follow_up" : working ? "steer" : "prompt", message: trimmed } };
+}
+
+/** The footer's line at `width` columns: its parts two spaces apart, on one line at any width. Parts with a `drop` rank
+ *  go first when the line is too wide, lowest rank first (the folder, always /workspace), and what still doesn't fit
+ *  is cut. The model and the link state stay longest. */
+export const footerLine = (parts, width) => {
+  let kept = parts.filter((part) => part.text);
+  const line = () => kept.map((part) => part.text).join("  ");
+  for (const rank of [...new Set(kept.map((part) => part.drop).filter((drop) => drop !== undefined))].sort((a, b) => a - b)) {
+    if (T.visibleWidth(line()) <= width) break;
+    kept = kept.filter((part) => part.drop !== rank);
+  }
+  return T.truncateToWidth(line(), Math.max(1, width));
+};
+
+/** The footer: `footerLine` of its parts, dim, one column in from each side. */
+class Footer {
+  parts = [];
+  render(width) {
+    return [` ${DIM(footerLine(this.parts, width - 2))}`];
+  }
+  invalidate() {}
+}
+
+const userText = (message) => (typeof message.content === "string" ? message.content : message.content.filter((part) => part.type === "text").map((part) => part.text).join(""));
+
+/** A tool result's text, its text parts joined. */
+const resultText = (result) => (result?.content ?? []).filter((part) => part.type === "text").map((part) => part.text).join("\n");
+
+/** A web tool's answer as AgentRun's web tools write it: a line of JSON, then lines for the model (a provider that gave
+ *  no page, where this part is in the page, the line asking for citations). Undefined for any other text (an error the
+ *  call itself answered). */
+function webAnswer(text) {
+  const [head, ...rest] = text.split("\n");
+  try {
+    // The JSON's own escapes (\u001b, \u0007) are control characters once parsed: cut again, as a frame is.
+    const json = inert(JSON.parse(head));
+    return json && typeof json === "object" ? { json, notes: rest.filter((line) => line.trim()) } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Lines of `lines` shown: all expanded, else the first `n`, with pi's own "(N more lines, to expand)". */
+function preview(lines, n, expanded, theme, paint = (line) => theme.fg("toolOutput", line)) {
+  const shown = expanded ? lines : lines.slice(0, n);
+  const more = lines.length - shown.length;
+  const tail = more > 0 ? [`${theme.fg("muted", `... (${more} more lines,`)} ${P.keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`] : [];
+  return [...shown.map(paint), ...tail];
+}
+
+const PREVIEW_LINES = 3;
+const nonEmpty = (text) => (text ?? "").split("\n").filter((line) => line.trim());
+
+/** AgentRun's web_fetch, drawn as a person reads it (its answer is JSON for the model, hundreds of links among it): the
+ *  URL; then the page's title, status and length, the start of its text, where this part is in the page and the offset
+ *  that reads on, its links counted; expanded, its whole text and every link. */
+const webFetch = {
+  renderCall(args, theme, context) {
+    const text = context.lastComponent ?? new T.Text("", 0, 0);
+    const at = args?.offset ? theme.fg("muted", ` (from ${args.offset})`) : "";
+    const objective = args?.objective ? theme.fg("muted", ` for "${args.objective}"`) : "";
+    text.setText(`${theme.fg("toolTitle", theme.bold("web_fetch"))} ${theme.fg("accent", args?.url ?? "")}${at}${objective}`);
+    return text;
+  },
+  renderResult(result, options, theme, context) {
+    const text = context.lastComponent ?? new T.Text("", 0, 0);
+    text.setText(webFetchLines(resultText(result), options.expanded, theme).join("\n"));
+    return text;
+  },
+};
+
+/** webFetch's result, as lines. */
+export function webFetchLines(answerText, expanded, theme) {
+  const answer = webAnswer(answerText);
+  if (!answer) return preview(nonEmpty(answerText), PREVIEW_LINES, expanded, theme);
+  const page = answer.json;
+  const notes = answer.notes.map((line) => theme.fg("muted", line));
+  if (!page.ok) return [theme.fg("warning", [page.status ? `HTTP ${page.status}` : undefined, page.refused ?? page.error ?? "no page"].filter(Boolean).join(": ")), ...notes];
+  const facts = [page.status ? `${page.status}` : undefined, typeof page.chars === "number" ? `${page.chars.toLocaleString("en-US")} chars` : undefined, page.via ? `via ${page.via}` : undefined].filter(Boolean);
+  const head = `${theme.fg("toolOutput", page.title || page.url || "")}${facts.length ? theme.fg("muted", ` · ${facts.join(" · ")}`) : ""}`;
+  const body = Array.isArray(page.found)
+    ? preview(page.found.map((chunk) => `[${chunk.offset ?? "?"}] ${nonEmpty(chunk.text ?? chunk.excerpt ?? "")[0] ?? ""}`), PREVIEW_LINES, expanded, theme)
+    : preview(nonEmpty(page.text), PREVIEW_LINES, expanded, theme);
+  const links = Array.isArray(page.links) ? page.links : [];
+  const linkLines = !links.length ? [] : expanded ? [theme.fg("muted", `${links.length} links:`), ...links.map((link) => theme.fg("dim", `  ${typeof link === "string" ? link : (link.url ?? JSON.stringify(link))}`))] : [theme.fg("muted", `${links.length} links`)];
+  return [head, ...body, ...notes, ...linkLines];
+}
+
+/** AgentRun's web_search: the objective; then the results' titles and URLs; expanded, their snippets. */
+const webSearch = {
+  renderCall(args, theme, context) {
+    const text = context.lastComponent ?? new T.Text("", 0, 0);
+    text.setText(`${theme.fg("toolTitle", theme.bold("web_search"))} ${theme.fg("accent", args?.objective ?? args?.query ?? "")}`);
+    return text;
+  },
+  renderResult(result, options, theme, context) {
+    const text = context.lastComponent ?? new T.Text("", 0, 0);
+    text.setText(webSearchLines(resultText(result), options.expanded, theme).join("\n"));
+    return text;
+  },
+};
+
+/** webSearch's result, as lines. */
+export function webSearchLines(answerText, expanded, theme) {
+  const answer = webAnswer(answerText);
+  if (!answer) return preview(nonEmpty(answerText), PREVIEW_LINES, expanded, theme);
+  const found = answer.json;
+  if ("error" in found) return [theme.fg("warning", String(found.error))];
+  const results = Array.isArray(found.results) ? found.results : [];
+  const head = theme.fg("muted", `${results.length} results${found.provider ? ` · ${found.provider}` : ""}${found.omitted ? ` · ${found.omitted} more cut` : ""}`);
+  const lines = results.flatMap((hit) => [
+    `${theme.fg("toolOutput", hit.title || hit.url)} ${theme.fg("dim", hit.url)}`,
+    ...(expanded && hit.snippet ? [theme.fg("muted", `  ${hit.snippet}`)] : []),
+  ]);
+  return [head, ...preview(lines, 5, expanded, theme, (line) => line)];
+}
+
+/** The tools drawn here as pi's own are: pi's read, write, edit, bash and grep (AgentRun's are pi's, by the same names),
+ *  and AgentRun's web tools. The edit tool's call is drawn without its preview, which reads the file on this machine:
+ *  the file is in the run's sandbox. AgentRun's grep caps its matches with `maxMatches`, which pi's renderer reads as
+ *  `limit`. Any other tool is drawn as pi draws a tool it has no renderer for: its name, arguments and text. */
+function toolDefinitions() {
+  const edit = P.createEditToolDefinition(CWD);
+  const grep = P.createGrepToolDefinition(CWD);
+  return new Map([
+    ["read", P.createReadToolDefinition(CWD)],
+    ["write", P.createWriteToolDefinition(CWD)],
+    ["edit", { ...edit, renderCall: (args, theme, context) => edit.renderCall(args, theme, { ...context, argsComplete: false }) }],
+    ["bash", P.createBashToolDefinition(CWD)],
+    ["grep", { ...grep, renderCall: (args, theme, context) => grep.renderCall({ ...args, limit: args?.limit ?? args?.maxMatches }, theme, context) }],
+    ["web_fetch", webFetch],
+    ["web_search", webSearch],
+  ]);
+}
+
+let themed = false;
+
+/** The screen: pi's components laid out as pi's interactive mode lays them out (the chat, queued messages, a status
+ *  line, the editor, the footer), fed by `frame` with each frame of the run's after it is made inert. `send` sends a
+ *  command to the run and resolves with its ack; `quit` leaves. */
+export class PiScreen {
+  constructor({ terminal, send, quit, runId }) {
+    if (!themed) {
+      P.initTheme(undefined, false);
+      themed = true;
+    }
+    this.send = send;
+    this.quit = quit;
+    this.keys = new T.KeybindingsManager({ ...T.TUI_KEYBINDINGS, ...APP_KEYS });
+    T.setKeybindings(this.keys);
+    // No OSC 8 hyperlinks: a link's target is the model's, and a terminal that draws them hides it behind the text
+    // (`[https://docs](vscode://...)`), one click from a handler of this machine's. Off, pi draws a link's target beside
+    // its text whenever they differ, and a tool's path as text, never as a file:// link.
+    T.setCapabilityOverrides({ hyperlinks: false });
+    this.ui = new T.TuiMainScreen(terminal);
+    this.md = P.getMarkdownTheme();
+    this.definitions = toolDefinitions();
+    this.chat = new T.Container();
+    this.pending = new T.Container();
+    this.status = new T.Text("", 1, 0);
+    this.footer = new Footer();
+    this.editor = new P.CustomEditor(this.ui, { borderColor: DIM, selectList: P.getSelectListTheme() }, this.keys, { paddingX: 1 });
+    for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inert(runId)}: its agent loop and its tools run in AgentRun. /help for keys.`), 1, 0), new T.Spacer(1), this.chat, this.pending, this.status, this.editor, this.footer]) this.ui.addChild(part);
+
+    /** The conversation's model, as the history named it. */
+    this.model = undefined;
+    this.link = "attaching";
+    /** Whether this connection's history is drawn: until it is, a live message is dropped and nothing typed is sent. */
+    this.synced = false;
+    this.working = false;
+    this.expanded = false;
+    /** The tool calls drawn that have no result yet, by call id. */
+    this.tools = new Map();
+    /** The errors said since the last history was drawn, said again under the next. */
+    this.held = [];
+    this.lastClear = 0;
+    this.n = 0;
+    this.tag = crypto.randomUUID().slice(0, 8);
+
+    this.editor.onSubmit = (text) => this.submit(text, false);
+    this.editor.onAction("app.message.followUp", () => {
+      const text = this.editor.getText();
+      this.editor.setText("");
+      this.submit(text, true);
+    });
+    this.editor.onEscape = () => {
+      if (this.working) this.ask({ type: "abort" });
+    };
+    this.editor.onAction("app.clear", () => {
+      const now = Date.now();
+      if (now - this.lastClear < 500) return this.quit("quit");
+      this.lastClear = now;
+      this.editor.setText("");
+      this.ui.requestRender();
+    });
+    this.editor.onCtrlD = () => this.quit("quit");
+    this.editor.onAction("app.tools.expand", () => {
+      this.expanded = !this.expanded;
+      for (const child of this.chat.children) child.setExpanded?.(this.expanded);
+      this.ui.requestRender();
+    });
+    this.ui.setFocus(this.editor);
+    this.drawFooter();
+  }
+
+  start() {
+    this.ui.start();
+  }
+
+  /** Stops the screen, as pi's own quit does: the keyboard protocol off first and the key events still on their way read
+   *  and dropped (up to 1 s), so a leave's own key release (Ctrl+D's `CSI 100;5:3u`) never reaches the shell after. */
+  async stop() {
+    await this.ui.terminal.drainInput?.(1000);
+    this.ui.stop();
+  }
+
+  /** An ack of this TUI's alone (1 to 64 of `[A-Za-z0-9_-]`): the run answers each client's on that client's socket. */
+  id() {
+    return `tui-${this.tag}-${++this.n}`;
+  }
+
+  /** Sends `command`; the run's refusal said in the chat in its own words. */
+  ask(command) {
+    this.send(command).then((answer) => {
+      if (answer?.error) this.say(typeof answer.error.message === "string" && answer.error.message ? answer.error.message : `agentrun: the run refused ${command.type}`, "error");
+    });
+  }
+
+  /** A line of the TUI's own in the chat. An error said while no history is drawn (a message the lost connection may
+   *  have taken) is said again once one is: the history clears the chat. */
+  say(said, kind = "info") {
+    // Cut as a frame is: the words may be the dial's (an error it threw, a phase), not this file's own.
+    const text = inert(String(said));
+    if (kind === "error" && !this.synced) this.held.push(text);
+    this.chat.addChild(new T.Spacer(1));
+    this.chat.addChild(new T.Text(kind === "error" ? RED(text) : kind === "warning" ? YELLOW(text) : DIM(text), 1, 0));
+    this.ui.requestRender();
+  }
+
+  /** The link's state: attaching, attached, reconnecting (the run away), or a phase the dial says. */
+  setLink(link) {
+    this.link = inert(String(link));
+    this.drawFooter();
+  }
+
+  drawFooter() {
+    const link = this.link === "attached" ? "" : YELLOW(this.link);
+    this.footer.parts = [{ text: CWD, drop: 1 }, { text: this.model ?? "" }, { text: link }];
+    this.ui.requestRender();
+  }
+
+  drawStatus() {
+    this.status.setText(this.working ? DIM("Working. Esc stops the turn; Enter steers it.") : "");
+    this.ui.requestRender();
+  }
+
+  /** The connection went: the editor stays, and nothing is sent until the next history is drawn. */
+  detached(why) {
+    this.synced = false;
+    this.setLink(why);
+  }
+
+  submit(text, followUp) {
+    const asked = commandFor(text, { working: this.working, followUp });
+    if (!asked) return;
+    this.editor.addToHistory?.(text.trim());
+    if (asked.local === "quit") return this.quit("quit");
+    if (asked.local === "help") return this.say(HELP);
+    if (asked.refused) return this.say(asked.refused, "warning");
+    if (!this.synced) {
+      this.editor.setText(text);
+      return this.say("Not attached: the text stays in the editor until the run is back.", "warning");
+    }
+    // Not drawn here: the run sends it back once its door took it (message_end), or its refusal comes in the ack.
+    this.ask(asked.send);
+  }
+
+  tool(name, id, args) {
+    // No image of a result is drawn: its bytes would be decoded here and written to the terminal in its image protocol.
+    const component = new P.ToolExecutionComponent(name, id, args, { showImages: false }, this.definitions.get(name), this.ui, CWD);
+    component.setExpanded(this.expanded);
+    this.chat.addChild(component);
+    this.tools.set(id, component);
+    return component;
+  }
+
+  /** One frame of the run's, already inert: a history draws the screen anew, a live message is drawn on top of the
+   *  history this connection drew. */
+  frame(frame) {
+    if (Array.isArray(frame.history) || typeof frame.error === "string") return this.history(frame);
+    if (this.synced && frame.message && typeof frame.message === "object") this.event(frame.message);
+  }
+
+  /** The chat drawn anew from the run's history, as pi's interactive mode draws a session it opens. A history the run
+   *  could not read is said so, never drawn as an empty conversation. */
+  history(frame) {
+    this.chat.clear();
+    this.pending.clear();
+    this.tools.clear();
+    this.synced = true;
+    this.working = frame.open === true;
+    this.model = typeof frame.model === "string" ? frame.model : undefined;
+    if (typeof frame.error === "string") this.say(frame.error, "error");
+    else {
+      if (frame.truncated === true) this.say("agentrun: only the latest part of this run's conversation is shown");
+      for (const message of frame.history) {
+        try {
+          this.addMessage(message);
+        } catch {
+          // A message pi's components cannot draw is left out, and the history after it is drawn.
+        }
+      }
+    }
+    for (const text of this.held.splice(0)) this.say(text, "error");
+    this.setLink("attached");
+    this.drawStatus();
+  }
+
+  addMessage(message) {
+    switch (message.role) {
+      case "user": {
+        const text = userText(message);
+        if (!text) return;
+        if (this.chat.children.length) this.chat.addChild(new T.Spacer(1));
+        this.chat.addChild(new P.UserMessageComponent(text, this.md));
+        return;
+      }
+      case "assistant": {
+        this.chat.addChild(new P.AssistantMessageComponent(message, false, this.md));
+        const failed = message.stopReason === "aborted" || message.stopReason === "error";
+        for (const part of message.content) {
+          if (part.type !== "toolCall") continue;
+          const component = this.tool(part.name, part.id, part.arguments);
+          if (failed) component.updateResult({ content: [{ type: "text", text: message.errorMessage || (message.stopReason === "aborted" ? "Operation aborted" : "Error") }], isError: true }), this.tools.delete(part.id);
+        }
+        return;
+      }
+      case "toolResult": {
+        this.tools.get(message.toolCallId)?.updateResult(message);
+        this.tools.delete(message.toolCallId);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  /** One of the run's live events (the attach frames' pi events), drawn as pi's interactive mode draws it. */
+  event(event) {
+    switch (event.type) {
+      case "agent_start":
+        this.working = true;
+        return this.drawStatus();
+      case "agent_settled":
+        this.working = false;
+        // A call the stopped turn left with no result is said stopped, as pi says it.
+        if (event.aborted === true) for (const tool of this.tools.values()) tool.updateResult({ content: [{ type: "text", text: "Operation aborted" }], isError: true });
+        this.tools.clear();
+        return this.drawStatus();
+      case "queue_update": {
+        this.pending.clear();
+        for (const text of event.steering ?? []) this.pending.addChild(new T.Text(DIM(`Steering: ${text}`), 1, 0));
+        for (const text of event.followUp ?? []) this.pending.addChild(new T.Text(DIM(`Follow-up: ${text}`), 1, 0));
+        return this.ui.requestRender();
+      }
+      case "message_end":
+        // Any user message is drawn here, this terminal's own among them: it was never drawn as it was typed.
+        if (event.message && typeof event.message === "object") this.addMessage(event.message);
+        return this.ui.requestRender();
+      case "tool_execution_start":
+        (this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args)).markExecutionStarted();
+        return this.ui.requestRender();
+      case "tool_execution_end": {
+        const tool = this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args);
+        tool.updateResult({ ...event.result, isError: event.isError, durationMs: event.durationMs });
+        this.tools.delete(event.toolCallId);
+        return this.ui.requestRender();
+      }
+      default:
+        return undefined;
+    }
+  }
+}
+
+/**
+ * The TUI on run `runId` until the person leaves, the run's attach closes for good, or `ended` resolves (the run's end,
+ * as the caller reads it). The `agentrun pi` command calls this; all it needs of the server is in `attach`.
+ *
+ * `attach({ say, signal })` opens the run's attach WebSocket (`/v2/runs/{run_id}/attach/pi` with the person's key in
+ * its header) and resolves it: anything with send, close, readyState and addEventListener, as Node's WebSocket. It is
+ * called at the start and again after each close the TUI redials at (REDIAL), and the run sends a fresh history on each.
+ * It may wait for the run first, saying its phase with `say(phase)` (drawn in the footer), and is called off with
+ * `signal` when the TUI ends (a socket it resolves after that is closed). Its throw ends the TUI: it throws at a
+ * refused handshake (401, 403) itself, since Node's WebSocket closes a socket refused before it opened with 1006, which
+ * the TUI redials at.
+ *
+ * `terminal`: where it draws and reads keys, pi-tui's ProcessTerminal on this process's stdin and stdout unless given (a
+ * test's own); the caller checks both are a TTY. `redialMs`: the first wait before a redial.
+ *
+ * Resolves how it ended: `{ left }` (the person left with Ctrl+D or /quit, "quit", or the process got SIGTERM or SIGHUP,
+ * "signal"; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
+ * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). The screen is stopped before it resolves.
+ */
+export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal(), ended, redialMs = 250 }) {
+  let socket;
+  let finished;
+  const done = new Promise((resolve) => (finished = resolve));
+  /** The commands sent that wait on the run's answer, by ack. */
+  const waiting = new Map();
+  /** Sends `command` under an ack of its own: resolves with the run's answer, `{ ack }` or `{ ack, error }`. */
+  const send = (command) => new Promise((resolve) => {
+    if (socket?.readyState !== 1) return resolve({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
+    const ack = screen.id();
+    waiting.set(ack, resolve);
+    socket.send(JSON.stringify({ event: command, ack }));
+  });
+  const screen = new PiScreen({ terminal, send, runId, quit: (why) => finished({ left: why }) });
+  let leaving = false;
+  const off = new AbortController();
+
+  /** One text frame of the run's: parsed, made inert whole, then an ack's answer handed to its sender, any other drawn.
+   *  A frame that is no JSON object, or that cannot be drawn, is dropped; the next history draws the screen anew. */
+  const onFrame = (data) => {
+    let frame;
+    try {
+      frame = inert(JSON.parse(data));
+    } catch {
+      return;
+    }
+    if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
+    if (typeof frame.ack === "string") {
+      const resolve = waiting.get(frame.ack);
+      waiting.delete(frame.ack);
+      return void resolve?.(frame);
+    }
+    try {
+      screen.frame(frame);
+    } catch {
+      // Dropped, as said above.
+    }
+  };
+
+  const dial = async () => {
+    for (let delay = redialMs; !leaving; ) {
+      let ws;
+      try {
+        ws = await attach({ say: (phase) => screen.setLink(phase), signal: off.signal });
+      } catch (error) {
+        return void finished({ failed: error });
+      }
+      // A leave while it dialed: the new socket goes too, and nothing holds the process open.
+      if (leaving) return void ws?.close(1000);
+      socket = ws;
+      ws.addEventListener("message", (event) => typeof event.data === "string" && onFrame(event.data));
+      ws.addEventListener("error", () => {});
+      const { code, reason } = await new Promise((resolve) => ws.addEventListener("close", (event) => resolve({ code: event.code, reason: event.reason })));
+      socket = undefined;
+      const drew = screen.synced;
+      const again = !leaving && REDIAL.has(code);
+      // Detached first, so what the waiting messages are told is said again under the next history.
+      if (again) screen.detached("reconnecting");
+      for (const resolve of waiting.values()) resolve({ error: { message: LOST } });
+      waiting.clear();
+      if (leaving) return;
+      if (!again) return void finished({ closed: { code, reason } });
+      // Again soon after a connection that drew its history; slower each time one closes before it does.
+      delay = drew ? redialMs : Math.min(delay * 2, REDIAL_MAX_MS);
+      await sleep(delay, undefined, { signal: off.signal }).catch(() => undefined);
+    }
+  };
+
+  screen.start();
+  const signals = ["SIGTERM", "SIGHUP"];
+  const onSignal = () => finished({ left: "signal" });
+  for (const signal of signals) process.on(signal, onSignal);
+  void ended?.then((value) => finished({ ended: value }), () => undefined);
+  void dial();
+  const result = await done;
+  leaving = true;
+  off.abort();
+  for (const signal of signals) process.off(signal, onSignal);
+  socket?.close(1000);
+  await screen.stop();
+  return result;
+}

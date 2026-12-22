@@ -75,6 +75,10 @@ test("outcome labels admit hosted workspace runs and fixed configured dimensions
   assert.deepEqual(await hostedOutcomeFields(createStore(), run, {
     kind: "agentic", body: { native: { runtime: "codex", model: "gpt-6.1-terra" } },
   }), { analytics: "hosted", harness: "codex", model: "gpt-6.1-terra" });
+  // Fireworks' own ids write a version's dot as `p`.
+  assert.equal((await hostedOutcomeFields(createStore(), run, {
+    kind: "agentic", body: { harness: "codex", model: "accounts/fireworks/models/deepseek-v4p1-flash-1214" },
+  })).model, "deepseek-v4.1-flash-1214");
   assert.deepEqual(await hostedOutcomeFields(createStore(), run, { kind: "workflow", body: {} }), {
     analytics: "hosted", harness: "workflow", model: "unknown",
   });

@@ -11,7 +11,7 @@
 import type { InputIssue } from "./errors.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { isObject, type Json } from "./validate.js";
-import { servedProviderOfHost } from "./model-charger.js";
+import { servedProviderOn } from "./model-charger.js";
 
 /** One provider's allowance: the dollars only that provider's charges draw. */
 export type Allowance = { readonly provider: string; readonly usd: number };
@@ -248,8 +248,9 @@ export function limitsAfterRaisesOf(launched: RunLimits, commands: readonly Rais
 /** A launch's allowances as the run's cap reads them (the kernel runCap's `allowances`), spread into its config: none for
  *  a run launched without any, whose cap is then the cap alone. A raise's are the adapter loop's (raisedAllowancesOf).
  *  With them, `servedBy`: on a run with allowances, a model request is booked to the provider of the deployment its
- *  gateway's answer named (model-charger.ts servedProviderOfHost), though it was held against its model's primary. */
-export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, offKey?: ReadonlySet<string>, holdsOwnKey?: () => boolean): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined; modelKeyUsd?: () => number | undefined; offModelKey?: (provider: string) => boolean; keyOf?: (limits: RunLimits) => number; rateOf?: (provider: string | undefined) => number } => {
+ *  gateway's answer named (model-charger.ts servedProviderOn), though it was held against its model's primary; one
+ *  admitted against a provider the server absorbs stays that provider's. */
+export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, offKey?: ReadonlySet<string>, holdsOwnKey?: () => boolean): { allowances?: () => readonly Allowance[]; servedBy: (host: string, admitted?: string) => string | undefined; modelKeyUsd?: () => number | undefined; offModelKey?: (provider: string) => boolean; keyOf?: (limits: RunLimits) => number; rateOf?: (provider: string | undefined) => number } => {
   const allowances = launch.limits?.allowances;
   // Its launch's rates (rateOfLimits), which a raise never changes: the cap, its allowances and its model key (all from
   // these limits) are the host's dollars, and each charge counts at its provider's rate.
@@ -258,7 +259,7 @@ export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, offK
   // The key's budget leaves out the allowances of providers billed off it, so its spend leaves out their charges too.
   // `keyOf`: what the key holds under raised budgets, by the same rule, for a raise whose host grew the key with it (one
   // that names a ceiling, adapter-loop.ts raisedKeyUsd).
-  return { servedBy: servedProviderOfHost, ...(rateOf ? { rateOf } : {}), ...(allowances?.length ? { allowances: () => allowances } : {}), ...(keyUsd === undefined ? {} : { modelKeyUsd: () => (holdsOwnKey!() ? keyUsd : undefined), offModelKey: (provider: string) => offKey!.has(provider), keyOf: (limits: RunLimits) => modelKeyUsdOf(limits, offKey!) }) };
+  return { servedBy: servedProviderOn(process.env), ...(rateOf ? { rateOf } : {}), ...(allowances?.length ? { allowances: () => allowances } : {}), ...(keyUsd === undefined ? {} : { modelKeyUsd: () => (holdsOwnKey!() ? keyUsd : undefined), offModelKey: (provider: string) => offKey!.has(provider), keyOf: (limits: RunLimits) => modelKeyUsdOf(limits, offKey!) }) };
 };
 
 /** What a run launched with `limits` may spend on model requests: everything but its time budget and the allowances of

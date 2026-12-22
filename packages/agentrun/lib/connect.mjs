@@ -7,7 +7,7 @@ import { constants as os, homedir, userInfo } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { cacheOf, onPath } from "./codex-pin.mjs";
+import { cacheOf, onPath } from "./pin.mjs";
 import { privateFile, readJson } from "./cli.mjs";
 import { configFileOf } from "./login.mjs";
 import { CLOUD_URL } from "./target.mjs";

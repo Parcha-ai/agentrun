@@ -411,6 +411,9 @@ export interface RunView {
   finishing?: Status;
   cancel: boolean;
   working: boolean;
+  /** A runner holds the run's claim now (a running run's live claim): its loop still has the run, between turns too (a
+   *  session it holds for its attached clients). */
+  held?: boolean;
   submitted: number;
   updatedAt: string;
   rows: readonly TimelineEvent[];
@@ -439,6 +442,8 @@ export interface RunFacts {
   browserAsk(): PendingAsk | undefined;
   /** The ask its agent made for the person on its desktop or phone the run waits on (computer-commands.ts computerAsk). */
   computerAsk?(): ComputerAsk | undefined;
+  /** The run is finishing while its computer remains held. */
+  holdFinishing?(): boolean;
 }
 
 /** The agent's open ask on its desktop or phone, as the run read shows it. */
@@ -610,8 +615,10 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   // An active agentrun.budget park makes the run wait for a raise.
   if (facts.budgetWaiting()) return { status: "input_required", state: "waiting" };
   // Every message's turn is over and the newest one's ended interrupted, with no stop of the person's saying so (the
-  // harness ended it on its own): the run waits for the person, as after a stop, never working for good.
-  if (run.kind === "agentic" && run.submitted === 0 && run.turns.end()?.status === "interrupted") return { status: "input_required", state: "idle" };
+  // harness ended it on its own): the run waits for the person, as after a stop, never working for good. Not while a
+  // runner still holds it: a client's interrupt (an attached TUI's Esc) ends the turn alone, and the loop holds the run
+  // for its clients as after a completed turn, so it reads as that does, between turns (adapter-loop.ts holdForClients).
+  if (run.kind === "agentic" && run.submitted === 0 && !run.held && run.turns.end()?.status === "interrupted") return { status: "input_required", state: "idle" };
   // A cap refusal recorded only in the turn's end also makes the run wait for a raise.
   if (pausedAt(run) !== undefined) return { status: "input_required", state: "waiting" };
   // Its agent asked for the person in its browser (browser-person.ts): its turn is still open, the tool call waiting for
@@ -652,9 +659,10 @@ export interface RunMoment {
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
   /** The run is held live between turns: an agentic run, not a pane, that a runner holds now (live) and reads working and
-   *  idle (statusOf: every turn over, nothing waited on), as a Codex run held for its attached client is. A message the
-   *  caller names a steer (expect_mode steer, takesAs) is taken as its next turn in the same run, under its cap: by
-   *  this claim, or by the run's next claim when this one is released without the run ending. It never opens the run
+   *  idle (statusOf: every turn over, nothing waited on), and not finishing with a held computer, as a Codex run held for
+   *  its attached client is. A message the caller names a steer (expect_mode steer, takesAs) is taken as its next turn in
+   *  the same run, under its cap: by this claim, or by the run's next claim when this one is released without the run
+   *  ending. It never opens the run
    *  again (reopens: false), so one the run ends before taking is refused. A run no runner holds now (released, live
    *  false) is not held: it takes no steer. */
   readonly heldIdle?: boolean;
@@ -736,7 +744,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     // The message "working" predicate (runs.ts message): queued, working-working, or its agent waits on the person in its
     // browser (mid-turn, the tool call waiting inside the turn).
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
-    heldIdle: run.kind === "agentic" && !run.pane && live && status === "working" && state === "idle",
+    heldIdle: run.kind === "agentic" && !run.pane && live && status === "working" && state === "idle" && !facts.holdFinishing?.(),
     awaitingAnswer: status === "input_required" && state === "waiting",
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
     ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at).length > 1

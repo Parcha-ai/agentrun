@@ -134,6 +134,9 @@ export interface ModuleLaunch {
    *  Anthropic's Messages: provider.ts routedProvider): the route's own fetch, answering at `provider.origin`. A module
    *  hands it to its model proxy (startModelProxy's `fetch`); absent, the network. */
   readonly fetch?: typeof fetch;
+  /** The most output tokens a request may ask, for a gateway model that takes less than a harness asks (adapters.ts
+   *  loweredCeiling): a module hands it to its model proxy, which holds each request to it. */
+  readonly maxOutputTokens?: number;
   readonly price: (model: string, usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }) => number | null;
   readonly log: (message: string, fields?: Record<string, unknown>) => void;
   readonly confine?: AdapterNeeds["confine"];
@@ -293,7 +296,7 @@ function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs:
  *  throws is a HarnessUnavailable with the fix its code names in the facts (fixOf: install, pins). */
 function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => AgentAdapter | Promise<AgentAdapter>, { missing }: ModuleChecks, host: AcpEntryHost = {}) {
   return async (env: NodeJS.ProcessEnv, needs: AdapterNeeds): Promise<AgentAdapter> => {
-    const { fixOf, harnessLog, priceOf, providerOf } = await import("./adapters.js");
+    const { fixOf, harnessLog, loweredCeiling, priceOf, providerOf } = await import("./adapters.js");
     const unavailable = (error: unknown) => (error instanceof HarnessUnavailable ? error : new HarnessUnavailable((error as Error).message, fixOf(facts, error)));
     // What no key fixes is said first (a binary): a refusal for it names no key.
     let lacks: string | undefined;
@@ -312,8 +315,9 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
         model: provider.modelId,
         provider: { origin: provider.origin, credential: provider.credential, ...(provider.auth ? { auth: provider.auth } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) },
         ...(provider.fetch ? { fetch: provider.fetch } : {}),
+        ...loweredCeiling(needs),
         price: priceOf({ ...needs, model: provider.priceModel }),
-        log: host.log ?? harnessLog(facts.id, env),
+        log: host.log ?? harnessLog(facts.id, env, undefined, needs.redact),
         ...(needs.confine ? { confine: needs.confine } : {}),
         ...(needs.skills?.length ? { skills: needs.skills } : {}),
         env,
@@ -444,7 +448,7 @@ function acpPlanEntryOf(options: AcpPlanEntryOptions, host: AcpEntryHost = {}): 
     const acp = acpPackage();
     if (!acp) throw new HarnessUnavailable(`${label} needs the ACP adapter (${ACP_PACKAGE}) beside this server`);
     if (needs.model.provider !== id) throw new HarnessUnavailable(`${label} runs ${label}'s models, named ${prefix}<model-id>; the run's model is ${needs.model.provider}/${needs.model.modelId}.`);
-    const log = host.log ?? harnessLog(id, env);
+    const log = host.log ?? harnessLog(id, env, undefined, needs.redact);
     try {
       const recipe = await ownKeysOnly(facts, await options.recipe({ model: needs.model.modelId, log, ...(needs.confine ? { confine: needs.confine } : {}), env, ...(probe ? { probe } : {}), ...(held !== undefined ? { held: true } : {}) }));
       const beforeStart = held !== undefined ? async () => { throw new HarnessUnavailable(held); } : options.beforeStart;
@@ -522,6 +526,7 @@ async function gooseLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
   if ("missing" in found) throw ownerRefused(found.missing);
   return acpPackage()!.gooseAdapter({
     binary: found.binary, sha256: found.sha256, model: launch.model, provider: launch.provider, price: launch.price, log: launch.log,
+    ...(launch.maxOutputTokens ? { maxOutputTokens: launch.maxOutputTokens } : {}),
     ...(launch.confine ? { confine: launch.confine } : {}),
     ...(launch.fetch ? { fetch: launch.fetch } : {}),
   });

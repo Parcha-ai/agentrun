@@ -155,7 +155,7 @@ async function fixture(t) {
   const db = await raw(file);
   t.after(() => db.close());
   const wakes = [];
-  t.after(store.watchCommands((event) => wakes.push(event)));
+  t.after(watchCommandsAt(store.where, (event) => wakes.push(event)));
   const read = async () => {
     const rows = {};
     for (const table of ["runs", "commands", "run_launch", "learning_ledger", "learning_spend"]) {

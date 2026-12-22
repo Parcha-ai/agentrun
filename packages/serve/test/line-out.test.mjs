@@ -2,7 +2,7 @@
 // that does not fit dropped and counted, the count said once there is room, a close's flush bounded, and what is still
 // queued written as the process exits, a fatal exit's last line included.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,6 +12,20 @@ import { Writable } from "node:stream";
 import { test } from "node:test";
 
 const { errRoom, LINE_QUEUE_BYTES, LINES_FLUSH_MS, OUTPUT_ROOM_BYTES, lineWriter, runnerLine, streamWritten } = await import("../dist/line-out.js");
+
+test("line-out loads without importing print, which itself uses line-out", () => {
+  const script = `
+    import assert from "node:assert/strict";
+    import { registerHooks } from "node:module";
+    const print = import.meta.resolve("./print.js");
+    registerHooks({ load(url, context, nextLoad) {
+      assert.notEqual(url, print);
+      return nextLoad(url, context);
+    } });
+    await import("./line-out.js");
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd: new URL("../dist/", import.meta.url) });
+});
 
 /** Writes a test answers itself: each write waits in `pending` until answered; writeSync lands at once. */
 function heldWrites() {
@@ -440,7 +454,9 @@ test("with records off, a reader of stderr that goes away partway through the cl
 
 test("with records on, a reader of stderr that goes away partway through the close is said in a log record, and nothing is written to stdout", { timeout: 60_000 }, async (t) => {
   const logs = await collector(t);
-  const { exit, stdout } = await closedWithPipes({ stdout: "read", stderr: "cut", endpoint: logs.endpoint });
+  // The reader goes away at once, so the bound is only the most the logs module has to load and send: on a busy machine that
+  // can take longer than LINES_FLUSH_MS, and the note then goes to stdout, as it should.
+  const { exit, stdout } = await closedWithPipes({ stdout: "read", stderr: "cut", endpoint: logs.endpoint, boundMs: 20_000 });
   assert.equal(exit, 0);
   const lost = logs.bodies.filter(({ body }) => body?.includes("are lost"));
   assert.equal(lost.length, 1, JSON.stringify(logs.bodies));

@@ -1287,6 +1287,7 @@ __all__ = [
     "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
     "RunCreateInlineMediaProgram",
+    "RunCreateInlineModelAccess",
     "RunCreateInlineSubagents",
     "RunCreateInlineToolQuotasItem",
     "RunCreateInlineToolSettingsValue",
@@ -1297,6 +1298,7 @@ __all__ = [
     "RunCreateMcpAuthValue",
     "RunCreateMcpGrantsItem",
     "RunCreateMediaProgram",
+    "RunCreateModelAccess",
     "RunCreateSubagents",
     "RunCreateToolQuotasItem",
     "RunCreateToolSettingsValue",
@@ -10176,6 +10178,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     subagents: RunCreateInlineSubagents
     github: Literal["operator"]
     egress: Literal["open"]
+    model_access: RunCreateInlineModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     raises: Literal["never"]
@@ -10236,6 +10239,13 @@ class RunCreateInlineSubagents(TypedDict, total=False):
     enabled: bool
     max_depth: int
     max_threads: int
+
+
+class RunCreateInlineModelAccess(TypedDict):
+    kind: Literal["host_login"]
+    provider: Literal["claude"]
+    connection_id: str
+    generation: int
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
@@ -10862,6 +10872,7 @@ class RunCreate(_RunCreateRequired, total=False):
     subagents: RunCreateSubagents
     github: Literal["operator"]
     egress: Literal["open"]
+    model_access: RunCreateModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     raises: Literal["never"]
@@ -10917,6 +10928,13 @@ class RunCreateSubagents(TypedDict, total=False):
     enabled: bool
     max_depth: int
     max_threads: int
+
+
+class RunCreateModelAccess(TypedDict):
+    kind: Literal["host_login"]
+    provider: Literal["claude"]
+    connection_id: str
+    generation: int
 
 
 class RunCreateMcpAuthValue(TypedDict):
@@ -11270,6 +11288,7 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 
 
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
+    billing: Literal["plan"]
     charged_by_fallback: Literal[True]
     absorbed: Literal["create_race", "cut_unpriced"]
     held_usd: float | None
@@ -11602,6 +11621,8 @@ class Features(_FeaturesRequired, total=False):
     message_check: bool
     run_onepassword: bool
     github_operator: bool
+    model_login: bool
+    model_login_store: bool
     operator_system: bool
     egress_open: bool
     run_mcp_grants: bool
@@ -11848,6 +11869,7 @@ class _LimitsRequired(TypedDict):
 
 class Limits(_LimitsRequired, total=False):
     fal_quote_max_body_bytes: int
+    sealed_model_login_max_bytes: int
     free_model_requests: int
 
 

@@ -29,7 +29,8 @@ export function defaultStep(body) {
   return { text: 'PLAIN_REPLY' };
 }
 
-/** Starts the origin. `step(body, n)`: the answer to the nth Messages request, or a promise of it (default `defaultStep`); `usage`: the
+/** Starts the origin. `step(body, n)`: the answer to the nth Messages request (`{ text }`, `{ tool, input }` or `{ events }`), or a
+ *  promise of it (default `defaultStep`); `usage`: the
  *  tokens each answer reports, or `usage(body, n)` for them. Close destroys every open socket, so a listener held open by
  *  another process ends too. */
 export async function fakeAnthropic({ step = defaultStep, usage: usageOf = { input_tokens: 1000, output_tokens: 100 } } = {}) {
@@ -55,11 +56,35 @@ export async function fakeAnthropic({ step = defaultStep, usage: usageOf = { inp
       const id = ++n;
       // A step may hold its answer (a promise): the request stays open until it settles, as a turn that works long.
       const plan = await step(body, id);
+      // A step may give its answer's events as written (a gateway's translation, say): sent as they are, in order.
+      // It may then hold the stream open (`open`, a promise: it ends once that settles, as a provider still at work when
+      // its client leaves) or cut it (`cut`: the connection ends with no end to the stream, a provider gone mid-answer).
+      // A step may give its answer's bytes as written (`pieces`: a framing of its own, comments, an answer in parts), a
+      // number among them a wait of that many milliseconds before the next.
+      if (plan.pieces) {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+        for (const piece of plan.pieces) {
+          if (typeof piece === 'number') await new Promise((resolve) => setTimeout(resolve, piece));
+          else res.write(piece);
+        }
+        res.end();
+        return;
+      }
+      if (plan.events) {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+        for (const event of plan.events) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        if (plan.open) await plan.open;
+        // Cut once its client has had the events: a cut with the headers is a request the provider never answered.
+        if (plan.cut) setTimeout(() => res.socket?.end(), 50);
+        else res.end();
+        return;
+      }
       const usage = typeof usageOf === 'function' ? usageOf(body, id) : usageOf;
       const block = plan.tool ? { type: 'tool_use', id: `toolu_fake_${id}`, name: plan.tool, input: plan.input } : { type: 'text', text: plan.text };
       const stop = plan.tool ? 'tool_use' : 'end_turn';
       const message = { id: `msg_fake_${id}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: usage.input_tokens, output_tokens: 1 } };
-      if (!body.stream) {
+      // `whole`: a JSON body even for a streamed request, as a provider that ignores `stream` would answer.
+      if (!body.stream || plan.whole) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ...message, content: [block], stop_reason: stop, usage }));
         return;

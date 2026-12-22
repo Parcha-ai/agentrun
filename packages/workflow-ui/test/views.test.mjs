@@ -239,4 +239,5 @@ test('a named escalation owns a full card, branch, badge, condition and run stat
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
   }
   assert.match(legend({ graph, marks: { meta }, labels: { escalate: 'Escalar' } }), /Escalar/);
+  assert.match(render(views.GraphLegend, { graph, run: true, marks: { meta, status: { [path]: 'escalated' } } }), /border-wf-exit"><\/span>Escalated/, 'the key has the colour of the card');
 });

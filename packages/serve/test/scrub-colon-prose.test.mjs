@@ -1,8 +1,8 @@
 // `password: <value>` (a colon, the value unquoted) with prose after it on the same line, as a person types it in chat:
 // the value is cut, as it is at its line's end, after `=` or quoted. The colon's bare value is read there only under a
 // name the rules already call a secret's, and only when it has a value's shape (8 characters or more, a digit or a
-// symbol in it, no code name; or letters alone, a capital first and a hump in them, that one sentence mark ends) and
-// ends at a blank or at sentence punctuation. Prose that names a password (`password: required for login`, `password:
+// symbol in it, no code name; or letters alone, a capital first and a hump in them, that one sentence mark ends or
+// that a password's name labels) and ends at a blank or at sentence punctuation. Prose that names a password (`password: required for login`, `password:
 // required! Please`) and code (`{password: x}`) stay uncut. Every value is synthetic, made fresh.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -71,6 +71,23 @@ test("the review's case, `password: CopperLumen! then log in`: CopperLumen is cu
   assert.match(r.text, /^password: \[redacted:[a-z0-9-]+\]! then log in$/, r.text);
 });
 
+// Under a password's name the same letters are cut with no mark after them too: a password typed in a sentence. Random
+// ones, and pinned ones with no digit, which a random hex body rarely gives (about one in 2,560).
+const PASSWORD_LABELS = ["password", "Password", "My password", "db_password", "dbPassword", "passwd", "passphrase", "DB_PASS", "DB_PASS_2", "DB_PWD", "MYSQL_PWD", "PGPASSWORD"];
+const HUMPED = ["CoppercccebacbLumen", "CopperfecbfbbeLumen", "CorrectHorseBattery", "CopperLumen"];
+for (const label of PASSWORD_LABELS) {
+  test(`letters alone with a hump under ${label}, prose right after them: cut, and nothing else of the line`, async () => {
+    for (const value of [humped(), ...HUMPED]) {
+      const r = await scrub(`use ${label}: ${value} then log in`, { mode: "cut" });
+      assert.match(r.text, new RegExp(`^use ${label}: \\[redacted:[a-z0-9-]+\\] then log in$`), `${value} -> ${r.text}`);
+    }
+  });
+}
+test("the accepted cost: a product's name in a password's slot reads as a password does, and is cut", async () => {
+  const r = await scrub("password: JavaScript apps need one", { mode: "cut" });
+  assert.match(r.text, /^password: \[redacted:[a-z0-9-]+\] apps need one$/, r.text);
+});
+
 const KEPT = [
   ["prose naming a password", "password: required for login, then the next field"],
   ["prose, a long word with no digit or symbol", "Password: mandatory before anything else happens"],
@@ -92,6 +109,16 @@ const KEPT = [
   ["a word then ,, no hump", "Password: mandatory, then the next field"],
   ["code: a variable's name in prose, then .", "token: apiToken. Then refresh it"],
   ["a product's name in prose, no mark after it", "api_key: OpenRouter gives you one on its site"],
+  ["a product's name under a token's name, no mark after it", "token: GitHub makes one for each job"],
+  ["a product's name under a secret's name, no mark after it", "client_secret: OpenRouter shows it once"],
+  ["a password's name, words in lower case", "password: coppercccebacblumen then log in"],
+  ["a password's name, words a hyphen joins", "password: Copper-Lumen-Harbor then log in"],
+  ["a password's name, a capitalized word", "password: Required before you go on"],
+  ["a password's name, a word in capitals", "password: FORGOTTEN then reset it"],
+  ["code: a variable's name under a password's name", "password: userPassword then the next field"],
+  ["code: a type under a password's name", "password: SecretStr then the next field"],
+  ["code: a type's union under a password's name", "password: LoginSecret | None"],
+  ["code: a flow map under a password's name", "const body = {password: LoginSecret then}"],
 ];
 for (const [name, text] of KEPT) {
   test(`${name}: kept whole (${JSON.stringify(text)})`, async () => {

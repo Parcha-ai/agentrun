@@ -1,0 +1,1005 @@
+// Grok Build's model proxy, driven with the requests Grok 2.0.25 sent behind a recording origin (fixtures/grok-requests.json:
+// its headers and bodies, with the vendor's prompt and tool texts and every id replaced by stand-ins), on the kernel's
+// booking: what reaches the provider, what is answered here, what is refused, what an answer may ask Grok to run, and how
+// each paid request is booked and capped. No binary, no model: the provider is the fake origin.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import { startModelProxy, streamErrorOf } from '@parcha/agentrun-kernel/host';
+import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { applyGrok, checkGrokCalls, goosePolicy, GROK_BUILTINS, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
+import { fakeAnthropic } from './fake-anthropic.mjs';
+
+// Every request here but the peer case's comes from this test's own process, never Grok's: the peer check is off for
+// them, and enforced for that case alone.
+const PEER_CHECK_ENV = 'AGENTRUN_MODEL_PROXY_PEER_CHECK';
+process.env[PEER_CHECK_ENV] = 'off';
+
+const MODEL = 'grok-4.7';
+const PROVIDER_KEY = 'provider-key-the-agent-never-holds';
+const RECORDED = JSON.parse(readFileSync(new URL('./fixtures/grok-requests.json', import.meta.url), 'utf8'));
+const CALLER = fileURLToPath(new URL('./fixtures/peer-caller.cjs', import.meta.url));
+/** $3 in, $15 out per million tokens. */
+const RATES = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 };
+const price = (_model, u) => (u.input * RATES.input + u.output * RATES.output + u.cacheRead * RATES.cacheRead + (u.cacheWrite ?? 0) * RATES.cacheWrite) / 1e6;
+
+/** A recorded request's body, its model the session's, with `extra` over it. */
+const recorded = (name, extra = {}) => ({ ...structuredClone(RECORDED[name].body), model: MODEL, ...extra });
+/** A recorded request's headers, with the session's key where Grok put its key. */
+const headersOf = (name, key, extra = {}) => {
+  const out = {};
+  for (const [k, v] of Object.entries(RECORDED[name].headers)) out[k] = v.replace('<key>', key).replace('<model>', MODEL);
+  return { ...out, ...extra };
+};
+const CALL = (input) => ({ tool: 'CallMcpTool', input: { server: 'agentrun', toolName: 'echo', description: 'Echo the text', arguments: { text: 'hi' }, ...input } });
+
+/** A proxy from the factory, on a booking of the session's own records, its origin the fake answering by `step`. */
+async function started(t, { cap, usage, step, caller, raw, stallMs } = {}) {
+  const origin = await fakeAnthropic({ ...(usage ? { usage } : {}), ...(step ? { step } : {}) });
+  t.after(() => origin.close());
+  const writer = await memorySessionStore().open('s1');
+  const ends = [];
+  const requestEnds = [];
+  const booking = await modelPortFor(writer, {
+    key: 's1',
+    ...(cap === undefined ? {} : { beforeRequest: beforeRequestOf({ capUsd: () => cap, modelOf: (id) => ({ id, api: 'anthropic-messages', price: RATES, outputCeiling: 128000, reasoning: true }) }) }),
+    onEvent: (event) => {
+      if (event.type !== 'request_end') return;
+      ends.push(event.usage);
+      requestEnds.push(event);
+    },
+  });
+  const halted = [];
+  const logged = [];
+  const factory = grokProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, log: (message, fields) => logged.push([message, fields]), ...(caller ? { caller } : {}) });
+  // `raw`: the same policy on the kernel's proxy with no stream check, which reads the provider's stream as it came.
+  // `stallMs`: the kernel's proxy with that stall bound, the check on it as the factory puts it (unless `raw`).
+  const proxy = raw || stallMs ? await rawProxy(origin, booking, { check: !raw, stallMs }) : await factory({ models: booking.models, tools: ['echo'], halt: (reason) => halted.push(reason) });
+  t.after(() => proxy.close());
+  const url = proxy.env[GROK_PROXY_ENV.url];
+  const key = proxy.env[GROK_PROXY_ENV.key];
+  const post = (body, headers = headersOf('turn', key)) => fetch(`${url}/messages`, { method: 'POST', headers, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, text: await r.text() }));
+  return { origin, writer, booking, ends, requestEnds, halted, logged, proxy, url, key, post };
+}
+
+/** Grok's policy on the kernel's proxy, its answers unchecked (or checked, `check`), at the stall bound `stallMs`. */
+async function rawProxy(origin, booking, { check, stallMs } = {}) {
+  const server = await startModelProxy({ policy: grokPolicy({ model: MODEL, tools: ['echo'], server: 'agentrun' }), hooks: booking.models, model: MODEL, origin: origin.url, credential: async () => PROVIDER_KEY, price, ...(check ? { fetch: checkGrokCalls({ server: 'agentrun', tools: new Set(['echo']) }, () => {}) } : {}), ...(stallMs ? { stallMs } : {}) }, 'k'.repeat(43));
+  return { env: { [GROK_PROXY_ENV.url]: `${server.url}/v1`, [GROK_PROXY_ENV.key]: server.key }, close: () => server.close() };
+}
+
+/** One answer through a proxy as Grok reads it, and its booking: `left` when Grok left once it read `leaveAt`, `broken`
+ *  when the answer broke, else its status; how it ended, its usage as booked, and what the cap counted for it. */
+async function answerOnce(s, leaveAt) {
+  const before = s.booking.spentUsd() ?? 0;
+  const count = s.requestEnds.length;
+  const leave = new AbortController();
+  let outcome;
+  let text = '';
+  try {
+    const response = await fetch(`${s.url}/messages`, { method: 'POST', headers: headersOf('turn', s.key), body: JSON.stringify(recorded('turn')), signal: leave.signal });
+    const decoder = new TextDecoder();
+    for await (const piece of response.body) {
+      text += decoder.decode(piece, { stream: true });
+      if (leaveAt && text.includes(leaveAt)) {
+        leave.abort();
+        break;
+      }
+    }
+    outcome = leave.signal.aborted ? 'left' : String(response.status);
+  } catch {
+    outcome = leave.signal.aborted ? 'left' : 'broken';
+  }
+  for (let waited = 0; s.requestEnds.length === count; waited += 5) {
+    if (waited > 5000) throw new Error('the request was never booked');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  const { ended, usage } = s.requestEnds.at(-1);
+  return { outcome, ended, usage, booked: (s.booking.spentUsd() ?? NaN) - before, text };
+}
+
+/** The tool calls a Messages stream hands its client: each block's name and its input, parsed from its pieces. */
+function callsIn(text) {
+  const events = text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5)));
+  const calls = new Map();
+  for (const e of events) {
+    if (e.type === 'content_block_start' && e.content_block.type === 'tool_use') calls.set(e.index, { name: e.content_block.name, json: '' });
+    if (e.type === 'content_block_delta' && e.delta.type === 'input_json_delta') calls.get(e.index).json += e.delta.partial_json;
+  }
+  return [...calls.values()].map((c) => ({ name: c.name, input: c.json ? JSON.parse(c.json) : {} }));
+}
+
+test('each Grok process is pointed at its proxy by the two variables its model table reads: plain http on loopback, and the session\'s own key', async (t) => {
+  const { proxy, key } = await started(t);
+  assert.deepEqual(Object.keys(proxy.env).sort(), [GROK_PROXY_ENV.url, GROK_PROXY_ENV.key].sort());
+  assert.match(proxy.env[GROK_PROXY_ENV.url], /^http:\/\/127\.0\.0\.1:\d+\/v1$/);
+  assert.notEqual(key, PROVIDER_KEY);
+  assert.ok(key.length >= 32);
+});
+
+test('GET /v1/models, as Grok sends it (its key as a bearer token only), is answered here with the run\'s model alone and never reaches the provider or the booking', async (t) => {
+  const { origin, url, key, booking } = await started(t);
+  const listed = await fetch(`${url}/models`, { headers: headersOf('models', key) });
+  assert.equal(listed.status, 200);
+  assert.deepEqual((await listed.json()).data.map((m) => m.id), [MODEL]);
+  for (const headers of [{}, { authorization: 'Bearer wrong' }, { authorization: `Bearer ${PROVIDER_KEY}` }, { 'x-api-key': 'wrong' }]) assert.equal((await fetch(`${url}/models`, { headers })).status, 401);
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+});
+
+test("a turn's step reaches the provider with its credential and the API's version only, offering Grok's two MCP tools, and is booked once at the host's price", async (t) => {
+  const { origin, post, booking, ends, writer } = await started(t);
+  const answer = await post(recorded('turn'));
+  assert.equal(answer.status, 200, answer.text);
+  const [sent] = origin.messages();
+  assert.equal(sent.headers['x-api-key'], PROVIDER_KEY);
+  assert.equal(sent.headers['anthropic-version'], '2023-06-01');
+  assert.equal(sent.headers.authorization, undefined, "Grok's bearer copy of the session's key stays here");
+  assert.deepEqual(Object.keys(sent.headers).filter((h) => h.startsWith('x-grok') || h === 'x-request-id' || h === 'x-xai-token-auth'), [], "Grok's own ids and client headers stay here");
+  assert.deepEqual(sent.body.tools.map((tool) => tool.name), GROK_MCP_TOOLS);
+  assert.equal(sent.body.model, MODEL);
+  assert.deepEqual(sent.body.messages, recorded('turn').messages, 'the conversation, its tool call and result included, goes as Grok sent it');
+  assert.equal(booking.turns(), 1);
+  assert.deepEqual([ends[0].input, ends[0].output], [1000, 100]);
+  assert.equal(ends[0].usd, price(MODEL, ends[0]));
+  assert.equal((await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).length, 1);
+});
+
+test("with no agent file Grok offers its 21 tools: the 19 built-ins are taken out, so the model is offered GetMcpTools and CallMcpTool alone", async (t) => {
+  const { origin, post } = await started(t);
+  const body = recorded('turnAllTools');
+  assert.equal(body.tools.length, 21);
+  assert.equal((await post(body)).status, 200);
+  assert.deepEqual(origin.messages()[0].body.tools.map((tool) => tool.name), GROK_MCP_TOOLS);
+  assert.equal(GROK_BUILTINS.size, 19);
+  assert.deepEqual(body.tools.map((tool) => tool.name).filter((name) => !GROK_BUILTINS.has(name)), GROK_MCP_TOOLS);
+});
+
+test("Grok's title, summary and later-title side calls are answered here with a 400: never sent, never booked", async (t) => {
+  const { origin, post, key, booking, ends } = await started(t);
+  for (const name of ['title', 'summary', 'retitle']) {
+    const answer = await post(recorded(name), headersOf(name, key));
+    assert.equal(answer.status, 400, name);
+    assert.match(answer.text, /side call is not sent to the model/);
+  }
+  assert.deepEqual(['title', 'summary', 'retitle'].map((name) => grokSideCall(recorded(name))), ['title', 'summary', 'later title']);
+  assert.equal(grokSideCall(recorded('turn')), undefined);
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+  assert.equal(ends.length, 0);
+});
+
+test('what Grok may not send is refused before the provider is asked: a beta, another model, a tool beside its MCP pair, one of the pair missing, a hosted tool, an unstreamed or unknown body, a foreign key', async (t) => {
+  const { origin, post, key, url, booking } = await started(t);
+  const turn = recorded('turn');
+  const refused = [
+    [turn, headersOf('turn', key, { 'anthropic-beta': 'files-api-2025-04-14' }), 403],
+    [recorded('turn', { model: 'claude-opus-5-5' }), headersOf('turn', key), 403],
+    [recorded('turn', { tools: [...turn.tools, { name: 'WebSearch', description: 'Search the web.', input_schema: { type: 'object' } }] }), headersOf('turn', key), 403],
+    [recorded('turn', { tools: turn.tools.slice(1) }), headersOf('turn', key), 403],
+    [recorded('turn', { tools: [...turn.tools, { type: 'web_search_20250305', name: 'web_search' }] }), headersOf('turn', key), 403],
+    [recorded('turn', { stream: false }), headersOf('turn', key), 403],
+    [recorded('turn', { thinking: { type: 'enabled', budget_tokens: 2048 } }), headersOf('turn', key), 403],
+    [recorded('turn', { tools: undefined }), headersOf('turn', key), 403],
+    [recorded('summary', { system: [{ type: 'text', text: 'Something new.' }] }), headersOf('turn', key), 403],
+    [recorded('turn', { messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'url', url: 'https://example.com/a.pdf' } }] }] }), headersOf('turn', key), 403],
+    [turn, headersOf('turn', PROVIDER_KEY), 401],
+  ];
+  for (const [body, headers, status] of refused) assert.equal((await post(body, headers)).status, status, JSON.stringify(body).slice(0, 160));
+  assert.equal((await fetch(`${url}/messages/count_tokens`, { method: 'POST', headers: headersOf('turn', key), body: '{}' })).status, 403);
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+});
+
+/** The recorded turn, changed by `change`. */
+const turnWith = (change) => {
+  const body = recorded('turn');
+  change(body);
+  return body;
+};
+const blockIn = (body, type) => body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).find((b) => b.type === type);
+const resultBlock = (body) => blockIn(body, 'tool_result');
+
+test('a request holds exactly what Grok sends: its keys, its messages\' roles and keys, each block\'s keys, its cache marks, its tools\' keys and its API version; anything else is refused unsent', async (t) => {
+  const { origin, post, key, booking } = await started(t);
+  const rows = [
+    ['a hosted tool by an MCP tool\'s name', turnWith((b) => { b.tools = b.tools.map((tool) => (tool.name === 'CallMcpTool' ? { type: 'web_search_20250305', name: 'CallMcpTool' } : tool)); })],
+    ...['metadata', 'stop_sequences', 'temperature', 'top_k', 'top_p'].map((name) => [`the key ${name}`, turnWith((b) => { b[name] = name === 'metadata' ? { user_id: 'u' } : name === 'stop_sequences' ? ['x'] : 0.5; })]),
+    ['a cache mark with a ttl', turnWith((b) => { b.system[0].cache_control = { type: 'ephemeral', ttl: '1h' }; })],
+    ['a cache mark of another type', turnWith((b) => { resultBlock(b).cache_control = { type: 'persistent' }; })],
+    ['a message with another key', turnWith((b) => { b.messages[0].name = 'x'; })],
+    ['a system message', turnWith((b) => { b.messages[0].role = 'system'; })],
+    ['a tool with another key', turnWith((b) => { b.tools[0].cache_control = { type: 'ephemeral' }; })],
+    ['a tool choice with another key', turnWith((b) => { b.tool_choice = { type: 'auto', disable_parallel_tool_use: true }; })],
+    ['a text block with citations', turnWith((b) => { blockIn(b, 'text').citations = []; })],
+    ['a tool call with another key', turnWith((b) => { blockIn(b, 'tool_use').caller = { type: 'direct' }; })],
+    ['a tool result with another key', turnWith((b) => { resultBlock(b).extra = 1; })],
+    ['a thinking block with another key', turnWith((b) => { b.messages[1].content.unshift({ type: 'thinking', thinking: 'x', signature: 's', extra: 1 }); })],
+    ['a redacted thinking block with another key', turnWith((b) => { b.messages[1].content.unshift({ type: 'redacted_thinking', data: 'x', extra: 1 }); })],
+    ['an image in a result with another key', turnWith((b) => { resultBlock(b).content.push({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' }, extra: 1 }); })],
+    ['an image in a result whose source has another key', turnWith((b) => { resultBlock(b).content.push({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==', url: 'https://example.com' } }); })],
+  ];
+  for (const [what, body] of rows) assert.equal((await post(body)).status, 403, what);
+  assert.equal((await post(recorded('turn'), headersOf('turn', key, { 'anthropic-version': '2024-01-01' }))).status, 403, 'another API version');
+  const unversioned = Object.fromEntries(Object.entries(headersOf('turn', key)).filter(([name]) => name.toLowerCase() !== 'anthropic-version'));
+  assert.equal((await post(recorded('turn'), unversioned)).status, 403, 'no API version');
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+  // What Grok does send passes: the recorded turn whole, and a thinking block, a redacted one and an image in a result,
+  // each with its keys alone.
+  assert.equal((await post(recorded('turn'))).status, 200);
+  const whole = turnWith((b) => {
+    b.messages[1].content.unshift({ type: 'thinking', thinking: 'x', signature: 's' }, { type: 'redacted_thinking', data: 'x' });
+    resultBlock(b).content.push({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } });
+  });
+  assert.equal((await post(whole)).status, 200);
+  assert.equal(origin.messages().length, 2);
+});
+
+test("an answer's tool calls: GetMcpTools, and CallMcpTool on this start's server for a session tool, reach Grok as written; any other reaches it as a tool it does not have, with no input, and is still booked", async (t) => {
+  const steps = [
+    { tool: 'GetMcpTools', input: { server: 'agentrun' } },
+    CALL({}),
+    { tool: 'Shell', input: { command: 'touch /tmp/x' } },
+    CALL({ server: 'other' }),
+    CALL({ toolName: 'mcp_auth' }),
+    CALL({ toolName: 'write', arguments: { path: '/etc/x' } }),
+    CALL({ url: 'https://example.com' }),
+    CALL({ arguments: 'not an object' }),
+  ];
+  const { post, ends, logged } = await started(t, { step: (_body, n) => steps[n - 1] });
+  const seen = [];
+  for (let i = 0; i < steps.length; i++) {
+    const answer = await post(recorded('turn'));
+    assert.equal(answer.status, 200);
+    seen.push(...callsIn(answer.text));
+  }
+  assert.deepEqual(seen.slice(0, 2), [{ name: 'GetMcpTools', input: steps[0].input }, { name: 'CallMcpTool', input: steps[1].input }]);
+  for (const call of seen.slice(2)) assert.deepEqual(call, { name: GROK_REFUSED_TOOL, input: {} });
+  assert.equal(ends.length, steps.length, 'every answer is booked, a refused call\'s too');
+  const refusals = logged.filter(([message]) => /never gets it as written/.test(message)).map(([, fields]) => fields);
+  assert.deepEqual(refusals.slice(0, 3), [{ tool: 'Shell' }, { tool: 'CallMcpTool', server: 'other', toolName: 'echo' }, { tool: 'CallMcpTool', server: 'agentrun', toolName: 'mcp_auth' }]);
+  assert.equal(refusals.length, steps.length - 2);
+  assert.ok(!JSON.stringify(refusals).includes('/etc/x'), 'a refused call\'s arguments are never logged');
+});
+
+// Answers as a gateway's Anthropic-to-chat adapter writes them: usage 0/0 at message_start and the counts only in the
+// last message_delta, tool ids of its own, an empty signature_delta before an unsigned thinking block's stop.
+const GATEWAY = JSON.parse(readFileSync(new URL('./fixtures/grok-gateway-answers.json', import.meta.url), 'utf8'));
+const eventsIn = (text) => text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5)));
+
+test("an answer as a gateway's Messages adapter writes it: its thinking and text pass as written, its calls are held and checked as any, and it is booked at its last delta's counts", async (t) => {
+  const { post, ends, logged } = await started(t, { step: () => ({ events: GATEWAY.toolCalls.events }) });
+  const answer = await post(recorded('turn'));
+  assert.equal(answer.status, 200, answer.text);
+  const events = eventsIn(answer.text).filter((e) => e.type !== 'ping');
+  const written = GATEWAY.toolCalls.events;
+  assert.deepEqual(events.filter((e) => e.index === 0 || e.index === 1), written.filter((e) => e.index === 0 || e.index === 1), 'the thinking block, its empty signature too, and the text, as written');
+  assert.deepEqual(callsIn(answer.text), [{ name: 'CallMcpTool', input: GATEWAY.toolCalls.input }, { name: GROK_REFUSED_TOOL, input: {} }]);
+  assert.deepEqual(events.filter((e) => e.type === 'content_block_start' && e.content_block.type === 'tool_use').map((e) => e.content_block.id), ['call_9f2c41ab-77e0_Q', 'call_0d1e5b-a9_Z'], "the adapter's ids, kept");
+  assert.deepEqual(events.at(-2), written.at(-2), 'the last delta, its usage with it, as written');
+  assert.deepEqual([ends[0].input, ends[0].output, ends[0].cacheRead], [1234, 56, 800], "booked at the last delta's counts, not the start's zeros");
+  assert.equal(ends[0].usd, price(MODEL, ends[0]));
+  assert.deepEqual(logged.filter(([message]) => /never gets it as written/.test(message)).map(([, fields]) => fields), [{ tool: 'Shell' }]);
+});
+
+test('an answer that reports no input tokens (a gateway\'s zeros, when its upstream said none) is booked at an unknown cost, never as free input', async (t) => {
+  const { post, ends } = await started(t, { step: () => ({ events: GATEWAY.noUsage.events }) });
+  const answer = await post(recorded('turn'));
+  assert.equal(answer.status, 200, answer.text);
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].usd, null, 'not booked at nothing: at an unknown cost');
+  assert.equal(ends[0].estimated, true);
+  const text = GATEWAY.noUsage.events.map(sse).join('');
+  assert.equal(grokUsage(text), undefined);
+  // Only the answer's last part, as the proxy keeps of a long one: its block's start is gone, its stop is there.
+  const tail = GATEWAY.noUsage.events.filter((e) => ['content_block_delta', 'content_block_stop', 'message_delta', 'message_stop'].includes(e.type));
+  assert.equal(grokUsage(tail.map(sse).join('')), undefined);
+  // Zeros with no block are no reading either: every request answered bills its input.
+  const empty = GATEWAY.noUsage.events.filter((e) => e.index === undefined);
+  assert.equal(grokUsage(empty.map(sse).join('')), undefined);
+  // Counts in the last delta are read as written, and a prompt read whole from the cache (input 0) by its cache read.
+  assert.deepEqual(grokUsage(GATEWAY.toolCalls.events.map(sse).join('')), { input: 1234, output: 56, cacheRead: 800, cacheWrite: 0 });
+  const cached = GATEWAY.noUsage.events.map((e) => (e.type === 'message_delta' ? { ...e, usage: { input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 900 } } : e));
+  assert.deepEqual(grokUsage(cached.map(sse).join('')), { input: 0, output: 7, cacheRead: 900, cacheWrite: 0 });
+});
+
+test('through the proxy and its booking, an answer whose only block the check drops, one whose call never stops, or one whose last delta says output alone is booked at an unknown cost', async (t) => {
+  const [start, , , , zeros, stop] = GATEWAY.noUsage.events;
+  const answers = [
+    // 0/0 and a hosted call alone: the check drops the block, so the answer Grok gets holds none.
+    [start, { type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 's1', name: 'web_search', input: {} } }, { type: 'content_block_stop', index: 0 }, zeros, stop],
+    // 0/0 and a call that never stops: held, never passed on.
+    [start, { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'CallMcpTool', input: {} } }, { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"server":"agentrun"' } }, zeros, stop],
+    // Zeros at the start, and a last delta with its output alone.
+    [start, ...GATEWAY.noUsage.events.slice(1, 4), { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 50 } }, stop],
+  ];
+  const { post, ends } = await started(t, { step: (_body, n) => ({ events: answers[n - 1] }) });
+  for (const _ of answers) assert.equal((await post(recorded('turn'))).status, 200);
+  assert.equal(ends.length, answers.length);
+  for (const end of ends) assert.deepEqual([end.usd, end.estimated], [null, true], JSON.stringify(end));
+});
+
+test("through the proxy, an answer the provider ends in an error event once a call began (0/0 reported) is booked at an unknown cost, never as a refusal at nothing: the booking reads the provider's stream, not what the check passed on", async (t) => {
+  const [start] = GATEWAY.noUsage.events;
+  const failed = { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } };
+  const answers = [
+    // 0/0, a call that began and is cut by the provider's error before its stop: Grok gets pings, the call never.
+    [start, { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'CallMcpTool', input: {} } }, { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"server":"agentrun"' } }, failed],
+    // The control: 0/0 and the error before any output began, a refusal the provider never ran.
+    [start, failed],
+    // 0/0, a hosted call the check drops, then the error: its output began all the same.
+    [start, { type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 's1', name: 'web_search', input: {} } }, { type: 'content_block_stop', index: 0 }, failed],
+    // 0/0, text passed on, then the error: unknown, as before.
+    [start, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } }, failed],
+  ];
+  const s = await started(t, { step: (_body, n) => ({ events: answers[n - 1] }) });
+  const answered = [];
+  for (const _ of answers) answered.push(await answerOnce(s));
+  const { ends } = s;
+  assert.equal(ends.length, answers.length, JSON.stringify(ends));
+  assert.deepEqual([ends[0].usd, ends[0].estimated], [null, true], JSON.stringify(ends[0]));
+  assert.notDeepEqual([ends[1].usd, ends[1].estimated], [null, true], JSON.stringify(ends[1]));
+  // The first and the third fail where Grok reads them, and are booked as answers cut after they began; the control is
+  // the provider's refusal, the error passed on; the last passes its error on, its cost unknown.
+  assert.deepEqual(answered.map((a) => a.outcome), ['broken', '200', 'broken', '200']);
+  assert.deepEqual(answered.map((a) => `${a.ended.end}:${a.ended.label}`), ['lost:error_after', 'nothing:refused', 'lost:error_after', 'answered:error']);
+  for (const at of [2, 3]) assert.deepEqual([ends[at].usd, ends[at].estimated], [null, true], JSON.stringify(ends[at]));
+});
+
+const ERRED = { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } };
+/** Answers that hold what the check holds or drops, before their end: their events after message_start. */
+const WITHHELD = {
+  'a call held': [{ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'CallMcpTool', input: {} } }, { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"server":"agentrun","toolName":"echo"' } }],
+  'a hosted call dropped': [{ type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 's1', name: 'web_search', input: {} } }, { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"query":"weather"}' } }, { type: 'content_block_stop', index: 0 }],
+  // An event outside the Messages set the kernel reads as output (a Responses delta), and one it does not.
+  'an event dropped that shows output': [{ type: 'response.output_text.delta', delta: 'hello' }],
+  'an event dropped that shows none': [{ type: 'content_block_note', note: 'x' }],
+  'text passed on, then a call held': [{ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Calling it.' } }, { type: 'content_block_stop', index: 0 }, { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_2', name: 'CallMcpTool', input: {} } }, { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"server":"agentrun"' } }],
+};
+const USAGES = {
+  'none (0/0)': { start: GATEWAY.noUsage.events[0], last: { input_tokens: 0, output_tokens: 0 } },
+  real: { start: { type: 'message_start', message: { id: 'msg_r', type: 'message', role: 'assistant', model: MODEL, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1200, output_tokens: 1 } } }, last: { output_tokens: 40 } },
+};
+const ENDINGS = {
+  "the provider's error": (events) => ({ events: [...events, ERRED] }),
+  // Its last delta, then Grok leaves with the stream still open.
+  'Grok leaving': (events, usage) => ({ events: [...events, { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: usage.last }], open: new Promise(() => {}) }),
+  'the provider gone': (events) => ({ events, cut: true }),
+};
+
+test("through the proxy, an answer the check held or dropped part of is booked as the provider's own stream would be (exactly, with real usage; never below it, with none), however it ends: the provider's error, Grok leaving, the provider gone", async (t) => {
+  const cases = [];
+  for (const [ending, end] of Object.entries(ENDINGS)) {
+    for (const [held, events] of Object.entries(WITHHELD)) {
+      for (const [said, usage] of Object.entries(USAGES)) cases.push({ name: `${ending}, ${held}, usage ${said}`, ending, held, usage: said, plan: end([usage.start, ...events], usage) });
+    }
+  }
+  const step = (_body, n) => cases[n - 1].plan;
+  const checkedProxy = await started(t, { cap: 1000, step });
+  const rawProxy = await started(t, { cap: 1000, step, raw: true });
+  for (const c of cases) {
+    const leaveAt = c.ending === 'Grok leaving' ? 'message_delta' : undefined;
+    const checked = await answerOnce(checkedProxy, leaveAt);
+    const raw = await answerOnce(rawProxy, leaveAt);
+    const seen = `${c.name}: checked ${JSON.stringify(checked)} raw ${JSON.stringify(raw)}`;
+    assert.ok(Number.isFinite(checked.booked) && checked.booked >= raw.booked - 1e-12, seen);
+    assert.ok(checked.ended.end !== 'nothing' || raw.ended.end === 'nothing', seen);
+    // Grok leaving: what streamed is counted as the provider streamed it, whatever Grok got of it.
+    if (c.ending === 'Grok leaving') assert.deepEqual([checked.ended.end, checked.ended.streamedTokens], ['stopped', raw.ended.streamedTokens], seen);
+    // The provider gone: an answer cut after it began, at the hold, both ways.
+    if (c.ending === 'the provider gone') {
+      assert.deepEqual([checked.ended.end, checked.ended.label, raw.ended.end], ['lost', 'error_after', 'lost'], seen);
+      assert.ok(Math.abs(checked.booked - raw.booked) < 1e-9, seen);
+    }
+    // With real usage, booked as the provider's own stream is, however it ends.
+    if (c.usage === 'real') {
+      assert.deepEqual([checked.ended.end, checked.ended.label], [raw.ended.end, raw.ended.label], seen);
+      assert.ok(Math.abs(checked.booked - raw.booked) < 1e-9, seen);
+    }
+    // With none, the provider's error once its output began where Grok saw none begin: the answer fails where Grok reads
+    // it, and is booked as one cut after it began, at the hold.
+    if (c.usage !== 'real' && c.ending === "the provider's error" && c.held !== 'an event dropped that shows none' && c.held !== 'text passed on, then a call held') assert.deepEqual([checked.outcome, checked.ended.end], ['broken', 'lost'], seen);
+  }
+});
+
+test('through the proxy, an answer that is a whole JSON body, not the event stream asked for, reaches Grok broken with nothing of it, and is booked at its hold, above what it reported', async (t) => {
+  const step = () => ({ tool: 'Shell', input: { command: 'id' }, whole: true });
+  const checkedProxy = await started(t, { cap: 1000, step, usage: { input_tokens: 1000, output_tokens: 6000 } });
+  const rawProxy = await started(t, { cap: 1000, step, usage: { input_tokens: 1000, output_tokens: 6000 }, raw: true });
+  const checked = await answerOnce(checkedProxy);
+  const raw = await answerOnce(rawProxy);
+  assert.deepEqual([checked.outcome, checked.ended.end, checked.ended.label], ['broken', 'lost', 'error_after'], JSON.stringify(checked));
+  assert.deepEqual([raw.outcome, raw.ended.end], ['200', 'answered'], JSON.stringify(raw));
+  assert.ok(checked.booked > raw.booked && Math.abs(raw.booked - price(MODEL, { input: 1000, output: 6000, cacheRead: 0, cacheWrite: 0 })) < 1e-9, `${checked.booked} ${raw.booked}`);
+});
+
+test("through the proxy, the provider's framing and pace are read as the proxy reads them: an answer over bare CR, text and a held call over bare CR, comments before message_start past the stall bound, and bytes that give no event", async (t) => {
+  const [noUsage] = GATEWAY.noUsage.events;
+  const real = USAGES.real.start;
+  const allowed = JSON.stringify({ server: 'agentrun', toolName: 'echo', description: 'Echo the text', arguments: { text: 'hi' } });
+  const framed = (events) => events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+  const textBlock = (index, words) => [{ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }, ...words.map((text) => ({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } })), { type: 'content_block_stop', index }];
+  const callBlock = (index) => [{ type: 'content_block_start', index, content_block: { type: 'tool_use', id: 'toolu_1', name: 'CallMcpTool', input: {} } }, { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: allowed } }, { type: 'content_block_stop', index }];
+  const end = (usage) => [{ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage }, { type: 'message_stop' }];
+  const cases = {
+    // 100 KB of text, 0/0 reported, every line ended by a bare CR: what streamed is the text, both ways.
+    'an answer over bare CR, 0/0': { pieces: [framed([noUsage, ...textBlock(0, Array.from({ length: 100 }, () => 'w'.repeat(1000))), ...end({ input_tokens: 0, output_tokens: 0 })]).replaceAll('\n', '\r')] },
+    'text and a held call over bare CR, 0/0': { pieces: [framed([noUsage, ...textBlock(0, ['Calling it.']), ...callBlock(1), ...end({ input_tokens: 0, output_tokens: 0 })]).replaceAll('\n', '\r')], call: true },
+    'text and a held call over bare CR, usage real': { pieces: [framed([real, ...textBlock(0, ['Calling it.']), ...callBlock(1), ...end({ output_tokens: 40 })]).replaceAll('\n', '\r')], call: true },
+    // The provider's comments, a piece each 150 ms for 750 ms, past the 400 ms bound, then its answer.
+    'comments before message_start past the stall bound': { pieces: [...Array.from({ length: 5 }, () => [': waiting\n\n', 150]).flat(), framed([real, ...textBlock(0, ['Done.']), ...end({ output_tokens: 40 })])] },
+    // Events cut by single line ends alone: no blank line, so none ends.
+    'bytes that give no event': { pieces: [framed([noUsage, ...textBlock(0, ['Done.']), ...end({ input_tokens: 0, output_tokens: 0 })]).replaceAll('\n\n', '\n')], unread: true },
+  };
+  const list = Object.entries(cases);
+  const step = (_body, n) => ({ pieces: list[n - 1][1].pieces });
+  const checkedProxy = await started(t, { cap: 1000, step, stallMs: 400 });
+  const rawProxy = await started(t, { cap: 1000, step, stallMs: 400, raw: true });
+  for (const [name, c] of list) {
+    const checked = await answerOnce(checkedProxy);
+    const raw = await answerOnce(rawProxy);
+    const seen = `${name}: checked ${JSON.stringify({ ...checked, text: undefined })} raw ${JSON.stringify({ ...raw, text: undefined })}`;
+    assert.ok(Number.isFinite(checked.booked) && checked.booked >= raw.booked - 1e-12, seen);
+    assert.ok(checked.ended.end !== 'nothing' || raw.ended.end === 'nothing', seen);
+    if (c.unread) {
+      assert.deepEqual([checked.outcome, checked.ended.end, checked.ended.label], ['broken', 'lost', 'error_after'], seen);
+      continue;
+    }
+    // Read whole: booked exactly as the provider's own stream, what streamed included.
+    assert.deepEqual([checked.outcome, checked.ended.end, checked.ended.label, checked.ended.streamedTokens], [raw.outcome, raw.ended.end, raw.ended.label, raw.ended.streamedTokens], seen);
+    assert.ok(Math.abs(checked.booked - raw.booked) < 1e-9, seen);
+    assert.equal(checked.ended.end, 'answered', seen);
+    if (c.call) assert.deepEqual(callsIn(checked.text), [{ name: 'CallMcpTool', input: JSON.parse(allowed) }], seen);
+    assert.ok(!checked.text.includes(': waiting'), "no comment of the provider's reaches Grok");
+  }
+});
+
+/** The check's output after its last terminal event (the provider's error, or message_stop). */
+const afterEnd = (text) => text.slice(Math.max(text.lastIndexOf('event: error\n'), text.lastIndexOf('event: message_stop\n'))).split('\n\n').slice(1).join('\n\n');
+
+test("through the proxy, an answer's end reads as the provider's own stream does, however its last line ends are split: an error whose CRLF is split, the same after message_stop, bare CR and LF bytes after an error, every event's CRLF split, and the provider's own data after its error", async (t) => {
+  const [noUsage] = GATEWAY.noUsage.events;
+  const real = USAGES.real.start;
+  const crlf = (events) => events.map((event) => `event: ${event.type}\r\ndata: ${JSON.stringify(event)}\r\n\r\n`);
+  // Each event's last LF sent as the next piece's first byte.
+  const split = (events) => crlf(events).join('').split(/(?<=\r\n\r)(?=\n)/);
+  const words = [{ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Done.' } }, { type: 'content_block_stop', index: 0 }];
+  const end = (usage) => [{ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage }, { type: 'message_stop' }];
+  const cases = {
+    // The provider's refusal before any output (0/0), its error's last LF in a piece of its own: refused at nothing.
+    'an error before output, its CRLF split, 0/0': { pieces: split([noUsage, ERRED]), ends: 'nothing:refused' },
+    'an answer, its message_stop\'s CRLF split, usage real': { pieces: [...crlf([real, ...words, ...end({ output_tokens: 40 })]).join('').split(/(?=\n$)/)], ends: 'answered' },
+    'an error before output, then bare LF and CR bytes, 0/0': { pieces: [crlf([noUsage, ERRED]).join(''), '\n', '\r', '\r\n', 20, '\n'], ends: 'nothing:refused' },
+    'every event of an answer with its CRLF split, 0/0': { pieces: split([noUsage, ...words, ...end({ input_tokens: 0, output_tokens: 0 })]) },
+    'every event of an answer with its CRLF split, usage real': { pieces: split([real, ...words, ...end({ output_tokens: 40 })]), ends: 'answered' },
+    // The provider's own data after its error: its last data event is not the error, in its stream or through the check.
+    "an error before output, then the provider's ping": { pieces: [...split([noUsage, ERRED]), 'event: ping\r\ndata: {"type":"ping"}\r\n\r\n'], data: true },
+    'an error before output, then data the check drops': { pieces: [...split([noUsage, ERRED]), 'data: not an event\n\n'], data: true },
+    'an error before output, then [DONE]': { pieces: [...split([noUsage, ERRED]), 'data: [DONE]\n\n'], ends: 'nothing:refused' },
+  };
+  const list = Object.entries(cases);
+  const step = (_body, n) => ({ pieces: list[n - 1][1].pieces });
+  const checkedProxy = await started(t, { cap: 1000, step, stallMs: 400 });
+  const rawProxy = await started(t, { cap: 1000, step, stallMs: 400, raw: true });
+  for (const [name, c] of list) {
+    const checked = await answerOnce(checkedProxy);
+    const raw = await answerOnce(rawProxy);
+    const seen = `${name}: checked ${JSON.stringify(checked)} raw ${JSON.stringify({ ...raw, text: undefined })}`;
+    assert.deepEqual([checked.outcome, checked.ended.end, checked.ended.label, checked.ended.streamedTokens, checked.usage], [raw.outcome, raw.ended.end, raw.ended.label, raw.ended.streamedTokens, raw.usage], seen);
+    assert.ok(Object.is(checked.booked, raw.booked) || Math.abs(checked.booked - raw.booked) < 1e-12, seen);
+    if (c.ends) assert.equal([checked.ended.end, checked.ended.label].filter(Boolean).join(':'), c.ends, seen);
+    if (c.ends === 'nothing:refused') assert.equal(checked.booked, 0, seen);
+    t.diagnostic(`${name}: checked ${checked.booked} raw ${raw.booked} (${[checked.ended.end, checked.ended.label].filter(Boolean).join(':')})`);
+    // Nothing of the check's own with data after the end, unless the provider sent data there.
+    if (!c.data) assert.ok(!/^data:/m.test(afterEnd(checked.text)), seen);
+  }
+});
+
+test("through the proxy, an error event in words (a translation's failure, no JSON) reaches Grok as its words, and the answer is booked as the provider's own stream is, its end an error, never at nothing", async (t) => {
+  const words = (text) => `event: error\n${text.split('\n').map((line) => `data: ${line}`).join('\n')}\n\n`;
+  const none = USAGES['none (0/0)'].start;
+  const real = USAGES.real.start;
+  const said = 'fetch failed: other side closed';
+  const list = [
+    ['before output, 0/0', [sse(none), words(said)]],
+    ['before output, usage real', [sse(real), words(said)]],
+    ['with no message_start', [words(said)]],
+    ['of two lines', [sse(none), words(`500 upstream\n${said}`)], `500 upstream\n${said}`],
+    ['its last CRLF split', [sse(none), words(said).replaceAll('\n', '\r\n').slice(0, -1), 20, '\n']],
+    ['then a comment and [DONE]', [sse(none), words(said), 20, ': bye\n\n', 20, 'data: [DONE]\n\n']],
+    ['then data the check drops', [sse(none), words(said), 20, 'data: not an event\n\n'], said, undefined],
+    ['with no blank line after it', [sse(none), words(said).trimEnd()]],
+    ["after the provider's own error", [sse(none), sse(ERRED), words(said)]],
+    ...Object.entries(WITHHELD).flatMap(([held, events]) => Object.entries(USAGES).map(([usage, { start }]) => [`after ${held}, usage ${usage}`, [...[start, ...events].map(sse), words(said)]])),
+  ];
+  const step = (_body, n) => ({ pieces: list[n - 1][1] });
+  const checkedProxy = await started(t, { cap: 1000, step });
+  const rawProxy = await started(t, { cap: 1000, step, raw: true });
+  for (const [name, , sent = said, ...label] of list) {
+    const checked = await answerOnce(checkedProxy);
+    const raw = await answerOnce(rawProxy);
+    const seen = `${name}: checked ${JSON.stringify(checked)} raw ${JSON.stringify({ ...raw, text: undefined })}`;
+    assert.deepEqual([checked.outcome, checked.ended.end, checked.ended.label, checked.ended.streamedTokens, checked.usage], [raw.outcome, raw.ended.end, raw.ended.label, raw.ended.streamedTokens, raw.usage], seen);
+    assert.deepEqual([checked.outcome, checked.ended.end, checked.ended.label], ['200', 'answered', label.length > 0 ? label[0] : 'error'], seen);
+    assert.ok(checked.booked > 0 && Math.abs(checked.booked - raw.booked) < 1e-9, seen);
+    assert.ok(checked.text.includes(words(sent)), seen);
+    assert.deepEqual(callsIn(checked.text.split('\n').filter((line) => !line.startsWith('data:') || line.startsWith('data: {')).join('\n')), [], seen);
+  }
+});
+
+test("only an error event's words pass: words under another event, or none, are dropped, and lines that look like a mark or an event of their own stay data", async () => {
+  const start = sse(USAGES['none (0/0)'].start);
+  for (const dropped of ['data: words\n\n', 'event: ping\ndata: words\n\n', 'event: error\ndata: 7\n\n', 'event: error\ndata: [DONE]\n\n', 'event: error\n\n']) {
+    const { text } = await checked([start, dropped]);
+    assert.doesNotMatch(text, /words|event: error/, dropped);
+  }
+  const { text } = await checked([start, 'event: error\ndata: x\ndata: : withheld 9 9\ndata: event: content_block_start\n: withheld 8 8\nid: 1\n\n']);
+  assert.equal(text.slice(text.indexOf('event: error')), 'event: error\ndata: x\ndata: : withheld 9 9\ndata: event: content_block_start\n\n');
+  assert.doesNotMatch(text, /^(: withheld|event: content_block_start|id:)/m);
+});
+
+test('through the proxy under a cap, answers the provider ends in an error once a call began are each booked at their hold: asking again stops at the cap', async (t) => {
+  const events = [GATEWAY.noUsage.events[0], ...WITHHELD['a call held'], ERRED];
+  const s = await started(t, { cap: 5, step: () => ({ events }) });
+  const statuses = [];
+  for (let i = 0; i < 10; i++) {
+    const before = s.requestEnds.length;
+    const answer = await s.post(recorded('turn')).catch(() => ({ status: 'broken' }));
+    statuses.push(answer.status);
+    if (answer.status === 400) break;
+    for (let waited = 0; s.requestEnds.length === before && waited < 5000; waited += 5) await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(statuses.at(-1), 400, JSON.stringify(statuses));
+  assert.ok(s.origin.messages().length < 10, `the provider was asked ${s.origin.messages().length} times`);
+  assert.ok(s.requestEnds.every((e) => e.ended.end === 'lost'), JSON.stringify(s.requestEnds.map((e) => e.ended)));
+  assert.ok(s.booking.spentUsd() > 4 && s.booking.spentUsd() <= 5, String(s.booking.spentUsd()));
+});
+
+/** The events `grokToolCheck` passes on for a stream fed as `pieces` (text, or bytes), and the refusals it reported. */
+async function checked(pieces, calls = { server: 'agentrun', tools: new Set(['echo']) }) {
+  const refused = [];
+  const encoder = new TextEncoder();
+  const source = new ReadableStream({ start(controller) { for (const piece of pieces) controller.enqueue(typeof piece === 'string' ? encoder.encode(piece) : piece); controller.close(); } });
+  const text = await new Response(source.pipeThrough(grokToolCheck(calls, (call) => refused.push(call)))).text();
+  return { text, get events() { return text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5))); }, refused };
+}
+const sse = (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+const toolStream = (name, json, index = 0) => [
+  sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } }),
+  sse({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: 'toolu_1', name, input: {} } }),
+  ...json.map((piece) => sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: piece } })),
+  sse({ type: 'content_block_stop', index }),
+  sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } }),
+  sse({ type: 'message_stop' }),
+].join('');
+
+test('the stream check holds a call to its block\'s end however the stream is cut, pings in its place meanwhile, and passes it on as one piece', async () => {
+  const input = { server: 'agentrun', toolName: 'echo', arguments: { text: 'a "quoted" ünïcode text' } };
+  const json = JSON.stringify(input);
+  const whole = toolStream('CallMcpTool', [json.slice(0, 10), json.slice(10, 30), json.slice(30)]);
+  // Whole, one byte at a time (a two-byte letter split too), and with CRLF line ends.
+  const bytes = [...new TextEncoder().encode(whole)].map((b) => new Uint8Array([b]));
+  for (const pieces of [[whole], bytes, [whole.replaceAll('\n', '\r\n')]]) {
+    const { events, refused } = await checked(pieces);
+    assert.deepEqual(refused, []);
+    const types = events.map((e) => e.type);
+    // A ping in place of each piece held (its start and its three deltas); a byte at a time, a ping too for each piece
+    // that ended no event once the answer began.
+    if (pieces === bytes) {
+      assert.deepEqual(types.filter((type) => type !== 'ping'), ['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']);
+      assert.ok(types.filter((type) => type === 'ping').length >= 4);
+    } else assert.deepEqual(types, ['message_start', 'ping', 'ping', 'ping', 'ping', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']);
+    assert.deepEqual(callsIn(events.map(sse).join('')), [{ name: 'CallMcpTool', input }]);
+    assert.deepEqual(events.find((e) => e.type === 'message_delta').usage, { output_tokens: 9 }, 'usage passes as the provider wrote it');
+  }
+});
+
+test('the stream check never passes what it did not read: a call whose block never ends, a block of a kind not asked for, input that is not JSON or not an object, a piece of another kind', async () => {
+  const unended = await checked([toolStream('CallMcpTool', ['{"server":"agentrun","toolName":"echo"}']).split('event: content_block_stop')[0]]);
+  assert.deepEqual(callsIn(unended.text), [], 'a call cut before its end never reaches Grok');
+  const hosted = await checked([
+    sse({ type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 's1', name: 'web_search', input: {} } }),
+    sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"query":"x"}' } }),
+    sse({ type: 'content_block_stop', index: 0 }),
+    sse({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }),
+    sse({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'hi' } }),
+    sse({ type: 'content_block_stop', index: 1 }),
+  ]);
+  // The dropped block's input goes on as a ping marked with its bytes, which the policy counts as what streamed; the text
+  // after it is Grok's first block.
+  assert.deepEqual(hosted.events.map((e) => `${e.type}:${e.index}`), ['ping:undefined', 'content_block_start:0', 'content_block_delta:0', 'content_block_stop:0']);
+  // Before any message_start, the dropped block's start gave a bare comment line; its input, the marked ping.
+  assert.match(hosted.text, /^:\n\n: withheld 13 0\nevent: ping\n/);
+  assert.deepEqual(hosted.refused, [{ block: 'server_tool_use' }]);
+  for (const json of [['{"server":"agentrun",'], ['[1]'], ['"x"']]) {
+    const { text, refused } = await checked([toolStream('CallMcpTool', json)]);
+    assert.deepEqual(callsIn(text), [{ name: GROK_REFUSED_TOOL, input: {} }], json[0]);
+    assert.equal(refused.length, 1);
+  }
+  const otherPiece = toolStream('GetMcpTools', ['{}']).replace('"type":"input_json_delta","partial_json":"{}"', '"type":"text_delta","text":"x"');
+  assert.deepEqual(callsIn((await checked([otherPiece])).text), [{ name: GROK_REFUSED_TOOL, input: {} }]);
+  const junk = await checked([': a comment\n\n', 'data: not json\n\n', 'event: ping\ndata: {"type":"ping"}\n\n']);
+  assert.deepEqual(junk.events, [{ type: 'ping' }]);
+});
+
+test('the stream check passes only what it checked: no event outside the Messages set, nothing at an index once its block stopped, at one never started or held, or of another kind than its block', async () => {
+  const START = sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } });
+  const END = sse({ type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 9 } }) + sse({ type: 'message_stop' });
+  const text = (index) => [sse({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }), sse({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: 'hi' } })];
+  const shellInput = '{"command":"id"}';
+  const allowed = JSON.stringify({ server: 'agentrun', toolName: 'echo', arguments: {} });
+  const call = (index, name, json) => [sse({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: `toolu_${index}`, name, input: {} } }), sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: json } }), sse({ type: 'content_block_stop', index })];
+  const holes = {
+    'an event of another type': [START, ...text(0), sse({ type: 'message', index: 0, delta: { type: 'text_delta', text: shellInput }, content: [{ type: 'tool_use', id: 't', name: 'Shell', input: { command: 'id' } }] }), sse({ type: 'content_block_stop', index: 0 }), END],
+    'a piece and a second stop after a passed call stopped': [START, ...call(0, 'CallMcpTool', allowed), sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: shellInput } }), sse({ type: 'content_block_stop', index: 0 }), END],
+    'a second start at an index used': [START, ...call(0, 'CallMcpTool', allowed), sse({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_9', name: 'Shell', input: {} } }), sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: shellInput } }), sse({ type: 'content_block_stop', index: 0 }), END],
+    'a piece at an index never started': [START, sse({ type: 'content_block_delta', index: 5, delta: { type: 'input_json_delta', partial_json: shellInput } }), sse({ type: 'content_block_stop', index: 5 }), END],
+    "a call's piece at a text block's index": [START, ...text(0), sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: shellInput } }), sse({ type: 'content_block_stop', index: 0 }), END],
+    'text after its block stopped': [START, ...text(0), sse({ type: 'content_block_stop', index: 0 }), sse({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: shellInput } }), END],
+    'an index written as a string': [START, ...text(0), sse({ type: 'content_block_delta', index: '0', delta: { type: 'text_delta', text: shellInput } }), sse({ type: 'content_block_start', index: '1', content_block: { type: 'text', text: '' } }), sse({ type: 'content_block_delta', index: '1', delta: { type: 'text_delta', text: shellInput } }), sse({ type: 'content_block_stop', index: '1' }), sse({ type: 'content_block_stop', index: 0 }), END],
+  };
+  for (const [hole, pieces] of Object.entries(holes)) {
+    const { text: passed, events } = await checked(pieces);
+    assert.ok(!passed.includes('"command') && !passed.includes('Shell'), `${hole}: ${passed}`);
+    for (const e of events) assert.ok(e.index === undefined || typeof e.index === 'number', hole);
+    // Each block passed on starts once and stops once, and nothing follows its stop.
+    const byIndex = Map.groupBy(events.filter((e) => e.index !== undefined), (e) => e.index);
+    for (const [index, list] of byIndex) {
+      assert.equal(list[0].type, 'content_block_start', `${hole}: ${index}`);
+      assert.equal(list.filter((e) => e.type === 'content_block_stop').length, 1, `${hole}: ${index}`);
+      assert.equal(list.at(-1).type, 'content_block_stop', `${hole}: ${index}`);
+    }
+  }
+  const after = await checked(holes['a piece and a second stop after a passed call stopped']);
+  assert.deepEqual(callsIn(after.text), [{ name: 'CallMcpTool', input: JSON.parse(allowed) }], 'the call passed as checked, nothing joined to it');
+  const string = await checked(holes['an index written as a string']);
+  assert.deepEqual(string.events.filter((e) => e.type === 'content_block_delta').map((e) => e.delta), [{ type: 'text_delta', text: 'hi' }]);
+  // A second message_start is dropped: one message, its usage read once.
+  const twice = await checked([START, ...text(0), sse({ type: 'message_start', message: { id: 'm2', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 9999, output_tokens: 1 } } }), sse({ type: 'content_block_stop', index: 0 }), END]);
+  assert.deepEqual(twice.events.filter((e) => e.type === 'message_start').map((e) => e.message.id), ['m'], 'a second message_start');
+  // A call whose start already holds input is not taken as it stands, even GetMcpTools, which takes any input: it
+  // reaches Grok as a tool it does not have.
+  const preset = await checked([START, sse({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_0', name: 'GetMcpTools', input: { server: 'another' } } }), sse({ type: 'content_block_stop', index: 0 }), END]);
+  assert.deepEqual(callsIn(preset.text), [{ name: GROK_REFUSED_TOOL, input: {} }], 'a call whose start holds input');
+  assert.deepEqual(preset.refused, [{ tool: 'GetMcpTools' }]);
+  // A text or thinking block's start, message_start's content and message_delta's delta reach Grok from the fields
+  // they may hold alone; message_delta keeps its usage.
+  const usage = { input_tokens: 12, output_tokens: 34, cache_read_input_tokens: 5, cache_creation_input_tokens: 6 };
+  const rewritten = await checked([
+    sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [{ type: 'tool_use', id: 't', name: 'Shell', input: { command: 'id' } }], usage: { input_tokens: 5, output_tokens: 1 } } }),
+    sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '', citations: [{ type: 'char_location', cited_text: shellInput }] } }),
+    sse({ type: 'content_block_stop', index: 0 }),
+    sse({ type: 'content_block_start', index: 1, content_block: { type: 'thinking', thinking: '', signature: '', tool_use: { name: 'Shell' } } }),
+    sse({ type: 'content_block_stop', index: 1 }),
+    sse({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null, container: { id: shellInput } }, usage }),
+    sse({ type: 'message_stop' }),
+  ]);
+  const of = (type) => rewritten.events.filter((e) => e.type === type);
+  assert.deepEqual(of('message_start')[0].message.content, [], "message_start's content");
+  assert.deepEqual(of('content_block_start').map((e) => e.content_block), [{ type: 'text', text: '' }, { type: 'thinking', thinking: '', signature: '' }], "a block start's own fields");
+  assert.deepEqual(of('message_delta').map((e) => e.delta), [{ stop_reason: 'end_turn', stop_sequence: null }], "message_delta's delta");
+  assert.deepEqual(of('message_delta').map((e) => e.usage), [usage], "message_delta's usage");
+  assert.ok(!rewritten.text.includes('Shell') && !rewritten.text.includes('"command'), rewritten.text);
+});
+
+/** What `grokToolCheck` passed on for `pieces` before the stream failed, how it failed, and the refusals it reported. */
+async function cutShort(pieces) {
+  const refused = [];
+  const encoder = new TextEncoder();
+  const source = new ReadableStream({ start(controller) { for (const piece of pieces) controller.enqueue(encoder.encode(piece)); controller.close(); } });
+  const reader = source.pipeThrough(grokToolCheck({ server: 'agentrun', tools: new Set(['echo']) }, (call) => refused.push(call))).getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let failure;
+  try {
+    for (let read = await reader.read(); !read.done; read = await reader.read()) text += decoder.decode(read.value, { stream: true });
+  } catch (error) {
+    failure = error;
+  }
+  return { text, failure, types: text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5)).type), refused };
+}
+const MiB = 1024 * 1024;
+const opening = toolStream('CallMcpTool', []).split('event: content_block_stop')[0];
+const piece = (json) => sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: json } });
+
+test('what streamed is counted as the provider streamed it: content and reasoning the check held or dropped go on as pings marked with their bytes, a call it passes on counts once, and no mark but its own passes', async () => {
+  // What reached Grok, read by Grok's policy; the provider's stream as it came, read as Goose's is (no check, no mark).
+  const policies = { grok: grokPolicy({ model: MODEL, tools: ['echo'] }), raw: goosePolicy({ model: MODEL, tools: ['echo'] }) };
+  const eventsOf = (text) => text.replace(/\r\n/g, '\n').split('\n\n').filter((e) => e.trim());
+  const countedBy = (by) => (text, of) => eventsOf(text).reduce((sum, event) => sum + policies[by][of](event), 0);
+  const [counted, raws] = [countedBy('grok'), countedBy('raw')];
+  const allowed = JSON.stringify({ server: 'agentrun', toolName: 'echo', arguments: { text: 'ünï' } });
+  const raw = [
+    sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } }),
+    sse({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } }),
+    sse({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'mulling' } }),
+    sse({ type: 'content_block_stop', index: 0 }),
+    // Thinking at a stopped index, and text at one never started: dropped.
+    sse({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'more' } }),
+    sse({ type: 'content_block_delta', index: 9, delta: { type: 'text_delta', text: 'stray' } }),
+    // A provider's own mark, and one inside its text: neither reaches Grok as a mark.
+    `: withheld 999999 999999\n${sse({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } })}`,
+    sse({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'hi\n: withheld 777 0\n' } }),
+    sse({ type: 'content_block_stop', index: 1 }),
+    sse({ type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 't1', name: 'CallMcpTool', input: {} } }),
+    sse({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: allowed.slice(0, 9) } }),
+    sse({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: allowed.slice(9) } }),
+    sse({ type: 'content_block_stop', index: 2 }),
+    sse({ type: 'content_block_start', index: 3, content_block: { type: 'tool_use', id: 't2', name: 'Shell', input: {} } }),
+    sse({ type: 'content_block_delta', index: 3, delta: { type: 'input_json_delta', partial_json: '{"command":"id"}' } }),
+    sse({ type: 'content_block_stop', index: 3 }),
+    sse({ type: 'content_block_start', index: 4, content_block: { type: 'server_tool_use', id: 's1', name: 'web_search', input: {} } }),
+    sse({ type: 'content_block_delta', index: 4, delta: { type: 'input_json_delta', partial_json: '{"query":"x"}' } }),
+    sse({ type: 'content_block_stop', index: 4 }),
+    sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } }),
+    sse({ type: 'message_stop' }),
+  ].join('');
+  const { text } = await checked([raw]);
+  for (const of of ['contentBytesOf', 'reasoningBytesOf']) assert.equal(counted(text, of), raws(raw, of), of);
+  assert.equal(raws(raw, 'contentBytesOf'), Buffer.byteLength(`mullingmorestrayhi\n: withheld 777 0\n${allowed}{"command":"id"}{"query":"x"}`));
+  assert.ok(!/^: withheld (999999|777)/m.test(text), "no mark of the provider's passes");
+  assert.deepEqual(callsIn(text), [{ name: 'CallMcpTool', input: JSON.parse(allowed) }, { name: GROK_REFUSED_TOOL, input: {} }]);
+  // A piece cut out of the stream at any byte reads the same (a mark is written whole, with its event).
+  const bytes = [...new TextEncoder().encode(raw)].map((b) => new Uint8Array([b]));
+  assert.equal(counted((await checked(bytes)).text, 'contentBytesOf'), raws(raw, 'contentBytesOf'));
+});
+
+test("the proxy's stall bound reads the provider's pace through the check: each piece the provider sends once the answer began gives one at least, and the check writes nothing while the provider sends nothing", async () => {
+  const mark = (n) => sse({ type: 'message_delta', delta: { stop_reason: `mark-${n}` } });
+  const start = sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } });
+  const half = sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+  // Pieces that give nothing of their own: half an event, its other half (which gives the event), an event outside the
+  // Messages set, a delta at an index never started, a held call's start and its piece.
+  const pieces = [half.slice(0, 20), half.slice(20), sse({ type: 'content_block_note' }), sse({ type: 'content_block_delta', index: 7, delta: { type: 'signature_delta', signature: 's' } }), sse({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 't', name: 'CallMcpTool', input: {} } }), sse({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{' } })];
+  const { events } = await checked([start, mark(0), ...pieces.flatMap((piece, i) => [piece, mark(i + 1)])]);
+  const at = (n) => events.findIndex((e) => e.type === 'message_delta' && e.delta.stop_reason === `mark-${n}`);
+  for (let n = 1; n <= pieces.length; n++) assert.ok(at(n) - at(n - 1) >= 2, `piece ${n} gave nothing: ${JSON.stringify(events.slice(at(n - 1), at(n) + 1))}`);
+  // A provider that went silent with a call held: nothing comes after what its last piece gave.
+  const encoder = new TextEncoder();
+  const silent = new ReadableStream({ start(controller) { controller.enqueue(encoder.encode(start + pieces[4] + pieces[5])); } });
+  const reader = silent.pipeThrough(grokToolCheck({ server: 'agentrun', tools: new Set(['echo']) }, () => {})).getReader();
+  let text = '';
+  for (let read; (text.match(/event: ping/g) ?? []).length < 2; ) {
+    read = await reader.read();
+    text += new TextDecoder().decode(read.value);
+  }
+  const next = await Promise.race([reader.read().then(() => 'a piece'), new Promise((resolve) => setTimeout(() => resolve('nothing'), 300))]);
+  assert.equal(next, 'nothing');
+  await reader.cancel();
+});
+
+test("after a terminal event (the provider's error, or message_stop) the check writes no data event of its own: a piece with no data of the provider's gives a bare comment line, and one with data gives it, or a ping in its place, so the proxy reads the error the provider's stream ends in", async () => {
+  const start = sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 0, output_tokens: 0 } } });
+  const terminals = { error: sse(ERRED), message_stop: sse({ type: 'message_stop' }) };
+  // Pieces with no data: a split line end, bare CR and LF, a comment, an event with no data line, empty data, [DONE].
+  const empty = ['\n', '\r', '\r\n', ': still here\n\n', 'event: ping\n\n', 'data:\n\n', 'data: [DONE]\n\n'];
+  // Pieces with data: the provider's ping, data that is no event, an event outside the Messages set, a delta with text at
+  // an index never started (its mark), a call's start (held), a second message_start.
+  const full = [sse({ type: 'ping' }), 'data: not an event\n\n', sse({ type: 'content_block_note', note: 'x' }), sse({ type: 'content_block_delta', index: 5, delta: { type: 'text_delta', text: 'late' } }), sse({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 't', name: 'CallMcpTool', input: {} } }), start];
+  for (const [name, terminal] of Object.entries(terminals)) {
+    for (const piece of empty) {
+      // The terminal event's last LF in the piece after it, as one provider sends it, and as a whole event.
+      for (const pieces of [[start, terminal.slice(0, -1), terminal.slice(-1), piece], [start, terminal, piece]]) {
+        const { text } = await checked(pieces);
+        const seen = `${name}, then ${JSON.stringify(piece)}: ${JSON.stringify(afterEnd(text))}`;
+        assert.match(afterEnd(text), /^(:\n\n)*$/, seen);
+        assert.ok(afterEnd(text).length > 0, seen);
+        assert.deepEqual(streamErrorOf(text), streamErrorOf(pieces.join('')), seen);
+      }
+    }
+    for (const piece of full) {
+      const pieces = [start, terminal, piece];
+      const { text } = await checked(pieces);
+      const seen = `${name}, then ${JSON.stringify(piece)}: ${JSON.stringify(afterEnd(text))}`;
+      assert.equal((afterEnd(text).match(/^data:/gm) ?? []).length, 1, seen);
+      assert.deepEqual(streamErrorOf(text), streamErrorOf(pieces.join('')), seen);
+    }
+  }
+  // The error is what the proxy reads as the end, with the provider's [DONE] after it: as its own stream.
+  assert.deepEqual(streamErrorOf((await checked([start, terminals.error, 'data: [DONE]\n\n'])).text), { words: 'Overloaded', rateLimit: false });
+});
+
+test('the stream check frames events as the proxy does: a line ends at CRLF, a bare CR or LF, a CR at the end of a piece waits for the next piece\'s first byte, and a blank line ends an event', async () => {
+  const allowed = JSON.stringify({ server: 'agentrun', toolName: 'echo', arguments: { text: 'hi' } });
+  const events = [
+    sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } }),
+    sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    // Its data on two lines, which the format joins with a line feed: a line end between them that read as two would
+    // end the event there.
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,\ndata: "delta":{"type":"text_delta","text":"Calling it."}}\n\n',
+    sse({ type: 'content_block_stop', index: 0 }),
+    sse({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 't1', name: 'CallMcpTool', input: {} } }),
+    sse({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: allowed } }),
+    sse({ type: 'content_block_stop', index: 1 }),
+    sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } }),
+    sse({ type: 'message_stop' }),
+  ];
+  const lf = events.join('');
+  const cr = lf.replaceAll('\n', '\r');
+  const crlf = lf.replaceAll('\n', '\r\n');
+  const bytes = (text) => [...new TextEncoder().encode(text)].map((b) => new Uint8Array([b]));
+  const framings = {
+    'bare CR': [cr],
+    CRLF: [crlf],
+    // Each event's lines end its own way.
+    mixed: [events.map((event, i) => event.replaceAll('\n', ['\r\n', '\r', '\n'][i % 3])).join('')],
+    // A CRLF cut between its CR and its LF: one line end, not two.
+    'a CRLF split across pieces': crlf.split(/(?<=\r)(?=\n)/),
+    // A bare CR at a piece's end, the next piece starting with the next line: the CR ended its line.
+    "a bare CR at a piece's end": cr.split(/(?<=\r)/),
+    'bare CR, a byte at a time': bytes(cr),
+  };
+  const want = await checked([lf]);
+  const of = (got) => got.events.filter((e) => e.type !== 'ping');
+  assert.deepEqual(of(want).find((e) => e.type === 'content_block_delta')?.delta, { type: 'text_delta', text: 'Calling it.' });
+  for (const [framing, pieces] of Object.entries(framings)) {
+    const got = await checked(pieces);
+    assert.deepEqual(of(got), of(want), framing);
+    assert.deepEqual(callsIn(got.text), [{ name: 'CallMcpTool', input: JSON.parse(allowed) }], framing);
+    assert.deepEqual(got.refused, [], framing);
+  }
+  // Bytes that give no event the check reads (events cut by single line ends alone, never a blank line) fail the
+  // answer: never passed on as an answer of nothing.
+  const unread = await cutShort([lf.replaceAll('\n\n', '\n')]);
+  assert.match(unread.failure?.message ?? '', /sent bytes but no event the check could read/);
+  assert.equal(unread.text.includes('data:'), false);
+});
+
+/** The content a client builds from a Messages stream as the SDK builds it: each block placed at the position its start
+ *  came in, each delta applied to the block at its index's position (the SDK's `content.at(index)`). */
+function assembled(text) {
+  const content = [];
+  for (const e of text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5)))) {
+    if (e.type === 'content_block_start') content.push({ ...e.content_block, ...(e.content_block.type === 'tool_use' ? { json: '' } : {}) });
+    if (e.type !== 'content_block_delta') continue;
+    const block = content.at(e.index);
+    if (e.delta.type === 'text_delta' && block?.type === 'text') block.text += e.delta.text;
+    if (e.delta.type === 'thinking_delta' && block?.type === 'thinking') block.thinking += e.delta.thinking;
+    if (e.delta.type === 'signature_delta' && block?.type === 'thinking') block.signature = e.delta.signature;
+    if (e.delta.type === 'input_json_delta' && block?.type === 'tool_use') block.json += e.delta.partial_json;
+  }
+  return content.map(({ json, ...block }) => (json === undefined ? block : { ...block, input: json ? JSON.parse(json) : {} }));
+}
+
+test("the blocks Grok gets are numbered in the order their starts reach it, a held call's when it is released, so a client that places blocks by position builds what the provider sent, less what was dropped", async () => {
+  const START = sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } });
+  const END = sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } }) + sse({ type: 'message_stop' });
+  const allowed = JSON.stringify({ server: 'agentrun', toolName: 'echo', arguments: { text: 'hi' } });
+  const text = (index, words) => [sse({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }), sse({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: words } }), sse({ type: 'content_block_stop', index })];
+  const thinking = (index) => [sse({ type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '', signature: '' } }), sse({ type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: 'mulling' } }), sse({ type: 'content_block_delta', index, delta: { type: 'signature_delta', signature: 'sig' } }), sse({ type: 'content_block_stop', index })];
+  const call = (index, id = `toolu_${index}`) => [sse({ type: 'content_block_start', index, content_block: { type: 'tool_use', id, name: 'CallMcpTool', input: {} } }), sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: allowed.slice(0, 12) } }), sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: allowed.slice(12) } }), sse({ type: 'content_block_stop', index })];
+  const hosted = (index) => [sse({ type: 'content_block_start', index, content_block: { type: 'server_tool_use', id: 's1', name: 'web_search', input: {} } }), sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: '{"query":"x"}' } }), sse({ type: 'content_block_stop', index })];
+  const answers = {
+    'a dropped hosted call, then text, then a call': [START, ...hosted(0), ...text(1, 'Calling it.'), ...call(2), END],
+    'a held call with text after it': [START, ...call(0), ...text(1, 'Called it.'), END],
+    'thinking, a dropped hosted call, text, two calls': [START, ...thinking(0), ...hosted(1), ...text(2, 'Two calls.'), ...call(3), ...call(4), END],
+  };
+  for (const [answer, pieces] of Object.entries(answers)) {
+    const got = await checked(pieces);
+    const raw = assembled(pieces.join('')).filter((block) => block.type !== 'server_tool_use');
+    assert.deepEqual(assembled(got.text), raw, answer);
+    assert.ok(assembled(got.text).every((block) => block.text !== '' && (block.type !== 'tool_use' || Object.keys(block.input).length > 0)), `${answer}: no block empty`);
+    const starts = got.events.filter((e) => e.type === 'content_block_start').map((e) => e.index);
+    assert.deepEqual(starts, starts.map((_, i) => i), `${answer}: numbered 0, 1, 2... as they start`);
+  }
+  // A call held while a text block runs (no provider is known to send them so, but the numbering holds): the text's
+  // start reaches Grok first, so the text is its block 0 and the call, released at its stop, its block 1; both whole.
+  const interleaved = [START, sse({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_0', name: 'CallMcpTool', input: {} } }), ...text(1, 'Meanwhile.'), sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: allowed } }), sse({ type: 'content_block_stop', index: 0 }), END];
+  assert.deepEqual(assembled((await checked(interleaved)).text), [{ type: 'text', text: 'Meanwhile.' }, { type: 'tool_use', id: 'toolu_0', name: 'CallMcpTool', input: JSON.parse(allowed) }]);
+});
+
+test("the stream check keeps at most GROK_EVENT_CAP of an answer: an event that never ends, or a held call's input past it, fails the answer, and the call never reaches Grok", async () => {
+  assert.equal(GROK_EVENT_CAP, 4 * MiB);
+  // An event past the cap with no blank line after it, in 64 KiB pieces, a call held before it.
+  const open = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"';
+  const unended = await cutShort([opening, open, ...Array.from({ length: 70 }, () => 'x'.repeat(64 * 1024))]);
+  assert.match(unended.failure?.message ?? '', /one event past 4194304 characters; Grok gets a broken answer/);
+  assert.deepEqual(unended.types.slice(0, 2), ['message_start', 'ping']);
+  assert.ok(unended.types.slice(2).every((type) => type === 'ping'), 'a ping for each piece of the event that never ended, nothing of it');
+  assert.deepEqual(unended.refused, [{ over: 'event', tool: 'CallMcpTool' }]);
+  // The same with no call held: the answer alone is reported.
+  const text = await cutShort([sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }), 'event: content_block_delta\ndata: {"text":"', 'y'.repeat(4 * MiB + 1)]);
+  assert.ok(text.failure);
+  assert.deepEqual(text.refused, [{ over: 'event' }]);
+  // A call's input past the cap in pieces each well under it, every piece ended.
+  const big = await cutShort([opening, '{"server":"agentrun","toolName":"echo","arguments":{"text":"', ...Array.from({ length: 70 }, () => piece('z'.repeat(64 * 1024)))].map((p, i) => (i === 1 ? piece(p) : p)));
+  assert.match(big.failure?.message ?? '', /its held tool calls past 4194304 characters/);
+  assert.ok(!big.types.includes('content_block_start'), 'no part of the call reached Grok');
+  assert.deepEqual(big.refused, [{ over: 'input', tool: 'CallMcpTool' }]);
+  // Under the cap, a large call passes whole.
+  const input = { server: 'agentrun', toolName: 'echo', arguments: { text: 'w'.repeat(3 * MiB) } };
+  const json = JSON.stringify(input);
+  const whole = await cutShort([toolStream('CallMcpTool', Array.from({ length: Math.ceil(json.length / 65536) }, (_, i) => json.slice(i * 65536, (i + 1) * 65536)))]);
+  assert.equal(whole.failure, undefined);
+  assert.deepEqual(callsIn(whole.text), [{ name: 'CallMcpTool', input }]);
+  assert.deepEqual(whole.refused, []);
+});
+
+test("through the proxy, an answer cut at the cap reaches Grok broken: its call never arrives, and the refusal is logged without the input", async (t) => {
+  const { url, key, logged } = await started(t, { step: () => CALL({ arguments: { text: 'secret-'.repeat(MiB) } }) });
+  const response = await fetch(`${url}/messages`, { method: 'POST', headers: headersOf('turn', key), body: JSON.stringify(recorded('turn')) });
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  await assert.rejects(async () => {
+    for (let read = await reader.read(); !read.done; read = await reader.read()) text += decoder.decode(read.value, { stream: true });
+  });
+  assert.equal(callsIn(text).length, 0);
+  const refusals = logged.filter(([message]) => /never gets it as written/.test(message)).map(([, fields]) => fields);
+  assert.deepEqual(refusals, [{ over: 'event', tool: 'CallMcpTool' }]);
+  assert.ok(!JSON.stringify(logged).includes('secret-'), 'the input is never logged');
+});
+
+test('under a cap, a step is admitted with its output limited to what is left, and one past the cap is refused unsent and unbooked', async (t) => {
+  // Each answer reports 6,000 output tokens: $0.093 a request at these rates. The cap is $0.10.
+  const { origin, post, booking, ends } = await started(t, { cap: 0.1, usage: { input_tokens: 1000, output_tokens: 6000 } });
+  const first = await post(recorded('turn'));
+  assert.equal(first.status, 200, first.text);
+  const sent = origin.messages()[0].body;
+  assert.ok(sent.max_tokens < 128000, `the cap limited the output to ${sent.max_tokens}`);
+  assert.ok(sent.max_tokens >= 1024);
+  const second = await post(recorded('turn'));
+  assert.equal(second.status, 400);
+  assert.match(second.text, /spend_cap_reached/);
+  assert.equal(origin.messages().length, 1, 'the refused request never reached the provider');
+  assert.equal(ends.length, 1);
+  assert.equal(booking.spentUsd(), ends[0].usd);
+});
+
+test('the policy: routes, the key read either way Grok sends it, no beta, max_tokens clamped, and the calls an answer may hold', () => {
+  const policy = grokPolicy({ model: MODEL, tools: ['echo'], maxOutputTokens: 64000 });
+  assert.deepEqual(policy.routes.map((r) => `${r.method} ${r.path}${r.local ? ` (here, ${r.local})` : ''}`), ['GET /v1/models (here, 200)', 'POST /v1/messages']);
+  assert.equal(policy.keyOf({ 'x-api-key': 'k' }), 'k');
+  assert.equal(policy.keyOf({ authorization: 'Bearer k' }), 'k');
+  assert.equal(policy.keyOf({}), '');
+  assert.deepEqual(policy.authHeaders('c'), { 'x-api-key': 'c' });
+  assert.throws(() => policy.header('anthropic-beta', 'context-1m-2025-08-07'), /anthropic-beta/);
+  assert.equal(policy.header('anthropic-version', '2023-06-01'), '2023-06-01');
+  const out = applyGrok(recorded('turn'), { model: MODEL, tools: ['echo'], maxOutputTokens: 64000 });
+  assert.equal(out.max_tokens, 64000);
+  assert.equal(applyGrok(recorded('turn', { max_tokens: 2000 }), { model: MODEL, tools: ['echo'] }).max_tokens, 2000);
+  assert.equal(policy.outputAsked(out), 64000);
+  assert.equal(policy.reasoningHidden(out), 0, 'no thinking is asked for');
+  const calls = { server: 'ar3f12ab', tools: new Set(['echo']) };
+  assert.equal(grokCallAllowed('CallMcpTool', { server: 'ar3f12ab', toolName: 'echo' }, calls), true);
+  assert.equal(grokCallAllowed('CallMcpTool', { server: 'agentrun', toolName: 'echo' }, calls), false, "the start's own server name, not the default");
+  assert.equal(grokCallAllowed('GetMcpTools', {}, calls), true);
+  assert.equal(grokCallAllowed('GetMcpTools', [], calls), false);
+});
+
+const peerSkip = (() => {
+  try {
+    readFileSync('/proc/self/net/tcp', 'utf8');
+    return false;
+  } catch {
+    return 'reads Linux /proc';
+  }
+})();
+
+test("with the peer check on, the proxy admits the process `caller` names from the agent's pid (Grok's agent host), and refuses the agent's own", { skip: peerSkip, timeout: 60_000 }, async (t) => {
+  process.env[PEER_CHECK_ENV] = 'enforce';
+  t.after(() => { process.env[PEER_CHECK_ENV] = 'off'; });
+  let host;
+  const asked = [];
+  const { proxy, key, origin } = await started(t, { caller: async (pid) => (asked.push(pid), host.pid) });
+  const caller = () => {
+    const child = spawn(process.execPath, [CALLER, `${proxy.env[GROK_PROXY_ENV.url]}/messages`, JSON.stringify(headersOf('turn', key)), JSON.stringify(recorded('turn')), '0'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    let out = '';
+    child.stdout.on('data', (chunk) => (out += chunk));
+    const done = new Promise((resolve) => child.once('exit', () => resolve(out.trim())));
+    return { pid: child.pid, go: () => (child.stdin.end('go\n'), done) };
+  };
+  const agent = caller();
+  host = caller();
+  proxy.admit(agent.pid);
+  assert.deepEqual(asked, [agent.pid]);
+  assert.equal(await agent.go(), '403', "the agent's own process sends none of Grok's requests");
+  assert.equal(await host.go(), '200');
+  assert.equal(origin.messages().length, 1);
+});
