@@ -77,8 +77,8 @@ export interface Forwarder {
 export async function startForwarder(egress: LoginEgress, onRefused: (error: EgressRefused) => void, log?: (message: string, detail?: Record<string, unknown>) => void): Promise<Forwarder> {
   if (egress.test && !process.env.NODE_TEST_CONTEXT) throw new Error("agentrun-harness-claude: a stand-in provider is for tests only");
   if (process.platform !== "linux" || !(await peerCheckable())) throw new EgressRefused("this machine can't tell the CLI's connections from another process's (Linux's /proc)");
-  const key = randomBytes(32).toString("base64url");
-  const keyed = digest(`Basic ${Buffer.from(`run:${key}`).toString("base64")}`);
+  const user = `run:${randomBytes(32).toString("base64url")}`;
+  const keyed = digest(`Basic ${Buffer.from(user).toString("base64")}`);
   const uid = process.getuid!();
   const pins: Promise<ProcessPin | undefined>[] = [];
   const inodes = new WeakMap<Socket, string | undefined>();
@@ -168,7 +168,7 @@ export async function startForwarder(egress: LoginEgress, onRefused: (error: Egr
   server.on("close", died);
 
   return {
-    url: `http://run:${key}@127.0.0.1:${port}`,
+    url: `http://${user}@127.0.0.1:${port}`,
     jailed: (command, env) => ({
       command: egress.jail,
       // The jail ends with this process (`--parent`), and the CLI with the jail, so it needs no other watch on its parent.
