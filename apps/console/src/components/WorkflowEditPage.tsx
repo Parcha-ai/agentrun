@@ -14,7 +14,6 @@ import { useMcpServers } from "@/lib/useMcpServers";
 import { useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
 import { cn } from "@/lib/utils";
 import type { ToolSettings } from "@/lib/v2";
-import { allowAppTool } from "@/lib/workflowAppTools";
 import { isWorkflow, workflowsHash } from "@/lib/workflowSection";
 import { AppToolAccess } from "@/workflow-ui/components/AppToolAccess";
 import type { NodeFormOptions } from "@/workflow-ui/components/NodeForm";
@@ -59,7 +58,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities
   }, [v2, agentId, tries]);
   const workflow = useMemo(() => parsed(text), [text]);
   const [servers, readServers] = useMcpServers(v2, true);
-  const { appTools, validate, nodeFormOptions } = useWorkflowAppTools({ workflow, servers, readServers, settings: toolSettings, approvals: agent?.definition.approvals, capabilities, validate: v2.validateWorkflow });
+  const { appTools, allow, validate, nodeFormOptions } = useWorkflowAppTools({ workflow, servers, readServers, settings: toolSettings, approvals: agent?.definition.approvals, capabilities, validate: v2.validateWorkflow });
   const settingsChanged = !!agent && !same(toolSettings, agent.definition.tool_settings ?? {});
   // Unsaved: the text is not the saved workflow, as JSON (a save compares the same way, editBody). Reformatted or with
   // its keys in another order it is the same workflow; text that does not parse is an edit in progress.
@@ -127,7 +126,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities
           : problem && !issues && (problem.kind === "conflict"
           ? <Banner tone="error" role="alert" actions={<Button size="xs" onClick={() => setTries((n) => n + 1)}>Reload</Button>}>Not saved: {problem.message} Another save landed first. Reload to edit the current revision; your edits here are dropped.</Banner>
           : <Banner tone="error" role="alert">Not saved: {problem.message}</Banner>)}
-        <AppToolAccess tools={appTools} disabled={saving} onAllow={(name, allowed) => { setToolSettings((now) => allowAppTool(now, name, allowed, servers, agent.definition.tool_settings ?? {}, agent.definition.approvals)); setSaved(null); }} />
+        <AppToolAccess tools={appTools} disabled={saving} onAllow={(name, allowed) => { setToolSettings(allow(name, allowed)); setSaved(null); }} />
         <div className="min-w-0">
           <WorkflowEditor text={text} onText={onText} base={agent.definition.workflow} baseLabel={`revision ${agent.revisions}, the saved one`}
             serverIssues={issues} validate={validate} tools={agent.definition.tools} nodeFormOptions={nodeFormOptions} />

@@ -19,7 +19,6 @@ import { AppToolAccess } from "@/workflow-ui/components/AppToolAccess";
 import type { NodeFormOptions } from "@/workflow-ui/components/NodeForm";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import { useWorkflowAppTools } from "@/components/useWorkflowAppTools";
-import { allowAppTool } from "@/lib/workflowAppTools";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { backendSdkOf } from "@/lib/backendSdk";
 import { buildAgentPrompt, DEFINITION_TEXT_NOTE, editAgentPrompt } from "@/lib/codingAgentPrompts";
@@ -484,7 +483,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
           )}
 
           {step === "workflow" && <div className="space-y-4">
-            <AppToolAccess tools={app.appTools} disabled={saving} onAllow={(name, allowed) => setToolSettings(allowAppTool(toolSettings, name, allowed, mcpServers ?? null, d?.tool_settings ?? NO_SETTINGS, f.approvals ?? d?.approvals))} />
+            <AppToolAccess tools={app.appTools} disabled={saving} onAllow={(name, allowed) => setToolSettings(app.allow(name, allowed))} />
             <WorkflowEditor text={f.workflowText ?? ""} onText={(t) => set({ workflowText: t })} base={workflow ? d!.workflow : undefined}
               baseLabel={current ? `rev ${current.version}` : undefined} validate={app.validate} tools={f.tools} serverIssues={workflowIssues(problem, workflow)} nodeFormOptions={app.nodeFormOptions} />
           </div>}

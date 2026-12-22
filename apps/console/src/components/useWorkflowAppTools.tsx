@@ -2,13 +2,14 @@ import { useMemo, useRef } from "react";
 import { FindMcpTool } from "@/components/FindMcpTool";
 import type { McpServer } from "@/lib/mcp";
 import type { ToolSettings } from "@/lib/v2";
-import { appToolsOf, validateWith, withAppTools } from "@/lib/workflowAppTools";
+import { allowAppTool, appToolsOf, type Replaced, validateWith, withAppTools } from "@/lib/workflowAppTools";
 import type { ValidateWorkflow } from "@/workflow-ui/client";
 import type { NodeFormOptions } from "@/workflow-ui/components/NodeForm";
 
-/** What a workflow's editor needs of the saved MCP servers: the tools its steps use (for AppToolAccess), the server's check
- *  asked under the agent's tool settings and approvals as the form has them, and the node form's choices with a way to find
- *  another tool. `servers` undefined: this server runs no MCP tools, and none is offered. */
+/** What a workflow's editor needs of the saved MCP servers: the tools its steps use (for AppToolAccess), `allow`, the
+ *  settings with one of them switched, the server's check asked under the agent's tool settings and approvals as the form
+ *  has them, and the node form's choices with a way to find another tool. `servers` undefined: this server runs no MCP
+ *  tools, and none is offered. */
 export function useWorkflowAppTools({ workflow, servers, readServers, settings, approvals, capabilities, validate }: {
   workflow: unknown; servers: McpServer[] | null | "failed" | undefined; readServers: () => void; settings: ToolSettings; approvals?: string;
   capabilities?: NodeFormOptions["capabilities"]; validate?: ValidateWorkflow;
@@ -21,5 +22,7 @@ export function useWorkflowAppTools({ workflow, servers, readServers, settings, 
     ...(capabilities ? { capabilities: withAppTools(capabilities, workflow, servers ?? null) } : {}),
     ...(servers !== undefined ? { findTool: ({ named, onPick }) => <FindMcpTool servers={servers} named={named} onPick={onPick} onRetry={() => read.current()} /> } : {}),
   }), [capabilities, workflow, servers]);
-  return { appTools, validate: check, nodeFormOptions };
+  const replaced = useRef<Replaced>(new Map());
+  const allow = (name: string, allowed: boolean) => allowAppTool(settings, name, allowed, servers ?? null, replaced.current, approvals);
+  return { appTools, allow, validate: check, nodeFormOptions };
 }

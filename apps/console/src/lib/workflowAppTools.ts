@@ -39,15 +39,19 @@ export function appToolsOf(workflow: unknown, servers: Servers, settings: ToolSe
   });
 }
 
+/** What each tool's setting was when its switch last changed it, by name: undefined for a tool that had none. */
+export type Replaced = Map<string, ToolSettings[string] | undefined>;
+
 /** `settings` with `name` let to run without asking, or made to ask again; one equal to what applies anyway is no setting.
- *  With `approvals` "never", a tool that would ask runs, so one not allowed is refused. A tool put back to what `saved`,
- *  the agent's settings as last saved, makes of it takes its setting there again, or none: off and on is no change. */
-export function allowAppTool(settings: ToolSettings, name: string, allowed: boolean, servers: Servers, saved: ToolSettings, approvals?: string): ToolSettings {
-  const was = saved[name]?.permission;
-  if (runs(name, saved, servers, approvals) !== allowed) {
-    return withPermission(settings, name, allowed ? "allow" : approvals === "never" ? "deny" : "ask", fallbackOf(name, settings, servers));
-  }
-  return was ? { ...settings, [name]: { ...settings[name], permission: was } } : withPermission(settings, name, undefined, "ask");
+ *  With `approvals` "never", a tool that would ask runs, so one not allowed is refused. Switched back, it takes the setting
+ *  `replaced` holds for it again, saved or not: off and on is no change. */
+export function allowAppTool(settings: ToolSettings, name: string, allowed: boolean, servers: Servers, replaced: Replaced, approvals?: string): ToolSettings {
+  const { [name]: now, ...others } = settings;
+  const was = replaced.get(name);
+  const back = was ? { ...others, [name]: was } : others;
+  const kept = replaced.has(name) && runs(name, back, servers, approvals) === allowed;
+  replaced.set(name, now);
+  return kept ? back : withPermission(settings, name, allowed ? "allow" : approvals === "never" ? "deny" : "ask", fallbackOf(name, settings, servers));
 }
 
 /** The server's check of a workflow, asked with the agent's own tool settings and approvals, so it warns only of a tool
