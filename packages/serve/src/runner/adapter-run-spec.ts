@@ -86,7 +86,11 @@ import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { scratchHold } from "../store/scratch-hold.js";
 import { type AdapterLoopOptions, type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
 import { RUNNER_HARNESSES, type RunnerHarness } from "./adapters/index.js";
-import { DEFAULT_HARNESS } from "../harness.js";
+import { DEFAULT_HARNESS, harnessOfBody } from "../harness.js";
+import { codexStandIn } from "../adapters.js";
+import { PI_CLI, runAttachCliOf } from "../attach-clis.js";
+import { ATTACH_FIRST_MS, attachable, type RunFront } from "./codex-run-front.js";
+import { openRunFront } from "./run-front-open.js";
 import { agentEntriesOf, type BoundTimer } from "./loop.js";
 import { routedSubagentTiers, SUBAGENT_TOOL, type SubagentTier, subagentTool } from "./subagent.js";
 import { type Claim, ClaimRefused, type Journal } from "./loop-contract.js";
@@ -1162,7 +1166,16 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], recorded, hold) } });
     await sweepAtStart(harnesses, claim.epoch, recorded, hold);
   }
-  const adapter = await runner.adapter({
+  // pi's terminal UI on the run's session (docs/pi-attach.md), for a run whose session takes one (attach-clis.ts
+  // runAttachCliOf: a pi run whose computer is a sandbox): its adapter made with its attach point (adapters/pi-attach.ts),
+  // and the run's front opened on its session once that is open (run-front-open.ts), as a codex run's is; the hold the
+  // front gives the loop between turns is the spec's `attached`. One front a session: a session closed takes its front
+  // and hand-over with it.
+  // pi's alone: a harness a module adds runs here too, and takes none.
+  const attachCli = runAttachCliOf(launch.harness ?? harnessOfBody(revisionRow.body as { harness?: string }), revisionRow.body, launch.place) === PI_CLI ? PI_CLI : undefined;
+  let front: RunFront | undefined;
+  const attached = attachCli ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used() } : undefined;
+  const made = await runner.adapter({
     run,
     model: route.model,
     provider: route.provider,
@@ -1182,7 +1195,57 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // with each search it ran.
     ...(launch.plane?.web_search === "native" ? { webSearch: true } : {}),
     tiers: tierRoutes,
+    ...(attachCli ? { attach: true } : {}),
   });
+  const adapter: typeof made = !attachCli ? made : {
+    ...made,
+    open: async (spec, io) => {
+      const session = await made.open(spec, io);
+      if (!attachable(session)) return session;
+      // A test's shorter holds for clients, read as the CLI spec reads them (adapters.ts codexStandIn).
+      const bounds = codexStandIn(deps.env ?? {});
+      let opened: Awaited<ReturnType<typeof openRunFront>>;
+      try {
+        // A client's stop is the session's interrupt of its turn, and the run ends with it. The run's one redactor (`cut`,
+        // run.redact) cuts a client's words before they are written, and every frame a client is sent.
+        opened = await openRunFront(session, () => session.interrupt(), {
+          cli: attachCli,
+          claim,
+          deps,
+          redact: (text) => cut(text),
+          layers: [cut],
+          held: () => cut.heldValues?.() ?? [],
+          // Carried for the run, as a CLI run's front's token is (cli-run-spec.ts): the run's record is kept as the run
+          // wrote it, so a token the run prints is cut as the record is written.
+          hold: (values) => cut.carry(claim.runId, values),
+          endedByPerson: () => (run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined)?.kind === "command" : false),
+          // A pi run never parks idle while its terminal is open.
+          pausedIdle: () => false,
+          options: {
+            screen: "pi",
+            ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
+            ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
+            ...(bounds?.attachIdleMs ? { idleMs: bounds.attachIdleMs } : {}),
+            // No `onClients`: a runner that closes hands a run held for its clients on at once, its turn cut, and pi's
+            // next claim ends such a run failed. Not told of them, the runner drains the run: its turn finishes.
+          },
+          log,
+        });
+      } catch (error) {
+        await session.close().catch(() => undefined);
+        throw error;
+      }
+      front = opened.front;
+      const close = session.close.bind(session);
+      return Object.assign(session, {
+        close: async () => {
+          front = undefined;
+          await opened.close();
+          await close();
+        },
+      });
+    },
+  };
 
   // The gate before a call's intent: the run's revision's tool settings through runGate (approvals "never" turns the one
   // ask it leaves into an allow). The adapter loop asks `gate` and handles the ask/park/answer on the journal itself, so
@@ -1469,6 +1532,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(runner.record ? { record: runner.record } : {}),
     session,
     input,
+    // The hold pi's terminal UI clients give the run between turns (its front's), on a run whose session takes them.
+    ...(attached ? { attached } : {}),
     ...modelRetryOf([route, ...tierRoutes.values()]),
     // A trigger's first input is its origin's, the launch's own owner flag kept (run-launch.ts keepInputOrigin).
     ...(launch.inputOrigin ? { inputOrigin: launch.inputOrigin } : {}),

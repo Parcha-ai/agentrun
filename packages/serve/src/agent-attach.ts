@@ -20,7 +20,7 @@ import { dialHost, isLiveHost, type LiveReach } from "./live-reach.js";
 import { sealColumn, sealedAt, unsealColumn } from "./store/seal.js";
 import type { AttachCli, Claim, Store } from "./store/store.js";
 
-import { ATTACH_CLIS, RUN_ATTACH_CLIS, runAttachHarnessOf } from "./attach-clis.js";
+import { ATTACH_CLIS, RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "./attach-clis.js";
 import { nativeOf } from "./native/binding.js";
 import { harnessOfBody } from "./harness.js";
 
@@ -66,19 +66,21 @@ export async function readAgentAttach(store: AgentAttachStore, sealKey: Buffer, 
   return TOKEN.test(token) ? { cli, port: row.port, token, at: row.at, ...(row.host !== undefined ? { host: row.host } : {}) } : undefined;
 }
 
-/** Whether run `runId` is a run with no pane on the harness whose own session takes `cli`'s TUI (RUN_ATTACH_CLIS: the
- *  Codex TUI on codex, Claude Code's on claude-agent; runner/codex-run-front.ts, docs/codex-attach.md). */
+/** Whether run `runId` is a run with no pane whose own session takes `cli`'s TUI, by the one rule that decides it
+ *  (attach-clis.ts runAttachCliOf: the Codex TUI on codex, Claude Code's on claude-agent, pi's on a pi run whose computer
+ *  is a sandbox; runner/codex-run-front.ts, docs/codex-attach.md). */
 export async function harnessAttach(store: Pick<Store, "runs" | "agents">, runId: string, cli: AttachCli): Promise<boolean> {
   const wanted = runAttachHarnessOf(cli);
   if (wanted === undefined) return false;
-  const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown; harness?: unknown } | undefined;
+  const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown; harness?: unknown; place?: unknown } | undefined;
   if (!body || typeof body !== "object" || body.pane !== undefined) return false;
   if (typeof body.harness === "string" && body.harness !== wanted) return false;
+  // Its revision: its harness where its launch names none, and its computer.
   const run = await store.runs.get(runId);
   const revision = run ? await store.agents.revision(run.revisionId) : undefined;
   if (nativeOf(revision?.body)) return false;
   const harness = typeof body.harness === "string" ? body.harness : run ? harnessOfBody((revision?.body ?? {}) as { harness?: string }) : undefined;
-  return harness === wanted;
+  return runAttachCliOf(harness, revision?.body, body.place) === cli;
 }
 
 /** How long an attach waits for a woken pane's session. */

@@ -30,14 +30,16 @@ import { PinError, cacheOf } from "./pin.mjs";
 import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, REFUSED, RUN_PAUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
- *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard. */
+ *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard;
+ *  nor the invisible marks that reorder or hide what a line says (bidi marks, embeddings, overrides and isolates, zero-width
+ *  spaces, the byte-order mark). The joiners stay: they are part of the text (Persian, joined emoji). */
 const terminalSafe = (text) =>
   text
     .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\|$)/g, "")
     .replace(/\x1b[PX^_][\s\S]*?(?:\x1b\\|$)/g, "")
     .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\x1b[\s\S]?/g, "")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "");
 
 /** Run `runId`, started with a task, ended (`status`) before its session came up (a fast first turn): its answer on
  *  stdout, its status and console link, and how to go on with it: a message opens it again (an ended run has no session

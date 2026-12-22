@@ -1,6 +1,6 @@
-// What a pull request's affected pool runs, on a made-up repository: the tests its changes reach, every test of a package
-// whose changed file no test reaches, nothing for Markdown or a deletion, every test for a shared root or a diff git cannot
-// give, and a whole suite only for a pick of its own. Then the plan: the pool keeps only those units, shared by time.
+// What a pull request's CI runs, on a made-up repository: the tests nearest its changes and nothing wider, every test only when
+// git cannot give the diff, a whole suite only for a pick of its own, and on Postgres the picked files that open the store.
+// Then the plan: the pool keeps only those units, shared by time.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { affectedSince, affectedTests } from './ci-affected.mjs';
+import { PG_ALL, affectedPg, affectedSince, affectedTests } from './ci-affected.mjs';
 import { plan, readConfig, testShards } from './ci-plan.mjs';
 import * as testAffected from './test-affected.mjs';
 
@@ -53,15 +53,16 @@ function fixture(t) {
   return root;
 }
 
-const run = (root, changed, smoke = {}) => affectedTests(root, changed, { smoke });
+const run = (root, changed, smoke = {}) => affectedTests(root, changed, { smoke, guards: {}, treeWide: {} });
 const picked = (result) => [...result.files].sort();
 
-test('a source change runs the tests that import it, in every package, and the smoke set; no other test', (t) => {
+test('a source change runs the tests that import that file, in every package, and the smoke set; one that reaches it through another file waits for the queue', (t) => {
   const root = fixture(t);
-  const result = run(root, ['packages/a/src/one.ts'], SMOKE);
-  assert.equal(result.full, undefined);
-  assert.deepEqual(picked(result), ['packages/a/test/one.test.mjs', 'packages/a/test/plain.test.mjs', 'packages/b/test/b.test.mjs']);
-  assert.deepEqual([...result.suites].sort(), ['@fx/a', '@fx/b']);
+  const direct = run(root, ['packages/a/src/index.ts'], SMOKE);
+  assert.equal(direct.full, undefined);
+  assert.deepEqual(picked(direct), ['packages/a/test/one.test.mjs', 'packages/a/test/plain.test.mjs', 'packages/b/test/b.test.mjs']);
+  assert.deepEqual([...direct.suites].sort(), ['@fx/a', '@fx/b']);
+  assert.deepEqual(picked(run(root, ['packages/a/src/one.ts'], SMOKE)), ['packages/a/test/plain.test.mjs'], 'only index.ts imports one.ts');
 });
 
 test('a whole suite runs for a pick of its own, never for its smoke file alone', (t) => {
@@ -72,21 +73,40 @@ test('a whole suite runs for a pick of its own, never for its smoke file alone',
   assert.ok(own.files.has('packages/w/test/w.test.mjs'));
 });
 
-test('a shared root runs every test, naming it; a test file under scripts/ runs only itself', (t) => {
+test('a script, a workflow or a root manifest runs the tests that import or name it, never every test', (t) => {
   const root = fixture(t);
-  for (const path of ['scripts/tool.mjs', '.github/workflows/ci.yml', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'scripts/ci-shards.json']) {
-    assert.equal(run(root, ['packages/a/src/one.ts', path]).full, `${path} is a shared root, which any suite may read`, path);
+  assert.deepEqual(picked(run(root, ['scripts/tool.mjs'])), ['scripts/tool.test.mjs']);
+  assert.deepEqual(picked(run(root, ['scripts/tool.test.mjs'])), ['scripts/tool.test.mjs']);
+  for (const path of ['.github/workflows/ci.yml', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'scripts/ci-shards.json', 'packages/a/package.json', 'packages/a/migrations/0001_init.sql']) {
+    const result = run(root, [path], SMOKE);
+    assert.equal(result.full, undefined, path);
+    assert.deepEqual(picked(result), ['packages/a/test/plain.test.mjs'], path);
+    assert.deepEqual(result.paths, [{ path, kinds: {}, note: existsSync(join(root, path)) ? 'no test imports or names it' : 'deleted; no test names it' }]);
   }
-  const only = run(root, ['scripts/tool.test.mjs']);
-  assert.equal(only.full, undefined);
-  assert.deepEqual(picked(only), ['scripts/tool.test.mjs']);
 });
 
-test("a package's file that no import or name reaches runs that package's every test, and says so; no other package's", (t) => {
+test('a test file over the limit is left to the queue and named, unless the pull request changes it', (t) => {
   const root = fixture(t);
-  const result = run(root, ['packages/a/migrations/0001_init.sql']);
-  assert.deepEqual(picked(result), ['packages/a/test/one.test.mjs', 'packages/a/test/plain.test.mjs']);
-  assert.deepEqual(result.paths, [{ path: 'packages/a/migrations/0001_init.sql', kinds: {}, note: 'no test imports or names it', widened: 'every test of @fx/a: no import or name reaches it' }]);
+  const slow = 'packages/a/test/one.test.mjs';
+  const with41 = (changed) => affectedTests(root, changed, { smoke: {}, guards: {}, treeWide: {}, seconds: { [slow]: testAffected.NEAR_SECONDS + 1 } });
+  const left = with41(['packages/a/src/index.ts']);
+  assert.deepEqual([picked(left), left.slow], [['packages/b/test/b.test.mjs'], [slow]]);
+  const changed = with41([slow]);
+  assert.deepEqual([picked(changed), changed.slow], [[slow], []]);
+});
+
+test('on Postgres a pull request runs the picked files that open the store, and every one for a change to the Postgres store', () => {
+  const every = ['packages/serve/test/a.test.mjs', 'packages/serve/test/b.test.mjs'];
+  const of = (changed, files) => affectedPg({ changed, files: new Set(files) }, every);
+  assert.deepEqual(of(['packages/serve/src/server.ts'], [every[1], 'packages/serve/test/other.test.mjs']), [every[1]]);
+  assert.deepEqual(of(['docs/guide.md'], []), []);
+  for (const path of ['packages/serve/src/store/postgres/migrations/0001.sql', 'packages/serve/src/store/postgres/store.ts', 'packages/serve/test/pg/compose.yaml', 'packages/serve/scripts/test-pg-files.mjs', 'packages/serve/test/store-target.mjs']) {
+    assert.deepEqual(of([path], []), every, path);
+  }
+  assert.deepEqual(affectedPg({ full: 'the diff cannot be read' }, every), every);
+  const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const tracked = execFileSync('git', ['-C', repo, 'ls-files', 'packages/serve'], { encoding: 'utf8' }).split('\n');
+  for (const pattern of PG_ALL) assert.ok(tracked.some((path) => pattern.test(path)), `${pattern} matches a file here`);
 });
 
 test('Markdown, a file outside the packages that no test reaches and a deleted file run nothing beyond the smoke set', (t) => {
@@ -96,7 +116,6 @@ test('Markdown, a file outside the packages that no test reaches and a deleted f
     const result = run(root, [path], SMOKE);
     assert.equal(result.full, undefined, path);
     assert.deepEqual(picked(result), ['packages/a/test/plain.test.mjs'], path);
-    assert.equal(result.paths[0].widened, undefined, path);
   }
 });
 
@@ -109,13 +128,13 @@ test('a test that reads the whole tree runs for any change: a new test file in a
   const added = 'packages/b/test/new.test.mjs';
   writeFileSync(join(root, added), "import test from 'node:test';\n");
   const treeWide = { 'test:release': ['scripts/tree.test.mjs'] };
-  const result = affectedTests(root, [added], { smoke: {}, treeWide });
+  const result = affectedTests(root, [added], { smoke: {}, guards: {}, treeWide });
   assert.equal(result.full, undefined);
   assert.deepEqual(picked(result), [added, 'scripts/tree.test.mjs'], 'the policy test runs on the pull request, not first in the queue');
   assert.deepEqual([...result.suites].sort(), ['@fx/b', 'test:release']);
-  assert.deepEqual(picked(affectedTests(root, ['docs/guide.md'], { smoke: {}, treeWide })), ['scripts/tree.test.mjs'], 'Markdown is part of the tree too');
-  assert.deepEqual(picked(affectedTests(root, [], { smoke: {}, treeWide })), [], 'no change, nothing');
-  const stale = affectedTests(root, [added], { smoke: {}, treeWide: { 'test:release': ['scripts/gone.test.mjs'] } });
+  assert.deepEqual(picked(affectedTests(root, ['docs/guide.md'], { smoke: {}, guards: {}, treeWide })), ['scripts/tree.test.mjs'], 'Markdown is part of the tree too');
+  assert.deepEqual(picked(affectedTests(root, [], { smoke: {}, guards: {}, treeWide })), [], 'no change, nothing');
+  const stale = affectedTests(root, [added], { smoke: {}, guards: {}, treeWide: { 'test:release': ['scripts/gone.test.mjs'] } });
   assert.deepEqual(stale.warnings, ['TREE_WIDE names test:release scripts/gone.test.mjs, which is not one of its test files here; update TREE_WIDE in scripts/test-affected.mjs']);
 });
 
@@ -129,29 +148,29 @@ test("this tree's whole-tree tests are listed, and each is a file here", () => {
   assert.ok((testAffected.TREE_WIDE?.['@parcha/agentrun-serve'] ?? []).includes('test/docker-context.test.mjs'), "docker-context.test.mjs reads what the console imports and other packages' build scripts: TREE_WIDE runs it for any change");
   // Each file is relative to its suite's directory, and one of that suite's test files.
   const sets = testAffected.readTestSets(repo);
-  for (const [name, files] of Object.entries(testAffected.TREE_WIDE ?? {})) {
+  for (const [name, files] of [...Object.entries(testAffected.TREE_WIDE), ...Object.entries(testAffected.GUARDS)]) {
     const set = sets.find((one) => one.name === name);
     assert.ok(set, `${name} is not a suite here`);
     for (const file of files) assert.ok(set.files.includes(file) && existsSync(join(repo, set.dir, file)), `${name} ${file} is not a test file here`);
   }
 });
 
-test("the changes are the diff from a merge commit's first parent; a base that names no commit runs every test", (t) => {
+test("the changes are the diff from a merge commit's first parent; only a base that names no commit runs every test", (t) => {
   const root = fixture(t);
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   git('init', '-q', '-b', 'main');
   git('add', '-A');
   git('commit', '-q', '-m', 'base');
   git('switch', '-q', '-c', 'topic');
-  writeFileSync(join(root, 'packages/a/src/one.ts'), 'export const one = 2;\n');
+  writeFileSync(join(root, 'packages/a/src/index.ts'), "export { one } from './one.js';\nexport const two = 2;\n");
   git('commit', '-q', '-am', 'topic');
   git('switch', '-q', 'main');
   // main moves on after the branch point: its change is the base's, not the pull request's.
   writeFileSync(join(root, 'docs/guide.md'), '# Guide, again\n');
   git('commit', '-q', '-am', 'main moves');
   git('merge', '-q', '--no-ff', '-m', 'merge', 'topic');
-  const result = affectedSince(root, 'HEAD^1', { smoke: {} });
-  assert.deepEqual(result.changed, ['packages/a/src/one.ts']);
+  const result = affectedSince(root, 'HEAD^1', { smoke: {}, guards: {}, treeWide: {} });
+  assert.deepEqual(result.changed, ['packages/a/src/index.ts']);
   assert.deepEqual(picked(result), ['packages/a/test/one.test.mjs', 'packages/b/test/b.test.mjs']);
   const missing = affectedSince(root, 'no-such-ref', { smoke: {} });
   assert.equal(missing.full, 'the paths changed since no-such-ref cannot be read: no-such-ref names no commit in this checkout');
@@ -163,31 +182,29 @@ test('the affected pool keeps only the picked units, shared out by time; another
   const every = testShards(root);
   assert.deepEqual(ids(every, 'any'), ['file:packages/a/test/one.test.mjs', 'file:packages/a/test/plain.test.mjs', 'file:scripts/tool.test.mjs', 'suite:@fx/w']);
   assert.ok(Object.values(every).every((shard) => shard.affected === false));
-  const affected = run(root, ['packages/a/src/one.ts']);
+  const affected = run(root, ['packages/a/src/index.ts']);
   const shards = testShards(root, { affected });
   assert.deepEqual(ids(shards, 'any'), ['file:packages/a/test/one.test.mjs']);
   assert.deepEqual(ids(shards, 'fixed'), ['file:packages/b/test/b.test.mjs'], 'a pool not marked affected runs every test of its own');
   assert.deepEqual(Object.fromEntries(Object.entries(shards).map(([name, shard]) => [name, [shard.affected, shard.units.length]])), { 'fixed-1': [false, 1], 'any-1': [true, 1] });
 });
 
-test('a package manifest and a widely imported source file both keep the full pool when their selections are heavy', (t) => {
+test('a source file many tests import takes as many shards as its tests need, up to the full pool', (t) => {
   const root = fixture(t);
   const { config, timings } = readConfig(root);
   config.pools.any.shards = 20;
   for (let i = 0; i < 60; i++) {
     const path = `packages/a/test/importer-${i}.test.mjs`;
     writeFileSync(join(root, path), "import { one } from '../dist/index.js';\n");
-    timings.files[path] = 50;
+    timings.files[path] = 35;
   }
   const any = (shards) => Object.values(shards).filter((shard) => shard.pool === 'any');
   const all = any(testShards(root, { config, timings })).flatMap((shard) => shard.units);
   const assignments = (shards) => shards.map(({ units, seconds }) => [seconds, units.map((unit) => unit.id)]);
-  for (const path of ['packages/a/package.json', 'packages/a/src/one.ts']) {
-    const affected = run(root, [path]);
-    const picked = all.filter((unit) => affected.files.has(unit.path));
-    assert.equal(picked.length, path.endsWith('package.json') ? 62 : 61, path);
-    const actual = any(testShards(root, { config, timings, affected }));
-    assert.equal(actual.length, 20, path);
-    assert.deepEqual(assignments(actual), assignments(plan(picked, 20)), path);
-  }
+  const affected = run(root, ['packages/a/src/index.ts']);
+  const chosen = all.filter((unit) => affected.files.has(unit.path));
+  assert.equal(chosen.length, 61);
+  const actual = any(testShards(root, { config, timings, affected }));
+  assert.equal(actual.length, 18);
+  assert.deepEqual(assignments(actual), assignments(plan(chosen, 18)));
 });

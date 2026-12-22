@@ -40,6 +40,8 @@ export function createTurnMessages(live: {
   readonly gate: Gate | undefined;
   readonly context: Context;
   readonly turnsOver: boolean;
+  /** The run was stopped, or its claim is over: no turn starts from here. */
+  readonly stopped: boolean;
   readonly cliRecord: {
     sending(commandId: number): Promise<boolean>;
     message(text: string, origin?: MessageOrigin): Promise<void>;
@@ -114,24 +116,33 @@ export function createTurnMessages(live: {
 
   /** The end of the turn that answers a CLI's steer (steerCli): the turn in flight, or the next one its session started for
    *  it. One the turn that ended never took (it ended as the steer was placed) is placed again, which writes nothing twice
-   *  and starts the session's next turn. A turn that ends without the model taking it is that end: its row stays untaken. */
+   *  and starts the session's next turn. A person's that a stop left unread in an open turn is carried by that turn's
+   *  recovery; another stop before the model read it stops that turn, not the message, which is the next turn again. A
+   *  turn that ends without the model taking it is that end: its row stays untaken. */
   const cliSteerAnswered = async (theSession: AdapterSession, steerId: string): Promise<TurnEnd> => {
     const steer = cliSteers.get(steerId);
     if (!steer) return theSession.turnEnd();
     if (!takenIds.has(steerId)) await theSession.steer!(steer.text, steerId, "steer", steer.origin ? { origin: steer.origin } : undefined);
+    // Placed again, its session says so if the model has it after all: the stopped turn stays stopped then. So does one
+    // whose run was stopped while it was placed.
+    const leftUnread = () => !live.stopped && !takenIds.has(steerId) && theSession.state === "open_turn" && steer.origin?.kind !== "server";
+    if (leftUnread()) await theSession.recover();
     const end = await Promise.race([steer.recorded.then(() => undefined), theSession.turnEnd()]);
-    if (end !== undefined && !takenIds.has(steerId)) return end;
+    if (end !== undefined && !takenIds.has(steerId)) {
+      if (end.status === "interrupted" && leftUnread()) steeredIn.unshift(steerId);
+      return end;
+    }
     await steer.recorded;
     cliSteers.delete(steerId);
     return theSession.turnEnd();
   };
 
   /** A client stopped the turn (its Esc): what the model took of what was steered into it went with the turn, and holds the
-   *  run back no longer. The runner's own text it never took is given back, its answer the next turn (cliSteerAnswered). A
-   *  person's message it never took stays: the run's end opens the run again with it. */
+   *  run back no longer. One it never took is given back, to be placed again (cliSteerAnswered): a person's message is
+   *  the next turn, on the run as it stands; the runner's own text never brings the stopped turn back. */
   const steerAfterStop = (): string | undefined => {
     steeredIn.splice(0, steeredIn.length, ...steeredIn.filter((id) => !takenIds.has(id)));
-    return steeredIn.every((id) => cliSteers.get(id)?.origin?.kind === "server") ? steeredIn.shift() : undefined;
+    return steeredIn.shift();
   };
 
   function rememberIdle(requestId: string, steering: Promise<void>) {
@@ -189,8 +200,10 @@ export function createTurnMessages(live: {
       await live.flush();
     }
     const origin = next.origin === undefined ? undefined : JSON.stringify(next.origin);
+    // An adapter keeping its own record: the submission under the id it is sent with, a client's own (sendId) where it has
+    // one, so a client's turn on pi takes its row too, never left for the run's end to open the run again with.
     const match = !live.cliRecord
-      ? writesSubmission(next.requestId)
+      ? writesSubmission(next.sendId ?? next.requestId)
       : origin !== undefined
         ? writesEntry(KINDS.input, (data) => JSON.stringify(data.origin) === origin)
         : writesEntry(KINDS.message, (data) => data.role === "person" && data.text === next.text);

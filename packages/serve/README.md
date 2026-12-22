@@ -208,7 +208,8 @@ node packages/serve/dist/cli.js
 
 Its log says `event=boxes available=docker`, and its banner's last line reads `Boxes: docker (on by default; set
 AGENTRUN_BOXES to change). docker boxes reach only pypi.org, files.pythonhosted.org, registry.npmjs.org, registry.yarnpkg.com,
-github.com, codeload.github.com, and api.github.com.` on Linux; elsewhere it says why the box has no
+github.com, codeload.github.com, api.github.com, cache.agilebits.com, *.1password.com, *.1password.eu, and *.1password.ca.`
+on Linux; elsewhere it says why the box has no
 network ([Sandbox](#sandbox)). The first sandbox run builds [the box's image](#the-boxs-image) (python 3.12, git, curl, node, npm and rg,
 about 300 MB, a minute or two, the build alone on the network), with a row on its timeline saying so; a later run finds
 it built. In a second shell, export the two `AGENTRUN_` lines it printed (a later start prints
@@ -1117,7 +1118,7 @@ AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1 to allow it, only on a machine you alone use`
 | `AGENTRUN_MCP_ALLOW_LOOPBACK=1` | An MCP server on this machine's loopback ([MCP servers](#mcp-servers)) | off | Loopback is this machine's other services too: set it only on a machine you alone use |
 | `AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1` | The outbound webhook to a private network or this machine ([Webhooks](#webhooks)) | off | Whoever may set the webhook could make the server POST inside its network: only on a machine you alone use |
 | `AGENTRUN_PRIVATE_HOSTS` | Bounds the private-network hosts an owner may allow an MCP server or a calendar on (Settings → MCP servers): `none` allows none (and only an empty list can be saved), or a comma list of address ranges (`10.20.0.0/16,fd12:3456::/32`) every listed host's address must also fall in. Loopback, link-local (cloud metadata) and this machine's addresses stay refused whatever it says. A value that is neither reads as `none` | unset: the owner's list holds | On a server or runner many customers share, an owner's list would reach the operator's own private network: set `none` there, on the server and on each runner (each process holds to its own) |
-| `AGENTRUN_BOX_ALLOW` | The hosts a run's computer may reach: a comma list, or `none` ([A run in a Docker box](#a-run-in-a-docker-box)) | the package registries and GitHub | A run's network is the operator's policy, not a caller's |
+| `AGENTRUN_BOX_ALLOW` | The hosts a run's computer may reach: a comma list, or `none` ([A run in a Docker box](#a-run-in-a-docker-box)) | the package registries, GitHub and 1Password | A run's network is the operator's policy, not a caller's |
 | `AGENTRUN_BOX_CPUS`, `AGENTRUN_BOX_MEMORY`, `AGENTRUN_BOX_PIDS` | A Docker computer's size ([Computers](#computers)) | 2 CPUs, 4 GiB, 1,024 processes | The machine's capacity is the operator's |
 | `AGENTRUN_BOX_MAX_TUNNELS` | How many connections a Docker computer's egress proxy holds open at once, from 1 to 256; past that a new one is answered 429 ([Computers](#computers)) | 64 | The machine's capacity is the operator's |
 
@@ -1146,7 +1147,7 @@ credential. It pauses while the run waits for a person and resumes with its proc
 A box is a provider that serves a sandbox, takes the run's folder (a bind, an Archil
 mount or a synced folder), starts with no image named and keeps to the allow-list or has no network; Orgo (desktops), the
 phone, the hosted browsers and smol cloud (whose disk sits where the folder would) are not. No box holds a key. A Docker
-box on Linux reaches the package registries and GitHub through a proxy, and nothing else; so does a vendor's box, through
+box on Linux reaches the package registries, GitHub and 1Password through a proxy, and nothing else; so does a vendor's box, through
 the egress proxy its computer's init starts, and capabilities say so in its `places.boxes` entry (`none` for boxd, whose
 computers have no network). Its `read`, `write` and `edit` work on that same `work/`: on this server, where the box binds it and this server
 holds directory handles (Docker on Linux), else in the box. The agent's loop, its log, its model calls and every key stay
@@ -1268,7 +1269,8 @@ vendor's key never enters the box), and the agent's own tools in the box see wha
   refused: the tool call fails, and no container is made. The data directory is resolved to its real path once, at start.
 - It has no network of Docker's (`--network none`). On Linux, with a Docker daemon of this machine's own, it reaches a
   list of hosts alone, on ports 80 and 443, through the run's egress proxy. The list, by default: `pypi.org`,
-  `files.pythonhosted.org`, `registry.npmjs.org`, `registry.yarnpkg.com`, `github.com`, `codeload.github.com` and `api.github.com`.
+  `files.pythonhosted.org`, `registry.npmjs.org`, `registry.yarnpkg.com`, `github.com`, `codeload.github.com`, `api.github.com`,
+  and for the 1Password CLI `cache.agilebits.com`, `*.1password.com`, `*.1password.eu` and `*.1password.ca`.
   `AGENTRUN_BOX_ALLOW` replaces it with a comma list of host names, such as
   `pypi.org,files.pythonhosted.org,registry.npmjs.org,registry.yarnpkg.com,github.com,codeload.github.com,api.github.com,deb.debian.org`
   to add one (`*.example.com` names the hosts below `example.com`); `AGENTRUN_BOX_ALLOW=none` is the box offline, as it
@@ -2342,7 +2344,7 @@ Docker sandbox where this server's Docker answers, else no computer; in Mode 2, 
 no computer.
 
 **What a computer reaches.** A Docker sandbox reaches the hosts of `AGENTRUN_BOX_ALLOW` (by default the package
-registries and GitHub) through its egress proxy, and nothing else; `AGENTRUN_BOX_ALLOW=none` gives it no network. From a
+registries, GitHub and 1Password) through its egress proxy, and nothing else; `AGENTRUN_BOX_ALLOW=none` gives it no network. From a
 server in a container the proxy also refuses the Docker host's own addresses, which the server reads through the socket
 ([in the published image](#in-the-published-image)). A
 Daytona, Modal, E2B or Agent37 sandbox reaches the same list through an egress proxy on the vendor's machine, outside its
@@ -5364,10 +5366,12 @@ one commit deep and check it out on the run's own branch `agentrun/<run>` in `re
 `repo/.git/agentrun-files`, so an agent with `read` and no shell can still find what to open. The run's system prompt
 names the repository, the branch, the commit and the list, or why there is no checkout. On a server that keeps runs'
 folders on Archil, once the run's checkout is in its folder, the server builds or refreshes a warm copy of the repository's
-objects on the run's disk (`repos/<owner>/<name>.warm`, in no run's folder), bounded by half the checkout's time left, so a
-later run on the same repository fetches only what is new; with runs' folders on this machine there is no copy. The copy is never trusted: a run borrows its packs alone and checks out the commit GitHub just sent, taken into a
-repository of its own. An Archil exec holds the folders it mounts, so another run's checkout or copy step can hold the
-copy: a run's checkout waits for it 5 s at most and then checks out with no copy, its command keeping the checkout's
+objects on the run's disk, bounded by half the checkout's time left. A checkout with a token for the repository uses
+`repos/<owner>/<name>.warm`. Anonymous checkouts, including those in a workspace or after a refused token request, use
+`repos/<owner>/<name>.warm@public`. A later run with the same access fetches only what is new. Local checkouts have no
+warm copy. A run borrows only the packs and checks out the commit GitHub just sent into a repository of its own.
+An Archil exec holds the folders it mounts, so another run's checkout or copy step can hold the copy. A checkout
+waits for it 5 s at most and then checks out with no copy, its command keeping the checkout's
 whole time either way, and a copy step waits 2 s and leaves the copy as it is. The borrowing fetch from GitHub gets a
 quarter of the checkout's time at most; past it, or if the copy fails its check, the checkout runs again with no copy in
 an exec of its own, given the checkout's whole time again (its start later by at most that quarter). A copy step that runs out of its time marks the copy, so runs with no more time skip it for a week;
@@ -6545,9 +6549,9 @@ key for it and hands the operator no compute provider key.
    git is handed the token for the clone. It is the same token the run's commands would be handed, held and revoked the
    same way: once, when the claim lets the run go, not after each use. Its permissions are whatever the hook's host
    minted. What the server does with it stays narrow: the run's one repository, a push never to the repository's default
-   branch, and a pull request only from a branch the pane pushed. A pane's clone borrows the workspace's mirror of the
-   repository only when the run's own keep of it just fetched with the run's token; a keep that fails, a run with no
-   token among them, borrows no older generation, and the clone goes to GitHub with whatever access the run has. On
+   branch, and a pull request only from a branch the pane pushed. The server looks up mirror generations only after
+   the run gets a token. A pane's clone borrows the workspace's mirror only after a successful fetch with that token.
+   Without a token or after a failed fetch, the clone skips all generations and goes directly to GitHub. On
    Archil, a mirror fetch already sent runs on to its own deadline after the pane ends (Archil's exec can't be stopped
    once sent), but its token is revoked when the claim lets the run go. The revoke stops the fetch's new requests to
    GitHub, not a transfer already authenticated, which may finish after it; a fetch cut short updates no ref, and the

@@ -88,6 +88,36 @@ test('a DSL agent node runs on Codex: the host tool, then submit, through the pr
   assert.deepEqual(records.filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data.usd), p.seen.map(() => 15 / 1e6));
 });
 
+test("a stop while a stopped turn's recovery opens its session again stops that turn too, and it can be recovered after", async () => {
+  const dir = scratch();
+  const file = join(dir, 'script.json');
+  writeFileSync(file, JSON.stringify(['call charge {"amount":5}']));
+  const codex = codexAdapter({
+    model: 'luna-test',
+    provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
+    sessionsDir: join(dir, 'sessions'),
+    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_SCRIPT: file } },
+  });
+  let inside;
+  const reached = new Promise((resolve) => { inside = resolve; });
+  const charge = { name: 'charge', description: 'Charge the card.', inputSchema: { type: 'object' }, replay: 'never', call: (_args, { signal }) => { inside(); return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('cut')), { once: true })); } };
+  const spec = { key: 'step:two-stops', label: 'pay', system: [], tools: [charge], context: 'fresh' };
+  const store = memorySessionStore();
+  const a = await codex.open(spec, { writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  await a.send('pay');
+  await reached;
+  await a.interrupt();
+  assert.equal(a.state, 'open_turn');
+  const recovering = a.recover();
+  await a.interrupt();
+  await recovering;
+  assert.equal((await a.turnEnd()).status, 'interrupted');
+  assert.equal(a.state, 'open_turn');
+  await a.recover();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+});
+
 test("a crash inside a never tool's call: the next process recovers the turn, and the call is reported, never run again", async () => {
   const dir = scratch();
   const file = join(dir, 'script.json');

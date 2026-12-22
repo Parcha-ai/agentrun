@@ -106,7 +106,7 @@ function socketOf(socket, rest) {
 }
 
 /** A refusal of the run's socket, said in the server's words: a 4xx but 408 and 429, which pass. */
-const refusal = (status) => status >= 400 && status < 500 && status !== 408 && status !== 429;
+export const refusal = (status) => status >= 400 && status < 500 && status !== 408 && status !== 429;
 
 /** The shim's `attach` (startClaudeShim) for the route at `path`: the run's WebSocket, its handshake pane.mjs probe's
  *  with this CLI's token in its header (the TUI never sees it), the socket kept. A refusal (a 4xx but 408 and 429) throws

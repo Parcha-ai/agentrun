@@ -12,7 +12,7 @@ text, such as issues, logs and web pages, and that text can tell it to print or 
 kept in the box is a token the agent can leak.
 
 The network does not make a token safe either. A sandbox (Docker, Daytona, Modal, E2B, Agent37) reaches only package
-registries and GitHub by default (`AGENTRUN_BOX_ALLOW` replaces that list). A desktop and Local Chrome reach the public
+registries, GitHub and 1Password by default (`AGENTRUN_BOX_ALLOW` replaces that list). A desktop and Local Chrome reach the public
 internet unless the server sets `AGENTRUN_BOX_ALLOW`, and a phone or a hosted browser is on its vendor's network.
 Details: [Computers](../packages/serve/README.md#computers), under "What a computer reaches".
 

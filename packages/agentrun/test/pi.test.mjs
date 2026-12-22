@@ -1,0 +1,226 @@
+// `agentrun pi`: one regular run on the pi harness, on a sandbox, and pi's TUI (lib/pi-tui.mjs, the real one) drawn on a
+// terminal of the test's, attached to the run's socket on this CLI's token. Against a stand-in server: the agent's read
+// and make, the run's create, read and cancel, and the attach route's WebSocket speaking the attach frames.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { test } from "node:test";
+import xterm from "@xterm/headless";
+import { runLocal } from "../lib/cli.mjs";
+import { PI, PI_MODEL } from "../lib/pi.mjs";
+import { checkout } from "./pane-support.mjs";
+import { scratch } from "./support.mjs";
+
+const TOKEN = "pi-cli-test-token-0123456789";
+const until = async (check, what, ms = 20_000) => {
+  for (const end = Date.now() + ms; !(await check()); await sleep(25)) if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+};
+
+/** A terminal of the test's, drawn by a terminal emulator: `screen()` the text it shows, `type(keys)` keys typed. */
+function terminal() {
+  const vt = new xterm.Terminal({ cols: 100, rows: 40, allowProposedApi: true });
+  let input;
+  const nothing = () => undefined;
+  return {
+    start: (onInput) => void (input = onInput),
+    stop: nothing,
+    drainInput: async () => undefined,
+    write: (data) => vt.write(data),
+    columns: 100,
+    rows: 40,
+    kittyProtocolActive: false,
+    ...Object.fromEntries(["moveBy", "hideCursor", "showCursor", "clearLine", "clearFromCursor", "clearScreen", "setTitle", "setProgress", "setProgramStatus"].map((name) => [name, nothing])),
+    type: (keys) => input?.(keys),
+    async screen() {
+      await new Promise((resolve) => vt.write("", resolve));
+      const buffer = vt.buffer.active;
+      return Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i)?.translateToString(true) ?? "").join("\n");
+    },
+  };
+}
+
+/** A server's WebSocket frame, unmasked. */
+const frame = (op, payload) => {
+  const body = Buffer.from(payload);
+  return Buffer.concat([Buffer.from([0x80 | op, body.length]), body]);
+};
+const HISTORY = { history: [{ role: "user", content: "hello from the history", timestamp: 1 }], open: false, model: PI_MODEL };
+
+/** The server. Agents by id (`agents`, each a definition; one POSTed is kept); `hosted` answers capabilities as AgentRun
+ *  cloud's; the run run-7, read `status`. Each upgrade is answered by `answers` in turn (a status, or `{ status, body }`
+ *  a refusal), else 101 and the history; `closeWith` ({ code, reason }) closes each socket past the first (the TUI's,
+ *  after the wait's probe) once its history is out. */
+async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith, status = "running" } = {}) {
+  const seen = { requests: [], made: [], creates: [], upgrades: [], cancels: 0 };
+  const sockets = new Set();
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.requests.push(`${req.method} ${req.url}`);
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
+    const json = (code, value) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(value));
+    const notFound = () => json(404, { error: { code: "not_found", message: "no such thing" } });
+    if (req.url === "/v2/capabilities") return hosted ? json(200, { hosted: true, places: { default_place: null } }) : notFound();
+    if (req.url === "/v2/caller") return json(200, { workspace: { id: "ws-1" } });
+    if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return json(200, { agents: req.url.includes("archived=true") ? [] : Object.entries(agents).map(([agent_id, definition]) => ({ agent_id, definition })) });
+    if (req.method === "POST" && req.url === "/v2/agents") {
+      const { definition } = JSON.parse(body);
+      seen.made.push(definition);
+      agents[definition.id] = definition;
+      return json(201, { agent_id: definition.id });
+    }
+    const agent = /^\/v2\/agents\/([^/]+)(\/runs)?$/.exec(req.url);
+    if (agent && !Object.hasOwn(agents, agent[1])) return notFound();
+    if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]] });
+    if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, { run_id: "run-7", status });
+    if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
+    if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), json(202, { already_terminal: false });
+    notFound();
+  });
+  server.on("upgrade", (req, socket) => {
+    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization });
+    sockets.add(socket);
+    socket.on("error", () => {}).on("data", () => {});
+    const answer = answers.shift();
+    const refusal = typeof answer === "number" ? { status: answer } : answer;
+    if (refusal) return socket.end(`HTTP/1.1 ${refusal.status} No\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(refusal.body ?? "")}\r\n\r\n${refusal.body ?? ""}`);
+    const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.write(frame(1, JSON.stringify(HISTORY)));
+    if (closeWith && seen.upgrades.length > 1) setTimeout(() => socket.writable && socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)]))), 300);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => (sockets.forEach((socket) => socket.destroy()), server.closeAllConnections(), server.close()));
+  return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
+}
+
+/** `agentrun pi ARGV` in this process, as main runs it, on a terminal of its own (a TTY) where the real TUI draws:
+ *  `{ code, term, err }`, `code` its exit once it ends. Ended at the test's end whatever happened (Ctrl+D). `gitDir`: the
+ *  checkout it runs in (none: no GitHub repo). */
+function pi(t, argv, { gitDir } = {}) {
+  const { dir, env } = scratch("pi");
+  const term = terminal();
+  const said = [];
+  const io = { stdin: { isTTY: true }, stdout: { isTTY: true, write: () => true }, stderr: { write: (text) => said.push(String(text)) } };
+  const entry = { ...PI, loadTui: async () => ((tui) => ({ ...tui, runPiTui: (options) => tui.runPiTui({ ...options, terminal: term }) }))(await import("../lib/pi-tui.mjs")) };
+  let over = false;
+  const code = runLocal(entry, ["pi", ...argv], { ...env, AGENTRUN_API_KEY: TOKEN, GIT_DIR: gitDir ?? join(dir, "no-checkout") }, io).finally(() => (over = true));
+  t.after(async () => (over || term.type("\x04"), await code));
+  return { code, term, err: () => said.join(""), over: () => over };
+}
+
+/** Until `run`'s TUI drew the history, or the command ended (its exit is the test's to check). */
+const drawn = (run) => until(async () => run.over() || (await run.term.screen()).includes("hello from the history"), "the history drawn");
+
+/** `promise`'s value, or "still going" past `ms`: a command that dials on where it should end fails an assertion. */
+const within = (promise, ms = 10_000) => Promise.race([promise, sleep(ms, "still going", { ref: false })]);
+
+const SANDBOX = { harness: "pi", computer: { kind: "sandbox", provider: "docker" } };
+
+test("agentrun pi with no flags on AgentRun cloud: the pi agent made for you on a sandbox, on particle-1, a blank run of it, its TUI attached at /attach/pi on the CLI's key; Ctrl+D leaves the run going and says how to come back", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t, { hosted: true });
+  const run = pi(t, ["--base-url", base]);
+  await drawn(run);
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  const [made] = seen.made;
+  assert.equal(made.harness, "pi");
+  assert.equal(made.model, PI_MODEL);
+  assert.equal(made.computer.kind, "sandbox", "a sandbox named in its definition");
+  assert.equal(made.place.mode, "sandbox");
+  assert.deepEqual(seen.creates, [{ agent: made.id, body: { input: { content: "" } } }], "a regular run, blank: its first turn the TUI's first message");
+  assert.ok(seen.upgrades.length >= 2, "the wait for the session, then the TUI's socket");
+  for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/pi", authorization: `Bearer ${TOKEN}` });
+  assert.equal(seen.cancels, 0, "a leave cancels nothing");
+  assert.ok(run.err().includes(`agentrun pi: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun pi --run run-7 --base-url ${base}\n`), run.err());
+  assert.ok(run.err().includes(`To continue it later: agentrun runs message run-7 --content TEXT --base-url ${base}, or the console\n`), run.err());
+});
+
+test("agentrun pi's own agent for a GitHub checkout runs on a sandbox, on the server's own model; an agent with no sandbox is refused before any run", { timeout: 60_000 }, async (t) => {
+  const { dir } = scratch("pi-repo");
+  const { seen, base } = await standIn(t);
+  const run = pi(t, ["--base-url", base], { gitDir: checkout(dir, "git@github.com:acme/widget.git") });
+  await drawn(run);
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  assert.deepEqual(seen.made.map(({ id, harness, computer, model, repo }) => ({ id, harness, computer, model, repo })), [{ id: "widget", harness: "pi", computer: { kind: "sandbox", provider: "e2b" }, model: undefined, repo: "acme/widget" }]);
+  assert.deepEqual(seen.creates.map((create) => create.agent), ["widget"]);
+
+  const plain = await standIn(t, { agents: { plain: { harness: "pi", computer: { kind: "none" } }, unplaced: {} } });
+  for (const agent of ["plain", "unplaced"]) {
+    const refused = pi(t, ["--agent", agent, "--base-url", plain.base]);
+    assert.equal(await within(refused.code), 2, refused.err());
+    assert.match(refused.err(), new RegExp(`agent ${agent} has no sandbox \\(.*\\), and the server attaches pi's TUI only to a pi run on a sandbox, so no run was started`));
+  }
+  assert.deepEqual(plain.seen.creates, [], "no run started");
+});
+
+test("agentrun pi --run attaches to the run with no start, and its leave cancels nothing", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t);
+  const run = pi(t, ["--run", "run-7", "--base-url", base]);
+  await drawn(run);
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  assert.deepEqual(seen.requests.filter((request) => request.startsWith("POST")), [], "nothing started or cancelled");
+  for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/pi", authorization: `Bearer ${TOKEN}` });
+});
+
+test("a server gone for longer than a first attach is tried is dialed until it is back: the TUI stays, its typed text kept", { timeout: 60_000 }, async (t) => {
+  // The wait's probe and the TUI's first socket taken, that one closed as a restart does, then five dials refused in passing.
+  const { seen, base } = await standIn(t, { answers: [undefined, undefined, 503, 503, 503, 503, 503], closeWith: { code: 1012, reason: "restarting" } });
+  const run = pi(t, ["--run", "run-7", "--base-url", base]);
+  await drawn(run);
+  run.term.type("half a thought");
+  await until(() => run.over() || seen.upgrades.length >= 8, "a dial taken again", 45_000);
+  assert.equal(run.over(), false, run.err());
+  assert.ok((await run.term.screen()).includes("half a thought"), "the editor's text");
+  run.term.type("\x03");
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+});
+
+test("a refused attach ends agentrun pi in the server's words made inert, never dialed again; the command's own run is cancelled, a --run one never", { timeout: 90_000 }, async (t) => {
+  // The words with an escape, a bell and a right-to-left mark: none reaches the person's terminal.
+  const body = JSON.stringify({ error: { code: "forbidden", message: "no\u001b]0;pwned\u0007 way\u200f" } });
+  const agents = { box: SANDBOX };
+  // Refused at the TUI's dial, past the wait's probe.
+  for (const argv of [["--agent", "box"], ["--run", "run-7"]]) {
+    const { seen, base } = await standIn(t, { agents: { ...agents }, answers: [101, { status: 403, body }] });
+    const run = pi(t, [...argv, "--base-url", base]);
+    assert.equal(await within(run.code), 1, run.err());
+    assert.equal(seen.upgrades.length, 2, "the wait's probe and the TUI's one dial: never dialed again");
+    assert.match(run.err(), /^agentrun pi: no \]0;pwned way$/m);
+    assert.doesNotMatch(run.err(), /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f]/);
+    assert.equal(seen.cancels, argv[0] === "--agent" ? 1 : 0, argv.join(" "));
+    if (argv[0] === "--run") assert.match(run.err(), /To attach again: agentrun pi --run run-7/);
+  }
+  // Refused at the wait for the session, before any TUI.
+  for (const argv of [["--agent", "box"], ["--run", "run-7"]]) {
+    const { seen, base } = await standIn(t, { agents: { ...agents }, answers: [{ status: 403, body }] });
+    const run = pi(t, [...argv, "--base-url", base]);
+    assert.equal(await within(run.code), 1, run.err());
+    assert.match(run.err(), /^no \]0;pwned way$/m);
+    assert.doesNotMatch(run.err(), /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f]/);
+    assert.equal(seen.cancels, argv[0] === "--agent" ? 1 : 0, argv.join(" "));
+  }
+});
+
+test("the server's close of the TUI's socket is said with its reason made inert, its run left going once the TUI was attached; the run's end is said as one", { timeout: 60_000 }, async (t) => {
+  const closed = await standIn(t, { agents: { box: SANDBOX }, closeWith: { code: 4403, reason: "nope\u001b[2J\u0007\u200b!" } });
+  const run = pi(t, ["--agent", "box", "--base-url", closed.base]);
+  assert.equal(await within(run.code), 1, run.err());
+  assert.ok(run.err().includes("agentrun pi: nope[2J!\n  To attach again: agentrun pi --run run-7"), JSON.stringify(run.err()));
+  assert.equal(closed.seen.cancels, 0, "the run had drawn its history: never cancelled");
+
+  const over = await standIn(t, { agents: { box: SANDBOX }, closeWith: { code: 1000, reason: "the run ended" }, status: "completed" });
+  const ended = pi(t, ["--agent", "box", "--base-url", over.base]);
+  assert.equal(await within(ended.code), 0, ended.err());
+  assert.match(ended.err(), /^agentrun pi: run run-7 ended \(completed\): its pi session with it$/m);
+  assert.match(ended.err(), /^  To continue it: agentrun runs message run-7 --content TEXT --base-url http:\S+, then attach again$/m);
+  assert.equal(over.seen.cancels, 0);
+});

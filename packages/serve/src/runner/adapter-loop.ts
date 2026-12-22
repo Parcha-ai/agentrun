@@ -1031,6 +1031,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get session() { return session; },
     get specNow() { return specNow; },
     get turnsOver() { return turnsOver; },
+    get stopped() { return loopStop.snapshot.reason !== undefined || deps.signal.aborted; },
     flush: () => deps.flush(),
   });
   /** Set once the claim's last turn has ended and nothing more is sent: a message after it waits for the run's end, as one
@@ -3820,7 +3821,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await harness.commit((tx) => tx.appendEntry(rootId, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "the turn gave no answer (failed)", now())] as never }), context);
             turn = sendAfterTurn(gate, afterTurn.shift()!);
             continue;
-          } else if (heldMarked && (stoppedSteer = steerAfterStop()) !== undefined) {
+          } else if (heldMarked && !loopStop.snapshot.reason && !deps.signal.aborted && (stoppedSteer = steerAfterStop()) !== undefined) {
             holding = false;
             turn = cliSteerAnswered(session!, stoppedSteer);
             continue;
@@ -3839,7 +3840,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
             // A client's stop (turn/interrupt) with clients still attached: the turn is over and the run holds for them; their
             // next message is its next turn. A steer whose placing outlasted the wait above and landed in the hold ended it
-            // too: given back, and the run holds again.
+            // too: placed again (steerAfterStop).
             const held = afterTurn.shift();
             turn = held ? sendAfterTurn(gate, held) : cliSteerAnswered(session!, stoppedSteer!);
             continue;

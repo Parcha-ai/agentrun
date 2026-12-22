@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const script = fileURLToPath(new URL('./ci-shard.mjs', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'ci-shard-'));
@@ -232,7 +232,7 @@ test("a selection that cannot be worked out fails the affected shard before anyt
   for (const command of ['npm run test -w w', 'release/ok.test.mjs']) assert.match(every.output, new RegExp(`^::group::.*${command.replaceAll('.', '\\.')}`, 'm'), every.output);
 });
 
-test("the matrix and workers agree on a narrow pull request and fall back together on a shared root", { timeout: 90_000 }, async (t) => {
+test("the matrix and workers agree on a pull request's near tests, whatever root it changes, and run everything in the queue", { timeout: 90_000 }, async (t) => {
   const root = join(scratch, 'affected');
   write(join(root, 'package.json'), { name: 'affected', private: true, workspaces: ['packages/*'], scripts: { 'test:release': "node --test 'release/*.test.mjs'" } });
   write(join(root, 'scripts/ci-shards.json'), { rootSuites: ['test:release'], pools: { any: { shards: 2, affected: true } } });
@@ -252,11 +252,11 @@ test("the matrix and workers agree on a narrow pull request and fall back togeth
     return Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=')));
   };
   const narrow = await matrix(env);
-  assert.deepEqual(JSON.parse(narrow.test_shards), ['checks', 'packages', 'source', 'any-1']);
+  assert.deepEqual(JSON.parse(narrow.test_shards), ['checks', 'any-1'], 'the package consumers are the merge queue\'s, unless a package manifest changes');
   const first = await shard(t, root, 'any-1', { ...env, CI_ANY_PLAN: narrow.any_plan });
   assert.equal(first.status, 0, first.output);
   assert.match(first.output, /^ {2}packages\/p\/src\/one\.mjs: 1 by import$/m, first.output);
-  assert.match(first.output, /^ci-shard: the any pool runs the 1 test file or suite these changes reach, not every one; the merge queue runs every test$/m, first.output);
+  assert.match(first.output, /^ci-shard: the any pool runs the 1 test file or suite nearest these changes, not every one; the merge queue runs every test$/m, first.output);
   assert.match(first.output, /^::group::npm exec -w p -c "node --test --test-timeout=\d+ test\/one\.test\.mjs"$/m, first.output);
   assert.equal([...first.output.matchAll(/^::group::npm /gm)].length, 1, first.output);
   const drift = await shard(t, root, 'any-1', { CI_AFFECTED_BASE: 'missing', CI_ANY_PLAN: narrow.any_plan });
@@ -266,14 +266,48 @@ test("the matrix and workers agree on a narrow pull request and fall back togeth
   const queue = await matrix({});
   assert.deepEqual(JSON.parse(queue.test_shards), ['checks', 'packages', 'source', 'any-1', 'any-2']);
   assert.deepEqual(await matrix({ CI_AFFECTED_BASE: 'missing' }), queue);
-  // A shared root: every test, shared between the two shards as on main.
+  // A workflow or script picks what names it, like any path: the merge queue runs the rest.
   merge('.github/workflows/ci.yml', 'on: push\n');
-  assert.deepEqual(await matrix(env), queue);
-  const full = [await shard(t, root, 'any-1', env), await shard(t, root, 'any-2', env)];
-  for (const run of full) {
-    assert.equal(run.status, 0, run.output);
-    assert.match(run.output, /^ci-shard: every test runs: \.github\/workflows\/ci\.yml is a shared root, which any suite may read$/m, run.output);
-  }
+  const shared = await matrix(env);
+  assert.deepEqual(JSON.parse(shared.test_shards), ['checks', 'any-1']);
+  const none = await shard(t, root, 'any-1', env);
+  assert.equal(none.status, 0, none.output);
+  assert.doesNotMatch(none.output, /::group::npm /);
+  // The merge queue: every test, shared between the two shards.
+  const full = [await shard(t, root, 'any-1', {}), await shard(t, root, 'any-2', {})];
+  for (const run of full) assert.equal(run.status, 0, run.output);
   const ran = full.flatMap((run) => [...run.output.matchAll(/^::group::(.*)$/gm)].flatMap((m) => m[1].match(/[\w/]+\.test\.mjs/g)));
   assert.deepEqual(ran.sort(), ['release/ok.test.mjs', 'test/one.test.mjs', 'test/two.test.mjs']);
+});
+
+test("a pull request's shard gets the PDF and video tools when a test its change picks, or a helper of one, names them; in the queue every shard does", { timeout: 60_000 }, async (t) => {
+  const root = join(scratch, 'tools');
+  write(join(root, 'package.json'), { name: 'tools', private: true, workspaces: ['packages/*'], scripts: { 'test:release': "node --test 'release/*.test.mjs'" } });
+  write(join(root, 'scripts/ci-shards.json'), { rootSuites: ['test:release'], pools: { any: { shards: 2, affected: true } } });
+  write(join(root, 'release/ok.test.mjs'), "import test from 'node:test'; test('release', () => {});");
+  write(join(root, 'packages/p/package.json'), { name: 'p', scripts: { test: "node --test 'test/*.test.mjs'" } });
+  // Each source file has one test beside it: one that draws a page itself, one through two helpers, one that needs none.
+  for (const [name, line] of [['draws', "const page = 'pdf_pages';"], ['helped', "import './helper.mjs';"], ['plain', '']]) {
+    write(join(root, `packages/p/src/${name}.mjs`), 'export const one = 1;\n');
+    write(join(root, `packages/p/test/${name}.test.mjs`), `import test from 'node:test'; import { one } from '../src/${name}.mjs'; ${line} test('${name}', () => {});`);
+  }
+  write(join(root, 'packages/p/test/helper.mjs'), "import './deeper.mjs';\n");
+  write(join(root, 'packages/p/test/deeper.mjs'), "import './helper.mjs';\nexport const probe = ['ffprobe', '-version'];\n");
+  // A test every change runs, for it lists src/, only mentions a tool: it is no reason to install them.
+  write(join(root, 'packages/p/test/scan.test.mjs'), "import test from 'node:test'; import { readdirSync } from 'node:fs'; test('scan: no ffmpeg', () => { readdirSync('src'); });");
+  const merge = pullRequests(root);
+  const toolShards = async (env) => {
+    const run = await shard(t, root, '--matrix', env);
+    assert.equal(run.status, 0, run.output);
+    return JSON.parse(run.output.match(/^tool_shards=(.*)$/m)[1]);
+  };
+  for (const [name, wanted] of [['draws', ['any-1']], ['helped', ['any-1']], ['plain', []]]) {
+    merge(`packages/p/src/${name}.mjs`, 'export const one = 2;\n');
+    assert.deepEqual(await toolShards({ CI_AFFECTED_BASE: 'HEAD^1' }), wanted, name);
+  }
+  // The queue's plan job installs nothing (ci.yml): its plan reads no package, TypeScript among them.
+  const bare = join(root, 'bare.mjs');
+  write(bare, "import { registerHooks } from 'node:module'; registerHooks({ resolve(name, context, next) { if (!/^(node:|file:|[./])/.test(name)) throw new Error(`${name} is not installed`); return next(name, context); } });");
+  assert.deepEqual(await toolShards({ NODE_OPTIONS: `--import=${pathToFileURL(bare).href}` }), ['any-1', 'any-2'], 'the queue');
+  assert.deepEqual(await toolShards({ CI_AFFECTED_BASE: 'missing' }), ['any-1', 'any-2'], 'a change that cannot be read');
 });

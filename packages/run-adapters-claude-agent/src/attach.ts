@@ -44,8 +44,8 @@ export interface Attached {
 /** What the harness tells the hub while it drives (ClaudeCodeHarnessOptions.attach). */
 export interface AttachTap {
   /** A message of the drive's CLI, or a user message the drive sent it (`submission`: the id of the first submission it
-   *  carries). */
-  message(message: Frame, submission?: string): void;
+   *  carries; `carried`: the ids of all of them). */
+  message(message: Frame, submission?: string, carried?: readonly string[]): void;
   /** A turn was stopped or ended with no result from the CLI: clients get one (ClaudeAttachHub.turnEnded). */
   turnEnded(): void;
 }
@@ -191,8 +191,9 @@ export class ClaudeAttachHub implements AttachTap {
   private readonly joining = new Map<AttachClient, Frame[]>();
   /** The ids of the latest messages sent live and of the turns clients sent, oldest first. */
   private readonly wire = new Set<unknown>();
-  /** The latest user and assistant messages sent live (RECENT_MAX bytes), oldest first, with their sizes. */
-  private readonly recent: { message: Frame; bytes: number }[] = [];
+  /** The latest user and assistant messages sent live (RECENT_MAX bytes), oldest first, with their sizes and the
+   *  submissions they carry. */
+  private recent: { message: Frame; bytes: number; carried: readonly string[] }[] = [];
   private recentBytes = 0;
   /** Where the drive's turn stands for clients: none yet, one running whose result they have not been sent, or its result
    *  sent (after which, for its clients, no turn runs, though the drive may still be winding one down). */
@@ -209,18 +210,27 @@ export class ClaudeAttachHub implements AttachTap {
     return this.live.size + this.joining.size;
   }
 
-  message(message: Frame, submission?: string): void {
+  message(message: Frame, submission?: string, carried: readonly string[] = []): void {
     const shown = liveMessage(message, submission);
     if (!shown) return;
     this.take(shown.uuid);
     this.last = shown.type === 'result' ? 'result' : 'turn';
     this.sessionId = shown.session_id;
+    // Prompts a stop left unread are sent again, in one message: it takes their place for a client that joins later, as in
+    // the history. The clients here drew them the first time.
+    const before = this.recent.filter((one) => one.carried.some((id) => carried.includes(id)));
+    const drawn = carried.length > 0 && carried.every((id) => before.some((one) => one.carried.includes(id)));
+    if (before.length > 0) {
+      this.recent = this.recent.filter((one) => !before.includes(one));
+      for (const one of before) this.recentBytes -= one.bytes;
+    }
     if (shown.type !== 'result') {
       const bytes = Buffer.byteLength(JSON.stringify(shown));
-      this.recent.push({ message: shown, bytes });
+      this.recent.push({ message: shown, bytes, carried });
       this.recentBytes += bytes;
       while (this.recent.length > 1 && this.recentBytes > RECENT_MAX) this.recentBytes -= this.recent.shift()!.bytes;
     }
+    if (drawn) return;
     for (const kept of this.joining.values()) kept.push({ message: shown });
     for (const client of this.live) this.deliver(client, { message: shown });
   }

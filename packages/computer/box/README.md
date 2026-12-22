@@ -81,8 +81,8 @@ read-only, a good signature still runs the binary, and the stamp stays `sha256`.
 checked again. Each entry is put by renaming a checked copy over its path, so calls racing through a first use each
 run a whole binary, and each call sweeps the staging entries and download folders, named by pid, that killed calls
 left an hour or more ago, never a running or paused call's. A failed check removes the download, and nothing runs. The
-first call needs egress to `cache.agilebits.com`, which the server's default box allow-list doesn't include: add it to
-`AGENTRUN_BOX_ALLOW` where boxes' hosts are limited. Without egress, `op` exits 1 and says so; it doesn't retry.
+first call needs egress to `cache.agilebits.com`, which is on the server's default box allow-list, as are 1Password's
+account hosts. A server that sets its own `AGENTRUN_BOX_ALLOW` adds them to it. Without egress, `op` exits 1 and says so; it doesn't retry.
 
 The image's tag is the dev recipe's hash (`recipe.mjs` `devRecipeHash`). That hash covers the box recipe's hash and the
 files in `dev/`, so a box change also makes a new dev image. Each release's `box` job publishes it as

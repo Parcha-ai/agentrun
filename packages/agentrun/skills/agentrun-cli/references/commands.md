@@ -1218,6 +1218,19 @@ Route: `DELETE /agents/{agent_id}/panes/{name}`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose panes these are (default: the agent bound to this checkout's GitHub repo)
 
+## pi
+
+### `agentrun pi`
+
+pi's TUI as a client of a new run on the pi harness, on a sandbox (its loop and tools run in AgentRun).
+
+Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/pi`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the pi harness with a sandbox computer (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi; on AgentRun cloud, AGENTRUN_PI_AGENT, else the pi agent made for you in the workspace, made when there is none. One made runs on a sandbox; on AgentRun cloud, on particle-1)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on the pi harness, on a sandbox, that is still going, at its conversation
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap
+
 ## race
 
 ### `agentrun race show LABEL`
