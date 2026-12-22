@@ -250,6 +250,14 @@ test("runs message --wait on a run a terminal keeps open waits for its own messa
   assert.match(waited.err, /stays open for its attached terminal/);
 });
 
+test("runs wait --message after that message's turn ended on a run a terminal keeps open returns its answer at once, though no row names the message", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, attached("0:e9"), { stale: -5 });
+  assert.equal((await run(server.base, "runs", "message", "r1", "--content", "And again?")).code, 0);
+  const waited = await run(server.base, "runs", "wait", "r1", "--message", MESSAGE_ID, "--timeout", "5");
+  assert.equal(waited.code, 0, waited.err);
+  assert.equal(printed(waited).result.final_answer, "New answer.");
+});
+
 test("a run that reads working and idle with a null result goes on waiting to the timeout, as it did", { timeout: 60_000 }, async (t) => {
   const server = await hosted(t, attached("0:e9", { quiet: true }));
   const waited = await run(server.base, "runs", "wait", "r1", "--timeout", "2");

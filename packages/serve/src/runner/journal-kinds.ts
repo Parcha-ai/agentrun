@@ -18,7 +18,7 @@ export const PANE_TURN = "agentrun.pane.turn";
 
 /** A CLI run's turn is over and the run holds for a client attached to its session (adapter-loop.ts holdForClients): written
  *  once as the hold starts, on the root, never for a run no client holds, and never before a client's first message. The run's
- *  view serves the turn's answer as its result while this is newer than the newest turn start (store-view.ts). Data only
+ *  view serves the turn's answer as its result while no turn started and no end came since (store-view.ts). Data only
  *  (`{at}`): neither a call nor a message, so readers pass over it. */
 export const HOLD_TURN = "agentrun.turn.held";
 

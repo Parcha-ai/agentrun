@@ -351,7 +351,8 @@ async function waitFor(client, runId, timeoutMs, turn, failed, turnEnd = true) {
       } else if (ended(run.value.status)) return settle(client, run.value, runId);
     }
     // Between turns of a run held open for an attached terminal (working, idle): its turn's answer, when the server serves
-    // it, is what this wait is for.
+    // it, is what this wait is for. A message the server accepted keeps the run's state working until its row and its turn's
+    // start are in, so an idle page never lacks it.
     if (turnEnd && mine && !page.has_more && page.status === "working" && page.state === "idle") {
       const run = await getJson(client, `/runs/${id}`, reached, deadline, pace);
       if (run.late) return late();
