@@ -1,10 +1,9 @@
-/** At most `max` requests per key in each `windowMs`. Returns { status, retryAfter? } with retryAfter in seconds. */
+/** At most `max` requests from one client in each `windowMs`. */
 export function limiter({ max, windowMs, now = Date.now }) {
   const seen = new Map();
-  return (key) => {
-    const hits = seen.get(key) ?? [];
+  return (client) => {
+    const hits = seen.get(client) ?? [];
     if (hits.length >= max) throw new Error("too many requests");
-    seen.set(key, [...hits, now()]);
-    return { status: 200 };
+    seen.set(client, [...hits, now()]);
   };
 }

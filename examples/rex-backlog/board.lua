@@ -1,6 +1,7 @@
 -- The backlog as a board: a lane for each stage, and cards that glide from one to the next as their agents work.
 -- A lane with nothing in it folds to its name; the busy ones take the room, so running agents show side by side.
 local cards = require("cards")
+require("pull")
 local LANES = { "backlog", "working", "blocked", "review", "done", "cancelled" }
 local NAMES = { backlog = "BACKLOG", working = "IN PROGRESS", blocked = "NEEDS YOU", review = "IN REVIEW", done = "DONE", cancelled = "CANCELLED" }
 local FILTERS = { { "all", "All" }, { "working", "Running" }, { "blocked", "Needs you" }, { "review", "In review" } }
@@ -164,6 +165,7 @@ local function act(b, what, id)
     c.sel = card.id
     if what == "issue" then c.issue = c.issue ~= card.id and card.id or nil
     elseif what == "open" then c.issue = nil; c.note = cards.open(b.options.session, card, b.state.layers, c.plan.node)
+    elseif what == "pull" then c.issue = nil; c.note = cards.pull(b.options.session, card)
     elseif what == "message" and hears(card) then
       c.typing = { id = card.id, text = "" }
     end
@@ -200,7 +202,13 @@ local function header(c, f, hit)
   local running = {}
   for _, card in ipairs(c.board.cards) do if card.column == "working" then running[card.agent] = (running[card.agent] or 0) + 1; running.all = (running.all or 0) + 1 end end
   local usd, since = 0, c.board.since
-  for _, card in ipairs(c.board.cards) do usd = usd + (card.usd or 0) end
+  local unpriced, open, last = false, false, 0
+  for _, card in ipairs(c.board.cards) do
+    usd = usd + (card.usd or 0)
+    if card.run and not card.usd then unpriced = true end
+    if card.column ~= "done" and card.column ~= "cancelled" then open = true end
+    last = math.max(last, card.moved_at or 0)
+  end
   -- How many agents are at work, and which.
   local line = { ink(running.all and INK or DIM, nil, true)(tostring(running.all or 0)), ink(running.all and INK or DIM, nil, true)(running.all == 1 and " agent running" or " agents running") }
   for _, id in ipairs({ "claude", "codex", "pi" }) do
@@ -219,8 +227,8 @@ local function header(c, f, hit)
       if v > 8 then f:print(x + i - 1, 2, ink(tint)(BARS[v - 8])) end
       f:print(x + i - 1, 3, v > 0 and ink(tint)(BARS[math.min(8, v)]) or ink("#1b222c")("▁"))
     end
-    local seconds = since and rex.time.now() - since / 1000
-    local side = (seconds and cards.clock(seconds) or "0:00") .. "   " .. (usd > 0 and cards.money(usd) or "$0.00")
+    local seconds = since and (open and rex.time.now() or last / 1000) - since / 1000 -- it stops when all is done
+    local side = (seconds and cards.clock(seconds) or "0:00") .. "   " .. (usd > 0 and cards.money(usd) or "$0.00") .. (unpriced and usd > 0 and "+" or "")
     f:print(x - 4 - #side, 3, ink(DIM)(side))
   end
   -- The filters.
@@ -267,6 +275,7 @@ local function issue(c, f, hit)
   add({})
   text(card.about, INK)
   if card.question then add({}); text(card.question, C.blocked, true) end
+  for i, option in ipairs(card.options or {}) do text(("%d. %s"):format(i, option), INK) end
   if card.diff then
     add({}); add({ { "   The fix  ", DIM }, { (card.says or ""), FAINT } })
     local room = f.height - #body - 12
@@ -290,6 +299,7 @@ local function issue(c, f, hit)
   local bx, buttons = x + 3, {}
   if card.run then buttons[1] = { " Open its terminal ⏎ ", "open", agent.color } end
   if hears(card) then buttons[2] = { card.question and " Answer a " or " Message a ", "message", card.question and C.blocked or "#3a4452" } end
+  if card.change then buttons[#buttons + 1] = { " View changes p ", "pull", C.review } end
   row(f, x, y, w, bg, {})
   row(f, x, y + 1, w, bg, {})
   if #buttons == 0 then f:print(bx, y, ink(DIM, bg)("Nobody has it yet. Ask the main agent to start it.")) end
@@ -307,7 +317,7 @@ local function foot(c, f, hit)
   local says = c.offline and "The board is not answering. Trying again." or c.note or lead and lead.says or "Tell me what you want done."
   row(f, 3, H - 2, W - 4, PANEL, { { " " .. (lead and lead.busy and cards.spin() or "✻") .. " ", color, true }, { "Main agent  ", color, true }, { says, INK } }, { { "  alt+m ", INK, true }, { "talk ", DIM } })
   hit(3, H - 2, W - 4, 1, "lead")
-  f:print(3, H, ink(FAINT)(cards.fit("click a card for its terminal, its title for the issue     ←↑↓→ move   ⏎ terminal   i issue   a message   n needs you   alt+b board", W - 4)))
+  f:print(3, H, ink(FAINT)(cards.fit("click a card for its terminal, its title for the issue     ←↑↓→ move   ⏎ terminal   p pull request   i issue   a message   n needs you   alt+b board", W - 4)))
 end
 
 local function prompt(c, f)
@@ -320,7 +330,7 @@ local function prompt(c, f)
   row(f, 3, f.height - 2, w, bg, { { head, agent.color, true }, { text, "#ffffff", true }, { "█", agent.color } }, { { tail, DIM } })
 end
 
-local KEYS = { enter = "open", i = "issue", a = "message", esc = "close", escape = "close", m = "lead" }
+local KEYS = { enter = "open", p = "pull", i = "issue", a = "message", esc = "close", escape = "close", m = "lead" }
 
 rex.block_type{
   name = "dev.agentrun.backlog",

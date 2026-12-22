@@ -1,12 +1,12 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { check, merge, openShop, prompt, propose } from "./rex-backlog/backlog.mjs";
+import { check, conflicts, git, merge, moved, openShop, pack, prompt, propose } from "./rex-backlog/backlog.mjs";
 import { Board, keep, mcp, plainPath, spoken, steps, tools } from "./rex-backlog/board.mjs";
 import { openGitHub } from "./rex-backlog/github.mjs";
 import { MOST, persona, social, Timeline } from "./rex-backlog/timeline.mjs";
@@ -20,60 +20,83 @@ const shopCopy = (t) => {
   return join(dir, "shop");
 };
 
-test("every ticket is a real bug: its check fails, for the reason it states", (t) => {
-  const shop = shopCopy(t);
+test("the shop's own tests pass before anybody touches it, and every ticket says who takes it", async (t) => {
+  assert.equal((await check(shopCopy(t))).ok, true);
   assert.equal(tickets.length, 9);
-  for (const { file } of tickets) {
-    const { ok, line } = check(shop, file);
-    assert.equal(ok, false, file);
-    assert.doesNotMatch(line, /did not finish|ERR_|SyntaxError/, `${file}: ${line}`);
-  }
+  for (const { title, about, agent } of tickets) assert.ok(title && about && ["claude", "codex", "pi"].includes(agent), title);
 });
 
-const slug = { id: "8", title: "Broken product links", agent: "codex", file: "slug" };
-const right = 'export const slug = (name) => name.normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");\n';
-const source = (shop, file = "slug") => readFileSync(join(shop, `src/${file}.mjs`), "utf8");
+const slug = { id: "8", title: "Broken product links", about: "Links break.", agent: "codex", branch: "slug/issue-8", who: { name: "Slug", handle: "slug" } };
+const money = { ...slug, id: "9", title: "Prices show as $18.5", branch: "nickel/issue-9", who: { name: "Nickel", handle: "nickel" } };
+const RIGHT = { "src/slugs.mjs": "export const dash = (name) => name.toLowerCase();\n", "test/slugs.test.mjs": 'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { dash } from "../src/slugs.mjs";\ntest("one dash", () => assert.equal(dash("A"), "a"));\n' };
+const WRONG = { "test/wrong.test.mjs": 'import { test } from "node:test";\ntest("one dash between words", () => { throw new Error("no"); });\n' };
+/** What an agent hands in: a clone of the shop with these files committed, as a bundle. */
+const hand = (shop, files) => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-backlog-agent-")), room = join(dir, "shop");
+  try {
+    writeFileSync(join(dir, "shop.bundle"), pack(shop));
+    git(dir, "clone", "-q", join(dir, "shop.bundle"), room);
+    for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(room, path)), { recursive: true }); writeFileSync(join(room, path), text); }
+    git(room, "add", "-A");
+    git(room, "commit", "-q", "--allow-empty", "-m", "Fix it");
+    git(room, "bundle", "create", "-q", join(dir, "fix.bundle"), "HEAD");
+    return readFileSync(join(dir, "fix.bundle"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+};
+const has = (shop, path) => existsSync(join(shop, path));
 
-test("a right fix waits on its own branch, and the shop has it once it is merged", (t) => {
-  const shop = shopCopy(t), before = source(shop);
-  const { ok, line, diff } = propose(shop, slug, right);
-  assert.equal(ok, true);
-  assert.match(line, /check passes/);
-  assert.match(diff, /normalize/);
-  assert.equal(source(shop), before);
-  merge(shop, slug);
-  assert.equal(source(shop), right);
-});
-
-test("a wrong fix is not proposed, and the shop keeps what it had", (t) => {
-  const shop = shopCopy(t), before = source(shop);
-  const result = propose(shop, slug, 'export const slug = () => "x";\n');
-  assert.equal(result.ok, false);
-  assert.match(result.line, /one dash between words/);
-  assert.equal(source(shop), before);
-});
-
-test("a fix cannot write files or start programs while it is checked", (t) => {
+test("a right fix waits on its own branch, and the shop has it once it is merged", async (t) => {
   const shop = shopCopy(t);
-  assert.equal(propose(shop, slug, 'import { writeFileSync } from "node:fs"; writeFileSync(new URL("../owned", import.meta.url), "x"); export const slug = () => "x";').ok, false);
-  assert.throws(() => readFileSync(join(shop, "owned")));
-  assert.equal(propose(shop, slug, 'import { execSync } from "node:child_process"; execSync("true"); export const slug = () => "x";').ok, false);
+  const { ok, line, files, commits } = await propose(shop, slug, hand(shop, RIGHT));
+  assert.equal(ok, true, line);
+  assert.match(line, /tests pass/);
+  assert.deepEqual([files.map((f) => f.path), commits.map((c) => c.title)], [Object.keys(RIGHT), ["Fix it"]]);
+  assert.match(files[0].patch, /^@@[^]*\+export const dash/);
+  assert.equal(has(shop, "src/slugs.mjs"), false);
+  merge(shop, slug);
+  assert.equal(has(shop, "src/slugs.mjs"), true);
 });
 
-test("a ticket's prompt names its file, its check and its question", () => {
-  const ask = tickets.find((t) => t.ask);
-  assert.match(prompt(ask), /inputs\/shop\/src\/plans\.mjs/);
-  assert.match(prompt(ask), /ask_person/);
+test("a fix that is wrong, empty, no bundle or edits the project's checks is not proposed", async (t) => {
+  const shop = shopCopy(t), line = async (bundle) => { const said = await propose(shop, slug, bundle); assert.equal(said.ok, false); return said.line; };
+  assert.match(await line(hand(shop, WRONG)), /1 failing: one dash between words/);
+  assert.match(await line(hand(shop, {})), /nothing is committed/);
+  assert.match(await line(Buffer.from("hello")), /no commits git can read/);
+  assert.match(await line(hand(shop, { ...RIGHT, ".github/workflows/test.yml": "on: push\n" })), /\.github.* is not part of a ticket/);
+  assert.equal(has(shop, "src/slugs.mjs"), false);
+});
+
+test("a fix cannot write files or start programs while it is tested", async (t) => {
+  const shop = shopCopy(t), owned = join(shop, "..", "owned");
+  const tries = (body) => ({ "test/x.test.mjs": `import { test } from "node:test";\nimport { writeFileSync } from "node:fs";\nimport { execSync } from "node:child_process";\ntest("x", () => { ${body} });\n` });
+  assert.equal((await propose(shop, slug, hand(shop, tries(`writeFileSync(${JSON.stringify(owned)}, "x")`)))).ok, false);
+  assert.equal((await propose(shop, slug, hand(shop, tries(`execSync(${JSON.stringify(`touch '${owned}'`)})`)))).ok, false);
+  assert.equal(existsSync(owned), false);
+});
+
+test("a fix that main has moved under is told which files, and what changed in them", async (t) => {
+  const shop = shopCopy(t), mine = hand(shop, { "README.md": "mine\n" }), theirs = hand(shop, { "README.md": "theirs\n" });
+  assert.equal((await propose(shop, slug, theirs)).ok, true);
+  merge(shop, slug);
+  const { ok, conflict } = await propose(shop, money, mine);
+  assert.deepEqual([ok, conflict, conflicts(shop, money)], [false, ["README.md"], ["README.md"]]);
+  assert.match(moved(shop, money, conflict), /README\.md[^]*\+theirs/);
+  assert.match(moved(shop, money, conflict, "you/shop"), /git pull -q --no-rebase origin main/);
+});
+
+test("a ticket's prompt says where the code is, whose commits they are, and how to hand them in", () => {
+  assert.match(prompt(slug), /git clone -q inputs\/shop\.bundle[^]*-b slug\/issue-8[^]*user\.name "Slug"[^]*ask_person/);
+  assert.match(prompt(slug, "you/shop"), /git clone -q https:\/\/github\.com\/you\/shop\.git[^]*git bundle create -q \/workspace\/fix\.bundle HEAD/);
 });
 
 /** A board over an AgentRun that is only its runs: the test sets each run's state, and the calls move it as the server would. */
-function world(t, fix = right, github) {
+function world(t, { files = RIGHT, github, body = "Links work.", step = 10_000, ...more } = {}) {
   const shop = shopCopy(t), runs = new Map(), calls = [], told = [];
   let clock = 0;
   const api = async (method, path, body) => {
     if (path.startsWith("/runs?")) return { runs: [...runs.values()].map((run) => ({ ...run })) };
     if (path.endsWith("/timeline")) return { rows: [{ kind: "text_block", text: "Reading the file" }] };
-    if (path.endsWith("/usage")) return { lines: [{ meter: "tokens", model: "gpt-6.2-astra" }] };
+    if (path.endsWith("/usage")) return { lines: [{ meter: "tokens", model: "gpt-6.3-astra" }] };
     const [, , id, action] = path.split("/");
     calls.push([method, path, body?.content]);
     if (action === "runs") {
@@ -84,9 +107,9 @@ function world(t, fix = right, github) {
     Object.assign(runs.get(id), { stop: { status: "input_required", state: "idle", pending: { kind: "stopped" } }, cancel: { status: "cancelled" }, messages: { status: "working", state: "running", pending: undefined } }[action]);
     return {};
   };
-  const two = [slug, { ...slug, id: "9" }].map((c) => ({ ...c, body: {} }));
-  const board = new Board({ tickets: two, shop, batch: "b", api, github, fix: async () => fix, tell: async (text) => told.push(text), now: () => (clock += 10_000) });
-  return { board, runs, calls, told, shop, columns: () => board.view().cards.map((c) => c.column) };
+  const two = [slug, money].map((c) => ({ ...c, body: () => ({}) }));
+  const board = new Board({ tickets: two, shop, batch: "b", api, github: github?.(shop), fix: async () => ({ bundle: hand(shop, files), body }), tell: async (text) => told.push(text), now: () => (clock += step), ...more });
+  return { board, runs, calls, told, shop, github: board.github, columns: () => board.view().cards.map((c) => c.column) };
 }
 
 test("start gives each ticket one run; pause stops them, and a start after it carries the same runs on", async (t) => {
@@ -113,9 +136,9 @@ test("a finished run is reviewed, then merged; cancel ends the rest and leaves w
   await w.board.tick(); await w.board.tick();
   assert.deepEqual(w.columns(), ["review", "working"]);
   assert.match(w.told.join(), /#8 .* is ready for review/);
-  assert.match(w.board.review("8"), /What the ticket asks for[\s\S]*The fix:[\s\S]*normalize/);
+  assert.match(w.board.review("8"), /Links break\.[^]*Links work\.[^]*The change:[^]*export const dash/);
   await w.board.approve("8");
-  assert.equal(source(w.shop), right);
+  assert.equal(has(w.shop, "src/slugs.mjs"), true);
   w.board.cancel();
   await w.board.tick();
   assert.deepEqual(w.columns(), ["done", "cancelled"]);
@@ -145,7 +168,7 @@ test("a card shows its issue, its agent's last steps, and the model that answere
   board.start(["8"]);
   await board.tick(); await board.tick();
   const [card, idle] = board.view().cards;
-  assert.equal(card.model, "gpt-6.2-astra");
+  assert.equal(card.model, "gpt-6.3-astra");
   assert.deepEqual(card.feed, [{ kind: "say", text: "Reading the file" }]);
   assert.equal(card.column, "working");
   assert.equal(idle.run, undefined);
@@ -155,7 +178,7 @@ test("an agent's steps are what it said and ran, and one-line answers", () => {
   assert.deepEqual(steps([
     { kind: "user_message", text: "the ticket" },
     { kind: "text_block", text: "Reading\nmore" },
-    { kind: "tool_use", tool_name: "bash", tool_input_preview: "cat inputs/shop/src/slug.mjs" },
+    { kind: "tool_use", tool_name: "bash", tool_input_preview: "cd /workspace/shop && cat src/slug.mjs" },
     { kind: "tool_result", tool_name: "bash", tool_result_preview: "line one\nline two" },
     { kind: "tool_result", tool_name: "bash", tool_result_preview: "PASS\n" },
     { kind: "tool_use", tool_name: "ask_person", summary: "asks" },
@@ -188,13 +211,13 @@ test("a card whose fix is slow to arrive does not hold the others up", async (t)
   await w.board.tick();
   assert.deepEqual(w.columns(), ["working", "blocked"]);
   assert.match(w.told.join(), /Which one\?/);
-  arrive(right);
+  arrive({ bundle: hand(w.shop, RIGHT), body: "" });
   await slow;
   assert.deepEqual(w.columns(), ["review", "blocked"]);
 });
 
 test("a fix that keeps failing its check goes back twice, then the ticket is blocked", async (t) => {
-  const w = world(t, 'export const slug = () => "x";\n');
+  const w = world(t, { files: WRONG });
   w.board.start(["8"]);
   await w.board.tick();
   for (let i = 0; i < 3; i++) { w.runs.get("run-8").status = "completed"; await w.board.tick(); }
@@ -227,65 +250,166 @@ test("a view gets what an agent last said whole, and when", async (t) => {
   assert.equal(w.board.view().cards[0].said_at, at, "the same words again are not news");
 });
 
-/** A GitHub that is only its pull requests. */
-const pulls = (over = {}) => { const opened = [], merged = []; return { opened, merged, repo: "you/shop", open: async (card) => { opened.push(card.id); return { number: 7, url: "u" }; }, merge: async (card) => { merged.push(card.pr.number); }, ...over }; };
-
-test("with a GitHub repository, a fix in review has a pull request, and merging it merges that first", async (t) => {
-  const github = pulls(), w = world(t, right, github);
-  w.board.start();
+/** A GitHub that is only its pull requests and issues. `at.checks` is what it lists for the last push it knows of. */
+const PASS = [{ name: "test", state: "pass" }], RUNNING = [{ name: "test", state: "running" }];
+const hub = (over = {}) => (shop) => {
+  const at = { opened: [], merged: [], said: [], bodies: [], checks: PASS, state: "open", filed: [] };
+  const pull = async () => ({ number: 7, url: "u", state: at.state, sha: at.sha ?? git(shop, "rev-parse", "ticket-8").trim(), checks: at.checks, commits: [] });
+  return { at, repo: "you/shop", pull, open: async (card) => { at.opened.push(card.id); at.bodies.push(card.body_pr); return pull(); }, comment: async (card, text) => { at.said.push(text); }, sync: async () => {}, issues: async () => at.filed,
+    merge: async (card) => { at.merged.push(card.pr.number); at.state = "merged"; merge(shop, card); }, ...over };
+};
+/** A board on GitHub whose ticket 8 was handed in. */
+async function handed(t, more) {
+  const w = world(t, { github: hub(), ...more });
+  w.board.start(["8"]);
   await w.board.tick();
   w.runs.get("run-8").status = "completed";
-  await w.board.tick(); await w.board.tick();
-  assert.deepEqual(w.board.view().cards[0].pr, { number: 7, url: "u" });
+  await w.board.tick();
+  return w;
+}
+
+test("with a GitHub repository, a fix in review has a pull request, and merging it merges that", async (t) => {
+  const w = await handed(t);
+  await w.board.tick();
+  assert.deepEqual(w.board.view().cards[0].pr, { number: 7, url: "u", state: "open", checks: "pass" });
+  assert.match(w.told.join(), /#8 .* is ready for review/);
   const both = await Promise.allSettled([w.board.approve("8", "You"), w.board.approve("8")]);
   assert.deepEqual(both.map((r) => r.status), ["fulfilled", "rejected"]);
-  assert.deepEqual([github.opened, github.merged], [["8"], [7]]);
-  assert.equal(source(w.shop), right);
+  const { opened, merged, said } = w.github.at;
+  assert.deepEqual([opened, merged, said], [["8"], [7], ["**You** approved this."]]);
+  assert.equal(has(w.shop, "src/slugs.mjs"), true);
   assert.equal(w.board.view().cards[0].by, "You");
   await w.board.tick();
   assert.match(w.told.join(), /The person merged #8/);
 });
 
-test("a merge GitHub refuses leaves the fix in review, and the shop as it was", async (t) => {
-  const w = world(t, right, pulls({ merge: async () => { throw new Error("not mergeable"); } })), before = source(w.shop);
-  w.board.start();
+test("a fix is not merged before the checks of its last push are through", async (t) => {
+  const w = await handed(t, { step: 1000 }), { at } = w.github, seen = async () => { w.board.cards[0].looked = 0; await w.board.tick(); return w.board.view().cards[0].pr.checks; };
+  // GitHub lists no check at all just after a push, then the last push's, then this one's.
+  at.checks = [];
+  assert.equal(await seen(), "running");
+  await assert.rejects(w.board.approve("8"), /still running/);
+  Object.assign(at, { checks: PASS, sha: "the push before" });
+  assert.equal(await seen(), "running");
+  await assert.rejects(w.board.approve("8"), /still running/);
+  assert.deepEqual(w.told, []);
+  at.sha = undefined;
+  assert.equal(await seen(), "pass");
+  assert.match(w.told.join(), /ready for review/);
+  await w.board.approve("8");
+  assert.deepEqual(at.merged, [7]);
+});
+
+test("whoever was refused a merge for its checks hears when they are through", async (t) => {
+  const w = await handed(t), { at } = w.github;
   await w.board.tick();
-  w.runs.get("run-8").status = "completed";
-  await w.board.tick(); await w.board.tick();
+  w.told.length = 0;
+  at.checks = RUNNING;
+  await w.board.tick();
+  await assert.rejects(w.board.approve("8"), /still running/);
+  at.checks = PASS;
+  await w.board.tick();
+  assert.match(w.told.join(), /#8 .* is ready for review/);
+});
+
+test("checks that fail on GitHub send a fix back to its agent", async (t) => {
+  const w = await handed(t, { step: 1000 });
+  w.github.at.checks = [{ name: "test", state: "fail" }];
+  w.board.cards[0].looked = 0;
+  await w.board.tick();
+  assert.match(w.calls.filter(([, p]) => p === "/runs/run-8/messages").join(), /on GitHub, test failed/);
+  assert.equal(w.columns()[0], "working");
+});
+
+test("a pull request says once which issue it fixes", async (t) => {
+  for (const [body, times] of [["Links work.", 1], ["Links work.\n\nFixes #8", 1], ["Like #8 and #80. Fixes #80", 2]]) {
+    const w = await handed(t, { body });
+    assert.equal(w.github.at.bodies[0].match(/Fixes #8/g).length, times, body);
+    assert.match(w.github.at.bodies[0], /Slug \(codex/);
+  }
+});
+
+test("a merge GitHub refuses leaves the fix in review, and the shop as it was", async (t) => {
+  const w = await handed(t, { github: hub({ merge: async () => { throw new Error("not mergeable"); } }) });
+  await w.board.tick();
   await assert.rejects(w.board.approve("8"), /not mergeable/);
-  assert.deepEqual([w.columns()[0], source(w.shop)], ["review", before]);
+  assert.deepEqual([w.columns()[0], has(w.shop, "src/slugs.mjs")], ["review", false]);
 });
 
 test("a pull request that does not open keeps its card out of review, and is tried again", async (t) => {
   let down = true;
-  const w = world(t, right, pulls({ open: async () => { if (down) throw new Error("GitHub is down"); return { number: 8, url: "u" }; } }));
-  w.board.start();
-  await w.board.tick();
-  w.runs.get("run-8").status = "completed";
-  await w.board.tick();
+  const w = await handed(t, { github: (shop) => { const g = hub()(shop), { open } = g; return { ...g, open: async (card) => { if (down) throw new Error("GitHub is down"); return open(card); } }; } });
   assert.equal(w.columns()[0], "working");
   down = false;
   for (let i = 0; i < 5; i++) await w.board.tick();
   assert.equal(w.columns()[0], "review");
 });
 
-test("pull requests go to branches of this start alone, and one ticket keeps one", { skip: process.platform === "win32" }, async (t) => {
-  const shop = shopCopy(t), bin = mkdtempSync(join(tmpdir(), "rex-backlog-bin-")), log = join(bin, "log"), path = process.env.PATH;
+test("an issue filed while the team works joins the backlog, once, and the main agent hears of it", async (t) => {
+  const w = world(t, { github: hub(), enlist: async (issues) => issues.map((i) => ({ ...money, ...i, agent: "pi", body: () => ({}) })) });
+  w.board.start(["8"]);
+  w.github.at.filed = [{ id: "8", title: "known" }, { id: "12", title: "The shop is blinding at night" }];
+  for (let i = 0; i < 4; i++) await w.board.tick();
+  assert.deepEqual(w.board.view().cards.map((c) => c.id), ["8", "9", "12"]);
+  assert.equal(w.told.join("\n").match(/#12 The shop is blinding at night was just filed/g).length, 1);
+});
+
+test("what a ticket cost never goes down when its run goes on", async (t) => {
+  const w = world(t), run = () => w.runs.get("run-8"), usd = () => w.board.view().cards[0].usd;
+  w.board.start(["8"]);
+  await w.board.tick();
+  assert.equal(usd(), undefined);
+  run().cost = { usd: 0.5 }; await w.board.tick();
+  assert.equal(usd(), 0.5);
+  run().cost = undefined; await w.board.tick();
+  assert.equal(usd(), 0.5);
+});
+
+/** Puts programs of these names first on the path; each is a shell script, and what they were called with is read back. */
+function fakes(t, programs) {
+  const bin = mkdtempSync(join(tmpdir(), "rex-backlog-bin-")), log = join(bin, "log"), path = process.env.PATH;
   t.after(() => { process.env.PATH = path; rmSync(bin, { recursive: true, force: true }); });
-  for (const [name, answer] of [["git", ""], ["gh", '{"number":12,"html_url":"https://github.com/you/shop/pull/12"}']]) {
-    writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s ' ${name} "$@" >> '${log}'\necho >> '${log}'\nprintf '%s' '${answer}'\n`);
-    chmodSync(join(bin, name), 0o755);
-  }
+  for (const [name, script] of Object.entries(programs)) writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s ' ${name} "$@" | tr '\\n' ' ' >> '${log}'\necho >> '${log}'\n${script}\n`, { mode: 0o755 });
   process.env.PATH = bin + delimiter + path;
-  await assert.rejects(openGitHub(shop, "you/shop/x", "b1"), /OWNER\/REPOSITORY/);
-  const github = await openGitHub(shop, "you/shop", "b1"), card = { ...slug, about: "Links break." };
+  return (name) => readFileSync(log, "utf8").trim().split("\n").filter((l) => l.startsWith(`${name} `)).map((l) => l.trim());
+}
+
+test("a fix goes to its agent's branch and one pull request, and what other apps add to it is left out", { skip: process.platform === "win32" }, async (t) => {
+  const shop = shopCopy(t);
+  assert.throws(() => openGitHub(shop, "you/shop/x"), /OWNER\/REPOSITORY/);
+  const pull = { number: 12, url: "https://github.com/you/shop/pull/12", title: "Links", body: "Links work.<!-- app -->\n<sup>An app</sup>", state: "OPEN", mergeable: "MERGEABLE", createdAt: "2027-01-04T10:00:00Z", baseRefName: "main", headRefName: "slug/issue-8", headRefOid: "abc", commits: { nodes: [] }, comments: { nodes: [] },
+    last: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2027-01-04T10:00:09Z", completedAt: "2027-01-04T10:00:08Z" }] } } } }] } };
+  const calls = fakes(t, { git: "", gh: `case "$*" in *graphql*) cat <<'E'\n${JSON.stringify({ data: { repository: { pullRequest: pull } } })}\nE\n;; *"-X POST"*) echo '{"number":12}';; *"-X PUT"*) echo '{}';; *) echo '[]';; esac` });
+  const github = openGitHub(shop, "you/shop"), card = { ...slug, body_pr: "Links work." };
   card.pr = await github.open(card);
-  assert.deepEqual(card.pr, { number: 12, url: "https://github.com/you/shop/pull/12" });
+  assert.deepEqual([card.pr.number, card.pr.sha, card.pr.body, card.pr.state], [12, "abc", "Links work.", "open"]);
+  assert.deepEqual(card.pr.checks.map(({ name, state, seconds }) => ({ name, state, seconds })), [{ name: "test", state: "pass", seconds: 0 }]);
   await github.open(card);
   await github.merge(card);
-  const lines = readFileSync(log, "utf8").trim().split("\n");
-  assert.deepEqual(lines.filter((l) => l.startsWith("git ")).map((l) => l.trim().split(" ").pop()), ["main:refs/heads/backlog/b1", "ticket-8:refs/heads/backlog/b1-ticket-8", "ticket-8:refs/heads/backlog/b1-ticket-8"]);
-  assert.deepEqual(lines.filter((l) => l.startsWith("gh ")).map((l) => /-X (\S+ \S+)/.exec(l)[1]), ["POST repos/you/shop/pulls", "PUT repos/you/shop/pulls/12/merge"]);
+  assert.deepEqual(calls("git").filter((l) => / push /.test(l)).map((l) => l.split(" ").pop()), ["ticket-8:refs/heads/slug/issue-8", "ticket-8:refs/heads/slug/issue-8"]);
+  assert.deepEqual(calls("gh").filter((l) => /-X P/.test(l)).map((l) => /-X (\S+ \S+)/.exec(l)[1]), ["POST repos/you/shop/pulls", "PUT repos/you/shop/pulls/12/merge"]);
+});
+
+test("seeding writes to an empty repository or to the shop, and to nothing else", { skip: process.platform === "win32" }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-backlog-seed-")), hubDir = join(dir, "you");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const listed = JSON.stringify(tickets.map((_, i) => ({ number: i + 1 })));
+  const calls = fakes(t, { gh: `case "$*" in *"-X GET"*issues*) echo '${listed}';; *"-X GET"*) echo '[]';; *) echo '{"html_url":"filed"}';; esac` });
+  mkdirSync(hubDir);
+  for (const name of ["shop.git", "other.git"]) execFileSync("git", ["init", "-q", "--bare", "-b", "main", join(hubDir, name)]);
+  const env = { ...process.env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.file://${dir}/.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/" };
+  const seed = (repo) => spawnSync(process.execPath, [fileURLToPath(new URL("seed.mjs", at)), repo], { encoding: "utf8", env }), log = (name) => execFileSync("git", ["-C", join(hubDir, name), "log", "--format=%s", "main"], { encoding: "utf8" }).trim().split("\n");
+  const first = seed("you/shop");
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.stdout.trim().split("\n").length, tickets.length);
+  assert.equal(seed("you/shop").status, 0);
+  assert.deepEqual(log("shop.git"), ["The shop"], "the shop as it was needs no new commit");
+  const room = join(dir, "room");
+  execFileSync("git", ["clone", "-q", join(hubDir, "other.git"), room], { stdio: "ignore" });
+  writeFileSync(join(room, "diary.txt"), "mine"); git(room, "add", "-A"); git(room, "commit", "-q", "-m", "Mine"); git(room, "push", "-q", "origin", "HEAD:main");
+  const before = calls("gh").length, refused = seed("you/other");
+  assert.deepEqual([refused.status, log("other.git"), calls("gh").length], [1, ["Mine"], before]);
+  assert.match(refused.stderr, /something else in it/);
 });
 
 // The timeline draws with packages of its own: `npm install` in examples/rex-backlog, then this runs too.
@@ -357,6 +481,35 @@ test("an agent posts and likes over MCP as itself", async () => {
   assert.deepEqual(t.posts[0].likes, ["9"]);
   assert.equal((await call("8", "like", { post: "p1" })).result.isError, true);
   assert.match(persona({ ...people[2], bio: "b", likes: "l" }, people), /You are Slug, @slug[\s\S]*@nickel/);
+});
+
+test("the team votes in a poll and changes its mind; only the person closes it", async () => {
+  const { t, told } = feed();
+  await assert.rejects(t.poll("8", { question: "Which?", options: ["one"] }), /two to four/);
+  const post = await t.poll("8", { question: "Which?", options: ["Keep it", "Move it"] });
+  assert.deepEqual(told.map(([id]) => id), ["lead", "you", "9"]);
+  t.vote("9", post.id, 1); t.vote("9", post.id, 2);
+  assert.deepEqual(post.poll.options.map((o) => o.votes), [[], ["9"]]);
+  assert.throws(() => t.vote("8", post.id, 1), /your own poll/);
+  assert.throws(() => t.vote("9", post.id, 3), /options 1 to 2/);
+  await assert.rejects(t.poll("8", { question: "And?", options: ["a", "b"] }), /still open/);
+  t.settle("8", "Keep it");
+  assert.deepEqual([post.poll.picked, post.poll.options[0].votes, t.asking("8")], [0, ["you"], undefined]);
+  assert.throws(() => t.vote("9", post.id, 1), /closed/);
+});
+
+test("the person's vote on the timeline is the answer their agent waits for", async (t) => {
+  const { t: timeline } = feed(), w = world(t, { timeline });
+  w.board.start(["8"]);
+  await w.board.tick();
+  const { id } = await timeline.poll("8", { question: "Which?", options: ["Keep it", "Move it"] });
+  Object.assign(w.runs.get("run-8"), { status: "input_required", pending: { kind: "question", question: "Which?", asked_at: "1" } });
+  await w.board.tick(); await w.board.tick();
+  assert.deepEqual(w.board.view().cards[0].options, ["Keep it", "Move it"]);
+  await w.board.vote(id, 2);
+  assert.deepEqual(w.calls.filter(([, p]) => p === "/runs/run-8/messages").map((c) => c[2]), ["Move it"]);
+  assert.equal(timeline.find(id).poll.picked, 1);
+  assert.throws(() => w.board.vote(id, 1), /no open choice/);
 });
 
 test("mail waits while an agent waits on the person, and reaches one whose ticket is done", async (t) => {

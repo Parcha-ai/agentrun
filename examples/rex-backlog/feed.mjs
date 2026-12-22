@@ -16,12 +16,13 @@ const BAR = 67.5, GLIDE = 420, HOLD = 6000;
 
 const model = (id) => {
   const name = id?.split("/").pop() ?? "", cap = (s) => s && s[0].toUpperCase() + s.slice(1);
-  const claude = /^claude-([a-z]+)-([\d-]+)$/.exec(name), gpt = /^gpt-([\d.]+)-?([a-z]*)$/.exec(name);
-  return claude ? `${cap(claude[1])} ${claude[2].replaceAll("-", ".")}` : gpt ? `GPT-${gpt[1]}${gpt[2] && ` ${cap(gpt[2])}`}` : name;
+  const claude = /^claude-([a-z]+)-([\d-]+)$/.exec(name), gpt = /^gpt-([\d.]+)-?([a-z]*)$/.exec(name), gemini = /^gemini-([\d.]+)-?([a-z]*)$/.exec(name);
+  return claude ? `${cap(claude[1])} ${claude[2].replaceAll("-", ".")}` : gpt ? `GPT-${gpt[1]}${gpt[2] && ` ${cap(gpt[2])}`}` : gemini ? `Gemini ${gemini[1]}${gemini[2] && ` ${cap(gemini[2])}`}` : name;
 };
 const ago = (at) => { const s = Math.max(0, Math.round((Date.now() - at) / 1000)); return !at ? "" : s < 5 ? "now" : s < 60 ? `${s - (s % 5)}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`; };
 const changed = (diff) => diff.split("\n").filter((l) => /^[-+ ]/.test(l) && !/^(---|\+\+\+)/.test(l));
-const size = (diff) => { const lines = changed(diff); return [lines.filter((l) => l[0] === "+").length, lines.filter((l) => l[0] === "-").length]; };
+/** An agent's words without the markup a post does not draw: no tables, no stars, no heading marks. */
+const bare = (text) => (text ?? "").replace(/^\s*\|.*\|\s*$\n?/gm, "").replace(/\*\*(.+?)\*\*/g, "$1").replace(/^#{1,6} +/gm, "").replace(/\n{3,}/g, "\n\n").trim();
 const dots = (...parts) => parts.filter(Boolean).join(" · ");
 
 const state = { board: { cards: [] }, tab: "all", list: [], fresh: [], scroll: 0, left: 0, right: 0, tick: 0, over: {}, at: new Map(), closed: new Set() };
@@ -54,16 +55,43 @@ function short(text) {
 
 // ---- a post
 
+/** The button on every agent's post that says what a click on the post does. Lit while you point at the post. */
+function opens(g, w, y, card, what, id, hit) {
+  const live = card.agent === "lead" || state.board.cards.find((c) => c.id === (card.card ?? card.id))?.over === false, on = state.over.tile === `p${card.id}`, tint = AGENT[card.agent].color;
+  const long = 178, x = w - long - 16;
+  g.box(x, y, long, 36, 18, on ? C.ink : "#0f0f0f", on ? null : C.rule, 1.5);
+  g.icon("square-terminal", x + 22, y + 18, 20, on ? "#0b0b0b" : !live ? C.dim : what === "lead" ? C.ink : tint, { thick: 2 });
+  g.font(17, 700).text("Open terminal", x + 38, y + 24, on ? "#0b0b0b" : C.ink);
+  if (live) g.dot(x + long - 15, y + 18, 4.5, on ? "#138a55" : C.green);
+  hit(x, y, long, 36, what, id);
+  return long;
+}
+
+/** A fix's pull request, 58 tall: its number, its checks, and a way in. */
+function request(g, card, x, y, w, hit) {
+  const { plus, minus, files } = card.change, checks = card.pr?.checks, merged = card.column === "done", tint = merged ? "#a78bfa" : C.green, on = over("pull", card.id);
+  g.box(x + 0.75, y + 0.75, w - 1.5, 56.5, 18, on ? "#161616" : "#0a0a0a", on ? C.link : C.rule, 1.5);
+  g.icon(merged ? "git-merge" : "git-pull-request", x + 28, y + 29, 22, tint, { thick: 2 });
+  g.font(19, 700); let at = g.text(card.pr ? `#${card.pr.number} ${merged ? "Merged" : "Open"}` : merged ? "Merged" : "Ready", x + 50, y + 35.5);
+  g.font(18, 600); at = g.text(`+${plus}`, at + 16, y + 35.5, C.green); at = g.text(`−${minus}`, at + 8, y + 35.5, "#ff7b72");
+  g.font(18); at = g.text(`${files} file${files > 1 ? "s" : ""}`, at + 14, y + 35.5, C.dim);
+  if (checks) g.text(checks === "pass" ? "✓ checks" : checks === "fail" ? "✕ checks" : "● checks running", at + 16, y + 35.5, checks === "pass" ? C.green : checks === "fail" ? C.red : C.amber);
+  g.font(18, 700).text("View changes ›", x + w - 20, y + 35.5, on ? C.link : C.ink, "right");
+  hit(x, y, w, 58, "pull", card.id);
+}
+
 /** What an agent wrote on the timeline. Measured and drawn as `post` is. */
 function tweet(g, t, w, hit, typing) {
   const x = 85, wide = w - x - 22.5, p = t.post, mine = t.agent === "you", [said, links] = short(p.text), open = t.agent === "lead" ? "lead" : "open";
-  let y = 16;
+  const waits = p.poll && !p.poll.closed_at;
+  let y = waits ? 43.5 : 16;
   if (hit) {
+    if (waits) { g.icon("bell", 63, 27.5, 20, C.amber, { thick: 2.6 }); g.font(18, 700).text("Waiting on you", x, 34, C.amber); }
     g.face(t.agent, 21.5, y, 53, t.who?.handle); if (!mine) hit(21.5, y, 53, 53, open, t.card);
     g.font(20, 700); let end = g.text(t.who?.name ?? AGENT[t.agent].name, x, y + 20.5);
     if (!mine) { g.badge(end + 16, y + 13.5, 20, t.agent === "lead" ? C.gold : C.link); end += 24; }
-    g.font(20).text(g.fit(dots(`@${t.who?.handle ?? (mine ? "you" : "main")}`, model(t.model), ago(p.at)), wide - (end - x) - 40), end + 8, y + 20.5, C.dim);
-    g.icon("ellipsis", w - 36, y + 11, 20, C.faint, { thick: 2.6 });
+    g.font(20).text(g.fit(dots(`@${t.who?.handle ?? (mine ? "you" : "main")}`, model(t.model), ago(p.at)), wide - (end - x) - (mine ? 20 : 200)), end + 8, y + 20.5, C.dim);
+    if (!mine) opens(g, w, y - 6, t, open, t.card, hit);
   }
   y += 49.5;
   if (p.to) { if (hit) { g.font(20); g.text(`@${p.to}`, g.text("Replying to ", x, y, C.dim), y, C.link); } y += 29; }
@@ -82,6 +110,7 @@ function tweet(g, t, w, hit, typing) {
     }
     y += h;
   } else y += 6;
+  if (p.poll) y = ballot(g, t, x, y + 12, wide, hit);
   if (typing) { y += 14; if (hit) reply(g, t, x, y, wide, hit, typing, C.link); y += 46; }
   if (hit) {
     const b = y + 32, liked = p.likes.includes("you");
@@ -98,6 +127,29 @@ function tweet(g, t, w, hit, typing) {
   return y + 61.5;
 }
 
+/** A poll, from `y` down: press an option to decide it. Whoever voted stands on its bar. Returns where it ends. */
+function ballot(g, t, x, y, w, hit) {
+  const { options, closed_at, picked, answer } = t.post.poll, all = options.reduce((n, o) => n + o.votes.length, 0), row = 54;
+  if (hit) options.forEach((o, i) => {
+    const top = y + i * row, share = all ? o.votes.length / all : 0, id = `${t.id} ${i + 1}`, on = !closed_at && over("vote", id), won = picked === i, tint = won ? C.green : C.link;
+    g.box(x, top, w, 44, 12, on ? "#0c2a40" : "#101214");
+    if (share) g.box(x, top, Math.max(24, w * share), 44, 12, `${tint}${won ? "55" : closed_at ? "26" : "3d"}`);
+    if (!closed_at || won) g.box(x + 0.75, top + 0.75, w - 1.5, 42.5, 12, null, on ? C.ink : tint, 1.5);
+    g.font(20, won || !closed_at ? 700 : 400);
+    const end = g.text(g.fit(o.text, w - 250), x + 18, top + 29, on || won ? C.ink : closed_at ? C.dim : C.link);
+    if (won) { g.dot(end + 21, top + 22, 10, C.green); g.icon("check", end + 21, top + 22, 14, "#04150d", { thick: 3.4 }); }
+    g.font(18, 600).text(all ? `${Math.round(share * 100)}%` : "", x + w - 16, top + 28.5, won ? C.ink : C.dim, "right");
+    o.votes.filter((v) => v !== "you").slice(-6).reverse().forEach((v, j) => { const c = state.board.cards.find((c) => c.id === v); g.dot(x + w - 88 - j * 21, top + 22, 15, "#000"); g.face(c?.agent ?? v, x + w - 101 - j * 21, top + 9, 26, c?.who?.handle); });
+    if (!closed_at) hit(x, top, w, 44, "vote", id);
+  });
+  y += options.length * row + 16;
+  if (hit) {
+    g.font(18); const end = g.text(`${all} vote${all === 1 ? "" : "s"} · ${closed_at ? (picked === undefined ? `You said: ${answer}` : "You decided") : "Your vote decides it"}`.slice(0, 80), x, y, C.dim);
+    if (!closed_at) { const lit = over("reply", t.id), from = g.text(" · ", end, y, C.dim), to = g.text("answer in your own words", from, y, lit ? C.ink : C.link); hit(from, y - 20, to - from, 28, "reply", t.id); }
+  }
+  return y + 2;
+}
+
 /** A box to type an answer in, 46 tall. */
 function reply(g, card, x, y, w, hit, typing, tint) {
   g.box(x, y, w, 46, 23, "#000", typing ? tint : C.rule, 1.5);
@@ -111,8 +163,8 @@ function reply(g, card, x, y, w, hit, typing, tint) {
 /** What stands under a post's words: a fix, a question or a terminal. Returns its height, and draws it when there is a `hit`. */
 function under(g, card, x, y, w, hit, typing) {
   if (card.diff && card.column !== "blocked") {
-    if (hit) { g.fix(card, x, y, w, ...size(card.diff)); hit(x, y, w, 355, "open", card.id); }
-    return 355;
+    if (hit) { g.fix(card, x, y, w, card.change.plus, card.change.minus); hit(x, y, w, 355, "pull", card.id); request(g, card, x, y + 367, w, hit); }
+    return 425;
   }
   if (card.column === "blocked") {
     g.font(25, 700);
@@ -151,8 +203,8 @@ function post(g, card, w, hit, typing) {
     g.face(card.agent, 21.5, y, 53, card.who?.handle); hit(21.5, y, 53, 53, lead ? "lead" : "open", card.id);
     g.font(20, 700); const end = g.text(card.who?.name ?? a.name, x, y + 20.5);
     g.badge(end + 16, y + 13.5, 20, lead ? C.gold : C.link);
-    g.font(20).text(g.fit(dots(lead ? "@main" : `@${card.who?.handle ?? card.id}`, model(card.model), `#${card.id}`.replace("#lead", ""), ago(card.at)), wide - (end - x) - 60), end + 32, y + 20.5, C.dim);
-    g.icon("ellipsis", w - 36, y + 11, 20, C.faint, { thick: 2.6 });
+    g.font(20).text(g.fit(dots(lead ? "@main" : `@${card.who?.handle ?? card.id}`, model(card.model), `#${card.id}`.replace("#lead", ""), ago(card.at)), wide - (end - x) - 220), end + 32, y + 20.5, C.dim);
+    opens(g, w, y - 6, card, lead ? "lead" : "open", card.id, hit);
   }
   g.font(20);
   const lines = g.wrap(card.words, wide, 8);
@@ -182,13 +234,14 @@ function post(g, card, w, hit, typing) {
 
 /** Every agent that has something to say, the last to speak first. */
 function posts() {
-  const { cards, lead } = state.board, all = state.tab === "all";
-  const said = cards.filter((c) => c.run && (all || c.column === state.tab)).map((c) => ({ ...c, words: c.words || (c.column === "working" ? `Taking #${c.id}: ${c.title}.` : c.says || c.title) }));
+  const { cards, lead } = state.board, all = state.tab === "all", polls = (state.board.posts ?? []).filter((p) => p.poll && !p.poll.closed_at);
+  // A question asked as a poll is that post, not the ticket's own as well.
+  const said = cards.filter((c) => c.run && !polls.some((p) => p.by === c.id) && (all || c.column === state.tab)).map((c) => ({ ...c, words: bare(c.words) || (c.column === "working" ? `Taking #${c.id}: ${c.title}.` : c.says || c.title) }));
   // A ticket's own post moves up when its ticket does, and is a live terminal in between.
   for (const c of said) c.at = c.moved_at;
   if (all && lead?.words) said.push({ id: "lead", agent: "lead", column: "lead", feed: [], ...lead, at: lead.said_at });
-  if (all) for (const p of state.board.posts ?? []) { const c = cards.find((c) => c.id === p.by); said.push({ id: p.id, post: p, card: p.by, agent: c?.agent ?? p.by, who: c?.who, model: c?.model, column: "post", at: p.at }); }
-  return said.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
+  for (const p of all ? state.board.posts ?? [] : state.tab === "blocked" ? polls : []) { const c = cards.find((c) => c.id === p.by); said.push({ id: p.id, post: p, card: p.by, agent: c?.agent ?? p.by, who: c?.who, model: c?.model, column: p.poll?.closed_at ? "decided" : "post", at: p.poll?.closed_at ?? p.at, first: polls.includes(p) }); }
+  return said.sort((a, b) => !!b.first - !!a.first || (b.at ?? 0) - (a.at ?? 0));
 }
 
 function plan() {
@@ -272,19 +325,19 @@ function timeline(p, tile, cards) {
   state.fresh = held ? live.filter((c) => { const had = state.list.find((o) => o.id === c.id); return !had || had.column !== c.column || (c.id === "lead" && had.at !== c.at); }) : [];
   // What you are reading stays where it is, and goes on.
   state.list = held ? state.list.map((had) => { const now = live.find((c) => c.id === had.id); return now && now.column === had.column && had.id !== "lead" ? { ...now, at: had.at } : had; }) : live;
-  const pill = state.fresh.length ? 75 : 0, list = state.list, places = [];
-  if (pill) {
+  const list = state.list, places = [];
+  if (state.fresh.length) { // it floats over the line under the composer, so the feed does not move under your pointer
     const n = state.fresh.length, faces = state.fresh.slice(0, 3), said = `Show ${n} post${n > 1 ? "s" : ""}`, long = ruler.font(20, 500).width(said), pw = 46 + (faces.length - 1) * 23 + long + 40;
-    const y = Math.max(BAR + 14, 236 - state.scroll);
+    const y = Math.max(BAR + 14, 188 - state.scroll);
     tile("fresh", x + (w - pw) / 2 - 10, y - 10, pw + 20, 69, 8, [n, faces.map((c) => [c.id, c.agent]), over("fresh")], (g, hit) => {
       g.ctx.shadowColor = "#ffffff30"; g.ctx.shadowBlur = 12; g.box(10, 10, pw, 49, 24.5, over("fresh") ? "#111" : "#000"); g.ctx.shadowBlur = 0; g.box(10.75, 10.75, pw - 1.5, 47.5, 24, null, "#2e2e2e", 1.5);
       faces.forEach((c, i) => { g.box(23 + i * 23, 17, 35, 35, c.agent === "lead" ? 5 : 17.5, "#000"); g.face(c.agent, 24.5 + i * 23, 18.5, 32, c.who?.handle); });
       g.font(20, 500).text(said, 66 + (faces.length - 1) * 23, 41); hit(10, 10, pw, 49, "fresh");
     }, true);
   }
-  let y = pill;
+  let y = 0;
   for (const c of list) {
-    const card = c, typing = mine(card), shape = JSON.stringify([w, card.id, card.post?.media, !!pictures.get(card.id), card.words, card.column, card.diff?.length, card.question, card.says, card.feed?.filter((s) => s.kind !== "say").slice(-5).length, !!typing]);
+    const card = c, typing = mine(card), shape = JSON.stringify([w, card.id, card.post?.media, !!pictures.get(card.id), !!card.post?.poll?.closed_at, card.words, card.column, card.diff?.length, card.question, card.says, card.feed?.filter((s) => s.kind !== "say").slice(-5).length, !!typing]);
     if (!measure.has(shape)) measure.set(shape, { h: post(ruler, card, w, undefined, typing), art: card.art });
     const { h, art } = measure.get(shape), spot = state.at.get(card.id) ?? { from: y - 40, to: y, since: now };
     if (Math.abs(spot.to - y) > 0.5) Object.assign(spot, { from: glide(spot, now), to: y, since: now });
@@ -303,11 +356,10 @@ function timeline(p, tile, cards) {
     g.box(686, 80.5, 85, 47.5, 24, over("compose") ? C.ink : "#b2b2b2"); g.font(20, 700).text("Post", 728.5, 111, "#0b0b0b", "center");
     hit(0, 0, w, 144, "compose");
   });
-  if (pill) tile("gap", x, top + 211.5, w, 76, 0, 1, (g) => { sides(g, w, 76); const s = g.ctx.createLinearGradient(0, 0, w, 0); s.addColorStop(0, "#26262600"); s.addColorStop(0.3, C.side); s.addColorStop(0.7, C.side); s.addColorStop(1, "#26262600"); g.fill(8, 48, w - 16, 1.5, s); });
   for (const { card, h, art, y, moving, typing } of places) {
     const at = top + 211.5 + y, on = state.over.tile === `p${card.id}`;
     if (at + h <= BAR) continue;
-    tile(`p${card.id}`, x, at, w, h, moving ? 2 : 1, [card.post, !!pictures.get(card.id), ago(card.at), card.words, card.column, card.steps, card.messages, ago(card.said_at), card.model, card.diff?.length, card.question, card.pr?.number, card.feed, on && [state.over.what, state.over.id], typing?.text], (g, hit) => {
+    tile(`p${card.id}`, x, at, w, h, moving ? 2 : 1, [card.post, !!pictures.get(card.id), ago(card.at), card.words, card.column, card.steps, card.messages, ago(card.said_at), card.model, card.diff?.length, card.question, card.pr, card.over, card.feed, on && [state.over.what, state.over.id], typing?.text], (g, hit) => {
       if (on) g.fill(0, 0, w, h, C.hover);
       if (card.agent !== "you") hit(0, 0, w, h, card.agent === "lead" ? "lead" : "open", card.card ?? card.id);
       post(g, card, w, hit, typing);
@@ -333,7 +385,7 @@ function page(p, tile, card) {
     sides(g, w, BAR); if (over("back")) g.dot(44, 34, 23, C.pill);
     g.icon("arrow-left", 44, 34, 25, C.ink, { thick: 2.2 }); g.font(25, 700).text(`Issue #${card.id}`, 85, 42.5); hit(0, 0, 76, BAR, "back");
   });
-  tile("page", x, BAR, w, H - BAR, 1, [card, ago(card.said_at), over("open"), over("link")], (g, hit) => {
+  tile("page", x, BAR, w, H - BAR, 1, [card, ago(card.said_at), over("open"), over("link"), over("pull")], (g, hit) => {
     sides(g, w, H);
     g.face(card.agent, 21.5, 14, 53, card.who?.handle); g.font(20, 700); const end = g.text(card.who?.name ?? a.name, 85, 36); g.badge(end + 16, 29, 20, C.link); g.font(20).text(dots(`@${card.who?.handle ?? card.id}`, a.name, model(card.model)), 85, 61, C.dim);
     const open = card.run ? "Open terminal" : "Not started"; g.box(w - 182, 18, 160, 45, 23, card.run ? C.ink : "#333"); g.font(19, 700).text(open, w - 102, 47, "#0b0b0b", "center"); if (card.run) hit(w - 182, 18, 160, 45, "open", card.id);
@@ -343,8 +395,9 @@ function page(p, tile, card) {
       const h = lines.length * 25 + 26; y -= 8; g.box(22.75, y, w - 45.5, h, 20, "#0a0a0a", C.rule, 1.5);
       g.ctx.save(); g.ctx.beginPath(); g.ctx.roundRect(23, y, w - 46, h, 20); g.ctx.clip(); g.mono(16);
       lines.forEach((l, i) => { const b = y + 31 + i * 25, add = l[0] === "+", cut = l[0] === "-"; if (add || cut) g.fill(23, b - 18, w - 46, 25, add ? "#35b87f24" : "#e0362f24"); g.text(g.fit(l, w - 80), 40, b, add ? "#5fdca4" : cut ? "#ff8a80" : C.dim); });
-      g.ctx.restore(); y += h + 34;
+      g.ctx.restore(); y += h + 14;
     }
+    if (card.change) { request(g, card, 22, y, w - 44, hit); y += 92; }
     g.font(19).text(dots(STAGE[card.column], card.said_at && `${ago(card.said_at)} ago`.replace("now ago", "now"), card.usd && `$${card.usd.toFixed(2)}`), 22, y + 4, C.dim); y += 24;
     g.fill(0, y, w, 1.5, C.rule); y += 12;
     for (const s of card.feed) {
@@ -369,23 +422,23 @@ function work_(p, tile, cards) {
     const y = 78 + i * 79.5;
     g.box(28.5, y + 1.25, 50.5, 50.5, 25.3, null, waits.length ? C.amber : C.red, 2.5); g.face(c.agent, 32, y + 4.75, 43.5, c.who?.handle);
     g.font(18, 600); const end = g.text(c.who?.name ?? AGENT[c.agent].name, 97, y + 16); g.badge(end + 14, y + 10, 18, C.link); g.font(18).text(waits.length ? `#${c.id}` : `${c.steps} step${c.steps === 1 ? "" : "s"}`, end + 29, y + 16, C.dim);
-    g.font(19, 600); g.wrap(waits.length ? c.question ?? c.says : c.title, w - 125, 2).forEach((line, j) => g.text(line, 97, y + 40 + j * 21.5)); hit(12, y - 8, w - 24, 72, "open", c.id);
+    g.font(19, 600); g.wrap(waits.length ? c.question ?? c.says : c.title, w - 125, 2).forEach((line, j) => g.text(line, 97, y + 40 + j * 21.5)); hit(12, y - 8, w - 24, 72, c.options ? "poll" : "open", c.id);
   }));
   const fixes = [...by("review"), ...by("done")].filter((c) => c.diff).sort((a, b) => b.said_at - a.said_at), top = fixes.slice(0, 3);
   if (top.length) panel("fixes", state.board.github ? "Pull requests" : "Fixes", 66 + top.length * 95.5 + 14, [top.map((c) => [c.id, c.column, c.pr?.number, ago(c.said_at)]), fixes.length], (g, hit) => top.forEach((c, i) => {
-    const y = 78 + i * 95.5, a = AGENT[c.agent], [plus, minus] = size(c.diff), t = w - 102;
+    const y = 78 + i * 95.5, a = AGENT[c.agent], { plus, minus } = c.change, t = w - 102;
     g.font(19, 600).text(g.fit(c.title, w - 150), 27.5, y + 22); g.font(16); let at = g.text(dots(c.pr ? `#${c.pr.number}` : `ticket-${c.id}`, c.who?.name ?? a.name, ago(c.said_at)), 27.5, y + 45, C.dim);
     g.font(16, 600).text(STAGE[c.column], 27.5, y + 67, c.column === "done" ? "#a78bfa" : C.green); at = 27.5 + g.width(STAGE[c.column]) + 12; at = g.text(`+${plus}`, at, y + 67, C.green); g.text(`−${minus}`, at + 7, y + 67, "#ff7b72");
     g.ctx.save(); g.ctx.beginPath(); g.ctx.roundRect(t, y, 74, 74, 16); g.ctx.clip(); g.fill(t, y, 74, 74, a.paper); g.mono(8);
     changed(c.diff).slice(0, 7).forEach((l, j) => { if (l[0] !== " ") g.fill(t, y + 3 + j * 10.5, 74, 10.5, l[0] === "+" ? "#0b7a4b30" : "#c0262630"); g.text(l.slice(0, 20), t + 4, y + 11 + j * 10.5, l[0] === "+" ? "#0b6b42" : l[0] === "-" ? "#b02020" : "#0007"); });
-    g.ctx.restore(); hit(12, y - 8, w - 24, 90, "fix", c.id);
+    g.ctx.restore(); hit(12, y - 8, w - 24, 90, "pull", c.id);
   }));
   const todo = [...by("blocked"), ...by("working"), ...by("backlog"), ...by("review")], some = todo.slice(0, 4);
   if (some.length) panel("issues", "What we're tackling", 66 + some.length * 64 + 12, [some.map((c) => [c.id, c.column])], (g, hit) => some.forEach((c, i) => {
     const y = 80 + i * 64; g.font(17).text(dots(`Issue #${c.id}`, STAGE[c.column]), 27.5, y + 12, C.dim); g.font(20, 600).text(g.fit(c.title, w - 90), 27.5, y + 37); g.icon("ellipsis", w - 38, y + 6, 20, C.dim, { thick: 2.6 }); hit(12, y - 10, w - 24, 60, "issue", c.id);
   }));
   const spent = cards.reduce((n, c) => n + (c.usd ?? 0), 0), done = by("done").length;
-  const facts = [["folder-git-2", state.board.github ?? "shop", "main"], ["git-merge", "Merged", `${done} of ${cards.length}`], ["wallet", "Spent", `$${spent.toFixed(2)}`], ["clock", "Running", state.board.since ? `${Math.floor((Date.now() - state.board.since) / 60000)}m` : "not yet"]];
+  const facts = [["folder-git-2", state.board.github ?? "shop", "main"], ["git-merge", "Merged", `${done} of ${cards.length}`], ["wallet", "Spent", `$${spent.toFixed(2)}${spent && cards.some((c) => c.run && !c.usd) ? "+" : ""}`], ["clock", "Running", state.board.since ? `${Math.floor(((cards.every((c) => ["done", "cancelled"].includes(c.column)) ? Math.max(...cards.map((c) => c.moved_at ?? 0)) : Date.now()) - state.board.since) / 60000)}m` : "not yet"]];
   panel("workspace", "Workspace", 66 + facts.length * 38 + 36, facts, (g, hit) => {
     facts.forEach(([name, label, value], i) => { const y = 82 + i * 38; g.icon(name, 39, y, 21, C.dim); g.font(19, 600).text(g.fit(label, w - 200), 62, y + 7); g.font(19).text(value, w - 28, y + 7, C.dim, "right"); });
     const y = 66 + facts.length * 38 + 6; g.box(27.5, y, w - 55, 7, 3.5, "#242424"); if (done) g.box(27.5, y, ((w - 55) * done) / cards.length, 7, 3.5, C.green);
@@ -417,14 +470,17 @@ async function ask(path, body) {
 const run = (...args) => new Promise((done, fail) => execFile(rex, args, (error, out, err) => (error ? fail(new Error(err.trim().split("\n")[0] || error.message)) : done(out))));
 const call = async (method, input) => JSON.parse((await run("api", "call", method, JSON.stringify(input))) || "{}");
 
-/** Opens an agent's terminal over the timeline's column, or brings it back when it was put away. */
-async function terminal(label, command, env) {
+/** An agent's terminal, over the timeline's column. */
+const terminal = (label, command, env) => float(label, { flavor: "com.superlogical.terminal.shell", options: { command, shell: "none", env } });
+
+/** Opens a block over the timeline, or brings it back when it was put away. A wide one takes most of the window. */
+async function float(label, what, wide) {
   if (!session_id) throw new Error("Open the timeline from Rex to see terminals");
   const { windows } = await call("session.view", { session_id }), p = plan(), mine = windows.find((w) => w.layers.some((l) => l.blocks.some((b) => b.block_id === block)));
   const had = mine.layers.find((l) => l.kind === "floating" && l.blocks[0].label === label);
   if (had) return call("session.set_layer_state", { session_id, layer_id: had.layer_id, state: "normal", focus: true });
-  const bounds = [p.mid / p.W, BAR / p.H, p.wide / p.W, 1 - (BAR + 20) / p.H];
-  await call("session.new_layer", { session_id, window_id: mine.window_id, bounds, focus: true, layout: { block: { flavor: "com.superlogical.terminal.shell", label, options: { command, shell: "none", env } } } });
+  const bounds = wide ? [0.05, 0.05, 0.9, 0.89] : [p.mid / p.W, BAR / p.H, p.wide / p.W, 1 - (BAR + 20) / p.H];
+  await call("session.new_layer", { session_id, window_id: mine.window_id, bounds, focus: true, layout: { block: { label, ...what } } });
 }
 
 /** What you did shows at once, though your pointer is on the feed. */
@@ -443,13 +499,15 @@ async function act({ what, id }) {
   else if (what === "search") state.search ??= "";
   else if (what === "reply") state.typing ??= { id, text: "" };
   else if (what === "send" && state.typing?.text.trim()) { const { text } = state.typing; state.typing = undefined; await (card ? ask("/message", { ticket: id, text }) : ask("/post", { text, reply_to: id })); await fresh(); }
+  else if (what === "vote") { const [post, option] = id.split(" "); await ask("/vote", { post, option: Number(option) }); await fresh(); }
+  else if (what === "poll") Object.assign(state, { page: undefined, tab: "all", scroll: 0, list: [] });
   else if (what === "like" && !card) { await ask("/like", { post: id }); await fresh(); }
   else if (what === "link") await run("open", id);
   else if (what === "like" && card?.column === "review") { await ask("/approve", { ticket: id }); await fresh(); }
   else if (what === "lead" || what === "compose") await terminal("Main agent", [process.execPath, join(here, "lead.mjs")], { BACKLOG_WORK: work, BACKLOG_CLI: cli });
   else if (what === "open" && !card?.run) state.page = id;
   else if (what === "open") { state.opened = id; await terminal(`#${id} ${card.title}`, [process.execPath, join(here, "agent.mjs"), id], { BACKLOG_WORK: work, BACKLOG_CLI: cli }); }
-  else if (what === "fix") { if (card.pr) await run("open", card.pr.url); else state.page = id; }
+  else if (what === "pull" || what === "fix") { if (card.change) await float(card.pr ? `PR #${card.pr.number}` : `Fix for #${id}`, { flavor: "dev.agentrun.pull", options: { session: session_id, ticket: id } }, true); else state.page = id; }
   else if (what === "repo") await run("open", `https://github.com/${state.board.github}`);
   else if (what === "grid" || what === "issues") await run("do", "-s", session_id, `backlog_${what}`);
 }

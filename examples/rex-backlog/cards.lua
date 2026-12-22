@@ -66,7 +66,7 @@ function M.row(f, x, y, w, bg, left, right)
   f:print(x, y, (table.unpack or unpack)(spans))
 end
 
--- "claude-opus-5-6" reads Opus 5.6, "gpt-6.2-astra" reads GPT-6.2 Astra.
+-- "claude-opus-5-6" reads Opus 5.6, "gpt-6.2-astra" GPT-6.2 Astra, "gemini-4-neon" Gemini 4 Neon.
 function M.model(id)
   if not id then return "" end
   id = id:match("[^/]+$")
@@ -74,6 +74,8 @@ function M.model(id)
   if family then return family:sub(1, 1):upper() .. family:sub(2) .. " " .. version:gsub("%-", ".") end
   local number, kind = id:match("^gpt%-([%d%.]+)%-?(%a*)$")
   if number then return "GPT-" .. number .. (kind ~= "" and " " .. kind:sub(1, 1):upper() .. kind:sub(2) or "") end
+  local gemini, size = id:match("^gemini%-([%d%.]+)%-?(%a*)$")
+  if gemini then return "Gemini " .. gemini .. (size ~= "" and " " .. size:sub(1, 1):upper() .. size:sub(2) or "") end
   return id
 end
 function M.who(card) return card.who and card.who.name or M.AGENT[card.agent].name end
@@ -115,10 +117,12 @@ local function talk(card, w, n)
   return out
 end
 
-local function change(card, bg)
-  local plus, minus = (card.says or ""):match("^(%+%d+) (−%d+)")
-  if not plus then return { { card.says or "", M.DIM } } end
-  return { { plus .. " ", M.COLOR.done }, { minus, "#f87171" }, { "  check passes", M.DIM } }
+local function change(card)
+  local c, pr = card.change, card.pr
+  if not c then return { { card.says or "", M.DIM } } end
+  local checks = pr and pr.checks
+  return { { pr and "PR #" .. pr.number .. "  " or "Fix  ", M.INK, true }, { "+" .. c.plus .. " ", M.COLOR.done }, { "−" .. c.minus .. "  ", "#f87171" },
+    checks == "running" and { M.spin() .. " checks", M.COLOR.blocked } or checks == "fail" and { "✕ checks", "#f87171" } or { "✓ " .. (pr and "checks" or c.tests .. " tests"), M.COLOR.done } }
 end
 
 -- Draws a card in its rectangle. `hit(x, y, w, h, what)` is told what a click there means.
@@ -131,9 +135,10 @@ function M.draw(f, card, x, y, w, h, on, hit)
     local mark = card.column == "done" and "✓ " or card.column == "cancelled" and "✕ " or ""
     M.row(f, x, y, w, bg, { { " " .. mark, color, true }, { title, over and M.DIM or M.INK, true } })
     hit(x, y, w, 1, "issue")
+    if card.column == "done" and h > 1 then hit(x, y + h - 1, w, 1, "pull") end
     if h > 2 then M.row(f, x, y + 1, w, bg, { { " " .. card.about, M.FAINT } }) end
-    local foot = card.column == "backlog" and card.run and { { "paused ", M.COLOR.blocked } } or { { M.money(card.usd) .. " ", M.FAINT } }
-    if h > 1 then M.row(f, x, y + h - 1, w, bg, { { " " .. agent.mark .. " ", over and M.FAINT or agent.color }, { M.who(card) .. "  " .. agent.name, over and M.FAINT or M.DIM } }, foot) end
+    local foot = card.column == "backlog" and card.run and { { "paused ", M.COLOR.blocked } } or card.pr and { { "PR #" .. card.pr.number .. " ↗ ", "#a78bfa", true } } or { { M.money(card.usd) .. " ", M.FAINT } }
+    if h > 1 then M.row(f, x, y + h - 1, w, bg, { { over and " " .. agent.mark .. " " or " ○ ", M.FAINT }, { over and M.who(card) .. "  " .. agent.name or "unassigned", over and M.FAINT or M.DIM } }, foot) end
     return
   end
   -- A small terminal: its title bar, the issue, what the agent last did, and a line that says how it stands.
@@ -158,7 +163,8 @@ function M.draw(f, card, x, y, w, h, on, hit)
   elseif card.column == "review" then
     local line = change(card)
     table.insert(line, 1, { " ◆ ", color })
-    M.row(f, x, y + h - 1, w, M.PANEL, line, open)
+    M.row(f, x, y + h - 1, w, M.PANEL, line, { { " View changes › ", "#0b0d10", true, color } })
+    hit(x, y + h - 1, w, 1, "pull")
   else
     local last = card.feed[#card.feed]
     local doing = card.over and "checking its fix" or not last and "starting up" or last.kind == "run" and "running a command" or "thinking"
@@ -187,6 +193,13 @@ end
 function M.open(session, card, layers, node)
   if not card.run then return "No agent has this ticket yet." end
   layers[card.run] = M.float(session, function(l) return l.layer_id == layers[card.run] end, { 0.05, 0.06, 0.9, 0.86 }, M.shell("#" .. card.id .. " " .. card.title, { node, HERE .. "/agent.mjs", card.id }, { BACKLOG_WORK = WORK, BACKLOG_CLI = CLI }))
+end
+
+-- A ticket's pull request, floating over the view. It is a block of ours, not a terminal.
+function M.pull(session, card)
+  if not card.change then return "It has no pull request yet." end
+  local label = card.pr and "PR #" .. card.pr.number or "Fix for #" .. card.id
+  M.float(session, function(l) return l.blocks[1].label == label end, { 0.05, 0.05, 0.9, 0.89 }, rex.layout.block{ flavor = "dev.agentrun.pull", label = label, options = { session = session, ticket = card.id } })
 end
 
 function M.lead(session, node)

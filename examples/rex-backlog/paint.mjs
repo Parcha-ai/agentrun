@@ -159,7 +159,7 @@ export function brush(ctx) {
       ctx.letterSpacing = "0px";
       const fade = ctx.createLinearGradient(0, 140, 0, 222); fade.addColorStop(0, `${a.paper}00`); fade.addColorStop(0.85, a.paper);
       ctx.fillStyle = fade; ctx.fillRect(0, 140, w, 84);
-      g.icon(card.column === "done" ? "git-merge" : "git-pull-request", 29, 220, 16, "#4c4a45"); g.font(18); g.text(card.pr ? `Pull request #${card.pr.number}` : `Branch ticket-${card.id}`, 44, 226, "#4c4a45");
+      g.icon(card.column === "done" ? "git-merge" : "git-pull-request", 29, 220, 16, "#4c4a45"); g.font(18); g.text(card.pr ? `Pull request #${card.pr.number}` : "The fix", 44, 226, "#4c4a45");
       g.font(27, 700); g.text(g.fit(card.title, w - 44), 21, 266, "#0b0b0b");
       g.font(20); g.wrap(card.about, w - 44, 2).forEach((line, i) => g.text(line, 21, 300 + i * 26.5, "#4c4a45"));
       ctx.restore();
