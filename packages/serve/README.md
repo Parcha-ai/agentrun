@@ -2004,7 +2004,8 @@ included, keeps the folder rule, which Settings → Computers' `ready` describes
 The operator sets `AGENTRUN_WORKSPACE_HELD_PROVIDERS` on the API server. The list is read once at startup.
 With the setting absent or empty, workspace requests have no cloud providers. For example, replace the placeholders
 in `sandbox:provider-a,provider-b;desktop:provider-b` with registered provider IDs. Use one group per kind with no
-spaces. Unknown providers, local machines, unsupported kinds and duplicate entries prevent startup. Enabling
+spaces: `sandbox`, `desktop` and `phone` (`phone:phone-harness`, whose network is open and cannot be closed). A browser
+is never offered. Unknown providers, local machines, unsupported kinds and duplicate entries prevent startup. Enabling
 a provider for one kind grants no access to another kind. Unscoped requests keep their usual choices.
 
 Supply the operator's credentials on the server and runner. Workspace callers cannot save or test their own keys.
