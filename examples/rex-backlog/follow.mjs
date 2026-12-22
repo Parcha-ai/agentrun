@@ -9,7 +9,7 @@ for (let after = 0; ;) {
   if (!res.ok) { console.error(`AgentRun answered ${res.status}`); break; }
   const page = await res.json();
   for (const row of page.rows) {
-    const text = row.kind === "user_message" ? `\x1b[1m${wrap(`> ${plain(row.text)}`)}\x1b[0m`
+    const text = row.kind === "user_message" ? `\x1b[1m${wrap(`> ${plain((row.text ?? "").split("\n").slice(0, 2).join("\n"))}`)}\x1b[0m`
       : row.kind === "text_block" || row.kind === "final_answer" ? wrap(plain(row.text))
       : row.kind === "tool_use" && row.tool_name !== "exec" ? `\x1b[2m${wrap(`  ${plain(row.summary)}`)}\x1b[0m` : "";
     if (text && seen.get(row.seq) !== text) { seen.set(row.seq, text); console.log(`${text}\n`); }

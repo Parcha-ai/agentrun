@@ -20,7 +20,7 @@ const plain = (s) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim();
 /** Its question, until it is answered: here, on a view, or by the main agent. */
 async function ask(card, question) {
   const { name } = card.who, rl = createInterface({ input: process.stdin, output: process.stdout }), other = new AbortController();
-  process.stdout.write(`\x1b[2J\x1b[H\n\x1b[33m  ${name} is waiting on you\x1b[0m\n\n\x1b[1m  ${plain(question)}\x1b[0m\n\n`);
+  process.stdout.write(`\x1b[33m  ${name} is waiting on you\x1b[0m\n\n\x1b[1m  ${plain(question)}\x1b[0m\n\n`);
   const watch = setInterval(async () => { if ((await read(card.run).catch(() => undefined))?.status !== "input_required") other.abort(); }, 1000);
   const said = await rl.question("  ❯ ", { signal: other.signal }).catch((error) => { if (!other.signal.aborted) throw error; });
   clearInterval(watch); rl.close();
@@ -33,6 +33,7 @@ for (;;) {
   const card = (await board("/board")).cards.find((c) => c.id === id);
   if (!card?.run) { console.error(`No agent has #${id} yet.`); break; }
   const { status, pending } = await read(card.run);
+  process.stdout.write(`\x1b[0m\x1b[2J\x1b[H\n\x1b[2m  ${card.who.name} is on #${id} ${card.title}\x1b[0m\n\n`);
   if (status === "input_required" && pending?.question) { await ask(card, pending.question); continue; }
   // Pi's terminal does not open on a run yet, and a finished run takes none.
   if (card.agent === "pi" || ["completed", "failed", "cancelled"].includes(status)) { process.argv[2] = card.run; await import("./follow.mjs"); break; }

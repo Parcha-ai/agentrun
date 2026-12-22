@@ -176,7 +176,7 @@ export class Board {
     if (resting && !card.mail.length && over(run) && this.timeline && card.breaks < breaks.length && this.now() > card.rest) card.mail.push(breaks[card.breaks++](card.who).replace("[timeline] ", ""));
     if (!card.mail.length || card.paused || this.now() < card.hold || (!resting && over(run)) || ["input_required", "failed", "cancelled"].includes(run.status)) return;
     const mail = card.mail.splice(0);
-    await this.api("POST", `/runs/${card.run}/messages`, { content: mail.map((text) => `[timeline] ${text}`).join("\n"), ...(ended(run) && card.auth && { mcp_auth: card.auth }) }).catch((error) => { card.mail.unshift(...mail); card.hold = this.now() + SETTLE_MS; throw error; });
+    await this.api("POST", `/runs/${card.run}/messages`, { content: [...mail.map((text) => `[timeline] ${text}`), `(Your ticket is ${{ working: "in progress", review: "in review", done: "merged" }[this.column(card)] ?? this.column(card)}.)`].join("\n"), ...(ended(run) && card.auth && { mcp_auth: card.auth }) }).catch((error) => { card.mail.unshift(...mail); card.hold = this.now() + SETTLE_MS; throw error; });
     card.rest = this.now() + REST_MS;
   }
 

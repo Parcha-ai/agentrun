@@ -372,6 +372,7 @@ test("mail waits while an agent waits on the person, and reaches one whose ticke
   assert.equal(w.columns()[0], "review");
   await w.board.tick();
   assert.equal(mail(), 1);
+  assert.match(w.calls.filter(([, path, said]) => path === "/runs/run-8/messages" && said?.includes("@nickel")).join(), /Your ticket is in review/);
   assert.equal(w.columns()[0], "review", "an agent that chats keeps its fix in review");
   w.board.mail("lead", "@nickel mentioned you in p2: hi");
   await w.board.tick();
