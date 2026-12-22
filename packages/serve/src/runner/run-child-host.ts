@@ -20,7 +20,7 @@ import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { ConversationId } from "@earendil-works/pi-durable";
+import type { ConversationId, ToolExecutionResult } from "@earendil-works/pi-durable";
 import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
 import { forRun } from "./run-env.js";
 import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
@@ -32,9 +32,8 @@ import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
-import { EMAIL_SEND } from "../email/names.js";
-import { openCalendar } from "../calendar/address.js";
-import { openAccount } from "../email/account.js";
+import { EMAIL_FILE, EMAIL_SEND, EMAIL_TOOLS } from "../email/names.js";
+import { forModel } from "../result.js";
 import { heldCodexStateSeed } from "../codex-seed-held.js";
 import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
@@ -1028,6 +1027,8 @@ interface ClaimReads {
   readonly revision: { readonly kind: string; readonly body: Record<string, unknown> };
   readonly claimed: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
+  /** Ends mailbox writes when the run's process stops, even before the claim is released. */
+  readonly mailStop?: AbortController;
   /** The runner's presence incarnation (LoopDeps.incarnation): with the claim's runner, who keeps a computer a park pins. */
   readonly incarnation?: string;
   /** LoopDeps.handBack: told when the run's ChatGPT renewal is refused because the runner is closing (PlanStopping). */
@@ -1094,8 +1095,6 @@ function archilClaimFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, cl
   })();
 }
 
-/** The email tools a revision may grant. */
-const grantsEmail = (granted: readonly string[]): boolean => granted.some((tool) => tool.startsWith("email_"));
 /** A send as a run's process handed it (Held.emailSend), in its shape: a call id fit for a webhook-id beside the run's id,
  *  lists of addresses, a subject, a text and the Message-ID it answers or null; undefined for anything else. */
 const heldSendOf = (send: unknown): { readonly callId: string; readonly question: Omit<EmailSendQuestion, "kind" | "run_id" | "agent_id"> } | undefined => {
@@ -1381,6 +1380,32 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     }
     const web = paidWeb;
     return withWebApproval(checked, () => use(web));
+  };
+  // The claim supplies the thread, tool settings, clock and network policy. The process supplies only a tool call.
+  const fakes = deps.evalFakes?.(run.agentId);
+  const mail = {
+    store, sealKey, hold, emailFake: fakes?.email, now: fakes?.now, toolSettings: revision.body.toolSettings,
+    ...(launch.trigger && launch.inputOrigin?.kind === "trigger" ? { startedBy: { trigger: launch.trigger, source: launch.inputOrigin.source } } : {}),
+  };
+  const mayUse = (name: string) => !modelRefused && granted.includes(name) && !launch.toolsLeftOut?.some((t) => t.tool === name);
+  const emailMode = async () => mail.emailFake ? "account" as const : emailModeOf(store.settings);
+  const mailStop = reads.mailStop ?? new AbortController();
+  const mailSignals = reads.signal ? [reads.signal, mailStop.signal] : [mailStop.signal];
+  const mailbox = async (name: string) => EMAIL_TOOLS.includes(name) && mayUse(name) && (await emailMode()) === "account";
+  let accountGate: HeldCallCheck | undefined;
+  const accountCall = async (name: string, input: unknown, callId: unknown, execute: (args: Record<string, unknown>) => Promise<ToolExecutionResult>, signals?: readonly AbortSignal[]) => {
+    const args = dataOnly(input);
+    if (!isObject(args)) throw new ClaimRefused("Expected tool arguments.");
+    const check = accountGate ??= heldMcpGate({ store, claim, revision, effectOf: () => undefined, argumentsOf: () => undefined, log });
+    const checked = await check({ catalog: name, args, ...(typeof callId === "string" ? { callId } : {}) });
+    if (signals?.some((signal) => signal.aborted)) return forModel(`${name}: The mail operation was cancelled.`, { isError: true });
+    const refused = "refused" in checked ? checked.refused : await checked.spend?.();
+    if (refused) return forModel(cut(refused), { isError: true });
+    try {
+      return cutDeep(await execute(args), cut);
+    } catch {
+      throw new ClaimRefused(`${name}: the runner could not complete the call.`);
+    }
   };
   const held: Held = {
     browserHold: async () => browserHoldWriter(store.settings, claim),
@@ -1702,15 +1727,43 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     keyedBeside: () => keyedBesideOf(store, claim.runId),
     signInPeek: (resolution) => peekSignIn(store, sealKey, run.agentId, String(resolution)),
     signInForgotten: (resolution) => forgottenSignIns(store, sealKey, run.agentId, String(resolution)),
-    emailAccount: async () => (grantsEmail(granted) ? openAccount(store, sealKey) : undefined),
+    emailKind: async () => {
+      if (!(await mailbox(EMAIL_FILE))) return undefined;
+      const { emailKind } = await import("../email/tools.js");
+      // When the layout can't be read, the description explains both kinds of filing.
+      return emailKind(mail).catch(() => undefined);
+    },
+    emailChecks: async (input, previous) => {
+      const args = dataOnly(input);
+      if (!(await mailbox(EMAIL_SEND)) || !isObject(args) || !Array.isArray(previous) || !previous.every((one) => typeof one === "string")) throw new ClaimRefused("Cannot check these recipients.");
+      const { emailChecks } = await import("../email/tools.js");
+      const reason = await emailChecks(mail, args, previous);
+      return reason && cut(reason);
+    },
+    emailCall: async (name, input, callId, signal) => {
+      if (!(await mailbox(name))) throw new ClaimRefused("This mailbox operation is unavailable.");
+      const { emailCall } = await import("../email/tools.js");
+      // Keep the tool signal itself through the last write. The channel holds its stand-in weakly.
+      const signals = signal instanceof AbortSignal ? [...mailSignals, signal] : mailSignals;
+      return accountCall(name, input, callId, (args) => emailCall(mail, name, args, claim.runId, signals), signals);
+    },
     // The claim's own run and its agent, whatever the process names: the send's event id is the runner's to make.
     emailSend: async (send) => {
       const asked = heldSendOf(send);
       if (!granted.includes(EMAIL_SEND) || !asked) return { unjudged: "this run's process asked for a send its run may not make" };
       return emailSendOf(store.settings, deps.data)({ kind: "email_send", run_id: claim.runId, agent_id: run.agentId, ...asked.question }, `${claim.runId}:${asked.callId}`);
     },
-    emailMode: () => emailModeOf(store.settings),
-    calendar: async () => (granted.includes(CALENDAR_EVENTS) ? openCalendar(store, sealKey) : undefined),
+    emailMode,
+    calendarEvents: async (input, callId, signal) => {
+      if (!mayUse(CALENDAR_EVENTS)) throw new ClaimRefused("This calendar operation is unavailable.");
+      return accountCall(CALENDAR_EVENTS, input, callId, async (args) => {
+        const reach = await mcpReachOf(deps);
+        const { calendarEvents } = await import("../calendar/tools.js");
+        const abort = signal instanceof AbortSignal ? signal : undefined;
+        const cancel = reads.signal && abort ? AbortSignal.any([reads.signal, abort]) : reads.signal ?? abort;
+        return calendarEvents({ store, sealKey, now: fakes?.now, calendarLoopback: reach.loopback, serverOwn: reach.own, redact: cut }, args, cancel);
+      });
+    },
     install: async (name, signal) => {
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
       const entry = harness === undefined ? undefined : harnessOf(deps.env, harness);
@@ -1893,6 +1946,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {
+      mailStop.abort();
       try {
         projectReleased = true; projectGate?.close();
         await projectSettled();
@@ -2299,10 +2353,10 @@ function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, s
  *  with none, a booking the process carries is not used. web_save's slots are `gate`, this runner's one (save-slots.ts); the channel's end
  *  (the run's end, or its process gone) gives back every slot the run held or waited for, and lets go of every pieced write
  *  of the run's `bigs` (big-writes.ts), held or waiting. `maxFrame`: the channel's (a test's), default MAX_FRAME. */
-export function runChannel(socket: Duplex, onClose: (why: Error) => void, gate: SaveSlots = SERVER_SLOTS, more: { readonly bigs?: RunBigWrites; readonly maxFrame?: number; readonly ledger?: RunnerLedger } = {}): Channel {
+export function runChannel(socket: Duplex, onClose: (why: Error) => void, gate: SaveSlots = SERVER_SLOTS, more: { readonly bigs?: RunBigWrites; readonly maxFrame?: number; readonly ledger?: RunnerLedger; readonly mailStop?: AbortController } = {}): Channel {
   let saves: (() => void) | undefined;
   const own = more.ledger;
-  const channel = new Channel(socket, { onClose: (why) => { onClose(why); saves?.(); more.bigs?.close(); }, within: (carried, run) => withinCarried(carried, run, own), ...(more.maxFrame ? { maxFrame: more.maxFrame } : {}) });
+  const channel = new Channel(socket, { onClose: (why) => { more.mailStop?.abort(); onClose(why); saves?.(); more.bigs?.close(); }, within: (carried, run) => withinCarried(carried, run, own), ...(more.maxFrame ? { maxFrame: more.maxFrame } : {}) });
   saves = exposeSaveSlots(channel, gate);
   return channel;
 }
@@ -2331,6 +2385,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   /** The process's exit once it came (exited's), else undefined. */
   let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   let stopping: StopReason | undefined;
+  // A mailbox call can outlive the process that requested it. Stop new writes as soon as it goes away.
+  const mailStop = new AbortController();
   /** How long the run's process had left its runner's ping unanswered when the runner held it hung and killed it. */
   let hungFor: number | undefined;
   /** A person's stop's grace, cut to end by `by` (ms since the epoch) when that is sooner: the runner's close (closing). */
@@ -2374,6 +2430,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
    *  end killBelow has run already, and this is once it has exited, for what its last moments left. Under uid isolation
    *  every process of its own slot's uid while it holds the slot (never a slot it gave back, which another run may hold). */
   const kill = async (): Promise<void> => {
+    mailStop.abort();
     if (isolation.kind === "uid") return hold?.kill();
     const root = child?.pid;
     if (root === undefined) return;
@@ -2665,7 +2722,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // run on a sandbox), the same way (fd 6): the one address its hand-over names.
         const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
@@ -2772,7 +2829,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           viewer?.close();
           front?.close();
           exited = new Promise((resolve) => {
-            child!.once("exit", (code, signal) => resolve((exit = { code, signal })));
+            child!.once("exit", (code, signal) => {
+              mailStop.abort();
+              resolve((exit = { code, signal }));
+            });
             // A process that never started has no exit to wait for.
             child!.once("error", (error) => {
               unstarted = true;
@@ -2786,7 +2846,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           const socket = child.stdio[4] as Socket;
           let broke: Error | undefined;
           let pages: PageCap | undefined;
-          channel = runChannel(socket, (why) => { broke ??= why; pages?.close(); }, SERVER_SLOTS, { bigs, ledger: heldSide.ledger });
+          channel = runChannel(socket, (why) => { broke ??= why; pages?.close(); }, SERVER_SLOTS, { bigs, ledger: heldSide.ledger, mailStop });
           const bound: Bound = { claim, agentId: runRow.agentId, revisionId: runRow.revisionId };
           // Each page the run's process reads of its journal fits the channel, however long the run: a resume reads all of
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
@@ -2971,6 +3031,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           if (closeMayHandBack(error)) leftToRunner = error as Error;
           throw error;
         } finally {
+          mailStop.abort();
           ready();
           viewer?.close();
           front?.close();
@@ -3026,6 +3087,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     },
     async stop(reason: StopReason): Promise<void> {
       stopping = reason;
+      mailStop.abort();
       if (!started) return;
       await up;
       if (!channel || channel.closed) return;
@@ -3098,6 +3160,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     // runner exits (its stop's own kill may still be walking the tree). Under uid isolation the helper's reap of the slot,
     // sent now; under process isolation the run's process's group and every process under it (run-death.ts killTreeNow).
     killNow(): void {
+      mailStop.abort();
       if (isolation.kind === "uid") {
         void hold?.kill();
         return;
