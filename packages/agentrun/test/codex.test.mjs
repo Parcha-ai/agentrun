@@ -56,7 +56,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pausedAfterMs, refusedOncePaused = false } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -199,6 +199,8 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     if (pausedAfterMs !== undefined && seen.sessions.length === 2) {
       const reason = Buffer.from("the run is paused");
       [status, idlePaused] = ["working", true];
+      // `pauseMissed`: the pause never said on it: the connection dropped ("dropped"), or left as it is ("silent").
+      if (pauseMissed) return void (pauseMissed === "dropped" && setTimeout(() => socket.destroy(), pausedAfterMs));
       setTimeout(() => socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x03, 0xe8]), reason])), pausedAfterMs);
       return;
     }
@@ -2361,6 +2363,22 @@ test("a run that pauses with nothing to do closes the TUI, says so, and Enter st
   assert.deepEqual(launches[1].slice(-2), ["resume", "--last"], "the conversation again, the first prompt never resent");
   assert.ok(seen.upgrades.filter((upgrade) => upgrade.wake === "1").length >= 2, "the start and the Enter each asked to wake it");
 });
+
+for (const [pauseMissed, how] of [["silent", "a read of the run says it"], ["dropped", "Codex gives up on the lost connection"]])
+  test(`a run that paused while its terminal was not connected to hear it is told as paused too: ${how}`, { timeout: 60_000 }, async (t) => {
+    const { dir, env } = scratch(`codex-pause-${pauseMissed}`);
+    const { base } = await standIn(t, { pausedAfterMs: 500, pauseMissed });
+    const codex = join(dir, "codex");
+    writeFileSync(codex, PAUSED_CODEX.replace('c.on("data", () => {});', 'c.on("data", () => {}); c.on("close", () => process.exit(1));'));
+    chmodSync(codex, 0o755);
+    const saw = join(dir, "saw.json");
+    const job = codexJob(t, { ...env, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+    await until(() => /is paused after 10 minutes with nothing to do\. A message wakes it\.\n  Press Enter/.test(job.err));
+    job.child.stdin.end("\n");
+    const [code] = await job.closed;
+    assert.equal(code, 0, job.err);
+    assert.equal(readFileSync(`${saw}.launches`, "utf8").trim().split("\n").length, 2, "Enter started the TUI again");
+  });
 
 test("a paused run whose Enter is refused says so and gives the shell back, its folder removed", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-paused-refused");

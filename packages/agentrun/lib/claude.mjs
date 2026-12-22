@@ -198,11 +198,12 @@ export const CLAUDE = {
       throw error;
     }
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values), say });
+    const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     let shim;
     const attaching = new AbortController();
     try {
       // Claude Code's own id for it: a dotted version ("claude-opus-5.5") it would read as the model before (Opus 5).
-      shim = await startClaudeShim({ runId, attach: attachOf(target, path, { signal: attaching.signal }), started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
+      shim = await startClaudeShim({ runId, attach: attachOf(target, path, { signal: attaching.signal }), idlePaused: async () => (await readRun(AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)])))?.answer?.idle_paused === true, started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
     } catch (error) {
       // The dials the shim was still making (a first history that never came in time): none goes on after.
       attaching.abort();
@@ -229,7 +230,6 @@ export const CLAUDE = {
     let exited = false;
     const close = () => endChild(tui);
     shim.closed.then((how) => !exited && !ended && (how.left ? (left = true) : (closed = how), close()));
-    const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     // Each watching read has WATCH_MS, and any still out when the TUI exits is dropped: a server gone quiet never holds
     // the shell.
     const reads = new AbortController();

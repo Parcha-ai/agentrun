@@ -209,8 +209,10 @@ const MAX_BODY = 16 * 1024 * 1024;
  * conversation could not be read, or the socket closes first, or it is not in within `firstMs`: no TUI should open on an
  * empty conversation, nor wait on one that never comes. `started` is the model the run was started on, where the caller
  * knows it: the run's until its history names one. A connection lost and back within `quietMs` is not spoken of.
+ * `idlePaused()` reads whether the run is paused with nothing to do: asked when a dial after a lost connection is refused,
+ * which a run that paused meanwhile does (a laptop asleep through the pause never hears it said).
  */
-export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, firstMs = 60_000, wakeMs = 120_000 }) {
+export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, firstMs = 60_000, wakeMs = 120_000, idlePaused = async () => false }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -305,6 +307,16 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
   };
 
+  // The run paused: said once, and nothing dials until a person or a message wakes it. Whether a person asked.
+  const pausedHere = () => {
+    paused = true;
+    // A lost connection not yet said: nothing is lost in a pause, and nothing says so after the paused words.
+    clearTimeout(lost);
+    lost = undefined;
+    note(`agentrun: the run is ${PAUSED_WORDS} So does your next message here.`);
+    return untilWoken();
+  };
+
   const dial = async () => {
     let asked = false;
     while (!shut) {
@@ -317,6 +329,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
           // Not up yet (a woken run still waiting for a runner): paused still, and tried again when asked.
           note(error.message);
           asked = await untilWoken();
+          continue;
+        }
+        if (started && !shut && (await idlePaused().catch(() => false)) && !shut) {
+          asked = await pausedHere();
           continue;
         }
         settleFirst.reject(error);
@@ -333,12 +349,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (shut) return;
       asked = false;
       if (started && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) {
-        paused = true;
-        // A lost connection not yet said: nothing is lost in a pause, and nothing says so after the paused words.
-        clearTimeout(lost);
-        lost = undefined;
-        note(`agentrun: the run is ${PAUSED_WORDS} So does your next message here.`);
-        asked = await untilWoken();
+        asked = await pausedHere();
         continue;
       }
       if (!started || !REDIAL.has(code)) {

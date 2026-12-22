@@ -561,6 +561,8 @@ export const CODEX = {
         const read = await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)]));
         const over = endOf(read?.answer);
         if (over) end(over);
+        // Paused while this terminal was not connected to hear it (a laptop asleep): as at the server's close for it.
+        else if (read?.answer?.idle_paused === true) pause();
       }, WATCH_MS);
       ({ code, signal } = await new Promise((resolve) => {
         codex.once("error", (error) => (io.stderr.write(`agentrun codex: ${error.code === "ENOENT" ? "no codex to run (--codex PATH, or CODEX_BIN)" : error.message}\n`), resolve({ code: 1 })));
@@ -569,6 +571,8 @@ export const CODEX = {
       clearInterval(watch);
       reads.abort();
       signals.off();
+      // Codex gave up on a lost connection before a watching read came: a run paused meanwhile is told as one.
+      if (!paused && code !== 0 && !signals.by && !ended && refusedWith === undefined) paused = (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer?.idle_paused === true;
       if (!paused || signals.by || ended || refusedWith !== undefined) break;
       terminal?.restore();
       io.stderr.write(`agentrun codex: run ${runId} is ${PAUSED_WORDS}\n  Press Enter to wake it, or Ctrl-C to leave it paused.\n`);

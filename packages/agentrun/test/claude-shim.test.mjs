@@ -645,3 +645,34 @@ test("a run that pauses before a lost connection's history is back: said paused,
   assert.match(said, /paused after 10 minutes/);
   assert.doesNotMatch(said, /connection to the run was lost/);
 });
+
+test("a run that paused while the connection was lost: the refused dial is told as the pause, and a turn typed wakes it; refused and not paused, it is final", async (t) => {
+  const hub = standIn();
+  const asked = [];
+  const attach = hub.attach;
+  let paused = false;
+  hub.attach = async (options) => {
+    asked.push(options.wake);
+    if (paused && !options.wake) throw new Error("the server refused the run's connection (HTTP 404)");
+    return attach();
+  };
+  const { shim, post, events } = await shimOf(t, hub, { quietMs: 5_000, idlePaused: async () => paused });
+  paused = true;
+  hub.drop(1006);
+  await until(() => shim.paused);
+  const said = JSON.stringify(await events());
+  assert.match(said, /paused after 10 minutes/);
+  assert.doesNotMatch(said, /connection to the run was lost/);
+  const answered = post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } });
+  await until(() => hub.got.length > 0);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await answered).status, 200);
+  assert.deepEqual(asked, [false, false, true]);
+  // Refused with the run not paused: final, in the refusal's words.
+  paused = false;
+  await until(() => !shim.paused);
+  const refused = standIn();
+  const { shim: other } = await shimOf(t, refused, { attach: async (options) => (refused.sockets.length ? Promise.reject(new Error("no session")) : refused.attach(options)), idlePaused: async () => false });
+  refused.drop(1006);
+  assert.equal((await other.closed).error.message, "no session");
+});
