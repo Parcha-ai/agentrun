@@ -25,6 +25,8 @@ export type ResultGuardDeps = {
   /** `until` is when the delivery's own check ends (ms since the epoch): a check waiting its turn gives up before it. */
   check?: (question: ConnectorResultQuestion, signal?: AbortSignal, until?: number) => Promise<ConnectorResultAnswer>;
   decider?: Pick<WebDecider, "guard">; log?: (line: string) => void; signal?: AbortSignal;
+  /** The claim's saved judge key did not open or could not be read: its record says the injection check did not run. */
+  noInjection?: true;
 };
 export type ResultGuardOutcome = {
   action: "deliver" | "withhold"; text: string; retryable?: boolean; sentChars: number;
@@ -132,11 +134,12 @@ function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardO
   try {
     const route = deps.check ? (deps.decider ? "host+direct" : "host") : deps.decider ? "direct" : "none";
     const reason = ceiling ? "operator_jev_ceiling" : skipped ?? result.harm?.reason_class ?? (route === "none" ? "none"
-      : result.retryable ? "unjudged" : result.action === "withhold" ? "refuse" : "allow");
+      : result.retryable ? "unjudged" : result.action === "withhold" ? "refuse" : deps.noInjection ? "injection_not_run" : "allow");
     deps.log?.(logLine("result_guard", {
       mode: deps.mode, surface: `agentrun_${ask.surface}`, run_id: ask.runId, ...(ask.server && { server: ask.server }), tool: ask.tool,
       chars: ask.text.length, sent_chars: result.sentChars,
       ...(result.injection !== undefined && { injection: result.injection }),
+      ...(deps.noInjection && { injection: "not_run" }),
       ...(result.harm && { harm: result.harm.verdict }),
       reason_class: reason, route, judged_chars: result.sentChars,
       ...(route === "none" && { judge: "none" }),

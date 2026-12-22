@@ -3480,6 +3480,15 @@ most 2,048,000 characters between them; one past either is skipped as busy at on
 An invalid `AGENTRUN_WEB_RESULT_GUARD` or `AGENTRUN_RESULT_GUARD` value selects shadow and produces
 one warning per setting per process.
 
+A monid endpoint's answer, a provider's error included, is checked as an MCP result is, before it is
+filed or read. With no verdict in `gate` the held answer is checked once more (not when the first check
+waited its whole time), never calling the endpoint again, then withheld for good. While the server's row
+for the check can't be read, `gate` sends no monid or MCP call and `shadow` sends it unchecked; `gate` sends
+none while its saved judge key can't be read either. A refusal of a monid answer is final, one marked retryable
+too. Where the saved judge key does not open or could not be read, the call's `result_guard` line says
+`injection=not_run`. A delivered answer is not shortened, so a long one's filed copy and a
+script's value hold text past what the check read.
+
 Set `AGENTRUN_WEB_RESULT_GUARD` on the server and any separate runners. The default `shadow` delivers
 the read while the host answers and logs a late refusal as `would_withhold`. In `gate`, a host refusal
 replaces the read with the host's line. A failed host check withholds the read and allows a retry.
