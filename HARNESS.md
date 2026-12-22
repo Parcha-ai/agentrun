@@ -721,8 +721,8 @@ Grok would unpack again is refused, and so is one the run's user can write, as r
 user for each run needs that folder on a read-only mount.
 
 - **Its models**: any model the gateway lists at `GET /v1/models`, named `agent-model/<id>`, and `grok-4.7` when the
-  agent names none. A model the gateway does not list is refused before anything starts. No xAI key of the host's is
-  read. Without a gateway (`AGENT_MODEL_BASE_URL`) a run of it is refused, and says so. Grok asks 128,000 output tokens
+  agent names none. A model the gateway does not list is refused before anything starts (a list that can't be read
+  refuses none). No xAI key of the host's is read. Without a gateway (`AGENT_MODEL_BASE_URL`) a run of it is refused, and says so. Grok asks 128,000 output tokens
   of a model; its proxy holds a request to the model's ceiling on the server's gateway.
 - **Its proxy**: Grok's model table points at a proxy of its own on the run's booking, as Goose's does. Grok's 19 own
   tools are taken out of each request, so its model is offered AgentRun's tools alone, through GetMcpTools and
