@@ -778,6 +778,32 @@ describe("NodeForm, choices from the server", () => {
     await enter(labelled(host, "free argument, JSON")!);
     expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ free: -1, mixed: 2, either: "y" });
   });
+  it("holds a number to its argument's type and bounds however it is given, and an argument of null alone to null", async () => {
+    const COUNT_IN = { type: "object", properties: { count: { type: ["string", "integer"], minimum: 1, maximum: 9 }, none: { type: "null" } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: COUNT_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", { count: "0" }).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    const write = async (label: string, text: string) => {
+      await type(labelled(host, label) as HTMLInputElement, text);
+      await enter(labelled(host, label)!);
+      return errorOf(host, "args");
+    };
+    // A text of 0 is no count the argument takes, so choosing JSON leaves it the text it is.
+    await pick(picker(fieldOf(host, "args"), "count argument")!, "#");
+    expect(onDoc).not.toHaveBeenCalled();
+    expect((labelled(host, "count argument, JSON") as HTMLInputElement).value).toBe("0");
+    const said = [await write("count argument, JSON", "-1"), await write("count argument, JSON", "10"), await write("count argument, JSON", "1.5")];
+    expect(said).toEqual(["count takes a number of at least 1.", "count takes a number of at most 9.", "count takes a whole number."]);
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(await write("count argument, JSON", "3")).toBeNull();
+    expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ count: 3 });
+    await pick(picker(fieldOf(host, "args"), "none argument")!, "*");
+    expect(await write("none argument, typed", "nothing")).not.toBeNull();
+    expect(await write("none argument, typed", "null")).toBeNull();
+    expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ count: 3, none: null });
+  });
   it("saves a typed path argument on Enter, a stray trailing line break dropped: never `inputs/x.pdf\\n`", async () => {
     const PAGES_IN = { type: "object", required: ["path"], properties: { path: { type: "string", description: "The document." } } };
     const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: PAGES_IN } : tool) };

@@ -56,7 +56,7 @@ const takes = (arg: ArgSchema, value: unknown): boolean => {
   const kind = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
   return all.length === 0 || all.includes(kind) || (kind === "number" && all.includes("integer") && Number.isInteger(value));
 };
-const takesText = (arg: ArgSchema): boolean => types(arg).length === 0 || types(arg).includes("string");
+const takesText = (arg: ArgSchema): boolean => allTypes(arg).length === 0 || allTypes(arg).includes("string");
 /** Whether an argument takes text and something else too, so what is typed says which it is. */
 const takesBoth = (arg: ArgSchema): boolean => takesText(arg) && (allTypes(arg).length === 0 || allTypes(arg).some((kind) => kind !== "string"));
 /** What a text of JSON holds, or undefined for any other text. */
@@ -69,12 +69,23 @@ function jsonOf(text: string): { value: unknown } | undefined {
  *  TYPED, and one typed as JSON, for an argument that takes text too, is AS_JSON. */
 const TYPED = "*", AS_JSON = "#", LITERAL = '"';
 
+/** Why an argument takes no such number, by its type and its bounds; undefined for one it takes, and for anything else. */
+function numberProblem(name: string, arg: ArgSchema, value: unknown, words: Labels): string | undefined {
+  if (typeof value !== "number") return undefined;
+  if (types(arg).includes("integer") && !types(arg).includes("number") && !Number.isInteger(value)) return format(words.integerError, { name });
+  if (arg.minimum !== undefined && value < arg.minimum) return format(words.minError, { name, min: arg.minimum });
+  if (arg.maximum !== undefined && value > arg.maximum) return format(words.maxError, { name, max: arg.maximum });
+  return undefined;
+}
+
 /** What a typed value writes, as the argument's type reads it, or why it is not one. Text with a placeholder in it is
  *  written as it is: the run fills it. `asJson`: typed as JSON, for an argument that takes text too. */
 function readArg(name: string, arg: ArgSchema, text: string, asJson: boolean, words: Labels): { ok: true; value: unknown } | { ok: false; message: string } {
   const kinds = types(arg);
   if (text.trim() === "") return { ok: true, value: undefined };
   const json = asJson || !takesText(arg) ? jsonOf(text) : undefined;
+  const problem = json && numberProblem(name, arg, json.value, words);
+  if (problem) return { ok: false, message: problem };
   if (json && (asJson || typeof json.value === "object") && takes(arg, json.value)) return { ok: true, value: json.value };
   if (asJson) {
     const wants = kinds.includes("array") ? words.arrayError : kinds.includes("object") ? words.objectError
@@ -89,12 +100,10 @@ function readArg(name: string, arg: ArgSchema, text: string, asJson: boolean, wo
   if (kinds.includes("boolean") && (text === "true" || text === "false")) return { ok: true, value: text === "true" };
   const number = Number(text);
   if ((kinds.includes("integer") || kinds.includes("number")) && text.trim() !== "" && Number.isFinite(number)) {
-    if (!kinds.includes("number") && !Number.isInteger(number)) return { ok: false, message: format(words.integerError, { name }) };
-    if (arg.minimum !== undefined && number < arg.minimum) return { ok: false, message: format(words.minError, { name, min: arg.minimum }) };
-    if (arg.maximum !== undefined && number > arg.maximum) return { ok: false, message: format(words.maxError, { name, max: arg.maximum }) };
-    return { ok: true, value: number };
+    const wrong = numberProblem(name, arg, number, words);
+    return wrong ? { ok: false, message: wrong } : { ok: true, value: number };
   }
-  return { ok: false, message: format(kinds.includes("boolean") ? words.booleanError : words.numberError, { name }) };
+  return { ok: false, message: format(kinds.includes("boolean") ? words.booleanError : kinds.length ? words.numberError : words.writeJson, { name }) };
 }
 
 /** What a person reads for an argument: the title its schema gives, or its name. */
@@ -149,7 +158,7 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
                   typed(name, as);
                   // The choice says what the value there is, where it can be read as that.
                   const json = as === AS_JSON && typeof current === "string" ? jsonOf(current) : undefined;
-                  if (json && takes(arg, json.value)) set(name, json.value);
+                  if (json && takes(arg, json.value) && !numberProblem(called, arg, json.value, words)) set(name, json.value);
                   else if (both && as === TYPED && current !== undefined && typeof current !== "string") set(name, JSON.stringify(current));
                   else if (!as) set(name, next === "" ? undefined : next.startsWith(LITERAL) ? next.slice(LITERAL.length) : next);
                 }} />
@@ -159,7 +168,7 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
               // as leaving it does, without a line break it ends on (a path's stray one would name another file).
               <DraftText key={choice} one={!takesText(arg)} enterSaves code label={asJson ? `${format(words.argument, { name: called })}, JSON` : format(words.typed, { name: format(words.argument, { name: called }) })}
                 value={current === undefined ? "" : typeof current === "string" ? current : JSON.stringify(current)}
-                placeholder={!asJson && kinds.includes("string") ? words.argText : kinds.includes("array") ? '["…"]' : kinds.join(` ${words.or} `)}
+                placeholder={!asJson && kinds.includes("string") ? words.argText : kinds.includes("array") ? '["…"]' : (kinds.length ? kinds : allTypes(arg)).join(` ${words.or} `)}
                 onCommit={(text) => {
                   const read = readArg(called, arg, text, asJson, words);
                   if (!read.ok) { onError(read.message); return false; }
