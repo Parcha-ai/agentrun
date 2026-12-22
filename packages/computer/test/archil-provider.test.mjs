@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import { ARCHIL_LABEL_VALUE, DISK, fakeArchil, KEY, REGION } from "./fake-archil-sandbox.mjs";
 import { fakeObjects } from "./fake-archil.mjs";
@@ -19,6 +20,7 @@ const load = () => import("../dist/archil.js");
 const descriptors = () => import("../dist/descriptors/index.js");
 const sandboxModule = () => import("../dist/conformance/archil-sandbox.js");
 const { ownerFilter, runLabels } = await import("../dist/labels.js");
+const { releaseOlder } = await import("../dist/janitor.js");
 
 const dir = mkdtempSync(join(tmpdir(), "computer-archil-"));
 const DAEMON_PATH = join(dir, "computerd");
@@ -602,6 +604,51 @@ test("a run's park: release stop pauses an Archil sandbox, its processes and mou
 	assert.equal(made(await again.client.call("process.wait", { id: started.id })).running, true, "the process started before the park still runs");
 	await again.close();
 	made(await provider.release(computer, "delete"));
+});
+
+test("a pause that outlasts its request is read again and counts as parked; attach during it says so, waits, and resumes the same sandbox", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	vendor.holdPauses = true;
+	made(await provider.release(computer, "stop"));
+	assert.equal(vendor.records.get(computer.id).status, "pausing", "the pause goes on past the request");
+	const said = [];
+	const back = provider.attach({ id: computer.id }, { onParking: () => said.push(vendor.records.get(computer.id).status) });
+	await delay(400);
+	assert.deepEqual(vendor.named("resume"), [], "no resume while it is being paused");
+	vendor.endPause(computer.id);
+	assert.equal(made(await back).id, computer.id);
+	assert.deepEqual(said, ["pausing"]);
+	assert.equal(vendor.records.get(computer.id).status, "running");
+	made(await provider.release(computer, "delete"));
+});
+
+test("a sandbox still being paused is neither stopped nor deleted: the delete fails as parking, and takes once the pause ends", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	vendor.holdPauses = true;
+	made(await provider.release(computer, "stop"));
+	const refused = await provider.release(computer, "delete");
+	assert.deepEqual([refused.ok, refused.error?.parking], [false, true], refused.error?.message);
+	assert.deepEqual([...vendor.named("stop"), ...vendor.named("delete")], [], "nothing asked of it that Archil refuses");
+	vendor.endPause(computer.id);
+	made(await provider.release(computer, "delete"));
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
+});
+
+test("a pause that outlasts attach's wait fails as parking, and a new claim's release of older computers leaves it for the janitor when asked to", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10, parkedMs: 200 } }, QUIET);
+	const computer = made(await create(provider, { ...archilSpec(), labels: runLabels(RUN, 1) }));
+	vendor.holdPauses = true;
+	made(await provider.release(computer, "stop"));
+	const late = await provider.attach({ id: computer.id });
+	assert.deepEqual([late.ok, late.error?.parking], [false, true], late.error?.message);
+	const failed = await releaseOlder(provider, RUN, 2);
+	assert.equal(failed.ok, false, "a caller that asks nothing is told it is still there");
+	const left = made(await releaseOlder(provider, RUN, 2, { leaveParking: true }));
+	assert.deepEqual([left.released, left.parking.map((ref) => ref.id)], [[], [computer.id]]);
+	assert.equal(vendor.records.get(computer.id).status, "pausing");
+	vendor.endPause(computer.id);
 });
 
 test("a paused Archil sandbox past its deadline is not resumed by attach: refused, and left as it is for the janitor", async (t) => {

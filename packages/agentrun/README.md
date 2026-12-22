@@ -216,6 +216,10 @@ while the TUI is attached and ends a short while after it leaves; a message (`ag
 continues it. A repo whose bound agents are all on another harness is refused before any run starts: name a Codex
 agent with `--agent`.
 
+If the run's session goes away while the TUI is open (its runner handing the run over, a server restart), the terminal
+says it is reconnecting and comes back by itself, your draft kept. A message sent meanwhile goes back into the box: press
+Enter again once it is back.
+
 A pane is an earlier kind of Codex run, a live session of its own. `agentrun panes ls` lists the agent's panes (name,
 run, CLI, state, folder), and `agentrun panes rm NAME` removes an ended pane and its folder. The server refuses that
 while the pane is live, for `main`, and for a name it doesn't have. Both commands take `--agent AGENT_ID` to name

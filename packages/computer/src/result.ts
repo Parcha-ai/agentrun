@@ -32,6 +32,8 @@ export interface ComputerError {
 	message: string;
 	/** With code vendor: the provider whose vendor failed (docker, daytona, ...), its descriptor's id. */
 	vendor?: string;
+	/** The computer is still being paused, so it was left as it is: it can be resumed or deleted once the pause ends. */
+	readonly parking?: true;
 	/** With code gone, the provider confirmed the machine was deleted or is being deleted. */
 	readonly goneReason?: "provider_deleted";
 	/**
@@ -94,6 +96,7 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		...(code === "refused" && error.code === "refused" && error.spec === true ? { spec: true as const } : {}),
 		// A machine left running stays said whatever the words or code over it: no caller may start another beside it.
 		...(error.left === true ? { left: true as const } : {}),
+		...(error.parking === true ? { parking: true as const } : {}),
 	},
 });
 

@@ -15,7 +15,8 @@
 // The values live in this step's memory only: never in the environment, the journal, a command row or a log line. Both
 // go in `secrets`, for the redaction set. release(), or the claim's signal aborting, drops them (an abort removes the
 // credential too, unless the claim's computer may be left for its runner's next claim: leftAtLoss); a call after that is
-// refused. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
+// refused. One abort keeps them a while: a runner's own close (RunnerClosing) with a computer it keeps, whose park still
+// writes the run's folder; they go at the claim's release, or at claimGone. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
 import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
@@ -57,8 +58,11 @@ export interface ArchilClaimOptions {
    *  kept for another runner's claim at a shutdown (AdapterRun.shutDown). Then
    *  the credential is not removed at the abort: that computer's mount carries it, and the next claim takes it on when it
    *  takes the computer back (inherit), or its release or the left computer's drop (computer-left.ts) removes it. The
-   *  values are dropped all the same. Absent: removed at the abort. */
+   *  values are dropped all the same, but for a RunnerClosing abort (claimGone). Absent: removed at the abort. */
   readonly leftAtLoss?: () => boolean;
+  /** Aborted when keys a runner's close left for a park must go: the claim lost since, or the close's window over. None:
+   *  the keys go at the signal's abort. */
+  readonly claimGone?: AbortSignal;
   /** Makes the disk (default archilDisk): a test's capture. */
   readonly makeDisk?: (options: ArchilDiskOptions) => ArchilDisk;
   /** The run's mount credential, minted when a mount first asks: the run and this claim's epoch (its token user's
@@ -121,6 +125,14 @@ export interface ArchilClaim {
  *  behind the claim's lifetime check. Only the separately minted mount tokens reach a computer. */
 export function archilMount(claim: ArchilClaim) {
   return { mountDisk: () => claim.disk.id, ...(claim.providerKey ? { mountRegion: claim.region, archilKey: claim.providerKey } : {}) };
+}
+
+/** The reason a runner's own close aborts a claim's signal with: the run goes on at a later claim, so a computer it keeps
+ *  is still to be parked. A lost claim's reason is its own (runner.ts ClaimLost). */
+export class RunnerClosing extends Error {
+  constructor() {
+    super("the runner is closing");
+  }
 }
 
 const RELEASED = "the run's Archil keys were released (its loop ended or its claim was lost)";
@@ -306,8 +318,14 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   // where the claim's computer may be left for the runner's next claim (leftAtLoss), its mount keeps it, and whatever
   // becomes of that computer removes it (its release, its left drop, or the next claim's revoke once it took it on).
   const lost = (): void => {
-    release();
-    if (options.leftAtLoss?.() !== true) void revoke().catch(() => undefined);
+    const left = options.leftAtLoss?.() === true;
+    const gone = options.claimGone;
+    // The runner's own close, with a computer it keeps: the park still writes the run's folder and asks its provider for
+    // the pause, so the keys stay until the claim's release, or claimGone (the claim lost, or the close's window over).
+    // No mint, mount or takeover is made with them (the signal is aborted).
+    if (left && options.signal.reason instanceof RunnerClosing && gone && !gone.aborted) gone.addEventListener("abort", release, { once: true });
+    else release();
+    if (!left) void revoke().catch(() => undefined);
   };
   options.signal.addEventListener("abort", lost, { once: true });
   if (options.signal.aborted) lost();
@@ -317,7 +335,10 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     return apiKey;
   } };
   return {
-    takeOverFolder: (folder: string, boxGone: () => Promise<boolean>, signal?: AbortSignal) => takeOverFolder({ control: takeOverControl, diskId: chosen.diskId, folder, boxGone, ...(signal ? { signal } : {}) }),
+    takeOverFolder: async (folder: string, boxGone: () => Promise<boolean>, signal?: AbortSignal) => {
+      if (options.signal.aborted) throw new Error(RELEASED);
+      return takeOverFolder({ control: takeOverControl, diskId: chosen.diskId, folder, boxGone, ...(signal ? { signal } : {}) });
+    },
     disk,
     diskKind: chosen.kind,
     region: settings.region,
@@ -325,7 +346,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     image,
     secrets: held,
     token: async () => {
-      if (released) throw new Error(RELEASED);
+      if (released || options.signal.aborted) throw new Error(RELEASED);
       const mount = options.mount;
       if (mount === undefined) throw new ArchilClaimRefused("This run's Archil claim was made without a mount credential to mint (its run's label and lifetime), so no computer can mount its folder.");
       // An earlier claim's credential (its runner died before removing it) goes first; then this claim's is minted.
@@ -349,7 +370,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       return credential.token;
     },
     viewToken: async () => {
-      if (released) throw new Error(RELEASED);
+      if (released || options.signal.aborted) throw new Error(RELEASED);
       const mount = options.mount;
       if (mount === undefined) throw new ArchilClaimRefused("This run's Archil claim was made without a mount credential to mint (its run's label and lifetime), so no computer can mount the workspace view.");
       asked = true;

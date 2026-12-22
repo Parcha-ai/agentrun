@@ -10,7 +10,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { processAlive } from "@parcha/agentrun-kernel/host";
 import { fileURLToPath } from "node:url";
-import { agent, follow, journalOf, scratch, scratchDir, serve, serverLog } from "./support.mjs";
+import { once } from "node:events";
+import { WebSocket } from "ws";
+import { agent, follow, journalOf, scratch, scratchDir, serve, serverLog, startInProcessRunner } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, recordCliProcessStart } from "./cli-process-start.mjs";
@@ -56,7 +58,7 @@ const field = (status, name) => new RegExp(`^${name}:\\s+(.*)$`, "m").exec(statu
 /** serve with codex on a copy of the stand-in (its process found by that copy's path), its model through `gw`; `standInEnv`
  *  the stand-in's own (fake-app-server.mjs's FAKE_CODEX_* settings); with `childLog`, each run a process of its own (as the
  *  CLI's start runs them), its lines (its step marks among them) on `childLog`. */
-async function codexServe(t, gw, model = "gpt-test", more = {}, { standInEnv = {}, childLog, idleMs } = {}) {
+async function codexServe(t, gw, model = "gpt-test", more = {}, { standInEnv = {}, childLog, idleMs, ownRunners = false } = {}) {
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
   await copyStandIn(standIn);
@@ -74,9 +76,9 @@ async function codexServe(t, gw, model = "gpt-test", more = {}, { standInEnv = {
     AGENT_MODEL_PRICE: "1,2,0.5",
     ...more,
   });
-  const { api, data } = await serve(t, { faux: undefined, ...(childLog ? { childRuns: { log: childLog } } : {}) });
+  const { api, data, url, token } = await serve(t, { faux: undefined, ...(childLog ? { childRuns: { log: childLog } } : {}), ...(ownRunners ? { runner: false } : {}) });
   assert.equal((await api("POST", "/agents", agent("coder", { harness: "codex" }))).status, 201);
-  return { api, standIn, data };
+  return { api, standIn, data, url, token };
 }
 
 test("a codex run whose cap can't cover one request's least is refused before anything reaches the gateway: paused at its cap, at $0, in plain words", { timeout: 90_000 }, async (t) => {
@@ -288,4 +290,44 @@ test("control: a codex run whose model request runs past the harness's quiet bou
   const done = (await api("GET", `/runs/${run.body.run_id}`)).body;
   assert.equal(done.status, "completed", JSON.stringify(done.error));
   assert.equal(done.error, null);
+});
+
+test("a codex run with its terminal attached, its model request in flight when its runner closes, is handed to the next runner, which resumes the turn and ends it: never failed, answered once", { timeout: 120_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const gw = await gateway(t);
+  const { api, data, url, token } = await codexServe(t, gw, "gpt-test", {}, { ownRunners: true });
+  const events = [];
+  const runner = async () => {
+    const one = await startInProcessRunner(data, { childRuns: { log: () => {} }, runnerTiming: { drainMs: 60_000 }, onEvent: (event) => events.push(event.type) });
+    let closed;
+    const close = () => (closed ??= one());
+    t.after(close);
+    return close;
+  };
+  const a = await runner();
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "Say what you did." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  const requested = async (count) => {
+    for (const end = Date.now() + 60_000; gw.seen.length < count; await new Promise((resolve) => setTimeout(resolve, 25))) assert.ok(Date.now() < end, `model request ${count} never came`);
+  };
+  await requested(1);
+  const terminal = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${id}/attach/codex`, token ? { headers: { authorization: `Bearer ${token}` } } : {});
+  t.after(() => terminal.terminate());
+  await once(terminal, "open");
+  // The run's process says it has a client across its channel, which the runner reads at its close.
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  const began = Date.now();
+  await a();
+  assert.ok(Date.now() - began < 50_000, "handed on at once, never drained to its bound");
+  assert.equal(events.includes("drained"), false, "no run was drained: it was handed on as a held one");
+  assert.equal((await api("GET", `/runs/${id}`)).body.status, "working", "handed on still going");
+  await runner();
+  await requested(2);
+  gw.release();
+  await follow(api, id, ["completed", "failed"], { deadlineMs: 60_000 });
+  const ended = (await api("GET", `/runs/${id}`)).body;
+  assert.equal(ended.status, "completed", JSON.stringify(ended));
+  const answers = journalOf(data, id).filter((entry) => entry.kind === "agentrun.message" && entry.data.role === "model");
+  assert.deepEqual(answers.map((entry) => entry.data.text), ["Codex answered."]);
+  assert.equal(gw.seen.length, 2, "the cut request, then the resumed turn's one");
 });

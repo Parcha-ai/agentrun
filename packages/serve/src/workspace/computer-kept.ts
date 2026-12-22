@@ -97,6 +97,9 @@ export const computerLapsedWords = (kind: string): string => `The ${kind} wasn't
  *  computer (computerReadyWords). Names no length. */
 export const keptExpiredWords = (kind: string): string => `The time to keep the ${kind} has expired.`;
 
+/** The run's timeline line while its claim waits for the kept computer's pause to end before it takes it back. */
+export const returningWords = (kind: string): string => `Getting your ${kind} back…`;
+
 /** Why the run's computer at its resume is a new one: the one kept at its park was pinned to the runner that kept it
  *  (pinnedOf), that runner was gone by the resume, and the claiming runner could not reach it. Never names the runner:
  *  a runner's name carries its host's. */
@@ -391,6 +394,14 @@ async function tried<T>(work: () => Promise<T>): Promise<T> {
 export async function takeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, kept: Kept, epoch: number, claim?: Claim): Promise<Kept | undefined> {
   const taking = rowOf(keptEvents.take(kept, epoch));
   return (await settings.replaceIf(keptKeyOf(runId), rowOf(kept), taking, claim)) ? taking : undefined;
+}
+
+/** The claim that marked `taking` (takeKept) was cut before it reached its machine: the mark taken off, only while the
+ *  row still reads so, so the run's next claim takes the machine back. Under `claim` (the store's fence): a claim that
+ *  lost the run leaves the row marked, since the next claim may have read it so and gone on on a new machine, and the old
+ *  one then ends at its time. */
+export async function untakeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, taking: Kept, claim: Claim): Promise<boolean> {
+  return tried(() => settings.replaceIf(keptKeyOf(runId), taking, rowOf({ ...taking, taking: undefined } as unknown as Kept), claim));
 }
 
 /** The claim that marked `taking` (takeKept) reached its machine: the row taken off, only while it still reads so. True

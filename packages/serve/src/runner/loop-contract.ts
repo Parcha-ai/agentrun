@@ -359,6 +359,8 @@ export interface LoopDeps {
    *  closing: its next poll may claim the run again, so the run's spec leaves its computer running for that claim
    *  (spec-holds.ts, computer-left.ts). Absent: no, and a lost claim's computer goes as before. */
   claimLost?: () => boolean;
+  /** ArchilClaimOptions.claimGone: aborted when the claim is lost, or the runner's close window is over. */
+  claimGone?: AbortSignal;
   /** Whether any client is attached to the run's front, told as that changes: what heldForClients answers. In a run's own
    *  process it is across the channel; absent in the runner's own process. */
   clientsAttached?: (attached: boolean) => void;
