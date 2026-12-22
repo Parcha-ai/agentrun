@@ -641,6 +641,20 @@ test("a look that tells a refused cut does not settle it in the same answer: kil
   assert.equal(tally.dispatches, 2, "call-0 once, then the deliberate repeat");
 });
 
+test("a batch fenced after validation but before its first action can run after restart", async (t) => {
+  const batch = ["run", { actions: [{ op: "click", id: "0-1" }, { op: "click", id: "0-2" }] }];
+  const env = { REAL_TOOLS: "1", QUIET_OBSERVER: "1", ACTIONS: "deny" };
+  const { seen, tally } = await scenario(t, {
+    script: [batch, batch, "browser_release"], cutAt: "run-answered",
+    env: { ...env, LOSE_HOLD_ON_CHECK: "1" }, env2: env,
+    between: backend => assert.equal(backend.tally().dispatches, 0),
+  });
+  assert.equal(seen[0].isError, true, "the first answer was interrupted before it was saved");
+  assert.equal(seen[1].isError, false, seen[1].text);
+  assert.equal(seen[1].details?.pendingEffect, undefined);
+  assert.equal(tally.dispatches, 2, "both actions ran once after restart");
+});
+
 test("a lost observer with no saved rows leaves the action uncertain after restart", async (t) => {
   const submit = ["run", { code: "await page.click('#submit')" }];
   const env = { REAL_TOOLS: "1", QUIET_OBSERVER: "1", ACTIONS: "allow" };

@@ -1476,16 +1476,23 @@ test("a run that reached the page before a hold fenced its later driver call kee
   assert.deepEqual([record.state, record.pendingEffect?.callId, record.pendingEffect?.finished], ["held", "call-1", true], "its entry stays: a resumed run must look before repeating it");
 });
 
-test("a fenced driver counts the calls it lets through; a call made after the fence moved is a FenceRefusal and is not counted", async () => {
+test("a fenced driver counts dispatched runs and uploads but excludes validation and refusals", async () => {
   let mark;
   const seen = [];
-  const driver = fenced({ run: async (input) => { seen.push(input); return input; } }, 1, () => mark);
+  const driver = fenced({
+    checkActions: async () => {},
+    run: async (input) => { seen.push(input); return input; },
+    setInputFiles: async selector => { seen.push(selector); },
+  }, 1, () => mark);
+  await driver.checkActions([]);
   assert.equal(passedThrough(driver), 0);
   assert.equal(await driver.run("a"), "a");
   assert.equal(passedThrough(driver), 1);
+  await driver.setInputFiles("#file");
+  assert.equal(passedThrough(driver), 2);
   mark = { fence: 2, failure: { ok: false, code: "waiting_for_human", retryable: false, effect: "none", message: "held" } };
   await assert.rejects(driver.run("b"), (error) => error instanceof FenceRefusal && error.failure.code === "waiting_for_human");
-  assert.deepEqual([passedThrough(driver), seen], [1, ["a"]]);
+  assert.deepEqual([passedThrough(driver), seen], [2, ["a", "#file"]]);
   assert.equal(passedThrough({ run: async () => {} }), null, "a driver that is not fenced counts nothing");
 });
 
@@ -1496,6 +1503,7 @@ for (const code of ["browser_unavailable", "waiting_for_human"]) {
     const mark = () => sent.length > 0 && code === "waiting_for_human" ? { fence: 1, failure } : undefined;
     const refusal = () => sent.length > 0 && code === "browser_unavailable" ? failure : undefined;
     const driver = fenced({
+      checkActions: async () => {},
       async run({ actions }) { sent.push(...actions); return "[ok] click"; },
       movedTab: () => false,
       url: async () => START,
@@ -1540,7 +1548,6 @@ test("synchronous driver methods retain their contracts after a fence or live-vi
   }, gates);
   for (const driver of [
     fenced(raw, 0, () => ({ fence: 1, failure })),
-    fenced(raw, 0, () => undefined, () => browserFailure("browser_unavailable", "Observer unavailable.")),
     await inspect({}, portOf(raw), callOf()),
   ]) {
     assert.equal(driver.movedTab(), false);
@@ -1548,6 +1555,37 @@ test("synchronous driver methods retain their contracts after a fence or live-vi
     await assert.rejects(driver.snapshot(), FenceRefusal);
   }
   assert.equal(forgotten, 1);
+  const current = fenced(raw, 0, () => undefined, () => browserFailure("browser_unavailable", "Observer unavailable."));
+  assert.equal(current.movedTab(), false);
+  assert.equal(current.forgetSnapshots(), undefined);
+  assert.equal(forgotten, 2);
+  await assert.rejects(current.snapshot(), FenceRefusal);
+});
+
+test("a person's input invalidates snapshot ids even while interception is unavailable", async () => {
+  const gates = createDrivingGates();
+  let holding = true;
+  const page = pageDriver(fakeStagehand({ url: START }), { batchMs: 5000 });
+  const driver = fenced(page, 0, () => undefined, () => holding ? undefined : browserFailure("browser_unavailable", "Observer unavailable."));
+  const port = portOf(driver);
+  const gate = gates((await port.session()).tag);
+  const run = drivingGuard(pageTools().run, gates);
+  const click = { actions: [{ op: "click", id: "0-1" }] };
+  await driver.snapshot();
+  gate.take();
+  assert.equal(gate.input(), "driving");
+  gate.give();
+  holding = false;
+  const blocked = await run(click, port, callOf());
+  assert.equal(failure(blocked.content[0].text).code, "browser_unavailable");
+  await assert.rejects(driver.checkActions(click.actions), FenceRefusal);
+  holding = true;
+  const stale = await run(click, port, callOf({ callId: "c2" }));
+  assert.equal(stale.isError, true, stale.content[0].text);
+  assert.equal(failure(stale.content[0].text).code, "stale_snapshot");
+  await driver.snapshot();
+  const fresh = await run(click, port, callOf({ callId: "c3" }));
+  assert.notEqual(fresh.isError, true, fresh.content[0].text);
 });
 
 test("a journal entry in the shape an earlier build wrote (no prior, no toldBy) still resumes: told once, and one that build marked told is told once more", async (t) => {

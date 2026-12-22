@@ -350,9 +350,8 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
   }
 
   /** A replay-unsafe action is journaled before it acts and marked finished after; the entry stays until a later call
-   *  settles it, so a process that dies before pi commits the answer leaves a cut for the resumed run. One that a hold
-   *  fenced before any of its driver calls got through never reached the page: its entry is settled at once, as not sent,
-   *  so no look is owed for it in this process or a resumed one. */
+   *  settles it, so a process that dies before pi commits the answer leaves a cut for the resumed run. A fence refusal
+   *  before the driver receives a run or upload settles the entry as unsent, even if the driver validated the batch. */
   async function dispatched(tool: string, port: CustodyPort<PageDriver>, call: ToolCall, s: Session, key: string, action: () => Promise<ToolOutput>): Promise<ToolOutput> {
     await port.dispatching({ callId: call.callId, ...(tool === "browser_upload" ? { tool } : {}), codeSha: key, url: s.record.lastUrl, observed: s.effects?.holding === true, watched: s.effects != null });
     const before = passedThrough(s.driver);

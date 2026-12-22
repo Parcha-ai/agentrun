@@ -143,8 +143,8 @@ export function refuseDriverCall(key: PropertyKey, failure: BrowserFailure): Pro
   return Promise.reject(error);
 }
 
-const PASSED = Symbol("calls that passed the fence");
-/** How many calls a fenced driver has let through; null for a driver that is not fenced. */
+const PASSED = Symbol("actions that passed the fence");
+/** How many journaled actions reached the driver, excluding validation. Null for an unfenced driver. */
 export const passedThrough = (driver: object): number | null => (driver as { [PASSED]?: number })[PASSED] ?? null;
 
 export function fenced<D extends BrowserDriver>(driver: D, fence: number, mark: () => FenceMark | undefined, refusal?: () => BrowserFailure | undefined): D {
@@ -158,9 +158,12 @@ export function fenced<D extends BrowserDriver>(driver: D, fence: number, mark: 
       if (key === "movedTab") return value.bind(target);
       return (...args: unknown[]) => {
         const moved = mark();
-        const refused = moved && moved.fence > fence ? moved.failure : refusal?.();
+        if (moved && moved.fence > fence) return refuseDriverCall(key, moved.failure);
+        // Dropping local ids after a person's input needs the current session, but no page access.
+        if (key === "forgetSnapshots") return value.apply(target, args);
+        const refused = refusal?.();
         if (refused) return refuseDriverCall(key, refused);
-        passed += 1;
+        if (key === "run" || key === "setInputFiles") passed += 1;
         return value.apply(target, args);
       };
     },

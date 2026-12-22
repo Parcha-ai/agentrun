@@ -9,3 +9,5 @@ Cancelling an observer connection also stops a pending WebSocket handshake. Unde
 When a child frame joins, concurrent calls wait for interception setup without interrupting an existing approval. Releasing or closing the browser ends these waits without waiting for a frame to reply.
 
 If interception becomes unavailable or the browser changes hands between actions, the batch reports how many actions ran. An action that opened another tab still reports the tab change.
+
+After a person uses the browser, old snapshot IDs expire even during an interception gap. A batch refused before its first action can be retried after restart.
