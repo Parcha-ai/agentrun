@@ -13,7 +13,7 @@
 import { attachOf, refusal } from "./claude.mjs";
 import { endedFirst, QUIET, startingSignals } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, call, cancelUnattached, endOf, ID, paneUp, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, call, cancelUnattached, endOf, goOn, ID, paneUp, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes when there is none to run. */
 export const PI_MODEL = "particle-1";
@@ -128,7 +128,7 @@ export const PI = {
       if (status || how.closed.reason === "the run ended") finished = { status };
     }
     if (finished) {
-      io.stderr.write(`${say}: run ${runId} ended${finished.status ? ` (${finished.status})` : ""}: its pi session with it\n`);
+      io.stderr.write(`${say}: run ${runId} ended${finished.status ? ` (${finished.status})` : ""}: its pi session with it${goOn(finished.status, runId, targetFlags(values))}\n`);
       return 0;
     }
     const back = againCommand(say, values, runId, agent);
@@ -142,7 +142,7 @@ export const PI = {
       } else io.stderr.write(`${say}: ${words}\n  To attach again: ${back}\n`);
       return 1;
     }
-    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId} --content TEXT, or the console\n`);
+    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId} --content TEXT${targetFlags(values)}, or the console\n`);
     return 0;
   },
 };
