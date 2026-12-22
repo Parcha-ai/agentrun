@@ -49,6 +49,7 @@ async function working(store, id, startedAt = 1) {
     }
   };
   return {
+    epoch: () => claim.epoch,
     book: (use) => session(TOOL_SESSION, async (sessions, writer) => use(await runCap({ sessions, capUsd: () => 100, modelOf: () => undefined }).tools(writer))),
     decide: () => session("decisions", (_, writer) => writer.append([{ kind: "runner.request", data: { turn: 1, model: "decision:abc" } }])),
     /** The claim is let go and the run claimed again: its next turn. */
@@ -168,4 +169,57 @@ test("without spend the light list answers as before, and spend takes true alone
   for (const bad of [`${LIGHT}&spend=false`, `${LIGHT}&spend=`, `${SPEND}&spend=true`]) {
     assert.equal((await api("GET", bad)).status, 400, bad);
   }
+});
+
+/** The run ended, and /usage's billable paid tools summed by charger. */
+async function billedTools(api, run, id) {
+  await run.end();
+  const usage = await api("GET", `/runs/${id}/usage`);
+  assert.equal(usage.status, 200, JSON.stringify(usage.body));
+  const tools = usage.body.lines.filter((line) => line.meter === "tools");
+  return { tools, billed: byKey(tools.filter((line) => line.billable && !line.absorbed && !line.on_model_key), (l) => l.charged_by, (l) => l.usd) };
+}
+
+test("a call still out when the run ends is in neither the last live figure nor what /usage bills", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await run.book(async (paid) => {
+    await call(paid, "a", 0.01);
+    await call(paid, "out", undefined, { chargedBy: "exa" });
+  });
+  await listingSettled();
+  const last = (await spendOf(api, "one")).tools;
+  assert.deepEqual(last, { incomplete: false, lines: [{ turn: 1, charged_by: "parallel", usd: "0.01" }] });
+  const { tools, billed } = await billedTools(api, run, "one");
+  assert.ok(tools.some((line) => line.charged_by === "exa" && line.billable === false), JSON.stringify(tools));
+  assert.deepEqual(byKey(last.lines, (l) => l.charged_by, (l) => l.usd), billed);
+});
+
+test("an operator-paid decision call is left out, never above what /usage bills, and marks the tools incomplete", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await run.book(async (paid) => {
+    await call(paid, "a", 0.01);
+    await call(paid, "ranked", 0.05, { chargedBy: "typesafe" });
+  });
+  await store.settings.put("runner-jev.one", { spent: 50_000, epoch: run.epoch(), decisions: { [run.epoch()]: { calls: 1, usd: 0.05, billable: false } } });
+  await listingSettled();
+  const last = (await spendOf(api, "one")).tools;
+  assert.deepEqual(last, { incomplete: true, lines: [{ turn: 1, charged_by: "parallel", usd: "0.01" }] });
+  const { billed } = await billedTools(api, run, "one");
+  assert.deepEqual(billed, { parallel: 0.01 });
+});
+
+test("a held value in a charger's or a computer provider's name is redacted", { timeout: 120_000 }, async (t) => {
+  const held = "plain-held-value-0123456789";
+  withEnv(t, { OPENAI_API_KEY: held });
+  const { api, store, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await run.book((paid) => call(paid, "a", 0.01, { chargedBy: held }));
+  await store.computerIntervals.opened(computer("one", "c", Date.now() - 1000, { provider: held }));
+  await listingSettled();
+  const spend = await spendOf(api, "one");
+  assert.deepEqual(spend.tools.lines.map((line) => line.charged_by), ["[redacted]"]);
+  assert.deepEqual([...new Set(spend.time.lines.map((line) => line.provider))], ["[redacted]"]);
+  assert.ok(!JSON.stringify(spend).includes(held));
 });
