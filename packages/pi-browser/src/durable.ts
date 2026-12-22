@@ -353,9 +353,9 @@ async function attachLive<D extends PageDriver>(c: Custody<D>, scope: Scope, rec
   // tearing down that call's hold, even when this read is cancelled or the child fails to attach.
   if (held && needsHold(actions) && observer && !observer.closed && !observer.holding) {
     await observer.waitForInterception(setupSignal(scope, signal));
-    scope.released?.throwIfAborted();
-    signal.throwIfAborted();
   }
+  scope.released?.throwIfAborted();
+  signal.throwIfAborted();
   if (held && !observer?.closed && !c.held.watch(record.tag)?.closed && (!needsHold(actions) || observer?.holding)) return held;
   if (held && needsHold(actions) && observer?.inUse && !observer.closed) throw new BrowserFailureError(noHold);
   if (held) await c.held.detach(record.tag);
@@ -616,9 +616,12 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
   };
   // Keep the original observer even if another call reconnects before this one finishes.
   let observer: EffectObserver | null | undefined;
+  let dropped = false;
   const unrecorded = new Set<string>();
   const port: CustodyPort<D> = {
     session: (signal) => attach(async scope => {
+      // A reconnect can spend its whole budget queued behind another acquisition.
+      signal?.throwIfAborted();
       const ran = await api.memo<string>(memo("ran"), context);
       if (ran !== undefined) {
         const record = (await stateOf(c, scope)).sessions.find((r) => r.tag === ran);
@@ -713,6 +716,8 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
       if (!record || (record.state !== "held" && !open(record))) return { released: false, lastUrl: record?.lastUrl ?? null };
       const kept = keptReason(record, c.options.gates ?? drivingGates);
       if (kept) return { released: false, lastUrl: record.lastUrl, kept };
+      // dropped() removed our driver. A driver here now belongs to a successful concurrent acquisition.
+      if (dropped && c.held.driver(record.tag)) return { released: false, lastUrl: record.lastUrl, reconnected: true };
       await scope.commit(async (tx) => {
         await c.store.requestRelease(tx, rowOf(scope.cid, record), "lost", now());
         c.store.addNotice(await tx.doc(c.Sessions, scope.cid), notices.unreachable(record.lastUrl));
@@ -723,7 +728,10 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
     }),
     dropped: () => c.serial.run(key, async () => {
       const record = currentRecord(await stateOf(c, scope), scope.plane);
-      if (record) await c.held.detachDriver(record.tag);
+      if (record) {
+        await c.held.detachDriver(record.tag);
+        dropped = true;
+      }
     }),
     hold: (requestId) => c.serial.run(key, async () => {
       const record = currentRecord(await stateOf(c, scope), scope.plane);

@@ -104,8 +104,8 @@ export interface CustodyPort<D extends BrowserDriver = BrowserDriver> {
   resume(notice: string | null): Promise<void>;
   /** The provider still runs the session but every reconnect within the budget failed: custody releases it as `lost` (so a
    *  stuck session stops billing) and tells the next call, which opens a fresh one. `kept`: a person holds or drives it, so
-   *  it stays. */
-  unreachable(): Promise<{ released: boolean; lastUrl: string | null; kept?: "held" | "viewing" | "person_driving" }>;
+   *  it stays. `reconnected`: another call restored the connection, so this call leaves it open. */
+  unreachable(): Promise<{ released: boolean; lastUrl: string | null; kept?: "held" | "viewing" | "person_driving"; reconnected?: boolean }>;
   /** Holds the session, asks the host's handoff port for a person, and waits for its answer; a rerun waits on the same
    *  request. */
   handoff(ask: { requestId: string; instruction: string; completionCondition: string }, signal?: AbortSignal): Promise<{ outcome: HandoffOutcome; reason?: string } | { refused: string }>;

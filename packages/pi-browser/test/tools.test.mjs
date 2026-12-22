@@ -764,6 +764,91 @@ test("durable ask refuses pauses before the first recording and approves during 
   assert.deepEqual(sessions.sessions[0].pendingEffect.sent.map(row => row.held), ["allowed"]);
 });
 
+test("a working connection delivered after the reconnect deadline stays open without a late read", async () => {
+  let reads = 0, releases = 0;
+  const port = portOf({ snapshot: async () => { if (++reads === 1) throw lostConnection(); return "page"; } });
+  const tools = pageTools({ reconnect: { budgetMs: 50, tryMs: 10, backoffMs: [] } });
+  const out = await tools.snapshot({}, {
+    ...port,
+    session: async signal => {
+      const connected = await port.session();
+      if (signal && !signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      return connected;
+    },
+    unreachable: async () => { releases++; return { released: true }; },
+  }, callOf());
+  assert.deepEqual([reads, releases], [1, 0]);
+  const result = failure(out.content[0].text);
+  assert.deepEqual([result.code, result.retryable], ["browser_unavailable", true]);
+});
+
+for (const mode of ["expired", "cancelled", "in budget"]) {
+  test(`a reconnect queued behind a child frame respects the read deadline (${mode})`, { timeout: 10000 }, async (t) => {
+    const enabling = Promise.withResolvers();
+    const reattaching = Promise.withResolvers();
+    const { backend, provider, wire } = await interceptedBrowser(t, m => {
+      if (m.method !== "Fetch.enable" || m.sessionId !== "S2") return false;
+      enabling.resolve(m.id);
+      return true;
+    });
+    const driver = async target => {
+      const page = await fakeDriver(backend)(target);
+      if (backend.tally().attaches === 2) reattaching.resolve();
+      return page;
+    };
+    const controller = new AbortController();
+    const read = pageTools({ reconnect: { budgetMs: mode === "expired" ? 100 : 5000, tryMs: 50, backoffMs: [] } }).snapshot;
+    let parallel, child, page, acquired = false;
+    const snapshot = async (args, port, call) => {
+      const out = await read(args, {
+        ...port,
+        dropped: async () => {
+          await port.dropped();
+          wire.send({ method: "Target.attachedToTarget", params: {
+            sessionId: "S2", targetInfo: { targetId: "T2", type: "iframe", url: START }, waitingForDebugger: false,
+          } });
+          child = await enabling.promise;
+          // The other acquisition queues first and reattaches the driver under the retained observer.
+          parallel = port.session().then(s => s.driver.page());
+          await reattaching.promise;
+        },
+        session: async signal => {
+          if (!signal) return port.session();
+          const pending = port.session(signal);
+          const finish = () => wire.send({ id: child, result: {} });
+          if (mode === "in budget") finish();
+          else signal.addEventListener("abort", finish, { once: true });
+          if (mode === "cancelled") controller.abort();
+          const ready = await pending;
+          acquired = true;
+          return ready;
+        },
+      }, { ...call, signal: controller.signal });
+      page = await parallel;
+      return out;
+    };
+    droppingOnce(backend).drop();
+    const { texts, seen, sessions } = await session(t, [["snapshot"], ["browser_read"]], {
+      backend, provider, driver, policy: { actions: "ask" }, tools: { snapshot },
+    });
+    assert.equal(page.title, ARTICLE.title);
+    assert.equal(acquired, mode === "in budget");
+    assert.equal(backend.dispatched.filter(row => row.op === "snapshot").length, mode === "in budget" ? 1 : 0);
+    if (mode === "in budget") assert.match(texts[0], /Acme Corp/);
+    else {
+      assert.equal(seen[0].isError, true, texts[0]);
+      const result = failure(texts[0]);
+      assert.equal(result.code, mode === "expired" ? "browser_unavailable" : "aborted");
+      if (mode === "expired") assert.equal(result.retryable, true);
+    }
+    assert.match(texts[1], /Acme Corp/);
+    assert.equal(sessions.sessions.length, 1);
+    assert.equal(sessions.sessions[0].state, "live");
+    assert.equal(backend.tally().attaches, 2);
+    assert.equal(wire.upgrades.length, 1);
+  });
+}
+
 for (const mode of ["reuse", "reconnect", "decline", "reconnect-decline", "cancel", "detach"]) {
   test(`a child joining during an approval preserves the parent hold on ${mode}`, { timeout: 10000 }, async (t) => {
     const asked = Promise.withResolvers();

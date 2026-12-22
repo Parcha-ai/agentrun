@@ -112,6 +112,7 @@ const DROPPED_FOR_GOOD = "The connection to your browser session dropped and cou
 const HUNG_PAGE = "After a fresh connection to your browser session, the page still did not answer this call: the page itself is stuck, not the browser. Call browser_relaunch for a fresh session (its pages and cookies are gone), then open the page again.";
 const DROPPED_RELEASED = "The connection to your browser session dropped and could not be re-established, so that session was released: a session that stops answering keeps running and billing. Your next browser call opens a fresh one, without the old pages or cookies; browser_relaunch opens it now. Or use web_fetch.";
 const KEPT_FOR_PERSON = "The browser is held for a person, and its connection could not be re-established; it is kept for them. Wait for them to finish, or use web_fetch.";
+const RECONNECTED_LATE = browserFailure("browser_unavailable", "The browser reconnected too late for this read. Retry the read on the open session.", { retryable: true });
 const RELAUNCH_NEXT = { action: "browser_relaunch" as const, note: "Call browser_relaunch for a fresh session now, or make your next browser call, which opens one." };
 /** The same remedy for a session custody did not release (a stuck page, or a release that failed): the next ordinary call would use it. */
 const RELAUNCH_ONLY = { action: "browser_relaunch" as const, note: "Call browser_relaunch for a fresh session; this one is still attached, and your next browser call would use it." };
@@ -364,7 +365,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
 
   /** Reconnects a dropped session: the first try at once, then each backoff step while a whole try still fits in the budget
    *  and the call lasts. A refusal that is not a dropped browser (an abort, credentials) ends the tries. */
-  async function reconnect(port: CustodyPort<PageDriver>, call: ToolCall): Promise<{ session: Session } | { error: unknown }> {
+  async function reconnect(port: CustodyPort<PageDriver>, call: ToolCall): Promise<{ session: Session } | { error: unknown } | { late: true }> {
     const until = Date.now() + timings.budgetMs;
     let error: unknown = null;
     for (const wait of [0, ...timings.backoffMs]) {
@@ -380,7 +381,13 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       // reconnect in progress keeps the process alive (AbortSignal.timeout's timer does not, and Node 22 then drains).
       const deadline = new AbortController();
       const timer = setTimeout(() => deadline.abort(new DOMException("the reconnect's budget ran out", "TimeoutError")), Math.max(0, until - Date.now()));
-      try { return { session: await port.session(call.signal ? AbortSignal.any([call.signal, deadline.signal]) : deadline.signal) }; } catch (failed) { error = failed; } finally { clearTimeout(timer); }
+      try {
+        const session = await port.session(call.signal ? AbortSignal.any([call.signal, deadline.signal]) : deadline.signal);
+        if (call.signal?.aborted) break;
+        // An adapter can deliver a working session after the deadline. Keep it, but do not retry the read.
+        if (deadline.signal.aborted || Date.now() >= until) return { late: true };
+        return { session };
+      } catch (failed) { error = failed; } finally { clearTimeout(timer); }
       // The budget ran out, not the call: that is a reconnect that failed, and the session goes on to be released as lost.
       if (deadline.signal.aborted && !call.signal?.aborted) { error = new BrowserFailureError(browserFailure("browser_unavailable", "The browser did not answer a reconnect within its budget.")); break; }
       if (notDropped(error)) break;
@@ -484,6 +491,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       }
       if (effectful) return fail({ ...failure, retryable: true, message: DROPPED_RUN });
       const reconnected = await reconnect(port, call);
+      if ("late" in reconnected) return fail(RECONNECTED_LATE);
       if ("session" in reconnected) {
         try { return await looked(await body(reconnected.session, news)); } catch (retried) {
           const failure = await failureOf(retried, effectful, port, call, action);
@@ -493,9 +501,9 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       }
       const refused = await failureOf(reconnected.error, effectful, port, call, action);
       if (refused.code === "aborted" || refused.code === "auth") return fail(refused);
-      // Every try failed while the provider still runs it: that session is released as lost (it would keep billing), unless a
-      // person holds or drives it, and the next call opens a fresh one.
+      // Release an unreachable session unless a person needs it or another call has already reconnected.
       const left = await port.unreachable().catch(() => null);
+      if (left?.reconnected) return fail(RECONNECTED_LATE);
       if (left?.kept) return fail({ ...refused, code: "browser_unavailable", retryable: false, message: KEPT_FOR_PERSON });
       return fail({ ...refused, code: "browser_unavailable", retryable: false, message: left?.released ? DROPPED_RELEASED : DROPPED_FOR_GOOD, next: left?.released ? RELAUNCH_NEXT : RELAUNCH_ONLY });
     }
