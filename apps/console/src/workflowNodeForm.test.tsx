@@ -10,6 +10,7 @@ vi.mock("@dsl/edit", async (actual) => {
 });
 import { workflowGraph } from "@dsl/graph";
 import { WORKFLOW_NODE_KINDS } from "@dsl/vocabulary";
+import { resultPathMissing } from "@dsl/workflow-predicate-diagnostics";
 import { Checkbox as ConsoleCheckbox, Field as ConsoleField, Input as ConsoleInput, Textarea as ConsoleTextarea } from "@/components/ui/field";
 import { Picker as ConsolePicker } from "@/components/ui/picker";
 import { Switch as ConsoleSwitch } from "@/components/ui/switch";
@@ -1992,6 +1993,17 @@ describe("conditions and required fields in the step panel", () => {
     expect(document.activeElement).toBe(label);
   });
 
+  it("offers a loop the field its own code step returns, with no warning", async () => {
+    const host = mount(allKinds, "/root/steps/11");
+    const until = fieldOf(host, "until");
+    expect(until.querySelector("[data-unset]")).toBeNull();
+    const field = picker(until, "Field")!;
+    expect(field.getAttribute("data-value")).toBe("flag");
+    const offered = (await optionsOf(field)).map((option) => option.value);
+    expect(offered).toContain("flag");
+    expect(offered).not.toContain("tick");
+  });
+
   it("does not add a rule to an existing sift, even on blur", async () => {
     const onDoc = vi.fn<Edit>();
     const original = JSON.stringify(allKinds);
@@ -2081,6 +2093,17 @@ describe("conditions and required fields in the step panel", () => {
     expect(at(onDoc.mock.lastCall![0], gate).when).toEqual({ ...rule, values: [20, 3] });
   });
 
+  it("offers a poll only the paths into its result that the server's check accepts, a list's items among them", async () => {
+    const path = "/root/steps/0";
+    const Job = { type: "object", properties: { state: { type: "string" }, page: { $ref: "#/definitions/Page" }, pages: { type: "array", items: { $ref: "#/definitions/Page" } } } };
+    const Page = { type: "object", properties: { ready: { type: "boolean" } } };
+    const doc = { v: 2, name: "poll", schemas: { Job, Page }, output: { schemaId: "Job", path: "job" }, root: { node: "chain", steps: [
+      { node: "call", label: "job", via: "tool", tool: "jobs.get", out: "Job", as: "job", deadline_s: 5, poll: { until: { predicate: "field_true", path: "" }, interval_s: 1, deadline_s: 5 } },
+    ] } } as WorkflowDocument;
+    const offered = (await optionsOf(picker(fieldOf(mount(doc, path), "poll"), "Field")!)).map((option) => option.value);
+    expect(offered).toEqual(expect.arrayContaining(["state", "page.ready", "pages.0.ready"]));
+    expect(offered.filter((name) => name && name !== "$other" && resultPathMissing(Job, name))).toEqual([]);
+  });
   it("keeps both poll tests mechanical and preserves the interval and deadline", async () => {
     const path = "/root/steps/1";
     const call = { node: "call", label: "fetch", via: "tool", tool: "fetch", as: "result", out: "Verdict", deadline_s: 60 };

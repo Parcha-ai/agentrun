@@ -95,13 +95,13 @@ const refuses = (run, code, path) => assert.throws(run, (error) => {
 
 // ---- the module ------------------------------------------------------------------------------------------------------
 
-test('the module bundles for a browser: it imports only the node-free graph and vocabulary modules', async () => {
+test('the module bundles for a browser: it imports only the node-free graph, vocabulary and code reader, whose parser is the one package in it', async () => {
   const at = here('../dist/edit.js');
   const text = readFileSync(at, 'utf8');
-  for (const line of text.match(/^\s*import\b.*$|^\s*export\b.*\bfrom\s*["'].*$/gm) ?? []) assert.match(line, /from "\.\/(graph|vocabulary)\.js";$/, line);
+  for (const line of text.match(/^\s*import\b.*$|^\s*export\b.*\bfrom\s*["'].*$/gm) ?? []) assert.match(line, /from "\.\/(graph|vocabulary|code-output)\.js";$/, line);
   assert.doesNotMatch(text, /\bimport\s*\(|\brequire\s*\(/);
   const result = await build({ entryPoints: [fileURLToPath(at)], bundle: true, platform: 'browser', format: 'esm', write: false, logLevel: 'silent', metafile: true });
-  assert.deepEqual(Object.keys(result.metafile.inputs).map((input) => input.replace(/^.*\//, '')).sort(), ['edit.js', 'graph.js', 'vocabulary.js']);
+  assert.deepEqual(Object.keys(result.metafile.inputs).map((input) => input.replace(/^.*\//, '')).sort(), ['acorn.mjs', 'code-output.js', 'edit.js', 'graph.js', 'vocabulary.js']);
   assert.doesNotMatch(result.outputFiles[0].text, /["']node:|\bBuffer\b|\beval\s*\(|new\s+Function\b/);
 });
 

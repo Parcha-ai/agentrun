@@ -133,7 +133,7 @@ const names = (list) => list.map(({ name, from }) => `${name} <- ${from}`);
 test('namesInScope lists what a node may read: the input, the keys written before it in scope with their sidecars, and a map body\'s item', () => {
   assert.deepEqual(names(edit.namesInScope(keyed, '/root/steps/1')), ['topic <- input', 'items <- input', 'draft <- /root/steps/0']);
   const grade = names(edit.namesInScope(keyed, '/root/steps/3/body/steps/1'));
-  for (const name of ['item <- engine', 'item_index <- engine', 'draft <- /root/steps/0', 'verdict <- /root/steps/1', 'verdict$answers <- /root/steps/1', 'tally <- /root/steps/2', 'line <- /root/steps/3/body/steps/0']) assert.ok(grade.includes(name), `${name} in ${json(grade)}`);
+  for (const name of ['item <- engine', 'item_index <- engine', 'draft <- /root/steps/0', 'verdict <- /root/steps/1', 'verdict$answers <- /root/steps/1', 'n <- /root/steps/2', 'line <- /root/steps/3/body/steps/0']) assert.ok(grade.includes(name), `${name} in ${json(grade)}`);
   assert.ok(!grade.some((name) => name.startsWith('graded')), 'a node does not read its own key outside a loop');
   const map = names(edit.namesInScope(keyed, '/root/steps/3'));
   assert.ok(!map.some((name) => /^(item|line) /.test(name)), `the map's own fields see neither its item nor its body's keys: ${json(map)}`);
@@ -173,8 +173,20 @@ test('namesInScope follows the scope rules rename carries: a route\'s choice in 
   assert.ok(!names(edit.namesInScope(loop, '/root/steps/0')).includes('draft <- /root/steps/0/body/steps/1'));
   assert.ok(names(edit.namesInScope(allKinds, '/root/steps/10/body')).includes('item <- engine'), 'a child workflow node in a map body reads the item in its input');
   assert.deepEqual(names(edit.namesInScope(allKinds, '/root/steps/10/body/workflow/root/steps/0')), ['id <- input'], 'a child reads only its own input');
-  assert.deepEqual(names(edit.namesInScope(allKinds, '/root/steps/10/body', 'workflow')), ['id <- input', 'shape <- /root/steps/10/body/workflow/root/steps/0']);
+  assert.deepEqual(names(edit.namesInScope(allKinds, '/root/steps/10/body', 'workflow')), ['id <- input', 'res <- /root/steps/10/body/workflow/root/steps/0']);
   refuses(() => edit.namesInScope(allKinds, '/root/steps/99'), 'PATH_NOT_FOUND');
+});
+
+test('namesInScope lists the record keys a code node\'s source names, and its label only while the source could return something else', () => {
+  const loopOf = (body) => deepFreeze({ v: 2, name: 'loop', schemas: { Any: { type: 'object' } }, output: { schemaId: 'Any', path: 'settled' },
+    root: { node: 'loop', label: 'again', maxIters: 2, until: { predicate: 'field_true', path: 'settled' }, body: { node: 'code', label: 'tick', ...body } } });
+  const until = (body) => edit.namesInScope(loopOf(body), '/root', 'until').map(({ name }) => name);
+  assert.deepEqual(until({ code: 's => ({ settled: true, total: s.a })' }), ['settled', 'total']);
+  assert.deepEqual(until({ code: 's => { if (!s.a) return { settled: false }; return { settled: true, total: 1 }; }' }), ['settled', 'total', 'tick']);
+  assert.deepEqual(until({ code: 's => s.a + 1' }), ['tick'], 'a value that is no record is written under the label');
+  assert.deepEqual(until({ code: 's => (' }), ['tick'], 'source that does not parse names no key');
+  assert.deepEqual(until({ code: 's => ({ settled: true })', as: 'kept' }), ['kept'], 'an `as` holds the whole record');
+  assert.deepEqual(names(edit.outputNames(loopOf({ code: 's => ({ settled: true })' }))), ['settled <- /root/body']);
 });
 
 test('setWorkflowField writes the document\'s input or output in its place, keeps every other path\'s bytes, removes the input, and refuses anything else', () => {
@@ -208,7 +220,7 @@ test('setWorkflowField writes the document\'s input or output in its place, keep
 });
 
 test('outputNames lists what the output\'s path may read: the input keys and the keys written outside a map\'s body or a child workflow', () => {
-  assert.deepEqual(names(edit.outputNames(keyed)), ['topic <- input', 'items <- input', 'draft <- /root/steps/0', 'verdict <- /root/steps/1', 'verdict$answers <- /root/steps/1', 'tally <- /root/steps/2', 'outs <- /root/steps/3']);
+  assert.deepEqual(names(edit.outputNames(keyed)), ['topic <- input', 'items <- input', 'draft <- /root/steps/0', 'verdict <- /root/steps/1', 'verdict$answers <- /root/steps/1', 'n <- /root/steps/2', 'outs <- /root/steps/3']);
   const all = names(edit.outputNames(allKinds));
   for (const name of ['notes <- /root/steps/1', 'triaged <- /root/steps/7', 'outs <- /root/steps/10', 'failed <- /root/steps/10']) assert.ok(all.includes(name), `${name} in ${json(all)}`);
   assert.ok(!all.some((name) => / <- \/root\/steps\/10\/body/.test(name)), `nothing a map's body or a child workflow writes: ${json(all)}`);
@@ -264,19 +276,8 @@ test('readsOf lists each placeholder and state path a node reads, with the point
 });
 
 /** Reads the corpus makes that namesInScope does not list and the validator does not flag, because neither can know
- *  the key before the run: one only a code node's returned record writes, or one of an input whose schema lists no
- *  properties. */
+ *  the key before the run: the input's schema lists no properties. */
 const UNKNOWABLE = [
-  // A code node's record writes the key.
-  'evidence-gate.json /root/steps/1/state/record original',
-  'map-v3.workflow.json /root/steps/0/resultPath score',
-  'map-v4.workflow.json /root/steps/0/resultPath score',
-  'nested.workflow.json /root/steps/0/body/steps/0/workflow/output/path res',
-  'route.workflow.json /root/steps/1/valuePath pick',
-  'all-kinds.workflow.json /root/steps/10/body/workflow/output/path res',
-  'all-kinds.workflow.json /root/steps/11/until/path flag',
-  'all-kinds.workflow.json /root/steps/12/when/path seen',
-  // The input's schema lists no properties.
   'map-v3.workflow.json /root/steps/0/itemsPath items',
   'map-v4.workflow.json /root/steps/0/itemsPath items',
   'nested.workflow.json /root/steps/0/itemsPath items',
