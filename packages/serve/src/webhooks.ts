@@ -147,10 +147,14 @@ export function shownUrl(url: string): string {
  *  private network or this machine (the operator's AGENTRUN_WEBHOOK_PRIVATE_TARGETS, never the API's); `lookup`, every
  *  address a name resolves to (the system resolver by default); `storeRetryMs`, the wait before a try the store failed is
  *  tried again (STORE_RETRY_MS by default); `timeoutMs`, the bound on one try (TIMEOUT_MS by default), under the claim a
- *  try holds its message by (CLAIM_MS), so no try outlives its claim. */
-export type WebhooksOptions = { retryMs?: readonly number[]; privateTargets?: boolean; lookup?: (host: string) => Promise<string[]>; storeRetryMs?: number; timeoutMs?: number; fromEnv?: EnvWebhook };
+ *  try holds its message by (CLAIM_MS), so no try outlives its claim; `rescanMs`, how often it looks for messages no timer
+ *  here holds (RESCAN_MS by default). */
+export type WebhooksOptions = { rescanMs?: number; retryMs?: readonly number[]; privateTargets?: boolean; lookup?: (host: string) => Promise<string[]>; storeRetryMs?: number; timeoutMs?: number; fromEnv?: EnvWebhook };
 /** How soon a try the store failed (its read or its claim threw) is tried again. */
 const STORE_RETRY_MS = 5_000;
+/** How often the outbox is read again for messages no timer here holds: one another server on the store queued, or was
+ *  sending, when it went down. */
+const RESCAN_MS = 60_000;
 /** The least wait before a queued message whose claim was refused is tried again. */
 const RE_ARM_MS = 20;
 
@@ -261,6 +265,10 @@ export class Webhooks {
   /** The message writes in flight (posted), each settled or not: a DELETE, and a 410's turn-off, waits for them before its drop. */
   private readonly posting = new Set<Promise<void>>();
 
+  /** The claims of the tries this server's stop cut, let go once they have ended (close). */
+  private readonly cut = new Set<string>();
+  private rescan?: NodeJS.Timeout;
+  private readonly rescanMs: number;
   private readonly retryMs: readonly number[];
   private readonly privateTargets: boolean;
   private readonly lookup: (host: string) => Promise<string[]>;
@@ -283,6 +291,7 @@ export class Webhooks {
     if (!(Number.isInteger(this.timeoutMs) && this.timeoutMs > 0 && this.timeoutMs < CLAIM_MS)) throw new RangeError(`a webhook try's bound is whole milliseconds between 0 and ${CLAIM_MS} (its claim), not ${this.timeoutMs}`);
     this.secrets = sealedSettingsOverStore(store, outbound.channel, outbound.spec, key, say);
     this.retryMs = options.retryMs ?? RETRY_MS;
+    this.rescanMs = options.rescanMs ?? RESCAN_MS;
     this.storeRetryMs = options.storeRetryMs ?? STORE_RETRY_MS;
     this.privateTargets = options.privateTargets ?? false;
     this.lookup = options.lookup ?? (async (host) => (await dns.lookup(host, { all: true })).map((a) => a.address));
@@ -307,7 +316,7 @@ export class Webhooks {
   }
 
   /** Reads the webhook, its secret and its ledger once, and goes on with the messages an earlier server left queued, each
-   *  at its next try's time; a test send is tried once, so one left queued failed. Awaited once at start. */
+   *  at its next try's time, then looks for more every RESCAN_MS. Awaited once at start. */
   async load(): Promise<void> {
     await this.secrets.load();
     if (this.fromEnv) {
@@ -331,12 +340,30 @@ export class Webhooks {
       else if (row.marker.startsWith("computer.")) (noticed.computer ??= new Set()).add(row.marker);
       this.notices.set(row.runId, noticed);
     }
-    // The store's one server (its lock): a claim an earlier server held is that server's try, cut by its stop.
-    await this.store.channels.release(this.outbound.channel);
+    await this.adopt();
+    this.rescanLater();
+  }
+
+  /** Arms every message still to send that no timer or try here holds. One claimed is armed for when its claim runs out,
+   *  never before: another server may still be sending it. A test send is tried once, so one left untried failed. */
+  private async adopt(): Promise<void> {
     for (const post of await this.store.channels.queued(this.outbound.channel)) {
-      if (post.moment === this.outbound.testType) await this.store.channels.settle(post.id, { state: "dropped", reason: "a test send is tried once" });
-      else this.schedule(post.id, Math.max(0, post.nextAt - Date.now()));
+      if (this.closed) return;
+      if (this.timers.has(post.id) || this.sending.has(post.id)) continue;
+      const claimed = post.state === "sending" ? post.claimedUntil ?? 0 : 0;
+      if (post.moment !== this.outbound.testType) this.schedule(post.id, Math.max(0, (claimed ? claimed + RE_ARM_MS : post.nextAt) - Date.now()));
+      else if (claimed < Date.now()) await this.store.channels.settle(post.id, { state: "dropped", reason: "a test send is tried once" });
     }
+  }
+
+  private rescanLater(): void {
+    if (this.closed) return;
+    this.rescan = setTimeout(() => {
+      // Off or unset here, nothing is taken up: a try would drop a message the server that queued it can still send.
+      const reading = this.config && !this.config.disabled ? this.adopt() : Promise.resolve();
+      reading.catch((error: Error) => this.say({ condition: "outbox_unread", error: error.message, level: "error" })).finally(() => this.rescanLater());
+    }, this.rescanMs);
+    this.rescan.unref();
   }
 
   /** When this server first used the environment's webhook at `url`: the time the store keeps for that URL, else now,
@@ -652,10 +679,11 @@ export class Webhooks {
 
   /** Stops: no try starts, those in flight are cut and waited for, and nothing more is written but the tries' writes the
    *  store refused before (resettle), each written now and waited for, so a try's known outcome (a delivered message, a
-   *  410's turn-off) lands before the store closes. A message cut here is still queued in the store, for the next server
-   *  (its receiver may get it twice, under the same webhook-id). */
+   *  410's turn-off) lands before the store closes. A message cut here goes back to the queue, for the next server (its
+   *  receiver may get it twice, under the same webhook-id). */
   async close(): Promise<void> {
     this.closed = true;
+    clearTimeout(this.rescan);
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     const waiting = [...this.rewriting];
@@ -664,6 +692,10 @@ export class Webhooks {
     this.stop.abort();
     await Promise.allSettled([...this.trying]);
     await Promise.allSettled([...this.rewrites]);
+    const cut = [...this.cut];
+    this.cut.clear();
+    // Refused, the next server takes them once their claims run out.
+    await this.store.channels.release(this.outbound.channel, cut).catch((error: Error) => this.say({ condition: "claims_unreleased", error: error.message, level: "warn" }));
   }
 
   /** Why `url` may not be sent to (a private address, by name or by what the name resolves to now), or undefined. A name
@@ -853,7 +885,10 @@ export class Webhooks {
     if (failure !== undefined && secret) failure = failure.split(secret).join("…");
     // In its words, written or not: a try the server's stop cut short still says why it ended.
     attempt.error = failure ?? null;
-    if (this.closed) return attempt;
+    if (this.closed) {
+      if (claimed) this.cut.add(tryId);
+      return attempt;
+    }
     // What the try found is settled against the webhook as it stands once every change asked for before it (a PUT, a
     // DELETE, another try's 410) has landed: a 410 never turns off a webhook a PUT is setting again meanwhile.
     return this.change(() => this.settleTry(id, how, now, tryId, claimed, config, failure, attempt, gone));
@@ -882,7 +917,10 @@ export class Webhooks {
    *  claimed it or a DELETE dropped it, changes nothing and arms nothing. A redelivery claims nothing: a landed one writes
    *  sent, which no try's write undoes (sent is final), and a failed one writes no state at all, only its try. */
   private async settleTry(id: string, how: { retry: boolean; redelivery: boolean }, now: number, tryId: string, claimed: ChannelPostRow | undefined, config: Config | undefined, failure: string | undefined, attempt: Attempt, goneBy?: Gone): Promise<Attempt> {
-    if (this.closed) return attempt;
+    if (this.closed) {
+      if (claimed) this.cut.add(tryId);
+      return attempt;
+    }
     // The schedule counts the message's own tries, from the count its claim took it at; a redelivery counts none.
     const attempts = claimed ? claimed.attempts + 1 : undefined;
     // A 410 turns off the webhook as this try found it: one set again or removed while the try waited is not its to turn

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { openPostgresStore, openSqliteStore } from "../dist/store/index.js";
-import { shownUrl, Webhooks } from "../dist/webhooks.js";
+import { shownUrl, WEBHOOK_CHANNEL, Webhooks } from "../dist/webhooks.js";
 import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 
@@ -99,4 +99,101 @@ test(`a webhook saved before a restart is still set after it, signs with the sec
   assert.equal(await third.webhooks.emit("run.ended", run, ended), "queued", "already queued, in the store's ledger");
   assert.deepEqual((await third.webhooks.attemptsView()).attempts.map((a) => [a.webhook_id, a.status_code]), [[hook.got[0].headers["webhook-id"], 200]], "the delivery log survives too");
   assert.equal(hook.got.length, 1, "never sent twice");
+});
+
+/** Two servers on one store: each its own webhook over it, `open(options)` the next, stopped after the test. */
+async function shared(t) {
+  const open = await place(t);
+  const store = await open();
+  const key = randomBytes(32);
+  const servers = [];
+  t.after(async () => {
+    for (const server of servers) await server.close();
+    await store.close();
+  });
+  await store.agents.create({ id: "agent-1", name: "agent-1" }, { id: "rev-1", kind: "agentic", body: {} });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  const server = async (options = {}) => {
+    const webhooks = new Webhooks(store, key, () => undefined, { retryMs: [], privateTargets: true, ...options });
+    await webhooks.load();
+    servers.push(webhooks);
+    return webhooks;
+  };
+  return { store, server };
+}
+/** A receiver that holds its first answer until `answer()`, and counts what it was sent. */
+async function slowReceiver(t) {
+  const got = [];
+  let answer;
+  const held = new Promise((resolve) => (answer = resolve));
+  let arrived;
+  const first = new Promise((resolve) => (arrived = resolve));
+  const server = createServer((req, res) => {
+    if (stranger(req, res)) return;
+    req.resume().on("end", async () => {
+      got.push(req.headers["webhook-id"]);
+      arrived();
+      if (got.length === 1) await held;
+      res.writeHead(200).end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => (answer(), server.close(resolve), server.closeAllConnections())));
+  return { url: `http://127.0.0.1:${server.address().port}/hook`, got, first, answer };
+}
+const until = async (what) => {
+  for (let i = 0; i < 500; i++) {
+    if (await what()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail("never came");
+};
+const ended = () => new Date().toISOString();
+const notice = { run_id: "run-1", agent_id: "agent-1", status: "completed", title: "t" };
+
+test("a server that starts while another is sending a message leaves it to that server, and it is sent once", async (t) => {
+  const { store, server } = await shared(t);
+  const hook = await slowReceiver(t);
+  const one = await server();
+  await one.save({ url: hook.url });
+  await one.emit("run.ended", notice, ended());
+  await hook.first;
+  const [post] = await store.channels.queued(WEBHOOK_CHANNEL);
+  await server({ rescanMs: 10 });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(hook.got, [post.id], "the second server sent nothing");
+  assert.equal((await store.channels.get(post.id)).claim, post.claim, "the first server's try still holds it");
+  hook.answer();
+  await until(async () => (await one.attemptsView()).attempts.length === 1);
+  assert.equal((await store.channels.get(post.id)).state, "sent");
+  assert.deepEqual(hook.got, [post.id]);
+});
+
+test("a message cut by its server's stop is sent by the next server at once, not when its claim runs out", async (t) => {
+  const { store, server } = await shared(t);
+  const hook = await slowReceiver(t);
+  const one = await server();
+  await one.save({ url: hook.url });
+  await one.emit("run.ended", notice, ended());
+  await hook.first;
+  const [{ id }] = await store.channels.queued(WEBHOOK_CHANNEL);
+  await one.close();
+  assert.equal((await store.channels.get(id)).state, "queued");
+  await server();
+  await until(async () => (await store.channels.get(id)).state === "sent");
+  assert.deepEqual(hook.got, [id, id], "under the same id");
+});
+
+test("a message whose server went down is taken up by one still running, unless its webhook is off here", async (t) => {
+  const { store, server } = await shared(t);
+  const hook = await slowReceiver(t);
+  hook.answer();
+  const off = await server({ rescanMs: 10 });
+  const left = { id: "msg_left", channel: WEBHOOK_CHANNEL, runId: "run-1", moment: "run.ended", body: "{}", nextAt: Date.now() };
+  await store.channels.post(left);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal((await store.channels.get(left.id)).state, "queued", "a server with no webhook leaves it, never drops it");
+  await off.save({ url: hook.url });
+  await until(async () => (await store.channels.get(left.id)).state === "sent");
+  assert.deepEqual(hook.got, [left.id]);
 });
