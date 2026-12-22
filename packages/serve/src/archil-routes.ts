@@ -24,6 +24,8 @@
 //   GET    /v2/workspace/disk/files   EXPERIMENTAL: its files (workspace-disk-files.ts), read anywhere on it, and
 //   GET|PUT|DELETE .../files/{path}   written or deleted under desk/ and agents/<agent>/ alone; the dispatch serves them over
 //                                     workspaceDiskFiles
+//   GET|PUT|DELETE /v2/workspace/disk/model-logins/{connection_id}   EXPERIMENTAL: a host's sealed model login at its
+//                                     reserved place on that disk (model-login-store.ts), over workspaceDiskFiles too
 // And a launch's archil_disk is read here once before its run is made (checkLaunchDisk), and bound to the workspace of
 // the first scoped run that names it: refused from then on to every other caller, a request with no workspace too.
 // While the server's environment sets the settings (ARCHIL_SETTINGS_ENV), PUT and DELETE /v2/workspace/archil are 409
@@ -437,7 +439,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
   async function workspaceDiskFiles(workspace: string | null): Promise<(root: string) => Workspace> {
     const settings = await loadArchilSettings(store, env);
     const disk = settings && await workspaceDiskOf(store, workspace, settings.region, archilPlacementEnabled(env));
-    if (settings === undefined || disk === undefined) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk (agentrun fs setup).");
+    if (settings === undefined || disk === undefined) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk (agentrun fs setup).", { details: { reason: "no_workspace_disk" } });
     const account = await accountFor(settings, disk.region, "The workspace's Archil disk can't be read");
     const files = (options.control?.makeDisk ?? archilDisk)({ disk: disk.diskId, region: disk.region, s3BaseUrl: account.s3Url, key: account.control.key });
     return (root) => archilWorkspace(files, root, { region: disk.region });

@@ -201,7 +201,8 @@ test("a failing Jev leaves the results unsifted, as without it; a fetch with no 
   const calls = jevCalls(t);
   const without = (await onLedger(() => search(claimEnv()))).got;
   processEnv(t, "AGENTRUN_TEST_FAUX_JEV_STATUS", "503");
-  const failing = (await onLedger(() => search(claimEnv({ TYPESAFE_API_KEY: JEV_KEY })))).got;
+  // The search's page checks do not hold delivery, so they would be counted among the fetch's below.
+  const failing = (await onLedger(() => search(claimEnv({ TYPESAFE_API_KEY: JEV_KEY, AGENTRUN_PAGE_GUARD: "off" })))).got;
   assert.match(failing.sift ?? "", /^not run \(.+\); these results are unsifted$/, `the sift says why not: ${JSON.stringify(failing.sift)}`);
   assert.deepEqual(failing.results, without.results, "the results are the provider's, whole and in its order");
   assert.ok(calls().length >= 1, "Jev was asked, and failed");

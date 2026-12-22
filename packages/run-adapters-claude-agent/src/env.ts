@@ -50,6 +50,8 @@ export interface DurableEnvOptions {
    * and no login directory (its credentials directories are the session's own), and a 401 never parks it.
    */
   oauthToken?: string;
+  /** Only for token tests against the local Messages fake. */
+  testBaseUrl?: string;
   /** The platform the CLI runs on, this host's by default. On macOS a CLI on a login runs in the person's home (`HOME`). */
   platform?: NodeJS.Platform;
   /** The model, as the CLI's main and alias models. */
@@ -92,6 +94,20 @@ export interface DurableEnvOptions {
 /** Where the pinned CLI cuts an MCP tool's description by default. */
 export const MCP_DESCRIPTION_CUT = 2048;
 
+/** Validate at runner setup and again at the CLI boundary. Only pass a canonical
+ *  origin to the CLI, with a numeric loopback address and no user info. */
+export function testLoginOrigin(value: string): string {
+  if (!process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'production') {
+    throw new Error('agentrun-harness-claude: a login base URL is for tests only');
+  }
+  const url = URL.parse(value);
+  if (!url || url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname) ||
+      url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    throw new Error('agentrun-harness-claude: expected a loopback HTTP origin for the test login');
+  }
+  return url.origin;
+}
+
 export function durableEnv(options: DurableEnvOptions): Record<string, string> {
   const { home, model } = options;
   const small = options.smallModel ?? model;
@@ -106,7 +122,18 @@ export function durableEnv(options: DurableEnvOptions): Record<string, string> {
   // A login by its token: the token alone, its credentials directories the session's own (so no app variable points
   // them at a login), and no wait for a newer token on a 401: the host is asked for one at once (getOAuthToken). It
   // reads no keychain, so its HOME stays the session's on every platform.
-  const byToken = options.oauthToken === undefined ? undefined : { CLAUDE_CODE_OAUTH_TOKEN: options.oauthToken, CLAUDE_CODE_OAUTH_401_WAIT_MS: '0', CLAUDE_SECURESTORAGE_CONFIG_DIR: options.configDir, ANTHROPIC_CONFIG_DIR: `${home}/.config/anthropic` };
+  const byToken = options.oauthToken === undefined ? undefined : {
+    CLAUDE_CODE_OAUTH_TOKEN: options.oauthToken,
+    CLAUDE_CODE_OAUTH_401_WAIT_MS: '0',
+    // The pinned SDK adds exactly this marker for the harness's getOAuthToken callback.
+    CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH: '1',
+    CLAUDE_SECURESTORAGE_CONFIG_DIR: options.configDir,
+    ANTHROPIC_CONFIG_DIR: `${home}/.config/anthropic`,
+  };
+  if (options.testBaseUrl !== undefined) {
+    if (!byToken) throw new Error('agentrun-harness-claude: a test base URL requires a login token');
+    env.ANTHROPIC_BASE_URL = testLoginOrigin(options.testBaseUrl);
+  }
   const platform = options.platform ?? process.platform;
   Object.assign(env, {
     PATH: VM_PATH,

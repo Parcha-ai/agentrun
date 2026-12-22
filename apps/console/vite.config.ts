@@ -46,9 +46,9 @@ const alias = {
 // Story tests run from this file through @storybook/addon-vitest: with VITEST_STORYBOOK=true (`npm run test-storybook`, or
 // Storybook's own process) the only project is .storybook/vitest.project.ts's. Every other run, `npm test` among them,
 // keeps the unit configuration below and no projects.
-// The packages the workflow views import resolve from this folder's install, whichever folder their source is in: one
+// The packages the workflow views and the DSL's sources import resolve from this folder's install, whichever folder their source is in: one
 // React, which a hook needs, and nothing looked up outside apps/console, which CI installs alone.
-const dedupe = ["react", "react-dom", "@headlessui/react", "class-variance-authority", "clsx", "lucide-react", "tailwind-merge"];
+const dedupe = ["react", "react-dom", "@headlessui/react", "acorn", "class-variance-authority", "clsx", "lucide-react", "tailwind-merge"];
 const projects = process.env.VITEST_STORYBOOK === "true" ? [(await import("./.storybook/vitest.project")).storybookProject(alias, dedupe)] : undefined;
 
 export default defineConfig(({ command, mode }) => {

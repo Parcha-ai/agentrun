@@ -78,7 +78,8 @@ import { atRunEnd } from "../learning-work.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
-import { catalogSessionNames, claimMetering, type ClaimMcp, mcpWhereHeld } from "./mcp-run.js";
+import { resultGuardFrom } from "../env-switch.js";
+import { catalogSessionNames, claimMetering, type ClaimMcp, mcpWhereHeld, resultGuardForClaim } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
@@ -211,6 +212,7 @@ export async function runAndRevision(deps: Pick<AdapterSpecDeps, "store" | "clai
  *  agent and run reads, and the live-viewer seam the browser tool writes through), the data directory a Mode 1 run folder
  *  sits in, the model route, and the key the live-viewer tokens are sealed under. One per runner, not per claim. */
 export interface AdapterSpecDeps extends DirectDeps {
+  readonly testModelLoginBaseUrl?: string;
   readonly mcpTools?: import("./mcp-run.js").McpToolsFor;
   /** The same trusted sink used by mediaTools, available even without a media workspace or run key. */
   readonly mediaOutcomeHost?: Pick<import("../tool-admission.js").ToolHost, "toolOutcome">;
@@ -911,7 +913,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // there is none. Held from the fetch's start, so the release (after the tools' end) removes it however the claim ends; a
   // person's stop ends the fetch at once (run.stopped). On an Archil region with no serverless exec (noExec) the disk runs
   // no command: the checkout waits for the run's computer (below, checkoutWhereNoExec).
-  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, launch, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
+  // A run told it can push its branch: one its operator hands a GitHub token (github: operator), with no bash policy.
+  const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && bashPolicyOf(body.toolSettings) === undefined };
+  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, pushing, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
   holds.hold({ checkout });
   mark("child.checkout", at);
   at = stepNow();
@@ -1046,7 +1050,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // its own exec, writing through its mount, where this claim started it (ClaimComputer.fresh); with none, or one an
   // earlier claim or another run had, the run is told why there is none (pr-checkout.ts).
   if (body.checkout && noExec !== undefined) {
-    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, launch, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
+    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, pushing, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
     holds.hold({ checkout });
   }
 
@@ -1334,7 +1338,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   if (launch.features?.tool_admission_v1 && visibleMonid && Object.keys(visibleMonid).length) {
     throw new Error("Protected direct tool route is unavailable.");
   }
-  const monid = monidWhereHeld(visibleMonid, toolEnv, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
+  const monid = monidWhereHeld(visibleMonid, toolEnv, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}),
+    ...(deps.sealKey ? { check: { mode: resultGuardFrom(deps.env), guard: () => resultGuardForClaim({ claim, store: deps.store, sealKey: deps.sealKey!, data: deps.data, media: { env: deps.env } }), redact: cut } } : {}) });
   const catalog = withMonid(mcp, monid && { ...monid, tools: monid.tools.map((tool) => answersCut(tool, cut)) });
   const nonHandTools = (await bindNonHandTools(host, revision.kind, granted, run, context, results, root, launch, workflows, native, gate.permissions, tiers, catalog, () => route.model, replay)).map((tool) => answersCut(tool, cut));
   const sessionTools = [...handTools, ...nonHandTools];

@@ -1,6 +1,6 @@
 # Design note: the stock `claude` terminal UI attached to a Claude Agent run
 
-Status: step 1 (the harness's attach point), 2026-12-20. The Codex design (`docs/codex-attach.md`) is the model: one run
+Status: steps 1 and 2 (the harness's attach point, the host), 2026-12-21. The Codex design (`docs/codex-attach.md`) is the model: one run
 is one session, whatever the client, and every turn goes through the run's one door.
 
 **The rule.** A person's stock `claude` terminal UI is a client of a regular `claude-agent` run. It runs no loop and no
@@ -63,10 +63,34 @@ Hub to client:
 Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A}`, where the payload is a `user` message, a
 `control_request`, or (later, for the run's asks) a `control_response`.
 
+## Step 2: the host (`packages/serve`)
+
+- **The run's front, as Codex's.** The runner opens one front on every `claude-agent` session, as on every Codex one
+  (`runner/codex-run-front.ts`): the same session token, the person the server named at the attach bound to each client
+  with its proof, the same liveness, send bound and hold. A Claude client's frames go through Claude's screen
+  (`runner/claude-run-screen.ts`); Codex's screen is unchanged.
+- **Out.** The hub's three frames alone, each built again from its own fields. Every message is redacted whole by the
+  run's redactor, each one apart, before any is put beside another, and a history is checked whole once more: one a
+  held value runs across goes as no history, with an error saying so. A message the redactor leaves no longer JSON, or
+  one past 4 MiB, goes in its shape with its words withheld; an answer the client waits on goes as an error under its
+  request's id. Only the messages a TUI draws: never a system message (it names the runner's folders) or a stream event.
+- **In.** `{"event", "ack"}` alone, its event a `user` turn (with an ack) or a `control_request`; any other event is
+  refused under its ack, anything else dropped. At most 256 acks of one client wait at once, and an ack still waiting
+  is refused again.
+- **One door.** A client's turn is the console's message (`attachMessage`), with its checks, as the person named at the
+  attach. A failure on the server's side (its store, its network) is refused in plain words; the server's own refusals
+  keep theirs. The hub refuses `set_model` and every other request but `interrupt` in words for the person at the
+  terminal.
+- **The route.** `GET /v2/runs/{run_id}/attach/claude` takes a regular `claude-agent` run, with the checks of Codex's
+  route and no experiment flag. A run of any other harness is answered there as a missing run, and a `claude-agent`
+  run at Codex's route. A run's `pane` still takes `codex` alone: the CLIs a run's TUI attaches to
+  (`RUN_ATTACH_CLIS`) are not the CLIs a pane runs.
+- **A run with no input.** A `claude-agent` run may start blank: its first turn is its first client's message. A
+  message that comes while the run holds for its clients is its next turn, sent under the client's id, never a steer
+  into the idle session (the harness steers mid-turn; the hold has no turn to steer).
+
 ## Next steps
 
-2. The host: the run's front takes a screen per harness (the Codex screen as it is, and one for these frames), the
-   runner opens it for `claude-agent` runs, and the attach route takes `claude`.
 3. `agentrun claude [--run ID]`: a regular run, the shim (a loopback proxy with a per-install CA for the TUI's
    session calls alone), and the pinned stock CLI started against it.
 4. The run's asks as the TUI's permission dialog. 5. The Claude pane path removed.

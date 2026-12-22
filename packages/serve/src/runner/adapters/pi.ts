@@ -32,6 +32,7 @@ import { TOOL_VALUE } from "../../result.js";
 import { NESTED_TOO_DEEPLY, omitNestedArguments, omittedArguments } from "../tool-input-depth.js";
 import { type HeldRedact, mustHold } from "../redact.js";
 import type { KeyWatch } from "../../key-refusals.js";
+import { piAttachHub } from "./pi-attach.js";
 
 /** What the adapter loop lends pi for one claim: the run's Harness, its registry, and where pi's models go. */
 export interface PiRun {
@@ -180,6 +181,9 @@ export interface PiAdapterOptions {
    *  its own beside the session's (its origin, credential, price and fetch), on the session's booking (io.models), so its
    *  requests are the run's, under its one cap, each priced at its own model. Reached through `port(label, tier)`. */
   readonly tiers?: ReadonlyMap<string, TierModel>;
+  /** Clients on the run's root conversation (pi-attach.ts): each session gets `attach(client, door)`, which sends a client
+   *  the conversation and each commit to it, and hands its turns to the run's door. Off: a session has no `attach`. */
+  readonly attach?: boolean;
 }
 
 const PROVIDER = "agentrun-session";
@@ -646,10 +650,15 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // No watch here: recover() starts it. A watch from open would set state idle as soon as a settled (or fast-recovered)
   // turn's wait returned, before the loop read state, and the loop would take the turn as never placed and so completed.
 
+  // The session's attach point (options.attach), following the root from here, before the loop places any input of this
+  // open: a client is sent the conversation up to where the hub stands, and every commit after it. It ends with the session.
+  const hub = options.attach ? await piAttachHub(root, context) : undefined;
+
   return {
     get state() {
       return state;
     },
+    ...(hub ? { attach: hub.attach } : {}),
     async send(text, options) {
       stopping = false;
       // The run's first input under INPUT_REQUEST; a follow-up (a raised run's turn) under its own id, a turn of its own.
@@ -679,6 +688,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     },
     async close() {
       closed = true;
+      await hub?.close().catch(() => undefined);
       await proxy.close().catch(() => undefined);
       await tiers.close();
     },

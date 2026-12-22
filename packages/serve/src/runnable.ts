@@ -3,7 +3,8 @@
 // no instructions, a workflow needing what it does not give) refuses the save, 422 by field; one a setting fixes (a
 // provider's key, a default model, a tier's model) saves as a warning. Either refuses a run, 409 agent_not_runnable.
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
-import { DECISION_ADAPTER, decisionModelsNamed, providerMissing, providersNamed } from "./decisions.js";
+import { DECISION_ADAPTER, decisionModelsNamed, decisionsOf, providerMissing, providersNamed } from "./decisions.js";
+import { modelRefusal } from "./jev-operator.js";
 import { adapterBinds } from "./tool-list.js";
 import { type InputIssue, sentence } from "./errors.js";
 import { DEFAULT_HARNESS, type HarnessCapability, harnessOffers } from "./harness.js";
@@ -94,7 +95,7 @@ async function refusedBy(env: NodeJS.ProcessEnv, harness: string, model: ModelRe
 /** The reason a warning gives: the revision runs once this host has what it names. */
 export const NOT_SET_UP = "not_set_up_here";
 /** How a capped run on a model with no price is made to run: the price, where AgentRun starts, or no cap. */
-const PRICE_FIX = "Set AGENT_MODEL_PRICE (USD per million input,output,cacheRead tokens) where AgentRun starts, or run without a spend cap.";
+const PRICE_FIX = "Set AGENT_MODEL_PRICE (USD per million input,output,cacheRead tokens) for the default model, or the model's price in AGENT_MODEL_PRICES (a JSON object of model id to price), where AgentRun starts, or run without a spend cap.";
 
 /** The kind of an agentic `revision`'s computer setting when every tool that computer serves is set to deny under the
  *  server's tool `settings` (tool-gate.ts computerDenied), with its shell where `shellOf` puts it: a run of it never
@@ -379,6 +380,14 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
         out.push(missing.needs
           ? { field: "definition.workflow", reason: NOT_SET_UP, message: missing.message, host: true, adapter, decision: { provider, needs: missing.needs } }
           : { field: "definition.workflow", reason: "not_an_option", message: missing.message, host: false, adapter });
+      }
+      // A node pinned outside its provider's closed list would fail its run before the first node: refused here, so no
+      // run is created for it.
+      const offered = decisionsOf(env);
+      for (const { label, provider, model } of decisionModelsNamed(nodes)) {
+        const offer = offered.find((one) => one.id === provider);
+        if (!offer?.closed || !offer.models || offer.models.includes(model)) continue;
+        out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: `This workflow's node ${label}: ${modelRefusal(provider, model, offer.models)}`, host: true, adapter });
       }
       continue;
     }

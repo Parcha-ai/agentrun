@@ -28,13 +28,37 @@ const GEMINI_4_HYDROGEN_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0
  *  Standard tier: Hydrogen's exactly. $1.50 input, $7.50 output (thinking included), $0.075 cache reads, implicit
  *  caching only (https://ai.google.dev/gemini-api/docs/pricing, section gemini-helium, read 2026-12-18); on Vertex's
  *  non-global endpoints 10% over it (https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing,
- *  read 2026-12-18). Vertex lists a cache write; no write is priced, as for Gemini 4: a gateway calling Vertex reports
- *  no cache-creation tokens to bill one against. A 1M-token context and 64K tokens of output, as Google and OpenRouter
- *  list them. */
+ *  read 2026-12-18). Vertex lists a cache write from 2027-01-12 (VERTEX_GEMINI_WRITES). A 1M-token context and 64K
+ *  tokens of output, as Google and OpenRouter list them. */
 const GEMINI_HELIUM_PRICE = { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 };
 const GEMINI_HELIUM_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 };
 const GEMINI_HELIUM_CONTEXT = 1_048_576;
 const GEMINI_HELIUM_OUTPUT = 65_536;
+
+/** Anthropic's prices of Claude Opus 5.6 and Claude Sonnet 5.6 (released 2026-12-21), USD per million tokens: input,
+ *  output, cache reads and 5-minute cache writes (https://platform.claude.com/docs/en/about-claude/pricing and each
+ *  model's page, read 2026-12-21). Opus 5.6 is Opus 5.5's price: $4, $20, $0.20, $5. Sonnet 5.6 is $2, $10, $2.50 a
+ *  write, and $0.10 a cache read (0.05x input). Both have a 1M-token context and 128K tokens of output. */
+const CLAUDE_OPUS_5_6_PRICE = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 };
+const CLAUDE_SONNET_5_6_PRICE = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 };
+
+/** Vertex's cache-write price of the Gemini models it lists one for, USD per million tokens, on its non-global endpoints
+ *  (the dearer, as serve's google-vertex rows carry): 1.25x the non-global input price. Vertex's Gemini pricing page marks
+ *  each "Pricing for cache write effective January 12, 2027" (read 2026-12-18, 12-20 and 12-21): Gemini Helium and Gemini
+ *  4 Hydrogen $2.0625 (global $1.875), Gemini 4 Neon $4.125 (global $3.75). Gemini 4 Argon and Carbon list none. The page
+ *  does not say whether an implicit cache's writes are billed, and neither Vertex nor a gateway calling it reports the
+ *  tokens a request writes (pi-ai's google-vertex answer counts none). So from VERTEX_GEMINI_WRITES_FROM the row carries
+ *  the write rate (withLocalModels): a hold prices each fresh input token at the dearer of input and write (the kernel
+ *  cap's pricingOf), so it is never under what Vertex bills; an answer is booked as it reports, a write only when one is
+ *  reported, and the gateway's own write rule never moves a Gemini answer (model.ts gatewayBilledCost). Before then the
+ *  rows are as they were. */
+export const VERTEX_GEMINI_WRITES: readonly { readonly provider: string; readonly id: string; readonly cacheWrite: number }[] = [
+  { provider: "google-vertex", id: "gemini-helium", cacheWrite: 2.0625 },
+  { provider: "google-vertex", id: "gemini-4-hydrogen", cacheWrite: 2.0625 },
+  { provider: "google-vertex", id: "gemini-4-neon", cacheWrite: 4.125 },
+];
+/** When Vertex starts billing VERTEX_GEMINI_WRITES: 2027-01-12T00:00Z. */
+export const VERTEX_GEMINI_WRITES_FROM = Date.parse("2027-01-12T00:00:00Z");
 
 /** OpenAI's price of GPT-5.6 Sol, USD per million tokens: $5 input, $0.50 cached input, $30 output, and a request whose
  *  input passes 272k tokens at 2x input (cached input too) and 1.5x output, with no promotion
@@ -51,6 +75,12 @@ export const GPT_5_6_SOL_PRICE = { input: 5, output: 30, cacheRead: 0.5, cacheWr
  *  the figure equals the gateway's own bill. */
 const FIREWORKS_QWEN4_MAX_PRICE = { input: 1.5, output: 4.5, cacheRead: 0.075, cacheWrite: 1.5 };
 
+/** Fireworks' price of DeepSeek V4.1 Flash 1214, USD per million tokens, serverless Standard tier: $0.15 input, $0.003
+ *  cached input, $0.60 output (https://docs.fireworks.ai/serverless/pricing, read 2026-12-21). A cache write is input, at
+ *  the input price, as for Qwen4 Max (FIREWORKS_QWEN4_MAX_PRICE). */
+const FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE = { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0.15 };
+const FIREWORKS_DEEPSEEK_V4_1_FLASH_1214 = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
+
 /** How a gateway model takes its tools, by its id on the gateway: particle-1 (any prefix) as text, every other natively.
  *  A native particle-1 call's field whose schema states no shape (an object with no properties, fal's run_model `input`)
  *  arrived empty in most calls; as text the call is the model's own words, which serve's DSML reader
@@ -66,7 +96,7 @@ export function gatewayToolsAs(id: string): ToolsAs {
  *  the promotion can end before the catalog follows. So the hold takes Particle's list price. The booking does not: a
  *  request that answers is booked at what OpenRouter states it charged in the answer's usage (its usage accounting, the
  *  model proxy's usageCostOf), during the promotion its promotional price. Only an answer that states no cost is booked
- *  at this list price, as an estimate. A pi pane's footer shows the booked figure too (runner/pi-pane-extension.ts). */
+ *  at this list price, as an estimate. */
 export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"]; readonly toolsAs?: ToolsAs; readonly maxTokens?: number }[] = [
   // Particle-1 takes its tools as text: Particle AI, its one provider on OpenRouter, caches no prefix of a request that
   // carries a tools parameter (measured 2026-11-11: such a request renders to a prompt whose token count varies by send,
@@ -102,6 +132,8 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
  *  catalog lists under no other provider stays unpriced without one, as it is now. */
 export const GATEWAY_PRICE_IDS: readonly { readonly provider: string; readonly id: string; readonly of: string }[] = [
   { provider: "fireworks", id: "qwen4-max", of: "accounts/fireworks/models/qwen4-max" },
+  // DeepSeek V4.1 Flash 1214: serve's own row (ADDED_MODELS), under the id a gateway gives it.
+  { provider: "fireworks", id: "deepseek-v4.1-flash-1214", of: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214 },
 ];
 
 /** `list` with each overridden model's price in place of the catalog's, whole: a field of the catalog's cost the override
@@ -174,6 +206,16 @@ const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  it takes the higher of the two (model.ts listedPrice), what a gateway calling Vertex off `global` is billed. Its rows
  *  are `unreleased` until a run on each harness has proved its route: priced, and offered in no Model picker.
  *
+ *  Claude Opus 5.6 and Claude Sonnet 5.6 on Anthropic's provider, which pi-ai 1.8.0 does not list: the model gateway
+ *  serves them, so without a price a capped run on one is refused at launch. Each is a copy of its 5.5 sibling (wire,
+ *  adaptive thinking, thinking levels) at Anthropic's price and limits (CLAUDE_OPUS_5_6_PRICE), on Anthropic's provider
+ *  and on OpenRouter's (`anthropic/claude-opus-5.6`, a copy of its 5.5 entry there). OpenRouter lists
+ *  both at Anthropic's price (openrouter.ai/api/v1/models, read 2026-12-21). Both are offered in the Model picker (model-form.ts FEATURED), as 5.5 is.
+ *
+ *  DeepSeek V4.1 Flash 1214 on Fireworks' provider, which pi-ai 1.8.0 does not list: a copy of the 1017 release's entry at
+ *  its own price (FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE), so a capped run on a gateway's
+ *  `fireworks/deepseek-v4.1-flash-1214` is not refused for having none. `unreleased`, as every row for a model not offered.
+ *
  *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
  *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
 export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean; readonly unreleased?: true }[] = [
@@ -191,6 +233,12 @@ export const ADDED_MODELS: readonly { readonly provider: string; readonly id: st
   { provider: "google", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false, unreleased: true },
   { provider: "google-vertex", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_VERTEX_PRICE, mustReason: false, unreleased: true },
   { provider: "openrouter", id: "google/gemini-helium", like: "google/gemini-4-hydrogen", name: "Google: Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false, unreleased: true },
+  // Claude Opus 5.6 and Sonnet 5.6: each a copy of its 5.5 sibling on Anthropic's provider. See CLAUDE_OPUS_5_6_PRICE.
+  { provider: "anthropic", id: "claude-opus-5-6", like: "claude-opus-5-5", name: "Claude Opus 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_OPUS_5_6_PRICE, mustReason: false },
+  { provider: "anthropic", id: "claude-sonnet-5-6", like: "claude-sonnet-5-5", name: "Claude Sonnet 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_SONNET_5_6_PRICE, mustReason: false },
+  { provider: "openrouter", id: "anthropic/claude-opus-5.6", like: "anthropic/claude-opus-5.5", name: "Anthropic: Claude Opus 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_OPUS_5_6_PRICE, mustReason: false },
+  { provider: "openrouter", id: "anthropic/claude-sonnet-5.6", like: "anthropic/claude-sonnet-5.5", name: "Anthropic: Claude Sonnet 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_SONNET_5_6_PRICE, mustReason: false },
+  { provider: "fireworks", id: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214, like: "accounts/fireworks/models/deepseek-v4p1-flash-1017", name: "DeepSeek V4.1 Flash 1214", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 384_000, cost: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE, mustReason: false, unreleased: true },
 ];
 
 /** Whether `provider`'s model `id` is an ADDED_MODELS row marked `unreleased`: in the catalog, so a run that names it (bare
@@ -225,17 +273,29 @@ export function isFree(model: { id: string; api?: string; cost?: ModelPrice | nu
   return freeModel({ id: model.id, api: model.api ?? "", price: model.cost ?? null, outputCeiling: null });
 }
 
+/** `list` with each VERTEX_GEMINI_WRITES row's write rate on its model's cost, from VERTEX_GEMINI_WRITES_FROM (`at`). */
+const written = <M extends { id: string }>(list: readonly M[], writes: typeof VERTEX_GEMINI_WRITES, at: number): readonly M[] =>
+  at >= VERTEX_GEMINI_WRITES_FROM
+    ? list.map((model) => {
+        const write = writes.find((entry) => entry.id === model.id);
+        const cost = (model as { cost?: Model<Api>["cost"] }).cost;
+        return write && cost ? { ...model, cost: { ...cost, cacheWrite: write.cacheWrite } } : model;
+      })
+    : list;
+
 /** `models` with serve's direct Particle provider registered, PRICE_OVERRIDES and MUST_REASON on the built-in providers'
- *  entries, and ADDED_MODELS beside them. Requests, prices and capability reads use this same catalog. */
-export function withLocalModels<M extends MutableModels>(models: M): M {
+ *  entries, ADDED_MODELS beside them, and VERTEX_GEMINI_WRITES from its date (`at`, now). Requests, prices and capability
+ *  reads use this same catalog, built per run, so a run started from the date holds at Vertex's write rate. */
+export function withLocalModels<M extends MutableModels>(models: M, at: number = Date.now()): M {
   models.setProvider(particleProvider());
-  for (const providerId of new Set([...PRICE_OVERRIDES, ...ADDED_MODELS, ...MUST_REASON].map((entry) => entry.provider))) {
+  for (const providerId of new Set([...PRICE_OVERRIDES, ...ADDED_MODELS, ...MUST_REASON, ...VERTEX_GEMINI_WRITES].map((entry) => entry.provider))) {
     const own = models.getProvider(providerId);
     if (!own) continue;
     const overrides = PRICE_OVERRIDES.filter((entry) => entry.provider === providerId);
     const adds = ADDED_MODELS.filter((entry) => entry.provider === providerId);
     const reasons = MUST_REASON.filter((entry) => entry.provider === providerId).map((entry) => entry.id);
-    const local = <L extends { id: string }>(list: readonly L[]) => added(mustReasoned(priced(list, overrides), reasons), adds);
+    const writes = VERTEX_GEMINI_WRITES.filter((entry) => entry.provider === providerId);
+    const local = <L extends { id: string }>(list: readonly L[]) => written(added(mustReasoned(priced(list, overrides), reasons), adds), writes, at);
     const listed: Provider = Object.assign(Object.create(own) as Provider, {
       getModels: () => local(own.getModels()),
       ...(own.getAllModels ? { getAllModels: () => local(own.getAllModels!()) } : {}),

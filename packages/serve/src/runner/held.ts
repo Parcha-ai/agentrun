@@ -15,7 +15,7 @@ import type { ViewerPublication, ViewerReceipt } from "../browser-live.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
 import type { OpenedAccount } from "../email/account.js";
-import type { EmailMode, HostVerdict } from "../learning-judge.js";
+import type { EmailMode, HostVerdict, ModelLoginAnswer } from "../learning-judge.js";
 import type { SavedCalendar } from "../calendar/address.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
@@ -119,6 +119,13 @@ export interface Held {
    *  AgentRun's own folder is refused at the claim (run-child-host.ts staysInRunner, LOGIN_MACHINE_NEEDS_SERVER_USER),
    *  before this is asked. */
   claudeLogin(): Promise<{ token(): Promise<string>; refused(sent: string): Promise<void> } | undefined>;
+  /** A run on a model login its host supplies (model-access.ts): one ask of the host for the login, with the X25519
+   *  public key the process made for the claim (`workerPublicKey`, base64url) and, after a token the provider refused,
+   *  that token's fingerprint alone (`refusedFingerprint`). The runner names the run, its epoch and turn, and its
+   *  connection and generation from its own reads of the claim, and answers the host's envelope as the host sealed it
+   *  (only the process's private key opens it) with the ask's event id, or a typed refusal (learning-judge.ts
+   *  modelLoginOf). Never a token. */
+  modelLogin(ask: { readonly workerPublicKey: string; readonly refusedFingerprint?: string }): Promise<ModelLoginAnswer>;
   /** Whether a browser sign-in handed to the run reads back here (sign-ins-store.ts handedSignInReadsBack). */
   signInReadsBack(): Promise<boolean>;
   /** The run's browser sign-in for vendor `resolution` (sign-ins-store.ts runSignIn). */
@@ -183,8 +190,9 @@ export interface Held {
   /** A browser session's viewer handed over, and taken back (browser-live.ts). */
   liveViewerPut(handover: ViewerPublication): Promise<boolean>;
   liveViewerDrop(receipt: ViewerReceipt): Promise<void>;
-  /** The claim's Codex session's front handed over for the attach route (codex-run-front.ts), and taken back: its token
-   *  alone, on the listener its runner made and handed the process. */
+  /** The claim's session's front handed over for the attach route (codex-run-front.ts), and taken back: its token alone,
+   *  on the listener its runner made and handed the process, under the CLI its runner reads from the claim's harness
+   *  (Codex's, or Claude Code's on a claude-agent run). */
   codexAttachPut(token: string): Promise<boolean>;
   codexAttachDrop(): Promise<void>;
   /** A client's turn on the claim's Codex session: the run's next message, as a console's (codex-run-front.ts attachMessage),

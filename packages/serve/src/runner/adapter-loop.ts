@@ -22,11 +22,11 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
-import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
+import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
@@ -48,9 +48,15 @@ import { createTurnMessages, deferUntilRunEnd, deliveryRace, steerFailure, write
 import { foldCapRaiseState } from "./cap-raise-state.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
- *  takeover's note, its computer's hold, the learning seed it laid, the computer it made): read past when a claim asks
- *  whether the run's root ends on its end (a fresh reopen). */
-const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED]);
+ *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), and a person's own command's
+ *  row (USER_SHELL), which is no turn: read past when a claim asks whether the run's root ends on its end (a fresh
+ *  reopen). */
+const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN]);
+
+/** The root's last entry a reopen reads (`entries`, the root's, oldest first): past the bookkeeping any claim writes before
+ *  its turn and a person's own command's row, none of them a turn of the follow-up's. A root whose last such entry is its
+ *  end is a fresh reopen. */
+export const lastRootStep = <T extends { readonly kind: string }>(entries: readonly T[]): T | undefined => entries.findLast((entry) => !CLAIM_BOOKKEEPING.has(entry.kind));
 
 /** A learned workflow's handback is the server's message to the agent, never the person's. */
 const HANDED_BACK_ORIGIN: MessageOrigin = { kind: "server", reason: "handed_back" };
@@ -240,7 +246,8 @@ export interface AdapterRunSpec {
     readonly raises?: "never";
   };
   /** How long a person's stop waits for the turn to settle before the run is failed in words (a tool call that ignores
-   *  its abort). Default STOP_SETTLE_MS. */
+   *  its abort); and how long a turn's end waits for a steer still being placed before it goes on (settlePlacing).
+   *  Default STOP_SETTLE_MS. */
   readonly stopSettleMs?: number;
   /** How long a park waits for the calls pi started beside the parked one (siblingsSettled) before it seals. Default
    *  PARK_SIBLINGS_MS. */
@@ -1260,7 +1267,44 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  or no turn for a named idle bound, codex-run-front.ts). True when a message waits to be sent. */
   /** Whether the last hold ended because the harness closed under it (holdForClients). */
   let heldClosed = false;
-  const holdForClients = async (closed: Promise<unknown>): Promise<boolean> => {
+  /** The run holds for its clients (holdForClients): no turn is in flight, so a message is the run's next turn (afterTurn),
+   *  never a steer, on a harness that steers too (claude-agent's): the hold ends on it, and it is sent as that turn. */
+  let holding = false;
+  /** Steers being placed: a session's steer resolves before its id is in steeredIn (placeSteer, steerCli). Waited for
+   *  before the hold (settlePlacing), so a steer placed as a turn's end read the cap is in steeredIn by then; one that
+   *  lands later, during the hold, ends it, and the hold's end takes it from steeredIn. */
+  const placing = new Set<Promise<unknown>>();
+  const placed = <T>(placement: Promise<T>): Promise<T> => {
+    placing.add(placement);
+    void placement.finally(() => placing.delete(placement)).catch(() => undefined);
+    return placement;
+  };
+  const settlePlacing = async (): Promise<void> => {
+    // A stop or a lost claim (its signal's abort) ends the wait at once: the loop reads either right after, before it
+    // sends anything. Bounded as a stop's settle is (stopSettleMs): a placement that never resolves leaves the run to go
+    // on to its hold and its end, never a claim held for good. The abort's listener goes with the wait.
+    const settling = (async () => {
+      let lost = (): void => undefined;
+      const claimLost = new Promise<void>((resolve) => (lost = () => resolve()));
+      deps.signal.addEventListener("abort", lost, { once: true });
+      try {
+        while (placing.size > 0 && !loopStop.snapshot.reason && !deps.signal.aborted) await Promise.race([Promise.allSettled([...placing]), stopping, claimLost]);
+      } finally {
+        deps.signal.removeEventListener("abort", lost);
+      }
+      return true;
+    })();
+    const { race, timer } = settleRace(settling, specNow?.stopSettleMs ?? STOP_SETTLE_MS);
+    try {
+      await race;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  /** `markHold`: told once, at the first look that finds the run held (a client that attached after the turn's end read
+   *  none): the hold's row (HELD_FOR_CLIENTS) written then. `turnOver`: false for the hold before a client's first
+   *  message, which follows no turn (no HOLD_TURN). */
+  const holdForClients = async (closed: Promise<unknown>, markHold?: () => void, turnOver = true): Promise<boolean> => {
     const attached = specNow?.attached;
     if (!attached) return false;
     attached.used();
@@ -1268,7 +1312,31 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // message is sent on it. A close is said in heldClosed, for the caller to end as any close of its session ends.
     heldClosed = false;
     const shut = closed.then(() => void (heldClosed = true), () => void (heldClosed = true));
-    const ended = await holdWhile(() => attached.held() && afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed, [stopping, shut]);
+    holding = true;
+    let ended: boolean;
+    // The hold's start, once a client really holds the run after a turn (never before a client's first message): written on
+    // the root (HOLD_TURN) so the run's view can serve that turn's answer while the run stays open for its client. Bookkeeping:
+    // a write that fails costs only that early answer, never the run.
+    let told: Promise<unknown> | undefined;
+    const tell = (): void => {
+      if (told || !turnOver || !harness || !root) return;
+      const [journal, rootOf] = [harness, root];
+      told = journal.commit((tx) => tx.appendEntry(rootOf.id, { kind: HOLD_TURN, data: { at: now() } as unknown as JsonValue }), context).catch(() => undefined);
+    };
+    try {
+      ended = await holdWhile(() => {
+        const go = attached.held() && afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed;
+        if (go && markHold) {
+          markHold();
+          markHold = undefined;
+        }
+        if (go) tell();
+        return go;
+      }, [stopping, shut]);
+    } finally {
+      holding = false;
+      await told;
+    }
     return !ended && afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted;
   };
 
@@ -1392,14 +1460,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // is the commit of its submission, once sent. A trigger's message is never pi's own follow-up: pi runs one as soon as
     // its turn would end, before this loop reads that end, so one that met a turn ending on ask_person ran in place of the
     // person's answer and the run ended with its question unasked. Held here, that turn's end parks on the question first,
-    // and the row, untaken, runs as a turn of its own after the answer.
-    if (!session.steer || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
+    // and the row, untaken, runs as a turn of its own after the answer. So is any message while the run holds for its
+    // clients (holding): no turn is in flight to steer.
+    if (!session.steer || holding || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
       if (turnsOver) return deferUntilRunEnd();
       const clientId = clientIdOf(command);
       afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(origin ? { origin } : {}) });
       return { taken: true };
     }
-    if (cliRecord) return steerCli(session, cliRecord, gate, command.id, text, requestId, origin);
+    if (cliRecord) return placed(steerCli(session, cliRecord, gate, command.id, text, requestId, origin, clientIdOf(command)));
     // The claim's last turn has ended and nothing more is sent (turnsOver): a steer placed now would start a turn the run's
     // end then cuts, so it waits for the run's end, as a CLI's message does.
     if (turnsOver && !askedLast) return deferUntilRunEnd();
@@ -1415,14 +1484,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A person's message (never a trigger's) answering the question the last turn ended on, placed so: kept, so the wait
     // on that question, starting next, takes it as its answer. Any other idle steer is no answer to a wait.
     if (askedLast && !followUp) rememberIdle(requestId, steering);
+    // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
+    const placedIn = placed(steering.then(() => void (!askedLast && steeredIn.push(requestId))));
     try {
-      await steering;
+      await placedIn;
     } catch (error) {
       // Sealed while it was placed (the run parked meanwhile): left for the resume, as above.
       return steerFailure(theGate, error);
     }
-    // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
-    if (!askedLast) steeredIn.push(requestId);
     await taken.catch(() => {});
     return { taken: true };
   };
@@ -1576,10 +1645,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             return key !== undefined && cap !== undefined && learnsPastCap() ? key + learningOverCapOf(cap) : key;
           };
           const keyed = launchedKey ? { modelKeyUsd: keyNow } : {};
-          const keyGrows = (): boolean => {
+          // With `leastCapUsd` (a request the cap or the key would cut, and the least cap that sends it whole), only while
+          // the ceiling reaches that cap: past it, no raise the host makes sends the request whole, and it is cut as before.
+          // Never while the run reflects (its end-of-run step, under learning's own ceiling): a refusal there drops the
+          // learning (learningRefused), it never parks for a raise, so the request is cut as before.
+          const keyGrows = (leastCapUsd?: number): boolean => {
             const cap = capNow();
             const ceiling = ceilingNow();
-            return cap !== undefined && ceiling !== undefined && ceiling > cap + CAP_TOLERANCE;
+            if (leastCapUsd !== undefined && claimPhase.reflecting) return false;
+            return cap !== undefined && ceiling !== undefined && ceiling > cap + CAP_TOLERANCE && (leastCapUsd === undefined || leastCapUsd <= ceiling + CAP_TOLERANCE);
           };
           return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...(drainReports && { reportSignal: reports.signal }), ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, compiling: learnsPastCap, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
         };
@@ -1894,6 +1968,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let refused: Refusal | undefined;
         /** The pause a refusal for room journaled before pi heard of it (pauseAtCap), the run parked with it. */
         let pausedAtRefusal = false;
+        /** A request of the session's own answers was the one refused (no side call, title or host request): no answer
+         *  came after it, whatever its harness says of the turn. */
+        let refusedOwn = false;
         /** A paid call's refusal that pauses the run (ledger.pause): the run's next request is refused in its words. */
         let pendingPause: Refusal | undefined;
         /** How the run ends once its booked spend passed its cap (the kernel's overCapEnd, main's run end): every session's
@@ -2017,7 +2094,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // from here is never the model's message. Marked now, before the harness reads the refusal, and what the model said before
             // it is on the record before the pause. One over the cap
             // (overCap) is the cap's too.
-            if (!request.side && !request.unanswered && request.host === undefined) await cliRecord?.refusedRequest(turnStopOf(answer, over ? SPEND_CAP_REACHED : undefined));
+            if (!request.side && !request.unanswered && request.host === undefined) {
+              refusedOwn = true;
+              await cliRecord?.refusedRequest(turnStopOf(answer, over ? SPEND_CAP_REACHED : undefined));
+            }
             await pauseAt(answer);
           }
           return answer;
@@ -3068,7 +3148,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // Read before this claim's own writes (foundEntries), and past the bookkeeping any claim writes on the root before
           // its turn (its session's key, a phase row, a takeover's note, the computer's hold, the learning seed it laid):
           // none of them is a turn of the follow-up's.
-          const lastInRoot = foundEntries.findLast((entry) => !CLAIM_BOOKKEEPING.has(entry.kind));
+          const lastInRoot = lastRootStep(foundEntries);
           const inFlight = (await harness.inspect(context)).submissions.some((one) => one.conversationId === rootId && one.type === "input");
           if (lastInRoot?.kind === KINDS.end) endBeforeReopen = lastInRoot.data as unknown as EndData;
           // Old queued stops wrote their only end on a non-root, ownerless conversation. Remove this lookup when the
@@ -3420,7 +3500,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // The workflow answered, or handed back and its handback is the turn; the follow-up is the turn this claim runs,
           // or there is none.
         } else if (session!.state === "new" && firstFromClient) {
-          // Started with no input (`agentrun codex`): its first turn is its first client's message (below).
+          // Started with no input (`agentrun codex`, `agentrun claude`): its first turn is its first client's message (below).
         } else if (session!.state === "new") {
           // A trigger's first input is its origin's (the launch's), never written as the person's.
           const inputAt = stepNow();
@@ -3445,7 +3525,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         /** The first client's message, waited for while the run holds for its clients (codex-run-front.ts
          *  ATTACH_FIRST_MS for the first to come), sent as the run's first turn; "lapsed" when none came. */
         async function firstClientTurn(theGate: Gate): Promise<TurnEnd | "lapsed"> {
-          if (!(await holdForClients(harness!.closed))) return "lapsed";
+          if (!(await holdForClients(harness!.closed, undefined, false))) return "lapsed";
           firstFromClient = false;
           return sendAfterTurn(theGate, afterTurn.shift()!);
         }
@@ -3527,6 +3607,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           askCut.done();
           // What the model said last, on the record before the run's end.
           await record?.flushText();
+          // A turn that ended interrupted on a run its clients hold (an attached TUI's Esc): said before its end, so the run
+          // reads between turns from that end on (store-view heldForClients), never waiting on a person. Not for a live
+          // claim alone: an unattached run whose harness interrupted its turn holds for no one, and its loop ends it.
+          const [markOn, markRootId] = [harness, root.id];
+          const markHeld = () => markOn.commit((tx) => tx.appendEntry(markRootId, { kind: HOST_PHASE, data: { summary: HELD_FOR_CLIENTS, at: now() } }), context);
+          const heldMarked = outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached?.held() === true;
+          if (heldMarked) await markHeld();
           // The turn's end on the record, after its last text: a CLI run reads working until here.
           await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error));
           await harness.waitForIdle(context);
@@ -3565,10 +3652,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await parked;
             return await parkClaim(harness, gate, "refusal");
           }
-          else if (outcome.status !== "completed" && refused) {
+          else if ((outcome.status !== "completed" || (pausedAtRefusal && refusedOwn)) && refused) {
             // A turn the host's check refused: what that does to the run is the cap's rule (parkOf), as on main. A refusal a
             // raise could fix parks the run on a raise; one no raise could fix (or a check with no cap) fails it, in the
-            // check's own words, never as a run with no answer.
+            // check's own words, never as a run with no answer. A turn whose own answering request was refused, its pause
+            // landed, parks whatever its harness says of it: an ACP agent (agy) writes the refused request's error as its
+            // text and ends its turn completed, and a continue sent now would only be refused by the closed park, its error
+            // taken for the run's answer. A turn that answered before a side call of it (a title) was refused ends as on main.
             const park = spec.cap?.park(refusalOf(refused), raisedCapUsd ?? spec.cap.capUsd);
             // Its pause and the run parked landed before pi heard of the refusal.
             if (park?.outcome === "parked" && pausedAtRefusal) return await parkClaim(harness, gate, "refusal");
@@ -3584,7 +3674,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await harness.commit((tx) => tx.appendEntry(rootId, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "the turn gave no answer (failed)", now())] as never }), context);
             turn = sendAfterTurn(gate, afterTurn.shift()!);
             continue;
-          } else if (outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached && ((await holdForClients(harness.closed)) || heldClosed)) {
+          } else if (outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached && ((await holdForClients(harness.closed, heldMarked ? undefined : () => void markHeld().catch(() => undefined))) || heldClosed)) {
             // The session closed under the hold: as after a completed turn's hold (afterHold), a pass again on a kernel
             // fault, else the run ends as a closed session does; nothing taken is sent on it.
             if (heldClosed) {
@@ -3733,6 +3823,27 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               turn = sendOutputRetry(miss);
               continue;
             }
+            // A message that came while the cap's reads above were awaited (the run reads idle from its turn's end on): the
+            // run's next turn, or its steer's answer waited on, as at the turn's end above. Never left for the run's end to
+            // refuse after its 202, nor a steer's turn the end does not wait on. A steer still being placed is waited for.
+            if (!cut && placing.size > 0) await settlePlacing();
+            // A stop or a lost claim that came during those awaits, with a message to go on with: the run ends as at the
+            // delivery above, and no turn is sent after the stop. Read past the narrowing TypeScript did before them.
+            if (!cut && (afterTurn.length > 0 || steeredIn.length > 0)) {
+              const cutBy = loopStop.snapshot.reason as StopReason | undefined;
+              if (cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
+              if (cutBy || deps.signal.aborted) return await interrupted(cutBy?.kind ?? "its claim's signal aborted");
+            }
+            const late = cut ? undefined : afterTurn.shift();
+            if (late) {
+              turn = sendAfterTurn(gate, late);
+              continue;
+            }
+            const steeredLate = cut ? undefined : steeredIn.shift();
+            if (steeredLate !== undefined) {
+              turn = record ? cliSteerAnswered(session!, steeredLate) : turnOfRequest(harness, root, steeredLate);
+              continue;
+            }
             // Clients attached to the session: the run holds for their next message before it ends, once its turn is truly
             // done: after any corrective turn above (a continuation past the output limit, a turn that said nothing, a
             // missed output schema), so a client never waits on one. A stop meanwhile ends it stopped, as above; a message
@@ -3751,6 +3862,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               const held = afterTurn.shift();
               if (held) {
                 turn = sendAfterTurn(gate, held);
+                continue;
+              }
+              // A steer whose placing outlasted the wait before the hold (settlePlacing's bound) and landed in it: it ended the
+              // hold, and is waited on as the turn's end waits on one.
+              const steeredHeld = steeredIn.shift();
+              if (steeredHeld !== undefined) {
+                turn = record ? cliSteerAnswered(session!, steeredHeld) : turnOfRequest(harness, root, steeredHeld);
                 continue;
               }
             }

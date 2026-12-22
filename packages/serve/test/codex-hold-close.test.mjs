@@ -6,6 +6,9 @@ import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { heldRedactor } from "../dist/runner/redact.js";
+import { journalRecords } from "../dist/runner/journal-reader.js";
+import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -239,12 +242,13 @@ test("a kernel fault that closes the session while the run holds after a client'
     hooks: { beforeIntent: async () => {}, beforeResult: async () => { if (!faulted) { faulted = true; throw new Error("the kernel's fault"); } } },
     session: { key: "root", label: "root", system: [], tools: [lookup], context: "fresh" },
     runCap: { capUsd: () => undefined, modelOf: () => undefined },
-    // A client attached after its interrupt: at the first look, a call of the session's faults and the session closes.
+    // A client attached after its interrupt: at the hold's first look (the second: the first is the loop's, before the turn's
+    // end, that its clients hold it), a call of the session's faults and the session closes.
     attached: {
       held: () => {
         looks += 1;
-        if (looks === 1) void tools.find((tool) => tool.name === "lookup").call({}, { callId: "call-1", signal: new AbortController().signal }).catch(() => {}).then(() => closed.resolve());
-        return looks <= 3;
+        if (looks === 2) void tools.find((tool) => tool.name === "lookup").call({}, { callId: "call-1", signal: new AbortController().signal }).catch(() => {}).then(() => closed.resolve());
+        return looks <= 4;
       },
       used: () => {},
     },
@@ -258,4 +262,349 @@ test("a kernel fault that closes the session while the run holds after a client'
   await loop.start(claim);
   assert.equal(faulted, true, "the session's call faulted");
   assert.equal(opens, 2, "a pass again: the session opened anew");
+});
+
+test("a message while the run holds for its clients is the run's next turn on a harness that steers too (claude-agent's): sent as its turn, under the client's id, never steered into the idle session", { timeout: 30_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const sends = [];
+  const steers = [];
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      let state = "new";
+      return {
+        get state() { return state; },
+        async send(text, sent) {
+          sends.push({ text, id: sent?.id });
+          state = "idle";
+          io.onEvent({ type: "text", delta: "Answer." });
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        async steer(text) { steers.push(text); },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  // Held for the first client till its turn is sent; then it leaves.
+  const looked = Promise.withResolvers();
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf() {} },
+    attached: { held: () => (looked.resolve(), sends.length === 0), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  const ended = loop.start(claim);
+  await looked.promise;
+  // The client's message as the store writes it (its row: the take commits it).
+  await loop.command(await store.command("run-1", { kind: "steer", body: { text: "from the client", message_id: "11111111-2222-4333-8444-555555555555" } }));
+  await ended;
+  assert.deepEqual(steers, [], "nothing steered into the idle session");
+  assert.deepEqual(sends[0], { text: "from the client", id: "11111111-2222-4333-8444-555555555555" }, "its first turn, the client's, under its id");
+});
+
+/** A run with a client attached whose turn says nothing, twice: the continue is asked once, and the second silent turn's
+ *  end reads the run's cap (atCap: the wrap-up's read of what was spent beside it, runCap.beside) before it holds. A
+ *  message delivered inside that read, the run reading idle since its turn's end, comes in with no hold to take it. */
+async function lateMessageRun(t, { steers, steerMs = 0, stopSettleMs, heldUntilPlaced = false, followUp = false, stopAtMs, abortAtMs, attached = true, endOfRun = false }) {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const sends = [];
+  const steered = [];
+  const events = [];
+  let looks = 0;
+  let loop;
+  let fired = false;
+  const claimSignal = new AbortController();
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      let state = "new";
+      return {
+        get state() { return state; },
+        async send(text) {
+          sends.push(text);
+          state = "idle";
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        ...(steers ? { async steer(text, requestId) {
+          steered.push({ text, requestId });
+          if (steerMs === Infinity) return new Promise(() => {});
+          if (steerMs) await new Promise((resolve) => setTimeout(resolve, steerMs));
+          if (!events.includes("placed")) events.push("placed");
+        } } : {}),
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: {
+      capUsd: () => 5, modelOf() {},
+      // The second silent turn's read (the input's and the continue's turns sent): the client's message comes in inside it.
+      beside: async () => {
+        if (sends.length === 2 && !fired) {
+          fired = true;
+          const row = await store.command("run-1", { kind: "steer", body: { text: "from the client", message_id: "11111111-2222-4333-8444-555555555555" } });
+          void loop.command(row).catch(() => {});
+          // A follow-up that waits for the turn's end (answers: false), a person's stop, or the claim lost, as asked.
+          if (followUp) void loop.command(await store.command("run-1", { kind: "steer", body: { text: "a follow-up", answers: false } })).catch(() => {});
+          if (stopAtMs !== undefined) setTimeout(async () => {
+            const { id } = await store.command("run-1", { kind: "stop", body: {} });
+            events.push("stop");
+            void loop.stop({ kind: "command", commandId: id }).catch(() => {});
+          }, stopAtMs);
+          if (abortAtMs !== undefined) setTimeout(() => (events.push("abort"), claimSignal.abort()), abortAtMs);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        return 0;
+      },
+    },
+    ...(attached ? { attached: { held: () => (looks += 1, events.push("look"), heldUntilPlaced && !events.includes("placed")), used: () => events.push("hold") } } : {}),
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+    ...(stopSettleMs !== undefined ? { stopSettleMs } : {}),
+    // An end-of-run step (the learning lane's look-back), told how the job ended and whether a stop cut it.
+    ...(endOfRun ? { endOfRun: async (input) => (events.push(`end-of-run ${input.outcome}${input.cut ? ` cut ${input.cut}` : ""}`), {}) } : {}),
+  }), { now: () => T0 })({
+    journal: () => journal, signal: claimSignal.signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  // Uncaught: a loop that throws fails its row, never read as how the run ended.
+  const ended = await loop.start(claim);
+  return { sends, steered, looks, fired, events, ended, store };
+}
+
+test("a client's message that comes while a turn's end reads the run's cap, before the hold, is the run's next turn: never left for the run's end", { timeout: 30_000 }, async (t) => {
+  const { sends, looks, fired } = await lateMessageRun(t, { steers: false });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.equal(sends.length, 3, `the input's turn, the continue, and the client's: ${JSON.stringify(sends)}`);
+  assert.equal(sends[2], "from the client");
+  assert.ok(looks >= 1, "the run holds for its clients after the client's turn");
+});
+
+test("on a harness that steers too (claude-agent's), a message steered into the session while a turn's end reads the cap is waited on before the hold, never a turn the run's end leaves running", { timeout: 30_000 }, async (t) => {
+  const { sends, steered, looks, fired } = await lateMessageRun(t, { steers: true });
+  assert.ok(fired, "the message came inside the cap's read");
+  // Placed in the session, the run reading idle; placed again under its one request id while the model has not taken it
+  // (cliSteerAnswered: the session writes it once).
+  assert.ok(steered.length >= 1, "placed in the session");
+  assert.deepEqual([...new Set(steered.map((one) => `${one.text}/${one.requestId}`))], [`from the client/${steered[0].requestId}`]);
+  assert.equal(sends.length, 2, JSON.stringify(sends));
+  assert.ok(looks >= 1, "its answer waited on, the run then holds for its clients, never ending past it");
+});
+
+test("a steer whose placing began inside the cap's read and ends after it is waited for: its answer before the hold, never a hold that ends the run under it", { timeout: 30_000 }, async (t) => {
+  // Placed in 200 ms: the cap's read is over 50 ms after the message came in, so its steer is still being placed then.
+  const { steered, events, fired } = await lateMessageRun(t, { steers: true, steerMs: 200 });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.ok(steered.length >= 1, "placed in the session");
+  const placedAt = events.indexOf("placed");
+  assert.ok(placedAt !== -1, JSON.stringify(events));
+  assert.ok(events.lastIndexOf("look") > placedAt, `the run holds after the steer is placed and answered, not before: ${JSON.stringify(events)}`);
+});
+
+test("a steer whose placing never ends holds the run no longer than a stop's settle bound: it goes on to its hold and its end", { timeout: 30_000 }, async (t) => {
+  const started = Date.now();
+  const { steered, events, fired, ended } = await lateMessageRun(t, { steers: true, steerMs: Infinity, stopSettleMs: 300 });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.equal(steered.length, 1, "placed once, never answered");
+  assert.ok(events.includes("hold"), `the run held, then ended: ${JSON.stringify(events)}`);
+  // The fake model's turns end with no text, so the run's own end is one without an answer: not thrown, not left
+  // interrupted for another claim.
+  assert.deepEqual([ended?.state, ended?.error?.cause], ["failed", "no_answer"], JSON.stringify(ended));
+  assert.ok(Date.now() - started < 10_000, `ended in ${Date.now() - started} ms`);
+});
+
+test("a steer whose placing outlasts that bound and lands while the run holds ends the hold and is waited on there: the run holds again after its answer", { timeout: 30_000 }, async (t) => {
+  // Placed in 800 ms, past the 100 ms bound: the run is holding (its client attached) when it lands.
+  const { events, fired } = await lateMessageRun(t, { steers: true, steerMs: 800, stopSettleMs: 100, heldUntilPlaced: true });
+  assert.ok(fired, "the message came inside the cap's read");
+  const placedAt = events.indexOf("placed");
+  assert.ok(placedAt > events.indexOf("hold"), `it lands during the first hold: ${JSON.stringify(events)}`);
+  assert.ok(events.indexOf("hold", placedAt) > placedAt, `a hold after its answer, never the run's end under it: ${JSON.stringify(events)}`);
+});
+
+test("a person's stop that comes while a steer is still being placed, with a follow-up waiting for the turn's end, ends the run stopped: no turn is sent after the stop", { timeout: 30_000 }, async (t) => {
+  const { sends, events, ended, fired, store } = await lateMessageRun(t, { steers: true, steerMs: 1_500, stopSettleMs: 10_000, followUp: true, stopAtMs: 300 });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.ok(events.includes("stop"), `the stop came during the placement: ${JSON.stringify(events)}`);
+  assert.deepEqual(sends.length, 2, `the input's turn and the continue, never the follow-up after the stop: ${JSON.stringify(sends)}`);
+  // Never begun either: a send of it would first mark it as being sent (sendAfterTurn), and then race the run's end to the
+  // session, which a real harness can lose (a turn after the stop).
+  const row = await store.runs.get("run-1");
+  const { entries } = await journalRecords(store.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+  assert.ok(entries.some((entry) => entry.kind === KINDS.message), "the record read");
+  assert.deepEqual(entries.filter((entry) => entry.kind === KINDS.messageSending), [], "no send of the follow-up begun");
+  assert.deepEqual(ended, { state: "stopped" }, "the run ends stopped, its follow-up left for the run's end to refuse");
+});
+
+test("a lost claim ends the wait for a steer that is never placed at once, never at the wait's bound", { timeout: 30_000 }, async (t) => {
+  const started = Date.now();
+  const { sends, events, fired, ended } = await lateMessageRun(t, { steers: true, steerMs: Infinity, stopSettleMs: 60_000, abortAtMs: 300 });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.ok(events.includes("abort"), JSON.stringify(events));
+  assert.ok(Date.now() - started < 10_000, `ended ${Date.now() - started} ms in, not at the 60 s bound`);
+  assert.equal(sends.length, 2, JSON.stringify(sends));
+  assert.deepEqual(ended, { state: "interrupted" }, "left for the next claim");
+});
+
+test("a person's stop that comes while a steer is still being placed, nothing queued yet, on a run with no client to hold for and an end-of-run step, ends the run stopped, the step told the stop cut it: never completed past the stop", { timeout: 30_000 }, async (t) => {
+  const { sends, events, ended, fired } = await lateMessageRun(t, { steers: true, steerMs: 1_500, stopSettleMs: 10_000, stopAtMs: 300, attached: false, endOfRun: true });
+  assert.ok(fired, "the message came inside the cap's read");
+  assert.ok(events.includes("stop") && !events.includes("placed"), `the stop came during the placement, before it landed: ${JSON.stringify(events)}`);
+  assert.equal(sends.length, 2, JSON.stringify(sends));
+  assert.deepEqual(ended, { state: "stopped" });
+  assert.ok(events.includes("end-of-run failed cut stopped"), `the step told the stop cut the run: ${JSON.stringify(events)}`);
+});
+
+test("a client that attaches after an interrupted turn's end was read still gets its hold said: the hold's row is written at its first look", { timeout: 30_000 }, async (t) => {
+  const { HELD_FOR_CLIENTS } = await import("../dist/runner/journal-kinds.js");
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      return {
+        state: "new",
+        async send() { io.onEvent({ type: "turn_end", status: "interrupted" }); },
+        async turnEnd() { return { status: "interrupted" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  let looks = 0;
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", input: "Job", agentId: "agent-1", hooks,
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    // None held as the turn's end is read (the first look); a client attached right after: the hold's looks find it.
+    attached: { held: () => ((looks += 1), looks >= 2 && looks <= 3), used: () => {} },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => store.journal(claim), signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  await loop.start(claim);
+  const row = await store.runs.get("run-1");
+  const { entries } = await journalRecords(store.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+  const end = entries.findLastIndex((entry) => entry.kind === KINDS.turnEnd);
+  const held = entries.findIndex((entry) => entry.kind === "agentrun.phase" && entry.data?.summary === HELD_FOR_CLIENTS);
+  assert.ok(end >= 0 && held > end, `the hold's row after the turn's end: ${JSON.stringify(entries.map((entry) => entry.kind))}`);
+});
+
+/** A run whose session answers each send "Answer N.", with `attached` as the client's side (none: no client); returns its
+ *  loop, the sends and a reader of the root's kinds in order once the run is over. */
+async function holdRun(t, clientOf) {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const sends = [];
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      return {
+        state: "new",
+        async send(text) {
+          sends.push(text);
+          io.onEvent({ type: "text", delta: `Answer ${sends.length}.` });
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf() {} },
+    ...(clientOf ? { attached: clientOf(sends) } : {}),
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  const kinds = async () => {
+    const row = await store.runs.get("run-1");
+    const { entries } = await journalRecords(store.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+    return entries.filter((entry) => entry.kind === HOLD_TURN || entry.kind === KINDS.turnStart || entry.kind === KINDS.turnEnd).map((entry) => entry.kind);
+  };
+  return { claim, loop, sends, kinds, store };
+}
+
+test("a turn that ends with a client holding the run writes one hold entry, after the turn's end; a second turn writes a second", { timeout: 30_000 }, async (t) => {
+  const state = { first: Promise.withResolvers(), second: Promise.withResolvers(), release: false };
+  // Holds after the first turn until a message comes, and after the second until released.
+  const { claim, loop, sends, kinds, store } = await holdRun(t, (sends) => ({ used: () => {}, held: () => (sends.length === 1 ? (state.first.resolve(), true) : sends.length === 2 ? (state.second.resolve(), !state.release) : false) }));
+  const ended = loop.start(claim);
+  await state.first.promise;
+  await loop.command(await store.command("run-1", { kind: "steer", body: { text: "again", answers: false } }));
+  await state.second.promise;
+  state.release = true;
+  await ended;
+  assert.equal(sends.length, 2, JSON.stringify(sends));
+  assert.deepEqual(await kinds(), [KINDS.turnStart, KINDS.turnEnd, HOLD_TURN, KINDS.turnStart, KINDS.turnEnd, HOLD_TURN]);
+});
+
+test("a turn with no client attached writes no hold entry, and nor does a client that is gone at the turn's end", { timeout: 30_000 }, async (t) => {
+  for (const clientOf of [undefined, () => ({ used: () => {}, held: () => false })]) {
+    const { claim, loop, kinds } = await holdRun(t, clientOf);
+    await loop.start(claim);
+    assert.deepEqual((await kinds()).filter((kind) => kind === HOLD_TURN), []);
+  }
+});
+
+test("a run's hold entry is passed over where a reopen reads the root's last step: the run's end stays the last", async () => {
+  const { lastRootStep } = await import("../dist/runner/adapter-loop.js");
+  assert.equal(lastRootStep([{ kind: KINDS.end }, { kind: HOLD_TURN }]).kind, KINDS.end);
+});
+
+test("a hold entry whose write fails costs only that entry: the run goes on and takes the client's next message", { timeout: 30_000 }, async (t) => {
+  const open = Harness.open;
+  let refused = 0;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open(...args);
+    const commit = harness.commit.bind(harness);
+    t.mock.method(harness, "commit", async (fn, ...rest) => {
+      // A probe transaction says whether this commit writes the hold entry, without writing anything.
+      let hold = false;
+      await fn({ appendEntry: async (_id, entry) => void (hold ||= entry.kind === HOLD_TURN) }).catch(() => undefined);
+      if (hold && ++refused === 1) throw new Error("the write failed");
+      return commit(fn, ...rest);
+    });
+    return harness;
+  });
+  const state = { first: Promise.withResolvers(), second: Promise.withResolvers(), release: false };
+  const { claim, loop, sends, kinds, store } = await holdRun(t, (sends) => ({ used: () => {}, held: () => (sends.length === 1 ? (state.first.resolve(), true) : sends.length === 2 ? (state.second.resolve(), !state.release) : false) }));
+  const unhandled = [];
+  const onUnhandled = (error) => unhandled.push(error);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  const ended = loop.start(claim);
+  await state.first.promise;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await loop.command(await store.command("run-1", { kind: "steer", body: { text: "again", answers: false } }));
+  await state.second.promise;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  state.release = true;
+  await ended;
+  assert.equal(refused >= 2, true, "the second turn's hold wrote its entry");
+  assert.deepEqual(unhandled, []);
+  assert.deepEqual(await kinds(), [KINDS.turnStart, KINDS.turnEnd, KINDS.turnStart, KINDS.turnEnd, HOLD_TURN], "the first turn's entry was lost, the second's written");
 });

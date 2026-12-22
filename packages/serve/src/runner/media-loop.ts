@@ -45,7 +45,7 @@ import { LoopStop } from "./loop/loop-stop.js";
 import { type Claim, type Journal, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd } from "./loop-contract.js";
 import { mediaEffects, type MediaEntry, type MediaHost, type MediaOutcome } from "./media-effects.js";
 import { MEDIA_BINDING_VERSION, type MediaProgram } from "./media-program.js";
-import { MEDIA_FAILED, MediaProblem } from "./media-failure.js";
+import { MEDIA_FAILED, MediaProblem, mediaFailureCause } from "./media-failure.js";
 import { endCostOf, runCostOf } from "./metrics.js";
 import { mustHold } from "./redact.js";
 import { journalSessions } from "./sessions.js";
@@ -213,7 +213,8 @@ async function keyedBudget(error: unknown, tools: NonNullable<MediaHost["tools"]
 const LINE_WORDS = 300;
 /** The runner's log line for media run `runId` ending failed on `error` (cause `cause`): the error's name and words, any URL
  *  taken out, at most LINE_WORDS characters; the host's bounded reasons (MediaProblem detail) for an output left unsaved;
- *  and, for an error of no kind the host names, where it was thrown. */
+ *  which refusal a refused submit was (MediaProblem refusedAs); and, for an error of no kind the host names, where it was
+ *  thrown. */
 export function mediaFailureLine(runId: string, cause: string, error: unknown): string {
   const bounded = (text: string) => {
     const words = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim();
@@ -222,8 +223,10 @@ export function mediaFailureLine(runId: string, cause: string, error: unknown): 
   const name = error instanceof Error ? error.name : typeof error;
   const words = bounded(error instanceof Error ? error.message : String(error));
   const detail = error instanceof MediaProblem && error.detail?.length ? ` unsaved=${JSON.stringify(error.detail)}` : "";
+  // Which refusal of a submit it was (MediaProblem refusedAs): an input refusal's name and model, or our own refusal's words.
+  const refusal = error instanceof MediaProblem && error.refusedAs ? ` refusal=${JSON.stringify(bounded(error.refusedAs))}` : "";
   const at = !(error instanceof MediaProblem) && error instanceof Error ? error.stack?.split("\n").slice(1, 3).map((frame) => bounded(frame)).join(" < ") : undefined;
-  return `media run ${runId} failed: cause=${cause} kind=${error instanceof MediaProblem ? error.reason.kind : "none"} error=${name}: ${words || "(no message)"}${detail}${at ? ` at=${at}` : ""}`;
+  return `media run ${runId} failed: cause=${cause} kind=${error instanceof MediaProblem ? error.reason.kind : "none"} error=${name}: ${words || "(no message)"}${detail}${refusal}${at ? ` at=${at}` : ""}`;
 }
 
 export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { version: number }, host: AdapterSpecDeps): LoopFactory {
@@ -465,11 +468,11 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           ? "Media submit outcome unknown. No job was sent again."
           : "The media program could not complete. Check its calls, file permissions and budget.";
         const problem = error instanceof MediaProblem ? error.reason : undefined;
-        // An output fal made that this host could not save is no fault of the program's or its input: not `refused`.
-        const cause = problem?.kind === "jail" ? "setup"
-          : problem?.kind === "output_unsaved" ? "platform"
-          : problem?.kind === "budget" || message === "Media cap exceeded." ? "limit"
-          : problem || message.startsWith("Media submission refused") ? "refused" : "internal";
+        // A named kind's class is its kind's (mediaFailureCause): the caller's own program or input is `refused`; an output
+        // this host could not save, a catalog that failed or a submit this server or its gateway refused is `platform`.
+        const cause = problem ? mediaFailureCause(problem)
+          : message === "Media cap exceeded." ? "limit"
+          : message.startsWith("Media submission refused") ? "refused" : "internal";
         end = { state: "failed", summary, cause, ...(problem ? { mediaFailure: problem } : {}) };
         // The run's error says only its class and the host's sentence; what failed is said here, on the runner's log, by
         // run id, so a reader of the run's error (and any ref a host shows with it) can find its cause.

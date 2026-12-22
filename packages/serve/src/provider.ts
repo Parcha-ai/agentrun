@@ -20,6 +20,7 @@ import { CLAUDE_LOGIN_PROVIDER, onClaudeLogin, claudeLoginOf, loginServes, type 
 import { chooseModel, FAUX_ENV, gatewayClaudeModel, harnessRuns, hostModel, MODEL_PROVIDER, type ModelNeeds, type ModelRef, ollamaWouldRun, START_OLLAMA } from "./model.js";
 import { modelWire, routed, routedId, translatesOnto, WIRES, wireOf } from "./wires.js";
 import { modelFormWhy } from "./model-form.js";
+import { hostLoginModel, hostModelLoginOf } from "./model-access.js";
 import { gatewayHeadersOf } from "./request-metadata.js";
 import { EXPIRED, PLAN_ORIGIN, PLAN_PROVIDER, planOf, SIGNED_OUT } from "./chatgpt-plan.js";
 
@@ -231,6 +232,15 @@ export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef,
   const named = `${model.provider}/${model.modelId}`;
   // A harness on its own plan (Cursor's) calls its vendor itself, on its owner's key: no route of ours is its.
   if (!modelWire(wire)) throw new HarnessUnavailable(`${who} runs its model on its own plan, never through a model route of AgentRun's; ${named} is not one to proxy.`);
+  // A run on a model login its host supplies (model-access.ts): Anthropic's own Claude model on that login, before any
+  // gateway, key or this machine's own login is looked at, so none of them ever takes its requests. Any other model or
+  // wire is refused: the login runs Claude alone, and nothing else may pay for the run.
+  const hostLogin = hostModelLoginOf(env);
+  if (hostLogin) {
+    const own = wire === "anthropic-messages" ? hostLoginModel(model) : undefined;
+    if (!own) throw new HarnessUnavailable(`${who} runs on a model login its host supplies, which runs Anthropic's own Claude models (anthropic/claude-...); the run's model is ${named}.`);
+    return { origin: ANTHROPIC_ORIGIN, credential: () => "", auth: "x-api-key", modelId: own.modelId, priceModel: { provider: CLAUDE_LOGIN_PROVIDER, modelId: own.modelId }, billing: "plan", login: hostLogin };
+  }
   // Gemini's API runs on serve's gateway (wires.ts): no Google key of the host's is read, and a model that is not the
   // gateway's is refused. With no gateway, a Gemini model OpenRouter serves runs through the route's translation onto
   // Gemini's API (TRANSLATED, gemini-chat-fetch.ts) on the server's OpenRouter key, for a caller whose proxy forwards with

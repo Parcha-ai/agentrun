@@ -78,6 +78,8 @@ export interface FakeAnthropicOptions {
   reply: (request: FakeRequest) => FakeReply | Promise<FakeReply>;
   /** The Gateway's cost per response (`gatewayCost`). Default `'0.0001'`. */
   cost?: string;
+  /** Say each text block in pieces of this many characters, one `text_delta` each. Default: one piece. */
+  chunk?: number;
 }
 
 /** What the fake logged of a request, and what it answered. */
@@ -286,7 +288,9 @@ export async function fakeAnthropic(options: FakeAnthropicOptions): Promise<Fake
         ev('content_block_start', { type: 'content_block_start', index, content_block: { type: 'redacted_thinking', data: b.data } });
       } else if (b.type === 'text') {
         ev('content_block_start', { type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
-        ev('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'text_delta', text: b.text } });
+        const text = String(b.text);
+        const size = options.chunk && options.chunk > 0 ? options.chunk : text.length || 1;
+        for (let at = 0; at < text.length || at === 0; at += size) ev('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'text_delta', text: text.slice(at, at + size) } });
       } else if (b.type === 'web_search_tool_result') {
         ev('content_block_start', { type: 'content_block_start', index, content_block: b });
       } else {

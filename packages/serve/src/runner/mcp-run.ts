@@ -22,12 +22,13 @@ import type { HostTool } from "@parcha/agentrun-kernel";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { wireName } from "../catalog.js";
-import { connectorResultCheckOf } from "../learning-judge.js";
+import { type AskStore, connectorResultCheckOf, LEARNING_JUDGE_KEY, readLearningJudge } from "../learning-judge.js";
 import { resultGuardFrom, webJevOff } from "../env-switch.js";
 import { errLine } from "../line-out.js";
 import { JEV_KEY_ENV } from "../decisions.js";
+import { guardBeforeCall, type SetUpGuard } from "./result-guard-setup.js";
 import { getSealedKey } from "../server-keys.js";
-import { mcpGateway, type McpGatewayOptions } from "../mcp-gateway.js";
+import { mcpGateway, withheldResults, type McpGatewayOptions } from "../mcp-gateway.js";
 import { runnerWait } from "../fetch-budget.js";
 import { falBills, meterNamed, publicMedia, publicMediaUpload } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
@@ -219,23 +220,54 @@ async function workspaceServer(store: { mcp: Pick<Store["mcp"], "server"> }, wor
   return (await store.mcp.server(mcpRowKey(name, workspace))) !== undefined || (await store.mcp.server(name)) === undefined;
 }
 
-/** All gateways, including the one held by the runner for a child, use the runner's identity and operator judge. */
-async function resultGuardForClaim(options: McpForClaimOptions): Promise<McpGatewayOptions["resultGuard"]> {
+type ResultGuardClaim = Pick<McpForClaimOptions, "media" | "store" | "data" | "claim" | "sealKey">;
+
+/** All gateways, including the one held by the runner for a child, and the claim's monid calls (monid-run.ts) use the
+ *  runner's identity and operator judge. Set up before a call (result-guard-setup.ts): a server row, or in gate a saved
+ *  key, that can't be read throws, so nothing is sent and the next call reads it again. */
+export async function resultGuardForClaim(options: ResultGuardClaim): Promise<SetUpGuard | undefined> {
   const env = options.media?.env ?? {};
   const mode = resultGuardFrom(env);
   if (mode === "off") return undefined;
-  const check = await connectorResultCheckOf(options.store.settings, options.data);
-  if (!check) return undefined;
   const runId = options.claim.runId;
-  const run = await options.store.runs.get(runId);
-  if (run?.epoch !== options.claim.epoch) throw new Fenced(runId, options.claim.epoch);
-  const { agentId, labels } = run;
+  const claimed = async () => {
+    const run = await options.store.runs.get(runId);
+    if (run?.epoch !== options.claim.epoch) throw new Fenced(runId, options.claim.epoch);
+    return run;
+  };
+  const row = await readLearningJudge(options.store.settings);
+  if (row === "unreadable") {
+    // A lost claim stops the call in shadow too, which goes on past any other failure.
+    await claimed();
+    throw new Error("whether this server checks tool results could not be read, so nothing was sent");
+  }
+  // The setup decides on this read, never on a second one that could fail.
+  const settings: AskStore = {
+    get: async (key) => (key === LEARNING_JUDGE_KEY ? row : options.store.settings.get(key)),
+    putIfAbsent: (...args) => options.store.settings.putIfAbsent(...args),
+    removeIf: (...args) => options.store.settings.removeIf(...args),
+    replaceIf: (...args) => options.store.settings.replaceIf(...args),
+  };
+  const check = await connectorResultCheckOf(settings, options.data);
+  if (!check) return undefined;
+  const { agentId, labels } = await claimed();
   if (hostedJev(env)) {
     return { runId, agentId, labels, mode, check, decider: hostedGuard(env), log: line => errLine(line, "info", runId) };
   }
   let judgeEnv = env;
+  let kept = false;
+  let unread = false;
+  let noInjection = false;
   if (env[JEV_KEY_ENV] === undefined && !webJevOff(env)) {
-    const saved = await getSealedKey(options.store, options.sealKey, JEV_KEY_ENV).catch(() => undefined);
+    const sealedKeys = { get: async (name: string) => { const row = await options.store.sealedKeys.get(name); kept = row !== undefined; return row; } };
+    const saved = await getSealedKey({ sealedKeys }, options.sealKey, JEV_KEY_ENV).catch(() => {
+      // In gate a failed read is not taken for no key, which would leave the claim without the injection check.
+      if (mode === "gate") throw new Error("the saved key of this server's result check could not be read, so nothing was sent");
+      unread = true;
+      return undefined;
+    });
+    // A key saved that gave no value: a failed read, or a row that does not open.
+    noInjection = !saved && (unread || kept);
     if (saved) {
       judgeEnv = copyEnv(env);
       Object.defineProperty(judgeEnv, JEV_KEY_ENV, { value: saved, enumerable: false });
@@ -243,7 +275,8 @@ async function resultGuardForClaim(options: McpForClaimOptions): Promise<McpGate
   }
   const judge = judgeEnv[JEV_KEY_ENV] ? jevWebOf(judgeEnv)?.decider : undefined;
   const decider = typeof judge === "function" ? judge() : judge;
-  return { runId, agentId, labels, mode, check, decider, log: line => errLine(line, "info", runId) };
+  // A failed read (shadow alone gets this far) serves this call, and the next one reads the key again.
+  return { runId, agentId, labels, mode, check, decider, log: line => errLine(line, "info", runId), ...(noInjection ? { noInjection: true as const } : {}), ...(unread ? { unkept: true as const } : {}) };
 }
 
 /** The run's MCP for one claim: undefined when it grants no MCP tool. Throws McpClaimRefused (a granted tool its pin lacks,
@@ -307,6 +340,8 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
   // The claim is open from here: a read or the gateway's construction that throws lets it go before the throw, since a
   // caller handed no release could never let it go itself.
   let gateway: ReturnType<typeof mcpGateway>;
+  let resultGuard: McpGatewayOptions["resultGuard"];
+  const setUpGuard = guardBeforeCall(resultGuardFrom(media?.env ?? {}), () => resultGuardForClaim(options), options.claim.runId);
   const mcpTools = async () => {
     const turn = (await options.store.usageSnapshots?.head(options.claim.runId))?.turnId;
     return turn ? options.protectedMcp!(options.claim, turn) : null;
@@ -333,7 +368,8 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         },
       } : {}),
       pin,
-      resultGuard: await resultGuardForClaim(options),
+      // Set by each call before it leaves (below).
+      get resultGuard() { return resultGuard; },
       credentials: step.credentials,
       // Each request's address checked as the server checks it at a save (mcp-oauth.ts mcpServerAt), with the owner's
       // private-network hosts read now, and dialled at the address checked: a name that resolves somewhere private since the
@@ -399,6 +435,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
   const catalog = new Map<string, string>();
   const declared = new Map<string, ReadonlySet<string>>();
   const schemas = new Map<string, unknown>();
+  const withheld = new WeakSet<object>();
   const tools: HostTool[] = [];
   // A server the run was handed no credential for: the gateway refuses every call of it unsent, in those words, until a
   // message hands one. Its tools are still listed here; mcpWhereHeld leaves them out where that is safe.
@@ -427,10 +464,14 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
           // The claim's 1Password grants and refusals not yet on the run's root (made as it opened, before the root was):
           // written now, before the call they are for.
           await writeAudit([]);
+          // Never cleared: a set up that failed (shadow) would take the check from another call still out.
+          resultGuard = (await setUpGuard(server, tool.name)) ?? resultGuard;
           const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}), ...(releaseApproval ? { releaseApproval } : {}) });
-          return { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
+          const answered = { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
+          if (withheldResults.has(result)) withheld.add(answered);
+          return answered;
         },
-      }));
+      }, { asIs: (result) => withheld.has(result) }));
     }
   }
   return {

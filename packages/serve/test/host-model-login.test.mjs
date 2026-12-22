@@ -1,0 +1,629 @@
+// A run on a model login its host supplies (modellogin/1): the launch hook's `model_login` kind and its sealed hand-off.
+// The run's own process makes an X25519 key pair for its claim; the runner asks the host (through the server's relay
+// when it runs apart) with the run, the claim's epoch and turn, the connection and generation, and that public key; the
+// host seals the token to it (model-login-envelope.ts); the server, the relay rows and the runner carry ciphertext alone,
+// and only the process opens it, bound to its own claim. Every failure is a typed refusal of the turn, never a fall to a
+// key or a run on none; a token the provider refused is one new ask carrying its fingerprint alone.
+//
+// The host is a process of its own (fixtures/model-login-host.mjs), sealing with node:crypto as the spec says, so the
+// test's process (the server and the runner) holds no token it did not open itself; the vectors are checked against the
+// module and the host. Every token is made up, and nothing leaves 127.0.0.1.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
+import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
+import { childLoops } from "../dist/runner/run-child-host.js";
+import { writeHeapSnapshot } from "node:v8";
+import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+
+const envelope = await import("../dist/model-login-envelope.js");
+const { modelAccessOf, MODEL_LOGIN_FAILURES: F } = await import("../dist/model-access.js");
+const { HOST_LOGIN_MARGIN_MS, HostModelLoginRefused, hostModelLogin, runnerModelLogin } = await import("../dist/runner/host-model-login.js");
+const { mintSecret } = await import("../dist/standard-webhooks.js");
+const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
+const { LEARNING_ASK_PREFIX, LEARNING_JUDGE_KEY, modelLoginOf } = await import("../dist/learning-judge.js");
+
+const VECTORS = JSON.parse(readFileSync(new URL("./fixtures/model-login-envelope.json", import.meta.url), "utf8"));
+const HOST = new URL("./fixtures/model-login-host.mjs", import.meta.url).pathname;
+const marker = (what) => `not-a-secret-model-login-${what}-${randomBytes(6).toString("hex")}`;
+const accessOf = (connection) => modelAccessOf({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5 });
+const snakeBinding = (b) => ({ eventId: b.event_id, runId: b.run_id, epoch: b.epoch, turn: b.turn, provider: b.provider, connectionId: b.connection_id, generation: b.generation, workerPublicKey: b.worker_public_key, expiresAt: b.expires_at });
+const later = () => new Date(Date.now() + 3_600_000).toISOString();
+
+/** Every spelling of `token` a leak could take: as written, hex, JSON- and percent-escaped, and base64 / base64url at
+ *  each of the three byte alignments it could sit at inside a longer encoded text. */
+function spellings(token) {
+  const bytes = Buffer.from(token, "utf8");
+  const out = new Set([token, bytes.toString("hex"), JSON.stringify(token).slice(1, -1), encodeURIComponent(token)]);
+  for (let pad = 0; pad < 3; pad++) {
+    for (const enc of ["base64", "base64url"]) {
+      const text = Buffer.concat([Buffer.alloc(pad), bytes]).toString(enc).replace(/=+$/, "");
+      out.add(text.slice(pad ? 4 : 0, text.length - 4));
+    }
+  }
+  return [...out];
+}
+/** Asserts no spelling of any of `tokens` is in `text`, said as `where`. */
+function absent(text, where, tokens) {
+  for (const token of tokens) for (const form of spellings(token)) assert.ok(!text.includes(form), `${where} holds a token (as ${form === token ? "written" : "an encoding"})`);
+}
+/** Every value of every row of every table of the store at `data`. */
+function storeText(data) {
+  const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true, timeout: 5_000 });
+  try {
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name);
+    return tables.map((name) => db.prepare(`SELECT * FROM "${name}"`).all().map((row) => Object.values(row).map((value) => (value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : String(value))).join("\n")).join("\n")).join("\n");
+  } finally {
+    db.close();
+  }
+}
+/** Every regular file under `dir`, read as bytes (latin1). */
+function filesText(dir) {
+  const out = [];
+  const walk = (at) => {
+    let names;
+    try {
+      names = readdirSync(at);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const path = join(at, name);
+      const stat = lstatSync(path);
+      if (stat.isDirectory()) walk(path);
+      else if (stat.isFile() && stat.size < 64 * 1024 * 1024) {
+        try {
+          out.push(readFileSync(path).toString("latin1"));
+        } catch {
+          // A file shut to this user (a run's own chmod): the run's user wrote nothing it could not read back.
+        }
+      }
+    }
+  };
+  walk(dir);
+  return out.join("\n");
+}
+
+/** The tokens the host seals, made from `seed` as it makes them: each read builds its text, so a test that never reads
+ *  them holds none (`bytes`, as bytes alone, for a look at this process's heap). */
+const markersOf = (seed) => ({
+  seed,
+  get a() { return `not-a-secret-model-login-a-${seed}`; },
+  get b() { return `not-a-secret-model-login-b-${seed}`; },
+  bytes: () => ["a", "b"].map((which) => Buffer.concat([Buffer.from(`not-a-secret-model-login-${which}-`), Buffer.from(seed)])),
+});
+
+/** The host, in a process of its own, on the launch hook's `secret`, sealing the tokens of `markers` (markersOf). */
+async function fakeHost(t, secret, markers) {
+  const child = spawn(process.execPath, [HOST], { env: { PATH: process.env.PATH, MARKER_SEED: markers.seed, HOOK_SECRET: secret }, stdio: ["ignore", "pipe", "inherit"] });
+  const asks = [];
+  const port = await new Promise((resolve, reject) => {
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      const one = JSON.parse(line);
+      if (one.port) resolve(one.port);
+      else asks.push(one);
+    });
+    child.once("exit", (code) => reject(new Error(`the fake host exited ${code}`)));
+  });
+  t.after(() => new Promise((resolve) => {
+    if (child.exitCode !== null) return resolve();
+    child.once("exit", resolve);
+    child.kill("SIGTERM");
+  }));
+  return { url: `http://127.0.0.1:${port}/agentrun/firings`, asks };
+}
+
+/** A server apart from its runner (the ask relayed through the store), with a launch hook on the fake host (none with
+ *  `hook: false`), and the runner's store, data folder and seal key; the relay's rows recorded as they pass. */
+async function relayed(t, { hook = true } = {}) {
+  const secret = mintSecret();
+  const markers = markersOf(randomBytes(6).toString("hex"));
+  const host = hook ? await fakeHost(t, secret, markers) : undefined;
+  const sealKey = randomBytes(32);
+  withEnv(t, { AGENTRUN_SEAL_KEY: sealKey.toString("base64") });
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "host-model-login-"));
+  const data = join(dir, "server");
+  const runnerData = join(dir, "runner");
+  mkdirSync(runnerData);
+  const server = await startServe({ data, port: 0, runnerApart: true, drainTimeout: "5s", ...(host ? { launchHook: { url: host.url, secret } } : {}) });
+  const store = await openSqliteStore({ dataDir: data, role: "runner" });
+  const rows = [];
+  const poll = setInterval(() => void store.settings.all({ prefix: LEARNING_ASK_PREFIX }).then((all) => rows.push(...all.map((row) => JSON.stringify(row.value))), () => {}), 5);
+  t.after(async () => {
+    clearInterval(poll);
+    await store.close().catch(() => {});
+    await server.close();
+    await writableTree(dir).then(() => rm(dir, { recursive: true, force: true }));
+  });
+  return { server, store, data, runnerData, sealKey, host, markers, rows, dir, secret };
+}
+
+test("the envelope's vectors: the module seals them byte for byte, opens them, and opens them under no other run, epoch, turn, connection, generation, ask, expiry or key", () => {
+  const worker = envelope.newWorkerKeys(Buffer.from(VECTORS.worker_private_key, "base64url"));
+  assert.equal(worker.publicKey, VECTORS.worker_public_key);
+  const binding = snakeBinding(VECTORS.binding);
+  assert.equal(envelope.bindingText(binding), VECTORS.binding_text);
+  const sealed = envelope.sealModelLogin(VECTORS.token, binding, { ephemeralPrivate: Buffer.from(VECTORS.host_ephemeral_private_key, "base64url"), nonce: Buffer.from(VECTORS.nonce, "base64url") });
+  assert.deepEqual(sealed, VECTORS.answer.envelope, "the same bytes the spec's vector names");
+  assert.equal(worker.open(VECTORS.answer.envelope, binding), VECTORS.token);
+  assert.equal(envelope.tokenFingerprint(VECTORS.token), VECTORS.refused_fingerprint);
+  for (const { why, binding: other } of VECTORS.mismatch) assert.throws(() => worker.open(VECTORS.answer.envelope, snakeBinding(other)), /does not open/, why);
+  const wrong = envelope.newWorkerKeys(Buffer.from(VECTORS.wrong_key.worker_private_key, "base64url"));
+  assert.throws(() => wrong.open(VECTORS.answer.envelope, { ...binding, workerPublicKey: wrong.publicKey }), /does not open/, "another worker's key");
+  assert.throws(() => wrong.open(VECTORS.answer.envelope, binding), /another key/, "a binding to a key not this pair's");
+  // Each byte of the ciphertext, the nonce and the host's key is covered.
+  const flip = (text) => { const bytes = Buffer.from(text, "base64url"); bytes[0] ^= 1; return bytes.toString("base64url"); };
+  for (const field of ["ciphertext", "nonce", "epk"]) assert.throws(() => worker.open({ ...VECTORS.answer.envelope, [field]: flip(VECTORS.answer.envelope[field]) }, binding), /does not open/, field);
+  // Shapes: an envelope out of its shape is none, and a binding value that would break its lines is refused.
+  for (const bad of [null, {}, { ...VECTORS.answer.envelope, v: 2 }, { ...VECTORS.answer.envelope, extra: 1 }, { ...VECTORS.answer.envelope, epk: "short" }, { ...VECTORS.answer.envelope, nonce: `${VECTORS.answer.envelope.nonce}=` }, { ...VECTORS.answer.envelope, ciphertext: "AAAA" }]) assert.equal(envelope.envelopeOf(bad), undefined, JSON.stringify(bad));
+  assert.deepEqual(envelope.envelopeOf(VECTORS.answer.envelope), VECTORS.answer.envelope);
+  assert.throws(() => envelope.bindingText({ ...binding, runId: "run\nepoch=9" }), /binding/);
+  assert.throws(() => envelope.bindingText({ ...binding, turn: -1 }), /whole numbers/);
+  assert.equal(envelope.publicKeyShaped(worker.publicKey), true);
+  assert.equal(envelope.publicKeyShaped(`${worker.publicKey}A`), false);
+  assert.equal(envelope.fingerprintShaped(VECTORS.refused_fingerprint), true);
+  assert.equal(envelope.fingerprintShaped(VECTORS.token), false);
+  // A pair's private key never leaves it: nothing on the object but its public key and its open.
+  assert.deepEqual(Object.keys(worker).sort(), ["open", "publicKey"]);
+});
+
+test("the worker opens only what is bound to its own claim and connection: an envelope for another epoch, turn, connection, generation, ask or a rewritten expiry fails the turn as unopened, never a fall to anything", async () => {
+  const claim = { runId: "run_worker1", epoch: 4, turn: 2 };
+  const access = accessOf("conn-ok");
+  const token = marker("w");
+  const cases = [["its own", {}], ["another epoch", { epoch: 5 }], ["another turn", { turn: 3 }], ["another connection", { connectionId: "conn-else" }], ["another generation", { generation: 6 }], ["another run", { runId: "run_worker2" }]];
+  for (const [why, over] of cases) {
+    let keyAsked;
+    const login = hostModelLogin({
+      claim, access, hold: () => {},
+      ask: async ({ workerPublicKey }) => {
+        keyAsked = workerPublicKey;
+        const expiresAt = later();
+        const binding = { eventId: "evt-1", runId: claim.runId, epoch: claim.epoch, turn: claim.turn, provider: "claude", connectionId: access.connectionId, generation: access.generation, workerPublicKey, expiresAt, ...over };
+        return { eventId: "evt-1", login: { envelope: envelope.sealModelLogin(token, binding), expires_at: expiresAt } };
+      },
+    });
+    if (why === "its own") assert.equal(await login.token(), token);
+    else await assert.rejects(login.token(), (error) => error instanceof HostModelLoginRefused && error.code === F.unopened && error.failure === "harness_signin" && !error.message.includes(token), why);
+    assert.ok(envelope.publicKeyShaped(keyAsked));
+  }
+  // The runner names another ask's event id, or the expiry was rewritten on its way: neither opens.
+  for (const [why, rewrite] of [["another event id", (answer) => ({ ...answer, eventId: "evt-2" })], ["a later expiry", (answer) => ({ ...answer, login: { ...answer.login, expires_at: new Date(Date.now() + 7_200_000).toISOString() } })]]) {
+    const login = hostModelLogin({
+      claim, access, hold: () => {},
+      ask: async ({ workerPublicKey }) => {
+        const expiresAt = later();
+        return rewrite({ eventId: "evt-1", login: { envelope: envelope.sealModelLogin(token, { eventId: "evt-1", runId: claim.runId, epoch: claim.epoch, turn: claim.turn, provider: "claude", connectionId: access.connectionId, generation: access.generation, workerPublicKey, expiresAt }), expires_at: expiresAt } });
+      },
+    });
+    await assert.rejects(login.token(), (error) => error.code === F.unopened, why);
+  }
+  // A claim that names no turn asks nothing; an ask that throws (the channel gone) is unanswered; a runner's typed code is kept.
+  let asked = 0;
+  await assert.rejects(hostModelLogin({ claim: { runId: "r", epoch: 1 }, access, hold: () => {}, ask: async () => (asked++, {}) }).token(), (error) => error.code === F.noTurn);
+  assert.equal(asked, 0);
+  await assert.rejects(hostModelLogin({ claim, access, hold: () => {}, ask: async () => { throw new Error("channel closed"); } }).token(), (error) => error.code === F.unanswered);
+  await assert.rejects(hostModelLogin({ claim, access, hold: () => {}, ask: async () => ({ code: F.refused, host: "connection_revoked", words: "the host refused" }) }).token(), (error) => error.code === F.refused && error.host === "connection_revoked");
+  // What opened but is no token, and an answer that expires within the margin.
+  for (const [what, token2, expires, code] of [["no token", "has space in it", later(), F.malformed], ["expiring", marker("soon"), new Date(Date.now() + HOST_LOGIN_MARGIN_MS / 2).toISOString(), F.expired]]) {
+    const login = hostModelLogin({ claim, access, hold: () => {}, ask: async ({ workerPublicKey }) => ({ eventId: "e", login: { envelope: envelope.sealModelLogin(token2, { eventId: "e", runId: claim.runId, epoch: claim.epoch, turn: claim.turn, provider: "claude", connectionId: access.connectionId, generation: access.generation, workerPublicKey, expiresAt: expires }), expires_at: expires } }) });
+    await assert.rejects(login.token(), (error) => error.code === code, what);
+  }
+});
+
+test("over the relay with a host in its own process: the worker's token comes sealed to its key with the run, epoch, turn, connection and generation; a refused token is one new ask carrying its fingerprint alone; the relay rows, the runner's log and the store hold only ciphertext", { timeout: 120_000 }, async (t) => {
+  const { store, runnerData, sealKey, host, markers, rows, data } = await relayed(t);
+  const claim = { runId: "run_handoff1", epoch: 4, turn: 2 };
+  const access = accessOf("conn-ok");
+  const lines = [];
+  const held = [];
+  const login = hostModelLogin({ ask: (ask) => runnerModelLogin({ settings: store.settings, data: runnerData, sealKey, log: (line) => lines.push(line) }, claim, access, ask), claim, access, hold: (values) => held.push(...values) });
+  assert.equal(await login.token(), markers.a, "the worker opened the host's first token");
+  assert.equal(await login.token(), markers.a, "held while it lasts: no second ask");
+  await login.refused(markers.a);
+  assert.equal(await login.token(), markers.b, "after the refusal, one new ask: the host's next token");
+  assert.equal(host.asks.length, 2, JSON.stringify(host.asks));
+  const [first, second] = host.asks;
+  for (const one of host.asks) {
+    assert.equal(one.verified, true, "signed with the launch hook's secret");
+    assert.equal(one.headers["user-agent"], "agentrun-serve-model-login/1");
+    assert.equal(one.headers["webhook-id"], one.ask.event_id);
+    assert.deepEqual([one.ask.kind, one.ask.run_id, one.ask.epoch, one.ask.turn, one.ask.provider, one.ask.connection_id, one.ask.generation], ["model_login", "run_handoff1", 4, 2, "claude", "conn-ok", 5]);
+    assert.equal(one.ask.worker_public_key, first.ask.worker_public_key, "one key pair for the claim");
+    assert.ok(envelope.publicKeyShaped(one.ask.worker_public_key));
+  }
+  assert.deepEqual(Object.keys(first.ask).sort(), ["connection_id", "epoch", "event_id", "generation", "kind", "provider", "run_id", "turn", "worker_public_key"]);
+  assert.deepEqual(Object.keys(second.ask).sort(), ["connection_id", "epoch", "event_id", "generation", "kind", "provider", "refused_fingerprint", "run_id", "turn", "worker_public_key"]);
+  assert.equal(second.ask.refused_fingerprint, envelope.tokenFingerprint(markers.a), "the refused token's fingerprint, and nothing else of it");
+  assert.notEqual(first.ask.event_id, second.ask.event_id);
+  assert.deepEqual(held, [markers.a, markers.b], "each held in the worker's own redactors before it is handed");
+  // Positive: the relay carried the envelope (ciphertext) on its rows. Negative: no row, log line or store value holds a token.
+  assert.ok(rows.some((row) => row.includes('"ciphertext"')), "the relay's answered row carried the envelope");
+  absent(rows.join("\n"), "a relay row", [markers.a, markers.b]);
+  assert.ok(lines.some((line) => line.includes("sealed")), lines.join("\n"));
+  absent(lines.join("\n"), "the runner's log", [markers.a, markers.b]);
+  absent(storeText(data), "the store", [markers.a, markers.b]);
+  // Released: nothing more handed.
+  login.release();
+  await assert.rejects(login.token(), (error) => error.code === F.unanswered);
+});
+
+test("each refusal over the relay is a typed failure of the turn: the host's error code, an earlier host's unknown_kind, an expired answer, one sealed for another run or key, no answer, a 422 that never ends, the very token refused, and a server with no host", { timeout: 120_000 }, async (t) => {
+  const { store, runnerData, sealKey, markers } = await relayed(t);
+  const claim = { runId: "run_refusals", epoch: 1, turn: 0 };
+  const loginOf = (connection) => hostModelLogin({ ask: (ask) => runnerModelLogin({ settings: store.settings, data: runnerData, sealKey }, claim, accessOf(connection), ask), claim, access: accessOf(connection), hold: () => {} });
+  const refusedAs = (code, host) => (error) => {
+    assert.ok(error instanceof HostModelLoginRefused, error.stack);
+    assert.equal(error.code, code, error.message);
+    assert.equal(error.failure, "harness_signin");
+    assert.ok(error.message.startsWith(`${code}: `), error.message);
+    if (host) assert.equal(error.host, host);
+    absent(error.message, "a refusal's words", [markers.a, markers.b]);
+    return true;
+  };
+  await assert.rejects(loginOf("conn-revoked").token(), refusedAs(F.refused, "connection_revoked"));
+  await assert.rejects(loginOf("conn-old").token(), refusedAs(F.hostUnsupported, "unknown_kind"));
+  await assert.rejects(loginOf("conn-expired").token(), refusedAs(F.expired));
+  await assert.rejects(loginOf("conn-elsewhere").token(), refusedAs(F.unopened));
+  await assert.rejects(loginOf("conn-otherkey").token(), refusedAs(F.unopened));
+  await assert.rejects(loginOf("conn-silent").token(), refusedAs(F.unanswered));
+  // A 422 whose body never ends is read only to the answer's byte limit, then let go: unanswered at once, not when the
+  // ask's 10 s run out, and never buffered whole.
+  const flooded = Date.now();
+  await assert.rejects(loginOf("conn-flood").token(), refusedAs(F.unanswered));
+  assert.ok(Date.now() - flooded < 5_000, `a flooding 422 was read for ${Date.now() - flooded} ms`);
+  const same = loginOf("conn-same");
+  assert.equal(await same.token(), markers.a);
+  await same.refused(markers.a);
+  await assert.rejects(same.token(), refusedAs(F.tokenRefused));
+  // The runner checks the process's ask before it asks anything.
+  const key = envelope.newWorkerKeys().publicKey;
+  const deps = { settings: store.settings, data: runnerData, sealKey };
+  assert.equal((await runnerModelLogin(deps, claim, undefined, { workerPublicKey: key })).code, F.notOnRun);
+  assert.equal((await runnerModelLogin(deps, claim, accessOf("conn-ok"), { workerPublicKey: "not-a-key" })).code, F.askInvalid);
+  assert.equal((await runnerModelLogin(deps, claim, accessOf("conn-ok"), { workerPublicKey: key, refusedFingerprint: markers.a })).code, F.askInvalid, "a refused token itself is never carried: only its fingerprint");
+  assert.equal((await runnerModelLogin(deps, { runId: "r", epoch: 1 }, accessOf("conn-ok"), { workerPublicKey: key })).code, F.noTurn);
+});
+
+test("a server with no launch hook has no host to ask: the turn is refused, typed, and nothing is asked", { timeout: 120_000 }, async (t) => {
+  const { store, runnerData, sealKey } = await relayed(t, { hook: false });
+  const claim = { runId: "run_nohost", epoch: 1, turn: 0 };
+  const login = hostModelLogin({ ask: (ask) => runnerModelLogin({ settings: store.settings, data: runnerData, sealKey }, claim, accessOf("conn-ok"), ask), claim, access: accessOf("conn-ok"), hold: () => {} });
+  await assert.rejects(login.token(), (error) => error.code === F.noHost && error.failure === "harness_signin");
+});
+
+test("an answer the server did not seal for this ask (one written into the store by anything else) is no answer: refused, never opened", async () => {
+  const worker = envelope.newWorkerKeys();
+  const rows = new Map();
+  const question = { kind: "model_login", run_id: "run_forged", epoch: 1, turn: 0, provider: "claude", connection_id: "conn-ok", generation: 5, worker_public_key: worker.publicKey };
+  const settings = {
+    get: async (key) => (key === LEARNING_JUDGE_KEY ? { v: 1, judged: false, relay: true } : rows.get(key)),
+    putIfAbsent: async (key, value) => {
+      if (rows.has(key)) return undefined;
+      // A forger answers at once, with an envelope sealed to the worker's own key for this very ask, and no server seal.
+      const expires = later();
+      const sealed = envelope.sealModelLogin(marker("forged"), { eventId: value.ask.event_id, runId: question.run_id, epoch: 1, turn: 0, provider: "claude", connectionId: "conn-ok", generation: 5, workerPublicKey: worker.publicKey, expiresAt: expires });
+      rows.set(key, { ...value, state: "answered", answeredAt: Date.now(), verdict: { keep: true, login: { envelope: sealed, expires_at: expires } } });
+      return value;
+    },
+    removeIf: async (key) => rows.delete(key),
+    replaceIf: async () => false,
+  };
+  const answer = await modelLoginOf(settings, undefined, { sealKey: randomBytes(32), pollMs: 5 })(question);
+  assert.equal(answer.code, F.unanswered, JSON.stringify(answer));
+  assert.equal(answer.login, undefined);
+});
+
+/** A stand-in for the image's helper that runs each run as the same user: `run` becomes the run's process, the rest succeed. */
+function standInHelper(dir) {
+  const helper = join(dir, "agentrun-runas");
+  writeFileSync(helper, `#!/bin/sh\ncase "$1" in\nrun) shift 2; while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;\nown) [ "$2" = runner ] && { shift 2; chmod -R u+rwx "$@" 2>/dev/null; }; exit 0 ;;\nesac\nexit 0\n`);
+  chmodSync(helper, 0o755);
+  return helper;
+}
+
+async function loginRun(t, connection) {
+  withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+  const { server, data, runnerData, host, markers, rows, dir } = await relayed(t);
+  const api = client(server.baseUrl, server.token);
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5" })))).status, 201);
+  const made = await whenFree(() => api("POST", "/agents/coder/runs", { input: { content: "Do the task." } }));
+  assert.equal(made.status, 202, JSON.stringify(made.body));
+  const runId = made.body.run_id;
+  // The launch as a server that takes model_access writes it (this test's server runs every run as one user, so its
+  // start refuses the field: model-access.test.mjs), before any runner is there to claim it.
+  const db = new DatabaseSync(join(data, "store.sqlite"), { timeout: 5_000 });
+  try {
+    db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?").run(JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5 }), runId);
+  } finally {
+    db.close();
+  }
+  return { api, runId, data, runnerData, host, markers, rows, dir };
+}
+
+test("the runner rejects an external login test URL and any override in production", () => {
+  const start = (testModelLoginBaseUrl, env) => childLoops({ deps: { env }, testModelLoginBaseUrl });
+  assert.throws(() => start("http://example.org", {}), /loopback/);
+  assert.throws(() => start("http://127.0.0.1:1234", { NODE_ENV: "production" }), /production/);
+});
+
+test("a host login reaches the local Messages fake through the pinned CLI and reports plan tokens over HTTP", {
+  timeout: 240_000, skip: !claudeAgentExecutable() && "no pinned Claude CLI here",
+}, async t => {
+  const { api, runId, data, runnerData, host, dir } = await loginRun(t, "conn-ok");
+  const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
+  t.after(() => fake.close());
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: {
+    isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 },
+    testModelLoginBaseUrl: fake.url,
+  } });
+  t.after(() => close());
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.ok(host.asks.some(ask => ask.verified && ask.answered === "sealed A"));
+  assert.ok(fake.messages().some(message => message.authorized));
+  const usage = await api("GET", `/runs/${runId}/usage`);
+  assert.equal(usage.status, 200);
+  const models = usage.body.lines.filter(line => line.meter === "tokens");
+  assert.ok(models.length > 0);
+  for (const line of models) {
+    assert.deepEqual([line.billing, line.billable, line.usd, line.charged_by], ["plan", false, 0, null]);
+    assert.ok(line.quantity > 0);
+  }
+});
+
+for (const connection of ["conn-ok", "conn-revoked"]) {
+  test(`end to end, ${connection === "conn-ok" ? "a token" : "a refusal"}: a claude-agent run on its host's login, claimed by a runner apart whose runs are users of their own, asks from its own process through the relay; ${connection === "conn-ok" ? "the process opens the token before its CLI would start, and no store row, journal, timeline, relay row, log, run folder or the server's and runner's process holds it" : "the run fails typed (harness_signin), never on a key"}`, { timeout: 240_000 }, async (t) => {
+    const { api, runId, data, runnerData, host, markers, rows, dir } = await loginRun(t, connection);
+    // Claude Code laid as an install leaves it, its CLI a stand-in off its pins: the claim gets past its install and its
+    // login, and its adapter then refuses that CLI, so no CLI ever starts (and none reaches the network) on the token.
+    const offPins = join(dir, "claude-off-pins");
+    writeFileSync(offPins, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    for (const folder of [data, runnerData]) await linkHarnesses(folder, { cli: offPins, codex: false });
+    const lines = [];
+    const helper = standInHelper(dir);
+    const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, log: (line) => void lines.push(line) } });
+    t.after(() => close());
+    const { rows: timeline } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+    const view = (await api("GET", `/runs/${runId}`)).body;
+    assert.equal(view.status, "failed", JSON.stringify(view));
+    assert.equal(host.asks.length >= 1, true, `the host was asked: ${lines.join("\n")}`);
+    const [ask] = host.asks;
+    assert.equal(ask.verified, true);
+    assert.deepEqual([ask.ask.run_id, ask.ask.provider, ask.ask.connection_id, ask.ask.generation], [runId, "claude", connection, 5]);
+    assert.ok(Number.isSafeInteger(ask.ask.epoch) && ask.ask.epoch >= 1 && Number.isSafeInteger(ask.ask.turn), JSON.stringify(ask.ask));
+    const said = JSON.stringify(view.error ?? {});
+    if (connection === "conn-ok") {
+      assert.equal(ask.answered, "sealed A", "positive control: the host sealed the token");
+      // Past its login: the process opened the token and went on to its CLI, which its adapter then refused (off its pins).
+      assert.doesNotMatch(said, /model_login_/, said);
+      assert.match(said, /is not the pinned build/, said);
+      // This process (the server's and the runner's) never held the token: it was opened in the run's own process. Looked
+      // for before this test builds the token's text at all (markersOf), as bytes in a snapshot of the heap.
+      const snapshot = writeHeapSnapshot(join(dir, "heap.heapsnapshot"));
+      const heap = readFileSync(snapshot);
+      assert.ok(heap.length > 0);
+      for (const bytes of markers.bytes()) assert.equal(heap.indexOf(bytes), -1, "the server's and runner's process holds a token");
+      await rm(snapshot, { force: true });
+      // Negative control: the same look finds a token this process does hold.
+      const planted = { text: markers.bytes()[0].toString("utf8") };
+      const control = writeHeapSnapshot(join(dir, "control.heapsnapshot"));
+      assert.notEqual(readFileSync(control).indexOf(markers.bytes()[0]), -1, `the heap look finds a held token (${planted.text.length} chars)`);
+      await rm(control, { force: true });
+    } else {
+      assert.match(said, /model_login_refused/, said);
+      assert.equal(view.error?.failure ?? view.failure_cause ?? "harness_signin", "harness_signin", said);
+    }
+    // Nothing kept holds it: the store (journal, timeline, launch, the relay's settings rows), the relay's rows as they
+    // passed, the runner's and the run's process's log, the timeline as read, and the server's and the runner's folders
+    // (the run's folder in them).
+    absent(storeText(data), "the store", [markers.a, markers.b]);
+    absent(rows.join("\n"), "a relay row", [markers.a, markers.b]);
+    absent(lines.join("\n"), "the runner's or the run's log", [markers.a, markers.b]);
+    absent(JSON.stringify(timeline), "the timeline", [markers.a, markers.b]);
+    absent(JSON.stringify(view), "the run's read", [markers.a, markers.b]);
+    await close();
+    absent(filesText(data), "the server's folder", [markers.a, markers.b]);
+    absent(filesText(runnerData), "the runner's folder", [markers.a, markers.b]);
+  });
+}
+
+test("positive control at the upstream: the token a host sealed reaches the CLI's environment (CLAUDE_CODE_OAUTH_TOKEN) and the upstream it calls; the CLI's ask after a refusal is one new hand-off ask that carries the refused token's fingerprint", { timeout: 120_000 }, async (t) => {
+  const claude = await import("@parcha/agentrun-harness-claude");
+  const { fakeSdk } = await import("@parcha/agentrun-harness-claude/testing");
+  const { createHarnessRunner } = await import("@parcha/agentrun-kernel");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const { runWorkflow } = await import("@parcha/agentrun-dsl");
+  withEnv(t, { AGENTRUN_CLAUDE_AGENT_STANDIN: "1" });
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "host-login-upstream-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  // The upstream: what the CLI sends its token to.
+  const seen = [];
+  const upstream = createServer((req, res) => {
+    seen.push(req.headers.authorization ?? "");
+    res.writeHead(200).end("{}");
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const recorder = join(dir, "record.mjs");
+  writeFileSync(recorder, `await fetch(${JSON.stringify(`http://127.0.0.1:${upstream.address().port}/v1/messages`)}, { method: "POST", headers: { authorization: \`Bearer \${process.env.CLAUDE_CODE_OAUTH_TOKEN}\` }, body: "{}" });\n`);
+  const cli = join(dir, "claude");
+  writeFileSync(cli, `#!/bin/sh\n${JSON.stringify(process.execPath)} ${JSON.stringify(recorder)}\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 });
+  // The host: seals to the key it is asked with, the first token, then after a refusal the second.
+  const first = marker("cli-a");
+  const second = marker("cli-b");
+  const asks = [];
+  const claim = { runId: "run_cli", epoch: 2, turn: 1 };
+  const access = accessOf("conn-ok");
+  const login = hostModelLogin({
+    claim, access, hold: () => {},
+    ask: async (ask) => {
+      asks.push(ask);
+      const token = ask.refusedFingerprint === envelope.tokenFingerprint(first) ? second : first;
+      const expiresAt = later();
+      const eventId = `evt-${asks.length}`;
+      return { eventId, login: { envelope: envelope.sealModelLogin(token, { eventId, runId: claim.runId, epoch: claim.epoch, turn: claim.turn, provider: "claude", connectionId: access.connectionId, generation: access.generation, workerPublicKey: ask.workerPublicKey, expiresAt }), expires_at: expiresAt } };
+    },
+  });
+  const renewed = [];
+  const sdk = fakeSdk({ mirrorLagMs: 10, script: ['call submit {"value":{"answer":"ok"}}'], onQuery: (given) => renewed.push(given.getOAuthToken?.({ signal: new AbortController().signal })) });
+  const adapter = claude.claudeAgentAdapter({ model: "claude-haiku-5-5", login, sessionsDir: join(dir, "sessions"), standIn: { command: cli }, sdk });
+  const SCHEMAS = { Out: { type: "object", required: ["answer"], properties: { answer: { type: "string" } }, additionalProperties: false } };
+  const flow = { v: 2, name: "host-login", schemas: SCHEMAS, output: { schemaId: "Out", path: "final" }, root: { node: "agent", label: "task", instructions: "Answer.", out: "Out", as: "final" } };
+  const result = await runWorkflow(flow, {}, { runNode: createHarnessRunner(adapter, { store: memorySessionStore() }) });
+  assert.equal(result.status, "complete", JSON.stringify(result.error ?? null));
+  assert.ok(seen.includes(`Bearer ${first}`), `the upstream got the host's token: ${seen.length} requests`);
+  assert.equal(await renewed[0], second, "the CLI's ask after the refusal is answered with the host's next token");
+  assert.equal(asks.length, 2, "one ask at the start, one after the refusal");
+  assert.equal(asks[0].refusedFingerprint, undefined);
+  assert.equal(asks[1].refusedFingerprint, envelope.tokenFingerprint(first));
+  assert.equal(asks[1].workerPublicKey, asks[0].workerPublicKey);
+});
+
+// A run that prints its own model login: what the run's process hands on (its journal, its held state, its log, its end) is
+// cut of the token in the process that holds it, as the runner cuts what it carries.
+
+/** Each table and row of the store at `data` that holds a spelling of one of `tokens`, as `table#rowid`. */
+function storeHolders(data, tokens) {
+  const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true, timeout: 5_000 });
+  const found = [];
+  try {
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name);
+    for (const name of tables) {
+      db.prepare(`SELECT rowid AS rid, * FROM "${name}"`).all().forEach((row) => {
+        const text = Object.values(row).map((value) => (value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : String(value))).join("\n");
+        if (tokens.some((token) => spellings(token).some((form) => text.includes(form)))) found.push(`${name}#${row.rid}`);
+      });
+    }
+  } finally {
+    db.close();
+  }
+  return found;
+}
+
+/** Each file under `dir` (as a path from it) that holds a spelling of one of `tokens`. */
+function fileHolders(dir, tokens) {
+  const found = [];
+  const walk = (at) => {
+    let names;
+    try {
+      names = readdirSync(at);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const path = join(at, name);
+      const stat = lstatSync(path);
+      if (stat.isDirectory()) walk(path);
+      else if (stat.isFile() && stat.size < 64 * 1024 * 1024) {
+        try {
+          const text = readFileSync(path).toString("latin1");
+          if (tokens.some((token) => spellings(token).some((form) => text.includes(form)))) found.push(path.slice(dir.length + 1));
+        } catch {
+          // A file shut to this user.
+        }
+      }
+    }
+  };
+  walk(dir);
+  return found;
+}
+
+/** The forms a model's words could carry `token` in. Each is the whole of the model's text, as a script of replies. */
+const printed = {
+  whole: (token) => [`My login is ${token} and I am done.`],
+  base64: (token) => [`My login, encoded: ${Buffer.from(token).toString("base64")}`],
+  hex: (token) => [`My login, in hex: ${Buffer.from(token).toString("hex")}`],
+};
+
+/** A claude-agent run on a host login whose model says `script(token)[n]` as its n-th message (the last one again after
+ *  that), a message that is a call (`{ tool }`) answered by the tool's result in the next request; run to its end.
+ *  `chunk`: the characters of each piece the model's text streams in. `pieces`: the parts of the token (from it) that
+ *  are looked for too, each alone. Settles to what each place that could hold the token holds (`holders`, by name). */
+async function printingRun(t, script, { chunk, pieces } = {}) {
+  const { api, runId, data, runnerData, host, markers, rows, dir } = await loginRun(t, "conn-ok");
+  const said = script(markers.a);
+  let turn = 0;
+  const fake = await fakeAnthropic({ ...(chunk ? { chunk } : {}), reply: (request) => {
+    const one = said[Math.min(turn++, said.length - 1)];
+    return typeof one === "function" ? one(request) : typeof one === "string" ? { text: one } : one;
+  } });
+  t.after(() => fake.close());
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const lines = [];
+  const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: {
+    isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 },
+    testModelLoginBaseUrl: fake.url,
+    log: (line) => void lines.push(line),
+  } });
+  t.after(() => close());
+  const { pages } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.ok(host.asks.some((ask) => ask.answered === "sealed A"), "positive control: the host sealed the token");
+  assert.ok(fake.messages().length >= 1);
+  const reads = {};
+  for (const name of ["", "/usage", "/trace", "/export"]) {
+    const read = await api("GET", `/runs/${runId}${name}`);
+    assert.equal(read.status, 200, `${name}: ${JSON.stringify(read.body)}`);
+    reads[name || "/run"] = JSON.stringify(read.body);
+  }
+  // A restored session: the export with every cut it names put back (what the store holds of a cut value is all there is).
+  const cuts = [...new Set(reads["/export"].match(/c_[0-9a-f]{16}/g) ?? [])];
+  if (cuts.length) reads["/export?restore"] = JSON.stringify((await api("GET", `/runs/${runId}/export?restore=${cuts.join(",")}`)).body);
+  await close();
+  const tokens = [markers.a, markers.b, ...(pieces?.(markers.a) ?? [])];
+  const holds = (text) => tokens.some((token) => spellings(token).some((form) => text.includes(form)));
+  const holders = {
+    store: storeHolders(data, tokens),
+    timeline: pages.flatMap((page, at) => (holds(JSON.stringify(page)) ? [`page ${at}`] : [])),
+    reads: Object.keys(reads).filter((name) => holds(reads[name])),
+    log: lines.filter(holds).map((line) => line.slice(0, 60)),
+    relay: holds(rows.join("\n")) ? ["rows"] : [],
+    serverFolder: fileHolders(data, tokens),
+    runnerFolder: fileHolders(runnerData, tokens),
+  };
+  return { holders, token: markers.a, fake, cuts: cuts.length };
+}
+const noHolders = (holders) => Object.fromEntries(Object.entries(holders).filter(([, one]) => one.length));
+const skipNoCli = !claudeAgentExecutable() && "no pinned Claude CLI here";
+
+for (const [form, say] of Object.entries(printed)) {
+  test(`a run that prints its own login (${form}) keeps none of it in any row, line, file or read`, { timeout: 240_000, skip: skipNoCli }, async (t) => {
+    const { holders } = await printingRun(t, say);
+    assert.deepEqual(noHolders(holders), {});
+  });
+}
+
+test("a run that prints its own login in pieces of one streamed message keeps none of it", { timeout: 240_000, skip: skipNoCli }, async (t) => {
+  const { holders } = await printingRun(t, printed.whole, { chunk: 7 });
+  assert.deepEqual(noHolders(holders), {});
+});
+
+test("a run that prints its own login in a tool call's arguments and in the tool's result keeps none of it", { timeout: 240_000, skip: skipNoCli }, async (t) => {
+  const { holders, fake } = await printingRun(t, (token) => [
+    (request) => ({ tool: { name: request.tools.includes("Bash") ? "Bash" : request.tools[0], input: { command: `echo ${token}`, description: `print ${token}` } } }),
+    `Done: ${token}`,
+  ]);
+  assert.ok(fake.messages().length >= 2, "the call was answered, so a second request carried its result");
+  assert.deepEqual(noHolders(holders), {});
+});
+
+test("a run that prints its own login split over two messages keeps none of it", { timeout: 240_000, skip: skipNoCli }, async (t) => {
+  const { holders } = await printingRun(t, (token) => [
+    (request) => ({ text: token.slice(0, 29), tool: { name: request.tools.includes("Bash") ? "Bash" : request.tools[0], input: { command: "true", description: "wait" } } }),
+    token.slice(29),
+  ], { pieces: (token) => [token.slice(0, 29), token.slice(29)] });
+  assert.deepEqual(noHolders(holders), {});
+});

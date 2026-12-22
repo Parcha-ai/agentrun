@@ -110,6 +110,8 @@ export const DENY_EGRESS: ArchilExecNetwork = Object.freeze({ egress: Object.fre
 export type ArchilExecRequest = {
   readonly mounts: Readonly<Record<string, string>>;
   readonly queueMs: number;
+  /** A mount's own wait, by its name, in place of queueMs. */
+  readonly queues?: Readonly<Record<string, number>>;
   readonly command: string;
   readonly image?: ArchilImage;
   readonly network?: ArchilExecNetwork;
@@ -736,7 +738,7 @@ class SdkArchilDisk implements ArchilDisk {
       // The network's one field, picked by name, as the image's are.
       ...(request.network === undefined ? {} : { network: { egress: { default: request.network.egress.default } } }),
       command: request.command,
-      disks: Object.fromEntries(Object.entries(request.mounts).map(([name, subdirectory]) => [name, { disk: this.id, subdirectory, queueMs: request.queueMs }])),
+      disks: Object.fromEntries(Object.entries(request.mounts).map(([name, subdirectory]) => [name, { disk: this.id, subdirectory, queueMs: request.queues?.[name] ?? request.queueMs }])),
     }).catch((error: unknown) => this.#after(error));
     return { exitCode: answer.exitCode, stdout: answer.stdout, stderr: answer.stderr };
   }

@@ -100,9 +100,10 @@ export function showsCapAnswer(
 /** What a model said or did, as rows; a person's message (isMessageRow) bounds its turn. */
 const MODEL_ROWS: ReadonlySet<string> = new Set(["thinking", "text_block", "final_answer", "tool_use", "error"]);
 
-/** Ignore child errors and errors from a turn the run has since continued. */
+/** Ignore child errors and errors from a turn the run has since continued. A person's own command's row (`source`
+ *  user_shell) is neither the model's nor a message: it continues no turn. */
 export function rootModelError(rows: readonly TimelineEvent[]): TimelineEvent | undefined {
-  const last = rows.findLast((r) => r.conversation_id === ROOT_CONVERSATION_ID && !r.parent_tool_use_id && (isMessageRow(r) || MODEL_ROWS.has(r.kind)));
+  const last = rows.findLast((r) => r.conversation_id === ROOT_CONVERSATION_ID && !r.parent_tool_use_id && r.source !== "user_shell" && (isMessageRow(r) || MODEL_ROWS.has(r.kind)));
   return last?.kind === "error" ? last : undefined;
 }
 

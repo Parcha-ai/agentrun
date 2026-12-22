@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { connect } from "node:tls";
 import { fileURLToPath } from "node:url";
-import { CA_DOMAINS, CLEAR_REFUSAL, claudeLaunch, leafFor, localCa, sessionIdOf, shownAs, startClaudeShim } from "../lib/claude-shim.mjs";
+import { CA_DOMAINS, CLEAR_REFUSAL, EFFORT_KEPT, claudeLaunch, leafFor, localCa, sessionIdOf, shownAs, startClaudeShim } from "../lib/claude-shim.mjs";
 
 const RUN = "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d";
 const SESSION = "session_0193f3a1_7c2e_7d4b_9a10_5e6f7a8b9c0d";
@@ -40,7 +40,7 @@ function standIn(history = { history: fixture("history.jsonl"), open: false }) {
       ws.dispatchEvent(Object.assign(new Event("close"), { code, reason }));
     };
     hub.sockets.push(ws);
-    setImmediate(() => hub.send(hub.history));
+    setImmediate(() => hub.history && hub.send(hub.history));
     return ws;
   };
   hub.send = (frame) => hub.sockets.at(-1).dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) }));
@@ -252,7 +252,7 @@ test("display renames: each host tool to the TUI's native call and the input fie
   assert.deepEqual(call("mcp__hands__bash", { command: "npm test" }), { type: "tool_use", id: "toolu_mcp__hands__bash", name: "Bash", input: { command: "npm test" } });
   assert.deepEqual(call("mcp__hands__read", { path: "a.ts" }).input, { path: "a.ts", file_path: "a.ts" });
   assert.equal(call("mcp__hands__write", { path: "b.md", content: "x" }).name, "Write");
-  assert.deepEqual(call("mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] }).input, { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }], file_path: "a.ts", old_string: "a\nc", new_string: "b\nd" });
+  assert.deepEqual(call("mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] }).input, { file_path: "a.ts", old_string: "a\nc", new_string: "b\nd" }, "only the fields Edit knows: the TUI draws nothing for a call with another");
   assert.deepEqual(call("mcp__hands__web_fetch", { url: "https://example.org" }), { type: "tool_use", id: "toolu_mcp__hands__web_fetch", name: "WebFetch", input: { prompt: "", url: "https://example.org" } });
   for (const [host, native] of [["glob", "Glob"], ["grep", "Grep"], ["web_search", "WebSearch"]]) assert.equal(call(`mcp__hands__${host}`, {}).name, native);
   assert.deepEqual(call("mcp__hands__browser_click", { ref: "e12", why: 1 }), { type: "text", text: 'browser_click(ref: "e12", why: 1)' });
@@ -270,8 +270,8 @@ test("the stream: from_sequence_num or Last-Event-ID, then live messages as they
   assert.equal(status, 200);
   let text = "";
   res.on("data", (chunk) => (text += chunk));
-  await until(() => text.includes("session_update"));
-  assert.deepEqual([...text.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1])), [5, 6]);
+  await until(() => text.includes('"subtype":"init"'));
+  assert.deepEqual([...text.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1])), [5, 6, 7], "the history after 4, then the shim's init");
   hub.send({ message: { type: "assistant", uuid: "u-live-1", message: { id: "msg_live", role: "assistant", content: [{ type: "text", text: "live words" }] } } });
   hub.send({ message: { type: "stream_event", uuid: "u-delta", event: {} } });
   hub.send({ message: { type: "system", subtype: "init", uuid: "u-init", cwd: "/runner/path" } });
@@ -282,18 +282,81 @@ test("the stream: from_sequence_num or Last-Event-ID, then live messages as they
   let resumed = "";
   again.on("data", (chunk) => (resumed += chunk));
   await until(() => resumed.includes("session_update"));
-  assert.match(resumed, /^id: 7$/m);
+  assert.match(resumed, /^id: 8$/m);
+  assert.equal(resumed.match(/"subtype":"init"/g).length, 1, "one init, never made again for a later stream");
   again.destroy();
   // Opened again on its first URL, with the last event it had: from there, never again from the URL's.
   const { res: back } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=4`, undefined, { stream: true, headers: { "last-event-id": "6" } });
   let resent = "";
   back.on("data", (chunk) => (resent += chunk));
   await until(() => resent.includes("session_update"));
-  assert.deepEqual([...resent.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1])), [7]);
+  assert.deepEqual([...resent.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1])), [7, 8], "the init and the live message, all after 6");
   back.destroy();
 });
 
-test("a lost connection: the shim dials again, says so, and serves only what it had not served (dedupe by uuid)", async (t) => {
+test("the TUI's header: a system/init of the shim's own on its first stream, with the box's folder and the run's model; a run with no reply yet names its model at the first", async (t) => {
+  const inits = (text) => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((payload) => payload?.type === "system" && payload.subtype === "init");
+  const streamOf = async (call) => {
+    const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream`, undefined, { stream: true });
+    t.after(() => res.destroy());
+    let text = "";
+    res.on("data", (chunk) => (text += chunk));
+    return () => text;
+  };
+  const { call, events } = await shimOf(t);
+  assert.deepEqual((await events()).data.filter((event) => event.payload.subtype === "init"), [], "none in a history page, which the TUI passes over");
+  const text = await streamOf(call);
+  await until(() => inits(text()).length === 1);
+  assert.deepEqual(inits(text())[0], { type: "system", subtype: "init", cwd: "/workspace", model: "claude-opus-5-5", uuid: inits(text())[0].uuid, session_id: SESSION });
+  const hub = standIn({ history: [], open: false });
+  const fresh = await shimOf(t, hub);
+  const freshText = await streamOf(fresh.call);
+  await until(() => inits(freshText()).length === 1);
+  assert.equal(inits(freshText())[0].model, undefined, "no reply yet: no model of this machine's in its place");
+  // A model name that is no name (an escape sequence for the terminal's title) never reaches the header.
+  hub.send({ message: { type: "assistant", uuid: "u-odd", message: { id: "msg_odd", role: "assistant", model: "\u001b]0;title\u0007", content: [{ type: "text", text: "odd" }] } } });
+  await until(() => freshText().includes("u-odd"));
+  assert.equal(inits(freshText()).length, 1, "no header made from it");
+  hub.send({ message: { type: "assistant", uuid: "u-first", message: { id: "msg_first", role: "assistant", model: "claude-sonnet-5-5", content: [{ type: "text", text: "hi" }] } } });
+  await until(() => inits(freshText()).length === 2);
+  assert.equal(inits(freshText())[1].model, "claude-sonnet-5-5");
+  assert.ok(freshText().indexOf('"subtype":"init","cwd":"/workspace","model"') < freshText().indexOf("u-first"), "named before the reply is drawn");
+  // The model the run was started on, known before any reply; what the run's history names goes first.
+  const inited = async (hub, started) => {
+    const text = await streamOf((await shimOf(t, hub, { started })).call);
+    await until(() => inits(text()).length === 1);
+    return inits(text())[0].model;
+  };
+  assert.deepEqual([await inited(standIn({ history: [], open: false }), "claude-x-1"), await inited(standIn(), "claude-x-1"), await inited(standIn({ history: [], open: false }), "\u001b]0;title\u0007")], ["claude-x-1", "claude-opus-5-5", undefined]);
+});
+
+test("the run's background commands reach the TUI's live stream, the last list said before it opened among them; no other system message of the run's does", async (t) => {
+  const { hub, call } = await shimOf(t);
+  const said = (...tasks) => hub.send({ message: { type: "system", subtype: "background_tasks_changed", tasks } });
+  const task = (id, description) => ({ task_id: id, task_type: "local_bash", description });
+  said(task("1", "npm test"));
+  said(task("1", "npm test"), task("2", "npm run dev"));
+  hub.send({ message: { type: "system", subtype: "init", cwd: "/elsewhere", uuid: "u-init" } });
+  await until(() => hub.sockets.length === 1);
+  const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=6`, undefined, { stream: true });
+  t.after(() => res.destroy());
+  let text = "";
+  res.on("data", (chunk) => (text += chunk));
+  const lists = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((payload) => payload?.subtype === "background_tasks_changed").map((payload) => payload.tasks.map((each) => each.description));
+  await until(() => lists().length === 1);
+  said();
+  await until(() => lists().length === 2);
+  assert.deepEqual(lists(), [["npm test", "npm run dev"], []]);
+  assert.doesNotMatch(text, /elsewhere/);
+});
+
+test("a run whose conversation never comes in time: the shim gives up, says so, and closes its socket", { timeout: 10_000 }, async () => {
+  const hub = standIn(null);
+  await assert.rejects(startClaudeShim({ runId: RUN, attach: hub.attach, firstMs: 1_000 }), /the run's conversation was not read within 1 s/);
+  assert.equal(hub.sockets[0].readyState, 3, "its socket closed");
+});
+
+test("a lost connection: the shim dials again and serves only what it had not served (dedupe by uuid); one that stays lost is said, and said to be back", async (t) => {
   const hub = standIn();
   const { events } = await shimOf(t, hub);
   const extra = { type: "assistant", uuid: "u-after", message: { id: "msg_after", role: "assistant", content: [{ type: "text", text: "said while away" }] } };
@@ -301,10 +364,14 @@ test("a lost connection: the shim dials again, says so, and serves only what it 
   hub.drop(1006);
   await until(() => hub.sockets.length === 2);
   await new Promise((resolve) => setImmediate(resolve));
-  const after = (await events("sort_order=asc&cursor=6")).data.map((event) => [event.payload.type, event.payload.content ?? event.payload.uuid]);
-  assert.deepEqual(after.map(([type]) => type), ["system", "assistant", "result"]);
-  assert.match(after[0][1], /reconnecting/);
-  assert.equal(after[1][1], "u-after");
+  const since = async (read) => (await read("sort_order=asc&cursor=6")).data.map((event) => event.payload.content ?? (event.payload.type === "result" ? "result" : event.payload.uuid));
+  assert.deepEqual(await since(events), ["u-after", "result"], "back at once: nothing said");
+  const slow = standIn();
+  const { events: said } = await shimOf(t, slow, { quietMs: 1, redialMs: 50 });
+  slow.drop(1006);
+  await until(() => slow.sockets.length === 2);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(await since(said), ["agentrun: the connection to the run was lost: reconnecting", "agentrun: connected to the run again"]);
 });
 
 test("a turn whose answer the lost connection took is not called refused: the run may have it", async (t) => {
@@ -365,8 +432,10 @@ test("a refused turn shows the run's words (422, which the TUI prints); `/clear`
   hub.send({ ack: hub.got[0].ack, error: { message: "agentrun: refused by the run's policy", data: { error: { code: "x" } } } });
   const answer = await refused;
   assert.deepEqual([answer.status, answer.json.error.message], [422, "agentrun: refused by the run's policy"]);
-  const clear = await post(turn("/clear"));
-  assert.deepEqual([clear.status, clear.json.error.message], [422, CLEAR_REFUSAL]);
+  for (const words of ["/clear", "/new", "/reset", " /clear fix the tests "]) {
+    const clear = await post(turn(words));
+    assert.deepEqual([clear.status, clear.json.error.message], [422, CLEAR_REFUSAL], words);
+  }
   assert.match(CLEAR_REFUSAL, /a new conversation is a new run/);
   assert.equal(hub.got.length, 1, "nothing sent for /clear");
   // No ack in time: said in words, as a refusal.
@@ -392,6 +461,34 @@ test("Esc: the interrupt goes to the run as is, and its answer reaches the TUI f
   assert.deepEqual([answer.source, answer.payload.response], ["worker", { subtype: "success", request_id: "r-1" }]);
 });
 
+test("an effort picked in the TUI, which says it is set whatever the run answers: the shim says the run keeps its own", async (t) => {
+  const { hub, post, events } = await shimOf(t);
+  const settings = (given, id) => ({ type: "control_request", request_id: id, request: { subtype: "apply_flag_settings", settings: given } });
+  await post(settings({ theme: "dark" }, "r-1"));
+  await post(settings({ effortLevel: "high" }, "r-2"));
+  assert.equal(hub.got.length, 2, "both asked of the run");
+  assert.deepEqual((await events("sort_order=asc&cursor=6")).data.map((event) => event.payload.content), [EFFORT_KEPT]);
+});
+
+test("the person left the session: `closed` says so once the TUI has said it and holds no stream; not while one is open, nor for its other presence words", async (t) => {
+  const { call, shim } = await shimOf(t);
+  let how;
+  shim.closed.then((end) => (how = end));
+  const presence = (body) => call("POST", `/v1/code/sessions/${SESSION}/client/presence`, { client_id: "c", ...body });
+  const quiet = () => new Promise((resolve) => setTimeout(resolve, 400));
+  const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream`, undefined, { stream: true });
+  await presence({ clear: true });
+  await quiet();
+  assert.equal(how, undefined, "a stream is open: still there");
+  res.destroy();
+  await presence({ connected_at: new Date().toISOString() });
+  await quiet();
+  assert.equal(how, undefined, "a sign of life");
+  assert.equal((await presence({ clear: true })).status, 200);
+  await until(() => how);
+  assert.deepEqual(how, { left: true });
+});
+
 test("the launch: a throwaway config with onboarding done and its folder trusted, the dummy login in the env (no credentials file), the proxy and CA, nothing inherited of Claude's or Anthropic's", async (t) => {
   const { shim } = await shimOf(t);
   const given = { PATH: "/usr/bin", HOME: "/home/user", XDG_DATA_HOME: "/home/user/.local/share", XDG_STATE_HOME: "/home/user/.local/state", ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: "https://elsewhere", CLAUDE_CONFIG_DIR: "/home/user/.claude", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1", https_proxy: "http://corp:3128", ALL_PROXY: "socks5://corp", NO_PROXY: "anthropic.com", NODE_EXTRA_CA_CERTS: "/corp.pem", NODE_OPTIONS: "--require /x.js", BUN_OPTIONS: "--preload /x.ts", DISABLE_TELEMETRY: "1", AGENTRUN_API_KEY: "ar-key", AGENTRUN_TOKEN: "ar-token", Anthropic_Api_Key: "fake", Bun_Options: "--preload /x.ts", agentrun_token: "ar-token" };
@@ -399,6 +496,11 @@ test("the launch: a throwaway config with onboarding done and its folder trusted
   t.after(launch.cleanup);
   assert.deepEqual(launch.args, ["--cloud", SESSION]);
   const env = launch.env;
+  // The model: the shim's, in the spelling its init then changes; none known, none named, the person's own never.
+  const { shim: fresh } = await shimOf(t, standIn({ history: [], open: false }));
+  const none = claudeLaunch(fresh, { env: { ...given, ANTHROPIC_MODEL: "claude-x-9" } });
+  none.cleanup();
+  assert.deepEqual([env.ANTHROPIC_MODEL, none.env.ANTHROPIC_MODEL], ["claude-opus-5-5[1m]", undefined]);
   assert.deepEqual([env.PATH, env.HOME], ["/usr/bin", "/home/user"]);
   for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE", "CLAUDE_CODE_USE_BEDROCK", "ALL_PROXY", "NODE_OPTIONS", "BUN_OPTIONS", "DISABLE_TELEMETRY", "AGENTRUN_API_KEY", "AGENTRUN_TOKEN", "Anthropic_Api_Key", "Bun_Options", "agentrun_token"]) assert.equal(env[key], undefined, key);
   for (const key of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) assert.equal(env[key], shim.proxyUrl, key);
@@ -460,6 +562,10 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
     ["key", "Escape"],
     ["sleep", 2000],
     ["cap", "end"],
+    ["key", "C-c"],
+    ["sleep", 300],
+    ["key", "C-c"],
+    ["sleep", 1500],
   ];
   // A HOME of the test's own, which the TUI must leave as it found it (no claude-cli:// handler registered there).
   // And a TMPDIR, where nothing of the TUI's may land outside its launch folder.
@@ -469,7 +575,12 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
   assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
   assert.match(out.caps.history, /❯ please run the tests/);
+  // The header: the run's model and the box's folder (the shim's init), never the TUI's default or this machine's folder.
+  assert.match(out.caps.history, /Opus 5\.5 · /);
+  assert.match(out.caps.history, /^[^\n]* \/workspace *$/m);
+  assert.doesNotMatch(out.caps.history, /agentrun-claude-/);
   assert.match(out.caps.history, /● Bash\(npm test\)\s*\n\s*⎿\s+PASS 12 tests/);
+  assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)/, "a file edit is drawn");
   assert.match(out.caps.turn, /❯ hello from the tui/);
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
   assert.match(out.caps.end, /Couldn't send your message . agentrun: the run refused this turn \(stand-in\)/);
@@ -479,6 +590,7 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   const users = out.got.filter((frame) => frame.event?.type === "user").map((frame) => frame.event.message.content);
   assert.deepEqual(users, ["hello from the tui", "please refuse this one", "another turn"]);
   assert.ok(out.got.some((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt"), "Esc sent an interrupt");
+  assert.deepEqual(out.closed, { left: true }, "two Ctrl-C: the person left");
   assert.deepEqual(readdirSync(home, { recursive: true }), [], "the TUI wrote to its HOME");
-  assert.deepEqual(readdirSync(tmp).filter((name) => !name.startsWith("agentrun-claude-")), [], "the TUI kept temporary files outside its launch folder");
+  assert.deepEqual(readdirSync(tmp), [], "nothing left in its temp folder: the TUI's files were in its launch folder, removed once it had exited");
 });

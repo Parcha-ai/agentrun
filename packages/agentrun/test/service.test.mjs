@@ -505,12 +505,26 @@ test("service install --env OLLAMA_CONTEXT_LENGTH: a person's lower context for 
   assert.deepEqual(unitEnv(readFileSync(file, "utf8")), { PATH: "/usr/bin", OLLAMA_HOST: "127.0.0.1:11500" });
 });
 
+test("service install --env AGENT_MODEL_PRICES: a JSON object of model id to price goes into the unit whole, stays through a re-install, and KEY= removes it", async () => {
+  const { home, exec, get } = linuxHome();
+  const { io } = ioOf();
+  const service = serviceOf({ platform: "linux", home, uid: 1000, user: "a", env: { PATH: "/usr/bin" }, exec, io, fail, get, waitMs: 5_000 });
+  const file = join(home, ".config", "systemd", "user", UNIT);
+  const prices = JSON.stringify({ "claude-sonnet-5-6": { input: 2, output: 10, cacheRead: 0.1, tiers: [{ inputTokensAbove: 272000, input: 4, output: 15 }] }, "fireworks/qwen4-max": { input: 1.2, output: 6 }, "with space %x $y \\": { input: 1, output: 1 } });
+  assert.equal(await service.install({ env: [`AGENT_MODEL_PRICES=${prices}`] }), 0);
+  assert.equal(unitEnv(readFileSync(file, "utf8")).AGENT_MODEL_PRICES, prices);
+  assert.equal(await service.install({ env: ["AGENT_MODEL=x"] }), 0);
+  assert.equal(unitEnv(readFileSync(file, "utf8")).AGENT_MODEL_PRICES, prices, "kept through a re-install");
+  assert.equal(await service.install({ env: ["AGENT_MODEL_PRICES="] }), 0);
+  assert.equal("AGENT_MODEL_PRICES" in unitEnv(readFileSync(file, "utf8")), false);
+});
+
 test("service install --env refuses any other variable by name, and a pair with no =, before it writes anything", async () => {
   const { home, exec, get } = linuxHome();
   const { io } = ioOf();
   const service = serviceOf({ platform: "linux", home, uid: 1000, user: "a", env: {}, exec, io, fail, get, waitMs: 5_000 });
   for (const [pair, said] of [
-    ["OPENROUTER_API_KEY=sk-or-x", /--env takes AGENT_MODEL_BASE_URL, AGENT_MODEL_GATEWAY_IDS, AGENT_MODEL, AGENT_MODEL_PRICE, AGENT_MODEL_CODEX, AGENT_MODEL_CODEX_PRICE, AGENT_MODEL_PI, AGENT_MODEL_PI_PRICE, OLLAMA_HOST, OLLAMA_CONTEXT_LENGTH, AGENTRUN_MCP_ALLOW_LOOPBACK, AGENTRUN_WEBHOOK_PRIVATE_TARGETS, AGENTRUN_MARKETPLACE, AGENTRUN_TELEMETRY or DO_NOT_TRACK, not OPENROUTER_API_KEY: a key goes in the console/],
+    ["OPENROUTER_API_KEY=sk-or-x", /--env takes AGENT_MODEL_BASE_URL, AGENT_MODEL_GATEWAY_IDS, AGENT_MODEL, AGENT_MODEL_PRICE, AGENT_MODEL_PRICES, AGENT_MODEL_CODEX, AGENT_MODEL_CODEX_PRICE, AGENT_MODEL_PI, AGENT_MODEL_PI_PRICE, OLLAMA_HOST, OLLAMA_CONTEXT_LENGTH, AGENTRUN_MCP_ALLOW_LOOPBACK, AGENTRUN_WEBHOOK_PRIVATE_TARGETS, AGENTRUN_MARKETPLACE, AGENTRUN_TELEMETRY or DO_NOT_TRACK, not OPENROUTER_API_KEY: a key goes in the console/],
     ["PATH=/x", /not PATH/],
     // Ollama takes no key, so a service is never given one, `none` included: its own refusal, which names the move.
     ["AGENT_MODEL_API_KEY=none", /^--env takes no AGENT_MODEL_API_KEY\. AgentRun takes no model key in a service file: a key goes in the console \(Settings → Model keys\), and Ollama takes none\.$/],

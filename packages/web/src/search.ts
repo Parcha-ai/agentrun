@@ -264,11 +264,11 @@ export type SearchAsk = { objective: string; queries: string[]; n: number; after
  *  and for the one query where no queries are; with neither, the one query is the objective's first QUERY_MAX
  *  characters. An objective of "" asks nothing. */
 export function searchArgs(args: Record<string, unknown>, nowMs: number = Date.now()): SearchAsk {
-  const text = (value: unknown, max: number) => (typeof value === "string" ? value.trim().slice(0, max) : "");
+  const text = (value: unknown, max: number) => (typeof value === "string" ? cutAt(value.trim(), max) : "");
   const query = text(args.query, OBJECTIVE_MAX);
   const objective = text(args.objective, OBJECTIVE_MAX) || query;
   const given = Array.isArray(args.queries) ? args.queries.map((one) => text(one, QUERY_MAX)).filter(Boolean) : [];
-  const queries = [...new Set(given.length ? given : [query.slice(0, QUERY_MAX) || objective.slice(0, QUERY_MAX)])].filter(Boolean).slice(0, QUERIES_MAX);
+  const queries = [...new Set(given.length ? given : [cutAt(query, QUERY_MAX) || cutAt(objective, QUERY_MAX)])].filter(Boolean).slice(0, QUERIES_MAX);
   const after = afterOf(args.after, nowMs);
   return { objective, queries, n: Math.max(1, Math.min(RESULTS_MAX, Math.floor(Number(args.n) || RESULTS_DEFAULT))), ...(after ? { after } : {}) };
 }
@@ -300,6 +300,17 @@ export function publishedDay(published: string | undefined): string | undefined 
   if (!/\b\d{4}\b/.test(published) || !/\b\d{1,2}\b/.test(published)) return undefined;
   const ms = [Date.parse(`${published} UTC`), Date.parse(published)].find(Number.isFinite);
   return ms === undefined ? undefined : new Date(ms).toISOString().slice(0, 10);
+}
+
+/** `answer` with each result's `published` written again from the day read in it (publishedDay, a real calendar day),
+ *  and gone where it names none: a provider's own words there reach no one. */
+export function datedResults(answer: Search): Search {
+  if ("error" in answer) return answer;
+  const results = answer.results.map(({ published, ...hit }) => {
+    const day = isoDay(publishedDay(published));
+    return day ? { ...hit, published: day } : hit;
+  });
+  return { ...answer, results };
 }
 
 /** The hosts an X status is served from, and its path: /<user>/status/<id>, any tail after the id. */

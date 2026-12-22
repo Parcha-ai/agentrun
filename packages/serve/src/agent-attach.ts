@@ -19,15 +19,17 @@ import { dialHost, isLiveHost, type LiveReach } from "./live-reach.js";
 import { sealColumn, sealedAt, unsealColumn } from "./store/seal.js";
 import type { AttachCli, Claim, Store } from "./store/store.js";
 
-import { ATTACH_CLIS, CODEX_CLI, paneHarnessOf } from "./attach-clis.js";
+import { ATTACH_CLIS, RUN_ATTACH_CLIS, runAttachHarnessOf } from "./attach-clis.js";
+import { nativeOf } from "./native/binding.js";
 import { harnessOfBody } from "./harness.js";
 
 
 /** The run and CLI an attach's path names (`/v2/runs/<run>/attach/<cli>`, `[path, run, cli]` as a match is), or
- *  undefined when it is no attach's or its CLI is none a run attaches. */
+ *  undefined when it is no attach's or its CLI is none a run attaches: a pane's (ATTACH_CLIS) or a run's own
+ *  (RUN_ATTACH_CLIS). */
 export function attachRoute(path: string): readonly [string, string, AttachCli] | undefined {
   const match = /^\/v2\/runs\/([^/]+)\/attach\/([a-z-]+)$/.exec(path);
-  const cli = ATTACH_CLIS.find((one) => one === match?.[2]);
+  const cli = [...ATTACH_CLIS, ...RUN_ATTACH_CLIS].find((one) => one === match?.[2]);
   return match && cli ? [match[0], match[1]!, cli] : undefined;
 }
 
@@ -42,7 +44,7 @@ export type AgentAttachStore = Pick<Store, "agentAttaches">;
 /** The runner hands `handover`'s session over under `claim`, its token sealed under `sealKey`: false when the claim is
  *  stale and nothing was written. */
 export async function putAgentAttach(store: AgentAttachStore, sealKey: Buffer, claim: Claim, handover: AttachHandover): Promise<boolean> {
-  if (!ATTACH_CLIS.includes(handover.cli)) throw new Error("a hand-over's CLI is not one a run attaches");
+  if (!ATTACH_CLIS.includes(handover.cli) && !RUN_ATTACH_CLIS.includes(handover.cli)) throw new Error("a hand-over's CLI is not one a run attaches");
   if (!TOKEN.test(handover.token)) throw new Error("a hand-over's token is not a session's token");
   if (!(Number.isInteger(handover.port) && handover.port > 0 && handover.port < 65_536)) throw new Error("a hand-over's port is not a port");
   if (handover.host !== undefined && !isLiveHost(handover.host)) throw new Error("a hand-over's host is not a host");
@@ -63,15 +65,19 @@ export async function readAgentAttach(store: AgentAttachStore, sealKey: Buffer, 
   return TOKEN.test(token) ? { cli, port: row.port, token, at: row.at, ...(row.host !== undefined ? { host: row.host } : {}) } : undefined;
 }
 
-/** Whether run `runId` is a run on Codex's harness with no pane, whose own session takes the Codex TUI
- *  (runner/codex-run-front.ts, docs/codex-attach.md). */
+/** Whether run `runId` is a run with no pane on the harness whose own session takes `cli`'s TUI (RUN_ATTACH_CLIS: the
+ *  Codex TUI on codex, Claude Code's on claude-agent; runner/codex-run-front.ts, docs/codex-attach.md). */
 export async function harnessAttach(store: Pick<Store, "runs" | "agents">, runId: string, cli: AttachCli): Promise<boolean> {
-  if (cli !== CODEX_CLI) return false;
+  const wanted = runAttachHarnessOf(cli);
+  if (wanted === undefined) return false;
   const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown; harness?: unknown } | undefined;
   if (!body || typeof body !== "object" || body.pane !== undefined) return false;
-  const run = typeof body.harness === "string" ? undefined : await store.runs.get(runId);
-  const harness = typeof body.harness === "string" ? body.harness : run ? harnessOfBody(((await store.agents.revision(run.revisionId))?.body ?? {}) as { harness?: string }) : undefined;
-  return harness === paneHarnessOf(CODEX_CLI);
+  if (typeof body.harness === "string" && body.harness !== wanted) return false;
+  const run = await store.runs.get(runId);
+  const revision = run ? await store.agents.revision(run.revisionId) : undefined;
+  if (nativeOf(revision?.body)) return false;
+  const harness = typeof body.harness === "string" ? body.harness : run ? harnessOfBody((revision?.body ?? {}) as { harness?: string }) : undefined;
+  return harness === wanted;
 }
 
 /** How long an attach waits for a woken pane's session. */
@@ -90,7 +96,8 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | 
   // harness run parked (on its cap, on a question) has no session to attach to: an attach wakes a pane alone.
   const harnessRun = await harnessAttach(store, runId, cli);
   const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined;
-  if (!harnessRun && body?.pane !== cli) return undefined;
+  // A pane only of a CLI a pane still runs: a retired pane's run (Claude Code's) is never woken.
+  if (!harnessRun && (body?.pane !== cli || !ATTACH_CLIS.includes(cli))) return undefined;
   if (harnessRun && run.state === "parked") return undefined;
   if (run.state === "parked") await store.runs.wake(runId);
   for (const until = Date.now() + (opts.waitMs ?? WAKE_MS); Date.now() < until && !opts.signal?.aborted;) {

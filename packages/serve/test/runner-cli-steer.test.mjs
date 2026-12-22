@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { setImmediate as drain } from "node:timers/promises";
 import { createTurnMessages } from "../dist/runner/loop/turn-messages.js";
@@ -196,13 +197,16 @@ test("ending is read live before arming the gate, and failed placements never en
   assert.deepEqual(claim.steeredIn, []);
 });
 
-// Characterize steer-placed-crash on the Claude stand-in, including the absence of a later model row.
-test("the next runner places the untaken steer again and records one receipt", { timeout: 60_000 }, async (t) => {
+// Characterize steer-placed-crash on the Claude stand-in, including the absence of a later model row. A client's steer (a
+// session with clients, its row's message_id the client's) is placed under the client's id by both runners, and its
+// record keeps the request id.
+async function steerPlacedCrash(t, client) {
   const { server, runners, clock } = await stores({ runners: 2 });
   const { tools, slowStarted, letSlowGo } = suiteTools();
   const script = [{ call: "slow" }, { sayLastSteer: true }, { sayLastSteer: true }];
   const text = "check the totals";
   const request = "agentrun:command:1";
+  const placedAs = client ?? request;
   const placements = [];
   const receipts = [];
   const lost = Promise.withResolvers();
@@ -210,10 +214,11 @@ test("the next runner places the untaken steer again and records one receipt", {
     const spec = claudeAgentSpec({ script, tools, hooks: { ...quiet, ...hooks } });
     const createLoop = createAdapterLoop(async (...args) => {
       const pass = await spec(...args);
+      if (client) pass.attached = { held: () => false, used: () => undefined };
       const open = pass.adapter.open;
       pass.adapter.open = async (options, io) => {
         const onEvent = (event) => {
-          if (event.type === "message_taken") receipts.push(...event.ids.filter(id => id === request));
+          if (event.type === "message_taken") receipts.push(...event.ids.filter(id => id === placedAs));
           return io.onEvent(event);
         };
         const session = await open(options, { ...io, onEvent });
@@ -235,7 +240,7 @@ test("the next runner places the untaken steer again and records one receipt", {
   let b;
   t.after(async () => { a.kill(); letSlowGo(); await a.close(); await b?.close(); await closeOpenSessions(); });
   await slowStarted;
-  const row = await sendCommand(server, "run", { kind: "steer", body: { text } });
+  const row = await sendCommand(server, "run", { kind: "steer", body: { text, ...(client ? { message_id: client } : {}) } });
   await lost.promise;
   assert.equal((await commandRow(server, "run", row.id)).takenAt, null);
   clock.skewMs += 2 * STEADY_LEASE.leaseMs;
@@ -246,11 +251,13 @@ test("the next runner places the untaken steer again and records one receipt", {
   const { epoch, state } = await run();
   const journal = server.journal({ runId: "run", runner: "reader", epoch, until: 0, from: state });
   const { entries } = await journalRecords(journal, BACKGROUND_CONTEXT);
-  assert.deepEqual(placements, [["runner-a", request], ["runner-b", request]]);
-  assert.deepEqual(receipts, [request]);
+  assert.deepEqual(placements, [["runner-a", placedAs], ["runner-b", placedAs]]);
+  assert.deepEqual(receipts, [placedAs]);
   const messages = entries.filter(e => e.kind === "agentrun.message").map(e => e.data);
   const fromSteer = messages.slice(messages.findIndex(m => m.role === "steer"));
   assert.deepEqual(fromSteer.map(m => [m.role, m.text, m.requestId]), [["steer", text, request]]);
   const taken = await commandRow(server, "run", row.id);
   assert.ok(taken.takenAt !== null && taken.refused === null);
-});
+}
+test("the next runner places the untaken steer again and records one receipt", { timeout: 60_000 }, (t) => steerPlacedCrash(t));
+test("the next runner places a client's untaken steer again under the client's id and records one receipt", { timeout: 60_000 }, (t) => steerPlacedCrash(t, randomUUID()));

@@ -161,6 +161,9 @@ function adapterEvent(event: unknown, hostName: (name: string) => string): Adapt
   if (e?.type === "tool_start" && typeof e.name === "string") return { type: "tool_start", callId: String(e.callId ?? ""), name: hostName(e.name), args: e.args };
   if (e?.type === "tool_end" && typeof e.name === "string") return { type: "tool_end", callId: String(e.callId ?? ""), name: hostName(e.name), isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}) };
   if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") return { type: "notice", text: (e as { text: string }).text };
+  // A steer the model has (harness.ts): the host's record of it follows.
+  const ids = (e as { ids?: unknown }).ids;
+  if (e?.type === "message_taken" && Array.isArray(ids)) return { type: "message_taken", ids: ids.filter((id): id is string => typeof id === "string") };
   return undefined;
 }
 
@@ -319,7 +322,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // web_search setting allows it, read before each request (a deny or ask set mid-run drops it from the next one).
       const searchAllowed = options.webSearch && io.permission ? async () => (await io.permission!("web_search")) === "allow" : undefined;
       // The session's attach point: its clients outlive each drive (attach.ts). `wake` starts a drive with no turn for them.
-      const hub = options.attach ? new CodexAttachHub({ ...options.attach, wake: () => wake(), used: (id) => drive.state().submissions.some((s) => s.id === id), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), used: (id) => drive.state().submissions.some((s) => s.id === id), ...(options.log ? { log: options.log } : {}) }) : undefined;
       /** Each told once a session turn's end is in the log: a drive that holds for clients runs on past it. */
       const turnEnded = new Set<() => void>();
       const harnessOptions: CodexHarnessOptions = {
@@ -619,6 +622,30 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           });
           admitting = admitted.catch(() => {});
           return admitted;
+        },
+        // A person's message mid-turn: written to the session's log as a steer, which the turn in flight places once its
+        // tool calls in flight are in and sends Codex as `turn/steer` (harness.ts), so the model has it at its next step, in
+        // the same turn; one Codex refuses (its turn had just ended) runs before the session's turn ends. With no turn in
+        // flight, a turn of its own. Refused while the turn is stopping: a stop drops a steer it finds unplaced (settleTurn),
+        // never carries it. The same id again (a runner lost after the steer was written hands the row on again) writes
+        // nothing. Returns once the steer is in the log, the turn in flight's to take; one that turn ended without taking is
+        // a turn of its own once it is over (`own`), never left pending with no drive to take it.
+        async steer(text, id, mode = "steer") {
+          if (session.phase === "closed") throw new Error("agentrun-harness-codex: the session is closed");
+          if (session.phase === "draining") throw new Error("agentrun-harness-codex: the turn is stopping; no new message");
+          const submissionId = id ?? randomUUID();
+          // A turn of its own, only between turns (a turn running takes the steer from the session's log; a stopped one's
+          // settle drops it) and only while it is still unplaced.
+          const own = () => {
+            if (session.phase !== "idle" && session.phase !== "new") return;
+            if (pendingSubmissions(drive.state()).some((s) => s.id === submissionId)) void run();
+          };
+          if (drive.state().submissions.some((s) => s.id === submissionId)) return own();
+          const turn = session.phase === "turning" ? session.running : undefined;
+          if (!turn) await ready();
+          await drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
+          if (!turn) return own();
+          void turn.then(own, own);
         },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");

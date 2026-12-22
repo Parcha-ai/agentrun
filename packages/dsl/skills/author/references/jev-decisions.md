@@ -136,7 +136,7 @@ predicate) may say five things about the provider that answers it. Each is optio
   `liquid/d1`), the token must stand alone as a top-level `state` value
   (`"page": "<page1>"`), never inside text or a question: those models read an image
   only as a whole state item. Jev on TypeSafe supports images by default. For
-  OpenRouter Decisions, name `typesafe/jev-1.14`. Jev takes an image of at most 1568 px on each side (a letter
+  OpenRouter Decisions, name `typesafe/jev-1.16`. Jev takes an image of at most 1568 px on each side (a letter
   page renders at 140 dpi to 1190x1540); a larger one is refused before it is sent.
 
 The host checks each decision node against its providers before any node runs: a
