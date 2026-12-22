@@ -42,8 +42,10 @@ entries.
   while it holds a process, each in the session it was read in, and that session is one made below the agent (the
   agent's own, or one a process below it leads), and each process read in it one by one either way. A group is kept
   while it holds a process (the host is read for that at most every 2 seconds), so a child a supervisor leaves as it
-  ends goes too. A look that cannot read /proc (no file left to open) ends the run, since the watch cannot see; it
-  never ends the process that serves other runs. Each process read is still ended by its pid then.
+  ends goes too. A helper whose parent has ended is still read, judged as what started it, and so is what it starts; one
+  no look saw start ends the run. A look that cannot read /proc (no file left to open), or that finds more than 256
+  processes below the agent, ends the run, since the watch cannot see all of it; it never ends the process that serves
+  other runs. The end is taken again until a read shows that nothing seen below the agent still runs.
 - A plan-billed agent (`billing: { kind: "plan", maxTurns, maxToolCalls }`) is stopped at the owner's limits with
   `ACP_TURN_LIMIT` or `ACP_TOOL_CALL_LIMIT`: the adapter counts `session/prompt` turns and tool calls itself.
 

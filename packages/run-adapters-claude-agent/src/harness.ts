@@ -900,8 +900,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // A skill's inline !`cmd`, and a command hook a skill or plugin declares, would run in the CLI's own process on the
           // host, outside the tools: the CLI puts a placeholder for the one and runs none of the other. The `hooks` above are
           // the SDK's callbacks, which these settings leave on.
+          // includeCoAuthoredBy off: the CLI adds no co-author or generated-with line of its own to a commit or pull request.
           // Under confineReads, the CLI's own reads of its host's files (a skill's `@path`) are denied (CLAUDE_READS_OFF).
-          settings: { disableSkillShellExecution: true, disableAllHooks: true, ...(options.confineReads ? { permissions: { deny: [...CLAUDE_READS_OFF] } } : {}) },
+          settings: { disableSkillShellExecution: true, disableAllHooks: true, includeCoAuthoredBy: false, ...(options.confineReads ? { permissions: { deny: [...CLAUDE_READS_OFF] } } : {}) },
           persistSession: true,
           sessionStore: store,
           sessionStoreFlush: 'eager',

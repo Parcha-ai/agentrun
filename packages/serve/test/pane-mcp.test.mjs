@@ -18,7 +18,7 @@ import { git, gitHttp, pullRepo } from "./fixtures/git-http.mjs";
 
 const { startPaneMcp, PANE_MCP_NAME, PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { cloneAgentRepo } = await import("../dist/runner/agent-repo.js");
-const { BOX_NOTES, bridgeConnection, DROP_REASONS, IMAGE_ENV_MAX_BYTES, imageEnvNames, PANE_COMMAND_ENV, PANE_MODEL_KEY_ENV, sessionConfig, withImageNames } = await import("../dist/runner/codex-attach.js");
+const { bridgeConnection, DROP_REASONS, IMAGE_ENV_MAX_BYTES, imageEnvNames, PANE_COMMAND_ENV, PANE_MODEL_KEY_ENV, sessionConfig, withImageNames } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { excludedName, SHELL_ENVIRONMENT_POLICY } = await import("@parcha/agentrun-harness-codex/facts");
 const { localWorkspace } = await import("../dist/workspace/local.js");
@@ -29,14 +29,12 @@ test("the session's config gives Codex the agentrun MCP server by URL, its beare
   const instructions = 'The server cloned acme/widgets: "main" at abc.\nPush with push_branch.';
   const text = sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://proxy.test", keyEnv: "K", instructions, mcp: { name: "agentrun", url: "http://loopback.test:4321/mcp", tokenEnv: "AGENTRUN_PANE_MCP_TOKEN", toolTimeoutSec: 620 } });
   const config = JSON.parse(JSON.stringify(parse(text)));
-  assert.equal(config.developer_instructions, `${instructions}\n\n${BOX_NOTES}`, "a top-level key, before any table: the pane's words, then the box's");
+  assert.equal(config.developer_instructions, instructions, "a top-level key, before any table");
   assert.deepEqual(config.mcp_servers, { agentrun: { url: "http://loopback.test:4321/mcp", bearer_token_env_var: "AGENTRUN_PANE_MCP_TOKEN", startup_timeout_sec: 30, tool_timeout_sec: 620 } });
   assert.equal(config.model_providers.agentrun.env_key, "K", "the rest is as before");
   const plain = parse(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://proxy.test", keyEnv: "K" }));
   assert.equal(plain.mcp_servers, undefined, "no repository, no server");
-  assert.equal(plain.developer_instructions, BOX_NOTES, "the box's alone");
-  assert.match(BOX_NOTES, /timeout_ms of at least 600000/);
-  assert.match(BOX_NOTES, /DATABASE_URL and REDIS_URL/);
+  assert.equal(plain.developer_instructions, undefined);
   assert.equal(PANE_MCP_NAME, "agentrun");
   assert.equal(PANE_MCP_TOKEN_ENV, "AGENTRUN_PANE_MCP_TOKEN");
 });

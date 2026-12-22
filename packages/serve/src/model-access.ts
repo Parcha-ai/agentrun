@@ -32,7 +32,8 @@ export const HOST_LOGIN = "host_login";
 /** The providers a host's login is taken for, and the harness that runs each. */
 export const HOST_LOGIN_HARNESSES: Readonly<Record<string, string>> = Object.freeze({ claude: "claude-agent" });
 /** A connection id: opaque to AgentRun, a UUID or a host's own id. */
-const CONNECTION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+/** A host's connection id, as a run (`connection_id`) and the sealed login kept for it (model-login-store.ts) name it. */
+export const CONNECTION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const ACCESS_KEYS = ["kind", "provider", "connection_id", "generation"] as const;
 
 /** A run's model access as its launch keeps it. */

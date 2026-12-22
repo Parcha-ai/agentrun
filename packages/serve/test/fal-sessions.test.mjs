@@ -134,9 +134,9 @@ test("the listing leaves out a hidden endpoint fal's catalog lists or the operat
 test("the OpenRouter video routers are refused by name: their price is the routed model's, never held at a worst case", async () => {
   const noBound = falTable().endpoints.filter((entry) => entry.named.includes("NO_BOUND")).map((entry) => entry.endpoint);
   // Topaz's 7, Clarity, Kandinsky, LTX 2.5's 4, MiniMax H3 Max's 3, Gemini Omni Flash v1.2 reference-to-video, the 2
-  // routers, FILM, RIFE and DWPose, and 22 image models (GPT Image 2 and 2.6, MiniMax H3 Image, GPT Image 2.5's
-  // edits, Topaz's 8, MAI Image 2.7's edits).
-  assert.equal(noBound.length, 44);
+  // routers, FILM, RIFE and DWPose, and 21 image models (GPT Image 2, GPT Image 2.6 but Sunburst's text to image,
+  // MiniMax H3 Image, GPT Image 2.5's edits, Topaz's 8, MAI Image 2.7's edits).
+  assert.equal(noBound.length, 43);
   for (const id of ROUTERS) {
     assert.ok(noBound.includes(id), id);
     assert.equal(falRateDecided(id), false, id);

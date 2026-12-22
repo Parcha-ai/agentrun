@@ -117,7 +117,7 @@ test("the CLI runs no skill's shell or command hook and reads no file of its hos
     assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: [] }), { answer: 'ok' });
     const [options] = seen;
     assert.equal(options.plugins !== undefined, skills !== undefined, 'the skills plugin is loaded with skills only');
-    assert.deepEqual(options.settings, { disableSkillShellExecution: true, disableAllHooks: true, permissions: { deny: ['Read(//**)'] } }, `skills: ${skills ? 'yes' : 'no'}`);
+    assert.deepEqual(options.settings, { disableSkillShellExecution: true, disableAllHooks: true, includeCoAuthoredBy: false, permissions: { deny: ['Read(//**)'] } }, `skills: ${skills ? 'yes' : 'no'}`);
   }
 });
 

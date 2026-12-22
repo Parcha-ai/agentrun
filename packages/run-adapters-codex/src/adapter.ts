@@ -322,7 +322,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // web_search setting allows it, read before each request (a deny or ask set mid-run drops it from the next one).
       const searchAllowed = options.webSearch && io.permission ? async () => (await io.permission!("web_search")) === "allow" : undefined;
       // The session's attach point: its clients outlive each drive (attach.ts). `wake` starts a drive with no turn for them.
-      const hub = options.attach ? new CodexAttachHub({ ...options.attach, wake: () => wake(), used: (id) => drive.state().submissions.some((s) => s.id === id), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), used: (id) => drive.state().submissions.some((s) => s.id === id), ...(options.log ? { log: options.log } : {}) }) : undefined;
       /** Each told once a session turn's end is in the log: a drive that holds for clients runs on past it. */
       const turnEnded = new Set<() => void>();
       const harnessOptions: CodexHarnessOptions = {

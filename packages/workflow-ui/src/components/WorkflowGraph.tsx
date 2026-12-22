@@ -75,7 +75,7 @@ const markers = [
   ["done", "border-success bg-success/40"], ["working", "border-primary bg-primary/20"],
   ["held", "border-dashed border-warning"], ["review", "border-warning bg-warning/60"],
   ["failed", "border-destructive bg-destructive/60"], ["pending", "border-dashed border-border-strong"],
-  ["stopped", "border-muted-foreground"], ["escalated", "border-warning"], ["not-run", "border-dashed border-border"],
+  ["stopped", "border-muted-foreground"], ["escalated", "border-wf-exit"], ["not-run", "border-dashed border-border"],
 ] as const;
 
 /** Pass the same graph and marks as the drawing. A single kind needs no colour key. */

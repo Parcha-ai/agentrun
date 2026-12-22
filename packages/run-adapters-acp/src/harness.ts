@@ -31,7 +31,7 @@ import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
-import { agentWay, argvOf, childrenListed, endBelow, groupsSeen, launchSeen, ownProcesses, strayOf, watchedLook } from "./host/own-processes.js";
+import { agentWay, argvOf, childrenListed, endBelow, groupsSeen, keptIn, launchSeen, ownProcesses, strayOf, watchedLook } from "./host/own-processes.js";
 import { helpersAmong, resolveHelpers, type ResolvedHelper } from "./host/own-helpers.js";
 
 /** The agent's session id, one record each time a new agent session is opened. */
@@ -123,6 +123,17 @@ export const NOTE_RESULT_CHARS = 2_000;
 const STDIO_BRIDGE = fileURLToPath(new URL("./host/mcp-stdio.js", import.meta.url));
 /** How often, under ownTools "refused", the processes the agent started are read (own-processes.ts). */
 export const OWN_WATCH_MS = 100;
+/** How long after an end that did not find everything ended it is taken again, doubled each time up to the most. */
+const OWN_END_FIRST_MS = 10;
+const OWN_END_MOST_MS = 1_000;
+/** How long an end that could not read all below the agent (no file left to open) keeps it stopped and looks again before it
+ *  kills what it read: within EXIT_WAIT_MS, so the drive's end still waits for the kill. */
+const OWN_HOLD_MS = 2_000;
+/** The ends held now (OWN_HOLD_MS), each made at once when this process exits: nothing is left stopped behind it. */
+const heldEnds = new Set<() => void>();
+const endHeld = () => {
+  for (const end of [...heldEnds]) end();
+};
 /** How many looks (OWN_WATCH_MS apart) the agent's own process is looked for once it answered initialize. */
 const OWN_FIND_TRIES = 10;
 
@@ -230,7 +241,9 @@ interface Runtime {
   ownFind?: () => void;
   /** The last look below the launch and the end of all it finds (endBelow): every process below it, and every group
    *  one was seen in, the launch's own among them. On a trip, a stop, an abort and the agent's exit. */
-  ownEnd?: () => void;
+  ownEnd?: () => boolean;
+  /** Settled once ownEnd has read that nothing it saw below the launch still runs. */
+  ownEnded?: Promise<void>;
   ownIds: Set<string>;
   /** The calls an update named under another server than ours, by the recipe's server field (otherServer): the server
    *  it named, which the host gate's question about the call says. */
@@ -856,7 +869,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     rt.dispose = () =>
       (disposed ??= (async () => {
         stopped.abort(new Error("the agent's drive ended"));
-        if (agent) await Promise.race([agent.exited, sleep(EXIT_WAIT_MS)]);
+        if (agent) await Promise.race([Promise.all([agent.exited, rt.ownEnded]), sleep(EXIT_WAIT_MS)]);
         await mcp.close().catch(() => {});
         await closeProxy();
         // A recipe that names a credential the agent derives from its key (Cursor's auth.json): its HOME and tmp go with
@@ -941,7 +954,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           const { start: rootStart, seen } = launchSeen(pid);
           // Run by a timer: a throw from any read in it (EMFILE, ENFILE) trips this run (watchedLook), never the runner.
           const look = watchedLook(() => {
-            const below = ownProcesses(pid, { strict: true });
+            // From the launch down, and from each process seen before whose parent has ended, which no walk from it reaches.
+            const below = ownProcesses(pid, { strict: true, also: keptIn(seen) });
             groupsSeen(below, seen);
             // Kept only once the start has found it (rt.ownFind, after initialize): until then it is read afresh on
             // each look. A launcher script read before it execs another program (`/bin/sh launch.sh`) has the shape of
@@ -949,7 +963,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
             const way = rt.ownWay ?? agentWay(pid, argvOf(pid), below, layers, own);
             if (!way) return;
             // The agent is the last on its way (agentWay); its helpers are matched below it, from it down.
-            const helped = helpersAmong(below, way, [...way].at(-1)!, helpers, home);
+            const helped = helpersAmong(below, way, [...way].at(-1)!, helpers, home, undefined, seen.origins);
             const stray = strayOf(below, way, (p) => bridge(p) || helped.has(p.pid));
             // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
             if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid });
@@ -958,14 +972,64 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           rt.ownFind = () => {
             rt.ownWay = agentWay(pid, argvOf(pid), ownProcesses(pid), layers, own);
           };
-          // A read or a signal that fails part way still leaves nothing stopped (endBelow); it is said, never thrown into
-          // a trip or an abort.
+          // One file kept open for the last look, which reads one at a time: a process with no file left to open can then
+          // still read what to end.
+          let spare: number | undefined;
+          try {
+            spare = openSync("/dev/null", "r");
+          } catch {
+            // None left already: the last look is taken again until it can read.
+          }
+          let settle = () => {};
+          rt.ownEnded = new Promise((resolve) => (settle = resolve));
+          let again: ReturnType<typeof setTimeout> | undefined;
+          let wait = OWN_END_FIRST_MS;
+          let failed = false;
+          // An end that missed a read for want of a file kills nothing yet (endBelow's hold): killing a helper would leave
+          // the child it could not read to no later look. All it reached stays stopped until a look reads it whole, or
+          // OWN_HOLD_MS has passed or this process exits; then what was read is killed.
+          const stopped = new Map<number, number>();
+          let holdBy: number | undefined;
+          const endAgain = () => void (heldEnds.has(endNow) && agent!.alive() ? agent!.kill() : rt.ownEnd?.());
+          const endNow = () => {
+            holdBy = 0;
+            endAgain();
+          };
+          // Taken again until a read shows that nothing seen below the launch still runs: a read that failed (EMFILE,
+          // ENFILE) says nothing ended, and a killed process ends a moment after its signal. A read or a signal that fails
+          // part way still leaves nothing stopped (endBelow); it is said once, never thrown into a trip or an abort.
           rt.ownEnd = () => {
-            try {
-              endBelow(pid, rootStart, seen);
-            } catch (error) {
-              log("acp: the last look below the agent failed part way; each process it stopped was killed", { error: said(error) });
+            if (spare !== undefined) {
+              try {
+                closeSync(spare);
+              } catch {
+                // Closed already.
+              }
+              spare = undefined;
             }
+            let ended: boolean | "held" = false;
+            try {
+              ended = endBelow(pid, rootStart, seen, { stopped, hold: holdBy === undefined || performance.now() < holdBy });
+            } catch (error) {
+              if (!failed) log("acp: the last look below the agent failed part way; each process it stopped was killed, and it is taken again", { error: said(error) });
+              failed = true;
+            }
+            clearTimeout(again);
+            const held = ended === "held";
+            if (held) {
+              holdBy ??= performance.now() + OWN_HOLD_MS;
+              if (heldEnds.size === 0) process.once("exit", endHeld);
+              heldEnds.add(endNow);
+            } else if (heldEnds.delete(endNow) && heldEnds.size === 0) process.off("exit", endHeld);
+            if (ended === true) {
+              settle();
+              return false;
+            }
+            again = setTimeout(endAgain, wait);
+            // Held, it keeps this process up: what is stopped is still to be ended.
+            if (!held) again.unref();
+            wait = Math.min(wait * 2, OWN_END_MOST_MS);
+            return held;
           };
           const watch = setInterval(look, OWN_WATCH_MS);
           watch.unref();

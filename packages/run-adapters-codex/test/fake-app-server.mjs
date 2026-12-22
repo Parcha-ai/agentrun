@@ -35,7 +35,8 @@
  * and, once the file `FAKE_CODEX_RELEASE` names is there, ends the turn with its item never completed;
  * `busy lines` writes a rollout line every 50 ms and says nothing, `busy item` has a command open (a `commandExecution`
  * item started, no output), each until the file `FAKE_CODEX_RELEASE` names is there, then ends the turn;
- * a `[Recovery]` message is acknowledged; anything else
+ * a `[Recovery]` message is acknowledged; `noise <text>` writes the text on stdout as a line that is no JSON (as a
+ * Codex that prints a note there), then is echoed; anything else
  * is echoed. A message that starts with an `[Environment]` note is read
  * without it. `FAKE_CODEX_TYPE_MS` slows its typing, `FAKE_CODEX_THINK_MS` its
  * model call after a tool returns and before an echo; `FAKE_CODEX_LOG`
@@ -431,6 +432,8 @@ async function runTurn(turnId, clientId, text) {
   notify('turn/started', { threadId: thread.id, turn: { id: turnId, status: 'inProgress', items: [] } });
   let last;
   const trimmed = (scripted() ?? text).trim().replace(/^\[Environment\][^\n]*\n\n/, '');
+  const noise = /^noise\s+([\s\S]+)$/.exec(trimmed);
+  if (noise) process.stdout.write(`${noise[1]}\n`);
   const escalate = /^escalate\s+([\s\S]+)$/.exec(trimmed);
   const stdin = /^stdin\s+([\s\S]+)$/.exec(trimmed);
   const shell = /^shell\s+([\s\S]+)$/.exec(trimmed) ?? escalate ?? stdin;
@@ -572,12 +575,13 @@ async function runTurn(turnId, clientId, text) {
       last = `Searched for ${second ?? first}.`;
       await say(turnId, last);
     }
-  } else if (/^idle(?:\s+ran)?(?:\s+(?:after|dropped)\s+[\w-]+)?(?:\s+deaf)?$/.test(trimmed)) {
+  } else if (/^idle(?:\s+ran)?(?:\s+(?:after|dropped|called)\s+[\w-]+)?(?:\s+deaf)?$/.test(trimmed)) {
     // Codex stopped mid-turn: it says a word (and with `after <tool>` calls the tool and writes its output first, the
     // result in hand), then makes no request, sends no notification and writes no line. On `turn/interrupt` it ends the
     // turn interrupted, unless `deaf`: then it never ends it. `dropped <tool>`: the tool's answer is lost on the way, as
     // Codex drops a message it cannot read, so its call's item is never completed.
-    const [, ran, how, tool] = /^idle(\s+ran)?(?:\s+(after|dropped)\s+([\w-]+))?/.exec(trimmed);
+    // `called <tool>`: the call's line written and its item started, the host never asked: a stop that came first.
+    const [, ran, how, tool] = /^idle(\s+ran)?(?:\s+(after|dropped|called)\s+([\w-]+))?/.exec(trimmed);
     await say(turnId, 'Working on it.');
     if (ran) {
       // `ran`: a command ran to its end first (its item started and completed), before anything else.
@@ -589,7 +593,7 @@ async function runTurn(turnId, clientId, text) {
       const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
       write('response_item', { type: 'function_call', name: tool, arguments: '{}', call_id: callId });
       notify('item/started', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool } });
-      const result = await request('item/tool/call', { threadId: thread.id, turnId, callId, namespace: null, tool, arguments: {} });
+      const result = how === 'called' ? undefined : await request('item/tool/call', { threadId: thread.id, turnId, callId, namespace: null, tool, arguments: {} });
       if (how === 'after') {
         write('response_item', { type: 'function_call_output', call_id: callId, output: result.contentItems?.map((c) => c.text).join('') ?? '' });
         notify('item/completed', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool, status: result.success ? 'completed' : 'failed' } });

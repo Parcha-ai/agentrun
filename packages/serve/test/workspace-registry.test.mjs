@@ -5,9 +5,10 @@
 // processesOf, the kernel's narrow port over computerd's calls). bash's bound is the registry's, by the hands' ceiling;
 // a timeout keeps what the command printed; the run's end ends background processes, then sweeps where its claim holds.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
@@ -114,6 +115,44 @@ test("a computer: the registry's computer list, with the five background tools o
   assert.equal(listed.isError, false, listed.text);
   assert.ok(computer.calls.some(([method]) => method === "process.list"), "bash_list read the computer's processes");
   await run.end();
+});
+
+test("a background command runs on past its call and later ones; the run's end ends it, and a reopened run does not get it back", async () => {
+  const root = scratch();
+  const computer = realProcesses(fakeComputer(root), root);
+  // The fixture runs real processes but lists none: list what this test started, as the computer's table does.
+  const start = computer.overrides["process.start"];
+  const started = [];
+  computer.overrides["process.start"] = async (params) => {
+    const made = await start(params);
+    started.push({ id: made.id, pid: made.pid, argv: params.argv });
+    return made;
+  };
+  computer.overrides["process.list"] = async () => ({
+    processes: await Promise.all(started.map(async (one, at) => ({ ...one, argvClipped: false, pty: false, ...(await computer.overrides["process.wait"]({ id: one.id, timeoutMs: 0 })), startedAt: at, endedAt: null }))),
+    truncated: false,
+    next: 0,
+  });
+  const open = () => runTools(localWorkspace(root), { kind: "sandbox", computer, check: { readBackOf } }, { mode: 1, context: ctx });
+  const names = ["bash", "bash_background", "bash_list"];
+  const ticks = () => (existsSync(join(root, "ticks")) ? statSync(join(root, "ticks")).size : 0);
+  const grows = async () => {
+    const from = ticks();
+    for (let i = 0; i < 100 && ticks() === from; i += 1) await delay(50);
+    return ticks() > from;
+  };
+  const run = await open();
+  const tools = run.hostTools(names);
+  assert.equal((await call(tools, "bash_background", { command: "for i in $(seq 300); do echo tick >> ticks; sleep 0.05; done" })).isError, false);
+  assert.equal((await call(tools, "bash", { command: "true" })).isError, false);
+  assert.ok(await grows(), "alive after its own call returned and another call ran");
+  assert.match((await call(tools, "bash_list", {})).text, /^1 of at most \d+ running\./);
+  await run.end();
+  assert.ok(!(await grows()), "the run's end ended it");
+  const reopened = await open();
+  assert.match((await call(reopened.hostTools(names), "bash_list", {})).text, /^0 of at most \d+ running\./);
+  assert.ok(!(await grows()), "and reopening does not start it again");
+  await reopened.end();
 });
 
 test("processesOf: the kernel's port over the attached Workspace's process calls, only the fields the tools use; a refusal throws its code and words", async () => {

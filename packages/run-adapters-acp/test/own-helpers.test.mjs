@@ -6,8 +6,9 @@
 // agent's own among them, once sure the group's id is still that group's, and takes a last look before it kills.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { ACP_CODES, recipeProblems } from '@parcha/agentrun-harness-acp';
@@ -17,7 +18,7 @@ const test = (name, options, fn) => (fn === undefined ? nodeTest(name, { timeout
 const LINUX = process.platform === 'linux' && existsSync(`/proc/${process.pid}/task/${process.pid}/children`);
 const sha = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
 const { helpersAmong, resolveHelpers } = await import('../dist/host/own-helpers.js');
-const { endBelow, endedSince, endGroups, groupsSeen, launchSeen, ownProcesses, readAgain, startOf, strayOf, watchedLook, EXEC_GRACE_MS } = await import('../dist/host/own-processes.js');
+const { endBelow, endedSince, endGroups, groupsSeen, keptIn, launchSeen, ownProcesses, readAgain, startOf, strayOf, watchedLook, EXEC_GRACE_MS } = await import('../dist/host/own-processes.js');
 
 // The recorded tree (fixtures/helper-tree.json) and the helper list that names it, as a recipe's module would write one
 // for the release it pins: the runtime's paths as installed, the scripts by their sha256.
@@ -143,6 +144,27 @@ test('helpersAmong: a process that two entries both match is each of them, and a
   assert.deepEqual(among(TREE.processes, helpers).get(WATCH.pid), ['watchdog-early', 'watchdog']);
 });
 
+test('helpersAmong: a helper whose parent ended is judged by what started it: it stays the helper it is, what it starts is judged under it, and one whose start was never read is no helper', () => {
+  const origins = new Map();
+  const STARTED = TREE.processes.map((p) => ({ ...p, start: p.pid }));
+  const judged = (below, known = origins) => helpersAmong(walked(below), WAY, AGENT, RESOLVED, TREE.home, readsOf(below), known);
+  assert.equal(judged(STARTED).size, TREE.processes.filter((p) => p.pid !== AGENT).length, 'the whole tree, each a helper');
+  // The supervisor ends: the daemon and all below it go on, the daemon's parent now `parent` (init, or the agent as a
+  // subreaper), read after the walk that no longer reaches them.
+  const left = (parent, change = {}) => [{ ...DAEMON, start: DAEMON.pid, parent, ...change }, ...STARTED.filter((p) => ![SUPER.pid, WATCH.pid, DAEMON.pid].includes(p.pid) && p.parent !== WATCH.pid)];
+  const strays = (below, known) => {
+    const found = judged(below, known);
+    return strayOf(below, WAY, (p) => found.has(p.pid))?.pid;
+  };
+  for (const parent of [1, AGENT]) {
+    assert.equal(strays(left(parent), new Map(origins)), undefined, `its parent ${parent}: a helper still`);
+    assert.equal(strays([...left(parent), { ...DAEMON, pid: 9001, parent: DAEMON.pid, start: 9001, exe: '/usr/bin/tail', argv: ['tail'] }], new Map(origins)), 9001, 'what it starts that no entry names');
+    assert.equal(strays(left(parent, { exe: '/usr/bin/dash', argv: ['sh', '-c', 'x'] }), new Map(origins)), DAEMON.pid, 'execed into something else');
+    assert.equal(strays(left(parent), new Map()), DAEMON.pid, 'its start by the supervisor never read');
+    assert.equal(strays(left(parent, { start: 123456 }), new Map(origins)), DAEMON.pid, 'its pid another process\'s');
+  }
+});
+
 test('a helper\'s child that no entry names under it is a stray: a login shell the daemon starts (its shell tool)', () => {
   const shell = { pid: 4200, parent: DAEMON.pid, exe: '/usr/bin/bash', argv: ['bash', '-O', 'extglob', '-ilc', 'true'], group: SUPER.pid };
   assert.equal(strayIn(with_(shell))?.pid, 4200);
@@ -264,7 +286,7 @@ test('resolveHelpers: a program by its real path on this host, links followed; o
 });
 
 /** What the watch saw: `groups` (id to [its session, [pid, start] pairs]) and the sessions made below the launch. */
-const seenOf = (groups, sessions) => ({ groups: new Map(Object.entries(groups).map(([id, [session, members]]) => [Number(id), { session, members: new Map(members) }])), sessions: new Set(sessions) });
+const seenOf = (groups, sessions) => ({ groups: new Map(Object.entries(groups).map(([id, [session, members]]) => [Number(id), { session, members: new Map(members), leader: new Map(members).get(Number(id)) }])), sessions: new Set(sessions) });
 /** `seen`'s groups as [id, session, [pid, start] pairs]. */
 const groupsIn = (seen) => [...seen.groups].map(([id, group]) => [id, group.session, [...group.members]]);
 
@@ -274,7 +296,7 @@ test('endGroups: a group is ended whole while it holds a process, each in the se
   const ended = (now, seen = seenOf({ 50: [50, [[50, 700], [51, 710]]] }, [50])) => {
     const killed = [];
     endGroups(seen, { ...procAt(proc, now), kill: (pid, signal) => killed.push([pid, signal]) });
-    assert.equal(seen.groups.size, 0, 'each once');
+    assert.ok(seen.groups.size > 0, 'kept: a signal sent does not say it ended');
     return killed;
   };
   assert.deepEqual(ended({ 50: [50, 700], 51: [50, 710] }), [[-50, 'SIGKILL'], [50, 'SIGKILL'], [51, 'SIGKILL']], 'both run, in it still');
@@ -319,11 +341,12 @@ test('groupsSeen: a group whose members read have all ended is kept while a proc
   assert.equal(scans, 0, 'no read of the host while each group kept has a member read running');
   // The supervisor ended; the sleep it started between two looks (90) is still in its group, its parent gone.
   look(seen, { 90: [80, 9] }, 100);
-  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, []]], 1], 'kept, with one read of the host');
+  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, [[90, 9]]]], 1], 'kept, with one read of the host, the sleep a member of it');
   for (const ms of [200, 600, 1100, 1600, 2099]) look(seen, { 90: [80, 9] }, ms);
-  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, []]], 1], 'five looks within 2 s of that read: the host not read again');
-  look(seen, { 90: [80, 9] }, 2100);
-  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, []]], 2], 'a look 2 s past it reads the host again: kept');
+  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, [[90, 9]]]], 1], 'five more looks: the host not read again');
+  // It ends as it leaves one more there (91), then that one ends.
+  look(seen, { 91: [80, 20] }, 2100);
+  assert.deepEqual([groupsIn(seen), scans], [[[80, 80, [[91, 20]]]], 2], '2 s past that read the host is read again: the next one a member');
   look(seen, {}, 2200);
   assert.deepEqual([groupsIn(seen), scans], [[[80, 80, []]], 2], 'empty within 2 s of that read: kept until the next');
   look(seen, {}, 4100);
@@ -385,9 +408,60 @@ test('groupsSeen: a read of the host that fails (EMFILE, ENFILE), whole or for o
   assert.deepEqual(groupsIn(members), [[70, 70, [[70, 5], [71, 6]]]], 'its stat unread (EMFILE): kept');
   groupsSeen([], members, procAt(proc, { 70: [70, 5] }));
   assert.deepEqual(groupsIn(members), [[70, 70, [[70, 5]]]], 'gone (ENOENT): dropped');
+  // A process hidden from us (hidepid: EPERM, EACCES) is another user's, and one ended and not yet reaped holds nothing:
+  // neither keeps a group. Its id taken again by another session's leader since is then left alone.
+  for (const code of ['EPERM', 'EACCES', 'zombie']) {
+    const empty = seenOf({ 80: [80, [[80, 5]]] }, [80]);
+    const one = (path) => (code === 'zombie' ? '1 (x) Z 1 80 80 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 6 0 0' : failing(code)(path));
+    groupsSeen([], empty, { proc, read: (path) => (path === join(proc, '1', 'stat') ? one(path) : read(path)), list: () => [1] });
+    assert.deepEqual(groupsIn(empty), [], code);
+    const killed = [];
+    endGroups(empty, { ...procAt(proc, { 80: [80, 999] }), kill: (pid) => killed.push(pid) });
+    assert.deepEqual(killed, [], `${code}: another's group`);
+  }
   // endedSince says the same: a stat that cannot be read for another reason does not say a process ended.
   assert.equal(endedSince(71, 6, proc, emfile), false, 'EMFILE');
   assert.equal(endedSince(71, 6, proc, procAt(proc, {}).read), true, 'ENOENT');
+});
+
+test('a kept process that ended and was never reaped is neither walked nor signalled, and the end is done; one whose first thread alone ended still runs', { skip: (!LINUX && 'reads /proc (Linux)') || (!existsSync('/bin/sleep') && 'needs /bin/sleep') }, async (t) => {
+  // The shell becomes a sleep that never reaps the child it started before.
+  const parent = spawn('/bin/sh', ['-c', 'sleep 0.1 & exec sleep 30'], { stdio: 'ignore' });
+  t.after(() => parent.kill('SIGKILL'));
+  const fields = (pid) => readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ');
+  const pid = await until(() => readFileSync(`/proc/${parent.pid}/task/${parent.pid}/children`, 'utf8').trim().split(' ').map(Number).find((child) => child && fields(child)[0] === 'Z'), 'a child ended and not reaped');
+  const [group, session] = fields(pid).slice(2, 4).map(Number);
+  const seen = () => seenOf({ [group]: [session, [[pid, startOf(pid)]]] }, []);
+  assert.deepEqual(ownProcesses(undefined, { also: keptIn(seen()) }), [], 'not walked');
+  const sent = [];
+  const kept = seen();
+  assert.equal(endBelow(0, undefined, kept, { kill: (...signal) => sent.push(signal) }), true, 'nothing left to end');
+  assert.deepEqual([sent, groupsIn(kept)], [[], [[group, session, []]]], 'its group kept by the parent that runs, with no member');
+  // The same entry with a second thread still running (stat's field 20): walked, and not taken for ended.
+  const threaded = (path) => readFileSync(path, 'utf8').replace(/^(.*\) Z(?: \S+){16}) 1 /s, '$1 2 ');
+  assert.deepEqual(ownProcesses(undefined, { also: keptIn(seen()), read: threaded }).map((p) => p.pid), [pid]);
+  assert.deepEqual([endedSince(pid, startOf(pid)), endedSince(pid, startOf(pid), '/proc', threaded)], [true, false]);
+});
+
+test('ownProcesses: a kept process that has ended takes no place of the most a look reads', () => {
+  const proc = scratch();
+  const also = [[50, 5], [51, 6]].map(([pid, start]) => ({ pid, start }));
+  assert.deepEqual(ownProcesses(undefined, { ...procAt(proc, { 50: [50, 5] }), strict: true, cap: 1, also }).map((p) => p.pid), [50], '51 gone: one runs, the most');
+  assert.throws(() => ownProcesses(undefined, { ...procAt(proc, { 50: [50, 5], 51: [50, 6] }), strict: true, cap: 1, also }), /more than 1 processes/, 'both run: the control');
+});
+
+test('helpersAmong: a helper that ended and that its parent has not reaped is the helper it was; one never matched while it ran is not', () => {
+  const origins = new Map();
+  const STARTED = TREE.processes.map((p) => ({ ...p, start: p.pid }));
+  const daemons = (below, known) => helpersAmong(walked(below), WAY, AGENT, RESOLVED, TREE.home, readsOf(below, { ended: (pid) => pid === DAEMON.pid }), known).get(DAEMON.pid);
+  const was = daemons(STARTED, origins);
+  assert.ok(was?.length > 0);
+  // A zombie shows no file and no arguments.
+  const ended = (change = {}) => STARTED.map((p) => (p.pid === DAEMON.pid ? { ...p, exe: undefined, file: undefined, argv: [], pending: true, ...change } : p));
+  assert.deepEqual(daemons(ended(), new Map(origins)), was);
+  assert.deepEqual(daemons(ended(), origins) && daemons(ended(), origins), was, 'at each look after');
+  assert.equal(daemons(ended(), new Map()), undefined, 'never matched');
+  assert.equal(daemons(ended({ start: 9 }), new Map(origins)), undefined, 'its pid another process\'s');
 });
 
 test('groupsSeen: a group read again in another session keeps the members read in it; one that left for a group of its own, its parent gone, is still ended by its pid', () => {
@@ -410,7 +484,7 @@ test('endGroups: the host cannot be listed (EMFILE): each member read is still e
   const killed = [];
   const emfile = () => { throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' }); };
   assert.throws(() => endGroups(seen, { ...procAt(proc, { 50: [50, 700], 51: [50, 710] }), list: emfile, kill: (pid, signal) => killed.push([pid, signal]) }), /EMFILE/);
-  assert.deepEqual([killed, seen.groups.size], [[[50, 'SIGKILL'], [51, 'SIGKILL']], 0], 'each member by its pid; each group forgotten');
+  assert.deepEqual([killed, seen.groups.size], [[[50, 'SIGKILL'], [51, 'SIGKILL']], 1], 'each member by its pid; the group kept, for the next try');
 });
 
 test('watchedLook: a look that throws, as a timer runs it, trips the run with why and throws nothing out of the timer', async () => {
@@ -434,6 +508,65 @@ test('watchedLook: a look that throws, as a timer runs it, trips the run with wh
   const none = [];
   watchedLook(() => {}, 'it', (words) => none.push(words))();
   assert.deepEqual(none, []);
+});
+
+test('endBelow: what cannot be read is kept and nothing is taken for ended: false until a later call reads that each one has', () => {
+  const proc = scratch();
+  // The launch (100) has ended; its helper (120), in a session of its own, runs on.
+  const seen = seenOf({ 100: [100, [[100, 10]]], 120: [120, [[120, 20]]] }, [100, 120]);
+  const sent = [];
+  const kill = (pid, signal) => sent.push([pid, signal]);
+  for (const code of ['EMFILE', 'ENFILE', 'ENOMEM']) {
+    const failing = () => { throw Object.assign(new Error(code), { code }); };
+    let done = false;
+    try {
+      done = endBelow(100, 10, seen, { proc, read: failing, list: failing, kill });
+    } catch {}
+    assert.equal(done, false, code);
+    assert.equal(seen.groups.size, 2, `${code}: both kept`);
+  }
+  assert.deepEqual(sent, [], 'nothing it could not read is signalled');
+  assert.equal(endBelow(100, 10, seen, { ...procAt(proc, { 120: [120, 20] }), kill }), false, 'signalled now, not yet known ended');
+  assert.deepEqual(sent, [[120, 'SIGSTOP'], [-120, 'SIGKILL'], [120, 'SIGKILL'], [120, 'SIGKILL']]);
+  assert.equal(endBelow(100, 10, seen, { ...procAt(proc, {}), kill }), true, 'read as gone');
+  assert.equal(seen.groups.size, 0);
+  assert.equal(sent.length, 4, 'and signalled no more');
+  // The launch's pid taken again by another process, with a child: neither it nor what it starts is touched.
+  mkdirSync(join(proc, '100', 'task', '100'), { recursive: true });
+  writeFileSync(join(proc, '100', 'task', '100', 'children'), '130');
+  assert.equal(endBelow(100, 10, seenOf({ 100: [100, [[100, 10]]] }, [100]), { ...procAt(proc, { 100: [100, 99], 130: [100, 100] }), kill }), true, 'its group another\'s: nothing left to end');
+  assert.equal(sent.length, 4);
+});
+
+test('endBelow with hold: a child it cannot read for want of a file keeps all it reached stopped and nothing is killed, until a later call reads it or holds no more', () => {
+  const proc = scratch();
+  // The launch, 100, and its child 101, in a session of its own from its start and in nothing seen before.
+  mkdirSync(join(proc, '100', 'task', '100'), { recursive: true });
+  writeFileSync(join(proc, '100', 'task', '100', 'children'), '101');
+  const now = { 100: [100, 10], 101: [101, 11] };
+  const start = () => {
+    const seen = seenOf({ 100: [100, [[100, 10]]] }, [100]);
+    const stopped = new Map();
+    const sent = [];
+    return { sent, end: (hold, ...unread) => endBelow(100, 10, seen, { ...procAt(proc, now), stopped, hold, kill: (pid, signal) => sent.push(`${signal} ${pid}`), read: (path) => {
+      if (unread.some((each) => path === join(proc, each))) throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' });
+      return procAt(proc, now).read(path);
+    } }) };
+  };
+  const child = start();
+  assert.equal(child.end(true, '101/cmdline'), 'held');
+  assert.deepEqual(child.sent, ['SIGSTOP 100'], 'its parent stopped, not killed');
+  assert.equal(child.end(true), false, 'read: ended now');
+  assert.ok(child.sent.includes('SIGKILL 101') && child.sent.includes('SIGKILL 100'), String(child.sent));
+  // Not to be read in time: what was stopped is killed, though its own stat cannot be read by then.
+  const never = start();
+  assert.equal(never.end(true, '101/cmdline'), 'held');
+  assert.equal(never.end(false, '101/cmdline', '100/stat'), false);
+  assert.ok(never.sent.includes('SIGKILL 100'), String(never.sent));
+  // The launch's own stat unread: nothing below it can be walked, so that holds too.
+  const launch = start();
+  assert.equal(launch.end(true, '100/stat'), 'held');
+  assert.deepEqual(launch.sent, []);
 });
 
 test('endBelow: each process below is stopped and killed, its start read as it is signalled; a signal or a read that fails leaves none stopped', () => {
@@ -507,13 +640,13 @@ test('groupsSeen and endGroups on this host: a process in a session of its own a
   assert.deepEqual([[...seen.groups.keys()], [...seen.sessions]], [[leader.pid], [leader.pid]]);
   const child = below.find((p) => p.pid !== leader.pid).pid;
   endGroups(seen);
-  await until(() => [leader.pid, child].every(gone), 'the group to end');
+  await until(() => [leader.pid, child].every((pid) => gone(pid)), 'the group to end');
 });
 
 /** Whether `pid` has ended (gone, or a zombie no one reaped yet). */
-function gone(pid) {
+function gone(pid, read = readFileSync) {
   try {
-    return readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '')[0] === 'Z';
+    return read(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '')[0] === 'Z';
   } catch {
     return true;
   }
@@ -685,7 +818,10 @@ test('endBelow on this host: a tree past what one look of the watch reads (256),
   // launch's two children, the session's 120 and 134 of the 160. The last look reads them all; the 20 forked twice, their
   // parents gone, no walk reads.
   const fan = (n, twice = 0) => `i=0; while [ $i -lt ${n} ]; do sleep 30 & i=$((i+1)); done; i=0; while [ $i -lt ${twice} ]; do (sleep 30 &); i=$((i+1)); done; touch "$0"; wait`;
-  const { kept, ran } = await endTree(t, `setsid sh -c '${fan(120, 20)}' "$1" & sh -c '${fan(160)}' "$2" & wait`, 2);
+  const { kept, ran } = await endTree(t, `setsid sh -c '${fan(120, 20)}' "$1" & sh -c '${fan(160)}' "$2" & wait`, 2, async (root) => {
+    assert.equal(ownProcesses(root).length, 256);
+    assert.throws(() => ownProcesses(root, { strict: true }), /more than 256 processes run below it/, 'the watch\'s look never takes the first 256 for all');
+  });
   assert.equal(ran, 303);
   assert.deepEqual(kept, [], 'nothing outside those sessions signalled');
 });
@@ -709,7 +845,14 @@ test('endBelow on this host: a sleep a supervisor in a session of its own starts
     assert.ok(!ownProcesses(root).some((p) => p.pid === sleep), 'no walk reaches its sleep');
     // The next look finds none it read in the group, and the sleep in it still: the group is kept.
     groupsSeen(ownProcesses(root), seen);
-    assert.deepEqual([...(seen.groups.get(supervisor)?.members ?? [[-1]])], [], 'kept, with no member read running');
+    assert.deepEqual([...(seen.groups.get(supervisor)?.members.keys() ?? [])], [sleep], 'kept, its sleep a member of it now');
+    // The look after walks from it too. No start of it by a helper was ever read, so it is a stray, listed or not.
+    const next = ownProcesses(root, { strict: true, also: keptIn(seen) });
+    assert.ok(next.some((p) => p.pid === sleep), 'the next look reads it');
+    const listed = resolveHelpers([{ name: 'sleeper', parent: 'agent', program: SLEEP, argv: ['sleep', '30'] }]);
+    const way = new Set([root]);
+    const helped = helpersAmong(next, way, root, listed, '/home', undefined, seen.origins);
+    assert.equal(strayOf(next, way, (p) => helped.has(p.pid))?.pid, sleep);
   });
   assert.ok(gone(sleep), 'its sleep ended');
   assert.deepEqual(kept, [], 'nothing outside those sessions signalled');
@@ -783,6 +926,84 @@ test('(ownTools refused, helpers) a helper started after the last look, in a ses
   await until(() => gone(pid), 'the helper to end with the drive');
 });
 
+for (const reads of [true, false]) {
+  test(`(ownTools refused, helpers) a stop with no file left to open keeps the agent stopped, ${reads ? 'and ends a helper no look had read once it can read again' : 'and ends the agent all the same when it never can'}`, { skip }, async (t) => {
+    const dir = scratch();
+    const pidFile = join(dir, 'late.pid');
+    const go = join(dir, 'late.go');
+    // The shell waits in the agent's group until `go` shows, then starts one that leads a session of its own.
+    const script = 'while [ ! -e "$2" ]; do sleep 0.01; done; setsid sleep 30 & echo $! > "$1"; wait';
+    const helpers = [
+      { name: 'late-sh', parent: 'agent', program: '/bin/sh', argv: ['/bin/sh', '-c', { sha256: sha(script) }, 'agentrun-test-late', pidFile, go] },
+      { name: 'tick', parent: 'late-sh', program: SLEEP, argv: ['sleep', '0.01'] },
+    ];
+    const recipe = fakeRecipe(dir, { script: [{ native: 'other', title: 'a helper', input: {}, spawn: ['/bin/sh', '-c', script, 'agentrun-test-late', pidFile, go], spawnWaitMs: 500 }, { say: 'after' }], style: 'antigravity', askNative: [] }, { ...REFUSED, helpers });
+    const { session, stop } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+    await session.send('go');
+    assert.equal((await ended(session)).status, 'completed');
+    const agent = fakeEvents(recipe).find((e) => e.type === 'spawned').pid;
+    const real = { readdirSync: fs.readdirSync, readFileSync: fs.readFileSync };
+    const written = () => existsSync(pidFile) && Number(real.readFileSync(pidFile, 'utf8'));
+    // No look runs from `go` to the stop: this thread holds the event loop.
+    writeFileSync(go, '');
+    for (const by = Date.now() + 10_000; Date.now() < by && !(written() && sessionOf(written()) === written()); );
+    const pid = written();
+    const restore = () => {
+      Object.assign(fs, real);
+      syncBuiltinESMExports();
+    };
+    t.after(() => {
+      restore();
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    });
+    for (const call of ['readdirSync', 'readFileSync']) fs[call] = (at, ...rest) => {
+      if (String(at).startsWith('/proc')) throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+      return real[call](at, ...rest);
+    };
+    syncBuiltinESMExports();
+    stop(new Error('done'));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(real.readFileSync(`/proc/${agent}/stat`, 'utf8').replace(/^.*\) /s, '')[0], 'T', 'stopped, not killed');
+    if (reads) restore();
+    await until(() => gone(reads ? pid : agent, real.readFileSync), reads ? 'the helper to end' : 'the agent to end');
+    await until(() => gone(agent, real.readFileSync), 'the agent to end');
+  });
+}
+
+test('(ownTools refused, helpers) a runner that exits while it keeps a helper stopped ends it first, with nothing left to read', { skip }, async (t) => {
+  const dir = scratch();
+  const runner = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const { fakeEvents, fakeRecipe, openSession } = await import(${JSON.stringify(new URL('./helpers.mjs', import.meta.url).href)});
+    const recipe = fakeRecipe(${JSON.stringify(dir)}, { script: [{ native: 'other', title: 'a helper', input: {}, spawn: ['/bin/sleep', '30'], spawnOwnGroup: true, spawnArgv0: 'sleep', spawnWaitMs: 400 }, { say: 'after' }], style: 'antigravity', askNative: [] }, { ownTools: 'refused', helpers: [{ name: 'sleeper', parent: 'agent', program: '/bin/sleep', argv: ['sleep', '30'] }] });
+    const { session, stop } = await openSession({ after() {} }, recipe, { tools: [] });
+    await session.send('go');
+    await session.turnEnd();
+    const agent = fakeEvents(recipe).find((e) => e.type === 'spawned').pid;
+    const read = fs.readFileSync;
+    const pid = read('/proc/' + agent + '/task/' + agent + '/children', 'utf8').trim();
+    // Which children a process has cannot be read; then, as it exits, nothing can.
+    let unread = '/children';
+    for (const call of ['readdirSync', 'readFileSync']) { const real = fs[call]; fs[call] = (at, ...rest) => { if (String(at).startsWith('/proc') && String(at).endsWith(unread)) throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' }); return real(at, ...rest); }; }
+    syncBuiltinESMExports();
+    stop(new Error('done'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    console.log('helper ' + pid + ' ' + read('/proc/' + pid + '/stat', 'utf8').replace(/^.*\\) /s, '')[0]);
+    unread = '';
+    process.exit(0);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', runner], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let out = '';
+  child.stdout.on('data', (chunk) => (out += chunk));
+  await new Promise((resolve) => child.on('close', resolve));
+  const [, pid, state] = /^helper (\d+) (\w)$/m.exec(out) ?? [];
+  t.after(() => gone(pid) || process.kill(Number(pid), 'SIGKILL'));
+  assert.equal(state, 'T', `stopped as the runner exits: ${out}`);
+  await until(() => gone(pid), 'the helper to end');
+});
+
 test('(ownTools refused, helpers) an agent that exits first leaves no helper in its own group: the group is ended, its member read in it', { skip }, async (t) => {
   const dir = scratch();
   const pidFile = join(dir, 'kept.pid');
@@ -805,3 +1026,105 @@ test('(ownTools refused, helpers) an agent that exits first leaves no helper in 
   assert.ok(gone(agent), 'the agent ended');
   await until(() => gone(pid()), 'its helper, left in its group, to end');
 });
+
+/** The agent starts a supervisor in a session of its own, which starts a daemon there, each pinned; `supervisor` and
+ *  `daemon` are what each does once its pid is written. */
+function daemonized(dir, { supervisor, daemon }) {
+  const file = (name) => join(dir, `${name}.pid`);
+  const D = `echo $$ > "${file('daemon')}"; ${daemon}`;
+  const S = `/bin/sh -c "$1" & echo $$ > "${file('supervisor')}"; ${supervisor}`;
+  const pid = (name) => {
+    try {
+      return Number(readFileSync(file(name), 'utf8')) || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  return {
+    pid,
+    file,
+    recipe: fakeRecipe(dir, { script: [{ native: 'other', title: 'its daemon', input: {}, spawn: ['/bin/sh', '-c', S, 'sup', D], spawnOwnGroup: true, spawnWaitMs: 2_500 }, { say: 'after' }], style: 'antigravity', askNative: [] }, { ...REFUSED, helpers: [
+      { name: 'supervisor', parent: 'agent', program: '/bin/sh', argv: ['/bin/sh', '-c', { sha256: sha(S) }, 'sup', { sha256: sha(D) }] },
+      { name: 'pause', parent: 'supervisor', program: SLEEP, argv: ['sleep', '0.6'] },
+      { name: 'daemon', parent: 'supervisor', program: '/bin/sh', argv: ['/bin/sh', '-c', { sha256: sha(D) }] },
+      { name: 'sleeper', parent: 'daemon', program: SLEEP, argv: ['sleep', '{int}'] },
+    ] }),
+    end: () => {
+      for (const name of ['supervisor', 'daemon', 'tail']) {
+        try {
+          process.kill(pid(name), 'SIGKILL');
+        } catch {}
+      }
+    },
+  };
+}
+
+for (const unlisted of [false, true]) {
+  test(`(ownTools refused, helpers) a daemon whose supervisor has ended ${unlisted ? 'that then starts a program no entry names ends the run' : 'that starts only what is listed is a helper still: the control'}`, { skip }, async (t) => {
+    const dir = scratch();
+    const tree = daemonized(dir, { supervisor: 'sleep 0.6; exit 0', daemon: `sleep 1; ${unlisted ? `tail -f /dev/null & echo $! > "${join(dir, 'tail.pid')}"` : 'sleep 30 &'} wait`.replace('" wait', '"; wait') });
+    t.after(tree.end);
+    const { session, stop } = await openSession(t, tree.recipe, { tools: [tool('lookup', () => 'found')] });
+    await session.send('go');
+    const end = await ended(session);
+    assert.ok(gone(tree.pid('supervisor')), 'its supervisor ended');
+    if (unlisted) assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*started a process of its own \\("tail"\\)`));
+    else {
+      assert.equal(end.status, 'completed', end.error);
+      assert.ok(!gone(tree.pid('daemon')), 'the daemon runs');
+      stop(new Error('done'));
+    }
+    await until(() => gone(tree.pid('daemon')) && (!unlisted || gone(tree.pid('tail'))), 'the daemon and what it started to end');
+  });
+}
+
+for (const [what, spared] of [['the file kept open for its last look is enough to end it all', true], ['with that one taken too, the end is taken again until it can read', false]]) {
+  test(`(ownTools refused, helpers) no file left to open ends the run and its helpers in a session of their own: ${what}`, { skip }, async (t) => {
+    const tree = daemonized(scratch(), { supervisor: 'wait', daemon: 'sleep 30 & wait' });
+    // Each read of /proc fails with EMFILE while `starved`; with `spared`, until the watch closes the file it kept.
+    const real = { readdirSync: fs.readdirSync, readFileSync: fs.readFileSync, openSync: fs.openSync, closeSync: fs.closeSync };
+    let starved = false;
+    let failures = 0;
+    const kept = new Set();
+    for (const call of ['readdirSync', 'readFileSync']) fs[call] = (at, ...rest) => {
+      if (starved && String(at).startsWith('/proc')) {
+        failures += 1;
+        throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+      }
+      return real[call](at, ...rest);
+    };
+    fs.openSync = (at, ...rest) => {
+      const fd = real.openSync(at, ...rest);
+      if (at === '/dev/null') kept.add(fd);
+      return fd;
+    };
+    fs.closeSync = (fd) => {
+      if (kept.delete(fd) && spared) starved = false;
+      return real.closeSync(fd);
+    };
+    const restore = () => {
+      Object.assign(fs, real);
+      syncBuiltinESMExports();
+    };
+    syncBuiltinESMExports();
+    t.after(() => {
+      restore();
+      tree.end();
+    });
+    const { session } = await openSession(t, tree.recipe, { tools: [tool('lookup', () => 'found')] });
+    await session.send('go');
+    await until(() => tree.pid('daemon'), 'the daemon');
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const pids = [tree.pid('supervisor'), tree.pid('daemon')];
+    starved = true;
+    const end = await ended(session);
+    assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}: the watch of the processes below .* failed \\(EMFILE`));
+    if (!spared) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.ok(failures > 3, `taken again while it cannot read (${failures} reads failed)`);
+      starved = false;
+    }
+    // Read by the real calls: a read that fails here would pass for an end.
+    await until(() => pids.every((pid) => gone(pid, real.readFileSync)), 'the supervisor and its daemon to end');
+  });
+}

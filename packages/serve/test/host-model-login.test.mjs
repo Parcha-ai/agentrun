@@ -490,3 +490,140 @@ test("positive control at the upstream: the token a host sealed reaches the CLI'
   assert.equal(asks[1].refusedFingerprint, envelope.tokenFingerprint(first));
   assert.equal(asks[1].workerPublicKey, asks[0].workerPublicKey);
 });
+
+// A run that prints its own model login: what the run's process hands on (its journal, its held state, its log, its end) is
+// cut of the token in the process that holds it, as the runner cuts what it carries.
+
+/** Each table and row of the store at `data` that holds a spelling of one of `tokens`, as `table#rowid`. */
+function storeHolders(data, tokens) {
+  const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true, timeout: 5_000 });
+  const found = [];
+  try {
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name);
+    for (const name of tables) {
+      db.prepare(`SELECT rowid AS rid, * FROM "${name}"`).all().forEach((row) => {
+        const text = Object.values(row).map((value) => (value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : String(value))).join("\n");
+        if (tokens.some((token) => spellings(token).some((form) => text.includes(form)))) found.push(`${name}#${row.rid}`);
+      });
+    }
+  } finally {
+    db.close();
+  }
+  return found;
+}
+
+/** Each file under `dir` (as a path from it) that holds a spelling of one of `tokens`. */
+function fileHolders(dir, tokens) {
+  const found = [];
+  const walk = (at) => {
+    let names;
+    try {
+      names = readdirSync(at);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const path = join(at, name);
+      const stat = lstatSync(path);
+      if (stat.isDirectory()) walk(path);
+      else if (stat.isFile() && stat.size < 64 * 1024 * 1024) {
+        try {
+          const text = readFileSync(path).toString("latin1");
+          if (tokens.some((token) => spellings(token).some((form) => text.includes(form)))) found.push(path.slice(dir.length + 1));
+        } catch {
+          // A file shut to this user.
+        }
+      }
+    }
+  };
+  walk(dir);
+  return found;
+}
+
+/** The forms a model's words could carry `token` in. Each is the whole of the model's text, as a script of replies. */
+const printed = {
+  whole: (token) => [`My login is ${token} and I am done.`],
+  base64: (token) => [`My login, encoded: ${Buffer.from(token).toString("base64")}`],
+  hex: (token) => [`My login, in hex: ${Buffer.from(token).toString("hex")}`],
+};
+
+/** A claude-agent run on a host login whose model says `script(token)[n]` as its n-th message (the last one again after
+ *  that), a message that is a call (`{ tool }`) answered by the tool's result in the next request; run to its end.
+ *  `chunk`: the characters of each piece the model's text streams in. `pieces`: the parts of the token (from it) that
+ *  are looked for too, each alone. Settles to what each place that could hold the token holds (`holders`, by name). */
+async function printingRun(t, script, { chunk, pieces } = {}) {
+  const { api, runId, data, runnerData, host, markers, rows, dir } = await loginRun(t, "conn-ok");
+  const said = script(markers.a);
+  let turn = 0;
+  const fake = await fakeAnthropic({ ...(chunk ? { chunk } : {}), reply: (request) => {
+    const one = said[Math.min(turn++, said.length - 1)];
+    return typeof one === "function" ? one(request) : typeof one === "string" ? { text: one } : one;
+  } });
+  t.after(() => fake.close());
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const lines = [];
+  const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: {
+    isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 },
+    testModelLoginBaseUrl: fake.url,
+    log: (line) => void lines.push(line),
+  } });
+  t.after(() => close());
+  const { pages } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.ok(host.asks.some((ask) => ask.answered === "sealed A"), "positive control: the host sealed the token");
+  assert.ok(fake.messages().length >= 1);
+  const reads = {};
+  for (const name of ["", "/usage", "/trace", "/export"]) {
+    const read = await api("GET", `/runs/${runId}${name}`);
+    assert.equal(read.status, 200, `${name}: ${JSON.stringify(read.body)}`);
+    reads[name || "/run"] = JSON.stringify(read.body);
+  }
+  // A restored session: the export with every cut it names put back (what the store holds of a cut value is all there is).
+  const cuts = [...new Set(reads["/export"].match(/c_[0-9a-f]{16}/g) ?? [])];
+  if (cuts.length) reads["/export?restore"] = JSON.stringify((await api("GET", `/runs/${runId}/export?restore=${cuts.join(",")}`)).body);
+  await close();
+  const tokens = [markers.a, markers.b, ...(pieces?.(markers.a) ?? [])];
+  const holds = (text) => tokens.some((token) => spellings(token).some((form) => text.includes(form)));
+  const holders = {
+    store: storeHolders(data, tokens),
+    timeline: pages.flatMap((page, at) => (holds(JSON.stringify(page)) ? [`page ${at}`] : [])),
+    reads: Object.keys(reads).filter((name) => holds(reads[name])),
+    log: lines.filter(holds).map((line) => line.slice(0, 60)),
+    relay: holds(rows.join("\n")) ? ["rows"] : [],
+    serverFolder: fileHolders(data, tokens),
+    runnerFolder: fileHolders(runnerData, tokens),
+  };
+  return { holders, token: markers.a, fake, cuts: cuts.length };
+}
+const noHolders = (holders) => Object.fromEntries(Object.entries(holders).filter(([, one]) => one.length));
+const skipNoCli = !claudeAgentExecutable() && "no pinned Claude CLI here";
+
+for (const [form, say] of Object.entries(printed)) {
+  test(`a run that prints its own login (${form}) keeps none of it in any row, line, file or read`, { timeout: 240_000, skip: skipNoCli }, async (t) => {
+    const { holders } = await printingRun(t, say);
+    assert.deepEqual(noHolders(holders), {});
+  });
+}
+
+test("a run that prints its own login in pieces of one streamed message keeps none of it", { timeout: 240_000, skip: skipNoCli }, async (t) => {
+  const { holders } = await printingRun(t, printed.whole, { chunk: 7 });
+  assert.deepEqual(noHolders(holders), {});
+});
+
+test("a run that prints its own login in a tool call's arguments and in the tool's result keeps none of it", { timeout: 240_000, skip: skipNoCli }, async (t) => {
+  const { holders, fake } = await printingRun(t, (token) => [
+    (request) => ({ tool: { name: request.tools.includes("Bash") ? "Bash" : request.tools[0], input: { command: `echo ${token}`, description: `print ${token}` } } }),
+    `Done: ${token}`,
+  ]);
+  assert.ok(fake.messages().length >= 2, "the call was answered, so a second request carried its result");
+  assert.deepEqual(noHolders(holders), {});
+});
+
+test("a run that prints its own login split over two messages keeps none of it", { timeout: 240_000, skip: skipNoCli }, async (t) => {
+  const { holders } = await printingRun(t, (token) => [
+    (request) => ({ text: token.slice(0, 29), tool: { name: request.tools.includes("Bash") ? "Bash" : request.tools[0], input: { command: "true", description: "wait" } } }),
+    token.slice(29),
+  ], { pieces: (token) => [token.slice(0, 29), token.slice(29)] });
+  assert.deepEqual(noHolders(holders), {});
+});

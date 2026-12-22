@@ -55,8 +55,7 @@ export const INTENDED_DIFFERENCES = [
     postgres: "int32",
     reason: "Document the shared supported domain.",
     domain: "NULL or a positive slot count through 2147483647.",
-    enforcement: "--loops and AGENTRUN_MAX_RUNS accept positive safe integers above int32.",
-    edge: "known edge: no guard above the store; tracked separately",
+    enforcement: "--loops, --max-runs and AGENTRUN_MAX_RUNS refuse a value above 2147483647 when parsed.",
   },
   {
     label: "D5",
