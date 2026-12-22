@@ -1,0 +1,64 @@
+# Design note: pi's terminal UI attached to a pi run
+
+Status: the host (the route, the runner, the run's front and its pi screen), 2026-12-21. The Codex and Claude designs
+(`docs/codex-attach.md`, `docs/claude-attach.md`) are the model: one run is one session, whatever the client, and every
+turn goes through the run's one door.
+
+**The rule.** A person's pi terminal UI is a client of a regular pi run whose computer is a sandbox. It runs no loop and
+no tools of its own. The run's journal holds the conversation; the console, the API and every attached terminal read
+the same history.
+
+## Which pi runs take a terminal
+
+pi is the default harness, so only a pi run whose computer is a sandbox takes one. Its computer is read as its claim
+reads it: the revision's `computer`, else its `place`, else the place its launch resolved. One function decides it,
+`runAttachCliOf` in `packages/serve/src/attach-clis.ts`, and every place that asks reads it: the run's create (a blank
+start), its runner (the front's listening socket handed to the run's process, and its hand-over), its spec (the front),
+and the attach route.
+
+A pi run on no computer, or on a desktop, phone, browser or embedded device, takes none: no front is opened and no
+socket handed down; `GET /v2/runs/{run_id}/attach/pi` answers it as it answers a run that takes no terminal (as a
+missing run); and a start with no input, no trigger and no file is refused 422 at `input.content`. Codex and
+claude-agent runs are unchanged.
+
+## What a client sees
+
+The frames are Claude's envelope with pi's own shapes inside; the hub's header says each one
+(`packages/serve/src/runner/adapters/pi-attach.ts`). Once, first: `{history, open, model?, truncated?, error?}`, the
+conversation's user, assistant and tool result messages from the journal. Then, live to every client, pi's events:
+`agent_start`, `message_end`, `tool_execution_start`, `tool_execution_end`, `queue_update` and `agent_settled`. A turn
+from another terminal, the console, the API or a trigger looks the same as one's own. No streamed text: a message
+reaches a client once its entry is committed.
+
+## The door
+
+- `prompt`, `steer` and `follow_up`, each with an ack, are the run's next message through the console's own way in
+  (`attachMessage`), with its checks, as the person the attach named. The run decides when it goes in: between turns it
+  is the next turn, during one it steers it. One client's turns go one after another, in its order.
+- `abort`, which Esc in the terminal sends, stops the run's turn. Any attached client may send it. The turn
+  ends interrupted, and the run holds for its clients: the next message is its next turn. A message sent before the Esc
+  and not read yet runs after it, as a turn of its own.
+- A sandbox pi run may start blank: it waits for its first terminal (120 s), and that terminal's first message is its
+  first turn. Between turns it holds while a client is attached, and 30 s past the last one.
+
+## The front's pi screen
+
+The run's front (`runner/codex-run-front.ts`) screens each pi client with the rules in `runner/pi-run-screen.ts`, read
+by the same code as Claude's (`runner/claude-run-screen.ts`, whose rules are unchanged).
+
+- **Out.** The hub's three frames alone, each built again from its own fields. Only the six events above, and only user,
+  assistant and tool result messages. Every message is redacted whole by the run's redactor, each one apart, and a
+  history is checked whole once more: one a held value runs across goes as no history, with an error saying so. A
+  message the redactor leaves no longer JSON, or a live frame past 4 MiB, goes in its shape with its words withheld,
+  keeping only `type`, `role`, `toolCallId`, `toolName`, `id`, `stopReason` and `isError`.
+- **In.** `{event, ack}` alone. A turn needs an ack and is its text alone (else refused: the run takes text alone from a
+  terminal) of at most 20,000 characters, the door's own bound. `abort` goes with or without an ack. Any other command
+  reaches the hub as its name alone. At most 256 acks of one client wait at once, and an ack still waiting, sent again,
+  is dropped.
+
+## What is refused, in words
+
+- A new conversation (`new_session`, `fork`, `switch_session` and pi's other session commands): a new run.
+- `set_model`, `compact`, `bash`, and every other command: the run decides these itself.
+- An image, or any field beside the text: the run takes text alone from a terminal.
+- A turn past 20,000 characters, and one past 256 still waiting.

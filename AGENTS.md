@@ -19,10 +19,12 @@ Node 24.22.3 or newer and pnpm 12.22.0.
 ```sh
 pnpm install --frozen-lockfile
 pnpm run build
+pnpm run test:affected   # the tests near your change: what CI runs on the pull request
 pnpm --filter @parcha/agentrun-dsl test   # one package
-pnpm run check   # build, generated-file checks, typecheck, all tests, examples
 ```
 
+- Do not run every suite (`pnpm run check`, `pnpm test`) before a push: the merge queue runs all of them on the merged
+  commit, and a pull request runs only the checks its changes need ([CONTRIBUTING.md](CONTRIBUTING.md#what-ci-runs)).
 - Package suites import `dist/`, so rebuild before running one file with `node --test`.
 - After changing workflow types: `pnpm run build`, then `node scripts/generate-schema.mjs`,
   `node scripts/generate-author-contract.mjs` and `node scripts/generate-author-references.mjs`.

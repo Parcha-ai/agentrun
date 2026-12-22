@@ -17,6 +17,7 @@ import { acpHarness, sentSubmissions, type DriveControl } from "./harness.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
+import { resolveHelpers } from "./host/own-helpers.js";
 
 /** A tool name every ACP agent we know keeps whole in its MCP client. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -47,6 +48,8 @@ export interface AcpAdapterOptions {
    *  resultMaxChars), under HOST_RESULT_MAX_CHARS. A session's own (SessionSpec.contextWindow) wins. Absent, and none on
    *  the session: the host's bound alone. */
   contextWindow?: number;
+  /** The most UTF-8 bytes of one tool result the agent hands its model (ResultBudget.maxBytes). Absent: no such bound. */
+  resultMaxBytes?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** Log each call the agent announces, ids and names only (AcpHarnessOptions.debug). */
   debug?: boolean;
@@ -69,9 +72,11 @@ export interface AcpProxySession {
   readonly runId?: string;
 }
 
-/** A proxy for one agent process: the variables that point it at the proxy, and the proxy's close. `admit`, when the proxy
- *  checks who calls it (ModelProxyOptions.peers), is told the agent's pid as soon as the process is spawned. */
-export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void }>;
+/** A proxy for one agent process: the variables that point it at the proxy, and the proxy's close. `files`: written into
+ *  the agent's HOME once the proxy is up, for an agent that reads the proxy's address from a file (Muse's settings.json).
+ *  `admit`, when the proxy checks who calls it (ModelProxyOptions.peers), is told the agent's pid as soon as the process
+ *  is spawned. */
+export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; admit?(pid: number): void }>;
 
 /** The adapter's event for a harness live event, if it has one. */
 function adapterEvent(event: unknown): AdapterEvent | undefined {
@@ -92,6 +97,8 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
   if (problems.length) throw new Error(`acp: the recipe ${JSON.stringify(recipe?.id ?? "")} cannot run: ${problems.join("; ")}`);
   if (recipe.billing.kind === "proxy" && !options.proxy) throw new Error(`acp: the recipe ${recipe.id} is billed through the host's proxy, and the adapter was given no proxy option`);
   const label = recipe.label ?? recipe.id;
+  // The programs its helpers run, by their real paths on this host, read now: a link or a file changed later is not one.
+  const helpers = resolveHelpers(recipe.helpers ?? [], options.log);
 
   return {
     id: recipe.id,
@@ -129,6 +136,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         recipe,
         tools: spec.tools.map((tool) => bridgeTool(tool)),
         ...budget,
+        ...(options.resultMaxBytes ? { resultBudget: { ...budget.resultBudget, maxBytes: options.resultMaxBytes } } : {}),
         ...(instructions ? { instructions } : {}),
         ...(spec.withdrawable ? { withdrawable: spec.withdrawable } : {}),
         dir,
@@ -142,6 +150,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         ...(options.startMs !== undefined ? { startMs: options.startMs } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.debug ? { debug: true } : {}),
+        helpers,
         // The host's gate: asked by the kernel's tool bridge for our tools, and by the harness for the agent's own.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
       }, (c) => void (control = c));

@@ -2,7 +2,7 @@
 // Even if we die immediately after that write we can only ask the gateway for a receipt.
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
-import { falChargeKey, falJob, falResultStatus, inputRefusalOf, isQueueApp, refusedAsUnserved, refusedForEmptyPrompt, submittedUnpriced, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falChargeKey, falJob, falResultStatus, inputRefusalOf, isQueueApp, refusedAsUnserved, refusedByContentPolicy, refusedForEmptyPrompt, submittedUnpriced, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { falModelIdIssue } from "../fal-gateway-models.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type LedgerRefusal, type PaidBooking, roomOf } from "../paid-calls.js";
@@ -242,7 +242,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     }
     // Never include provider bodies or asset URLs in task errors. fal's 422 is its refusal of the caller's input: say so
     // by its kind alone, as its body can quote that input.
-    if (falResultStatus(answer) === 422) throw new MediaProblem({ kind: "model_input" });
+    if (falResultStatus(answer) === 422) throw new MediaProblem({ kind: refusedByContentPolicy(answer) ? "content_policy" : "model_input" });
     throw new Error("Media collection failed. The submitted job has a receipt and was not sent again.");
   }
   if (job.tools) {

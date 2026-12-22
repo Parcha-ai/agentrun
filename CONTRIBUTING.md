@@ -7,10 +7,12 @@ consumer the package checks install into. From the repository root:
 corepack enable   # or: npm install --global pnpm@12.22.0 --ignore-scripts
 npm install --global npm@11.21.0 --ignore-scripts
 pnpm install --frozen-lockfile
-pnpm run check
-pnpm --filter @parcha/agentrun-computer run build:daemon
-pnpm run verify:packages
+pnpm run build
+pnpm run test:affected
 ```
+
+That is enough for most changes. `pnpm run check` runs every check and suite and takes much longer; the merge queue does
+that for you. A packaging change also needs `pnpm run verify:packages`.
 
 pnpm lays `node_modules` out as npm did (`nodeLinker: hoisted`), each file a hard link into its one store, so another
 checkout of the repository costs links rather than another copy of the tree. pnpm links a stored file only when its mode
@@ -28,8 +30,29 @@ built from the daemon source in your checkout; once you change the daemon, you n
 - `pnpm test` runs every workspace's tests, several workspaces at once, with at most one test file per core in all (`AGENTRUN_TEST_TOTAL=<n>` sets that total, `AGENTRUN_TEST_JOBS=<n>` how many workspaces, `1` one by one), and ends with each one's result and time.
 - `pnpm run test:changed` runs only the workspaces changed since `origin/main` (`pnpm run test:changed --base <ref>` for another base), and every workspace that depends on them.
 - `pnpm --filter @parcha/agentrun-dsl test` runs one workspace's tests.
+- `pnpm run test:affected` runs the test files near your change, the selection CI runs on the pull request. Run this one before you push.
 
-Rounds run the affected tests, and so does CI on a pull request in its `any` shards; the `lean` shards, the merge queue and `main` run everything. `pnpm run test:affected` runs only the test files a change reaches since its merge base with `origin/untangle/cutover` (else `origin/main`; `--base <ref>` for another, or `<path>...` for given paths): a changed test file, every test that imports a changed source file directly or through other files (read from the imports, with `dist/` mapped back to `src/` and workspace names resolved through `exports`), every test of a package whose `package.json`, tsconfig or build script changed, and the tests that name a changed file where an import can't say (a fixture read by path). A change to the root manifests, `scripts/` or `.github/` adds only the tests that import it. A fast smoke file per package always runs. `node scripts/test-affected.mjs` prints the command per suite without running it, `--list` the files, `--json` why each was picked; `--concurrency <n>` caps each command on a shared machine. On a pull request CI runs the same selection (`scripts/ci-affected.mjs`), but every test when a shared root changed, and every test of a package whose changed file no test reaches (a Go source, a SQL migration). It is not the record: the merge queue runs every suite, so a test the selection misses fails there, not on `main`.
+`pnpm run test:affected` reads what changed since the merge base with `origin/untangle/cutover` (else `origin/main`; `--base <ref>` for another, or `<path>...` for given paths). It runs:
+
+- a changed test file, however long it takes;
+- a test that imports a changed file itself (read from the imports, with `dist/` mapped back to `src/` and workspace names resolved through `exports`);
+- a test that names a changed file it reads by path;
+- a smoke file per package, the repository-wide checks, and the quick tests that list the source tree.
+
+It leaves a test that takes over 40 seconds, or that reaches the change only through other files, to the merge queue, and prints the slow ones by name. `--deep` follows the imports all the way, for a change whose reach you want to see first. `node scripts/test-affected.mjs` prints the command per suite without running it, `--list` the files, `--json` why each was picked; `--concurrency <n>` caps each command on a shared machine.
+
+### What CI runs
+
+A pull request runs what tells its author early that the change is wrong; the merge queue runs everything, on the commit that becomes `main`.
+
+| | Pull request | Merge queue |
+|---|---|---|
+| Build, type checks, generated files | all | all |
+| Tests | the files `test:affected` picks (`scripts/ci-affected.mjs`) | every file |
+| Store tests on Postgres | the picked files that open the store; all of them when the Postgres store changed | every file |
+| Lean, console, image, Docker, Chrome, package and platform jobs | those whose own files changed (`scripts/ci-changes.mjs`) | every job |
+
+`verify` is the required check for all of them but `lean`: in the queue every job must have passed, and on a pull request it accepts a job that was left out, never one that failed. A test the selection misses fails in the queue, before `main` moves: the queue takes the pull request out, and it needs a fix and another entry.
 
 Tests use scripted adapters and must not require model credentials. Package verification installs built tarballs into a separate application and needs network access to download dependencies. Live examples are opt-in.
 

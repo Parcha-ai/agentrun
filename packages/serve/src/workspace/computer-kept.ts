@@ -61,8 +61,11 @@ export const KEEP_WORDS = `${KEEP_MS / 60_000} minutes`;
 
 /** What a run parked for: a tool's approval, an answer to its question (ask_person), a raise of its spend cap, its turn
  *  ended at a refusal of the cap's (paused there), its learned workflow's call's approval, or a fal job's output its turn
- *  finished before (runner/fal-delivery.ts: the run wakes to collect it, no person waited on). */
-export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "workflow" | "delivery";
+ *  finished before (runner/fal-delivery.ts: the run wakes to collect it, no person waited on), nothing to do while held
+ *  for its clients (idle-pause.ts), or its runner's shutdown
+ *  (`shutdown`: the run handed back for another runner's claim, which takes the computer back with what runs on it; a
+ *  computer only this runner reaches is never kept for it, computer-for-claim.ts park). */
+export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "workflow" | "delivery" | "idle" | "shutdown";
 
 /** The live view's end at a park: why it parked, and the time its computer is kept until (ms), on the parking process's
  *  own clock (the viewer counts down from it there), not the row's store-clock `until`. */
@@ -76,6 +79,8 @@ const WAITING: Record<ParkCause, string> = {
   refusal: "Paused: the next step doesn't fit the spend cap. Waiting for you to raise it.",
   workflow: "Waiting for your approval of the workflow's step.",
   delivery: "Collecting fal output.",
+  idle: "Paused with nothing to do.",
+  shutdown: "Moving to another runner.",
 };
 
 /** The live view's words while the run is parked with its computer kept, such as "Waiting for your approval. The desktop
@@ -427,17 +432,19 @@ export async function restoreKept(settings: Pick<KeptSettings, "get" | "putIfAbs
  *  it since (the row gone) or a park that wrote another has it. A row already ending (a process that died mid-way, a
  *  delete that failed, a claim that gave it back, a park that kept nothing else or a stop: restoreKept, keepKept,
  *  endingKept) is deleted again. A delete that fails leaves the row ending, for the janitor's next pass, and throws its
- *  words. A reclaim changing regions can retire the box before expiry only under its live claim,
- *  while no other claim is taking or ending it. True when this call ended it. */
-export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, kept: Kept, end: () => Promise<void>, claim?: Claim): Promise<boolean> {
+ *  words. With `claim` (a claim letting the computer go before its time) every mark of the row as ending is made under
+ *  it, so one that lost the run is refused (Fenced, thrown) and deletes nothing. `untouched` (a reclaim changing
+ *  regions): only a row no claim is taking or ending. True when this call ended it. */
+export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, kept: Kept, end: () => Promise<void>, claim?: Claim, untouched = false): Promise<boolean> {
   const key = keptKeyOf(runId);
   const ending = rowOf(kept, "ending");
-  if (claim && (kept.ending || kept.ended || kept.taking !== undefined)) return false;
-  if (!kept.ending && !(await settings.replaceIf(key, rowOf(kept), ending, claim))) {
-    if (claim) return false;
+  if (untouched && (kept.ending || kept.ended || kept.taking !== undefined)) return false;
+  // A row already ending is written over itself by a claim: its fence, before the delete.
+  if ((!kept.ending || claim) && !(await settings.replaceIf(key, rowOf(kept), ending, claim))) {
+    if (untouched) return false;
     const was = await settings.get(key);
     const now = keptOf(was);
-    if (JSON.stringify(was) !== JSON.stringify(ending) && !(now?.taking !== undefined && sameKeep(now, kept) && (await settings.replaceIf(key, was, ending)))) return false;
+    if (JSON.stringify(was) !== JSON.stringify(ending) && !(now?.taking !== undefined && sameKeep(now, kept) && (await settings.replaceIf(key, was, ending, claim)))) return false;
   }
   await end();
   return settings.replaceIf(key, ending, rowOf(kept, "ended"));

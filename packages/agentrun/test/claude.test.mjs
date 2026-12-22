@@ -48,12 +48,17 @@ writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/telemetry", "x");
 writeFileSync(process.env.SAW, JSON.stringify({ args, self: process.argv[1], cwd: process.cwd(), env: process.env, pid: process.pid }));
 setTimeout(() => process.exit(0), Number(process.env.FAKE_STAY_MS || 0));
 // Left as the TUI leaves a session: said to the shim through the proxy, and the program goes on (to its agents screen).
-if (process.env.FAKE_LEAVES) {
+if (process.env.FAKE_LEAVES) ask("POST", "/client/presence", '{"client_id":"c","clear":true}');
+// FAKE_READS: the session's events read as the TUI reads them, again and again, the last answer kept in that file.
+if (process.env.FAKE_READS) setInterval(() => ask("GET", "/events?limit=500&sort_order=desc", "", (text) => text && writeFileSync(process.env.FAKE_READS, text)), 500);
+function ask(method, path, body, answered = () => {}) {
   const proxy = new URL(process.env.HTTPS_PROXY);
-  const body = '{"client_id":"c","clear":true}';
   const socket = connect(Number(proxy.port), "127.0.0.1", () => socket.write("CONNECT api.anthropic.com:443 HTTP/1.1\\r\\nProxy-Authorization: Basic " + Buffer.from(proxy.username + ":" + proxy.password).toString("base64") + "\\r\\n\\r\\n"));
+  socket.on("error", () => {});
   socket.once("data", () => {
-    const tls = connectTls({ socket, servername: "api.anthropic.com", ca: readFileSync(process.env.NODE_EXTRA_CA_CERTS) }, () => tls.write("POST /v1/code/sessions/" + args[1] + "/client/presence HTTP/1.1\\r\\nHost: api.anthropic.com\\r\\nContent-Length: " + body.length + "\\r\\n\\r\\n" + body));
+    let text = "";
+    const tls = connectTls({ socket, servername: "api.anthropic.com", ca: readFileSync(process.env.NODE_EXTRA_CA_CERTS) }, () => tls.write(method + " /v1/code/sessions/" + args[1] + path + " HTTP/1.1\\r\\nHost: api.anthropic.com\\r\\nConnection: close\\r\\nContent-Length: " + body.length + "\\r\\n\\r\\n" + body));
+    tls.on("error", () => {}).on("data", (chunk) => (text += chunk)).on("end", () => answered(text));
   });
 }
 `;
@@ -166,6 +171,7 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   assert.deepEqual(readdirSync(join(dir, "tmp")), [], "the launch folder removed, the TUI's files with it");
   assert.match(out.err, /^agentrun claude: run run-7$/m);
   assert.ok(out.err.includes(`agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun claude --run run-7 --base-url ${base}\n  To continue it later: agentrun runs message run-7 --base-url ${base} --content TEXT, or the console\n`), out.err);
+  assert.ok(out.err.includes("\n  A command still running in the background goes on for up to 60 minutes, then stops. To stop it now: agentrun runs stop run-7 --base-url " + base + "\n"), out.err);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN));
 
   const again = await cli(env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
@@ -321,7 +327,7 @@ test("the shim's attach: passing failures (a 5xx, no server) are tried again wit
   assert.equal(passing.seen.upgrades.length, 3, "two passing failures, then the socket");
 
   const gone = await standIn(t, { refused: { status: 404, body: JSON.stringify({ error: { code: "not_found", message: "Run run-7 has ended: start a new one." } }) } });
-  await assert.rejects(attachOf(target(gone.base), "/v2/runs/run-7/attach/claude", { backoffMs: 50 })(), /^Error: Run run-7 has ended: start a new one\.$/);
+  await assert.rejects(attachOf(target(gone.base), "/v2/runs/run-7/attach/claude", { backoffMs: 50 })(), { status: 404, message: "Run run-7 has ended: start a new one." }, "the status goes with the words: a paused run is told by its 404");
   assert.equal(gone.seen.upgrades.length, 1, "one try");
 
   const port = await refusedPort(t);
@@ -351,6 +357,21 @@ test("the shim's attach: passing failures (a 5xx, no server) are tried again wit
     await assert.rejects(attachOf(target(base), "/v2/runs/run-7/attach/claude", { ...options, signal: exited.signal })(), /the TUI has exited/, what);
     assert.ok(Date.now() - began < 2_000, `${what}: ended ${Date.now() - began} ms in`);
   }
+});
+
+test("a paused run woken straight to its cap: the TUI stays and is told the cap and its raise, read from the run, never the refusal", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-paused-cap");
+  const paused = await standIn(t, { closeWith: { code: 1000, reason: "the run is paused", afterMs: 300, once: env.SAW }, endsWith: { status: "input_required", pending: { kind: "budget", cap_usd: 1.06, suggested_cap_usd: 5 } } });
+  const reads = join(dir, "reads.txt");
+  const said = () => (existsSync(reads) ? readFileSync(reads, "utf8") : "");
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", paused.base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_STAY_MS: "40000" }, stdio: "ignore" });
+  const closed = once(job, "close");
+  t.after(() => job.kill("SIGKILL"));
+  await until(() => /the run is paused at its cap|refused|answered 404/.test(said()));
+  assert.match(said(), /agentrun: the run is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5 --base-url \S+, then send your message here/);
+  assert.equal(job.exitCode, null, "the TUI stays");
+  job.kill("SIGTERM");
+  await closed;
 });
 
 test("the run's end closes the TUI and says so; a message too large for the run's socket (1009) is said in plain words, exit 1", { timeout: 60_000 }, async (t) => {

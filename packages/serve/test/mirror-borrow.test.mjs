@@ -193,6 +193,31 @@ test(`past ${MIRROR_GROWTH} times its size when made, a keep makes the next gene
   git(pane, "fsck", "--connectivity-only", "--no-dangling");
 });
 
+test("a mirror keep opens no disk folder until the run has a repository token", async () => {
+  for (const mint of [undefined, async () => ({ ok: false, reason: "withheld", message: "unavailable" }), async () => { throw new Error("offline"); }]) {
+    const opened = [];
+    const open = (key) => {
+      opened.push(key);
+      return { list: async () => [] };
+    };
+    const kept = await keepMirrors({ repo: "acme/widgets", mint, open });
+    assert.equal(kept.current, undefined);
+    assert.deepEqual(opened, []);
+  }
+});
+
+test("the mirror token is revoked even when the disk cannot be opened", async () => {
+  const revoked = [];
+  const kept = await keepMirrors({
+    repo: "acme/widgets",
+    mint: async () => ({ ok: true, token: "example", expires_at: Date.now() + 3600_000 }),
+    revoke: async (token) => void revoked.push(token),
+    open: () => { throw new Error("disk unavailable"); },
+  });
+  assert.equal(kept.current, undefined);
+  assert.deepEqual(revoked, ["example"]);
+});
+
 test("a private repository's mirror in two generations: a later run with no usable token (none, or a mint that gives none) borrows no generation, so its workspace holds none of the repository; a run with a token still borrows the one it fetched", { timeout: 180_000 }, async (t) => {
   const dir = await scratch(t);
   const s = await setup(t, dir);

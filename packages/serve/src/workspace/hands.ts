@@ -82,7 +82,7 @@ export function processesOf(processes: Processes, commandEnv?: CommandEnv): Kern
       for (let from = 0; ;) {
         const page = await valueOf(processes.list({ from }));
         for (const one of page.processes) {
-          out.push({ handle: one.id, argv: one.argv, running: one.running, exitCode: one.exitCode, signal: one.signal, startedAt: one.startedAt, pty: one.pty });
+          out.push({ handle: one.id, argv: one.argv, running: one.running, exitCode: one.exitCode, signal: one.signal, startedAt: one.startedAt, ...(one.endedAt === null || one.endedAt === undefined ? {} : { endedAt: one.endedAt }), pty: one.pty });
         }
         if (!page.truncated || page.processes.length === 0) return out;
         from = page.next;

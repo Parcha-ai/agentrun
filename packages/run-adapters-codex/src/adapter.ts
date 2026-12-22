@@ -33,7 +33,7 @@ import type { HeldStateSeed } from "./state-seed.js";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
-import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN } from "./attach.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID } from "./attach.js";
 
 /** A name app-server accepts for a dynamic tool. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -508,13 +508,15 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             if (woken) wakeFailures += 1;
             if (woken && !current.signal.aborted) options.log?.("codex: an attached session's drive failed", { error: String((error as Error)?.message ?? error).slice(0, 200) });
           })
-          // Clients still here (the hold reached the invocation's end): the next drive now, not at their next request. A
-          // woken one that ended at once (it failed, or had no time left to hold) starts none: its clients' requests that
-          // wait for it are refused now, and their next request asks again.
-          .finally(() => {
+          // Clients still here (the hold reached the invocation's end, or one joined as a turn's drive ended, however short):
+          // the next drive now, not at their next request, once the turn is over (none is woken in a turn). A woken one that
+          // ended at once (it failed, or had no time left to hold) starts none: its clients' requests that wait for it are
+          // refused now, and their next request asks again.
+          .finally(async () => {
             if (!hub?.size || driving) return;
-            if (Date.now() - startedAt >= REWAKE_AFTER_MS) wake();
-            else if (woken) hub.refuseWaiting(DRIVE_DOWN);
+            if (woken && Date.now() - startedAt < REWAKE_AFTER_MS) return hub.refuseWaiting(DRIVE_DOWN);
+            await session.running?.catch(() => {});
+            if (hub.size && !driving) wake();
           });
         return entry;
       };
@@ -615,8 +617,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // each turn is tracked on its own.
           const admitted = admitting.then(async () => {
             await ready();
-            // A session with clients keeps the host's id, which a client's turn/start waits on (attach.ts); one placed before is new.
-            const id = hub && sent?.id && CLIENT_ID.test(sent.id) && !drive.state().submissions.some((s) => s.id === sent.id) ? sent.id : randomUUID();
+            // A session with clients keeps the host's id: a client's turn/start waits on its own, and the runner's says the text
+            // is no person's (attach.ts). One placed before is new, the runner's still told as its.
+            const runners = sent?.id !== undefined && RUNNER_ID.test(sent.id);
+            const kept = hub && sent?.id && (runners || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
+            const placed = kept !== undefined && drive.state().submissions.some((s) => s.id === kept);
+            const id = kept === undefined || (placed && !runners) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
             await drive.submit({ id, kind: "prompt", text });
             void run();
           });
@@ -649,7 +655,10 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
+          // Another stop, while the drive opens again, stops this turn too.
+          const stops = session.haltEpoch;
           await ready();
+          if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
           void run();
         },
         async settleOpenTurn(options = {}) {

@@ -4,6 +4,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // (store-reads/learning.ts), fed through the run view's pure functions (run-view.ts) so the figures and words a person or a
 // model sees do not change. runs.ts still answers the API from files; this is the store-backed path the server cut switches
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
+import { idlePaused } from "./idle-pause.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, withFailureReason } from "./end-evidence.js";
 import { CAPS, type EntryLike, HOST_PHASE, isMessageRow, rootAnswerRow, type TimelineEvent } from "./timeline/index.js";
@@ -778,11 +779,12 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // row, never input_required again until its runner places it, as main's run read once the message was submitted.
   // Read only for a run not working now (a working run reads working anyway), so a run list adds no read for those; and
   // only a message that may answer a person counts (a trigger's, answers: false, never does: it waits, untaken, for a turn of its own after the answer).
+  // A run paused idle waits on no answer, so there a trigger's message counts too: it wakes the run (claimableIn).
   // A run parked at its cap counts its raises not taken yet the same way: raised, it reads as going on from the raise's
   // row, never input_required again until its runner takes it (and parks it anew if the raise falls short).
   const pending = (command: { kind: string; takenAt: number | null; refused: string | null; body: unknown }) =>
     command.takenAt === null && command.refused === null &&
-    ((command.kind === "steer" && (command.body as { answers?: unknown } | null)?.answers !== false) || (command.kind === "raise" && budget?.kind === "budget"));
+    ((command.kind === "steer" && ((command.body as { answers?: unknown } | null)?.answers !== false || idlePaused(stored))) || (command.kind === "raise" && budget?.kind === "budget"));
   const submitted = terminal || row.kind !== "agentic" || working ? 0 : (await commandsNow()).filter(pending).length;
   const outcome = terminal ? STATUS_OF[row.state as Exclude<RunReadState, "running">] : undefined;
   // A cancel the person asked for reads cancelled from the 202 on, while the runner is still cutting the turn: its command
@@ -807,10 +809,12 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     turns,
     ...(approvals.size ? { approvals } : {}),
     // The cap pause's words, so the moment reads paused for a store budget park (the write half's raiseCap/sendMessage read
-    // moment.paused/pausedWords); the file path's turns-based pausedAt gives nothing over the store.
-    ...(budget?.kind === "budget" ? { pausedWords: budget.said } : {}),
+    // moment.paused/pausedWords); the file path's turns-based pausedAt gives nothing over the store. A stopped run is not
+    // paused: a raise is refused until a message opens it again, so that message must not be refused for the cap.
+    ...(budget?.kind === "budget" && runRow.state !== "stopped" ? { pausedWords: budget.said } : {}),
     // The park's own id: a raise's answer names the follow-up the runner sends for this pause (raiseFollowUpId).
-    ...(budget?.kind === "budget" && budgetPause !== undefined ? { pause: budgetPause } : {}),
+    ...(budget?.kind === "budget" && budgetPause !== undefined && runRow.state !== "stopped" ? { pause: budgetPause } : {}),
+    ...(idlePaused(stored) ? { idlePaused: true } : {}),
     ...(launch?.pane ? { pane: stored.state === "parked" ? ("parked" as const) : live ? ("live" as const) : ("waiting" as const) } : {}),
     // A live pane's turn, as its loop told it last (PANE_TURN): busy, it works; idle or untold, it is between turns.
     ...(launch?.pane && live && (records.entries.findLast((entry) => entry.kind === PANE_TURN)?.data as { busy?: unknown } | undefined)?.busy === true ? { paneBusy: true } : {}),
@@ -860,8 +864,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const holdEntries = records.entries.map(({ kind, data }) => ({ kind, data }));
   const holdFinishing = heldIn(holdEntries)?.state === "ended" || holdFinishingIn(holdEntries);
   // A turn's hold lasts until the next turn starts or the run ends: a message that reopens an ended run is not answered by
-  // the turn held before that end.
-  const turnHeld = live && !lookingBack && !launch?.pane && row.kind === "agentic" && holdStands(records.entries, ({ kind }) => kind === HOLD_TURN, (kind) => startsTurn(kind) || kind === KINDS.end);
+  // the turn held before that end. A run paused idle keeps it: no runner holds the run then, and nothing came after the turn.
+  const turnHeld = (live || idlePaused(stored)) && !lookingBack && !launch?.pane && row.kind === "agentic" && holdStands(records.entries, ({ kind }) => kind === HOLD_TURN, (kind) => startsTurn(kind) || kind === KINDS.end);
   const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
   return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
@@ -1442,6 +1446,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // claim, carried on every write the runner makes), and when the claim runs out. Null when no runner holds the run, so a
     // reclaim shows a new runner and a higher epoch. Additive on the Run (openapi claim/1).
     claim: run.live ? { runner: runRow.runner!, epoch: runRow.epoch, until: iso(runRow.claimedUntil!) } : null,
+    ...(run.view.idlePaused && status === "working" && state === "idle" ? { idle_paused: true } : {}),
     ...(launch?.effort ? { effort: launch.effort } : {}),
     // The CLI a pane run is a session of (its launch's `pane`), so a client offers what a pane takes: its messages go in
     // that CLI, never POST /runs/{id}/messages (409 not_continuable, paneMessageRefusal). Absent on any other run.
@@ -1548,6 +1553,7 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
     ...(view.sdk ? {sdk:view.sdk} : {}),
     ...(view.native ? {native:view.native} : {}),
     ...(effort ? { effort } : {}),
+    ...(view.idle_paused ? { idle_paused: true } : {}),
     created_at, ended_at, error, review, pending, cost, stopped_for, budget_refused_calls, archived_at, imported_from, trigger, labels,
     learning: learning ? shortOf(learning as Parameters<typeof shortOf>[0]) : null,
     // Read off the run's record, so a list carries it with no read of the run's journal.

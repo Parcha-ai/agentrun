@@ -6,6 +6,7 @@ import { createTurnMessages } from "../dist/runner/loop/turn-messages.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { stores, queue, until, STEADY_LEASE, commandRow } from "./runner-support.mjs";
 import { claudeAgentSpec, closeOpenSessions } from "./conformance-claude-agent.mjs";
+import { closeOpenSessions as closeCodexSessions, codexSpec } from "./conformance-codex.mjs";
 import { suiteTools } from "../dist/runner/conformance/harness.js";
 import { quiet } from "../dist/runner/loop.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
@@ -133,6 +134,56 @@ test("a missed steer is re-placed with its origin and retained if the turn ends 
   assert.deepEqual(calls, [retry, "end", retry, "end"]);
 });
 
+for (const [name, by, has, want] of [
+  ["a person's message it never read starts the recovery of that turn", undefined, false, ["placed", "recovered"]],
+  ["a person's message it turns out to have read starts nothing", undefined, true, ["placed"]],
+  ["the runner's own text starts no recovery", { kind: "server" }, false, ["placed"]],
+]) {
+  test("after a stop that left the model's turn open, " + name, async () => {
+    const claim = createTurnMessages({});
+    await place(claim, async () => {}, id, session, by);
+    const calls = [];
+    const on = {
+      state: "open_turn",
+      async steer() { calls.push("placed"); if (has) claim.tookNow([id]); },
+      async recover() { calls.push("recovered"); on.state = "idle"; claim.tookNow([id]); },
+      turnEnd: async () => end,
+    };
+    assert.equal(claim.steerAfterStop(), id);
+    assert.equal(await claim.cliSteerAnswered(on, id), end);
+    assert.deepEqual(calls, want);
+  });
+}
+
+test("a run stopped while its unread message is placed again starts no turn for it", async () => {
+  const live = { stopped: false };
+  const claim = createTurnMessages(live);
+  await place(claim, async () => {});
+  const calls = [];
+  const stopped = { status: "interrupted" };
+  const on = { state: "open_turn", async steer() { calls.push("placed"); live.stopped = true; }, async recover() { calls.push("recovered"); }, turnEnd: async () => stopped };
+  assert.equal(claim.steerAfterStop(), id);
+  assert.equal(await claim.cliSteerAnswered(on, id), stopped);
+  assert.deepEqual(calls, ["placed"]);
+  assert.equal(claim.steerAfterStop(), undefined);
+});
+
+for (const [name, by, state, again] of [
+  ["a person's message is given back, to be the next turn", undefined, "open_turn", id],
+  ["the runner's own text is not", { kind: "server" }, "open_turn", undefined],
+  ["nor a message whose session holds no open turn", undefined, "idle", undefined],
+]) {
+  test("after another stop before the model read it, " + name, async () => {
+    const claim = createTurnMessages({});
+    await place(claim, async () => {}, id, session, by);
+    const stopped = { status: "interrupted" };
+    const on = { state: "open_turn", async steer() {}, async recover() {}, turnEnd: async () => ((on.state = state), stopped) };
+    assert.equal(claim.steerAfterStop(), id);
+    assert.equal(await claim.cliSteerAnswered(on, id), stopped);
+    assert.equal(claim.steerAfterStop(), again);
+  });
+}
+
 for (const during of [false, true]) {
   test("the answer waits for the write when receipt comes " + (during ? "as the turn ends" : "before the race"), async () => {
     const claim = createTurnMessages({});
@@ -197,7 +248,7 @@ test("ending is read live before arming the gate, and failed placements never en
   assert.deepEqual(claim.steeredIn, []);
 });
 
-// Characterize steer-placed-crash on the Claude stand-in, including the absence of a later model row. A client's steer (a
+// Characterize steer-placed-crash on the Claude stand-in: the model answers the steer once, after its one record. A client's steer (a
 // session with clients, its row's message_id the client's) is placed under the client's id by both runners, and its
 // record keeps the request id.
 async function steerPlacedCrash(t, client) {
@@ -255,9 +306,70 @@ async function steerPlacedCrash(t, client) {
   assert.deepEqual(receipts, [placedAs]);
   const messages = entries.filter(e => e.kind === "agentrun.message").map(e => e.data);
   const fromSteer = messages.slice(messages.findIndex(m => m.role === "steer"));
-  assert.deepEqual(fromSteer.map(m => [m.role, m.text, m.requestId]), [["steer", text, request]]);
+  assert.deepEqual(fromSteer.map(m => [m.role, m.text, m.requestId]), [["steer", text, request], ["model", text, undefined]]);
   const taken = await commandRow(server, "run", row.id);
   assert.ok(taken.takenAt !== null && taken.refused === null);
 }
 test("the next runner places the untaken steer again and records one receipt", { timeout: 60_000 }, (t) => steerPlacedCrash(t));
 test("the next runner places a client's untaken steer again under the client's id and records one receipt", { timeout: 60_000 }, (t) => steerPlacedCrash(t, randomUUID()));
+
+// Codex, its runner lost once the adapter said the model took the steer and before the host's record of it: the next
+// claim's steer() places nothing again and Codex is owed nothing, so only the recovery can say it taken. Unsaid, the row
+// stays untaken and the run reads as owing that message for good.
+for (const [name, client] of [["", undefined], [" under the client's id", randomUUID()]]) {
+  test(`codex: the next runner records a steer its last one lost as it was taken${name}, once, and takes its row`, { timeout: 120_000 }, async (t) => {
+    const { server, runners, clock } = await stores({ runners: 2 });
+    const { tools, slowStarted, letSlowGo } = suiteTools();
+    const script = [{ call: "slow" }, { sayLastSteer: true }, { sayLastSteer: true }];
+    const text = "check the totals";
+    const request = "agentrun:command:1";
+    const placedAs = client ?? request;
+    const receipts = [];
+    const requests = [];
+    const lost = Promise.withResolvers();
+    function start(store, runner, losing) {
+      const spec = codexSpec({ script, tools, hooks: quiet }, { requests });
+      const createLoop = createAdapterLoop(async (...args) => {
+        const pass = await spec(...args);
+        if (client) pass.attached = { held: () => false, used: () => undefined };
+        const open = pass.adapter.open;
+        pass.adapter.open = (options, io) => open(options, { ...io, onEvent: (event) => {
+          if (event.type === "message_taken" && event.ids.includes(placedAs)) {
+            if (losing) {
+              a.kill();
+              lost.resolve();
+              return;
+            }
+            receipts.push(runner);
+          }
+          return io.onEvent(event);
+        } });
+        return pass;
+      });
+      return startRunner({ store, name: runner, createLoop, loops: 1, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+    }
+    await queue(server, "run");
+    const a = start(runners[0], "runner-a", true);
+    let b;
+    t.after(async () => { a.kill(); letSlowGo(); await a.close(); await b?.close(); await closeCodexSessions(); });
+    await slowStarted;
+    const row = await sendCommand(server, "run", { kind: "steer", body: { text, ...(client ? { message_id: client } : {}) } });
+    // Codex is sent a steer once the call in flight is in, so the call is let go once the steer has reached the session.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    letSlowGo();
+    await lost.promise;
+    assert.equal((await commandRow(server, "run", row.id)).takenAt, null);
+    clock.skewMs += 2 * STEADY_LEASE.leaseMs;
+    b = start(runners[1], "runner-b", false);
+    const run = () => server.runs.get("run");
+    await until(async () => (await run()).state === "ended", "the replacement ended the run", 60_000);
+    const { epoch, state } = await run();
+    const journal = server.journal({ runId: "run", runner: "reader", epoch, until: 0, from: state });
+    const { entries } = await journalRecords(journal, BACKGROUND_CONTEXT);
+    assert.deepEqual(receipts, ["runner-b"]);
+    const messages = entries.filter((e) => e.kind === "agentrun.message").map((e) => e.data).filter((m) => m.text === text && m.role !== "model");
+    assert.deepEqual(messages.map((m) => [m.role, m.requestId]), [["steer", request]], "on the record once");
+    const taken = await commandRow(server, "run", row.id);
+    assert.ok(taken.takenAt !== null && taken.refused === null, "its row is taken");
+  });
+}

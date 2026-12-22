@@ -111,7 +111,7 @@ const allowedExtraFiles = {
   // The ACP adapter reads Goose's and Cursor's recipes from its own folder (src/goose.ts recipeFile) and starts its stdio MCP
   // bridge by path (src/harness.ts STDIO_BRIDGE). Its ./testing export starts the fake ACP agent by path (src/testing.ts
   // FAKE_ACP_AGENT). The recipes it ships by name are files too (src/bundled.ts bundledRecipePath).
-  'run-adapters-acp': ['package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/bundled/antigravity.json', 'package/dist/host/mcp-stdio.js', 'package/dist/facts.js', 'package/testing/fake-acp-agent.mjs'],
+  'run-adapters-acp': ['package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/muse.json', 'package/recipes/grok.json', 'package/recipes/bundled/antigravity.json', 'package/dist/host/mcp-stdio.js', 'package/dist/facts.js', 'package/testing/fake-acp-agent.mjs'],
   // The server's bin is its launcher, which hands the server its secrets over a pipe (launcher/agentrun-serve).
   // And the locks the CLI harnesses' first use installs by (src/harness-install.ts): each the package.json it locks and
   // npm's lock, metadata naming the package at its pin and every package of its tree by sha512, never the CLI itself.
@@ -134,7 +134,7 @@ const allowedExtraFiles = {
   // layer documents.sh, which build-daytona.py --documents runs on the box image too), for one that writes Office files.
   // And the dev box image's recipe (box/dev), whose hash names the dev image an Archil sandbox with image "dev" starts from.
   computer: ['package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/box/agentrun-archil', 'package/box/Dockerfile', 'package/box/install.sh', 'package/box/build-daytona.py', 'package/box/build-modal.py', 'package/box/build-e2b.mjs', 'package/box/recipe.mjs', 'package/box/recipe.d.mts', 'package/box/README.md', 'package/box/dev/Dockerfile', 'package/box/dev/install-dev.sh', 'package/box/dev/agentrun-dev-services', 'package/box/dev/licenses.json', 'package/box/op'],
-  agentrun: [...observerFiles, 'package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/serve-package.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/tools.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/team.mjs', 'package/lib/codex.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pin.mjs', 'package/lib/claude.mjs', 'package/lib/claude-shim.mjs', 'package/lib/pane.mjs', 'package/lib/pi-tui.mjs', 'package/lib/slack.mjs', 'package/lib/pty-pane.mjs', 'package/lib/panes.mjs', 'package/install.sh'],
+  agentrun: [...observerFiles, 'package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/serve-package.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/tools.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/team.mjs', 'package/lib/codex.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pin.mjs', 'package/lib/claude.mjs', 'package/lib/claude-shim.mjs', 'package/lib/pane.mjs', 'package/lib/pi-tui.mjs', 'package/lib/pi.mjs', 'package/lib/slack.mjs', 'package/lib/pty-pane.mjs', 'package/lib/panes.mjs', 'package/install.sh'],
 };
 /** `allowances` (each `[file, ...]`, the file a path in the package) for an archive whose JavaScript is bundled
  *  (scripts/pack-packages.mjs, `bundledFrom`): an allowance reviewed for a dist module applies to the bundled file that holds
@@ -191,6 +191,15 @@ const allowedEndpoints = {
     // agy's recipe does the same.
     ['recipes/agy.json',
       'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
+    // Muse Code's recipe does the same.
+    ['recipes/muse.json',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
+    // Grok Build's recipe does the same.
+    ['recipes/grok.json',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
+    // Grok Build's installer runs the binary once to unpack its runtime, its proxy variables at the same closed port.
+    ['dist/grok-install.js',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so the unpack reaches no network
   ],
   agentrun: [
     // The native harnesses send explicitly configured telemetry only to their local Collector.
@@ -268,7 +277,7 @@ const requiredFiles = {
   // bridge an agent's MCP client starts by path (STDIO_BRIDGE), which no import reaches, so the import smoke alone misses it.
   // And the fake ACP agent a harness module's author tests on, which ./testing starts by path. And each recipe it ships by
   // name, which serve resolves to its file (bundledRecipePath) when an owner passes the name.
-  'run-adapters-acp': ['package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/facts.js', 'package/dist/host/mcp-stdio.js', 'package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/bundled/antigravity.json', 'package/dist/testing.js', 'package/testing/fake-acp-agent.mjs'],
+  'run-adapters-acp': ['package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/facts.js', 'package/dist/host/mcp-stdio.js', 'package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/muse.json', 'package/recipes/grok.json', 'package/recipes/bundled/antigravity.json', 'package/dist/testing.js', 'package/testing/fake-acp-agent.mjs'],
   eve: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.mjs', 'package/dist/index.d.ts', 'package/dist/tools/index.mjs', 'package/dist/tools/index.d.ts', 'package/dist/extension/_manifest.json', 'package/dist/extension/extension.mjs', 'package/dist/extension/hooks/learning.mjs', 'package/dist/extension/instructions.mjs', 'package/dist/extension/tools/learned_workflow.mjs'],
 };
 

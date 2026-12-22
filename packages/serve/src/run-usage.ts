@@ -64,8 +64,8 @@ import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
 import { routedGeminiId } from "./provider.js";
-import { absorbedProviders } from "./absorbed.js";
-import { modelChargedBy } from "./model-charger.js";
+import { modelChargedBy, servedProviderOfHost } from "./model-charger.js";
+import { absorbedProviders, ownMcpChargers, platformAbsorbed } from "./absorbed.js";
 import type { RunLaunch } from "./run-launch.js";
 import { ApiError } from "./errors.js";
 import { redacted } from "./key-refusal.js";
@@ -934,7 +934,7 @@ const micro = (value: number) => Math.round(value * 1e6) / 1e6;
  *  `unheld_quantity` (0 for a provider that bills nothing: none of its time costs anything, booked or not, so none is
  *  outside the run's cost). Its money is what the run's ledger booked for it (`booked`, by computeKey): `estimate` when any was;
  *  $0 for a provider that bills nothing; else `unpriced`, its usd null. A figure no one said makes its quantity null. */
-function computeLinesOf(rows: readonly ComputerIntervalRow[], at: number, booked: ReadonlyMap<string, { booked: ReturnType<typeof joined>; at: AttemptTag }>, spans: (from: number, to: number) => { at: AttemptTag; ms: number }[]): RunUsageLine[] {
+export function computeLinesOf(rows: readonly ComputerIntervalRow[], at: number, booked: ReadonlyMap<string, { booked: ReturnType<typeof joined>; at: AttemptTag }>, spans: (from: number, to: number) => { at: AttemptTag; ms: number }[]): RunUsageLine[] {
   type Sum = { provider: string; resource: ComputeResource; gpuType: string | null; quantity: number | null; unheld: number | null; open: number; at: AttemptTag };
   const sums = new Map<string, Sum>();
   for (const row of rows) {
@@ -1304,7 +1304,7 @@ export function displayReceipts(entries: readonly EntryLike[], pending: ReceiptR
 /** Correct the usage copy only. The journal reader has already folded the first
  * charge into each turn. Undo a redirected fold on its destination, then let an
  * independent charge on that receipt fold normally. */
-function reportedTools(entries: EntryLike[], mismatches: ReceiptReports["mismatches"]): EntryLike[] {
+export function reportedTools(entries: EntryLike[], mismatches: ReceiptReports["mismatches"]): EntryLike[] {
   if (!mismatches.length) return entries;
   const paid = entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown })?.key === TOOL_SESSION)?.data as { conversation?: unknown } | undefined;
   if (!paid) return entries;
@@ -1459,7 +1459,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   buildsOutside.seen?.("usage");
   const operator = await operatorDecisions(snapshot, runId);
   const prefixes = journalThrough && new JournalPrefixes(launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits),
-    prefixSessions(entries, !!launch?.pane));
+    prefixSessions(entries, !!launch?.pane), await runAbsorbed(snapshot, runId));
   const overlap: OperatorOverlap = { rankTags: new Map(), pending: new Set() };
   const booked = { ...overlap, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, pendingRedirects: reports?.pendingRedirects, boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, overlap }) };
   if (prefixes) {
@@ -1593,25 +1593,42 @@ function prefixSessions(entries: readonly EntryLike[], pane: boolean): ReadonlyM
   return own;
 }
 
+/** Whether any charger of a place names a provider in `absorbed`: the line's label (the server's room leaves it out,
+ *  store/turn-limits.ts), the provider the request was admitted against (the run cap keeps an absorbed one whatever
+ *  deployment served it, run-cap.ts), or the provider of the host that served it. */
+function anyAbsorbed(absorbed: ReadonlySet<string>, ...chargers: unknown[]): boolean {
+  return absorbed.size > 0 && chargers.some((charger) => typeof charger === "string" && charger !== "" && absorbed.has(charger));
+}
+
 class JournalPrefixes {
   private readonly figures = new Map<number, Map<number, number>>();
-  constructor(private readonly rateOf: Rate | undefined, private readonly sessions: ReadonlyMap<string, number>) {}
+  /** `absorbed`: the run's platform-absorbed providers (runAbsorbed). A place any side calls absorbed counts $0 in a
+   *  prefix's amount: the room the server gives the runner leaves an absorbed line out by its label, while the cap's own
+   *  prefix sum leaves out the places it books to an absorbed charger. A figure one side left out and the other kept
+   *  would be credited against a charge it never counted, so the amount keeps only places neither side absorbs. Only
+   *  ever lowers the amount: a lower amount credits less, so the cap counts more of what it booked. */
+  constructor(private readonly rateOf: Rate | undefined, private readonly sessions: ReadonlyMap<string, number>,
+    private readonly absorbed: ReadonlySet<string> = new Set()) {}
 
   include(records: readonly EntryLike[], provider: string | undefined, billed: number | null, meter: "tokens" | "tools") {
     // A line is rounded once. Never grant more overlap than the line proves.
     const rate = this.rateOf?.(provider, meter) ?? 1;
     let remaining = Math.floor((billed === null ? 0 : actualMicros(billed) ?? 0) * rate);
-    const requests = new Set<string>();
+    const requests = new Map<string, unknown>();
     for (const record of records) {
-      const data = record.data as { turn?: number; usd?: number; givenBack?: boolean; unsent?: boolean };
+      const data = record.data as { turn?: number; usd?: number; givenBack?: boolean; unsent?: boolean; charged_by?: unknown; servedHost?: unknown };
       const id = record.conversationId, n = data?.turn;
       if (id === undefined || !n || !Number.isSafeInteger(n) || n < 1) continue;
       const key = id + ":" + n;
-      if (record.kind === RUNNER_RECORDS.request) requests.add(key);
-      if (record.kind !== RUNNER_RECORDS.turn || !requests.delete(key)) continue;
+      if (record.kind === RUNNER_RECORDS.request) requests.set(key, data.charged_by);
+      if (record.kind !== RUNNER_RECORDS.turn || !requests.has(key)) continue;
+      const chargedBy = requests.get(key);
+      requests.delete(key);
       const cost = data.givenBack || data.unsent ? { usd: 0, atMost: false } : turnCostOf(data);
       if (cost.usd === null || cost.atMost || (billed === null && cost.usd !== 0)) continue;
-      const rated = Math.min(remaining, Math.floor(cost.usd * 1e6 * rate));
+      const served = typeof data.servedHost === "string" ? servedProviderOfHost(data.servedHost) : undefined;
+      const absorbedHere = anyAbsorbed(this.absorbed, provider, chargedBy, served);
+      const rated = absorbedHere ? 0 : Math.min(remaining, Math.floor(cost.usd * 1e6 * rate));
       if (!Number.isSafeInteger(rated) || rated < 0) continue;
       const figures = this.figures.get(id) ?? new Map<number, number>();
       if (figures.has(n)) continue;
@@ -1659,6 +1676,20 @@ class JournalPrefixes {
     }
     return result;
   }
+}
+
+/** The providers run `runId`'s prefixes count at $0 (JournalPrefixes): this server's absorbed ones (absorbed.ts
+ *  platformAbsorbed), less every name the run's own MCP servers book under (each saved server, each its revision grants
+ *  or pins, each its pane pinned at its start), the same set the runner's claim budget leaves out (store/turn-limits.ts
+ *  absorbedFor). */
+async function runAbsorbed(store: Store, runId: string): Promise<ReadonlySet<string>> {
+  if (absorbedProviders(process.env).size === 0) return new Set();
+  const run = await store.runs.get(runId);
+  const revision = run ? await store.agents.revision(run.revisionId) : undefined;
+  const launch = await launchOf(store, runId);
+  const saved = (await store.mcp.servers()).map((one) => one.name);
+  const own = ownMcpChargers(saved, (revision?.body as { tools?: unknown } | undefined)?.tools, revision?.mcpPin, launch?.paneMcpPin);
+  return platformAbsorbed(process.env, own);
 }
 
 /** A matched hold bounds admission only. Missing answers stay unknown for billing. */
@@ -1734,6 +1765,8 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     const boundaries = await snapshot.usageSnapshots.turns(runId);
     const ledgerCharges: LedgerCharge[] = [];
     const journalThrough: JournalThrough = Object.create(null);
+    // The set the prefixes below are figured with (usageIn reads the same), kept with the sample.
+    const absorbed = await runAbsorbed(snapshot, runId);
     const pending: string[] = [];
     const unknowns = head.turnBudgetV1 && run.endedAt === null ? new AdmissionSteps() : undefined;
     const usage = await usageIn(snapshot, runId, boundaries, ledgerCharges, run.endedAt !== null ? pending : undefined, journalThrough, unknowns);
@@ -1768,7 +1801,8 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     return { runId, source: "journal", revision: head.sequence + 1, turnId: head.turnId, claimEpoch: run.epoch,
       ...(admissionJournal && { admissionJournal: { ...admissionJournal,
         ...(unknowns?.through && { journalThrough: unknowns.through(admissionJournal.overlap) }) } }),
-      observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [], ...(Object.keys(journalThrough).length && { journalThrough }), ...await journalBookings(snapshot, runId, ledgerCharges) };
+      observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [], ...(Object.keys(journalThrough).length && { journalThrough }),
+      ...(absorbed.size && { absorbed: [...absorbed].sort() }), ...await journalBookings(snapshot, runId, ledgerCharges) };
   });
 }
 

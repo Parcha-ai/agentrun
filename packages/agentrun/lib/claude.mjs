@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
@@ -106,7 +106,7 @@ function socketOf(socket, rest) {
 }
 
 /** A refusal of the run's socket, said in the server's words: a 4xx but 408 and 429, which pass. */
-const refusal = (status) => status >= 400 && status < 500 && status !== 408 && status !== 429;
+export const refusal = (status) => status >= 400 && status < 500 && status !== 408 && status !== 429;
 
 /** The shim's `attach` (startClaudeShim) for the route at `path`: the run's WebSocket, its handshake pane.mjs probe's
  *  with this CLI's token in its header (the TUI never sees it), the socket kept. A refusal (a 4xx but 408 and 429) throws
@@ -116,13 +116,13 @@ const refusal = (status) => status >= 400 && status < 500 && status !== 408 && s
 export function attachOf(target, path, { tries = ATTACH_TRIES, backoffMs = ATTACH_BACKOFF_MS, signal } = {}) {
   const base = new URL(target.base);
   let attached = false;
-  return async () => {
+  return async ({ wake = false } = {}) => {
     for (let n = 1; ; n++) {
       // `signal`, once the TUI has exited: no try left out, and no wait between, to hold the command.
       if (signal?.aborted) throw new Error("the TUI has exited.");
-      const { status, message, socket, rest } = await probe(base, path, target.token, signal, { refusal, keep: true });
+      const { status, message, socket, rest } = await probe(base, path, target.token, signal, { refusal, keep: true, wake });
       if (socket) return (attached = true), socketOf(socket, rest);
-      if (refusal(status)) throw new Error(attachRefusal(status, message));
+      if (refusal(status)) throw Object.assign(new Error(attachRefusal(status, message)), { status });
       if (!attached && n >= tries) throw new Error(`the server did not take the run's connection after ${tries} tries${status ? ` (its last answer HTTP ${status})` : ""}.`);
       await sleep(Math.min(backoffMs * 2 ** (n - 1), Math.max(backoffMs, ATTACH_WAIT_MS)), undefined, signal ? { signal } : {}).catch(() => {});
     }
@@ -198,11 +198,13 @@ export const CLAUDE = {
       throw error;
     }
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values), say });
+    const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     let shim;
     const attaching = new AbortController();
     try {
       // Claude Code's own id for it: a dotted version ("claude-opus-5.5") it would read as the model before (Opus 5).
-      shim = await startClaudeShim({ runId, attach: attachOf(target, path, { signal: attaching.signal }), started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
+      const readNow = async () => (await readRun(AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
+      shim = await startClaudeShim({ runId, attach: attachOf(target, path, { signal: attaching.signal }), idlePaused: async () => (await readNow())?.idle_paused === true, capped: async () => atCap(await readNow(), runId, targetFlags(values), "send your message here"), started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
     } catch (error) {
       // The dials the shim was still making (a first history that never came in time): none goes on after.
       attaching.abort();
@@ -229,12 +231,14 @@ export const CLAUDE = {
     let exited = false;
     const close = () => endChild(tui);
     shim.closed.then((how) => !exited && !ended && (how.left ? (left = true) : (closed = how), close()));
-    const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     // Each watching read has WATCH_MS, and any still out when the TUI exits is dropped: a server gone quiet never holds
     // the shell.
     const reads = new AbortController();
     const watch = setInterval(async () => {
-      const status = endOf((await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer);
+      const answer = (await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
+      const status = endOf(answer);
+      // A paused run a message woke: the shim dials it again, and the TUI shows it.
+      if (!status && shim.paused && wokenOf(answer)) shim.woken();
       if (status && !exited && !closed && !ended) (ended = { status }), close();
     }, WATCH_MS);
     // Its exit, never only a spawn error: a TUI that started is gone before its folder is removed.
@@ -277,7 +281,7 @@ export const CLAUDE = {
       io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n  To attach again: ${back}\n`);
       return 1;
     }
-    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n`);
+    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);
     return left || code === 0 ? 0 : 1;
   },
 };

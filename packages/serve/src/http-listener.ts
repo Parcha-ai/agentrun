@@ -183,7 +183,7 @@ export function httpListener(deps: ListenerDeps) {
     if (deps.shareHost) return deny("404 Not Found");
     // The owner attaches to a live Codex session. The runner hands it over in the store, its token sealed.
     // The socket ends with the session's claim.
-    // Codex's and Claude Code's attach is a run's own session too (runner/codex-run-front.ts), which needs no experiment:
+    // Codex's, Claude Code's and pi's attach is a run's own session too (runner/codex-run-front.ts), which needs no experiment:
     // its route is always there, and a run that takes no client is answered 404 by it.
     const agentAttach = attachRoute(raw);
     if (agentAttach && (process.env[CODEX_TUI_FLAG] === "1" || RUN_ATTACH_CLIS.includes(agentAttach[2]))) {

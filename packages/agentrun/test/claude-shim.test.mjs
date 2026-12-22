@@ -594,3 +594,121 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.deepEqual(readdirSync(home, { recursive: true }), [], "the TUI wrote to its HOME");
   assert.deepEqual(readdirSync(tmp), [], "nothing left in its temp folder: the TUI's files were in its launch folder, removed once it had exited");
 });
+
+test("a notice from the run (a system informational message) is drawn as a notice, never as a typed prompt; no other system message is shown", async (t) => {
+  const hub = standIn();
+  const { events } = await shimOf(t, hub);
+  hub.send({ message: { type: "system", subtype: "informational", level: "info", content: "Background process 1 ended: exited with code 1.", uuid: "n1", session_id: "s" } });
+  hub.send({ message: { type: "system", subtype: "init", cwd: "/x", uuid: "n2", session_id: "s" } });
+  hub.send({ message: { type: "user", message: { role: "user", content: "typed" }, uuid: "u1", session_id: "s", parent_tool_use_id: null } });
+  await new Promise((resolve) => setImmediate(resolve));
+  const shown = (await events("sort_order=asc")).data.filter((event) => ["n1", "n2", "u1"].includes(event.payload.uuid));
+  assert.deepEqual(shown.map((event) => [event.payload.uuid, event.event_type, event.payload.subtype, event.source]), [["n1", "system", "informational", "worker"], ["u1", "user", undefined, "client"]]);
+  assert.equal(shown[0].payload.content, "Background process 1 ended: exited with code 1.");
+});
+
+test("a run paused with nothing to do: the TUI stays, nothing dials by itself, and a turn typed or a message's wake dials again, the typed one asking to wake", async (t) => {
+  const hub = standIn();
+  const asked = [];
+  const attach = hub.attach;
+  hub.attach = async (options) => (asked.push(options.wake), attach());
+  const { shim, post, events } = await shimOf(t, hub);
+  const pause = () => hub.sockets.at(-1).close(1000, "the run is paused");
+  pause();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(asked, [false], "no dial while paused");
+  assert.equal(shim.paused, true);
+  assert.match(JSON.stringify(await events()), /paused after 10 minutes/);
+  // A message woke it (the watch's read).
+  shim.woken();
+  await until(() => !shim.paused);
+  assert.deepEqual(asked, [false, false]);
+  pause();
+  await until(() => shim.paused);
+  const answered = post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } });
+  await until(() => hub.got.length > 0);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await answered).status, 200);
+  assert.deepEqual(asked, [false, false, true]);
+});
+
+test("a paused run woken straight to its cap: the cap is said once however often it is dialed, a turn typed is answered with it at once, and the raise brings the session back", async (t) => {
+  const hub = standIn();
+  const attach = hub.attach;
+  let waits;
+  hub.attach = async () => {
+    if (waits) throw Object.assign(new Error("no session yet"), { status: 404 });
+    return attach();
+  };
+  const { shim, post, events } = await shimOf(t, hub, { capped: async () => waits });
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  waits = "is paused at its cap. To go on: agentrun runs amend run-7, then send it again";
+  // At once: never the two minutes a turn waits for a wake that only takes its time.
+  const refused = await Promise.race([post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } }), new Promise((_, reject) => setTimeout(reject, 5_000, new Error("not answered within 5 s")).unref())]);
+  assert.notEqual(refused.status, 200);
+  assert.match(JSON.stringify(refused.body ?? (await refused.text?.())), /is paused at its cap\. To go on: agentrun runs amend run-7/);
+  for (let n = 0; n < 3; n++) {
+    shim.woken();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const said = JSON.stringify(await events());
+  assert.equal(said.match(/the run is paused at its cap/g)?.length, 1, said);
+  assert.doesNotMatch(said, /no session yet/);
+  assert.equal(shim.paused, true);
+  waits = undefined;
+  shim.woken();
+  await until(() => !shim.paused);
+});
+
+test("a run that pauses before a lost connection's history is back: said paused, and never after that said lost", async (t) => {
+  const hub = standIn();
+  const { shim, events } = await shimOf(t, hub, { quietMs: 200 });
+  hub.history = undefined;
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2);
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const said = JSON.stringify(await events());
+  assert.match(said, /paused after 10 minutes/);
+  assert.doesNotMatch(said, /connection to the run was lost/);
+});
+
+test("a run that paused while the connection was lost: the refused dial is told as the pause, and a turn typed wakes it; refused and not paused, it is final", async (t) => {
+  const hub = standIn();
+  const asked = [];
+  const attach = hub.attach;
+  let paused = false;
+  hub.attach = async (options) => {
+    asked.push(options.wake);
+    const status = hub.refuse ?? (paused && !options.wake ? 404 : undefined);
+    if (status) throw Object.assign(new Error("refused"), { status });
+    return attach();
+  };
+  const { shim, post, events } = await shimOf(t, hub, { quietMs: 5_000, idlePaused: async () => paused });
+  paused = true;
+  hub.drop(1006);
+  await until(() => shim.paused);
+  const said = JSON.stringify(await events());
+  assert.match(said, /paused after 10 minutes/);
+  assert.doesNotMatch(said, /connection to the run was lost/);
+  const answered = post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } });
+  await until(() => hub.got.length > 0);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await answered).status, 200);
+  assert.deepEqual(asked, [false, false, true]);
+  // Final, in the refusal's words: no session with the run not paused, and access taken away though it is.
+  for (const [status, idle] of [[404, false], [403, true]]) {
+    const refused = standIn();
+    const { shim: other } = await shimOf(t, refused, { attach: async (options) => (refused.sockets.length ? Promise.reject(Object.assign(new Error("refused"), { status })) : refused.attach(options)), idlePaused: async () => idle });
+    refused.drop(1006);
+    assert.equal((await other.closed).error.message, "refused", `${status}`);
+  }
+  // Access taken away while it is paused: the turn that asks to wake it learns so.
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  hub.refuse = 403;
+  void post({ type: "user", uuid: "typed-2", message: { role: "user", content: "again" } }).catch(() => {});
+  assert.equal((await shim.closed).error.message, "refused");
+});

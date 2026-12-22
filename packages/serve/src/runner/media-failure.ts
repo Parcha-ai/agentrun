@@ -11,7 +11,7 @@ export type MediaFailure =
   | { kind: "budget"; hold: number; available: number; by?: "allowance" }
   // The caller's own program or input, each named by its kind alone: no script text, file reference, inline data or fal
   // answer crosses into the sentence.
-  | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "prompt_empty" }
+  | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "content_policy" | "prompt_empty" }
   | { kind: "submission"; gate?: FalGateRefusal }
   // The caller's own model id, which its sentence names so the caller sees what to change: a model the agent does not list
   // on a server that holds it to its listed models (model_not_listed), and input fields the model's schema does not take,
@@ -59,11 +59,11 @@ export const GATEWAY_REFUSED_WORDS = "Media submission refused. No job was made 
 
 /** The kinds that are the caller's own program or input, each by name: an error in its own code, a second media call
  *  before the first finished, inline data, invalid arguments, a disk path, a malformed or retired model id or one its
- *  catalog row says fal does not have (model_unknown), fal's refusal of its input (model_input), an empty prompt, a
- *  catalog query it made wrong, a model the agent does not list, input fields its schema does not take, and an output
+ *  catalog row says fal does not have (model_unknown), fal's refusal of its input (model_input), its provider's content
+ *  policy's refusal of it (content_policy), an empty prompt, a catalog query it made wrong, a model the agent does not list, input fields its schema does not take, and an output
  *  path or name it gave that is reserved, does not match or is taken. A kind not named here is never the caller's. */
 const CALLER_KINDS: ReadonlySet<MediaFailure["kind"]> = new Set<MediaFailure["kind"]>([
-  "program", "sequential", "inline_data", "arguments", "disk_path", "model_unknown", "model_input", "prompt_empty",
+  "program", "sequential", "inline_data", "arguments", "disk_path", "model_unknown", "model_input", "content_policy", "prompt_empty",
   "catalog_query", "model_not_listed", "input_fields", "save_path", "save_extension", "save_exists",
 ]);
 
@@ -140,6 +140,8 @@ function mediaSentence(reason: MediaFailure): { code: string; retryable: boolean
       return refused("fal's catalog has no such model, or it is retired. Search with media.search({ q }) for a current one. Nothing was sent." + ENDS);
     case "model_input":
       return refused("fal rejected this model's input (422): a required field is missing or a value is not one it accepts. Check its input schema with media.search({ id }) and run again." + ENDS);
+    case "content_policy":
+      return refused("The model provider's content policy refused this input (422). Do not retry it unchanged: it would be refused again. Change the input, or tell the user what was refused." + ENDS);
     case "submission":
       if (reason.gate === "moderation_blocked") return refused("Grep's content policy refused this input. Do not reword or retry it. Tell the user what was refused. Nothing was sent or charged for this call." + ENDS);
       if (reason.gate === "input_media_unreadable") return refused("Use an https link to a supported image or video. Nothing was sent or charged for this call." + ENDS);

@@ -4110,6 +4110,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const { listRuns, listAllRuns } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin,
+    runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
   });
   const computerHttp = computerHttpRoutes({
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
@@ -5352,7 +5353,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     get closing() { return closing; },
     workspaceRequired,
     canNameWorkspace: (req) => options.apiOnly === true && byServerToken(req),
-    pane: (runId, cli, signal) => paneAttach(store, sealKey, runId, cli, { signal }),
+    pane: (runId, cli, signal, wake) => paneAttach(store, sealKey, runId, cli, { signal, wake }),
     harnessRun: (runId, cli) => harnessAttach(store, runId, cli),
     panes: () => process.env[CODEX_TUI_FLAG] === "1",
     // A run's own TUI's harness first: a retired pane's CLI (Claude Code's) names no pane harness.

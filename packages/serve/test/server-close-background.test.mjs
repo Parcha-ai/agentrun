@@ -8,6 +8,7 @@ import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import v8 from "node:v8";
 import { ARCHIL_SETTINGS_ENV, ARCHIL_SETTINGS_KEY } from "../dist/archil-settings.js";
 import { HEAP_WATCH_EVERY_MS } from "../dist/heap-watch.js";
+import { startUploadRetention } from "../dist/jobs/upload-retention.js";
 import { openStore } from "../dist/store/index.js";
 import { UPLOAD_SWEEP_EVERY_MS } from "../dist/uploads-archil.js";
 import { within } from "./runner-support.mjs";
@@ -90,6 +91,20 @@ test("server close drains an active upload sweep before closing the store and ca
     finishRead.resolve();
     await server.close();
   }
+});
+
+test("a stop ends the upload sweep under way instead of waiting for its last file", { timeout: 10_000 }, async (t) => {
+  const clock = uploadClock(t);
+  const sweeping = Promise.withResolvers();
+  // A sweep with hours of files left: it ends only when it is told to.
+  const sweep = (age, keeps, signal) => new Promise((done) => {
+    signal.addEventListener("abort", () => done([]), { once: true });
+    sweeping.resolve();
+  });
+  const stop = startUploadRetention({ sweep }, { runs: {} }, 1);
+  clock.advance();
+  await sweeping.promise;
+  await stop();
 });
 
 test("server close stops heap samples and their logs", { timeout: 60_000 }, async (t) => {

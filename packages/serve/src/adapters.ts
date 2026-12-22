@@ -221,7 +221,7 @@ export const CODEX_STANDIN_ENV = "AGENTRUN_SERVE_CODEX_STANDIN";
 
 /** A test's stand-in for Codex (CODEX_STANDIN_ENV), read: its command, and the bounds a test shortens (`idleMs`, the
  *  app-server's; `attachGraceMs`, `attachIdleMs` and `attachFirstMs`, the hold for clients, runner/codex-run-front.ts). */
-export const codexStandIn = (env: NodeJS.ProcessEnv): { command: string; args?: string[]; env?: Record<string, string>; idleMs?: number; attachGraceMs?: number; attachIdleMs?: number; attachFirstMs?: number } | undefined =>
+export const codexStandIn = (env: NodeJS.ProcessEnv): { command: string; args?: string[]; env?: Record<string, string>; idleMs?: number; attachGraceMs?: number; attachBackgroundMs?: number; attachIdleMs?: number; attachFirstMs?: number } | undefined =>
   env[CODEX_STANDIN_ENV] ? JSON.parse(env[CODEX_STANDIN_ENV]) : undefined;
 
 /** For tests: a JSON `{command, args?, env?}` that speaks `opencode serve`'s HTTP API in place of OpenCode. The OpenCode

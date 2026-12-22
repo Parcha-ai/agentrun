@@ -9,8 +9,8 @@ import { join } from 'node:path';
 import { env } from 'node:process';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { foldSession } from '@parcha/agentrun-kernel/kernel';
-import { recoveryNote, transcriptOf } from '@parcha/agentrun-kernel/process';
+import { foldSession, openDrive } from '@parcha/agentrun-kernel/kernel';
+import { placeSubmissions, recoveryNote, transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
@@ -30,7 +30,7 @@ const until = async (ok, what, ms = 20_000) => {
 };
 
 /** A session on the stand-in whose turns follow `script`; `booked`: each model request the session's hooks admitted. */
-async function session(script, tools, standInEnv = {}) {
+async function session(script, tools, standInEnv = {}, answer = Promise.resolve()) {
   const dir = mkdtempSync(join(ROOT, `s${n++}-`));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(script));
@@ -38,6 +38,7 @@ async function session(script, tools, standInEnv = {}) {
   const requests = [];
   const fetch = async (_url, init) => {
     requests.push(JSON.parse(init.body));
+    await answer;
     const events = [{ delta: 'ok' }, { delta: '', type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
     return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
@@ -57,7 +58,7 @@ async function session(script, tools, standInEnv = {}) {
   const open = async () => codex.open(spec, { store, writer: await store.open('k'), models, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
   const folded = async () => foldSession('k', await store.read('k'));
   const sent = () => (existsSync(methods) ? readFileSync(methods, 'utf8').split('\n') : []);
-  return { open, folded, sent, requests, booked, answered, events, store, dir };
+  return { codex, spec, open, folded, sent, requests, booked, answered, events, store, dir };
 }
 
 /** A tool that waits for the test to let it go (`release`), saying when it started (`started`). */
@@ -200,6 +201,94 @@ test('a steer written between turns that a crash left pending reads as no crashe
   assert.ok(told.includes('a late steer'), 'the model had the steer');
   assert.doesNotMatch(told, /\[Recovery\]|interrupted/i, 'told nothing of a crash');
   await b.close();
+});
+
+// A runner lost between Codex having a steer and the host's record of it: the steer's row stays untaken until an adapter
+// says `message_taken`, so the recovery says it, and sends nothing twice.
+
+/** The user messages of Codex's rollouts that hold `text`, each time they hold it. */
+const toldCodex = (dir, text) => rolloutLines(dir).map((line) => line.payload?.item).filter((item) => item?.type === 'UserMessage').flatMap((item) => JSON.stringify(item.content).split(text).slice(1));
+const takenBy = (events) => events.filter((e) => e.type === 'message_taken').flatMap((e) => e.ids);
+
+/** A session opened by a process of its own, its events apart; `died` ends it as a process's death does. */
+async function lost(s, store = s.store, writer) {
+  const died = new AbortController();
+  const events = [];
+  const session = await s.codex.open(s.spec, { store, writer: writer ?? (await store.open('k')), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: died.signal, onEvent: (e) => events.push(e) });
+  return { session, died, events };
+}
+
+async function recovered(s) {
+  const next = await lost(s);
+  assert.equal(next.session.state, 'open_turn');
+  await next.session.recover();
+  assert.equal((await next.session.turnEnd()).status, 'completed');
+  await next.session.close();
+  return next;
+}
+
+test('a steer Codex recorded, its runner lost before the host\'s record: the recovery says it taken, and Codex has it once', { timeout: 60_000 }, async () => {
+  const { tool, begun } = waiting();
+  let answer;
+  const held = new Promise((resolve) => { answer = resolve; });
+  // The steer reaches Codex before the turn's tool call, whose intent line (a `never` tool's) flushes the rollout to the log.
+  const s = await session(['call wait {}', 'say recovered'], [{ ...tool, replay: 'never' }], {}, held);
+  const first = await lost(s);
+  await first.session.send('go');
+  await until(() => s.requests.length > 0, 'the turn\'s first request');
+  await first.session.steer('check the totals', 'steer-1');
+  await until(() => toldCodex(s.dir, 'check the totals').length === 1, 'Codex recorded the steer');
+  answer();
+  await begun;
+  assert.match(JSON.stringify(await s.store.read('k')), /client_id\\*":\\*"steer-1/, 'setup: the log\'s copy of the rollout holds it');
+  first.died.abort(new Error('the process died'));
+  await first.session.turnEnd();
+  await first.session.close();
+  const next = await recovered(s);
+  assert.deepEqual(takenBy(next.events), ['steer-1']);
+  assert.equal(toldCodex(s.dir, 'check the totals').length, 1, 'not sent again');
+});
+
+test('steers Codex never recorded, one placed in the turn and one not yet: the recovery\'s turn carries each once and says it taken', { timeout: 60_000 }, async () => {
+  const s = await session(['say recovered'], []);
+  const drive = await openDrive({ writer: await s.store.open('k'), signal: new AbortController().signal });
+  await drive.submit({ id: 'p1', kind: 'prompt', text: 'go' });
+  await drive.submit({ id: 'steer-1', kind: 'steer', text: 'check the totals' });
+  await placeSubmissions(drive, drive.pending());
+  await drive.submit({ id: 'steer-2', kind: 'steer', text: 'and the dates' });
+  const next = await recovered(s);
+  assert.deepEqual(takenBy(next.events).sort(), ['steer-1', 'steer-2']);
+  assert.equal(toldCodex(s.dir, 'check the totals').length, 1);
+  assert.equal(toldCodex(s.dir, 'and the dates').length, 1);
+});
+
+test('a steer of a turn Codex had finished, the runner lost before the host\'s record of either: the recovery says it taken and sends nothing', { timeout: 60_000 }, async () => {
+  const { tool, begun, release } = waiting();
+  const s = await session(['call wait {}', 'say not again'], [tool]);
+  const inner = await s.store.open('k');
+  let cut;
+  // The process dies at the append of the turn's end, so the log holds everything Codex did and no end.
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
+    if (cut?.signal.aborted || JSON.stringify(records).includes('"type":"turn","status"')) {
+      cut.abort(new Error('the process died'));
+      throw new Error('the process died');
+    }
+    return inner.append(records);
+  } };
+  const first = await lost(s, s.store, writer);
+  cut = first.died;
+  await first.session.send('go');
+  await begun;
+  await first.session.steer('check the totals', 'steer-1');
+  release();
+  await first.session.turnEnd().catch(() => {});
+  await first.session.close().catch(() => {});
+  assert.equal(turnsOf(await s.folded()).length, 0, 'no end on the log');
+  const sent = s.sent().filter((m) => m === 'turn/start').length;
+  const next = await recovered(s);
+  assert.deepEqual(takenBy(next.events), ['steer-1']);
+  assert.equal(s.sent().filter((m) => m === 'turn/start').length, sent, 'Codex had finished: no turn sent');
+  assert.equal(toldCodex(s.dir, 'check the totals').length, 1);
 });
 
 // The pinned binary's code mode: a steer that comes while a script waits on a host tool reaches the model at the
