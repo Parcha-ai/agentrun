@@ -3,9 +3,9 @@
 // and a new model on its gateway needs no change to AgentRun. A leaf module (a type import alone): the server, the runner's
 // check and the run's own process all read the map through it, and nothing else reads the variable.
 //
-//   {"claude-sonnet-5-6": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5,
+//   {"example-large": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5,
 //                          "tiers": [{"inputTokensAbove": 272000, "input": 4, "output": 15, "cacheRead": 0.2, "cacheWrite": 5}]},
-//    "fireworks/qwen4-max": {"input": 1.2, "output": 6}}
+//    "vendor/example-small": {"input": 1.2, "output": 6}}
 //
 // `tiers` is the model catalog's own (ModelCost): a request whose input passes `inputTokensAbove` is priced at that tier
 // whole. A cache price left out is the input price (`cacheRead` and `cacheWrite`), in the base price and in each tier, so a forgotten field
@@ -94,9 +94,9 @@ export function hostModelPrices(env: NodeJS.ProcessEnv): HostPrices | undefined 
   try {
     value = JSON.parse(raw);
   } catch {
-    return { issue: `${MODEL_PRICES_ENV} is not JSON: it is an object of the gateway's model id to its price, such as {"claude-sonnet-5-6": {"input": 2, "output": 10}}` };
+    return { issue: `${MODEL_PRICES_ENV} is not JSON: it is an object of the gateway's model id to its price, such as {"example-large": {"input": 2, "output": 10}}` };
   }
-  if (!isObject(value)) return { issue: `${MODEL_PRICES_ENV} is an object of the gateway's model id to its price, such as {"claude-sonnet-5-6": {"input": 2, "output": 10}}` };
+  if (!isObject(value)) return { issue: `${MODEL_PRICES_ENV} is an object of the gateway's model id to its price, such as {"example-large": {"input": 2, "output": 10}}` };
   const entries = Object.entries(value);
   if (entries.length > MAX_MODELS) return { issue: `${MODEL_PRICES_ENV} lists at most ${MAX_MODELS} models` };
   const prices = new Map<string, ModelCost>();
@@ -112,7 +112,7 @@ export function hostModelPrices(env: NodeJS.ProcessEnv): HostPrices | undefined 
 
 /** `id`'s price in the host's map, by the id as a run carries it and no other: the id whole, with AgentRun's route prefix
  *  (`agent-model/`) off it; and, where a ref named its provider (`named`) and the gateway took the id bare, that provider's
- *  and the id (`fireworks/qwen4-max`, as the revision wrote it). Never a looser match: not another id, not the id's last
+ *  and the id (`vendor/example-small`, as the revision wrote it). Never a looser match: not another id, not the id's last
  *  segment, not its version written the other way, so one model's price is never another's. */
 export function hostPriceOf(prices: PriceMap, id: string, named?: string): ModelCost | undefined {
   const own = id.startsWith(ROUTE_PREFIX) ? id.slice(ROUTE_PREFIX.length) : id;

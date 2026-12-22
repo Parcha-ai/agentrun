@@ -1571,7 +1571,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     [HARNESS_RECIPES_SETTING]: options.harnessRecipes?.length ? options.harnessRecipes.join(",") : undefined,
   };
   // And what it holds of the host's model price map (how many models and a fingerprint, never a price): a runner compares
-  // its own with it (runner-check.ts priceMapRow), as a run is priced by the runner's map, admitted and capped by this one.
+  // its own with it (runner-check.ts priceMapRow), as a run is priced, and its cap kept, by the runner's map; this one only decides whether it may start.
   await recordRunEnv(store, runFacingNames((name) => startedWith[name] ?? secret(name) ?? (base as NodeJS.ProcessEnv)[name], Object.keys(base)), priceMapNote(base) ?? null);
   // Its runners on other hosts (AGENTRUN_RUNNER_HOSTS): a viewer's row naming one of their hosts is dialled there, with
   // the proxy's proofs (live-reach.ts): an HMAC under the seal key, and a signature where the server has its signing key

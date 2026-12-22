@@ -2432,11 +2432,11 @@ model with no price set that the catalog does not list in any form; null while `
   allowance, a stop before the first token included (its input counted by the provider through the gateway where the wire
   can, else its byte bound). Unset, only a response's own LiteLLM call id says so, and a stop before the first token keeps
   its bound. `AGENT_MODEL_PRICES` is
-  `{"claude-sonnet-5-6": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5, "tiers": [{"inputTokensAbove": 272000, "input": 4, "output": 15, "cacheRead": 0.2, "cacheWrite": 5}]}, "fireworks/qwen4-max": {"input": 1.2, "output": 6}}`:
+  `{"example-large": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5, "tiers": [{"inputTokensAbove": 272000, "input": 4, "output": 15, "cacheRead": 0.2, "cacheWrite": 5}]}, "vendor/example-small": {"input": 1.2, "output": 6}}` (made-up ids and prices, never a catalog's):
   each key the id the gateway serves, a namespaced one whole, and `tiers` optional, the catalog's own long-prompt prices
   (a request whose input passes `inputTokensAbove` is priced at that tier whole). A cache price left out (`cacheRead`, `cacheWrite`) is the input price, in the base price and in each tier, so a forgotten field never bills cached input at $0; an explicit `0` stays 0. (`AGENT_MODEL_PRICE` keeps its own rule: `cacheRead` 0.) A run's model finds its price by its own id in each form a run
-  carries it (`claude-sonnet-5-6`, `agent-model/claude-sonnet-5-6`, `fireworks/qwen4-max`, and `qwen4-max` where a revision
-  named `fireworks/qwen4-max` and the gateway takes ids bare) and by no other: never the last segment of a namespaced
+  carries it (`example-large`, `agent-model/example-large`, `vendor/example-small`, and `example-small` where a revision
+  named `vendor/example-small` and the gateway takes ids bare) and by no other: never the last segment of a namespaced
   key, another vendor's model of the same name, or the id with its version written the other way. The order: a model's own
   single price (`AGENT_MODEL_PRICE` for `AGENT_MODEL`, a tier's or a harness's for the model it names), then the map, then
   `AGENT_MODEL_PRICE`, `AGENT_MODEL_FAST_PRICE` and `AGENT_MODEL_STRONG_PRICE` for any other model, as they always applied, then the catalog. Unset, every
@@ -2453,8 +2453,8 @@ model with no price set that the catalog does not list in any form; null while `
   line in its own log at its start. A difference never stops a runner: the server's note is written at its start and the map changes with
   each model launch, so a runner that came up before its server, was restarted beside a newer one, or was rolled back
   would otherwise crash-loop. Only a map that does not read is `bad` on the runner. Roll a release out in any order, any
-  time: a runner on another map than its server prices its runs from its own, and the server admits and caps by its own,
-  until the two are the same, which the warning says. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
+  time: a runner on another map than its server prices its runs from its own, and the server only decides by its own whether the run may start,
+  until the two are the same, which the warning says. The cap during a run is kept by the runner's map. When a price rises, replace the runners first, or together with the gateway's price: a runner with the lower price keeps a lower cap figure than the gateway bills. With `AGENT_MODEL_FAST_PRICE` set and `AGENT_MODEL_FAST` not set, the map wins on the fast tier. An id listed twice in the map takes the last price. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
   takes the catalog's list price; one it lists only with its version's separators written the other way (a gateway's
   `gpt-6-1-terra` for the catalog's `gpt-6.1-terra`, `claude-haiku-5.5` for `claude-haiku-5-5`) takes that entry's price,
   only when every entry of that form lists one price (else none), and the id sent to the gateway stays as named; any

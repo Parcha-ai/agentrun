@@ -1,5 +1,5 @@
 // The host's model price map (AGENT_MODEL_PRICES) between a server and its runners. A run is priced by its runner, and
-// admitted and capped by the server, so the two should hold one map. The server's note of its map is written once, at
+// with its cap kept by the runner's map and only its start decided by the server's, so the two should hold one map. The server's note of its map is written once, at
 // its start, and the map changes with every model launch, so a difference is never a refusal: a runner that refused one
 // would crash-loop whenever it came up before its server, was restarted beside a newer one, or was rolled back. The trap
 // this pins is the same one a setting's name was in production: a runner of an earlier release refuses to start when it
