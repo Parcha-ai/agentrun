@@ -561,14 +561,17 @@ async function readPaused({ api, store }, id) {
 
 /** A claude-agent run with bash and background commands, held for a TUI: each of its claims handed a box of its own over
  *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
-async function idleClaude(t) {
+async function idleClaude(t, launch = {}) {
   const asked = (request) => JSON.stringify(request.messages.findLast((message) => message.role === "user")?.content ?? "");
   const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"] };
+  let release;
+  const hung = new Promise((resolve) => (release = resolve));
   const fake = await fakeAnthropic({ reply: (request) => {
+    if (asked(request).includes("hang here") && !Object.keys(request.results).length) return { hold: hung, then: { text: "Late." } };
     const command = Object.keys(commands).find((word) => asked(request).includes(word));
     return Object.keys(request.results).length || !command ? { text: "Claude answered." } : { tool: { name: `mcp__hands__${commands[command][0]}`, input: { command: commands[command][1] } } };
   } });
-  t.after(() => fake.close());
+  t.after(() => (release(), fake.close()));
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, attachGraceMs: 2_000, attachIdleMs: IDLE }) }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
   const data = join(await scratch(t), "agents");
   const boxes = [];
@@ -576,7 +579,7 @@ async function idleClaude(t) {
   await releasedRunners(server);
   await server.store.agents.create({ id: "claude", name: "claude" }, { id: "rev-idle", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash", "bash_background"] } });
   const id = `run-idle-${randomBytes(4).toString("hex")}`;
-  await server.store.runs.create({ id, agentId: "claude", revisionId: "rev-idle" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
+  await server.store.runs.create({ id, agentId: "claude", revisionId: "rev-idle" }, { body: launchBody({ ...launch, input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
   await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
   const row = () => server.store.runs.get(id);
   const paused = () => until(async () => {
@@ -615,6 +618,39 @@ test("an idle claude-agent run pauses with its TUI open; a message wakes it once
   await until(() => run.askedWith("trigger words") === 1, "the trigger's message on the model", 120_000);
   await run.paused();
   assert.equal(run.askedWith("trigger words"), 1, "it ran once");
+});
+
+/** A claude-agent run whose first turn its TUI's Esc stopped, then paused: the run, its claim and its model requests. */
+async function claudePausedAfterEsc(t, launch) {
+  const run = await idleClaude(t, launch);
+  const tui = await attachClaude(t, run.url, run.token, run.id);
+  run.send(tui, "hang here");
+  await until(() => run.askedWith("hang here") === 1, "the turn's model request", 120_000);
+  tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
+  await run.paused();
+  const { epoch } = await run.row();
+  const pausedAgain = async () => {
+    await until(async () => (await run.row()).epoch > epoch, "claimed again", 120_000);
+    await run.paused();
+    await new Promise((resolve) => setTimeout(resolve, 6_000)); // a turn sent twice goes out on a later claim
+    await run.paused();
+  };
+  return { run, requests: run.fake.messages().length, pausedAgain };
+}
+
+test("a message after an Esc and a pause runs once on claude-agent, and the stopped turn never comes back", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const { run, requests, pausedAgain } = await claudePausedAfterEsc(t);
+  assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "after esc" })).status, 202);
+  await pausedAgain();
+  assert.deepEqual([run.askedWith("after esc"), run.fake.messages().length - requests], [1, 1]);
+});
+
+test("a raise of a claude-agent run paused after an Esc sends the model nothing", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const { run, requests, pausedAgain } = await claudePausedAfterEsc(t, { maxCostUsd: 2 });
+  const raised = await run.api("PATCH", `/runs/${run.id}`, { max_cost_usd: 5 });
+  assert.equal(raised.status, 200, JSON.stringify(raised.body));
+  await pausedAgain();
+  assert.equal(run.fake.messages().length, requests);
 });
 
 test("a message sent as a claude-agent run parks is run once", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {

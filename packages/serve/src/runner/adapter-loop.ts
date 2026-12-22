@@ -22,6 +22,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
+import { heldForClients } from "../store-view.js";
 import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
@@ -1319,14 +1320,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     holdIdle = false;
     if (!attached) return false;
     attached.used();
-    if (attached.woken && !resumed && harness && gate && !gate.sealed) {
-      resumed = true;
-      const summary = "Resumed";
-      const patched = gate.expect(writesEntry(HOST_PHASE, (data) => data.summary === summary), { run: { summary: null } });
-      patched.catch(() => undefined);
-      await harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } }), context);
-      await patched;
-    }
     // A stop, or the harness closed under the hold (a session with clients still attached): the hold is over, and no
     // message is sent on it. A close is said in heldClosed, for the caller to end as any close of its session ends.
     heldClosed = false;
@@ -1335,6 +1328,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     let ended: boolean;
     const waiting = () => afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed;
     try {
+      // Under `holding`: a message placed while this commits is the next turn's.
+      if (attached.woken && !resumed && harness && gate && !gate.sealed) {
+        resumed = true;
+        const summary = "Resumed";
+        const patched = gate.expect(writesEntry(HOST_PHASE, (data) => data.summary === summary), { run: { summary: null } });
+        patched.catch(() => undefined);
+        await harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } }), context);
+        await patched;
+      }
       for (;;) {
         ended = await holdWhile(() => {
           const go = attached.held() && waiting();
@@ -3208,7 +3210,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           // Woken from an idle pause: the message that woke it is this claim's turn, sent the same way. With none (a
           // terminal's wake), the claim goes on holding for its clients.
-          if (!endsRoot && !inFlight && spec.record === "loop" && spec.attached?.woken && session!.state === "idle") reopen = {};
+          // A turn still open here is one an Esc stopped before the pause: settled, never recovered.
+          if (!endsRoot && !inFlight && spec.record === "loop" && spec.attached?.woken) {
+            if (session!.state === "open_turn") await session!.settleOpenTurn();
+            if (session!.state === "idle") reopen = {};
+          }
         }
         opened();
         // A channel call a fault's restart cut off from its pass: its record is written through this one.
@@ -3821,6 +3827,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // between a CLI's record and its send) is sent again below, as before: its turn is not one that said nothing.
             const retryUnsent = !outputRetrySent && outputRetryWritten(settledEntries) && !outputRetried(settledEntries);
             const empty = !retryUnsent && !cut && !limitCut && saidNothing(settledEntries, spec.record === "loop");
+            // A turn its terminal stopped (an Esc), read again by the claim that woke the run: never asked for more.
+            const stopped = heldForClients(settledEntries);
             // At its cap: wound down under the cap it has now (its model told to wrap up, or a call refused: the view's
             // stopped_for "budget", windDownOf), or wrapping up as its spend reads now.
             const atCap = (): Promise<boolean> => (windDownOf(settledEntries, capNow()).woundDown ? Promise.resolve(true) : wrapUp().then((words) => words !== undefined));
@@ -3833,7 +3841,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 continue;
               }
             }
-            const silent = empty && stopNow === undefined && !deps.signal.aborted && !someoneWrote(settledEntries) && !(await atCap());
+            const silent = empty && !stopped && stopNow === undefined && !deps.signal.aborted && !someoneWrote(settledEntries) && !(await atCap());
             // A continue on the record whose turn no claim saw end (a runner lost between a CLI's record and its send, or
             // during its turn) is sent by this claim, under the same request id, so it is written once; one whose turn an
             // earlier claim saw end is had (continueRan, read as this claim found the record), answered or not.
@@ -3848,7 +3856,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // could not fit would park the run for the retry's sake). The run's result then says why (output_error).
             // Once continuations are exhausted a schema miss is served with why (output_error) beside its cut. No answer is not asked
             // for its json: it has none yet (the continue above asks for the answer).
-            const miss = empty || cut || blankCut || limitCut || spec.outputSchema === undefined || outputRetrySent || outputRetried(settledEntries) ? undefined : outputMiss(answerText(), spec.outputSchema);
+            const miss = empty || stopped || cut || blankCut || limitCut || spec.outputSchema === undefined || outputRetrySent || outputRetried(settledEntries) ? undefined : outputMiss(answerText(), spec.outputSchema);
             if (miss !== undefined && !(await wrapUp())) {
               turn = sendOutputRetry(miss);
               continue;
