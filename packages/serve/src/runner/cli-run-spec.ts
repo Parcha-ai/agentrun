@@ -130,7 +130,7 @@ import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { registerComputerRelease } from "./final-sync.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
-import { USER_SHELL } from "../timeline/index.js";
+import { HOST_PHASE, USER_SHELL } from "../timeline/index.js";
 
 /** The process paths every native CLI session receives. Conformance uses this same assignment so its subject and a
  *  claimed run differ only in the fixture that supplies the environment and adapter needs. */
@@ -992,6 +992,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // in it: such a run stays held (idle-pause.ts).
   const pauses = body.checkout !== "pull_request";
   const woken = runRow.summary === IDLE_PAUSED_WORDS;
+  // A woken claim writes the pause's words off the row, so one handed back after that leaves the next only the journal's
+  // entry of the pause: its front still waits as a woken run's does, and the run pauses, never ends for want of a client.
+  const pausedOnce = woken || (attachCli !== undefined && pauses && claim.epoch > 1 && (await entriesOf(deps.journal(claim), ROOT_CONVERSATION_ID, context)).some((entry) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS));
   let pausedIdle = false;
   const attached = attachCli
     ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), idle: () => front?.idle() ?? false, busy: () => tools.background(), pausing: () => void (pausedIdle = true), woken }
@@ -1034,7 +1037,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
         ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
         ...(pauses ? { idleMs: bounds?.attachIdleMs ?? IDLE_PAUSE_MS } : {}),
-        ...(woken ? { woken: true, firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS } : {}),
+        ...(pausedOnce ? { woken: true, firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS } : {}),
         notice: computerLine.notice,
         ...(run.clientsAttached ? { onClients: run.clientsAttached } : {}),
       },

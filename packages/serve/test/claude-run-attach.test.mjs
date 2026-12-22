@@ -622,7 +622,8 @@ async function idleClaude(t, launch = {}) {
   let release;
   const hung = new Promise((resolve) => (release = resolve));
   const fake = await fakeAnthropic({ reply: (request) => {
-    if (asked(request).includes("hang here") && !Object.keys(request.results).length) return { hold: hung, then: { text: "Late." } };
+    // Only the turn that says it is held: the next message may carry its words, marked stopped (kernel drive.ts stoppedLine).
+    if (asked(request).includes("hang here") && !asked(request).includes("was stopped before") && !Object.keys(request.results).length) return { hold: hung, then: { text: "Late." } };
     const command = Object.keys(commands).find((word) => asked(request).includes(word));
     return Object.keys(request.results).length || !command ? { text: "Claude answered." } : { tool: { name: `mcp__hands__${commands[command][0]}`, input: { command: commands[command][1] } } };
   } });
@@ -705,6 +706,10 @@ test("a message after an Esc and a pause runs once on claude-agent, and the stop
   assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "after esc" })).status, 202);
   await pausedAgain();
   assert.deepEqual([run.askedWith("after esc"), run.fake.messages().length - requests], [1, 1]);
+  // Esc can land before the transcript's line for the stopped message reaches the log: its words then go ahead of this
+  // one, said to be stopped. Never as a turn of their own.
+  const sent = JSON.stringify(run.fake.messages().at(-1).body.messages.findLast((message) => message.role === "user").content);
+  assert.ok(!sent.includes("hang here") || sent.includes("was stopped before any work on it began"), sent);
 });
 
 test("a raise of a claude-agent run paused after an Esc sends the model nothing", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {

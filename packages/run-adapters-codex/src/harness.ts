@@ -1873,6 +1873,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (s.kind === 'steer') ctx.live({ type: 'message_taken', ids: [s.id] });
         await turn(s.text ?? '', s.id);
       }
+      // The clients' hub lets app-server go before app-server is let go: a client that joins while this drive ends waits
+      // for the next one, never asked of an app-server that is exiting. (`finally` covers a drive that ends otherwise.)
+      if (linked) options.attach?.unlink(linked, ctx.signal);
       // A model step a crash left open that no request of this drive made again: closed.
       await guard(steps.settleAbandoned());
 

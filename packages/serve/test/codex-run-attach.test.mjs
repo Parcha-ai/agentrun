@@ -1599,6 +1599,25 @@ test("the first message to a run that paused before its first turn runs once", {
   assert.deepEqual([askedWith(server.gw, "very first"), server.gw.seen.length], [1, 1]);
 });
 
+// A woken claim can be handed back (a lost lease, a deploy) after it wrote the pause's words off the row.
+test("a woken run whose claim is lost mid-turn pauses again on the next claim, never ends for want of a client", { timeout: 300_000 }, async (t) => {
+  let asked = 0, release;
+  const held = new Promise((resolve) => (release = resolve));
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE }, async () => { if (asked++ === 0) await held; return "Codex answered."; });
+  const { id } = await opened(t, server);
+  await pausedSoon(server, id);
+  assert.equal((await server.api("POST", `/runs/${id}/messages`, { content: "very first" })).status, 202);
+  await until(() => server.gw.seen.length === 1, "the woken turn's request", 60_000);
+  const db = await raw(join(server.data, "store.sqlite"));
+  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
+  await db.close();
+  const { epoch } = await server.store.runs.get(id);
+  release();
+  await until(async () => (await server.store.runs.get(id)).epoch > epoch, "claimed again", 60_000);
+  await pausedSoon(server, id);
+  assert.equal((await read(server.api, id)).status, "working");
+});
+
 test("a message after an Esc and a pause runs once, and the stopped turn never comes back", { timeout: 300_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const id = await pausedAfterEsc(t, server, undefined, undefined, answered);

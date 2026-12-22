@@ -582,6 +582,18 @@ test("a client attaching to an idle session whose woken drive fails at once is a
   tui.close();
 });
 
+test('a client that joins while a drive with no client is ending is answered by the next drive, not by the app-server that is exiting', { timeout: 30_000 }, async (t) => {
+  // FAKE_CODEX_LINGER: app-server outlives its closed stdin, answering nothing, so the drive's end is there to join.
+  const s = await attachedSession(t, { graceMs: 100, env: (dir) => ({ FAKE_CODEX_LINGER: '1', FAKE_CODEX_LOG: join(dir, 'methods') }) });
+  await s.session.send('first');
+  const closed = () => existsSync(join(s.dir, 'methods')) && readFileSync(join(s.dir, 'methods'), 'utf8').includes('stdin closed');
+  await until(closed);
+  const tui = client(s.session, s.door);
+  const resumed = await tui.ask('thread/resume', {});
+  assert.ok(resumed.result?.thread?.id, JSON.stringify(resumed));
+  tui.close();
+});
+
 test("a client naming another client's waiting id gets an id of its own: it cannot take the other's start", async () => {
   const submitted = [];
   const hub = new CodexAttachHub({ wake: () => {} });
