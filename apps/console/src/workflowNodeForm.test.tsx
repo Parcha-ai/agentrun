@@ -1992,6 +1992,17 @@ describe("conditions and required fields in the step panel", () => {
     expect(document.activeElement).toBe(label);
   });
 
+  it("offers a loop the field its own code step returns, with no warning", async () => {
+    const host = mount(allKinds, "/root/steps/11");
+    const until = fieldOf(host, "until");
+    expect(until.querySelector("[data-unset]")).toBeNull();
+    const field = picker(until, "Field")!;
+    expect(field.getAttribute("data-value")).toBe("flag");
+    const offered = (await optionsOf(field)).map((option) => option.value);
+    expect(offered).toContain("flag");
+    expect(offered).not.toContain("tick");
+  });
+
   it("does not add a rule to an existing sift, even on blur", async () => {
     const onDoc = vi.fn<Edit>();
     const original = JSON.stringify(allKinds);
