@@ -24,9 +24,12 @@ const SDK = jsonl('attach-sdk-cli-2.1.286.jsonl');
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 /** A client that keeps what it is sent, and a door that keeps what it is handed. */
-function client() {
+/** `tasks`: keeps the background commands' lists too, which every other test leaves out (one is sent after each history). */
+function client(tasks = false) {
   const frames = [];
-  return { frames, send: (frame) => frames.push(structuredClone(frame)) };
+  return { frames, send: (frame) => {
+    if (tasks || frame.message?.subtype !== 'background_tasks_changed') frames.push(structuredClone(frame));
+  } };
 }
 function door({ refuse } = {}) {
   const calls = [];
@@ -165,7 +168,7 @@ test('a history that cannot be read is said, never shown as an empty conversatio
   await tick();
   assert.deepEqual(broken.frames, [{ history: [], open: false, error: "agentrun: the run's conversation could not be read: attach again" }]);
 
-  const big = 'x'.repeat(1 << 20);
+  const big = 'x'.repeat(CLAUDE_ATTACH_HISTORY_MAX / 4);
   const lines = Array.from({ length: 6 }, (_, i) => ({ type: 'assistant', uuid: `u${i}`, sessionId: 's', message: { content: [{ type: 'text', text: `${i}${big}` }] } }));
   const long = client();
   hubOn({ history: async () => ({ lines, submissionOf: () => undefined }), open: () => true }).join(long, door());
@@ -227,8 +230,29 @@ test('the history keeps the main thread\'s user and assistant lines alone, and n
   assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
 });
 
+test('a history says a long tool result as its size, with none of its text; a short one, and what was asked and answered, stay whole', async () => {
+  const result = (uuid, content, toolUseResult = content) => ({ type: 'user', uuid, sessionId: 's', toolUseResult, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `t-${uuid}`, content }] } });
+  const file = 'line of a file\n'.repeat(4_000);
+  const answer = { type: 'assistant', uuid: 'a', sessionId: 's', message: { role: 'assistant', content: [{ type: 'text', text: file }] } };
+  const lines = [result('long', file), result('blocks', [{ type: 'text', text: file }]), result('copy', 'edited', { originalFile: file }), result('short', 'ok'), answer];
+  const one = client();
+  hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
+  await tick();
+  const { history } = one.frames[0];
+  const [long, blocks, copy, short, said] = history;
+  for (const cut of [long, blocks]) {
+    assert.match(cut.message.content[0].content, /^\[\d+ characters, not shown again here: read them in the console\]$/);
+    assert.equal(cut.message.content[0].tool_use_id, `t-${cut.uuid}`, 'still under its call');
+    assert.ok(!JSON.stringify(cut).includes('line of a file'), 'none of its text, the CLI\'s own copy among it');
+  }
+  assert.equal(copy.message.content[0].content, 'edited');
+  assert.equal(copy.tool_use_result, undefined, 'a long copy goes, its short result stays');
+  assert.deepEqual([short.message.content[0].content, short.tool_use_result], ['ok', 'ok']);
+  assert.equal(said.message.content[0].text, file);
+});
+
 test('the history\'s cap counts bytes: a history of wide characters stays under it on the wire', async () => {
-  const each = (1 << 20) - 200;
+  const each = Math.floor(CLAUDE_ATTACH_HISTORY_MAX / 12) * 3 - 300;
   const lines = Array.from({ length: 8 }, (_, i) => ({ type: 'assistant', uuid: `m${i}`, sessionId: 's', message: { role: 'assistant', content: [{ type: 'text', text: '漢'.repeat(each / 3) }] } }));
   const one = client();
   hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
@@ -569,6 +593,30 @@ test('a session made with attach: the client\'s turn runs under its id, and a la
   assert.equal(history[0].uuid, uuid, 'read from the journal under the same id');
 });
 
+test('the runner\'s own text sent as a turn between turns is a notice to a client, live and read from the journal, the same id sent again too', async (t) => {
+  const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
+  t.after(() => provider.close());
+  const adapter = claudeAgentAdapter({ model: 'claude-test', provider: { origin: provider.url, credential: () => 'k' }, price: () => 0, sessionsDir: mkdtempSync(join(ROOT, 's-')), standIn: { command: process.execPath }, attach: true, sdk: fakeSdk({ remoteModel: true, mirrorLagMs: 10 }) });
+  const spec = { key: 'step:notice', label: 'chat', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  const live = client();
+  session.attach(live, door());
+  await tick();
+  for (const [text, id] of [['typed', 'client-id'], ['Background process 1 ended.', 'agentrun:background-ended:1@10'], ['Continue.', 'agentrun:continue'], ['Continue.', 'agentrun:continue']]) {
+    await session.send(text, { id });
+    assert.equal((await session.turnEnd()).status, 'completed');
+  }
+  const words = (frames) => frames.filter((m) => m?.type === 'user' || m?.type === 'system').map((m) => [m.type, m.subtype ?? '', m.content ?? m.message.content]);
+  const expected = [['user', '', 'typed'], ['system', 'informational', 'Background process 1 ended.'], ['system', 'informational', 'Continue.'], ['system', 'informational', 'Continue.']];
+  assert.deepEqual(words(live.frames.map((f) => f.message)), expected);
+  const later = client();
+  session.attach(later, door());
+  for (let i = 0; i < 50 && !later.frames.length; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(words(later.frames[0].history), expected);
+});
+
 test('a turn a client stops mid-call ends for it in a result, as the CLI ends one', async (t) => {
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
@@ -625,4 +673,60 @@ test('a session made without attach offers none, and keeps its own ids', async (
   await session.turnEnd();
   const { foldSession } = await import('@parcha/agentrun-kernel/kernel');
   assert.notEqual(foldSession(spec.key, await store.read(spec.key)).submissions[0].id, 'client-id');
+});
+
+test('the runner\'s own messages (a background process\'s end, its nudge, a recovery that carries no prompt) are a notice to a client, live and in the history, never a prompt the person typed', async () => {
+  const wake = 'agentrun:background-ended:1';
+  const words = 'Background process 1 ended: exited with code 1.';
+  const lines = [
+    { type: 'user', uuid: uuidFrom('typed'), sessionId: 's', message: { role: 'user', content: 'run the suite' } },
+    { type: 'user', uuid: uuidFrom(wake), sessionId: 's', message: { role: 'user', content: words } },
+    { type: 'attachment', uuid: 'a1', sessionId: 's', attachment: { type: 'queued_command', prompt: 'Continue.', source_uuid: uuidFrom('agentrun:continue') } },
+  ];
+  const ids = submissionsByUuid(['typed', wake, 'agentrun:continue']);
+  const hub = hubOn({ history: async () => ({ lines, submissionOf: (uuid) => ids.get(uuid) }) });
+  const live = client();
+  hub.join(live, door());
+  await tick();
+  const notice = (content, uuid) => ({ type: 'system', subtype: 'informational', level: 'info', content, uuid, session_id: 's' });
+  assert.deepEqual(live.frames[0].history, [
+    { type: 'user', message: { role: 'user', content: 'run the suite' }, uuid: uuidFrom('typed'), session_id: 's', parent_tool_use_id: null },
+    notice(words, uuidFrom(wake)),
+    notice('Continue.', uuidFrom('agentrun:continue')),
+  ]);
+  // Live, as the harness sends them: under the runner's submission id, or none at all for a recovery with no prompt.
+  hub.message({ type: 'user', message: { role: 'user', content: words }, parent_tool_use_id: null, uuid: 'u1', session_id: 's' }, wake);
+  hub.message({ type: 'user', message: { role: 'user', content: 'Continue.' }, parent_tool_use_id: null, uuid: 'u2', session_id: 's' }, 'note:');
+  hub.message({ type: 'user', message: { role: 'user', content: 'a person typed this' }, parent_tool_use_id: null, uuid: 'u3', session_id: 's' }, 'host-id');
+  // A person's words go in under these two ids of the runner's as well.
+  for (const [uuid, id] of [['u4', 'agentrun:input'], ['u5', 'agentrun:command:7']]) hub.message({ type: 'user', message: { role: 'user', content: 'typed too' }, parent_tool_use_id: null, uuid, session_id: 's' }, id);
+  assert.deepEqual(live.frames.slice(1).map((f) => f.message), [
+    notice(words, 'u1'),
+    notice('Continue.', 'u2'),
+    { type: 'user', message: { role: 'user', content: 'a person typed this' }, parent_tool_use_id: null, uuid: 'u3', session_id: 's' },
+    ...['u4', 'u5'].map((uuid) => ({ type: 'user', message: { role: 'user', content: 'typed too' }, parent_tool_use_id: null, uuid, session_id: 's' })),
+  ]);
+});
+
+test('the terminal is sent the run\'s background commands after the history at every attach (an empty list too), and each change as a list that replaces the last; stopping one by id is refused in words', async () => {
+  const tasks = (list) => ({ message: { type: 'system', subtype: 'background_tasks_changed', tasks: list.map(([task_id, description]) => ({ task_id, task_type: 'local_bash', description })) } });
+  const hub = hubOn();
+  const none = client(true);
+  hub.join(none, door());
+  await tick();
+  assert.deepEqual(none.frames.map((f) => (f.history ? 'history' : f.message.subtype)), ['history', 'background_tasks_changed']);
+  assert.deepEqual(none.frames[1], tasks([]));
+  hub.background([{ task_id: '1', description: 'bash suite.sh' }]);
+  assert.deepEqual(none.frames[2], tasks([['1', 'bash suite.sh']]));
+  hub.background([]);
+  assert.deepEqual(none.frames[3], tasks([]));
+  hub.background([{ task_id: '2', description: 'make' }]);
+  const later = client(true);
+  const attached = hub.join(later, door());
+  await tick();
+  assert.deepEqual(later.frames.map((f) => (f.history ? 'history' : f.message.subtype)), ['history', 'background_tasks_changed']);
+  assert.deepEqual(later.frames[1], tasks([['2', 'make']]));
+  attached.receive({ ack: 'a1', event: { type: 'control_request', request_id: 'r1', request: { subtype: 'stop_task', task_id: '2' } } });
+  await tick();
+  assert.deepEqual(later.frames.at(-2), { message: { type: 'control_response', response: { subtype: 'error', request_id: 'r1', error: 'agentrun: ask the agent to stop it' } } });
 });

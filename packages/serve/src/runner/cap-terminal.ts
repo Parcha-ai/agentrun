@@ -1,0 +1,36 @@
+import { CAP_REFUSAL_CODE, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { BUDGET_PAUSED } from "../run-view.js";
+
+/** What an attached terminal is shown for a model request the run's cap refused, or undefined when `text` is no such
+ *  refusal. The engine's figures are not always the cap its person set (a host may give the run a share of it), so none is
+ *  shown: a refusal for room says the run paused, in the timeline's words; one no raise fixes says only that the cap
+ *  stopped it. The journal, the run's read and the model keep the engine's words. */
+export const capSaid = (text: unknown): string | undefined =>
+  typeof text !== "string" || !text.includes(SPEND_CAP_REACHED) ? undefined : text.includes(CAP_REFUSAL_CODE) ? `${BUDGET_PAUSED}.` : "The run's cap stopped this request.";
+
+type Obj = Record<string, unknown>;
+const isObject = (value: unknown): value is Obj => typeof value === "object" && value !== null;
+
+/** `value` as a Codex terminal is sent it: an error (`error.message`) that is a cap's refusal in capSaid's words. Walks
+ *  live messages and a resume's turns alike, never their items: a tool's own error is no refusal of the run's cap. The
+ *  input is not changed. */
+export function codexCapWords<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(codexCapWords) as T;
+  if (!isObject(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => {
+    const said = key === "error" && isObject(one) ? capSaid(one.message) : undefined;
+    return [key, key === "item" || key === "items" ? one : said === undefined ? codexCapWords(one) : { ...(one as Obj), message: said, ...("additionalDetails" in (one as Obj) ? { additionalDetails: null } : {}) }];
+  })) as T;
+}
+
+/** `message` as a Claude terminal is sent it: the CLI's own assistant message for a refused request (model `<synthetic>`)
+ *  in capSaid's words. */
+export function claudeCapWords(message: Obj): Obj {
+  const inner = message.message;
+  if (message.type !== "assistant" || !isObject(inner) || inner.model !== "<synthetic>" || !Array.isArray(inner.content)) return message;
+  const content = inner.content.map((block) => {
+    const said = isObject(block) && block.type === "text" ? capSaid(block.text) : undefined;
+    return said === undefined ? block : { ...block, text: said };
+  });
+  return { ...message, message: { ...inner, content } };
+}

@@ -391,7 +391,8 @@ export interface ClaimComputer {
    *  its live view closed with the park's cause and the keep's time (ParkedEnd) and its hold ended, but the machine left
    *  running and its mount credential left in place, and true is answered; any other is released as `release` does, and
    *  false. A synced folder's delta lands first: one that does not keeps nothing, and the park throws as `release` does.
-   *  Idempotent with `release`. */
+   *  A shutdown's (`shutdown`) keeps it for another runner's claim, so one only this runner reaches (pinnedOf) is
+   *  released as `release` does. Idempotent with `release`. */
   park?(cause: ParkCause): Promise<boolean>;
   /** The claim's release at a claim its runner lost while it goes on claiming (LoopDeps.claimLost): a computer it `keeps`
    *  is left running for LEFT_MS for the same runner's next claim of the run (computer-left.ts), its live view and hold
@@ -505,6 +506,23 @@ function keptDeletes(provider: ComputerProvider, kept: KeptGone): ComputerProvid
   });
 }
 
+/** `provider` whose release of a computer (an older claim's, releaseOlderClaims) first asks the store whether `claim` still
+ *  holds its run (claimHolds): one the run moved past throws Fenced and lets nothing go. A later claim may drive that
+ *  computer by then: one it took back from a keep still carries the keeping claim's epoch label, below this claim's. */
+function fencedReleases(provider: ComputerProvider, claim: ClaimIdentity, runs: Pick<Store["runs"], "get">): ComputerProvider {
+  const holds = claimHolds((runId) => runs.get(runId), claim);
+  return new Proxy(provider, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key, target);
+      if (key !== "release") return typeof value === "function" ? value.bind(target) : value;
+      return async (...args: Parameters<ComputerProvider["release"]>) => {
+        if (!(await holds())) throw new Fenced(claim.runId, claim.epoch);
+        return target.release(...args);
+      };
+    },
+  });
+}
+
 /** The run's computers of a lower claim epoch released (the janitor's releaseOlder: one claim's computer at a time), its
  *  failure thrown in its words; the ones it deleted, each an earlier claim's computer its runner never let go (a runner
  *  lost, a crash). A run's first claim is epoch 1 (a queued run is epoch 0; each claim and release moves it up one): no
@@ -514,8 +532,10 @@ function keptDeletes(provider: ComputerProvider, kept: KeptGone): ComputerProvid
  *  this server (its run removed and made again), whose computer a failed delete left at any epoch, which neither fences
  *  this claim nor is released by it: the computer janitor ends it at its deadline (computer-janitor.ts). A browser's
  *  sessions carry both labels as every computer of the claim does (claimLabels), and are held to them alike. */
-async function releaseOlderClaims(provider: ComputerProvider, claim: ClaimIdentity, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone }): Promise<readonly ComputerRef[]> {
+async function releaseOlderClaims(given: ComputerProvider, claim: ClaimIdentity, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone }, runs?: Pick<Store["runs"], "get">): Promise<readonly ComputerRef[]> {
   if (claim.epoch <= 1) return [];
+  // Each release asks the store first, where it is given: never one by a claim the run moved past (fencedReleases).
+  const provider = runs ? fencedReleases(given, claim, runs) : given;
   // Each delete that answers ok ends its interval as it answers (computer-intervals.ts endingDeletes), so one deleted
   // before another failed, or before the call was cut, keeps its end; one detached or not let go is left open.
   const releasing = ending ? endingDeletes(provider, ending.entry, ending.writes) : provider;
@@ -1051,7 +1071,7 @@ async function providerLaunch(
   claim: ClaimIdentity,
   spec: ComputerSpec,
   signal: AbortSignal | undefined,
-  interval: { readonly choice?: CapacityChoice; readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone; readonly olderGone?: true },
+  interval: { readonly choice?: CapacityChoice; readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone; readonly olderGone?: true; readonly runs?: Pick<Store["runs"], "get"> },
   log: (line: string) => void,
   stop: (words: string) => Promise<void>,
   { request = claimRequestId(claim), retry = LAUNCH_RETRY, secrets = [], attaches, takeOver, heal, onProgress }: { readonly onProgress?: (words: string) => void; readonly request?: string; readonly retry?: LaunchRetry; readonly secrets?: readonly string[]; readonly attaches?: AttachMarks; readonly takeOver?: ArchilTakeOver; readonly heal?: ImageHeal } = {},
@@ -1072,7 +1092,7 @@ async function providerLaunch(
   // computer.vendor.<step>, under the provider's registry id.
   const mark = stepMarks(claim.runId, log);
   let at = stepNow();
-  const releasedOlder = !interval.olderGone && (await releaseOlderClaims(provider, claim, signal, { entry, writes, ...(keptGone ? { keptGone } : {}) })).length > 0;
+  const releasedOlder = !interval.olderGone && (await releaseOlderClaims(provider, claim, signal, { entry, writes, ...(keptGone ? { keptGone } : {}) }, interval.runs)).length > 0;
   if (!interval.olderGone) mark("computer.release_older", at);
   const vendor = { vendor: entry };
   const told = (step: string, ms: number) => log(stepLine(claim.runId, `computer.vendor.${step}`, ms, vendor));
@@ -1842,10 +1862,17 @@ export async function computerForClaim(
         },
       }
     : written;
+  /** The kept computer's row could not be read or taken, so a later claim may still take that machine back, even while a
+   *  delete this claim issued is on its way: this claim lets no earlier claim's computer go. */
+  let keptUnsure = false;
+  const unsureOfKept = (): void => {
+    keptUnsure = true;
+    deps.log?.(`run ${launch.runId}'s kept computer could not be read or taken, so this claim lets no earlier claim's computer go`);
+  };
   /** The computer an earlier claim of the run kept at its park (computer-kept.ts), read once: attached again when it is
-   *  the setting's and its time is not over (reattach), else left to the launch's releaseOlderClaims. A read that fails
-   *  is none. A run's first claim follows no park. */
-  let kept = store.settings && launch.epoch > 1 ? await readKept(store.settings, launch.runId).catch(() => undefined) : undefined;
+   *  the setting's and its time is not over (reattach), else left to the launch's releaseOlderClaims. A run's first claim
+   *  follows no park. */
+  let kept = store.settings && launch.epoch > 1 ? await readKept(store.settings, launch.runId).catch(() => void unsureOfKept()) : undefined;
   if (kept?.started !== launch.startedAt) kept = undefined;
   /** The kept computer's time passed before this claim: the new one says so (Replaced.lapsed). */
   const expiredAt = (record: Kept) => (at: number) => at >= record.until;
@@ -2085,7 +2112,7 @@ export async function computerForClaim(
     // An older claim's machine (its runner lost, a crash) goes now, as the launch would let it go: never left running for
     // a run that may make none.
     const releaseAt = stepNow();
-    const releasedOlder = (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes })).length > 0;
+    const releasedOlder = !keptUnsure && (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }, runs)).length > 0;
     stepMarks(launch.runId, deps.log ?? stderrLog)("computer.release_older", releaseAt);
     const replaced = releasedOlder || journalSays ? { kind: "sandbox" as const, folderKept: deps.mode === 2 && lazy.folder !== undefined } : undefined;
     outcome = launchResult({ source: "lazy", previous: outcome, reach, replaced });
@@ -2228,6 +2255,8 @@ export async function computerForClaim(
       const settings = store.settings;
       /** The row as this claim marked it taking (takeKept), until this claim gave it back. */
       let taking: Kept | undefined;
+      /** Whether this claim ever marked the row: until it has, a later claim may take it. */
+      let marked = false;
       /** The machine, once reached: closed here when this claim goes on without it. */
       let reached: ProviderComputer | undefined;
       // Taken and not used here: the row turns ending (restoreKept), whoever is there: this claim goes on on a new
@@ -2271,6 +2300,7 @@ export async function computerForClaim(
           keptResult = expiryResult(await storeClock().then(expiredAt(record), () => true));
           return undefined;
         }
+        marked = true;
         const provider = await vendorProvider(entry, keys, configuration);
         const taken = await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches);
         if (!taken || "refused" in taken) {
@@ -2308,7 +2338,12 @@ export async function computerForClaim(
         const { os, osVersion, arch } = again.hello;
         deps.onConnected?.({ provider: entry.label, kind: record.kind, hello: { os, ...(osVersion ? { osVersion } : {}), arch }, kept: true });
         return { ...again, epoch: record.epoch };
-      } catch {
+      } catch (error) {
+        // A claim the run moved past (its take refused by its fence) makes nothing and lets nothing go: the kept machine is
+        // the newest claim's to take back, never deleted here as an older claim's.
+        if (error instanceof Fenced) throw error;
+        // Never marked taking (its clock read or its take threw): its row may still be taken by a later claim.
+        if (!marked) unsureOfKept();
         // Taken off its row, and not reached here: lost to this claim where it was pinned to another runner, its row given
         // back while that runner is there, said so. Never taken (its clock read or its take threw): who is there was never
         // read, so the new one says neither.
@@ -2348,7 +2383,7 @@ export async function computerForClaim(
       // A resumed claim's sandbox started at the claim (resumedWithOne): the older claims' machines go first, before its
       // image, as a lazy start lets them go at the claim, so a start that fails (its image, its provider's refusal) leaves
       // none of them running while the run is handed back to try again. Whether it deleted one, else undefined.
-      const sweptFirst = resumedWithOne && kind === "sandbox" && !pairedRow && !persistent ? (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes, ...(keptGone ? { keptGone } : {}) })).length > 0 : undefined;
+      const sweptFirst = resumedWithOne && kind === "sandbox" && !pairedRow && !persistent && !keptUnsure ? (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes, ...(keptGone ? { keptGone } : {}) }, runs)).length > 0 : undefined;
       const spec: ComputerSpec = { ...(await saying(specOf(entry, provider, kind, configuration, signal, { gpu, size, image, keys, volumes }))), ...(mount ? { mount } : {}) };
       // A paired computer is a person's own, its network theirs: the spec's network says nothing of it.
       const reach = !pairedRow && kind !== "browser" ? reachOf(spec.network) : undefined;
@@ -2359,7 +2394,7 @@ export async function computerForClaim(
         // released, by id and when, are the browser's sweptOlder. Its sessions carry the claim's labels (specOf), so only
         // this server's run of this start's are swept.
         const serverId = launch.server;
-        const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }));
+        const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }, runs));
         const sweptAt = new Date().toISOString();
         const sweptOlder = new Map(swept.map((ref) => [ref.id, sweptAt]));
         const savedUsage = await savedBrowserUsage(store, launch, provider);
@@ -2398,7 +2433,7 @@ export async function computerForClaim(
         const journalSays = !pairedRow && launch.epoch > 1 && (await hadOne());
         const creating = pairedRow ? spec : { ...spec, labels: labelsOfLaunch() };
         const choice = entry.gpuShapes && store.settings && !pairedRow ? await takeChoice(store.settings, launch.runId, entry.id) : undefined;
-        const fresh = await saying(noteStart(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(choice ? { choice } : {}), ...(meter ? { meter } : {}), ...(sweptFirst !== undefined ? { olderGone: true as const } : keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }), pairedRow ? undefined : startNote(entry, kind, signal)));
+        const fresh = await saying(noteStart(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(choice ? { choice } : {}), ...(meter ? { meter } : {}), ...(runs ? { runs } : {}), ...(sweptFirst !== undefined || keptUnsure ? { olderGone: true as const } : keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }), pairedRow ? undefined : startNote(entry, kind, signal)));
         // A sandbox the claim made is started again when its provider loses it mid-run (lostAware): never a paired
         // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above).
         const releasedOlder = sweptFirst === true || fresh.releasedOlder;
@@ -2462,7 +2497,7 @@ export async function computerForClaim(
       }
     };
     try {
-      await endKept(settings, launch.runId, record, () => bounded(KEPT_DELETE_MS, remove(), deps.signal), oldRegion === undefined ? undefined : fence);
+      await endKept(settings, launch.runId, record, () => bounded(KEPT_DELETE_MS, remove(), deps.signal), fence, oldRegion !== undefined);
     } catch (error) {
       if (error instanceof Fenced) throw error;
       const why = redactedProviderText(error instanceof Error ? error : String(error), [...secrets]);
@@ -2736,6 +2771,11 @@ export async function computerForClaim(
       return true;
     },
     async park(cause: ParkCause): Promise<boolean> {
+      // A shutdown hands the run to another runner: a computer only this one reaches is no use to that claim.
+      if (cause === "shutdown" && closing.available(keepsNow())?.pinned) {
+        await release();
+        return false;
+      }
       // The row keepRow wrote before the run's timeline said the keep, or written here now. None (nothing to keep, a
       // delta that did not land, no clock read, a row this park may not write over): nothing to find it by, so it goes as
       // at the run's end.

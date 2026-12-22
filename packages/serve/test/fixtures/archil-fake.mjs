@@ -224,6 +224,12 @@ export class FakeArchilDisk {
     return () => void this.#delegated.delete(held);
   }
 
+  /** A test's: an exec's mount of a folder a computer's mount holds (delegate) is refused, as one is that another exec
+   *  holds (the delegation queue). Off: an exec runs beside a mount. */
+  delegationHoldsExec = false;
+  /** Each folder an exec's mount was refused, in order. */
+  execsRefused = [];
+
   /** A link on the way to `key` (not `key` itself): Archil answers a write through it 409. */
   #linkOnTheWay(key) {
     return parentsOf(key).find((parent) => this.links.has(parent));
@@ -546,8 +552,10 @@ export class FakeArchilDisk {
       if (typeof sub !== "string" || sub === "") throw new FakeDiskError(400, "ValidationError", "this fake mounts a subdirectory only");
       if (!this.dirs.has(sub)) throw new FakeDiskError(400, "ValidationError", `mount of ${sub}: no such directory`);
       const until = Date.now() + (this.queueMounts ? (request.queues?.[name] ?? request.queueMs ?? 0) : 0);
-      while (this.#isHeld(sub) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 50));
-      if (this.#isHeld(sub)) throw new FakeDiskError(400, "ValidationError", `mount of ${sub}: delegation queue expired`);
+      const busy = () => this.#isHeld(sub) || (this.delegationHoldsExec === true && [...this.#delegated].some(({ path }) => sub === path || sub.startsWith(`${path}/`)));
+      while (busy() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 50));
+      if (busy()) this.execsRefused.push(sub);
+      if (busy()) throw new FakeDiskError(400, "ValidationError", `mount of ${sub}: delegation queue expired`);
     }
     for (const [, sub] of mounts) this.#held.add(sub);
     const places = mounts.map(([name, sub]) => ({ name, sub, dir: mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `archil-fake-mnt-${name}-`)) }));

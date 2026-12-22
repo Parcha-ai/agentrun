@@ -15,6 +15,7 @@ import "./run-child-oom.js";
 // Then this package's undici as the global dispatcher, before anything calls out (run-dispatcher.ts).
 import "./run-dispatcher.js";
 import { Socket } from "node:net";
+import { takeJevPayer } from "../absorbed.js";
 import { setHeld, type Held } from "./held.js";
 import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
@@ -39,6 +40,8 @@ import { startSecretlint } from "../secret-cut.js";
 /** When this module's body began, after every import (secrets.js's too), on the process's own clock from its start
  *  (performance.timeOrigin): its `child.import` step, said at the claim's start, once the run's id is known. */
 const importedMs = performance.now();
+// Who pays for the run's Jev, as its runner said, taken off this environment before anything of the run's starts.
+takeJevPayer();
 // The key scan a checkpoint runs (secret-cut.ts secretsIn) loads secretlint apart: started now, once the imports are done,
 // and not waited for, so it loads while the claim starts; the first checkpoint waits for it, and refuses if it failed.
 startSecretlint();
@@ -172,6 +175,7 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
         stillHolds: async () => (await channel.call("runner", "stillHolds", [])) === true,
         // The runner's ledger written before the run's end reads its late stop (its runner's flush, bounded there).
         ledgerSettled: () => channel.call("runner", "ledgerSettled", []),
+        clientsAttached: (attached) => channel.post("runner", "clients", [attached]),
         live: (reader) => void (read = reader),
         // Its first model request, told to its runner's claim reserve (run-child-host.ts starting).
         modelAsked: () => channel.post("runner", "asked", []),

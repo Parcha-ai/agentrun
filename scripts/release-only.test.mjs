@@ -133,6 +133,11 @@ test("verify's verdict on a release-only plan: its own classification, the any p
   for (const job of REQUIRED) for (const result of ['skipped', 'failure', 'cancelled', undefined]) {
     assert.equal(verifyVerdict({ classification: release, exclude: expected, expected, results: { ...ok, [job]: result } }).pass, false, `${job} ${result}`);
   }
+  // A pull request may leave the lean pool's shards to the merge queue; nothing else, and only skipped.
+  const without = { ...ok, 'test-lean': 'skipped' };
+  assert.equal(verifyVerdict({ classification: release, exclude: expected, expected, results: without, event: 'pull_request' }).pass, true);
+  assert.equal(verifyVerdict({ classification: release, exclude: expected, expected, results: without, event: 'merge_group' }).pass, false);
+  for (const results of [{ ...without, 'test-lean': 'failure' }, { ...without, test: 'skipped' }]) assert.equal(verifyVerdict({ classification: release, exclude: expected, expected, results, event: 'pull_request' }).pass, false);
   for (const job of SKIPPED) for (const result of ['failure', 'cancelled', undefined]) {
     assert.equal(verifyVerdict({ classification: release, exclude: expected, expected, results: { ...ok, [job]: result } }).pass, false, `${job} ${result}`);
   }
@@ -194,7 +199,7 @@ test("ci.yml: the plan leaves out the any pool's shards and the jobs that test c
   assert.equal(jobs.test.strategy.matrix.shard, '${{ fromJSON(needs.plan.outputs.test_shards) }}');
   const excluded = anyShards(repo).map(({ shard }) => shard);
   assert.deepEqual(testMatrix(testShards(repo)), ['checks', 'packages', 'source', ...excluded]);
-  // serve-postgres and console are also left out of a pull request the changes job finds reaches neither (ci-changes.test.mjs).
+  // serve-postgres and console are also left out of a pull request that picks no test or path of theirs (ci-changes.test.mjs).
   for (const job of SKIPPED) {
     assert.equal(jobs[job].if.split(' && ')[0], "needs.plan.outputs.release_only != 'true'", job);
     assert.ok([jobs[job].needs].flat().includes('plan'), job);
@@ -203,29 +208,21 @@ test("ci.yml: the plan leaves out the any pool's shards and the jobs that test c
 
   const verify = jobs.verify;
   assert.equal(verify.if, 'always()');
-  assert.deepEqual(verify.needs, [...REQUIRED, ...SKIPPED]);
-  const general = "needs.plan.outputs.release_only != 'true'", releasePath = "needs.plan.outputs.release_only == 'true'";
-  assert.ok(verify.steps.every((step) => step.if === general || step.if === releasePath), 'every step is on one path or the other');
+  assert.deepEqual([...REQUIRED, ...SKIPPED].filter((job) => !verify.needs.includes(job)), []);
+  // Its first step judges every job on every run (ci-changes.test.mjs runs it); each later one is the release-only path's.
+  const releasePath = "needs.plan.outputs.release_only == 'true'";
+  const [gate, ...own] = verify.steps;
+  assert.equal(gate.if, undefined);
+  assert.ok(own.every((step) => step.if === releasePath));
   const result = Object.fromEntries(verify.needs.map((job) => [job, `\${{ needs.${job}.result }}`]));
-  // The general path: every needed job succeeded and the plan cut nothing. A skipped job, or a cut matrix, fails it.
-  const [gate] = verify.steps.filter((step) => step.if === general);
-  const names = Object.fromEntries(Object.entries(gate.env).map(([name, value]) => [value, name]));
-  for (const job of verify.needs) assert.ok(names[result[job]], `the general path reads ${job}'s result`);
-  assert.equal(gate.env.EXCLUDE, '${{ needs.plan.outputs.test_exclude }}');
-  const green = Object.fromEntries([...verify.needs.map((job) => [names[result[job]], 'success']), ['EXCLUDE', '[]']]);
-  assert.equal(bash(gate.run, green), 0, 'all green passes');
-  for (const job of verify.needs) for (const value of ['skipped', 'failure', 'cancelled', '']) {
-    assert.notEqual(bash(gate.run, { ...green, [names[result[job]]]: value }), 0, `${job} ${value || 'empty'} fails the general path`);
-  }
-  assert.notEqual(bash(gate.run, { ...green, EXCLUDE: JSON.stringify(anyShards(repo)) }), 0, 'a cut matrix fails the general path');
   // The release-only path: this job checks the change out and runs the classification itself, with every result.
-  const own = verify.steps.filter((step) => step.if === releasePath);
   assert.ok(own.some((step) => /^actions\/checkout@/.test(step.uses ?? '')), 'verify checks the change out in its own job');
   const base = own.find((step) => step.id === 'base');
   assert.equal(base.run, plan.steps.find((step) => step.id === 'base').run, 'from the base the plan read');
   const check = own.at(-1);
   assert.equal(check.run, 'node scripts/release-only.mjs --base "$BASE" --verify');
   assert.equal(check.env.BASE, '${{ steps.base.outputs.sha }}');
+  assert.equal(check.env.EVENT, '${{ github.event_name }}');
   assert.equal(check.env.EXCLUDE, '${{ needs.plan.outputs.test_exclude }}');
   const read = { PLAN: 'plan', CHANGES: 'changes', RESULT: 'test', LEAN_SHARDS: 'test-lean', POSTGRES: 'serve-postgres', CONSOLE: 'console', IMPORT_WASM: 'import-wasm' };
   for (const [name, job] of Object.entries(read)) assert.equal(check.env[name], result[job], `${name} is ${job}'s result`);

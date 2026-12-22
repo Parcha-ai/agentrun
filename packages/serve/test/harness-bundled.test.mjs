@@ -74,7 +74,7 @@ test("agentrun-serve install-harness --list names the harnesses it installs by n
   const run = (args) => spawnSync(process.execPath, [CLI, "install-harness", ...args], { cwd: dir, encoding: "utf8", env, timeout: 60_000 });
   const listed = run(["--list"]);
   assert.equal(listed.status, 0, listed.stderr);
-  assert.deepEqual(listed.stdout.trim().split("\n"), ["goose", "cursor", "agy", ...acp.BUNDLED_RECIPES]);
+  assert.deepEqual(listed.stdout.trim().split("\n"), ["goose", "cursor", "agy", "muse", "grok", ...acp.BUNDLED_RECIPES]);
   // The names it lists are the ones its refusal names.
   const other = run(["codex", "--data", join(dir, "data")]);
   assert.equal(other.status, 2);

@@ -51,7 +51,8 @@ export const GOOSE_ALLOW_FILE = Object.freeze({ path: '.config/goose/permission.
 export const GOOSE_ANNOUNCES = Object.freeze({ tool: '_meta.goose.toolCall.toolName' });
 export const CURSOR_ANNOUNCES = Object.freeze({ tool: 'rawInput.toolName', server: 'rawInput.providerIdentifier', args: 'rawInput.args' });
 export const AGY_ANNOUNCES = Object.freeze({ tool: 'name', prefix: 'mcp_agentrun_', extras: Object.freeze(['toolSummary']) });
-const shipped = (style) => (style === 'cursor' ? { announces: CURSOR_ANNOUNCES, quirks: { permissionTie: 'title' } } : style === 'antigravity' ? { announces: AGY_ANNOUNCES, quirks: { permissionTie: 'title' } } : { announces: GOOSE_ANNOUNCES, allowFile: GOOSE_ALLOW_FILE });
+export const MUSE_ANNOUNCES = Object.freeze({ tool: 'name', prefix: 'mcp__agentrun__' });
+const shipped = (style) => (style === 'cursor' ? { announces: CURSOR_ANNOUNCES, quirks: { permissionTie: 'title' } } : style === 'antigravity' ? { announces: AGY_ANNOUNCES, quirks: { permissionTie: 'title' } } : style === 'muse' ? { announces: MUSE_ANNOUNCES, quirks: { permissionTie: 'toolCallId' } } : { announces: GOOSE_ANNOUNCES, allowFile: GOOSE_ALLOW_FILE });
 
 /** The fake agent as a recipe: its config written to `dir`. `fake`: the fake's config (fake-acp-agent.mjs). */
 export function fakeRecipe(dir, fake, recipe = {}) {

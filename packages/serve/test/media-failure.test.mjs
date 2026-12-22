@@ -35,7 +35,7 @@ test("the runner's log line names which refusal a refused submit was, and never 
 test("a media failure's class is the caller's for its program or input, and ours for the catalog, an output or a refused submit", () => {
   const refused = [
     { kind: "program" }, { kind: "sequential" }, { kind: "inline_data" }, { kind: "arguments" }, { kind: "disk_path" },
-    { kind: "model_unknown" }, { kind: "model_input" }, { kind: "prompt_empty" }, { kind: "catalog_query" },
+    { kind: "model_unknown" }, { kind: "model_input" }, { kind: "content_policy" }, { kind: "prompt_empty" }, { kind: "catalog_query" },
     { kind: "submission" }, { kind: "submission", gate: "input_media_unreadable" }, { kind: "submission", gate: "moderation_blocked" },
     { kind: "model_not_listed", model: "demo/x" }, { kind: "input_fields", model: "demo/x" },
     { kind: "save_path" }, { kind: "save_extension" }, { kind: "save_exists" },
