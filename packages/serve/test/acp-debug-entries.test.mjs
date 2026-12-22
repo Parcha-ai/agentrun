@@ -194,6 +194,30 @@ test("Muse on a gateway of other models: its proxy is given the model's own outp
   assert.deepEqual([offer?.available, offer?.default_model, offer?.models, offer?.ready_models], [true, runs[0], runs, runs]);
 });
 
+test("on serve's gateway, Goose's, agy's, Muse's and Grok's proxies are given the headers that name the run and its attempt; on a provider's own endpoint, none", { timeout: 60_000 }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
+  const { gatewayHeadersOf, REQUEST_METADATA_ENV } = await import("../dist/request-metadata.js");
+  const data = join(await scratch(t), "agents");
+  await standIn(data, "goose", recording.GOOSE_PIN, "goose");
+  await standIn(data, "agy", recording.AGY_PIN, "antigravity");
+  await standIn(data, "muse", recording.MUSE_PIN, "muse");
+  await grokStandIn(data);
+  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key", ANTHROPIC_API_KEY: "fake-test-key", [REQUEST_METADATA_ENV]: JSON.stringify({ run_id: "run_1", turn: 1, attempt: 2 }) };
+  const headers = gatewayHeadersOf(env);
+  assert.ok(headers && Object.keys(headers).length > 0);
+  const calls = (globalThis[RECORDS] ??= []);
+  const given = async (id, model) => {
+    calls.length = 0;
+    await harnessTable(env)[id].adapter(env, { model, models: { getModel: () => undefined } });
+    return calls.map((call) => call.headers);
+  };
+  assert.deepEqual(await given("muse", META), [headers]);
+  assert.deepEqual(await given("agy", GEMINI), [headers]);
+  assert.deepEqual(await given("grok", GROK), [headers]);
+  assert.deepEqual(await given("goose", { provider: "agent-model", modelId: MODEL }), [headers]);
+  assert.deepEqual(await given("goose", { provider: "anthropic", modelId: MODEL }), [undefined]);
+});
+
 test("Grok on the gateway: its proxy is given the model's own output ceiling here, and a person is offered its default and the host's models the gateway lists", { timeout: 60_000 }, async (t) => {
   const gateway = createServer((_request, response) => response.setHeader("content-type", "application/json").end(JSON.stringify({ data: ["grok-4.7", "openai/gpt-6.1-sol"].map((id) => ({ id })) })));
   await new Promise((up) => gateway.listen(0, "127.0.0.1", up));

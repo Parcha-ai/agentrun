@@ -11,11 +11,11 @@ import * as acp from "../../../run-adapters-acp/dist/index.js";
 
 export * from "../../../run-adapters-acp/dist/index.js";
 
-/** Where the records are kept: `{ factory, debug, maxOutputTokens }` per call, in order. */
+/** Where the records are kept: `{ factory, debug, maxOutputTokens, headers }` per call, in order. */
 export const RECORDS = Symbol.for("agentrun.test.acp-adapter-calls");
 const records = () => (globalThis[RECORDS] ??= []);
 const recorded = (factory) => (options) => {
-  records().push({ factory, debug: options?.debug, maxOutputTokens: options?.maxOutputTokens });
+  records().push({ factory, debug: options?.debug, maxOutputTokens: options?.maxOutputTokens, headers: options?.provider?.headers });
   return acp[factory](options);
 };
 
@@ -34,4 +34,4 @@ export const gooseAdapter = recorded("gooseAdapter");
 export const cursorAdapter = recorded("cursorAdapter");
 export const agyAdapter = recorded("agyAdapter");
 export const museAdapter = recorded("museAdapter");
-export const grokAdapter = (options) => (records().push({ factory: "grokAdapter", debug: options?.debug, maxOutputTokens: options?.maxOutputTokens }), { check: () => [] });
+export const grokAdapter = (options) => (records().push({ factory: "grokAdapter", debug: options?.debug, maxOutputTokens: options?.maxOutputTokens, headers: options?.provider?.headers }), { check: () => [] });
