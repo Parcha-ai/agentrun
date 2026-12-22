@@ -297,6 +297,10 @@ test('a helper whose environment carries a loader variable the agent was not sta
     [4105, 'LD_PRELOAD=/srv/run/s1/h/x.so'],
     [SUPER.pid, 'BASH_ENV=/srv/run/s1/h/x.sh'],
     [4107, 'GIT_CONFIG_COUNT=1'],
+    [4101, 'OPENSSL_CONF=/srv/run/s1/h/x.cnf'],
+    [4101, 'OPENSSL_MODULES=/srv/run/s1/h'],
+    [4101, 'OPENSSL_ENGINES=/srv/run/s1/h'],
+    [4107, 'GCONV_PATH=/srv/run/s1/h'],
   ]) assert.equal(strayWith({ [pid]: [...ENVS[pid], added] })?.pid, pid, added);
   // Read as the kernel holds it: a name twice is judged each time.
   assert.equal(strayWith({ [AGENT]: [...AGENT_ENV, 'LD_PRELOAD='], [4105]: [...ENVS[4105], 'LD_PRELOAD=', 'LD_PRELOAD=/srv/run/s1/h/x.so'] })?.pid, 4105, 'a second LD_PRELOAD');

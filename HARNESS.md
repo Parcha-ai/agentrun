@@ -711,8 +711,8 @@ and its digest matches. Its recipe is `packages/run-adapters-acp/recipes/muse.js
 
 The built-in `grok` harness runs xAI's Grok Build CLI, version 2.0.25 (`GROK_PIN`), on Anthropic's Messages API, on
 models of the server's model gateway. Its recipe is `packages/run-adapters-acp/recipes/grok.json`. Its owner installs it
-with `agentrun harness install grok`: the pinned binary is downloaded and checked by its sha256, then run once, with no
-network and a HOME of its own, to unpack the runtime it carries. The install keeps the runtime's Node and Grok's agent
+with `agentrun harness install grok`: the pinned binary is downloaded and checked by its sha256, then run once, its
+proxy variables at a closed port and a HOME of its own, to unpack the runtime it carries. The install keeps the runtime's Node and Grok's agent
 host, checks them against the pin's digest, and leaves `<data>/harnesses/grok/grok` and
 `<data>/harnesses/grok/runtime/<hash>` read-only. It is listed once both are there and match. Before each start the
 binary's sha256, the runtime's digest and the sizes and times its `.unpacked` list names are checked again: a runtime

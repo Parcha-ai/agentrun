@@ -36,9 +36,9 @@ export interface AcpHelper {
 }
 
 /** The environment variables that make a program load or run code other than its file's: a preload, a library or module
- *  path, a script a shell sources, git config. The same program with the same arguments runs other code under one, so a
+ *  path, a script a shell sources, git config, an OpenSSL config or module folder (Node reads OPENSSL_CONF). The same program with the same arguments runs other code under one, so a
  *  helper is matched by its environment too. A trailing `*` names every variable whose name starts so. */
-export const LOADER_VARIABLES = ["NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "ENV", "LD_*", "GIT_CONFIG*", "GIT_EXEC_PATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB"] as const;
+export const LOADER_VARIABLES = ["NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "ENV", "LD_*", "GIT_CONFIG*", "GIT_EXEC_PATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "GCONV_PATH"] as const;
 const isLoader = (name: string) => LOADER_VARIABLES.some((each) => (each.endsWith("*") ? name.startsWith(each.slice(0, -1)) : name === each));
 
 /** A helper with its program resolved on this host: `exe` its real path and `file` that file, both undefined when it is
