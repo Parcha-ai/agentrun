@@ -107,6 +107,34 @@ test('a steer placed with no turn in flight starts a turn of its own, which the 
   assert.match(said(events), /echo: [^]*and the dates$/, 'the model answered it');
 });
 
+test('two messages at once right after a stop, one of them the message the stop left unread or neither: the model is handed each once', async (t) => {
+  for (const [name, ids] of [['unread first', ['req-1', 'req-2']], ['unread second', ['req-2', 'req-1']], ['two new', ['req-2', 'req-3']]]) {
+    const { s, store, key, events, seen, started, release } = await session(t, `step:at-once-${ids.join('-')}`);
+    await s.send('go');
+    await started;
+    await s.steer('words of req-1', 'req-1');
+    const stopped = s.interrupt();
+    release();
+    await stopped;
+    assert.equal(s.state, 'open_turn', name);
+    await Promise.all(ids.map((id) => s.steer(`words of ${id}`, id)));
+    for (let end = await s.turnEnd(); ; ) {
+      assert.equal(end.status, 'completed', name);
+      const next = await s.turnEnd();
+      if (next === end) break;
+      end = next;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(pendingSubmissions(foldSession(key, await store.read(key))), [], `${name}: nothing left pending`);
+    const handed = seen.map((m) => m.text).join('\n');
+    for (const id of new Set(['req-1', ...ids])) {
+      assert.equal(handed.split(`words of ${id}`).length - 1, 1, `${name}: ${id} handed to the CLI once: ${JSON.stringify(seen)}`);
+      assert.ok(events.some((e) => e.type === 'message_taken' && e.ids.includes(id)), `${name}: the session said the model took ${id}`);
+    }
+    await s.close();
+  }
+});
+
 test('a steer placed as the turn ends, at every point of its ending: the model is handed it once, and the turn the session reports then covers it', async (t) => {
   // From the call's end through the turn's last write: the steer lands mid-turn, as the drive's inbox closes, or after.
   for (const delay of [0, 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 200]) {

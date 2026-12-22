@@ -215,6 +215,8 @@ export class ClaudeAttachHub implements AttachTap {
     this.take(shown.uuid);
     this.last = shown.type === 'result' ? 'result' : 'turn';
     this.sessionId = shown.session_id;
+    // A prompt a stop left unread is sent again under its own id: its clients drew it the first time.
+    if (shown.type === 'user' && this.recent.some((one) => one.message.uuid === shown.uuid)) return;
     if (shown.type !== 'result') {
       const bytes = Buffer.byteLength(JSON.stringify(shown));
       this.recent.push({ message: shown, bytes });

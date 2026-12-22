@@ -704,11 +704,13 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       };
       // A drive that was halted (an interrupt) holds the session no more: the next turn opens a fresh one, on the same
       // writer (the adapter never opens the session itself).
+      let opening: ReturnType<typeof open> | undefined;
       const ready = async () => {
         if (session.phase === "closed") throw new Error("agentrun-harness-claude: the session is closed");
         // A turn a steer started meanwhile is waited for too.
         while (turning() && session.running) await session.running;
-        if (drive.signal.aborted && !io.signal.aborted) drive = await open();
+        // Two that wait here at once get one drive: a second would not hold what is written through the first.
+        if (drive.signal.aborted && !io.signal.aborted) drive = await (opening ??= open().finally(() => (opening = undefined)));
       };
 
       // The session's host port (AdapterSession.port): the host's own requests beside the CLI's (a learned workflow's node)
@@ -775,7 +777,18 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
             const placed = folded.effectOrder.some((e) => e.name === "place" && e.placed.includes(submissionId));
             if (placed) {
               const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
-              if (lostPrompts(folded, [submissionId], transcript).length === 0) io.onEvent({ type: "message_taken", ids: [submissionId] });
+              if (lostPrompts(folded, [submissionId], transcript).length === 0) {
+                io.onEvent({ type: "message_taken", ids: [submissionId] });
+                return kick();
+              }
+            }
+            // A person's message the CLI never read before a stop left its turn open: the turn that carries it starts now
+            // (recoveryUserTurn). The runner's own text starts none: it goes with the person's next message.
+            if (session.state === "open_turn" && !turning() && !RUNNER_ID.test(submissionId)) {
+              await ready();
+              // A message that came meanwhile started the turn: it carries this one too.
+              if (!turning()) void run();
+              return;
             }
             kick();
             return;

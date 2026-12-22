@@ -127,11 +127,11 @@ export function createTurnMessages(live: {
   };
 
   /** A client stopped the turn (its Esc): what the model took of what was steered into it went with the turn, and holds the
-   *  run back no longer. The runner's own text it never took is given back, its answer the next turn (cliSteerAnswered). A
-   *  person's message it never took stays: the run's end opens the run again with it. */
+   *  run back no longer. One it never took is given back, to be placed again (cliSteerAnswered): a person's message starts
+   *  the next turn, on the run as it stands; the runner's own text waits for the person's next message. */
   const steerAfterStop = (): string | undefined => {
     steeredIn.splice(0, steeredIn.length, ...steeredIn.filter((id) => !takenIds.has(id)));
-    return steeredIn.every((id) => cliSteers.get(id)?.origin?.kind === "server") ? steeredIn.shift() : undefined;
+    return steeredIn.shift();
   };
 
   function rememberIdle(requestId: string, steering: Promise<void>) {

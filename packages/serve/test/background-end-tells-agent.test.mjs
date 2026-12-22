@@ -107,7 +107,17 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
           // As the real sessions read while a turn runs: open_turn is a turn a stop or a crash left (session-controller.ts).
           phase = "idle";
         },
-        ...(steers ? { async steer(text, id, mode, how) { state.steers.push({ text, id, mode, how }); if (PLACED_AFTER[steers] && state.steers.length === 1) await turn.then(() => quiet(PLACED_AFTER[steers])); if (steers === "taken" || steers === true) io.onEvent({ type: "message_taken", ids: [id] }); } } : {}),
+        ...(steers ? { async steer(text, id, mode, how) {
+          // Placed again after a stop: a person's message starts the next turn, the runner's own text starts none (claude-agent's session).
+          if (phase === "open_turn" && how?.origin?.kind !== "server" && state.steers.some((one) => one.id === id)) {
+            state.sends.push({ text, how, again: true });
+            turn = Promise.resolve({ status: "completed" });
+            phase = "idle";
+            io.onEvent({ type: "message_taken", ids: [id] });
+            return answer("Answer.");
+          }
+          state.steers.push({ text, id, mode, how }); if (PLACED_AFTER[steers] && state.steers.length === 1) await turn.then(() => quiet(PLACED_AFTER[steers])); if (steers === "taken" || steers === true) io.onEvent({ type: "message_taken", ids: [id] });
+        } } : {}),
         turnEnd: () => turn,
         async recover() {}, async interrupt() {}, async close() {},
       };
@@ -291,6 +301,29 @@ test("an Esc after the model took a person's message stops the turn alone: the r
   void run.ended.then(() => (ended = true));
   await quiet(600);
   assert.deepEqual([ended, box.procs[0].running, run.sends.length], [false, true, 1]);
+  await run.release();
+});
+
+test("an Esc before the model read a person's message: the message is the next turn, once, and the run stays held, its command alive", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  box.start("1", "npm run dev", "");
+  box.start("2", "bash suite.sh", "");
+  armBackground(box.hands);
+  const run = await scenario(t, { box, open: true, steers: "untaken" });
+  await until(() => run.sends.length === 1, "the job's turn");
+  // The runner's own text is unread too: it holds nothing back, and starts no turn by itself.
+  box.end("2", 1, "failed\n");
+  await until(() => run.steers.length === 1, "the end steered");
+  const body = { text: "and this", message_id: "m-1" };
+  const { id } = await run.store.command("run-1", { kind: "steer", body });
+  await run.loop.command({ id, kind: "steer", body });
+  await until(() => run.steers.length === 2, "the message steered");
+  run.esc();
+  let ended = false;
+  void run.ended.then(() => (ended = true));
+  await until(() => run.sends.length === 2, "the message's own turn");
+  await quiet(600);
+  assert.deepEqual([ended, box.procs[0].running, run.sends.length, run.sends[1].text, run.sends[1].again], [false, true, 2, "and this", true]);
   await run.release();
 });
 
