@@ -219,7 +219,7 @@ export interface Held {
   /** Account operations run on the runner. Filing needs just the layout, and a send's approval check only the reasons. */
   emailKind(): Promise<ServerKind | undefined>;
   emailChecks(args: Record<string, unknown>, previous: readonly string[]): Promise<string | undefined>;
-  emailCall(name: string, args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
+  emailCall(name: string, args: Record<string, unknown>, callId?: string, signal?: AbortSignal): Promise<ToolExecutionResult>;
   /** One email_send call of the claim's own run put to the server's email hook (learning-judge.ts emailSendOf), by the
    *  runner, which names the run and its agent itself: its event id `<run id>:<call_id>`. The run's process holds no
    *  secret to sign it with. Unjudged for a run whose revision grants no email_send. */

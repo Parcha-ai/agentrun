@@ -1,7 +1,9 @@
 // The same tool bindings as a run process, over a runner with its own claim and local fixtures.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { duplexPair } from "node:stream";
 import { test } from "node:test";
+import { approvalCardDigest } from "../dist/approval-card.js";
 import { saveCalendar } from "../dist/calendar/address.js";
 import { FAUX_CALENDAR, startIcsFaux } from "../dist/calendar/ics-faux.js";
 import { calendarRegistrations } from "../dist/calendar/tools.js";
@@ -9,19 +11,29 @@ import { saveAccount } from "../dist/email/account.js";
 import { emailRegistrations, sendAsks } from "../dist/email/tools.js";
 import { setHeld } from "../dist/runner/held.js";
 import { heldRedactor } from "../dist/runner/redact.js";
-import { isolatedHeldFor } from "../dist/runner/run-child-host.js";
+import { Channel } from "../dist/runner/run-channel.js";
+import { isolatedHeldFor, runChannel } from "../dist/runner/run-child-host.js";
 import { accountBody, FAUX_EMAIL, mailbox, saved, sawOf } from "./email-support.mjs";
 import { agent, answered, call, clientOwnerSession, follow, serve } from "./support.mjs";
 
 function runner(t, tools, launch = {}, toolSettings = {}) {
   const rows = new Map();
+  const settings = new Map();
   const store = {
     sealedKeys: { get: async key => rows.get(key), put: async (key, value) => rows.set(key, value) },
-    settings: { get: async () => undefined },
+    settings: {
+      get: async key => settings.get(key),
+      putIfAbsent: async (key, value) => {
+        if (!settings.has(key)) settings.set(key, value);
+        return settings.get(key);
+      },
+    },
     commands: async () => [],
   };
   const sealKey = randomBytes(32);
-  const reads = { claim: { runId: "sample", epoch: 1 }, run: { agentId: "sample" }, launch, revision: { kind: "agentic", body: { tools, toolSettings } }, claimed: {} };
+  const claim = new AbortController();
+  const mailStop = new AbortController();
+  const reads = { claim: { runId: "sample", epoch: 1 }, signal: claim.signal, mailStop, run: { agentId: "sample" }, launch, revision: { kind: "agentic", body: { tools, toolSettings } }, claimed: {} };
   const side = isolatedHeldFor({ store, sealKey, env: {}, mcpLoopback: true }, reads, heldRedactor(text => text), () => {});
   setHeld(side.held);
   t.after(() => {
@@ -29,9 +41,131 @@ function runner(t, tools, launch = {}, toolSettings = {}) {
     return side.release();
   });
   const host = { store: {}, redact: text => text };
-  const call = (name, args) => [...emailRegistrations(host), ...calendarRegistrations(host)].find(tool => tool.name === name).execute(args, { callId: "sample" }, {});
-  return { store, sealKey, held: side.held, call, host };
+  const call = (name, args, abortSignal) => [...emailRegistrations(host), ...calendarRegistrations(host)].find(tool => tool.name === name).execute(args, { callId: "sample" }, { abortSignal });
+  return { store, sealKey, held: side.held, call, host, claim, mailStop, release: side.release };
 }
+
+async function delayedMail(t, name, args, pattern, interrupt, layout = "standard") {
+  const ack = Promise.withResolvers();
+  const faux = await mailbox(t, { layout, smtpAck: pattern === "SMTP" ? ack.promise : undefined });
+  faux.seed({ from: "sender@example.com", subject: "Topic", text: "First", messageId: "<topic@example.com>" });
+  const run = runner(t, [name]);
+  await saveAccount(run.store, run.sealKey, accountBody(faux));
+  if (name === "email_send") {
+    const card = approvalCardDigest(name, args);
+    run.store.commands = async () => [{ kind: "approve", refused: null, body: { approval: "sample", card } }];
+  }
+  const [socket, peer] = duplexPair();
+  const channel = runChannel(socket, () => {}, undefined, { mailStop: run.mailStop });
+  const worker = new Channel(peer);
+  t.after(() => { channel.close(); worker.close(); });
+  // Keep the runner's own promise so we can check its outcome after the caller has gone away.
+  let operation;
+  channel.expose("held", (method, args) => {
+    const answer = run.held[method](...args);
+    if (method === "emailCall") operation = answer;
+    return answer;
+  });
+  setHeld(worker.remote("held"));
+  const resume = pattern === "SMTP" ? ack.resolve : faux.hold(pattern);
+  const tool = new AbortController();
+  const pending = run.call(name, args, interrupt === "tool" ? tool.signal : undefined);
+  try {
+    await t.waitFor(() => assert.ok(pattern === "SMTP" ? faux.sent().length : faux.commands().some(command => pattern.test(command))), { timeout: 10_000 });
+    if (interrupt === "worker") {
+      channel.close();
+      worker.close();
+      await assert.rejects(pending, /closed/);
+    } else if (interrupt === "release") await run.release();
+    else if (interrupt === "claim") run.claim.abort();
+    else if (interrupt === "tool") {
+      tool.abort();
+      // An ordered round trip puts the tool's cancellation ahead of the lookup result.
+      await worker.call("held", "emailMode", []);
+    }
+  } finally {
+    resume();
+  }
+  return { faux, result: await (interrupt === "worker" ? operation : pending), retry: () => run.call(name, args) };
+}
+
+const letter = { to: ["sender@example.com"], subject: "Re: Topic", text: "Thanks" };
+const reply = { ...letter, in_reply_to: "<topic@example.com>" };
+
+test("cancellation during the approval check leaves that approval available", async t => {
+  const faux = await mailbox(t);
+  const run = runner(t, ["email_send"]);
+  await saveAccount(run.store, run.sealKey, accountBody(faux));
+  const tool = new AbortController();
+  run.store.commands = async () => {
+    tool.abort();
+    return [{ kind: "approve", refused: null, body: { approval: "sample", card: approvalCardDigest("email_send", letter) } }];
+  };
+  assert.equal((await run.call("email_send", letter, tool.signal)).isError, true);
+  assert.equal(faux.sent().length, 0);
+  assert.equal(JSON.parse((await run.call("email_send", letter)).output[0].text).sent, true);
+  assert.equal(faux.sent().length, 1);
+});
+
+for (const interrupt of ["worker", "claim", "release", "tool"]) {
+  test(`an approved reply waiting for references stops before delivery (${interrupt})`, async t => {
+    const { faux, result } = await delayedMail(t, "email_send", reply, /SEARCH/i, interrupt);
+    assert.equal(faux.sent().length, 0);
+    assert.equal(result.isError, true);
+    assert.match(result.output[0].text, /cancelled/);
+  });
+}
+
+test("an approved reply delivers once when its lookup completes normally", async t => {
+  const { faux, result, retry } = await delayedMail(t, "email_send", reply, /SEARCH/i);
+  assert.equal(JSON.parse(result.output[0].text).sent, true);
+  assert.equal(faux.messages("Sent").length, 1);
+  assert.equal((await retry()).isError, true);
+  assert.equal(faux.sent().length, 1);
+});
+
+test("a released claim cannot append a draft after resolving its thread", async t => {
+  const { faux, result } = await delayedMail(t, "email_draft", reply, /SEARCH/i, "release");
+  assert.equal(faux.messages("Drafts").length, 0);
+  assert.equal(result.isError, true);
+});
+
+for (const [layout, pattern, write] of [["standard", /SEARCH/i, "CREATE"], ["standard", /^SELECT /i, "UID MOVE"], ["gmail", /^SELECT /i, "UID STORE"]]) {
+  test(`filing stops before the next mailbox write (${write})`, async t => {
+    const { faux, result } = await delayedMail(t, "email_file", { message_id: reply.in_reply_to, to: "Projects", archive: true }, pattern, "claim", layout);
+    assert.equal(result.isError, true);
+    assert.ok(!faux.commands().some(command => command.startsWith(write)));
+    assert.equal(faux.messages("INBOX").length, 1);
+  });
+}
+
+test("cancellation after delivery skips the Sent copy and keeps the approval spent", async t => {
+  const { faux, result, retry } = await delayedMail(t, "email_send", letter, /^LIST /i, "tool");
+  const answer = JSON.parse(result.output[0].text);
+  assert.equal(answer.sent, true);
+  assert.match(answer.note, /no copy was filed/);
+  assert.equal(faux.messages("Sent").length, 0);
+  assert.equal((await retry()).isError, true);
+  assert.equal(faux.sent().length, 1);
+});
+
+test("release while SMTP is confirming delivery preserves success without starting a copy", async t => {
+  const { faux, result } = await delayedMail(t, "email_send", letter, "SMTP", "release");
+  const answer = JSON.parse(result.output[0].text);
+  assert.equal(answer.sent, true);
+  assert.match(answer.note, /no copy was filed/);
+  assert.equal(faux.sent().length, 1);
+  assert.deepEqual(faux.commands(), []);
+});
+
+test("an already started Sent copy keeps its outcome when a claim ends", async t => {
+  const { faux, result } = await delayedMail(t, "email_send", letter, /^APPEND /i, "release");
+  const answer = JSON.parse(result.output[0].text);
+  assert.equal(answer.sent, true);
+  assert.equal(answer.note, undefined);
+  assert.equal(faux.messages("Sent").length, 1);
+  assert.equal(faux.sent().length, 1);
+});
 
 test("the runner answers a granted mailbox search in the launch's thread and gives only the filing kind", async t => {
   const faux = await mailbox(t);

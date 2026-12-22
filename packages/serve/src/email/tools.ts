@@ -25,7 +25,7 @@ import { type EmailMode, emailModeOf, emailSendOf, type HostVerdict } from "../l
 import { stopRun } from "../paid-calls.js";
 import { EMAIL_ANSWER_MAX_CHARS, emailError, emailText } from "./answer.js";
 import { archiveDescription, EMAIL_ADDRESS, EMAIL_DESCRIPTIONS, EMAIL_DRAFT, EMAIL_FILE, EMAIL_READ, EMAIL_SEARCH, EMAIL_SEND, fileDescription, LIMIT_DEFAULT, LIMIT_MAX, OUTSIDE_THREAD, RELAYED_NO_MAILBOX, RELAYED_SEND_DESCRIPTION, SEND_CAP, type ServerKind } from "./names.js";
-import { addressKey, composed, foundOf, type ImapSession, inThread, involves, MailError, type MailHead, type MailMessage, neverSentTo, READ_BYTES, readOf, SEARCH_BYTES, SENT_HEADER, smtpSend, TOOL_SOCKET_TIMEOUT_MS, withImap } from "./mail.js";
+import { addressKey, checkMailActive, composed, foundOf, type ImapSession, inThread, involves, MailError, type MailHead, type MailMessage, neverSentTo, READ_BYTES, readOf, SEARCH_BYTES, SENT_HEADER, smtpSend, TOOL_SOCKET_TIMEOUT_MS, withImap } from "./mail.js";
 
 type MailHost = Pick<ToolHost, "store" | "sealKey" | "toolSettings" | "startedBy" | "now" | "emailFake"> & { hold?: (values: string[]) => void };
 
@@ -171,6 +171,7 @@ class Mail {
     private readonly held: { view?: Promise<ThreadView> } = {},
     /** The run's clock (a template eval case's `now`): the Date of what it drafts or sends. Absent: the real clock. */
     readonly now?: Date,
+    readonly signals?: readonly AbortSignal[],
   ) {}
 
   /** The thread as read once a run (none when the run reads the whole account). A failure to read it (the server out of
@@ -233,13 +234,14 @@ class Mail {
 /** `work` in one IMAP session of the run's account, the thread's ids read first (they open mailboxes of their own). It waits
  *  on the server TOOL_SOCKET_TIMEOUT_MS: a thread's search by In-Reply-To, unindexed, takes minutes on a large mailbox. */
 async function withMail<T>(mail: Mail, work: (session: ImapSession) => Promise<T>): Promise<T> {
+  checkMailActive(mail.signals);
   return withImap(
     mail.account,
     async (session) => {
       await mail.thread(session);
       return work(session);
     },
-    { socketTimeoutMs: TOOL_SOCKET_TIMEOUT_MS },
+    { socketTimeoutMs: TOOL_SOCKET_TIMEOUT_MS, signals: mail.signals },
   );
 }
 
@@ -381,6 +383,7 @@ async function send(mail: Mail, args: Record<string, unknown>, runId: string) {
   // The thread it answers, read first; a mail server that can't be read leaves the reply threaded by In-Reply-To alone.
   const references = letter.inReplyTo ? await withMail(mail, (session) => referencesOf(session, mail, letter.inReplyTo!)).catch(() => [letter.inReplyTo!]) : undefined;
   const built = await composed({ from: mail.account.address, ...letter, ...(references ? { references } : {}), headers: { [SENT_HEADER]: runId }, ...(mail.now ? { date: mail.now } : {}) });
+  checkMailActive(mail.signals);
   const { rejected } = await smtpSend(mail.account, [...letter.to, ...letter.cc], built.raw);
   // Some refused, the rest taken: sent to those, said by name, and nobody sent to again.
   const refused = rejected.length ? `not delivered to ${rejected.join(", ")}: the mail server refused them` : undefined;
@@ -626,7 +629,7 @@ function emailTool(name: string, host: ToolHost, kind?: ServerKind, relayed = fa
     description: relayed && name === EMAIL_SEND ? RELAYED_SEND_DESCRIPTION : filing ? fileDescription(kind) : tool.description,
     parameters: { type: "object", additionalProperties: false, properties, required: tool.required } as unknown as TSchema,
     replay: tool.replay,
-    execute: async (args, api) => {
+    execute: async (args, api, context) => {
       try {
         if (!opens(host)) return forModel(`${name}: the email tools run on the runner, which this run is not on.`, { isError: true });
         // A server that sends through its host (email-hook.ts), read at each call: email_send goes to the host, and the
@@ -644,8 +647,9 @@ function emailTool(name: string, host: ToolHost, kind?: ServerKind, relayed = fa
           if (name !== EMAIL_SEND) return forModel(`${name}: ${RELAYED_NO_MAILBOX}.`, { isError: true });
           return await relayedSend(host, given, api.callId);
         }
-        if (!host.sealKey) return heldOrThrow(name).emailCall(name, given, api?.callId);
-        return emailCall(host, name, given, host.where.ref.id);
+        const signal = context?.abortSignal;
+        if (!host.sealKey) return heldOrThrow(name).emailCall(name, given, api?.callId, signal);
+        return emailCall(host, name, given, host.where.ref.id, signal ? [signal] : []);
       } catch (error) {
         return emailFailure(name, error);
       }
@@ -654,12 +658,13 @@ function emailTool(name: string, host: ToolHost, kind?: ServerKind, relayed = fa
 }
 
 /** Execute one account tool where the runner holds the password. Only the bounded model answer leaves. */
-export async function emailCall(host: MailHost, name: string, args: Record<string, unknown>, runId: string) {
+export async function emailCall(host: MailHost, name: string, args: Record<string, unknown>, runId: string, signals?: readonly AbortSignal[]) {
   try {
+    checkMailActive(signals);
     const account = await accountOf(host);
     if (!account) return forModel(`${name}: ${NO_ACCOUNT}`, { isError: true });
     if (!fakeHeld(host, account)) return forModel(`${name}: this eval run reads only its case's fake mailbox, and the server's email account is another.`, { isError: true });
-    const mail = new Mail(account, await scopeOf(host, name), threadOf(host), host.now);
+    const mail = new Mail(account, await scopeOf(host, name), threadOf(host), host.now, signals);
     const answer = await TOOLS[name]!.run(mail, args, runId);
     return forModel(emailText(answer as Record<string, unknown>));
   } catch (error) {
