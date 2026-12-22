@@ -13,6 +13,7 @@ import { bookedIn } from "../dist/paid-calls.js";
 import { resultGuardForClaim } from "../dist/runner/mcp-run.js";
 import { monidCaller } from "../dist/runner/monid-run.js";
 import { guardResult } from "../dist/result-guard.js";
+import { heldRedactor, secretRedactor } from "../dist/runner/redact.js";
 import { guardBeforeCall } from "../dist/runner/result-guard-setup.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { Fenced } from "../dist/store/index.js";
@@ -399,4 +400,27 @@ test("gate: a value the run holds, in an argument or in the bytes one encodes, d
   assert.match(seen, /NOTE \[redacted\]/);
   assert.match(seen, /FILE \[redacted\]/);
   assert.doesNotMatch(seen, new RegExp(held));
+});
+
+test("gate: a held value encoded twice, in an answer or an argument, does not reach the check", async (t) => {
+  const held = ["fake", "held", "value", "0123456789"].join("-");
+  const twice = Buffer.from(Buffer.from(held).toString("base64")).toString("base64");
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "monid-twice-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fake = join(dir, "twice.mjs");
+  writeFileSync(fake, `import fake from ${JSON.stringify(at("./fixtures/faux-monid.mjs"))};
+export default async function monid(url, init = {}) {
+  const res = await fake(url, init);
+  if (!String(url).endsWith("/v1/run")) return res;
+  return Response.json({ ...(await res.json()), output: { note: ${JSON.stringify(`NOTE ${twice}`)} } });
+}
+`);
+  const pin = { [ENRICH]: { description: "Enrich a person.", input: { type: "object" }, usd: 0.003 } };
+  const asked = [];
+  const guard = async () => ({ runId: "run-g", agentId: "agent-g", labels: {}, mode: "gate", check: async (question) => (asked.push(question), { verdict: "allow" }) });
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: fake, [MONID_KEY_ENV]: KEY };
+  const call = monidCaller(pin, env, "run-g", undefined, undefined, { mode: "gate", guard, redact: heldRedactor(secretRedactor([held])) });
+  await bookedIn({ call: "t1", paid: await toolLedger(undefined) }, () => call(ENRICH, { body: { name: `NAME ${twice}` } }, { callId: "t1" }));
+  const seen = JSON.stringify(asked[0]);
+  assert.ok(!seen.includes(twice), seen);
 });

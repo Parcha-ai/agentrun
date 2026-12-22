@@ -25,6 +25,7 @@
 import type { McpGatewayOptions } from "../mcp-gateway.js";
 import { checkedArguments } from "../tool-quotas.js";
 import { guardBeforeCall, type SetUpGuard } from "./result-guard-setup.js";
+import { requestCut } from "./redact.js";
 import { guardResult, RESULT_CHECK_MS, type ResultGuardMode } from "../result-guard.js";
 import { errLine } from "../line-out.js";
 import { logLine } from "../print.js";
@@ -366,6 +367,10 @@ export type MonidCheck = { readonly mode: ResultGuardMode; readonly guard: () =>
  *  schema in `pin`. */
 function checkedAnswers(call: MonidCall, check: MonidCheck, runId: string | undefined, pin: MonidPinBody): MonidCall {
   const setUp = guardBeforeCall(check.mode, check.guard, runId);
+  // Cut as the run's own copy is by the time its model reads it: by the redactor, then as every model request is
+  // (redact.ts requestCut), which reads a held value through its encodings. So the check reads nothing the model would not.
+  const asRequested = requestCut(check.redact);
+  const cut = (text: string) => asRequested(check.redact(text));
   return async (name, args, context) => {
     // Before the call, so in gate a check that can't be set up sends and charges nothing.
     const guard = await setUp(MONID_PROVIDER, name);
@@ -374,8 +379,8 @@ function checkedAnswers(call: MonidCall, check: MonidCheck, runId: string | unde
     // Shaped first, so bytes a field encodes are redacted as the text they hold.
     const shaped = checkedArguments(args ?? {}, monidSchemaOf(pin, name), ARGUMENTS_VIEW);
     const json = JSON.stringify(shaped);
-    const redacted = check.redact(json);
-    const ask = { surface: "mcp" as const, server: MONID_PROVIDER, tool: name, arguments: redacted === json ? shaped : redacted, text: check.redact(JSON.stringify(answer)), runId: guard.runId, agentId: guard.agentId, labels: guard.labels };
+    const redacted = cut(json);
+    const ask = { surface: "mcp" as const, server: MONID_PROVIDER, tool: name, arguments: redacted === json ? shaped : redacted, text: cut(JSON.stringify(answer)), runId: guard.runId, agentId: guard.agentId, labels: guard.labels };
     const deps = { ...guard, ...(guard.mode === "gate" && context.signal ? { signal: context.signal } : {}) };
     const started = Date.now();
     let checked = await guardResult(ask, deps);
