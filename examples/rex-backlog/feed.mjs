@@ -498,7 +498,7 @@ async function act({ what, id }) {
   else if (what === "close") state.closed.add(id);
   else if (what === "search") state.search ??= "";
   else if (what === "reply") state.typing ??= { id, text: "" };
-  else if (what === "send" && state.typing?.text.trim()) { const { text } = state.typing; state.typing = undefined; await (card ? ask("/message", { ticket: id, text }) : ask("/post", { text, reply_to: id })); await fresh(); }
+  else if (what === "send" && state.typing?.text.trim()) { const { text } = state.typing; state.typing = undefined; await (card ? ask("/message", { ticket: id, text, chat: true }) : ask("/post", { text, reply_to: id })); await fresh(); }
   else if (what === "vote") { const [post, option] = id.split(" "); await ask("/vote", { post, option: Number(option) }); await fresh(); }
   else if (what === "poll") Object.assign(state, { page: undefined, tab: "all", scroll: 0, list: [] });
   else if (what === "like" && !card) { await ask("/like", { post: id }); await fresh(); }

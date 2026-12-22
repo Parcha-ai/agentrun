@@ -18,7 +18,7 @@ export class Timeline {
     for (const p of people) this.join(p);
   }
 
-  join(person) { this.people.set(person.id, { ...person, left: MOST }); }
+  join(person) { this.people.set(person.id, { ...person, left: person.id === "you" ? Infinity : MOST }); }
 
   find(id) { return this.posts.find((p) => p.id === String(id).replace(/^#/, "")) ?? fail(`there is no post ${id}`); }
   handle(id) { return this.people.get(id).handle; }

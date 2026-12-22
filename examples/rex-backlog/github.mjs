@@ -55,6 +55,7 @@ export function openGitHub(shop, repo) {
       return pull(had ?? (await ask().catch(() => new Promise((r) => setTimeout(r, 3000)).then(ask))).number);
     },
     comment: (card, text) => api("POST", `issues/${card.pr.number}/comments`, { body: text }),
-    merge: (card) => api("PUT", `pulls/${card.pr.number}/merge`, { merge_method: "merge" }),
+    /** Merges the commit the board tested, or nothing. */
+    merge: (card) => api("PUT", `pulls/${card.pr.number}/merge`, { merge_method: "merge", sha: card.head }),
   };
 }

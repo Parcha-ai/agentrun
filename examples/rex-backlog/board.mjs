@@ -19,7 +19,7 @@ const REST_MS = 15_000; // between an agent's breaks
 const SETTLE_MS = 4_000; // after a message, a run's old end is not a new one
 const PULL_MS = 5_000; // between two looks at a pull request
 const ISSUES_MS = 15_000; // between two looks for new issues
-const CHECKS_MS = 60_000; // a pull request with no check by then has none
+const CHECKS_MS = 60_000; // a push whose checks GitHub has not listed by then needs somebody to look
 
 /** A run an open terminal holds reads working and idle once its turn is over. */
 const over = (run) => run.status === "completed" || (run.status === "working" && run.state === "idle");
@@ -60,11 +60,18 @@ export class Board {
     }) };
   }
 
-  /** A fix's checks in a word. GitHub lists none for a moment after a push, or the last push's: until it has this one's they are running. */
+  /** A fix's checks in a word. GitHub lists none for a moment after a push, or the last push's: until it has this one's they are running. Only a repository without a workflow has none to wait for. */
   checks(card) {
     if (!card.pr) return undefined;
     const known = verdict(card.pr.checks), settling = this.now() - card.pushed < CHECKS_MS;
-    return settling && (!known || card.pr.sha !== card.head) ? "running" : known;
+    if (card.pr.state !== "merged" && (card.pr.sha !== card.head || (!known && card.checked))) return "running";
+    return known ?? (settling ? "running" : undefined);
+  }
+  /** Why checks that should be here by now are not, if they are not. */
+  late(card) {
+    if (this.checks(card) !== "running" || this.now() - card.pushed < CHECKS_MS) return undefined;
+    if (card.pr.sha !== card.head) return "its branch on GitHub is not the commit its agent handed in";
+    return verdict(card.pr.checks) ? undefined : "GitHub has started no check for it; see that Actions is on for the repository";
   }
 
   /** The cards named, or every card `among` takes when none is. */
@@ -76,14 +83,23 @@ export class Board {
   start(ids) {
     this.since ??= this.now();
     const cards = this.pick(ids, ["backlog"]);
+    for (const card of ids?.length ? cards : this.cards) card.quiet = false;
     for (const card of cards) if (card.want === "backlog") {
       card.asked = undefined; // what waited on the main agent before the pause is told to it again
       if (card.stage === "review") this.ready(card);
     }
     return this.want(cards, "work", "in progress");
   }
-  pause(ids) { return this.want(this.pick(ids, ["working", "blocked", "review"]), "backlog", "back in the backlog"); }
-  cancel(ids) { return this.want(this.pick(ids, ["backlog", "working", "blocked", "review"]), "cancelled", "cancelled"); }
+  pause(ids) {
+    this.hush(ids);
+    return this.want(this.pick(ids, ["working", "blocked", "review"]), "backlog", "back in the backlog");
+  }
+  cancel(ids) {
+    this.hush(ids);
+    return this.want(this.pick(ids, ["backlog", "working", "blocked", "review"]), "cancelled", "cancelled");
+  }
+  /** An agent whose fix is merged may be on a break: it stops too, until the next start. */
+  hush(ids) { for (const card of this.pick(ids, ["done"])) card.quiet = card.stage === "done"; }
   want(cards, want, words) {
     const moved = cards.filter((c) => c.stage !== "done" && c.want !== "cancelled");
     for (const card of moved) card.want = want;
@@ -91,11 +107,18 @@ export class Board {
     return `${moved.length ? `${list(moved)} ${words}.` : "Nothing moved."}${kept.length ? ` ${list(kept)} already done or cancelled.` : ""}`;
   }
 
+  /** Sends to an agent's run, as it was when it was read: an answer goes to that question alone, and nothing else is ever taken as one. */
+  async send(card, content, run = this.runs.get(card.run)) {
+    const asked = run?.pending?.question && run.pending.asked_at, rests = run && (over(run) || ended(run));
+    await this.api("POST", `/runs/${card.run}/messages`, { content, ...(asked ? { question_asked_at: asked } : run?.status === "working" && !rests && { expect_mode: "steer" }), ...(rests && card.auth && { mcp_auth: card.auth }) }); // a run that ended has lost its key
+    return Boolean(asked);
+  }
+
   async message(id, text, from) {
     const [card] = this.pick([id], []);
     if (card.want !== "work" || !card.run || card.stage === "done") fail(`#${card.id} has no agent at work: it is ${this.column(card)}`);
-    await this.api("POST", `/runs/${card.run}/messages`, { content: text });
-    this.timeline?.settle(card.id, text);
+    const answered = await this.send(card, text).catch((error) => { throw error.status === 412 ? Object.assign(new Error(`#${card.id} moved on as you wrote, so it was not sent: look at it, and say it again`), { status: 412 }) : error; });
+    if (answered) { this.timeline?.settle(card.id, text); card.early = undefined; }
     if (from && card.stage === "review") await this.note(card, `asked for a change: ${text}`, from);
     Object.assign(card, { stage: null, messages: (card.messages ?? 0) + 1, hold: this.now() + SETTLE_MS, says: `told: ${text}`, said_at: this.now() });
     return `Sent to #${card.id}.`;
@@ -108,11 +131,31 @@ export class Board {
     return said;
   }
 
+  /** What the person writes under a ticket's post. A fix that is in review or merged stays so: its agent only hears it. */
+  async reply(id, text) {
+    const [card] = this.pick([id], []);
+    if (!["review", "done"].includes(this.column(card))) return this.answer(id, text);
+    card.mail.push(`@you replied to what you did on your ticket: ${text}`);
+    return `#${card.id} gets it${card.quiet ? " once the team is back at work" : ""}.`;
+  }
+
+  /** The person's answer to an agent's poll. The agent asks a moment after it posts one, so until then the answer waits here. */
+  async decide(by, text) {
+    const [card] = this.pick([by], []), open = this.timeline.asking(by);
+    if (this.runs.get(card.run)?.pending?.question) {
+      try { return await this.answer(by, text); } catch (error) { if (error.status !== 412) throw error; }
+    }
+    const option = open.poll.options.findIndex((o) => o.text === text) + 1;
+    if (option) this.timeline.vote("you", open.id, option);
+    card.early = text;
+    return `#${card.id} gets it when it asks.`;
+  }
+
   /** The person's vote in an agent's poll is their answer to it. */
   vote(id, option) {
     const { by, poll } = this.timeline.find(id), picked = poll?.options[option - 1];
     if (!picked || poll.closed_at) fail(`there is no open choice ${option} in ${id}`);
-    return this.answer(by, picked.text);
+    return this.decide(by, picked.text);
   }
 
   /** Something said about a fix, on its pull request where it has one. */
@@ -145,7 +188,7 @@ export class Board {
     const checks = this.checks(card);
     if (checks === "running" || checks === "fail") {
       card.told = false; // whoever was refused hears again when the checks are through
-      fail(`#${card.id} is not ready to merge: its checks on GitHub ${checks === "fail" ? "failed and it goes back to its agent" : "are still running. You will hear when they are through"}`);
+      fail(`#${card.id} is not ready to merge: its checks on GitHub ${checks === "fail" ? "failed and it goes back to its agent" : `are ${this.late(card) ? `not here: ${this.late(card)}` : "still running. You will hear when they are through"}`}`);
     }
     card.merging = true;
     try {
@@ -169,7 +212,7 @@ export class Board {
   }
 
   merged(card, by) {
-    Object.assign(card, { want: "work", stage: "done", by, says: "merged", said_at: this.now() });
+    Object.assign(card, { want: "work", stage: "done", quiet: card.want === "backlog", by, says: "merged", said_at: this.now() });
     if (by !== "Main agent") this.news.push(`The person merged #${card.id}. There is nothing left to do on it.`);
     if (this.cards.every((c) => ["done", "cancelled"].includes(this.column(c)))) this.news.push("Every ticket is done or cancelled.");
   }
@@ -193,6 +236,9 @@ export class Board {
     }
     if (card.stage !== "review" || card.told) return;
     const checks = this.checks(card);
+    const late = this.late(card);
+    if (late && late !== card.late) this.news.push(`#${card.id} ${card.title} is waiting for its checks: ${late}. Tell the person.`);
+    card.late = late;
     if (checks === "running") return;
     card.told = true;
     if (checks !== "fail") return this.ready(card);
@@ -235,16 +281,16 @@ export class Board {
   async bring(card) {
     const run = this.runs.get(card.run);
     await this.follow(card);
-    if (card.want === "work" && run) await this.deliver(card, run);
-    if (card.stage === "done") return;
+    const held = card.want === "backlog" || card.quiet;
+    if (card.want === "work" && !held && run) await this.deliver(card, run);
     if (card.want === "cancelled") {
       if (run && !ended(run)) await this.api("POST", `/runs/${card.run}/cancel`);
       return;
     }
-    if (card.want === "backlog") {
-      if (run && !card.stage && ["queued", "working"].includes(run.status) && !over(run)) {
+    if (held) { // one on a break stops too
+      if (run && !card.paused && ["queued", "working"].includes(run.status) && !over(run)) {
         await this.api("POST", `/runs/${card.run}/stop`);
-        Object.assign(card, { paused: true, says: "paused" });
+        Object.assign(card, { paused: true, ...(!card.stage && { says: "paused" }) });
       }
       return;
     }
@@ -254,30 +300,36 @@ export class Board {
       Object.assign(card, { run: started.run_id, says: "starting" });
       return;
     }
-    if (!run || card.stage) return;
-    if (card.paused) {
+    if (run && card.paused) {
       if (run.status === "working" && run.state !== "idle") return; // still stopping
-      await this.api("POST", `/runs/${card.run}/messages`, { content: "Carry on with the ticket where you left it." });
-      Object.assign(card, { paused: false, hold: this.now() + SETTLE_MS, says: "carrying on" });
+      await this.send(card, card.stage ? "Carry on with what you were doing." : "Carry on with the ticket where you left it.");
+      Object.assign(card, { paused: false, hold: this.now() + SETTLE_MS, ...(!card.stage && { says: "carrying on" }) });
       return;
     }
+    if (!run || card.stage) return;
     if (this.now() < card.hold) return;
     await this.read(card);
     if (over(run)) return this.finish(card);
     const question = run.pending?.question;
+    if (question && card.early !== undefined && this.timeline?.asking(card.id)) return this.answer(card.id, card.early);
     if (question && card.asked !== run.pending.asked_at) {
       card.asked = run.pending.asked_at;
       this.news.push(`#${card.id} ${card.title} (${card.agent}) is blocked. It asks the person: ${question}`);
     }
   }
 
-  /** Hands an agent its mentions. Never while it waits on the person: it would read a teammate's post as the answer. */
+  /** Hands an agent its mentions. Not while it waits on the person: it would read a teammate's post as the answer. */
   async deliver(card, run) {
     const resting = card.stage === "review" || card.stage === "done";
     if (resting && !card.mail.length && over(run) && this.timeline && card.breaks < breaks.length && this.now() > card.rest) card.mail.push(breaks[card.breaks++](card.who).replace("[timeline] ", ""));
     if (!card.mail.length || card.paused || this.now() < card.hold || (!resting && over(run)) || ["input_required", "failed", "cancelled"].includes(run.status)) return;
     const mail = card.mail.splice(0);
-    await this.api("POST", `/runs/${card.run}/messages`, { content: [...mail.map((text) => `[timeline] ${text}`), `(Your ticket is ${{ working: "in progress", review: "in review", done: "merged" }[this.column(card)] ?? this.column(card)}.)`].join("\n"), ...(ended(run) && card.auth && { mcp_auth: card.auth }) }).catch((error) => { card.mail.unshift(...mail); card.hold = this.now() + SETTLE_MS; throw error; });
+    try { await this.send(card, [...mail.map((text) => `[timeline] ${text}`), `(Your ticket is ${{ working: "in progress", review: "in review", done: "merged" }[this.column(card)] ?? this.column(card)}.)`].join("\n"), run); }
+    catch (error) {
+      card.mail.unshift(...mail); card.hold = this.now() + SETTLE_MS;
+      if (error.status === 412) return; // it asked the person something meanwhile
+      throw error;
+    }
     card.rest = this.now() + REST_MS;
   }
 
@@ -308,7 +360,7 @@ export class Board {
         Object.assign(card, { says: "its pull request did not open; trying again", hold: this.now() + 30_000 });
         throw error;
       });
-      Object.assign(card, { pushed: this.now(), head: git(this.shop, "rev-parse", `ticket-${card.id}`).trim(), looked: 0, told: false });
+      Object.assign(card, { pushed: this.now(), head: git(this.shop, "rev-parse", `ticket-${card.id}`).trim(), checked: Boolean(git(this.shop, "ls-tree", "-r", "--name-only", `ticket-${card.id}`, "--", ".github/workflows").trim()), looked: 0, told: false, late: undefined });
     }
     const { commits, files } = result;
     Object.assign(card, { stage: "review", made: { commits, files }, change: { ...count(files), files: files.length, commits: commits.length, tests: result.tests }, diff: files.map((f) => `diff ${f.path}\n${f.patch}`).join("\n").slice(0, 5000), settled: this.now(), rest: this.now() + 2_000 });
@@ -416,7 +468,7 @@ async function draw({ maker, painter, key }, text) {
 
 async function main() {
   const { AGENTRUN_BASE_URL: base, AGENTRUN_API_KEY: token, BACKLOG_WORK: work = join(here, ".work"), BACKLOG_PORT: port = "7345", BACKLOG_GITHUB: repo, OPENAI_API_KEY: pictures, OPENAI_BASE_URL: maker = "https://api.openai.com/v1", BACKLOG_PICTURE_MODEL: painter = "gpt-6.2-astra" } = process.env;
-  if (!base || !token) throw new Error("set AGENTRUN_BASE_URL and AGENTRUN_API_KEY to the lines agentrun printed at its start");
+  if (!base || !token) throw new Error("set AGENTRUN_BASE_URL and AGENTRUN_API_KEY to your AgentRun server's, as step 2 of README.md does");
   const call = async (method, path, { body, raw, key } = {}) => {
     const res = await fetch(base + path, { method, body: raw ?? (body && JSON.stringify(body)), signal: AbortSignal.timeout(20_000), headers: { authorization: `Bearer ${token}`, "content-type": raw ? "application/octet-stream" : "application/json", ...(key && { "idempotency-key": key }) } });
     if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status} ${(await res.text()).slice(0, 300)}`), { status: res.status });
@@ -495,12 +547,12 @@ async function main() {
       const said = JSON.parse(text);
       if (chat) return said.id === undefined ? send(202) : send(200, await mcp(timeline, said, social, by));
       if (req.url === "/message") {
-        const told = await board.answer(said.ticket, said.text);
+        const told = await (said.chat ? board.reply(said.ticket, said.text) : board.answer(said.ticket, said.text));
         Object.assign(await timeline.post("you", { text: said.text.slice(0, 280) }), { to: timeline.handle(said.ticket) });
         return send(200, { said: told });
       }
       if (req.url === "/vote") return send(200, { said: await board.vote(said.post, said.option) });
-      if (req.url === "/post" && board.timeline.asking(board.timeline.posts.find((p) => p.id === said.reply_to)?.by)?.id === said.reply_to) await board.answer(board.timeline.find(said.reply_to).by, said.text);
+      if (req.url === "/post" && board.timeline.asking(board.timeline.posts.find((p) => p.id === said.reply_to)?.by)?.id === said.reply_to) await board.decide(board.timeline.find(said.reply_to).by, said.text);
       if (req.url === "/post") return send(200, { said: await timeline.post("you", { text: said.text, reply_to: said.reply_to }) });
       if (req.url === "/like") return send(200, { said: timeline.like("you", said.post).id });
       if (req.url === "/approve") return send(200, { said: await board.approve(said.ticket, "You") });

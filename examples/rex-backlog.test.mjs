@@ -90,26 +90,30 @@ test("a ticket's prompt says where the code is, whose commits they are, and how 
 });
 
 /** A board over an AgentRun that is only its runs: the test sets each run's state, and the calls move it as the server would. */
-function world(t, { files = RIGHT, github, body = "Links work.", step = 10_000, ...more } = {}) {
-  const shop = shopCopy(t), runs = new Map(), calls = [], told = [];
+function world(t, { files = RIGHT, github, body = "Links work.", step = 10_000, bare, ...more } = {}) {
+  const shop = shopCopy(t);
+  if (bare) { git(shop, "rm", "-rq", ".github"); git(shop, "commit", "-q", "-m", "No workflow"); }
+  const runs = new Map(), calls = [], told = [];
   let clock = 0;
   const api = async (method, path, body) => {
     if (path.startsWith("/runs?")) return { runs: [...runs.values()].map((run) => ({ ...run })) };
     if (path.endsWith("/timeline")) return { rows: [{ kind: "text_block", text: "Reading the file" }] };
     if (path.endsWith("/usage")) return { lines: [{ meter: "tokens", model: "gpt-6.3-astra" }] };
     const [, , id, action] = path.split("/");
-    calls.push([method, path, body?.content]);
+    calls.push([method, path, body?.content, body]);
     if (action === "runs") {
       const run = { run_id: `run-${body.labels.ticket}`, status: "working", state: "running" };
       runs.set(run.run_id, run);
       return run;
     }
-    Object.assign(runs.get(id), { stop: { status: "input_required", state: "idle", pending: { kind: "stopped" } }, cancel: { status: "cancelled" }, messages: { status: "working", state: "running", pending: undefined } }[action]);
+    const run = runs.get(id), mode = run.pending?.kind === "question" ? "answer" : run.status === "working" ? "steer" : "follow_up";
+    if (body?.question_asked_at && body.question_asked_at !== run.pending?.asked_at || body?.expect_mode && body.expect_mode !== mode) { calls.pop(); throw Object.assign(new Error("412 precondition_failed"), { status: 412 }); }
+    Object.assign(run, { stop: { status: "input_required", state: "idle", pending: { kind: "stopped" } }, cancel: { status: "cancelled" }, messages: { status: "working", state: "running", pending: undefined } }[action]);
     return {};
   };
   const two = [slug, money].map((c) => ({ ...c, body: () => ({}) }));
   const board = new Board({ tickets: two, shop, batch: "b", api, github: github?.(shop), fix: async () => ({ bundle: hand(shop, files), body }), tell: async (text) => told.push(text), now: () => (clock += step), ...more });
-  return { board, runs, calls, told, shop, github: board.github, columns: () => board.view().cards.map((c) => c.column) };
+  return { board, runs, calls, told, shop, wait: (ms) => { clock += ms; }, github: board.github, columns: () => board.view().cards.map((c) => c.column) };
 }
 
 test("start gives each ticket one run; pause stops them, and a start after it carries the same runs on", async (t) => {
@@ -300,6 +304,33 @@ test("a fix is not merged before the checks of its last push are through", async
   assert.deepEqual(at.merged, [7]);
 });
 
+test("a fix whose own checks never came is not merged, however long that is", async (t) => {
+  for (const seen of [{ checks: PASS, sha: "somebody else's push" }, { checks: [] }]) {
+    const w = await handed(t, { step: 1000 }), { at } = w.github;
+    Object.assign(at, seen);
+    w.wait(300_000);
+    await w.board.tick(); await w.board.tick();
+    assert.equal(w.board.view().cards[0].pr.checks, "running");
+    await assert.rejects(w.board.approve("8"), seen.sha ? /not the commit its agent handed in/ : /started no check/);
+    assert.deepEqual(at.merged, []);
+    assert.equal(w.told.join().match(/#8 .* is waiting/g).length, 1, "the main agent hears why, once");
+    assert.doesNotMatch(w.told.join(), /ready for review/);
+  }
+});
+
+test("a repository that has no workflow has no check to wait for", async (t) => {
+  const w = await handed(t, { step: 1000, bare: true });
+  w.github.at.checks = [];
+  w.board.cards[0].looked = 0;
+  await w.board.tick();
+  await assert.rejects(w.board.approve("8"), /still running/);
+  w.wait(300_000);
+  await w.board.tick();
+  assert.match(w.told.join(), /ready for review/);
+  await w.board.approve("8");
+  assert.deepEqual(w.github.at.merged, [7]);
+});
+
 test("whoever was refused a merge for its checks hears when they are through", async (t) => {
   const w = await handed(t), { at } = w.github;
   await w.board.tick();
@@ -380,7 +411,7 @@ test("a fix goes to its agent's branch and one pull request, and what other apps
   const pull = { number: 12, url: "https://github.com/you/shop/pull/12", title: "Links", body: "Links work.<!-- app -->\n<sup>An app</sup>", state: "OPEN", mergeable: "MERGEABLE", createdAt: "2027-01-04T10:00:00Z", baseRefName: "main", headRefName: "slug/issue-8", headRefOid: "abc", commits: { nodes: [] }, comments: { nodes: [] },
     last: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2027-01-04T10:00:09Z", completedAt: "2027-01-04T10:00:08Z" }] } } } }] } };
   const calls = fakes(t, { git: "", gh: `case "$*" in *graphql*) cat <<'E'\n${JSON.stringify({ data: { repository: { pullRequest: pull } } })}\nE\n;; *"-X POST"*) echo '{"number":12}';; *"-X PUT"*) echo '{}';; *) echo '[]';; esac` });
-  const github = openGitHub(shop, "you/shop"), card = { ...slug, body_pr: "Links work." };
+  const github = openGitHub(shop, "you/shop"), card = { ...slug, body_pr: "Links work.", head: "abc" };
   card.pr = await github.open(card);
   assert.deepEqual([card.pr.number, card.pr.sha, card.pr.body, card.pr.state], [12, "abc", "Links work.", "open"]);
   assert.deepEqual(card.pr.checks.map(({ name, state, seconds }) => ({ name, state, seconds })), [{ name: "test", state: "pass", seconds: 0 }]);
@@ -388,13 +419,14 @@ test("a fix goes to its agent's branch and one pull request, and what other apps
   await github.merge(card);
   assert.deepEqual(calls("git").filter((l) => / push /.test(l)).map((l) => l.split(" ").pop()), ["ticket-8:refs/heads/slug/issue-8", "ticket-8:refs/heads/slug/issue-8"]);
   assert.deepEqual(calls("gh").filter((l) => /-X P/.test(l)).map((l) => /-X (\S+ \S+)/.exec(l)[1]), ["POST repos/you/shop/pulls", "PUT repos/you/shop/pulls/12/merge"]);
+  assert.match(calls("gh").find((l) => /-X PUT/.test(l)), /-f sha=abc/, "GitHub merges that commit or none");
 });
 
 test("seeding writes to an empty repository or to the shop, and to nothing else", { skip: process.platform === "win32" }, (t) => {
   const dir = mkdtempSync(join(tmpdir(), "rex-backlog-seed-")), hubDir = join(dir, "you");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const listed = JSON.stringify(tickets.map((_, i) => ({ number: i + 1 })));
-  const calls = fakes(t, { gh: `case "$*" in *"-X GET"*issues*) echo '${listed}';; *"-X GET"*) echo '[]';; *) echo '{"html_url":"filed"}';; esac` });
+  const calls = fakes(t, { gh: `case "$*" in *"-X GET"*issues*) echo '${listed}';; *"-X GET"*pulls*) echo '[{"number":70,"head":{"ref":"crumb2/issue-10"}},{"number":71,"head":{"ref":"mine"}}]';; *"-X GET"*) echo '[]';; *) echo '{"html_url":"filed"}';; esac` });
   mkdirSync(hubDir);
   for (const name of ["shop.git", "other.git"]) execFileSync("git", ["init", "-q", "--bare", "-b", "main", join(hubDir, name)]);
   const env = { ...process.env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.file://${dir}/.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/" };
@@ -402,6 +434,7 @@ test("seeding writes to an empty repository or to the shop, and to nothing else"
   const first = seed("you/shop");
   assert.equal(first.status, 0, first.stderr);
   assert.equal(first.stdout.trim().split("\n").length, tickets.length);
+  assert.deepEqual(calls("gh").filter((l) => /PATCH .*pulls/.test(l)).map((l) => /pulls\/(\d+)/.exec(l)[1]), ["70"], "only the team's own are closed");
   assert.equal(seed("you/shop").status, 0);
   assert.deepEqual(log("shop.git"), ["The shop"], "the shop as it was needs no new commit");
   const room = join(dir, "room");
@@ -410,6 +443,18 @@ test("seeding writes to an empty repository or to the shop, and to nothing else"
   const before = calls("gh").length, refused = seed("you/other");
   assert.deepEqual([refused.status, log("other.git"), calls("gh").length], [1, ["Mine"], before]);
   assert.match(refused.stderr, /something else in it/);
+  // What the team merged is the demo's; a commit of your own is not, whatever the package is called.
+  const mine = join(dir, "mine");
+  execFileSync("git", ["clone", "-q", join(hubDir, "shop.git"), mine], { stdio: "ignore" });
+  const merged = (branch) => { git(mine, "checkout", "-q", "-b", branch); writeFileSync(join(mine, "new.txt"), branch); git(mine, "add", "-A"); git(mine, "commit", "-q", "-m", "A fix"); git(mine, "checkout", "-q", "main"); git(mine, "merge", "-q", "--no-ff", "-m", `Merge pull request #1 from you/${branch}`, branch); git(mine, "push", "-q", "origin", "main"); };
+  merged("crumb2/issue-10");
+  assert.equal(seed("you/shop").status, 0);
+  assert.equal(log("shop.git")[0], "Start the shop over");
+  git(mine, "pull", "-q", "origin", "main");
+  writeFileSync(join(mine, "diary.txt"), "mine"); git(mine, "add", "-A"); git(mine, "commit", "-q", "-m", "My notes"); git(mine, "push", "-q", "origin", "main");
+  const kept = seed("you/shop");
+  assert.deepEqual([kept.status, log("shop.git")[0]], [1, "My notes"]);
+  assert.match(kept.stderr, /My notes/);
 });
 
 // The timeline draws with packages of its own: `npm install` in examples/rex-backlog, then this runs too.
@@ -457,7 +502,7 @@ test("two agents cannot answer each other for ever, and the person is answered a
   const { t } = feed();
   for (let i = 0; i < MOST; i++) await t.post("8", { text: "@nickel again" });
   await assert.rejects(t.post("8", { text: "@nickel again" }), /posted enough/);
-  await t.post("you", { text: "@slug still there?" });
+  for (let i = 0; i <= MOST; i++) await t.post("you", { text: "@slug still there?" }); // the limit is the agents'
   await t.post("8", { text: "@you yes" });
 });
 
@@ -510,6 +555,102 @@ test("the person's vote on the timeline is the answer their agent waits for", as
   assert.deepEqual(w.calls.filter(([, p]) => p === "/runs/run-8/messages").map((c) => c[2]), ["Move it"]);
   assert.equal(timeline.find(id).poll.picked, 1);
   assert.throws(() => w.board.vote(id, 1), /no open choice/);
+});
+
+test("an answer to a poll waits for the question, and closes the poll only once it is taken", async (t) => {
+  for (const say of [(b, id) => b.vote(id, 2), (b) => b.decide("8", "Neither, drop it")]) {
+    const { t: timeline } = feed(), w = world(t, { timeline }), sent = () => w.calls.filter(([, p]) => p === "/runs/run-8/messages").map((c) => c[2]);
+    w.board.start(["8"]);
+    await w.board.tick();
+    const { id, poll } = await timeline.poll("8", { question: "Which?", options: ["Keep it", "Move it"] });
+    await w.board.tick();
+    await say(w.board, id);
+    assert.deepEqual([sent(), poll.closed_at], [[], undefined], "nobody has asked yet");
+    // The run asks between two looks at it: the board still reads it as working.
+    Object.assign(w.runs.get("run-8"), { status: "input_required", pending: { kind: "question", question: "Which?", asked_at: "1" } });
+    await say(w.board, id);
+    assert.deepEqual([sent(), poll.closed_at], [[], undefined]);
+    await w.board.tick(); await w.board.tick();
+    assert.equal(sent().length, 1);
+    assert.match(sent()[0], /^(Move it|Neither, drop it)$/);
+    assert.ok(poll.closed_at);
+    assert.equal(poll.picked ?? poll.answer, sent()[0] === "Move it" ? 1 : sent()[0]);
+  }
+});
+
+test("an answer to a question that is gone is not sent as something else, and leaves the poll open", async (t) => {
+  const { t: timeline } = feed(), w = world(t, { timeline });
+  w.board.start(["8"]);
+  await w.board.tick();
+  const { id, poll } = await timeline.poll("8", { question: "Which?", options: ["Keep it", "Move it"] });
+  const run = w.runs.get("run-8");
+  Object.assign(run, { status: "input_required", pending: { kind: "question", question: "Which?", asked_at: "1" } });
+  await w.board.tick();
+  Object.assign(run, { status: "working", pending: undefined });
+  await w.board.vote(id, 1);
+  assert.deepEqual([w.calls.filter(([, p]) => p.endsWith("/messages")).length, poll.closed_at], [0, undefined]);
+});
+
+test("a teammate's post is not sent as the answer to a question asked since the run was read", async (t) => {
+  const w = world(t), sent = () => w.calls.filter(([, p]) => p === "/runs/run-8/messages").length;
+  w.board.start(["8"]);
+  await w.board.tick(); await w.board.tick();
+  w.board.mail("8", "@nickel mentioned you in p1: use dashes");
+  const [card] = w.board.cards, asked = { status: "input_required", pending: { kind: "question", question: "Which?", asked_at: "1" } }, before = { ...w.runs.get("run-8") };
+  Object.assign(w.runs.get("run-8"), asked);
+  await w.board.deliver(card, before);
+  assert.deepEqual([sent(), card.mail.length], [0, 1], "it waits instead");
+  await assert.rejects(w.board.message("8", "Use dashes"), /moved on/);
+  assert.equal(sent(), 0);
+});
+
+test("a word under a ticket that is in review or merged reaches its agent, and moves nothing", async (t) => {
+  const w = world(t), last = () => w.calls.filter(([, p]) => p === "/runs/run-8/messages").at(-1);
+  w.board.cards[0].auth = { timeline: "its key" };
+  w.board.start(["8"]);
+  await w.board.tick();
+  w.runs.get("run-8").status = "completed";
+  await w.board.tick();
+  await w.board.reply("8", "nice one");
+  await w.board.tick(); await w.board.tick();
+  assert.equal(w.columns()[0], "review");
+  assert.match(last()[2], /@you .*nice one/);
+  w.runs.get("run-8").status = "completed";
+  await w.board.tick();
+  await w.board.approve("8");
+  await w.board.reply("8", "thank you");
+  await w.board.tick(); await w.board.tick();
+  assert.equal(w.columns()[0], "done");
+  assert.match(last()[2], /thank you/);
+});
+
+test("a run that is over is handed its key again, whoever writes to it", async (t) => {
+  const w = world(t), auth = { timeline: "its key" };
+  w.board.cards[0].auth = auth;
+  w.board.start(["8"]);
+  await w.board.tick();
+  w.runs.get("run-8").status = "completed";
+  await w.board.tick();
+  await w.board.message("8", "One dash, please", "Main agent");
+  assert.deepEqual(w.calls.at(-1)[3], { content: "One dash, please", mcp_auth: auth });
+});
+
+test("pausing everything stops the agents whose fix is in review or merged too", async (t) => {
+  const { t: timeline } = feed(), w = world(t, { timeline, step: 1000 }), at = (what) => w.calls.filter(([, p]) => p.endsWith(what)).length;
+  w.board.start();
+  await w.board.tick();
+  for (const run of w.runs.values()) run.status = "completed";
+  await w.board.tick();
+  await w.board.approve("8");
+  w.wait(60_000);
+  await w.board.tick(); await w.board.tick();
+  assert.deepEqual([w.columns(), at("/messages")], [["done", "review"], 2], "both are on a break");
+  w.board.pause();
+  await w.board.tick(); w.wait(60_000); await w.board.tick(); await w.board.tick();
+  assert.deepEqual([w.columns(), at("/stop"), at("/messages")], [["done", "backlog"], 2, 2]);
+  w.board.start();
+  await w.board.tick(); await w.board.tick();
+  assert.deepEqual([w.columns(), at("/messages")], [["done", "review"], 4], "and they carry on");
 });
 
 test("mail waits while an agent waits on the person, and reaches one whose ticket is done", async (t) => {
