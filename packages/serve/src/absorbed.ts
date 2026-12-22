@@ -1,3 +1,4 @@
+import { jevRoute } from "./decisions.js";
 import { mcpServerOf } from "./tool-names.js";
 
 /** The providers whose charges this server pays itself, apart from a run's cap (runCap's `absorbs`), named in
@@ -24,12 +25,29 @@ export function ownMcpChargers(saved: Iterable<string>, grants: unknown, ...pins
   return own;
 }
 
+/** The names Jev's charges are booked under: its own, and its biller's. */
+const JEV_CHARGERS: ReadonlySet<string> = new Set(["jev", "typesafe"]);
+
+/** Whether `env` says the server pays for Jev: the operator's route is configured, or the environment holds a key of the
+ *  server's (decisions.ts jevKey). The operator's route is read by its name, not by jevRoute: a run's own process is never
+ *  given the operator's key (runner/run-env.ts), and with no key that route sends nothing. Any other answer is no: on the
+ *  gateway route the run's own model key pays, and a gateway or a key saved in Settings is not in the process's
+ *  environment, so an unknown route may be that one. */
+function serverPaysJev(env: NodeJS.ProcessEnv): boolean {
+  if (env.AGENTRUN_JEV_ROUTE === "operator_gateway") return true;
+  const route = jevRoute(env);
+  return route === "typesafe" || route === "openrouter";
+}
+
 /** The providers a run's cap leaves out: this server's absorbed ones (absorbedProviders) less any name the run's own MCP
- *  servers book under (ownMcpChargers). Absorbing applies only to chargers the platform assigns: an owner's server saved
- *  under an absorbed provider's name never takes its priced steps out of the owner's cap. Names match exactly, as
- *  AGENTRUN_ABSORBED_PROVIDERS writes them. */
-export const platformAbsorbed = (env: NodeJS.ProcessEnv, own: ReadonlySet<string>): ReadonlySet<string> =>
-  new Set([...absorbedProviders(env)].filter((provider) => !own.has(provider)));
+ *  servers book under (ownMcpChargers), and less Jev unless the server is known to pay for it (serverPaysJev): where the
+ *  run's own model key pays, that key's owner is billed, so its decisions draw on the owner's cap. Absorbing
+ *  applies only to chargers the platform assigns: an owner's server saved under an absorbed provider's name never takes
+ *  its priced steps out of the owner's cap. Names match exactly, as AGENTRUN_ABSORBED_PROVIDERS writes them. */
+export const platformAbsorbed = (env: NodeJS.ProcessEnv, own: ReadonlySet<string>): ReadonlySet<string> => {
+  const paysJev = serverPaysJev(env);
+  return new Set([...absorbedProviders(env)].filter((provider) => !own.has(provider) && (paysJev || !JEV_CHARGERS.has(provider))));
+};
 
 /** The providers a claim's cap absorbs (the kernel's runCap `absorbs`): platformAbsorbed less every server the claim's
  *  own MCP tools reach (read from each tool's catalog name, `mcp:<server>/<tool>`; mcp-gateway.ts books a priced step

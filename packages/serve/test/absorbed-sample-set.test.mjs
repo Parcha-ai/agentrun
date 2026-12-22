@@ -203,14 +203,14 @@ for (const pane of [false, true]) {
 }
 
 for (const pane of [false, true]) {
-  test(`a re-served answer read as its serving provider keeps its room, pane=${pane}`, async (t) => {
+  test(`a re-served answer stays the absorbed provider's it was admitted against, pane=${pane}`, async (t) => {
     withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "openai" });
     const { store, claim, harness } = await started(t, { pane });
     const { book, sessions } = await shaped(harness, store, pane);
     await book([request(1, MODEL, 0.5, "openai"), answer(1, 4), request(2, MODEL, 0.5, "openai"), answer(2, 4, { servedHost: "api.anthropic.com" })]);
     const s = await sample(store);
-    const got = await sizes(store, claim, sessions, [0.9, 1, 1.01]);
-    assert.equal(got[0.9], "admitted"); assert.equal(got[1], "admitted"); assert.notEqual(got[1.01], "admitted");
+    const got = await sizes(store, claim, sessions, [5, 5.01]);
+    assert.equal(got[5], "admitted"); assert.notEqual(got[5.01], "admitted");
   });
   test(`a charge labelled absorbed and booked to another provider still counts, pane=${pane}`, async (t) => {
     withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "openai" });

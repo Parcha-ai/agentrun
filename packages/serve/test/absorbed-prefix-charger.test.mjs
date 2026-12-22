@@ -14,7 +14,11 @@ import { launchBody } from "../dist/run-launch.js";
 import { runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { runUsageOverStore, usageJournalSample } from "../dist/run-usage.js";
 import { servedProviderOfHost } from "../dist/model-charger.js";
+import { claimAbsorbed } from "../dist/absorbed.js";
+import { jevRoute } from "../dist/decisions.js";
 import { storeOn } from "./store-helpers.mjs";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+const { decisionKey } = await import("../dist/workflow/decisions.js");
 import { cpu, evidence } from "./turn-evidence.mjs";
 import { withEnv } from "./support.mjs";
 
@@ -122,16 +126,16 @@ for (const pane of [false, true]) {
     assert.equal(got[0.5], "admitted"); assert.notEqual(got[0.51], "admitted");
   });
 
-  // Reverse: label anthropic (served host), request charged_by openai; a kernel with no servedBy books openai (absorbed).
-  // The server counts $4; the kernel counts none. Fail-closed: $1 fits, $1.01 not.
-  test(`a label the server counts and a charger the cap absorbs, pane=${pane}`, async (t) => {
+  // Admitted against openai (absorbed), served by anthropic, on a kernel with no servedBy: the server's whole $4, by its
+  // label and by the cap, so a $5 cap keeps $5.
+  test(`an absorbed admission answered elsewhere leaves the cap whole with no servedBy, pane=${pane}`, async (t) => {
     withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "openai" });
     const { store, claim, harness } = await started(t, { pane });
     const { book, sessions } = await shaped(harness, store, pane);
     await book([request(1, MODEL, 0.5, "openai"), answer(1, 4, { servedHost: "api.anthropic.com" })]);
     const s = await sample(store);
-    const got = await sizes(store, claim, sessions, [1, 1.01], OPENAI, false);
-    assert.equal(got[1], "admitted"); assert.notEqual(got[1.01], "admitted");
+    const got = await sizes(store, claim, sessions, [5, 5.01], OPENAI, false);
+    assert.equal(got[5], "admitted"); assert.notEqual(got[5.01], "admitted");
   });
 
   // R8: request anthropic, served by api.openai.com (absorbed both sides) $4; turn 2 openai in flight at the sample,
@@ -160,17 +164,15 @@ for (const pane of [false, true]) {
     assert.notEqual(got[1.01], "admitted"); assert.notEqual(got[4.5], "admitted");
   });
 
-  // Turn 1 openai $4 (absorbed by both); turn 2 charged openai, served by anthropic, $4. Both sides read turn 2 as
-  // anthropic (the cap's servedBy), so $4 is spent on a $5 cap: $0.90 and $1 fit, $1.01 does not.
-  test(`a re-served answer both sides read as the serving provider keeps its room, pane=${pane}`, async (t) => {
+  // Turn 1 openai $4, turn 2 admitted against openai and served by anthropic, $4: both the server's, so a $5 cap keeps $5.
+  test(`a re-served answer stays the absorbed provider's it was admitted against, pane=${pane}`, async (t) => {
     withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "openai" });
     const { store, claim, harness } = await started(t, { pane });
     const { book, sessions } = await shaped(harness, store, pane);
     await book([request(1, MODEL, 0.5, "openai"), answer(1, 4), request(2, MODEL, 0.5, "openai"), answer(2, 4, { servedHost: "api.anthropic.com" })]);
     const s = await sample(store);
-    const got = await sizes(store, claim, sessions, [0.9, 1, 1.01]);
-    assert.equal(got[0.9], "admitted"); assert.equal(got[1], "admitted");
-    assert.notEqual(got[1.01], "admitted", "never past the cap");
+    const got = await sizes(store, claim, sessions, [5, 5.01]);
+    assert.equal(got[5], "admitted"); assert.notEqual(got[5.01], "admitted", "never past the cap");
   });
 
   // An owner's MCP server named like an absorbed provider (typesafe), granted on the revision: its $3 step is the run's.
@@ -261,8 +263,9 @@ for (const pane of [false, true]) {
     const s = await sample(store);
     await book([answer(2, 3, { servedHost: "api.anthropic.com" })]);
     const b = await store.runs.turnBudget(claim);
-    const got = await sizes(store, claim, sessions, [0.5, 0.51, 1, 1.01]);
-    assert.notEqual(got[1.01], "admitted", "money: past the cap");
+    const got = await sizes(store, claim, sessions, [3.5, 4, 4.01]);
+    // Only turn 1's $1 is the run's: turn 2 was admitted against openai, so its $3 is the server's.
+    assert.equal(got[3.5], "admitted"); assert.notEqual(got[4.01], "admitted", "money: past the cap");
   });
 
   // Bridged reservation charged anthropic (counted), lost at the sample, its kept $0.50 bridging; answered after it $3
@@ -290,4 +293,54 @@ test("the bill keeps every charge", async (t) => {
   const tokens = s.lines.filter((l) => l.meter === "tokens").map((l) => [l.charged_by, l.providerMicros, l.billable, l.absorbed ?? null]);
   assert.equal(tokens.reduce((sum, [, micros]) => sum + micros, 0), 4_500_000, "every charge stays on the usage lines");
   assert.ok(tokens.every(([, , billable]) => billable === true));
+});
+
+for (const pane of [false, true]) {
+  // Admitted against anthropic (absorbed), answered by openai's deployment, $4: the server's, whole. Beside $1 of openai's
+  // own, $1 is spent on a $5 cap: $4 fits, $4.01 does not.
+  test(`a request admitted against an absorbed provider stays the server's when another deployment answers, pane=${pane}`, async (t) => {
+    withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "anthropic" });
+    const { store, claim, harness } = await started(t, { pane });
+    const { book, sessions } = await shaped(harness, store, pane);
+    await book([request(1, ANT, 0.5, "anthropic"), answer(1, 4, { servedHost: "api.openai.com" }), request(2, MODEL, 0.5, "openai"), answer(2, 1)]);
+    const s = await sample(store);
+    const got = await sizes(store, claim, sessions, [4, 4.01], new Set(["anthropic"]));
+    assert.deepEqual([got[4], got[4.01] !== "admitted"], ["admitted", true], JSON.stringify(got) + lines(s));
+  });
+
+  // On the gateway route a decision, and a web ranking, go out on the run's own model key, whose meter the customer is
+  // billed by, whoever the server absorbs: $4 of a $5 cap leaves $1.
+  // A gateway saved in Settings is on the claim's environment alone, so the process reads no route: the same.
+  for (const kind of ["decision", "ranking"]) for (const saved of [false, true]) test(`a ${kind} the run's own model key pays stays inside its cap, saved gateway=${saved}, pane=${pane}`, async (t) => {
+    withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "jev,typesafe", ...(!saved && { AGENT_MODEL_BASE_URL: "https://gateway.example.com" }) },
+      ["AGENTRUN_ABSORBED_PROVIDERS", "AGENT_MODEL_BASE_URL", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_JEV_ROUTE"]);
+    assert.equal(jevRoute(process.env), saved ? undefined : "gateway");
+    const { store, claim, harness } = await started(t, { pane });
+    const { book, sessions } = await shaped(harness, store, pane);
+    const absorbed = claimAbsorbed(process.env, undefined);
+    if (kind === "ranking") await paidStep(store, claim, sessions, "typesafe", 4, absorbed);
+    else {
+      await book([request(1, "decision:d1", 0.5, "typesafe"), answer(1, 4)]);
+      const journal = store.journal(claim);
+      const doc = async (name, value, key) => ({ type: "document.create", record: { id: await journal.mintId(), kind: name, scope: { kind: "session" }, history: "latest", fork: "asOf", ...(key && { key }) }, content: { kind: "base", version: 1, value } });
+      await commitWrites(journal, [await doc("agentrun.decisions.count", { count: 1 }), await doc("agentrun.decisions", { decision_id: "d1", provider: "jev", model: "jev-1.14.0" }, decisionKey(0))], ctx);
+    }
+    const before = await sizes(store, claim, sessions, [1, 1.01], absorbed);
+    const s = await sample(store);
+    const got = await sizes(store, claim, sessions, [1, 1.01, 5], absorbed);
+    assert.deepEqual([before[1.01] !== "admitted", got[1], got[1.01] !== "admitted"], [true, "admitted", true], JSON.stringify({ before, got }) + JSON.stringify(s.lines.filter((l) => l.meter !== "compute_time").map((l) => [l.meter, l.provider, l.charged_by, l.billable, l.providerMicros])));
+  });
+}
+
+// A run's own process is never given the operator's key (run-env.ts), so its route reads as unavailable there.
+test("the operator's route keeps Jev absorbed in a process without the operator's key", () => {
+  const listed = { AGENTRUN_ABSORBED_PROVIDERS: "jev,typesafe,fal" }, base = "https://gateway.example.com";
+  const of = (env) => [...claimAbsorbed({ ...listed, ...env }, undefined)].sort();
+  const all = ["fal", "jev", "typesafe"];
+  assert.deepEqual(of({ AGENTRUN_JEV_ROUTE: "operator_gateway", AGENT_MODEL_BASE_URL: base }), all);
+  assert.deepEqual(of({ TYPESAFE_API_KEY: "k" }), all);
+  assert.deepEqual(of({ OPENROUTER_API_KEY: "k" }), all);
+  assert.deepEqual(of({}), ["fal"]);
+  assert.deepEqual(of({ AGENT_MODEL_BASE_URL: base }), ["fal"]);
+  assert.deepEqual(of({ AGENTRUN_JEV_ROUTE: "run_gateway", AGENT_MODEL_BASE_URL: base }), ["fal"]);
 });

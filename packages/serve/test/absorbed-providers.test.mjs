@@ -15,7 +15,7 @@ test("AGENTRUN_ABSORBED_PROVIDERS names the providers; empty absorbs none", () =
 
 test("a claim's cap absorbs no provider its own MCP servers book under", async () => {
   const { claimAbsorbed } = await import("../dist/absorbed.js");
-  const env = { AGENTRUN_ABSORBED_PROVIDERS: "typesafe,jev" };
+  const env = { AGENTRUN_ABSORBED_PROVIDERS: "typesafe,jev", AGENTRUN_JEV_ROUTE: "operator_gateway" };
   assert.deepEqual([...claimAbsorbed(env, undefined)].sort(), ["jev", "typesafe"]);
   assert.deepEqual([...claimAbsorbed(env, { tools: [{ name: "mcp:typesafe/search" }] })], ["jev"],
     "an owner's server saved as typesafe books its priced steps under typesafe, so they stay under the cap");
@@ -23,6 +23,6 @@ test("a claim's cap absorbs no provider its own MCP servers book under", async (
     "a pinned server left unconnected or out is still the run's own");
   assert.deepEqual([...claimAbsorbed({}, { tools: [{ name: "mcp:typesafe/search" }] })], []);
   const wire = { tools: [{ name: "mcp__fal__run_model" }], catalogOf: (name) => (name === "mcp__fal__run_model" ? "mcp:fal/run_model" : undefined) };
-  assert.deepEqual([...claimAbsorbed({ AGENTRUN_ABSORBED_PROVIDERS: "fal,jev" }, wire)], ["jev"],
+  assert.deepEqual([...claimAbsorbed({ ...env, AGENTRUN_ABSORBED_PROVIDERS: "fal,jev" }, wire)], ["jev"],
     "the session's wire name is read through its catalog name, so the owner's fal stays under the cap");
 });

@@ -1593,9 +1593,9 @@ function prefixSessions(entries: readonly EntryLike[], pane: boolean): ReadonlyM
   return own;
 }
 
-/** Whether either side's charger of a place names a provider in `absorbed`: the line's label (the server's room leaves
- *  it out, store/turn-limits.ts), or the provider of the host that served it, else the request's charged_by (the run
- *  cap's own charger, servedBy ?? charged_by, run-cap.ts: every turn-budget run's cap resolves the serving host). */
+/** Whether any charger of a place names a provider in `absorbed`: the line's label (the server's room leaves it out,
+ *  store/turn-limits.ts), the provider the request was admitted against (the run cap keeps an absorbed one whatever
+ *  deployment served it, run-cap.ts), or the provider of the host that served it. */
 function anyAbsorbed(absorbed: ReadonlySet<string>, ...chargers: unknown[]): boolean {
   return absorbed.size > 0 && chargers.some((charger) => typeof charger === "string" && charger !== "" && absorbed.has(charger));
 }
@@ -1627,7 +1627,7 @@ class JournalPrefixes {
       const cost = data.givenBack || data.unsent ? { usd: 0, atMost: false } : turnCostOf(data);
       if (cost.usd === null || cost.atMost || (billed === null && cost.usd !== 0)) continue;
       const served = typeof data.servedHost === "string" ? servedProviderOfHost(data.servedHost) : undefined;
-      const absorbedHere = anyAbsorbed(this.absorbed, provider, served ?? chargedBy);
+      const absorbedHere = anyAbsorbed(this.absorbed, provider, chargedBy, served);
       const rated = absorbedHere ? 0 : Math.min(remaining, Math.floor(cost.usd * 1e6 * rate));
       if (!Number.isSafeInteger(rated) || rated < 0) continue;
       const figures = this.figures.get(id) ?? new Map<number, number>();
