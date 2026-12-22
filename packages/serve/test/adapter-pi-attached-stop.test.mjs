@@ -120,8 +120,9 @@ async function piRun(t, { attached, failing = false, during }) {
 }
 
 /** What the run reads as now, through its served view: its status and state. */
+const served = async (server) => (await runViewOverStore(server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined })).view;
 const reads = async (server) => {
-  const { view } = await runViewOverStore(server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined });
+  const view = await served(server);
   return [view.status, view.state];
 };
 
@@ -144,9 +145,12 @@ test("a client's stop of an attached pi run ends its turn, not the run: it holds
       assert.equal((await server.runs.get("run-1")).state, "running", "held, not ended");
       // Held, it reads between turns, as a Codex run its client holds does: never waiting on a person after the stop.
       assert.deepEqual(await reads(server), ["working", "idle"], "held after the client's stop: between turns");
+      // The stopped turn finished no answer, so its result has none; the next turn's is served once that one holds.
+      assert.deepEqual((await served(server)).result, { output: null, final_answer: null });
       await sendCommand(server, "run-1", { kind: "steer", body: { text: "Now say this.", message_id: CLIENT_ID } });
       await until(() => seen.holds === 2, "the run holds again after the client's turn", 10_000);
       assert.deepEqual(await reads(server), ["working", "idle"], "held after the client's turn: between turns");
+      assert.match((await served(server)).result.final_answer, /Now say this/);
       // The client leaves: the hold is over, and with nothing more to send, so is the run.
       seen.here = false;
     },
@@ -170,6 +174,10 @@ test("a pi run's hold for its clients lasts until its next turn: pi's next perso
   assert.equal(heldForClients([user, hold, turn]), true, "said after the stopped turn: held from it on");
   assert.equal(heldForClients([user, hold, turn, user]), false, "the client's next turn: that hold is over");
   assert.equal(heldForClients([user, turn]), false, "an interrupted turn with no hold said: none");
+  assert.equal(heldForClients([user, hold, turn, { kind: "agentrun.input", data: {} }]), false, "a trigger's message, pi's turn under the host's kind: that hold is over");
+  // A run's entries come a conversation at a time, the root's first: a subagent's own turns come after a hold they were before.
+  const inRoot = [user, hold, turn].map((entry) => ({ ...entry, conversationId: "root" }));
+  assert.equal(heldForClients([...inRoot, { ...user, conversationId: "child" }]), true, "a subagent's turn ends no hold of the run's");
 });
 
 for (const [kind, summary, outcome] of [["stop", "stopped by a person", "stopped"], ["cancel", "cancelled", "cancelled"]]) {
