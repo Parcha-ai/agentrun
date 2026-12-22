@@ -6,7 +6,7 @@
 //    each start (`.grok/config.toml`): the run's model on Anthropic's Messages API, its base and key read from the
 //    proxy's variables (GROK_PROXY_ENV), never the recipe's; its own update check and remote control off, and every other
 //    request it would send through HTTP(S)_PROXY to a dead loopback port, loopback exempt;
-//  - the agent file `.grok/agents/agentrun.md`, chosen by GROK_AGENT, keeps its model's tools to GetMcpTools and
+//  - the recipe's agent file (its `files`), chosen by GROK_AGENT, keeps its model's tools to GetMcpTools and
 //    CallMcpTool (Grok's `search_tool` and `use_tool`), and Grok's registry with them: a call of any other tool is "not
 //    found" and nothing runs. The proxy takes its built-ins out of a request besides (grok-proxy.ts), and checks every
 //    call an answer holds. GROK_WORKFLOWS=0 keeps its workflows and their Deno off;

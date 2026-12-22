@@ -22,6 +22,8 @@ const [{ harnessIds, harnessOf }, { DATA_ENV }, { providerFor }, grok, { MODEL_P
 const { GROK, GROK_NO_GATEWAY, grokArchives, grokModel, grokOwned } = grok;
 const acp = acpPackage();
 const PLATFORM = archivePlatform();
+/** Whether Grok's pin holds this host's platform: elsewhere (a Mac) it is refused before its install is looked at. */
+const PINNED = Object.hasOwn(acp.GROK_PIN.releases, PLATFORM);
 const OTHER = PLATFORM === "linux-x86_64" ? "linux-aarch64" : "linux-x86_64";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const REAL = process.env.AGENTRUN_TEST_GROK_BINARY;
@@ -42,6 +44,7 @@ test("Grok is one built-in entry: Grok Build on Messages, ACP's promises, a card
   assert.deepEqual(entry.promises, { resume: "load", tool_gate: "permission", billing: "proxy" });
   assert.match(entry.card(env), /under xAI's terms, on a model of AgentRun's model gateway.*Grok's own tools are refused/);
   assert.ok(!harnessIds(env).includes("grok"));
+  if (!PINNED) return assert.match(entry.hidden(env), /^ACP_BINARY_UNPINNED: Grok Build 2\.0\.25 has no release pinned for/);
   assert.match(entry.hidden(env), /HARNESS_NOT_INSTALLED: Grok Build 2\.0\.25 is not installed in .*agentrun harness install grok --data/);
   mkdirSync(join(data, "harnesses", "grok"), { recursive: true });
   writeFileSync(join(data, "harnesses", "grok", "grok"), "#!/bin/sh\necho not grok\n", { mode: 0o755 });

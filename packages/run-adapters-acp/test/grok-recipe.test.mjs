@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { checkGrokRuntime, GROK_PIN, GROK_PROXY_ENV, GROK_SOCKETS, grokConfig, grokFacts, grokHelpers, grokRecipe, installGrok, recipeProblems } from '@parcha/agentrun-harness-acp';
 import { scratch } from './helpers.mjs';
@@ -147,7 +147,9 @@ test('the install unpacks the runtime by running the binary once, drops what the
   // Its Node is checked by its own pin before the tree is.
   const otherNode = await installGrok({ binary, release: { ...release, runtime: { ...release.runtime, nodeSha256: '1'.repeat(64) } }, into: join(dir, 'second') }).catch((error) => error);
   assert.match(otherNode.message, /ACP_BINARY_MISMATCH: the binary at .*node\/bin\/node has sha256/);
-  const installed = await installGrok({ binary, release, into: join(dir, 'install') });
+  // Into a relative folder, as an image's build may name one: run from elsewhere, and its whole paths returned.
+  const installed = await installGrok({ binary, release, into: relative(process.cwd(), join(dir, 'install')) });
+  assert.deepEqual(installed, { binary: join(dir, 'install', 'grok'), runtime: join(dir, 'install', 'runtime') });
   const rt = join(installed.runtime, hash);
   for (const gone of ['deno', 'cursor-worker', 'host-dist/skills', 'host-dist/workflows', 'host-dist/bin/rg', 'host-dist/bin/tree-chunk-napi.linux-x64-gnu-ABC.node']) assert.equal(existsSync(join(rt, gone)), false, gone);
   for (const kept of ['host-dist/bin/xai-grok-agent-host.cjs', 'grok-host-server.node', 'node/LICENSE']) assert.ok(existsSync(join(rt, kept)), kept);

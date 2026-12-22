@@ -16,7 +16,7 @@
 // Before each start the adapter checks the same digest, and every file `.unpacked` lists against it (checkGrokRuntime).
 import { spawn } from "node:child_process";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve as absolute } from "node:path";
 import { ACP_CODES } from "./facts.js";
 import type { GrokRelease } from "./grok-facts.js";
 import { AcpBinaryRefused, treeDigest, verifyPinnedBinaryAsync } from "./pinned-binary.js";
@@ -93,9 +93,11 @@ export async function installGrok(options: GrokInstallOptions): Promise<{ binary
   const { release } = options;
   if (!release.runtime) throw new AcpBinaryRefused(ACP_CODES.binaryUnpinned, "no runtime is pinned for Grok Build on this platform");
   await verifyPinnedBinaryAsync(options.binary, release.sha256);
+  // Whole paths: the binary is run from a folder of its own, where a relative one names nothing.
+  const into = absolute(options.into);
   // Unpacked beside its place, on the same file system: moved there whole, every file's mtime as `.unpacked` lists it.
-  await mkdir(options.into, { recursive: true });
-  const scratch = await mkdtemp(join(options.into, ".unpack-"));
+  await mkdir(into, { recursive: true });
+  const scratch = await mkdtemp(join(into, ".unpack-"));
   try {
     const binary = join(scratch, "grok");
     await copyFile(options.binary, binary);
@@ -136,13 +138,13 @@ export async function installGrok(options: GrokInstallOptions): Promise<{ binary
     await verifyPinnedBinaryAsync(join(dir, NODE), release.runtime.nodeSha256);
     const found = await grokRuntimeDigest(dir);
     if (found !== release.runtime.treeSha256) throw new AcpBinaryRefused(ACP_CODES.binaryMismatch, `Grok Build's runtime unpacked to the tree sha256 ${found}, and the pin is ${release.runtime.treeSha256}`);
-    const runtime = join(options.into, "runtime");
+    const runtime = join(into, "runtime");
     await mkdir(runtime);
     await rename(dir, join(runtime, release.runtime.hash));
-    await rename(binary, join(options.into, "grok"));
-    await chmod(join(options.into, "grok"), 0o555);
+    await rename(binary, join(into, "grok"));
+    await chmod(join(into, "grok"), 0o555);
     await sealTree(runtime, join(runtime, release.runtime.hash, NODE));
-    return { binary: join(options.into, "grok"), runtime };
+    return { binary: join(into, "grok"), runtime };
   } finally {
     await rm(scratch, { recursive: true, force: true }).catch(() => {});
   }
