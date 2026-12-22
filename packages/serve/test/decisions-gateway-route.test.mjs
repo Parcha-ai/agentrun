@@ -441,23 +441,25 @@ for (const route of ["operator_gateway", "run_gateway"]) test(`hosted Jev: ${rou
   assert.match(decisionsOf(env)[0].note, operator ? /operator/i : /run's own/);
 });
 
-test("hosted Jev: the operator refuses a different workflow model before sending and offers only supported pins", async t => {
+for (const route of ["operator_gateway", "run_gateway"]) test(`hosted Jev: ${route} runs jev-1.16.0 alone and refuses any other pin before sending, naming it`, async t => {
   clearEnv(t);
   const { JEV_MODEL } = await import("@parcha/agentrun-web");
-  const gw = await gatewayFor(t, { keys: [OPERATOR] });
-  const env = hosted(gw);
+  assert.equal(JEV_MODEL, "jev-1.16.0");
+  const gw = await gatewayFor(t, { keys: [OPERATOR, RUN_KEY] });
+  const env = hosted(gw, route);
   const runs = [{ id: "run-1", doc: "sample", key: RUN_KEY }];
-  const { journal } = await workflowRuns(t, { gw, env, runs, model: "jev-preview" });
-  assert.deepEqual(gw.requests, []);
-  const { providers } = await decisionProvidersIn(env);
-  assert.deepEqual(providers.jev.capabilities.models, [JEV_MODEL, "jev-1.14.0"]);
-  assert.match(JSON.stringify(journal), /pins the model jev-preview/);
-  await assert.rejects(providers.jev.decide({ label: "x", kind: "judge", questions: QUESTION, state: {}, model: "jev-preview" }, CTX()),
-    e => e.code === "invalid_request" && e.unsent && e.message.includes("operator route serves only " + JEV_MODEL));
-  assert.deepEqual(gw.requests, []);
   const offer = decisionsOf(env)[0];
-  assert.deepEqual(offer.models, [JEV_MODEL, "jev-1.14.0"]);
-  assert.equal(offer.closed, true);
+  assert.deepEqual([offer.models, offer.closed], [[JEV_MODEL], true]);
+  const { providers } = await decisionProvidersIn(withJevRunKey(hosted(gw, route), () => RUN_KEY));
+  assert.deepEqual(providers.jev.capabilities.models, [JEV_MODEL]);
+  for (const model of ["jev-1.14.0", "jev-1.14", "jev-latest", "jev-preview", "typesafe/jev-1.14"]) {
+    const { rows, journal } = await workflowRuns(t, { gw, env, runs, model });
+    assert.notEqual(rows["run-1"].state, "ended", model);
+    assert.ok(JSON.stringify(journal).includes(`pins the model ${model}, which the decision provider jev does not answer with; it answers with ${JEV_MODEL}`), model);
+    await assert.rejects(providers.jev.decide({ label: "x", kind: "judge", questions: QUESTION, state: {}, model }, CTX()),
+      e => e.code === "invalid_request" && e.unsent && e.message.includes(JEV_MODEL), model);
+    assert.deepEqual(gw.requests, [], model);
+  }
   for (const model of [undefined, JEV_MODEL]) {
     const { rows } = await workflowRuns(t, { gw, env, runs, model });
     assert.equal(rows["run-1"].state, "ended");
@@ -519,16 +521,6 @@ for (const exhaustedStatus of [400, 429]) test(`a ${exhaustedStatus} gateway bud
   assert.equal(receipts[0].status, "failed");
   assert.equal(receipts[0].state_cut[0].bytes, doc.length);
   assert.equal(receipts[0].state_cut[0].sent_bytes, gw.requests[0].doc.length);
-});
-
-test("hosted Jev: the run's own account can select another workflow model", async t => {
-  clearEnv(t);
-  const gw = await gatewayFor(t, { keys: [RUN_KEY] });
-  const env = hosted(gw, "run_gateway");
-  const { rows } = await workflowRuns(t, { gw, env, runs: [{ id: "run-1", doc: "sample", key: RUN_KEY }], model: "jev-preview" });
-  assert.equal(rows["run-1"].state, "ended");
-  assert.deepEqual(gw.requests.map(r => [r.bearer, r.model]), [[RUN_KEY, "jev-preview"]]);
-  assert.deepEqual(decisionsOf(env)[0].models, JEV_MODELS);
 });
 
 test("hosted Jev: missing or invalid operator settings cannot select a saved vendor or run key", async t => {
@@ -646,7 +638,8 @@ test("hosted Jev: ranking uses only the selected account across key changes and 
     const env = layJevRunKey({
       ...hosted(gw, route), [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY, AGENTRUN_SERVE_FAUX_PARALLEL: FAUX_PARALLEL,
       AGENTRUN_SERVE_FAUX_WEB: FAUX_WEB, TYPESAFE_API_KEY: TYPESAFE_KEY, PARALLEL_API_KEY: PARALLEL_KEY,
-      [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }),
+      // The page check of the results is the operator's on either route, so it is off where only ranking is read.
+      [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }), AGENTRUN_PAGE_GUARD: "off",
     }, { origin: gw.url, key: () => key });
     if (route === "operator_gateway") await bindRanking(t, env);
     for (key of [undefined, RUN_KEY, "next-run-key"]) {
@@ -769,15 +762,15 @@ for (const placement of ["documents", "login", "child"]) test(`operator decision
   assert.equal(usage.lines.filter(line => line.usd > 0).length, 1);
 });
 
-for (const model of ["jev-1.14.0", undefined, "jev-1.15.0"]) test(`document judge on the operator route uses ${model ?? "the default"} under the claim allowance`, async t => {
+for (const model of ["jev-1.16.0", undefined, "jev-1.14.0"]) test(`document judge on the operator route uses ${model ?? "the default"} under the claim allowance`, async t => {
   clearEnv(t);
   const gw = await gatewayFor(t, { keys: [OPERATOR], cost: 0.01 });
   const env = { ...hosted(gw), TYPESAFE_BASE_URL: undefined, PATH: process.env.PATH, AGENTRUN_JEV_OPERATOR_RUN_USD: "0.01" };
   const { rows, store, journal } = await workflowRuns(t, { gw, env, model, isolated: [], placement: "documents", runs: [{ id: "run-1", doc: "sample" }] });
   const allowance = await store.settings.get("runner-jev.run-1");
-  if (model === "jev-1.15.0") {
+  if (model === "jev-1.14.0") {
     assert.deepEqual(gw.requests, []);
-    assert.match(JSON.stringify(journal), /pins the model jev-1\.15\.0/);
+    assert.match(JSON.stringify(journal), /pins the model jev-1\.14\.0/);
     assert.equal(allowance, undefined);
     return;
   }

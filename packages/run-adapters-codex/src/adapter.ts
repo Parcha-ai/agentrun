@@ -33,7 +33,7 @@ import type { HeldStateSeed } from "./state-seed.js";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
-import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN } from "./attach.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID } from "./attach.js";
 
 /** A name app-server accepts for a dynamic tool. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -150,6 +150,8 @@ export interface CodexAdapterOptions {
 /** A session of an adapter made with `attach`: a client joins its live app-server, its turns going through `door`. */
 export interface CodexAttachSession extends AdapterSession {
   attach(client: AttachClient, door: AttachDoor): Attached;
+  /** A person's own command's record put into the session's thread (CodexAttachHub.record). */
+  record(text: string): Promise<void>;
 }
 
 /** The adapter's event for a harness live event, if it has one: a tool's by the host's name for it (`hostName`). */
@@ -159,6 +161,9 @@ function adapterEvent(event: unknown, hostName: (name: string) => string): Adapt
   if (e?.type === "tool_start" && typeof e.name === "string") return { type: "tool_start", callId: String(e.callId ?? ""), name: hostName(e.name), args: e.args };
   if (e?.type === "tool_end" && typeof e.name === "string") return { type: "tool_end", callId: String(e.callId ?? ""), name: hostName(e.name), isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}) };
   if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") return { type: "notice", text: (e as { text: string }).text };
+  // A steer the model has (harness.ts): the host's record of it follows.
+  const ids = (e as { ids?: unknown }).ids;
+  if (e?.type === "message_taken" && Array.isArray(ids)) return { type: "message_taken", ids: ids.filter((id): id is string => typeof id === "string") };
   return undefined;
 }
 
@@ -317,7 +322,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // web_search setting allows it, read before each request (a deny or ask set mid-run drops it from the next one).
       const searchAllowed = options.webSearch && io.permission ? async () => (await io.permission!("web_search")) === "allow" : undefined;
       // The session's attach point: its clients outlive each drive (attach.ts). `wake` starts a drive with no turn for them.
-      const hub = options.attach ? new CodexAttachHub({ ...options.attach, wake: () => wake(), used: (id) => drive.state().submissions.some((s) => s.id === id), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), used: (id) => drive.state().submissions.some((s) => s.id === id), ...(options.log ? { log: options.log } : {}) }) : undefined;
       /** Each told once a session turn's end is in the log: a drive that holds for clients runs on past it. */
       const turnEnded = new Set<() => void>();
       const harnessOptions: CodexHarnessOptions = {
@@ -503,13 +508,15 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             if (woken) wakeFailures += 1;
             if (woken && !current.signal.aborted) options.log?.("codex: an attached session's drive failed", { error: String((error as Error)?.message ?? error).slice(0, 200) });
           })
-          // Clients still here (the hold reached the invocation's end): the next drive now, not at their next request. A
-          // woken one that ended at once (it failed, or had no time left to hold) starts none: its clients' requests that
-          // wait for it are refused now, and their next request asks again.
-          .finally(() => {
+          // Clients still here (the hold reached the invocation's end, or one joined as a turn's drive ended, however short):
+          // the next drive now, not at their next request, once the turn is over (none is woken in a turn). A woken one that
+          // ended at once (it failed, or had no time left to hold) starts none: its clients' requests that wait for it are
+          // refused now, and their next request asks again.
+          .finally(async () => {
             if (!hub?.size || driving) return;
-            if (Date.now() - startedAt >= REWAKE_AFTER_MS) wake();
-            else if (woken) hub.refuseWaiting(DRIVE_DOWN);
+            if (woken && Date.now() - startedAt < REWAKE_AFTER_MS) return hub.refuseWaiting(DRIVE_DOWN);
+            await session.running?.catch(() => {});
+            if (hub.size && !driving) wake();
           });
         return entry;
       };
@@ -610,17 +617,48 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // each turn is tracked on its own.
           const admitted = admitting.then(async () => {
             await ready();
-            // A session with clients keeps the host's id, which a client's turn/start waits on (attach.ts); one placed before is new.
-            const id = hub && sent?.id && CLIENT_ID.test(sent.id) && !drive.state().submissions.some((s) => s.id === sent.id) ? sent.id : randomUUID();
+            // A session with clients keeps the host's id: a client's turn/start waits on its own, and the runner's says the text
+            // is no person's (attach.ts). One placed before is new, the runner's still told as its.
+            const runners = sent?.id !== undefined && RUNNER_ID.test(sent.id);
+            const kept = hub && sent?.id && (runners || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
+            const placed = kept !== undefined && drive.state().submissions.some((s) => s.id === kept);
+            const id = kept === undefined || (placed && !runners) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
             await drive.submit({ id, kind: "prompt", text });
             void run();
           });
           admitting = admitted.catch(() => {});
           return admitted;
         },
+        // A person's message mid-turn: written to the session's log as a steer, which the turn in flight places once its
+        // tool calls in flight are in and sends Codex as `turn/steer` (harness.ts), so the model has it at its next step, in
+        // the same turn; one Codex refuses (its turn had just ended) runs before the session's turn ends. With no turn in
+        // flight, a turn of its own. Refused while the turn is stopping: a stop drops a steer it finds unplaced (settleTurn),
+        // never carries it. The same id again (a runner lost after the steer was written hands the row on again) writes
+        // nothing. Returns once the steer is in the log, the turn in flight's to take; one that turn ended without taking is
+        // a turn of its own once it is over (`own`), never left pending with no drive to take it.
+        async steer(text, id, mode = "steer") {
+          if (session.phase === "closed") throw new Error("agentrun-harness-codex: the session is closed");
+          if (session.phase === "draining") throw new Error("agentrun-harness-codex: the turn is stopping; no new message");
+          const submissionId = id ?? randomUUID();
+          // A turn of its own, only between turns (a turn running takes the steer from the session's log; a stopped one's
+          // settle drops it) and only while it is still unplaced.
+          const own = () => {
+            if (session.phase !== "idle" && session.phase !== "new") return;
+            if (pendingSubmissions(drive.state()).some((s) => s.id === submissionId)) void run();
+          };
+          if (drive.state().submissions.some((s) => s.id === submissionId)) return own();
+          const turn = session.phase === "turning" ? session.running : undefined;
+          if (!turn) await ready();
+          await drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
+          if (!turn) return own();
+          void turn.then(own, own);
+        },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
+          // Another stop, while the drive opens again, stops this turn too.
+          const stops = session.haltEpoch;
           await ready();
+          if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
           void run();
         },
         async settleOpenTurn(options = {}) {
@@ -652,7 +690,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // The session's one model route, for the host's own request beside Codex's: the session's host port, which never
         // restarts once closed.
         port: (label: string) => (session.phase === "closed" || hostClosed ? undefined : { url: hostPort.url, key: hostPort.sideKey(label), model: modelFor(spec), api: "openai-responses" as const }),
-        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door) } : {}),
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), record: (text: string) => hub.record(text) } : {}),
       };
     },
   };

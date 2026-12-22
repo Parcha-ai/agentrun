@@ -60,8 +60,23 @@ const DICTIONARY = Buffer.from(
 		'{\\"kind\\":\\"sync\\"}"}',
 	].join(""),
 );
-/** A packed map's codecs, by the letter its parts are wrapped in: plain deflate, and deflate against DICTIONARY. */
-const CODECS = { p: {}, d: { dictionary: DICTIONARY } } as const;
+/**
+ * What a map past its room against DICTIONARY too is deflated against ("l"): the server's default host list (packages/serve
+ * box-settings.ts DEFAULT_BOX_ALLOW) as the network label holds it, then DICTIONARY, so a long image name of the caller's
+ * own still fits beside that list. Frozen as DICTIONARY is: a list that changes later still packs, only less tightly.
+ */
+const LIST_DICTIONARY = Buffer.concat([
+	Buffer.from(
+		[
+			"pypi.org,files.pythonhosted.org,registry.npmjs.org,registry.yarnpkg.com,github.com,codeload.github.com,api.github.com,",
+			"cache.agilebits.com,*.1password.com,*.1password.eu,*.1password.ca",
+		].join(""),
+	),
+	DICTIONARY,
+]);
+/** A packed map's codecs, by the letter its parts are wrapped in, in the order they are tried: plain deflate, deflate
+ *  against DICTIONARY, and deflate against LIST_DICTIONARY. */
+const CODECS = { p: {}, d: { dictionary: DICTIONARY }, l: { dictionary: LIST_DICTIONARY } } as const;
 
 /**
  * A machine's labels as a vendor whose labels can't hold them as they are stores them (facts.labels.packed): a cap of 5
@@ -70,7 +85,8 @@ const CODECS = { p: {}, d: { dictionary: DICTIONARY } } as const;
  * is at most 11 bytes of [a-z0-9-], every value [A-Za-z0-9_-] with a letter or digit at each end, and no "=", so a
  * host of a string list stores each as name=value. unpackLabels reads the map back exactly. The map is packed plain
  * ("p") wherever that fits room, so every map that fits it plain is stored as it always was, and a server from before
- * the dictionary reads it; only one past room plain is packed against DICTIONARY ("d"). A map that fits neither way
+ * the dictionary reads it; only one past room plain is packed against DICTIONARY ("d"), and only one past room that way
+ * against LIST_DICTIONARY ("l"). A map that fits no way
  * (count, bytes and valueBytes, of the packed labels), or whose JSON is past PACKED_JSON_MAX, is refused in words.
  */
 export function packLabels(labels: Record<string, string>, name: string, room: Exclude<HostFacts["labels"], "machine"> = {}): { labels: Record<string, string> } | { problem: string } {
@@ -78,7 +94,7 @@ export function packLabels(labels: Record<string, string>, name: string, room: E
 	if (json.length > PACKED_JSON_MAX) return { problem: `its labels come to ${json.length} bytes as JSON, past the ${PACKED_JSON_MAX} a packed map holds` };
 	const { count, bytes, packed } = room;
 	let tried: { count: number; total: number } | undefined;
-	for (const wrap of ["p", "d"] as const) {
+	for (const wrap of ["p", "d", "l"] as const) {
 		const payload = deflateRawSync(json, CODECS[wrap]).toString("base64url");
 		// base64url can begin or end with - or _, which a Kubernetes value can't: each part is wrapped in a letter.
 		const size = (packed?.valueBytes ?? payload.length + 2) - 2;
@@ -96,9 +112,9 @@ export function packLabels(labels: Record<string, string>, name: string, room: E
 /** The labels packLabels packed in stored, exactly; undefined where stored holds no packed map (a machine not the adapter's). */
 export function unpackLabels(stored: Record<string, string>): Record<string, string> | undefined {
 	let payload = "";
-	// Every part in one codec's wrapper: "p" (plain), or "d" (DICTIONARY).
+	// Every part in one codec's wrapper: "p" (plain), "d" (DICTIONARY) or "l" (LIST_DICTIONARY).
 	const wrap = stored[`${PART}0`]?.[0];
-	if (wrap !== "p" && wrap !== "d") return undefined;
+	if (wrap !== "p" && wrap !== "d" && wrap !== "l") return undefined;
 	for (let part = 0; stored[`${PART}${part}`] !== undefined; part++) {
 		const value = stored[`${PART}${part}`] as string;
 		if (value.length < 2 || value[0] !== wrap || value.at(-1) !== wrap) return undefined;

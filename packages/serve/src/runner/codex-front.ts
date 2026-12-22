@@ -78,6 +78,9 @@ export type SessionEnd = { readonly code: number; readonly reason: string };
 export const RUN_ENDED: SessionEnd = { code: 1000, reason: "the run ended" };
 /** The session stopped while its run goes on (it parked, its runner stopped): a client may attach again. */
 export const SESSION_GONE: SessionEnd = { code: 1001, reason: "the session stopped" };
+/** The run paused with nothing to do (idle-pause.ts): a client attaches again when a person asks it to, or once a
+ *  message has woken the run. */
+export const RUN_PAUSED: SessionEnd = { code: 1000, reason: "the run is paused" };
 /** How long a client told the session's end has to answer its close frame before it is dropped. */
 export const END_GRACE_MS = 1_000;
 
@@ -129,12 +132,17 @@ export function quoted(word: string): string {
 /** A person's command as Codex shows one: `/bin/bash -lc` and the command, quoted. */
 const shown = (command: string) => `/bin/bash -lc ${quoted(command)}`;
 
-/** What the model is given after a person's command: Codex's own record of one. */
-export function userShellRecord(command: string, exitCode: number | null | undefined, ms: number, output: string): string {
+/** A person's command's output as its record keeps it: its first RECORD_CHARS, and how much more there was. */
+export function recordOutput(output: string): string {
   // Cut at a whole character: one unit fewer when the cut would split a surrogate pair (an emoji), whose first half alone
   // would make the record one app-server refuses.
   const end = RECORD_CHARS - (/[\uD800-\uDBFF]/.test(output[RECORD_CHARS - 1] ?? "") && /[\uDC00-\uDFFF]/.test(output[RECORD_CHARS] ?? "") ? 1 : 0);
-  const kept = output.length > RECORD_CHARS ? `${output.slice(0, end)}\n[... ${output.length - end} more characters not kept]` : output;
+  return output.length > RECORD_CHARS ? `${output.slice(0, end)}\n[... ${output.length - end} more characters not kept]` : output;
+}
+
+/** What the model is given after a person's command: Codex's own record of one. */
+export function userShellRecord(command: string, exitCode: number | null | undefined, ms: number, output: string): string {
+  const kept = recordOutput(output);
   return `<user_shell_command>\n<command>\n${command}\n</command>\n<result>\nExit code: ${exitCode === undefined ? "unknown" : exitCode ?? "none (ended by a signal)"}\nDuration: ${(ms / 1000).toFixed(4)} seconds\nOutput:\n${kept}\n</result>\n</user_shell_command>`;
 }
 

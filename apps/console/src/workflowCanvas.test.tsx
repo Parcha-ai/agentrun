@@ -825,9 +825,9 @@ describe("the canvas: the workflow's output", () => {
   });
   const typed = () => out().querySelector<HTMLInputElement>("input[aria-label='output path, typed']");
   const note = () => out().querySelector("[data-path-note]")?.textContent;
-  it("types a path only a code node's record sets under Other, one step of the canvas's undo", async () => {
+  it("types a path a code node's source does not name under Other, one step of the canvas's undo", async () => {
     const coded = { v: 2, name: "t", schemas: { Answer: { type: "object" } }, output: { schemaId: "Answer" },
-      root: { node: "chain", steps: [{ node: "code", label: "sum", code: "(s) => ({ summary: 'ok' })" }] } };
+      root: { node: "chain", steps: [{ node: "code", label: "sum", code: "(s) => Object.assign({}, { summary: 'ok' })" }] } };
     const { texts, text } = await mount(json(coded));
     await openIo();
     expect((await optionsOf(picker(out(), "output path")!)).map((o) => o.value)).toEqual(["", "sum", "$other"]);

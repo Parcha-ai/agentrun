@@ -45,9 +45,9 @@ test("the Particle gateway request fits both provider catalogs", async () => {
   assert.equal(gatewayOutputCeiling(catalog, "gpt-6.1-sol", undefined), GATEWAY_OUTPUT_MOST);
   assert.equal(catalogOutput(catalog, "cap-model", undefined), undefined);
   assert.equal(gatewayOutputCeiling(catalog, "cap-model", undefined), GATEWAY_OUTPUT, "unlisted: never a guess");
-  // A catalog that lists less than GATEWAY_OUTPUT never lowers what a gateway model had; the vendor's entry wins over others.
+  // The vendor's entry wins over others; with no vendor, the least every entry says, below GATEWAY_OUTPUT too.
   const listed = new Map([["m", [{ provider: "a", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, maxTokens: 8_192 }, { provider: "b", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, maxTokens: 48_000 }]]]);
-  assert.equal(gatewayOutputCeiling(listed, "m", undefined), GATEWAY_OUTPUT, "no vendor: the least every entry says, never below 32,000");
+  assert.equal(gatewayOutputCeiling(listed, "m", undefined), 8_192, "no vendor: the least every entry says");
   assert.equal(gatewayOutputCeiling(listed, "b/m", undefined), 48_000, "the vendor's own entry");
 });
 
@@ -67,6 +67,26 @@ test("pi on Particle: an answer cut at the output its cap left it fails the run 
   assert.deepEqual([run.status, run.error?.code], ["failed", "run_failed"], JSON.stringify(run.error));
   assert.match(run.error.message, CUT_BY_CAP);
   assert.deepEqual(run.error.details, { reason: "cap_cut" }, `the cap's cut, read from the answer's stop: ${JSON.stringify(run.error)}`);
+});
+
+test("pi on Particle under a ceiling above its cap: the step the cap would cut is never sent, and the run parks for a raise", async (t) => {
+  const { api, endpoint } = await cutGateway(t);
+  // A host that grows the cap in steps (ceiling_usd above max_cost_usd): the same $0.016 cap, a $1 ceiling.
+  const run = await ended(api, "cap-park-64k", { max_cost_usd: 0.016, ceiling_usd: 1 });
+  assert.equal(endpoint.bodies.length, 0, `nothing was sent cut: ${JSON.stringify(endpoint.bodies.map((body) => body.max_output_tokens))}`);
+  assert.equal(run.status, "input_required", JSON.stringify({ status: run.status, error: run.error, pending: run.pending }));
+  assert.equal(run.pending?.kind, "budget", JSON.stringify(run.pending));
+  assert.ok(run.pending.least_cap_usd > 0.016, `the raise it asks sends the whole step: ${JSON.stringify(run.pending)}`);
+});
+
+test("pi on Particle under a ceiling too low to send the whole step: it is sent cut as without one, never parked for a raise past the ceiling", async (t) => {
+  const { api, endpoint } = await cutGateway(t);
+  // The whole step needs a cap near $0.94; a $0.02 ceiling could never be raised to it.
+  const run = await ended(api, "cap-low-ceiling-64k", { max_cost_usd: 0.016, ceiling_usd: 0.02 });
+  assert.equal(endpoint.bodies.length, 1, "sent, as with no ceiling");
+  assert.ok(endpoint.bodies[0].max_output_tokens < GATEWAY_OUTPUT_MOST, `cut at the cap: ${endpoint.bodies[0].max_output_tokens}`);
+  assert.equal(run.pending ?? null, null, `no park: ${JSON.stringify(run.pending)}`);
+  assert.deepEqual(run.error?.details, { reason: "cap_cut" }, JSON.stringify({ status: run.status, error: run.error }));
 });
 
 test("a 48k spend clamp on the raised model ends the run without a continuation", async (t) => {

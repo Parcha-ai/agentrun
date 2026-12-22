@@ -8,6 +8,7 @@
 // owner lock (standBy): GET /v2/health then answers 200, status "standby", so the platform routes to it and lets the old
 // server go, and every other request is held, unanswered, until the server takes the socket over and answers it as if it
 // had just arrived, or for at most the hold's bound, past which it is answered 503 `unavailable` with a Retry-After.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { statfs } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -115,8 +116,9 @@ const counted = (req: IncomingMessage): boolean => {
 };
 /** How long a request held past its bound is asked to wait before it is sent again (Retry-After, s). */
 export const HANDOFF_RETRY_S = 1;
-/** A request (or a WebSocket asked for) a standby holds, and the timer that answers it at its bound. */
-type Held = { readonly req: IncomingMessage; readonly res?: ServerResponse; readonly socket?: Duplex; readonly head?: Buffer; timer?: NodeJS.Timeout; done: boolean };
+/** A request (or a WebSocket asked for) a standby holds, the async context it came in (`asItself`), and the timer that
+ *  answers it at its bound. */
+type Held = { readonly req: IncomingMessage; readonly res?: ServerResponse; readonly socket?: Duplex; readonly head?: Buffer; readonly asItself: <T>(work: () => T) => T; timer?: NodeJS.Timeout; done: boolean };
 /** A listener's hold: off until standBy, then the requests it holds in the order they came. */
 type Holding = { readonly hold: Hold; standby: boolean; readonly held: Held[] };
 const holdings = new WeakMap<Server, Holding>();
@@ -164,7 +166,7 @@ function warming(data: string, minFreeBytes: number | undefined, holding: () => 
   return (req: IncomingMessage, res: ServerResponse): void => {
     const path = rawPathOf(req);
     const standby = holding();
-    if (standby?.standby && path !== "/v2/live" && path !== "/v2/health") return holdOn(standby, { req, res, done: false }, () => handingOver(req, res));
+    if (standby?.standby && path !== "/v2/live" && path !== "/v2/health") return holdOn(standby, { req, res, asItself: AsyncLocalStorage.snapshot(), done: false }, () => handingOver(req, res));
     res.setHeader("x-request-id", requestIdOf(req));
     res.setHeader("retry-after", String(WARMING_RETRY_S));
     res.setHeader("cache-control", "no-store");
@@ -206,7 +208,7 @@ function warmingUpgrade(holding: () => Holding | undefined) {
     socket.on("error", () => socket.destroy());
     const refuse = (retryS: number) => socket.end(`HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: ${retryS}\r\nContent-Length: 0\r\n\r\n`);
     const standby = holding();
-    if (standby?.standby) return holdOn(standby, { req, socket, head, done: false }, () => refuse(HANDOFF_RETRY_S));
+    if (standby?.standby) return holdOn(standby, { req, socket, head, asItself: AsyncLocalStorage.snapshot(), done: false }, () => refuse(HANDOFF_RETRY_S));
     refuse(WARMING_RETRY_S);
   };
 }
@@ -269,8 +271,9 @@ export function takeOver(server: Server, onRequest: (req: IncomingMessage, res: 
         next();
       };
       target.once("close", free);
-      if (entry.res) onRequest(entry.req, entry.res);
-      else onUpgrade(entry.req, entry.socket!, entry.head!);
+      // Handed over by the end of another request's answer, which runs in that request's async context: its workspace
+      // (workspace-scope.ts) and its caller would be this one's too, unless this one runs in the context it came in.
+      entry.asItself(() => (entry.res ? onRequest(entry.req, entry.res) : onUpgrade(entry.req, entry.socket!, entry.head!)));
       // An upgrade (a WebSocket stays open) and a request load shedding does not count let their place go at once.
       if (!entry.res || !counted(entry.req)) free();
     }
@@ -279,7 +282,7 @@ export function takeOver(server: Server, onRequest: (req: IncomingMessage, res: 
   server.on("request", (req: IncomingMessage, res: ServerResponse) => {
     const path = rawPathOf(req);
     if (path === "/v2/health" || path === "/v2/live" || (queue.length === 0 && running < holding.hold.release)) return onRequest(req, res);
-    holdOn(holding, { req, res, done: false }, () => handingOver(req, res));
+    holdOn(holding, { req, res, asItself: AsyncLocalStorage.snapshot(), done: false }, () => handingOver(req, res));
     next();
   });
   server.on("upgrade", onUpgrade);

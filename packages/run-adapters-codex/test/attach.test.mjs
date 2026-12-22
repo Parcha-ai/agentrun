@@ -11,7 +11,7 @@ import { foldSession, openDrive } from '@parcha/agentrun-kernel/kernel';
 import { NativeJournal, transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter, NEW_RUN } from '@parcha/agentrun-harness-codex';
-import { CodexAttachHub, DRIVE_DOWN, NOT_RUNNING } from '../dist/attach.js';
+import { CodexAttachHub, DRIVE_DOWN, NOT_RUNNING, THREAD_OUTPUT_MAX, THREAD_OUTPUTS_MAX } from '../dist/attach.js';
 
 process.env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -19,14 +19,15 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-attach-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 let n = 0;
 
-async function attachedSession(t, { graceMs = 300, script, env = {}, attach = true } = {}) {
+async function attachedSession(t, { graceMs = 300, script, env = {}, attach = true, answer } = {}) {
   const dir = mkdtempSync(join(ROOT, `t${n++}-`));
   // `script`: what each turn does in order, in place of its text (fake-app-server.mjs FAKE_CODEX_SCRIPT).
   if (script) writeFileSync(join(dir, 'script.json'), JSON.stringify(script));
   const resumes = join(dir, 'resumes');
   const booked = [];
+  // `answer`: the provider's last event for a request, when it is not a completed one.
   const fetch = async () => {
-    const events = [{ type: 'response.output_text.delta', delta: 'ok' }, { type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
+    const events = [{ type: 'response.output_text.delta', delta: 'ok' }, answer?.() ?? { type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
     return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
   const adapter = codexAdapter({
@@ -60,7 +61,7 @@ async function attachedSession(t, { graceMs = 300, script, env = {}, attach = tr
       if (session.state === 'open_turn') await session.settleOpenTurn();
     },
   };
-  return { session, folded, transcript, booked, events, door, resumed, dir };
+  return { session, folded, transcript, booked, events, door, resumed, dir, stop };
 }
 
 /** A client: what it was sent, and a request that resolves with its answer. */
@@ -111,6 +112,17 @@ test("a client's turn is the session's own submission: placed and journaled as a
   // Paid on the session's own booking, as a console's turn is.
   assert.equal(s.booked.length, paidBefore + 1);
   assert.ok(s.booked.at(-1) > 0);
+});
+
+test("the runner's own text sent as a turn between turns keeps an id that says it is the runner's, the same id sent again too", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  for (const id of ['agentrun:background-ended:1@10', 'agentrun:continue', 'agentrun:continue']) {
+    await s.session.send('the runner says', { id });
+    assert.equal((await s.session.turnEnd()).status, 'completed');
+  }
+  const [first, second, again] = (await s.folded()).submissions.map((x) => x.id);
+  assert.deepEqual([first, second], ['agentrun:background-ended:1@10', 'agentrun:continue']);
+  assert.match(again, /^agentrun:continue:[0-9a-f-]{36}$/);
 });
 
 test("an attached session's first turn, a client's, reaches the model on the drive's own key; its app-server runs on the harness's one config, with the shared shell policy, which a client cannot change", { timeout: 30_000 }, async (t) => {
@@ -195,6 +207,19 @@ test('detach and attach again keep the history: a client attaching to an idle se
   back.close();
 });
 
+test("a client that attaches while the last turn's app-server is being let go waits for the next one, and is answered by it", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { env: { FAKE_CODEX_LINGER: '1500' } });
+  await s.session.send('first');
+  await s.session.turnEnd();
+  // No client was here, so the drive is ending: its app-server's input is closed, and it has not gone yet.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const late = client(s.session, s.door);
+  const answer = await late.ask('thread/resume', {});
+  assert.equal(answer.error, undefined);
+  assert.deepEqual(answer.result.thread.turns.flatMap((turn) => turn.items.map((i) => i.text ?? i.content?.[0]?.text)), ['first', 'echo: first']);
+  late.close();
+});
+
 test('one run, one thread: a new or forked conversation is refused, the thread list names the run\'s thread alone, and other methods are refused', { timeout: 30_000 }, async (t) => {
   const s = await attachedSession(t);
   await s.session.send('first');
@@ -236,11 +261,34 @@ test("a client's turn/interrupt is the session's interrupt; the client stays att
   assert.ok(busy.result.turn.id);
   assert.deepEqual((await tui.ask('turn/interrupt', { threadId: 'x', turnId: busy.result.turn.id })).result, {});
   assert.equal((await s.session.turnEnd()).status, 'interrupted');
+  await until(() => tui.got.some((m) => m.method === 'turn/completed' && m.params.turn.id === busy.result.turn.id));
+  const heard = tui.got.find((m) => m.method === 'turn/completed' && m.params.turn.id === busy.result.turn.id).params.turn;
+  assert.deepEqual([heard.status, heard.error], ['interrupted', null]);
   const next = await tui.ask('turn/start', { input: [{ type: 'text', text: 'after the stop' }] });
   assert.ok(next.result.turn.id, JSON.stringify(next));
   assert.equal((await s.session.turnEnd()).status, 'completed');
   // The next turn answers the client's message (a stopped prompt the rollout never held is carried into it, as settleOpenTurn does).
   assert.match(texts(await s.transcript(), 'assistant').at(-1), /^echo: [\s\S]*after the stop$/);
+  tui.close();
+});
+
+// A halt that is no stop (the provider's content filter here) fails the turn, and the client hears it failed with the
+// reason; its host's own abort is a stop, heard as interrupted.
+test("a client's turn the harness halts is heard failed with its error; one the host aborts is heard interrupted", { timeout: 30_000 }, async (t) => {
+  let filtered = true;
+  const s = await attachedSession(t, { answer: () => (filtered ? { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'content_filter' }, usage: { input_tokens: 12, output_tokens: 0 } } } : undefined) });
+  const tui = client(s.session, s.door);
+  const ended = (id) => tui.got.find((m) => m.method === 'turn/completed' && m.params.turn.id === id)?.params.turn;
+  const halted = (await tui.ask('turn/start', { input: [{ type: 'text', text: 'filtered' }] })).result.turn.id;
+  const outcome = await s.session.turnEnd();
+  assert.equal(outcome.status, 'failed');
+  await until(() => ended(halted));
+  assert.deepEqual([ended(halted).status, ended(halted).error?.message], ['failed', outcome.error]);
+  filtered = false;
+  const busy = (await tui.ask('turn/start', { input: [{ type: 'text', text: 'busy lines' }] })).result.turn.id;
+  s.stop.abort();
+  await until(() => ended(busy));
+  assert.deepEqual([ended(busy).status, ended(busy).error], ['interrupted', null]);
   tui.close();
 });
 
@@ -558,6 +606,21 @@ test("a client attaching to an idle session whose woken drive fails at once is a
   tui.close();
 });
 
+// The short one's whole drive is under the 2 s below which a drive a client woke is not followed by another (REWAKE_AFTER_MS).
+for (const [which, linger] of [['long', '1'], ['short', '400']]) test(`a client that joins while a ${which} drive with no client is ending is answered by the next drive, not by the app-server that is exiting`, { timeout: 30_000 }, async (t) => {
+  // FAKE_CODEX_LINGER: app-server outlives its closed stdin, answering nothing, so the drive's end is there to join.
+  const s = await attachedSession(t, { graceMs: 100, env: (dir) => ({ FAKE_CODEX_LINGER: linger, FAKE_CODEX_LOG: join(dir, 'methods') }) });
+  await s.session.send('first');
+  const closed = () => existsSync(join(s.dir, 'methods')) && readFileSync(join(s.dir, 'methods'), 'utf8').includes('stdin closed');
+  await until(closed);
+  const tui = client(s.session, s.door);
+  const asked = Date.now();
+  const resumed = await tui.ask('thread/resume', {});
+  assert.ok(resumed.result?.thread?.id, JSON.stringify(resumed));
+  assert.ok(Date.now() - asked < 10_000, `answered by the next drive, not after the 20 s link wait: ${Date.now() - asked} ms`);
+  tui.close();
+});
+
 test("a client naming another client's waiting id gets an id of its own: it cannot take the other's start", async () => {
   const submitted = [];
   const hub = new CodexAttachHub({ wake: () => {} });
@@ -869,4 +932,84 @@ test("a client's turn that comes while an attach's app-server starts, after a st
   assert.deepEqual(s.ran, [{ q: 'x' }], "the stopped turn's call runs once, before the turn");
   assert.deepEqual(after.dangling, [], 'no call left without its output for the next request');
   assert.deepEqual(Object.values(after.outputs), [['found']]);
+});
+
+test("a person's command's record goes into the run's thread as Codex keeps one, once a drive is linked; no client method reaches it", async () => {
+  const asked = [];
+  const hub = new CodexAttachHub({ wake: () => {} });
+  const recorded = hub.record('<user_shell_command>\n<command>\nls\n</command>\n</user_shell_command>');
+  // No drive yet: the record waits for one, then goes on its connection, into the run's thread whatever a client named.
+  hub.link({ init: {}, threadId: 'run-thread', request: async (method, params) => (asked.push({ method, params }), {}) });
+  await recorded;
+  assert.deepEqual(asked, [{ method: 'thread/inject_items', params: { threadId: 'run-thread', items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '<user_shell_command>\n<command>\nls\n</command>\n</user_shell_command>' }] }] } }]);
+  // A client's own inject is refused, as every method a client is not offered.
+  const replies = [];
+  const joined = hub.join({ send: (m) => replies.push(m) }, { submit: async () => {}, interrupt: async () => {} });
+  joined.receive({ id: 1, method: 'thread/inject_items', params: { threadId: 'run-thread', items: [] } });
+  joined.receive({ id: 2, method: 'thread/shellCommand', params: { threadId: 'run-thread', command: 'ls' } });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(replies.map((r) => r.error?.code), [-32601, -32601]);
+  assert.equal(asked.length, 1);
+});
+
+test('the runner\'s own user message (a recovery note, a nudge, a background process\'s end) is a warning to a client, never a user message it is shown as typed', () => {
+  const hub = new CodexAttachHub();
+  hub.link({ init: {}, threadId: 'th', request: async () => ({ thread: { id: 'th' } }) });
+  const sent = [];
+  hub.join({ send: (message) => sent.push(message) }, { submit: async () => {}, interrupt: async () => {} }).receive({ id: 1, method: 'thread/resume', params: {} });
+  const item = (method, id, text, clientId) => ({ method, params: { threadId: 'th', item: { type: 'userMessage', id, clientId, content: [{ type: 'text', text }] } } });
+  return new Promise((resolve) => setTimeout(resolve, 50)).then(() => {
+    for (const [id, text, clientId] of [['i1', 'Background process 1 ended.', 'agentrun:background-ended:1'], ['i2', 'a person typed this', 'tui-1'], ['i3', 'and this, from a client that names none', null], ['i4', 'a person\'s, under the run\'s first id', 'agentrun:input'], ['i5', 'a person\'s, under its row\'s', 'agentrun:command:7']]) for (const method of ['item/started', 'item/completed']) hub.notify(item(method, id, text, clientId));
+    const got = sent.filter((message) => message.method);
+    assert.deepEqual(got.map((message) => [message.method, message.params.item?.id ?? message.params.message]), [['warning', 'Background process 1 ended.'], ['item/started', 'i2'], ['item/completed', 'i2'], ['item/started', 'i3'], ['item/completed', 'i3'], ['item/started', 'i4'], ['item/completed', 'i4'], ['item/started', 'i5'], ['item/completed', 'i5']]);
+  });
+});
+
+test("a joining client is shown a thread's long outputs, and its oldest past the total, as their size; the thread itself and what is said live stay whole", async () => {
+  const hub = new CodexAttachHub();
+  const said = (output) => `[${JSON.stringify(output).length} characters, not shown again here: read them in the console]`;
+  const long = 'x'.repeat(THREAD_OUTPUT_MAX);
+  const command = (id, aggregatedOutput) => ({ type: 'commandExecution', id, command: 'make', aggregatedOutput, exitCode: 0 });
+  const items = [
+    { type: 'agentMessage', id: 'm', text: long },
+    command('c1', long),
+    command('c2', 'short'),
+    command('c3', null),
+    { type: 'dynamicToolCall', id: 'd', contentItems: [{ type: 'inputText', text: long }], success: true },
+    { type: 'mcpToolCall', id: 't', result: { content: [{ type: 'text', text: long }], structuredContent: { long }, _meta: null } },
+  ];
+  const [d, t] = [items[4], items[5]];
+  const shown = [
+    items[0],
+    command('c1', said(long)),
+    items[2],
+    items[3],
+    { ...d, contentItems: [{ type: 'inputText', text: said(d.contentItems) }] },
+    { ...t, result: { content: [{ type: 'text', text: said(t.result) }], structuredContent: null, _meta: null } },
+  ];
+  // Many outputs under the limit: the newest up to the total, the ones before them as their size.
+  const some = 'y'.repeat(THREAD_OUTPUT_MAX - 2);
+  const many = Array.from({ length: 100 }, (_, at) => command(`n${at}`, some));
+  const thread = { id: 'run-thread', turns: [{ id: 'a', items: many }, { id: 'b', items }] };
+  const before = structuredClone(thread);
+  hub.link({ init: {}, threadId: 'run-thread', request: async (method) => (method === 'thread/turns/list' ? { data: [thread.turns[1]], nextCursor: null } : { thread }) });
+  const got = [];
+  const attached = hub.join({ send: (m) => got.push(m) }, {});
+  const ask = async (id, method) => {
+    attached.receive({ id, method, params: {} });
+    for (let look = 0; look < 200 && !got.some((m) => m.id === id); look += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    return got.find((m) => m.id === id)?.result;
+  };
+  const resumed = await ask(1, 'thread/resume');
+  assert.deepEqual(resumed.thread.turns[1].items, shown);
+  const whole = resumed.thread.turns[0].items.map((item) => item.aggregatedOutput === some);
+  const kept = Math.floor((THREAD_OUTPUTS_MAX - JSON.stringify('short').length) / THREAD_OUTPUT_MAX);
+  assert.deepEqual(whole, many.map((_, at) => at >= many.length - kept), 'the newest are the ones kept');
+  assert.equal(resumed.thread.turns[0].items[0].aggregatedOutput, said(some));
+  assert.deepEqual((await ask(2, 'thread/read')).thread.turns[1].items, shown);
+  assert.deepEqual((await ask(3, 'thread/turns/list')).data[0].items, shown);
+  assert.deepEqual(thread, before, 'the thread as app-server gave it');
+  const live = { method: 'item/completed', params: { threadId: 'run-thread', turnId: 'b', item: items[1] } };
+  hub.notify(live);
+  assert.deepEqual(got.at(-1), live, 'a live one is whole');
 });

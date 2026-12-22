@@ -176,7 +176,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
     const script = Boolean(nested || options.outsideTurn?.(callId));
     const claims = known || script ? undefined : turn;
     if (claims) await claims.ready();
-    const max = known ? known.max : Math.min(resultMaxChars(options.budget), claims ? claims.claim(callId, options.budget?.contextWindow) : HOST_RESULT_MAX_CHARS);
+    const max = known ? known.max : Math.min(resultMaxChars(options.budget), script ? Infinity : charsWithin(whole, options.budget?.maxBytes), claims ? claims.claim(callId, options.budget?.contextWindow) : HOST_RESULT_MAX_CHARS);
     const { text, truncated, bound } = boundTo(whole, max, { script, error: Boolean(error) });
     claims?.settle(callId, text.length);
     await claims?.kept();
@@ -345,6 +345,16 @@ export interface ResultBudget {
   /** The most one result may take, where it is known for that result alone (its claim on `turn`, for a result a harness
    *  builds from its log, not through the bridge): the bound never passes it. */
   maxChars?: number;
+  /** The most UTF-8 bytes the harness itself hands its model of one result (Grok Build writes a longer one to a file):
+   *  the bridge cuts a result past it, its note counted. Absent: no bound in bytes. */
+  maxBytes?: number;
+}
+
+/** The most characters `text` may be cut to so that the cut, its note included, is within `bytes` of UTF-8: those of its
+ *  longest start within them (a note's characters are one byte each, and none is less). No bound where it fits whole. */
+function charsWithin(text: string, bytes: number | undefined): number {
+  if (bytes === undefined || Buffer.byteLength(text, 'utf8') <= bytes) return Number.POSITIVE_INFINITY;
+  return new TextEncoder().encodeInto(text, new Uint8Array(bytes)).read;
 }
 
 /** The most of a model's context window one tool result may take: a quarter, so a turn has room for its prompt, a few

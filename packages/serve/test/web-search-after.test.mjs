@@ -56,3 +56,9 @@ test("a template eval's web fake counts what after left out of the n results a p
   const one = fakeSearch(fake, { objective: "news", n: 1, after: "2026-12-11" }, "parallel");
   assert.deepEqual([one.results, one.dropped], [[], 1]);
 });
+
+test("a template eval's web fake writes published as a day, or leaves it out, as a live search does", () => {
+  const hits = ["2026-12-12T09:00:00.000Z", "3 days ago"].map((published, i) => ({ url: `https://example.com/${i}`, title: "Hit", snippet: "s", published }));
+  const fake = { fetch: { answers: [], default: {} }, search: { answers: [], default: { results: hits } } };
+  assert.deepEqual(fakeSearch(fake, { objective: "news" }, "parallel").results.map((hit) => hit.published), ["2026-12-12", undefined]);
+});

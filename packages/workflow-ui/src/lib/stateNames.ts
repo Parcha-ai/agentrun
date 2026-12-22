@@ -3,6 +3,7 @@ import { format, workflowLabels } from "../labels";
 // fields fill `{placeholders}` from the state, and the names an open placeholder can be completed with.
 
 import { EditError, namesInScope, readsOf, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { workflowGraph } from "@dsl/graph";
 import { schemaScope, schemasOf } from "./nodeChoices";
 import { nodeAt } from "./nodeFields";
 
@@ -105,10 +106,19 @@ export function pathsInto(schema: unknown, root: unknown, catalog: Record<string
   return out;
 }
 
-const saidOf = (doc: WorkflowDocument, name: string, from: string, words: typeof workflowLabels): string => {
-  const label = nodeAt(doc, from)?.label;
-  return from === "input" ? words.workflowInput : from === "engine" ? (name === "item_index" ? words.itemIndex : words.currentItem) : typeof label === "string" ? `${label} (${from})` : from;
-};
+/** What a reader calls the node at `path`: its label, with the path only where another node has the same label. */
+export function stepName(doc: WorkflowDocument, path: string): string {
+  const label = nodeAt(doc, path)?.label;
+  if (typeof label !== "string") return path;
+  return workflowGraph(doc).nodes.some((node) => node.label === label && node.path !== path) ? `${label} (${path})` : label;
+}
+
+const saidOf = (doc: WorkflowDocument, name: string, from: string, words: typeof workflowLabels): string =>
+  from === "input" ? words.workflowInput : from === "engine" ? (name === "item_index" ? words.itemIndex : words.currentItem) : stepName(doc, from);
+
+/** The completions a `{placeholder}` can hold: the run leaves `{Add up lines}`, a name outside the grammar, as text. */
+export const placeholderCompletions = (...args: Parameters<typeof completions>): Completion[] =>
+  completions(...args).filter(({ name }) => /^[A-Za-z0-9_.$]+$/.test(name));
 
 /** The names `field` of the node at `path` may read that begin with `prefix`, once each, in the order the edits give
  *  them, with what sets each: the workflow's input, the engine (an item), or the node that writes it, by its label.

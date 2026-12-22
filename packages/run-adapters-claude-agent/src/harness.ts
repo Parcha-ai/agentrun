@@ -42,6 +42,7 @@ import { MCP_OUTPUT_TOKENS, toolServer } from './host/tool-server.js';
 import { answeredCalls, releasedSearches, resumeDanglingCalls, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
 import { JournalSessionStore, type BarrierTimers } from './store.js';
 import { MCP_SERVER, TranscriptBuilder, type TurnEnd } from './transcript.js';
+import { NOTE, RUNNER_ID, type AttachTap } from './attach.js';
 import { CLI_OOM_KILLED, cgroupOomKills, oomKilledCli } from './oom.js';
 import { CLAUDE_AGENT_CLI_SKILL_NAMES } from './cli-names.js';
 import { assertAgentSdkVersion, CLAUDE_VM_EXECUTABLE } from './versions.js';
@@ -232,6 +233,8 @@ export interface ClaudeCodeHarnessOptions {
   /** How long the CLI waits on a silent streamed answer before it gives the stream up (durableEnv's `streamIdleMs`).
    *  Default the CLI's own, 5 minutes. */
   streamIdleMs?: number;
+  /** The model's context window, in tokens: the CLI compacts before it is full (durableEnv's `contextWindow`). */
+  contextWindow?: number;
   /** Appended to Claude Code's own system prompt (the `claude_code` preset). */
   instructions?: string;
   /** Whether a resumed session sends the system prompt the CLI recorded at the session's start (`snapshot`). Default
@@ -294,6 +297,9 @@ export interface ClaudeCodeHarnessOptions {
   /** The host's gate (SessionIO.gate), asked by the tool bridge about each call of `tools` before its intent, and by the
    *  PreToolUse hook about each WebSearch (`providerTools: ['web_search']`) before its intent, by the CLI's name for it. */
   gate?: (call: GateCall) => Promise<GateAnswer>;
+  /** The session's attach point (attach.ts): told each message the CLI emits and each user message a drive sends it, for
+   *  the clients attached to the session. It never answers: the harness drives every turn. */
+  attach?: AttachTap;
   /** The clock a user turn's day is read from (dateLine). Default the system's. */
   now?: () => Date;
   /** The IANA zone the day is read in (dateLine). Default UTC. */
@@ -813,7 +819,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           configDir: machine.dirs.config,
           tmpDir: machine.dirs.tmp,
           cacheDir: machine.dirs.cache,
-          ...(sentToken !== undefined ? { oauthToken: sentToken } : login ? { login: login.at as ClaudeAgentLogin } : { baseUrl: machine.modelUrl, token: machine.modelKey }),
+          ...(sentToken !== undefined ? { oauthToken: sentToken, testBaseUrl: byToken?.testBaseUrl } : login ? { login: login.at as ClaudeAgentLogin } : { baseUrl: machine.modelUrl, token: machine.modelKey }),
           model,
           ...(smallModel ? { smallModel } : {}),
           ...(sandbox.commandTimeoutMs ? { bashTimeoutMs: sandbox.commandTimeoutMs } : {}),
@@ -822,6 +828,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           toolDescriptionMax: Math.max(0, ...bridge.tools.map((t) => t.description.length)),
           // A host tool's result within the host's bound reaches the model whole (each tool is listed with it, too).
           mcpOutputTokens: MCP_OUTPUT_TOKENS,
+          ...(options.contextWindow ? { contextWindow: options.contextWindow } : {}),
         });
         // The CLI's own tool search: on with MCP servers among the session's tools, off without (claudeToolSearch).
         vmEnv.ENABLE_TOOL_SEARCH = toolSearch ? 'true' : 'false';
@@ -896,8 +903,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // A skill's inline !`cmd`, and a command hook a skill or plugin declares, would run in the CLI's own process on the
           // host, outside the tools: the CLI puts a placeholder for the one and runs none of the other. The `hooks` above are
           // the SDK's callbacks, which these settings leave on.
+          // includeCoAuthoredBy off: the CLI adds no co-author or generated-with line of its own to a commit or pull request.
           // Under confineReads, the CLI's own reads of its host's files (a skill's `@path`) are denied (CLAUDE_READS_OFF).
-          settings: { disableSkillShellExecution: true, disableAllHooks: true, ...(options.confineReads ? { permissions: { deny: [...CLAUDE_READS_OFF] } } : {}) },
+          settings: { disableSkillShellExecution: true, disableAllHooks: true, includeCoAuthoredBy: false, ...(options.confineReads ? { permissions: { deny: [...CLAUDE_READS_OFF] } } : {}) },
           persistSession: true,
           sessionStore: store,
           sessionStoreFlush: 'eager',
@@ -945,11 +953,13 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           await placeSubmissions(ctx, placed);
           // The message's id is derived from the first submission it carries
           // (the key of its placement), so a recovery can find it in the
-          // transcript (`lostPrompts`).
-          const first = placed[0]?.id;
+          // transcript (`lostPrompts`). One that carries only words sent before
+          // (`covers`) goes under the first a person sent, whose terminal drew it.
+          const first = placed[0]?.id ?? how.covers?.find((id) => !RUNNER_ID.test(id)) ?? how.covers?.[0];
           const uuid = !first ? randomUUID() : how.synthetic ? uuidFrom(`note:${first}`) : uuidFrom(first);
           // A recovery message carries placed prompts' words: which, under its uuid, before it goes (lostPrompts reads it).
-          if (how.covers?.length) await ctx.effect(`covers:${uuid}`, { name: 'covers', replay: 'safe', input: { ids: how.covers } }, async () => true);
+          // Each try records its own: a second one, under the same uuid, can carry more than the first did.
+          if (how.covers?.length) await ctx.effect(`covers:${uuid}:${randomUUID()}`, { name: 'covers', replay: 'safe', input: { ids: how.covers } }, async () => true);
           // The first message on a day the model was not told carries that day (dateLine), the session's recorded first
           // day aside. Recorded under the message's uuid: the day counts as told once the transcript holds the message.
           const at = now();
@@ -967,6 +977,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           await booking?.sending();
           outstanding.add(uuid);
           input.push(cliUserMessage(text, uuid, how.priority));
+          // Its clients see the turn's user message as the CLI got it, whoever sent it (the CLI does not echo it).
+          options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first ?? (how.synthetic ? NOTE : undefined), carried);
           // The CLI has the message now: a steer() waiting on it returns (the session keeps this to itself).
           if (placed.length) ctx.live({ type: 'message_sent', ids: placed.map((p) => p.id) });
         };
@@ -999,7 +1011,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             return new Error(`${CLI_OOM_KILLED}${tail ? ` (${tail})` : ''}`);
           }
           const message = `claude exited mid-turn: ${why}${machine.signal.aborted ? ' (the link to the VM was lost)' : ''}${tail ? ` (${tail})` : ''}`;
-          if (ctx.attempt < CLI_RESTARTS && deadline - Date.now() > RESTART_MIN_LEFT_MS) {
+          // A host that gave no deadline has none to run out: its turn goes on however long it has run (a platform's stop signal
+          // ends the CLI while its host drains).
+          if (ctx.attempt < CLI_RESTARTS && (ctx.deadline === undefined || deadline - Date.now() > RESTART_MIN_LEFT_MS)) {
             log('claude-agent: the CLI exited mid-turn; the drive is rebuilt from the log', { why: why.slice(0, 200), linkLost: machine.signal.aborted, attempt: ctx.attempt });
             return new Restart(message);
           }
@@ -1028,6 +1042,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             // Each event of a message's stream restarts the barrier's clock for the calls made in it (the mirror sends a
             // message's lines once the message ends).
             store.heard(m);
+            options.attach?.message(m as Record<string, unknown>);
             booking?.observe(m);
             const end = transcript.observe(m);
             // A turn on a login ends once its responses are booked.
@@ -1073,6 +1088,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               } catch (error) {
                 // Cut before its result (a stop, a close, the CLI exiting): what the CLI said itself is said as it said it.
                 transcript.sayHeld();
+                // A stop, a close or an abort: clients are told the turn ended at once, while its calls wind down. A CLI that
+                // exited is started again and the turn goes on: nothing is said.
+                if (ctx.signal.aborted) options.attach?.turnEnded();
                 throw error;
               }
               const capCut = ended.stopReason === 'length' ? options.capCut?.() : undefined;
@@ -1284,7 +1302,7 @@ const RECOVERY_STATUS: Record<NonNullable<ReturnType<typeof recoveryNote>>['call
 export function lostPrompts(state: SessionState, placed: string[], store: Pick<JournalSessionStore, 'hasUser'>): string[] {
   const said = new Set(state.submissions.filter((s) => s.kind === 'prompt' || s.kind === 'steer' || s.kind === 'followUp').map((s) => s.id));
   // A prompt a recovery message carried (its cover, by the message's uuid) is recorded once the transcript holds that message.
-  const covered = new Set(state.effectOrder.filter((e) => e.name === 'covers' && e.key.startsWith('covers:') && store.hasUser(e.key.slice('covers:'.length))).flatMap((e) => (e.input as { ids?: string[] } | undefined)?.ids ?? []));
+  const covered = new Set(state.effectOrder.filter((e) => e.name === 'covers' && e.key.startsWith('covers:') && store.hasUser(e.key.split(':')[1]!)).flatMap((e) => (e.input as { ids?: string[] } | undefined)?.ids ?? []));
   return placed.filter((id) => {
     if (!said.has(id) || covered.has(id)) return false;
     const placement = state.effectOrder.find((e) => e.name === 'place' && e.key.startsWith('place:') && e.placed.includes(id));

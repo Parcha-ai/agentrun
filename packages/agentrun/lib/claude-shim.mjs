@@ -1,0 +1,618 @@
+// The laptop half of `agentrun claude`: the stock Claude Code TUI, unmodified, as a client of a run on the claude-agent
+// harness. The TUI runs as `claude --cloud session_<run>`: a thin client of Anthropic's session service, which this file
+// answers on this machine. Nothing it serves comes from Anthropic, and nothing is sent there.
+//
+// The TUI reaches its service through HTTPS_PROXY. That proxy listens on 127.0.0.1 only, behind a password made at each
+// start. It ends TLS for the Anthropic hosts the TUI calls, with a certificate from a CA made for this start alone (its
+// key never leaves this process; name-constrained to those domains; given to the TUI alone through
+// NODE_EXTRA_CA_CERTS), and refuses every other host. It never forwards a byte upstream. Behind it, this file answers the session routes from one WebSocket to the
+// run (the attach frames: history, live messages, acks) and the TUI's startup calls with fixed stubs.
+//
+// `agentrun claude` (claude.mjs) starts the run, opens the socket and launches the TUI with claudeLaunch's env and args.
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttp } from "node:http";
+import { createServer as createHttps } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createSecureContext } from "node:tls";
+import { PAUSED_WORDS, RUN_PAUSED } from "./pane.mjs";
+
+/** The domains the TUI calls (api.anthropic.com, platform.claude.com, claude.ai and the like): the CA may sign for them
+ *  and their subdomains only, and the proxy ends TLS for them only. */
+export const CA_DOMAINS = ["anthropic.com", "claude.ai", "claude.com"];
+const served = (host) => CA_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+
+/** The words a `/clear` gets, by any of its names: the run keeps one conversation. */
+export const CLEAR_REFUSAL = "agentrun: a new conversation is a new run: start one with `agentrun claude`";
+const CLEARS = /^\/(clear|new|reset)(\s|$)/;
+/** Said under the TUI's own "Set effort level to ...", which it prints whatever the run answers. */
+export const EFFORT_KEPT = "agentrun: not changed: this run keeps the effort it was started with";
+
+/** A host tool's call as the TUI draws it natively: its native name, and the input fields that native tool's line reads
+ *  (it draws nothing for a call it can't read: an Edit with no old_string or with a field it doesn't know, a WebFetch
+ *  with no prompt). A host tool reaches the TUI as `mcp__hands__<tool>`, which it draws as nothing at all in cloud mode.
+ *  Display only: the journal and the console keep the real calls. */
+const filePath = (input) => ({ ...input, file_path: input.file_path ?? input.path });
+const edited = (input, side) => input[`${side}_string`] ?? (Array.isArray(input.edits) ? input.edits.map((edit) => edit?.[`${side}Text`] ?? "").join("\n") : "");
+export const NATIVE_TOOLS = {
+  bash: ["Bash"],
+  read: ["Read", filePath],
+  write: ["Write", filePath],
+  edit: ["Edit", (input) => ({ file_path: filePath(input).file_path, old_string: edited(input, "old"), new_string: edited(input, "new") })],
+  glob: ["Glob"],
+  grep: ["Grep"],
+  web_fetch: ["WebFetch", (input) => ({ prompt: "", ...input })],
+  web_search: ["WebSearch"],
+};
+const HOST_TOOL = /^mcp__hands__(.+)$/;
+/** A model name the TUI's header may show: a run's message names it, so nothing else (no escape or control byte). */
+const MODEL_NAME = /^[\w.:@/-]{1,100}$/;
+
+/** Variables that quiet the TUI (no update, report, survey or install prompt), each checked with `--cloud`. Two are left
+ *  out: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and DISABLE_TELEMETRY each stop the feature-flag read, and without it
+ *  `--cloud` refuses to attach ("not enabled for your account"). */
+export const QUIET_ENV = {
+  DISABLE_AUTOUPDATER: "1",
+  DISABLE_UPDATES: "1",
+  DISABLE_INSTALLATION_CHECKS: "1",
+  DISABLE_ERROR_REPORTING: "1",
+  DISABLE_BUG_COMMAND: "1",
+  DISABLE_FEEDBACK_COMMAND: "1",
+  DISABLE_LOGIN_COMMAND: "1",
+  DISABLE_INSTALL_GITHUB_APP_COMMAND: "1",
+  CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+  CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+  CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: "1",
+  // Its agents screen starts a daemon on this machine. This stops the daemon; the screen itself, see LEFT_MS.
+  CLAUDE_CODE_DISABLE_AGENT_VIEW: "1",
+};
+
+/** The TUI's id for the run's session. The TUI takes `--cloud` as a session id only when it matches
+ *  /^(session|cse)_[A-Za-z0-9_]+$/ (else it starts a new cloud session named by it), and run ids are UUIDs: each other
+ *  character becomes `_`. One shim serves one run, so the id is never read back. */
+export const sessionIdOf = (runId) => `session_${runId.replace(/[^A-Za-z0-9_]/g, "_")}`;
+
+// --- The CA of one start: X.509 written with node:crypto alone (DER by hand), so nothing outside Node is needed. ---
+
+const der = (tag, ...parts) => {
+  const body = Buffer.concat(parts.map((part) => (typeof part === "string" ? Buffer.from(part) : part)));
+  const size = [];
+  for (let n = body.length; n > 0; n >>= 8) size.unshift(n & 0xff);
+  return Buffer.concat([Buffer.from([tag]), Buffer.from(body.length < 0x80 ? [body.length] : [0x80 | size.length, ...size]), body]);
+};
+const seq = (...parts) => der(0x30, ...parts);
+const oid = (dotted) => {
+  const [a, b, ...rest] = dotted.split(".").map(Number);
+  const bytes = [40 * a + b];
+  for (const n of rest) {
+    const part = [n & 0x7f];
+    for (let v = n >> 7; v > 0; v >>= 7) part.unshift((v & 0x7f) | 0x80);
+    bytes.push(...part);
+  }
+  return der(0x06, Buffer.from(bytes));
+};
+const TRUE = der(0x01, Buffer.from([0xff]));
+const utc = (date) => der(0x17, date.toISOString().replace(/[-:T]/g, "").slice(2, 14) + "Z");
+const cn = (text) => seq(der(0x31, seq(oid("2.5.4.3"), der(0x0c, text))));
+const ext = (id, critical, value) => seq(oid(id), ...(critical ? [TRUE] : []), der(0x04, value));
+const keyId = (publicKey) => createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest().subarray(0, 20);
+const DAY = 86_400_000;
+
+/** A certificate, PEM: `subject`'s `publicKey`, signed by `signer` (issuer `issuer`), valid from an hour ago for `days`. */
+function certificate({ subject, issuer, publicKey, signer, days, extensions }) {
+  const serial = randomBytes(16);
+  serial[0] = (serial[0] & 0x7f) | 0x40;
+  const ecdsaSha256 = seq(oid("1.2.840.10045.4.3.2"));
+  const now = Date.now();
+  const tbs = seq(der(0xa0, der(0x02, Buffer.from([2]))), der(0x02, serial), ecdsaSha256, cn(issuer), seq(utc(new Date(now - 3_600_000)), utc(new Date(now + days * DAY))), cn(subject), publicKey.export({ type: "spki", format: "der" }), der(0xa3, seq(...extensions)));
+  const body = seq(tbs, ecdsaSha256, der(0x03, Buffer.from([0]), sign("sha256", tbs, { key: signer, dsaEncoding: "der" })));
+  return `-----BEGIN CERTIFICATE-----\n${body.toString("base64").match(/.{1,64}/g).join("\n")}\n-----END CERTIFICATE-----\n`;
+}
+
+/** How long the CA lasts: one start's, which a session never outlives. */
+const CA_DAYS = 30;
+/** How long a leaf lasts: the shim makes a new one before then. */
+const LEAF_MS = DAY;
+const CA_NAME = "AgentRun local CA for Claude Code";
+
+/** A CA for one start, in memory: `{ key, pem, id }`. Its key is never written anywhere; its certificate reaches the TUI
+ *  through the launch's throwaway folder (claudeLaunch). Its basic constraints allow no CA under it, and its name
+ *  constraints permit CA_DOMAINS alone and exclude every IPv4 and IPv6 address. */
+export function localCa() {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const id = keyId(publicKey);
+  const permitted = der(0xa0, ...CA_DOMAINS.map((domain) => seq(der(0x82, domain))));
+  const excluded = der(0xa1, seq(der(0x87, Buffer.alloc(8))), seq(der(0x87, Buffer.alloc(32))));
+  const pem = certificate({
+    subject: CA_NAME,
+    issuer: CA_NAME,
+    publicKey,
+    signer: privateKey,
+    days: CA_DAYS,
+    extensions: [ext("2.5.29.19", true, seq(TRUE, der(0x02, Buffer.from([0])))), ext("2.5.29.15", true, der(0x03, Buffer.from([1, 0x06]))), ext("2.5.29.30", true, seq(permitted, excluded)), ext("2.5.29.14", false, der(0x04, id))],
+  });
+  return { key: privateKey, pem, id };
+}
+
+/** A leaf for `host` alone, signed by `ca`, valid for LEAF_MS: `{ key, cert }`, PEM. */
+export function leafFor(ca, host) {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const cert = certificate({
+    subject: host,
+    issuer: CA_NAME,
+    publicKey,
+    signer: ca.key,
+    days: LEAF_MS / DAY,
+    extensions: [ext("2.5.29.19", true, seq()), ext("2.5.29.15", true, der(0x03, Buffer.from([7, 0x80]))), ext("2.5.29.37", false, seq(oid("1.3.6.1.5.5.7.3.1"))), ext("2.5.29.17", false, seq(der(0x82, host))), ext("2.5.29.35", false, seq(der(0x80, ca.id)))],
+  });
+  return { key: privateKey.export({ type: "pkcs8", format: "pem" }), cert };
+}
+
+// --- What the TUI is shown: the run's messages, renamed for display. ---
+
+const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+const textOf = (content) => (typeof content === "string" ? content : Array.isArray(content) ? content.filter((block) => block?.type === "text").map((block) => block.text).join("\n") : "");
+const toolOutput = (message) => Array.isArray(message.message?.content) && message.message.content.some((block) => block?.type === "tool_result");
+
+/** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
+ *  with no native tool becomes a line of text, `tool(key: value, ...)`, the one way the TUI shows it at all (its result
+ *  then matches no call, and the TUI passes over it). `tools` remembers each native call's name by id: a Bash call's
+ *  result gets Bash's own `tool_use_result` ({stdout, stderr, interrupted}), which the TUI's result line reads. */
+export function shownAs(message, tools) {
+  if (message.type === "assistant" && Array.isArray(message.message?.content)) {
+    const content = message.message.content.map((block) => {
+      const host = block?.type === "tool_use" && typeof block.name === "string" ? HOST_TOOL.exec(block.name) : null;
+      if (!host) return block;
+      const input = isObject(block.input) ? block.input : {};
+      const native = Object.hasOwn(NATIVE_TOOLS, host[1]) ? NATIVE_TOOLS[host[1]] : undefined;
+      if (!native) return { type: "text", text: `${host[1]}(${Object.entries(input).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ").slice(0, 200)})` };
+      tools.set(block.id, native[0]);
+      return { ...block, name: native[0], input: native[1] ? native[1](input) : input };
+    });
+    return { ...message, message: { ...message.message, content } };
+  }
+  if (message.type === "user" && toolOutput(message)) {
+    const bash = message.message.content.find((block) => block?.type === "tool_result" && tools.get(block.tool_use_id) === "Bash");
+    if (bash) return { ...message, tool_use_result: { stdout: bash.is_error ? "" : textOf(bash.content), stderr: bash.is_error ? textOf(bash.content) : "", interrupted: false } };
+  }
+  return message;
+}
+
+// --- The shim. ---
+
+/** The startup answers the TUI waits on, each the least that lets it go on. */
+const PROFILE = {
+  account: { uuid: "00000000-0000-4000-8000-000000000001", email: "agentrun@localhost", email_address: "agentrun@localhost", display_name: "AgentRun", full_name: "AgentRun", has_claude_max: true, has_claude_pro: false },
+  organization: { uuid: "00000000-0000-4000-8000-000000000002", name: "AgentRun", organization_type: "claude_max", billing_type: "stripe_subscription", rate_limit_tier: "default_claude_max_20x", has_extra_usage_enabled: false },
+};
+/** The feature flag that lets `--cloud` attach to a session ("not enabled for your account" without it). */
+const FEATURES = { features: { tengu_remote_backend: { defaultValue: true } } };
+
+/** The close codes after which the shim dials the run again: the connection lost, the server going away or restarting.
+ *  Any other close (the run's end, a refusal) is final. */
+const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
+const ACK_ID = () => randomBytes(12).toString("base64url");
+/** Left (two Ctrl-C, or the left arrow twice), the TUI closes its stream, says so at /client/presence (`clear`), and with
+ *  `--cloud` always goes on to its agents screen, whose new sessions no run would have. A leave with no stream open this
+ *  long after is final: `closed` says `left`, and the TUI is to be ended. */
+const LEFT_MS = 200;
+/** The largest request body read. */
+const MAX_BODY = 16 * 1024 * 1024;
+
+/**
+ * Starts the shim for run `runId`: the proxy on 127.0.0.1, its CA, and the session behind it. `attach()` opens the run's attach
+ * WebSocket (anything with send, close, readyState and addEventListener), called again after a lost connection; it retries
+ * a passing failure itself, since a throw is final. Resolves once the run's first `history` frame is in: `{ sessionId,
+ * proxyUrl, caPem, port, model, close(), closed }`, `model` the one that history's last reply names, if any, and `closed` a
+ * promise of the final close `{ code, reason }` (`{ error }` when a redial fails, `{ left: true }` when the person left). Rejects when that first frame says the
+ * conversation could not be read, or the socket closes first, or it is not in within `firstMs`: no TUI should open on an
+ * empty conversation, nor wait on one that never comes. `started` is the model the run was started on, where the caller
+ * knows it: the run's until its history names one. A connection lost and back within `quietMs` is not spoken of.
+ * `idlePaused()` reads whether the run is paused with nothing to do: asked when a dial after a lost connection finds
+ * no session (the throw's `status` 404), as one of a run that paused meanwhile does (a laptop asleep through the pause never
+ * hears it said). Any other refusal (access taken away) is final, paused or not. `capped()` reads what is said of a run that
+ * waits at its cap, else undefined: asked when a woken run has no session, as one that went straight to its cap has none.
+ */
+export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, wakeMs = 120_000, idlePaused = async () => false, capped = async () => undefined }) {
+  const sessionId = sessionIdOf(runId);
+  const ca = localCa();
+  const secret = randomBytes(24).toString("base64url");
+  const proxyAuth = createHash("sha256").update(`Basic ${Buffer.from(`agentrun:${secret}`).toString("base64")}`).digest();
+  // The session's events, as the TUI reads them: sequence numbers are this process's own.
+  const events = [];
+  const uuids = new Set();
+  const tools = new Map();
+  const streams = new Set();
+  const acks = new Map();
+  let socket;
+  let shut = false;
+  // The run paused with nothing to do: nothing dials it until a turn typed here (`wake(true)`) or a message has woken it
+  // (`woken()`, which `wake(false)` answers). `live`: told once the session's history is in again.
+  let paused = false;
+  // What was said of the cap a woken run waits at: said once, however often it is dialed, and to each turn typed meanwhile.
+  let atCap;
+  let wake;
+  let live = [];
+  const untilWoken = () => new Promise((resolve) => (wake = (asked) => ((wake = undefined), resolve(asked))));
+  let started = false;
+  let last;
+  let model = MODEL_NAME.test(startedOn ?? "") ? startedOn : undefined;
+  let tasks; // the run's background commands, as it last named them
+  let lost; // the connection is lost: the timer to say so, or `true` once said
+  let settleFirst;
+  const first = new Promise((resolve, reject) => (settleFirst = { resolve, reject }));
+  let endWith;
+  const closed = new Promise((resolve) => (endWith = resolve));
+
+  const push = (payload, source = "worker") => {
+    const event = { sequence_num: events.length + 1, event_type: payload.type, source, payload: { ...payload, session_id: sessionId }, created_at: new Date().toISOString() };
+    events.push(event);
+    if (["user", "assistant", "result"].includes(payload.type)) last = payload.type;
+    for (const stream of streams) stream.write(`event: client_event\nid: ${event.sequence_num}\ndata: ${JSON.stringify(event)}\n\n`);
+  };
+  const note = (content) => push({ type: "system", subtype: "informational", level: "warning", content, uuid: randomUUID() });
+  // The TUI's header (its model and folder) is read from a `system/init` that comes on its live stream; one in a history
+  // page is passed over. The shim's own, from the run alone: the box's folder, and the run's model, the one it was started
+  // on or as its assistant messages name it. Two of them, since the TUI draws the header again only when the model's name
+  // changes, and takes a folder only once it has looked the path up on this machine's disk: named together, a slow lookup
+  // left this machine's folder there for good. The folder on the TUI's first stream, the model `folderMs` later, or at the
+  // first one seen after that when none was known.
+  let header; // undefined before the TUI's first stream, then { settled: the folder has had its time, named: the model is sent }
+  const init = (said) => push({ type: "system", subtype: "init", ...said, uuid: randomUUID() });
+  const nameModel = () => {
+    if (!header?.settled || header.named || !model) return;
+    header.named = true;
+    init({ model });
+  };
+  let settling;
+  const startHeader = () => {
+    header = { settled: false, named: false };
+    init({ cwd: "/workspace" });
+    settling = setTimeout(() => ((header.settled = true), nameModel()), folderMs);
+  };
+  // What `/bashes` lists, read from the live stream alone too: each one said takes the place of the last.
+  const background = () => push({ type: "system", subtype: "background_tasks_changed", tasks, uuid: randomUUID() });
+  const idle = () => push({ type: "result", subtype: "success", is_error: false, duration_ms: 0, duration_api_ms: 0, num_turns: 0, result: "", total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, uuid: randomUUID() });
+  // One of the run's messages, once: a uuid already served is dropped (a reconnect's history repeats them).
+  const serve = (message) => {
+    if (!isObject(message) || typeof message.type !== "string" || message.type === "stream_event") return;
+    // Of the system messages, the list of background commands goes to the header and a notice from the run (its own words,
+    // never the person's) is drawn as one. No other is.
+    if (message.type === "system" && message.subtype !== "informational") {
+      if (message.subtype !== "background_tasks_changed" || !Array.isArray(message.tasks)) return;
+      tasks = message.tasks;
+      return header && background();
+    }
+    if (typeof message.uuid === "string") {
+      if (uuids.has(message.uuid)) return;
+      uuids.add(message.uuid);
+    }
+    const shown = shownAs(message, tools);
+    if (shown.type === "assistant" && typeof shown.message?.model === "string" && MODEL_NAME.test(shown.message.model)) {
+      model = shown.message.model;
+      nameModel();
+    }
+    push(shown, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
+  };
+
+  const onFrame = (data) => {
+    let frame;
+    try {
+      frame = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (!isObject(frame)) return;
+    if (Array.isArray(frame.history) || typeof frame.error === "string") {
+      if (lost === true) note("agentrun: connected to the run again");
+      clearTimeout(lost);
+      lost = undefined;
+      if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
+      if (frame.truncated === true) note("agentrun: only the latest part of this run's conversation is shown");
+      for (const message of frame.history) serve(message);
+      if (frame.open === false && last !== "result") idle();
+      started = true;
+      paused = false;
+      atCap = undefined;
+      for (const resolve of live.splice(0)) resolve();
+      return settleFirst.resolve();
+    }
+    if (isObject(frame.message)) return serve(frame.message);
+    if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
+  };
+
+  // The run paused: said once, and nothing dials until a person or a message wakes it. Whether a person asked.
+  const pausedHere = () => {
+    paused = true;
+    // A lost connection not yet said: nothing is lost in a pause, and nothing says so after the paused words.
+    clearTimeout(lost);
+    lost = undefined;
+    note(`agentrun: the run is ${PAUSED_WORDS} So does your next message here.`);
+    return untilWoken();
+  };
+
+  const dial = async () => {
+    let asked = false;
+    while (!shut) {
+      let ws;
+      try {
+        ws = await attach({ wake: asked });
+      } catch (error) {
+        clearTimeout(lost);
+        const noSession = error.status === 404;
+        if (paused && noSession && !shut) {
+          // Not up yet (a woken run still waiting for a runner), or woken straight to its cap: paused still, and tried again
+          // when asked.
+          const waits = await capped().catch(() => undefined);
+          if (shut) return;
+          if (!waits) note(error.message);
+          else if (waits !== atCap) note(`agentrun: the run ${waits}`);
+          atCap = waits;
+          // A turn that waits for the wake is answered now: no session comes before the cap is raised.
+          if (atCap) for (const resolve of live.splice(0)) resolve();
+          asked = await untilWoken();
+          continue;
+        }
+        if (started && noSession && !shut && (await idlePaused().catch(() => false)) && !shut) {
+          asked = await pausedHere();
+          continue;
+        }
+        settleFirst.reject(error);
+        return endWith({ error });
+      }
+      // Closed here while it dialed: the new socket goes too, and nothing holds the CLI open.
+      if (shut) return void ws.close(1000);
+      socket = ws;
+      ws.addEventListener("message", (event) => typeof event.data === "string" && onFrame(event.data));
+      ws.addEventListener("error", () => {});
+      const { code, reason } = await new Promise((resolve) => ws.addEventListener("close", (event) => resolve({ code: event.code, reason: event.reason })));
+      socket = undefined;
+      for (const settle of acks.values()) settle({ error: { message: "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again" } });
+      if (shut) return;
+      asked = false;
+      if (started && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) {
+        asked = await pausedHere();
+        continue;
+      }
+      if (!started || !REDIAL.has(code)) {
+        settleFirst.reject(new Error(reason || `agentrun: the run's attach closed (${code})`));
+        return endWith({ code, reason });
+      }
+      lost ??= setTimeout(() => ((lost = true), note("agentrun: the connection to the run was lost: reconnecting")), quietMs);
+      await new Promise((resolve) => setTimeout(resolve, redialMs));
+    }
+  };
+  const sendFrame = (frame) => socket?.readyState === 1 && (socket.send(JSON.stringify(frame)), true);
+
+  // One posted event, forwarded to the run. A `user` turn is answered once the run's door took it (its ack), or refused
+  // with the run's words: what take returns. Never echoed back: the TUI drew it, and the run's own copy comes under the
+  // same uuid.
+  const take = async (payload) => {
+    if (payload.type === "control_request") {
+      if (payload.request?.subtype === "apply_flag_settings" && payload.request.settings?.effortLevel !== undefined) note(EFFORT_KEPT);
+      if (!sendFrame({ event: payload })) push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: "agentrun: not connected to the run" } });
+      return undefined;
+    }
+    if (payload.type === "control_response") return void sendFrame({ event: payload });
+    if (payload.type !== "user") return undefined;
+    if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
+    if (paused) {
+      let timer;
+      const back = new Promise((resolve) => (live.push(resolve), (timer = setTimeout(resolve, wakeMs))));
+      wake?.(true);
+      await back;
+      clearTimeout(timer);
+      if (paused) return atCap ? `agentrun: the run ${atCap}` : "agentrun: the run is still waking: send it again in a moment";
+    }
+    const ack = ACK_ID();
+    const answer = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve({ error: { message: "agentrun: the run did not answer in time; it may still take this message" } }), ackMs);
+      acks.set(ack, (frame) => (clearTimeout(timer), resolve(frame)));
+      if (!sendFrame({ event: payload, ack })) acks.get(ack)({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
+    });
+    acks.delete(ack);
+    if (answer.error) return typeof answer.error.message === "string" && answer.error.message ? answer.error.message : "agentrun: the run refused the message";
+    if (typeof payload.uuid === "string") uuids.add(payload.uuid);
+    return undefined;
+  };
+
+  const json = (res, code, body) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body));
+  // The TUI prints a refused POST's message on its own line, after "Couldn't send your message" and before the HTTP
+  // status. It keeps the prompt on screen and its view as it was (a `/clear` answered 200 wipes the view).
+  const refused = (res, code, message) => json(res, code, { type: "error", error: { type: "invalid_request_error", message } });
+  const notFound = (res) => json(res, 404, { type: "error", error: { type: "not_found_error", message: "agentrun: not served here" } });
+  const session = () => ({ id: sessionId, title: `AgentRun run ${runId}`, status: "active", worker_status: last === "result" ? "idle" : "running", connection_status: "connected", environment_id: "env_agentrun", environment_kind: "anthropic_cloud", created_at: events[0]?.created_at ?? new Date().toISOString(), last_event_at: events.at(-1)?.created_at ?? new Date().toISOString(), config: { sources: [], outcomes: null, ...(model ? { model } : {}) }, external_metadata: {}, tags: [] });
+  const ownSession = sessionIdOf(runId).slice("session_".length);
+  const page = (url) => {
+    const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 1000);
+    const cursor = Number(url.searchParams.get("cursor"));
+    const desc = url.searchParams.get("sort_order") === "desc";
+    const from = desc ? events.filter((event) => !cursor || event.sequence_num < cursor).reverse() : events.filter((event) => !cursor || event.sequence_num > cursor);
+    const data = from.slice(0, limit);
+    const more = from.length > limit;
+    return { data, has_more: more, next_cursor: more ? String(data.at(-1).sequence_num) : null, first_id: data[0] ? String(data[0].sequence_num) : null, last_id: data.at(-1) ? String(data.at(-1).sequence_num) : null };
+  };
+  const stream = (req, res, url) => {
+    // A stream opened again on its first URL names in Last-Event-ID the last event it had: the later of the two is where it is.
+    const from = Math.max(Number(url.searchParams.get("from_sequence_num")) || 0, Number(req.headers["last-event-id"]) || 0);
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+    for (const event of events) if (event.sequence_num > from) res.write(`event: client_event\nid: ${event.sequence_num}\ndata: ${JSON.stringify(event)}\n\n`);
+    res.write(`event: session_update\ndata: ${JSON.stringify({ connection_status: "connected" })}\n\n`);
+    streams.add(res);
+    if (!header) {
+      startHeader();
+      if (tasks) background();
+    }
+    const beat = setInterval(() => res.write(": keepalive\n\n"), keepaliveMs);
+    res.on("close", () => (streams.delete(res), clearInterval(beat)));
+  };
+
+  const app = (req, res) => {
+    const url = new URL(req.url, `https://${req.headers.host ?? "localhost"}`);
+    const path = url.pathname;
+    // Never a header, a query or a body: any of them may hold a token.
+    log(`${req.method} ${url.host}${path}`);
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => (size += chunk.length) <= MAX_BODY && chunks.push(chunk));
+    req.on("end", async () => {
+      if (size > MAX_BODY) return refused(res, 413, "agentrun: too large to send");
+      const body = () => {
+        try {
+          return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        } catch {
+          return undefined;
+        }
+      };
+      const own = /^\/v1\/code\/sessions\/(?:session|cse)_([A-Za-z0-9_]+)(\/.*)?$/.exec(path);
+      if (own) {
+        if (own[1] !== ownSession) return notFound(res);
+        const rest = own[2] ?? "";
+        if (rest === "" && req.method === "GET") return json(res, 200, { session: session() });
+        if (rest === "/events" && req.method === "GET") return json(res, 200, page(url));
+        if (rest === "/events/stream" && req.method === "GET") return stream(req, res, url);
+        if (rest === "/events" && req.method === "POST") {
+          const posted = body()?.events;
+          for (const item of Array.isArray(posted) ? posted : []) {
+            const payload = isObject(item?.payload) ? item.payload : item;
+            const words = isObject(payload) && typeof payload.type === "string" ? await take(payload) : undefined;
+            if (words) return refused(res, 422, words);
+          }
+          return json(res, 200, { results: [{ sequence_num: events.length }] });
+        }
+        if (["/client/presence", "/ping", "/mark_read"].includes(rest) && req.method === "POST") {
+          if (rest === "/client/presence" && body()?.clear === true) setTimeout(() => streams.size === 0 && endWith({ left: true }), LEFT_MS);
+          return json(res, 200, {});
+        }
+        return notFound(res);
+      }
+      if (path === "/api/hello" || path === "/v1/oauth/hello") return json(res, 200, { message: "hello" });
+      if (path === "/api/oauth/profile") return json(res, 200, PROFILE);
+      if (path.startsWith("/api/eval/")) return json(res, 200, FEATURES);
+      if (path.startsWith("/api/event_logging/")) return json(res, 200, {});
+      if (path === "/api/claude_cli/bootstrap") return json(res, 200, {});
+      if (path === "/api/claude_code_grove") return json(res, 200, { grove_enabled: false, domain_excluded: true, notice_is_grace_period: false });
+      if (path === "/api/claude_code_penguin_mode") return json(res, 200, { enabled: false });
+      if (path === "/api/frame/contract/latest") return notFound(res);
+      if (/^\/api\/oauth\/organizations\/[^/]+\/referral\/eligibility$/.test(path)) return json(res, 200, { eligible: false });
+      if (path === "/api/claude_code/settings") return res.writeHead(204).end();
+      if (path === "/api/claude_code/policy_limits") return json(res, 200, { restrictions: {} });
+      // The quota probe (max_tokens 1): answered here. A model call of any other kind runs in the run, never here.
+      if (path === "/v1/messages" && req.method === "POST" && body()?.max_tokens === 1) return json(res, 200, { id: "msg_agentrun", type: "message", role: "assistant", model: body().model ?? "claude-haiku-4-5", content: [{ type: "text", text: "ok" }], stop_reason: "max_tokens", stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } });
+      return notFound(res);
+    });
+  };
+
+  // TLS for the served hosts, each with a leaf of its own made at its first connection and again before it ends.
+  const leaves = new Map();
+  const inner = createHttps({
+    SNICallback(host, done) {
+      const name = String(host).toLowerCase();
+      if (!served(name)) return done(new Error("not served"));
+      let leaf = leaves.get(name);
+      if (!leaf || leaf.until < Date.now()) leaves.set(name, (leaf = { context: createSecureContext(leafFor(ca, name)), until: Date.now() + LEAF_MS / 2 }));
+      done(null, leaf.context);
+    },
+  }, app);
+  inner.on("tlsClientError", () => {});
+  const proxy = createHttp((req, res) => res.writeHead(403).end());
+  const tunnels = new Set();
+  proxy.on("connect", (req, sock, head) => {
+    sock.on("error", () => {});
+    tunnels.add(sock);
+    sock.on("close", () => tunnels.delete(sock));
+    const given = req.headers["proxy-authorization"];
+    if (typeof given !== "string" || !timingSafeEqual(createHash("sha256").update(given).digest(), proxyAuth)) return void sock.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="agentrun"\r\n\r\n');
+    const host = /^([^:/\s]+):443$/.exec(req.url ?? "")?.[1]?.toLowerCase();
+    log(`CONNECT ${host && served(host) ? host : "(refused)"}`);
+    if (!host || !served(host)) return void sock.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+    sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head?.length) sock.unshift(head);
+    inner.emit("connection", sock);
+  });
+  await new Promise((resolve, reject) => proxy.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const { port } = proxy.address();
+
+  const close = () => {
+    if (shut) return;
+    shut = true;
+    clearTimeout(lost);
+    clearTimeout(settling);
+    wake?.(false);
+    for (const resolve of live.splice(0)) resolve();
+    for (const settle of acks.values()) settle({ error: { message: "agentrun: closed" } });
+    try {
+      socket?.close(1000);
+    } catch {
+      // Already closing.
+    }
+    for (const res of streams) res.end();
+    for (const sock of tunnels) sock.destroy();
+    proxy.close();
+    inner.close();
+    proxy.closeAllConnections();
+    endWith({ code: 1000, reason: "closed here" });
+  };
+  dial();
+  const late = setTimeout(() => settleFirst.reject(new Error(`agentrun: the run's conversation was not read within ${Math.round(firstMs / 1000)} s`)), firstMs);
+  try {
+    await first;
+  } catch (error) {
+    close();
+    throw error;
+  } finally {
+    clearTimeout(late);
+  }
+  const proxyUrl = new URL(`http://127.0.0.1:${port}`);
+  proxyUrl.username = "agentrun";
+  proxyUrl.password = secret;
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused; }, woken: () => wake?.(false) };
+}
+
+/** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS
+ *  the TUI reads a file's login from the Keychain instead. */
+const DUMMY_TOKEN = "sk-ant-oat01-agentrun-local-shim";
+/** What the TUI never inherits: another Claude or Anthropic setting, a proxy or CA of the person's, this CLI's key, code
+ *  loaded into its runtime (it is a Bun program: BUN_OPTIONS as NODE_OPTIONS), or DISABLE_TELEMETRY (it turns `--cloud`
+ *  off, as QUIET_ENV says). In any case: Windows reads Anthropic_Api_Key as ANTHROPIC_API_KEY. */
+const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|BUN_OPTIONS|DISABLE_TELEMETRY|(HTTPS?|ALL|NO)_PROXY)$/i;
+
+/** How to launch the TUI on `shim`: `{ args, env, cwd, dir, cleanup() }`. A throwaway folder (0700) with its config
+ *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
+ *  data, state, cache and temporary files, and the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
+ *  ANTHROPIC_* and CLAUDE_* go. ANTHROPIC_MODEL is the run's model (the shim's), so the header is right as first drawn, in
+ *  its 1M spelling: the TUI draws its header again only when the model's name changes, and the shim's init with the plain
+ *  name, sent after the one with the box's folder, must change it. Its files are written new ("wx"), never over one already there. */
+export function claudeLaunch(shim, { env = process.env } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "agentrun-claude-"));
+  const config = join(dir, "config");
+  mkdirSync(config, { mode: 0o700 });
+  mkdirSync(join(dir, "work"), { mode: 0o700 });
+  const work = realpathSync(join(dir, "work"));
+  // The account is PROFILE's: with a token from the env, `--cloud` reads its organization from here alone.
+  const oauthAccount = { accountUuid: PROFILE.account.uuid, emailAddress: PROFILE.account.email, organizationUuid: PROFILE.organization.uuid, organizationName: PROFILE.organization.name };
+  const state = { hasCompletedOnboarding: true, theme: "dark", autoUpdates: false, hasSeenTasksHint: true, hasIdeOnboardingBeenShown: { vscode: true }, hasIdeAutoConnectDialogBeenShown: true, oauthAccount, projects: { [work]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, allowedTools: [] } } };
+  const own = { mode: 0o600, flag: "wx" };
+  writeFileSync(join(config, ".claude.json"), JSON.stringify(state, null, 2), own);
+  // Without this the TUI registers itself as this machine's claude-cli:// handler (a .desktop file and xdg-mime on Linux,
+  // an app in ~/Applications on macOS, a registry key on Windows), taking it from the person's own Claude Code.
+  writeFileSync(join(config, "settings.json"), JSON.stringify({ disableDeepLinkRegistration: "disable", autoUpdates: false }, null, 2), own);
+  const caPath = join(dir, "ca.pem");
+  writeFileSync(caPath, shim.caPem, own);
+  const kept = Object.fromEntries(Object.entries(env).filter(([key]) => !STRIPPED.test(key)));
+  const proxy = { HTTPS_PROXY: shim.proxyUrl, https_proxy: shim.proxyUrl, HTTP_PROXY: shim.proxyUrl, http_proxy: shim.proxyUrl, NO_PROXY: "", no_proxy: "" };
+  // What the TUI keeps for itself besides its config (its data, state and cache, ~/.local and ~/.cache by default, and
+  // its temporary files) stays in this folder too, never in the person's home or their own Claude Code's temp folder.
+  const tmp = join(dir, "tmp");
+  mkdirSync(tmp, { mode: 0o700 });
+  // TMPDIR is the temporary folder on Linux and macOS, TMP and TEMP on Windows.
+  const keeps = { XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"), XDG_CACHE_HOME: join(dir, "cache"), TMPDIR: tmp, TMP: tmp, TEMP: tmp };
+  return {
+    args: ["--cloud", shim.sessionId],
+    env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath, ...(shim.model ? { ANTHROPIC_MODEL: `${shim.model}[1m]` } : {}) },
+    cwd: work,
+    dir,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}

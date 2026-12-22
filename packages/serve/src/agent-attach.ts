@@ -11,6 +11,7 @@
 //
 // What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC, pi's RPC), unread: the server checks who dials and
 // where to, nothing else. The socket ends with the run (watched like a live viewer's) or the session's stop.
+import { idlePaused } from "./idle-pause.js";
 import { type AttachCaller, SESSION_CALLER } from "./run-caller.js";
 import type { IncomingMessage } from "node:http";
 import { connect, type Socket } from "node:net";
@@ -19,15 +20,17 @@ import { dialHost, isLiveHost, type LiveReach } from "./live-reach.js";
 import { sealColumn, sealedAt, unsealColumn } from "./store/seal.js";
 import type { AttachCli, Claim, Store } from "./store/store.js";
 
-import { ATTACH_CLIS, CODEX_CLI, paneHarnessOf } from "./attach-clis.js";
+import { ATTACH_CLIS, RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "./attach-clis.js";
+import { nativeOf } from "./native/binding.js";
 import { harnessOfBody } from "./harness.js";
 
 
 /** The run and CLI an attach's path names (`/v2/runs/<run>/attach/<cli>`, `[path, run, cli]` as a match is), or
- *  undefined when it is no attach's or its CLI is none a run attaches. */
+ *  undefined when it is no attach's or its CLI is none a run attaches: a pane's (ATTACH_CLIS) or a run's own
+ *  (RUN_ATTACH_CLIS). */
 export function attachRoute(path: string): readonly [string, string, AttachCli] | undefined {
   const match = /^\/v2\/runs\/([^/]+)\/attach\/([a-z-]+)$/.exec(path);
-  const cli = ATTACH_CLIS.find((one) => one === match?.[2]);
+  const cli = [...ATTACH_CLIS, ...RUN_ATTACH_CLIS].find((one) => one === match?.[2]);
   return match && cli ? [match[0], match[1]!, cli] : undefined;
 }
 
@@ -42,7 +45,7 @@ export type AgentAttachStore = Pick<Store, "agentAttaches">;
 /** The runner hands `handover`'s session over under `claim`, its token sealed under `sealKey`: false when the claim is
  *  stale and nothing was written. */
 export async function putAgentAttach(store: AgentAttachStore, sealKey: Buffer, claim: Claim, handover: AttachHandover): Promise<boolean> {
-  if (!ATTACH_CLIS.includes(handover.cli)) throw new Error("a hand-over's CLI is not one a run attaches");
+  if (!ATTACH_CLIS.includes(handover.cli) && !RUN_ATTACH_CLIS.includes(handover.cli)) throw new Error("a hand-over's CLI is not one a run attaches");
   if (!TOKEN.test(handover.token)) throw new Error("a hand-over's token is not a session's token");
   if (!(Number.isInteger(handover.port) && handover.port > 0 && handover.port < 65_536)) throw new Error("a hand-over's port is not a port");
   if (handover.host !== undefined && !isLiveHost(handover.host)) throw new Error("a hand-over's host is not a host");
@@ -63,15 +66,21 @@ export async function readAgentAttach(store: AgentAttachStore, sealKey: Buffer, 
   return TOKEN.test(token) ? { cli, port: row.port, token, at: row.at, ...(row.host !== undefined ? { host: row.host } : {}) } : undefined;
 }
 
-/** Whether run `runId` is a run on Codex's harness with no pane, whose own session takes the Codex TUI
- *  (runner/codex-run-front.ts, docs/codex-attach.md). */
+/** Whether run `runId` is a run with no pane whose own session takes `cli`'s TUI, by the one rule that decides it
+ *  (attach-clis.ts runAttachCliOf: the Codex TUI on codex, Claude Code's on claude-agent, pi's on a pi run whose computer
+ *  is a sandbox; runner/codex-run-front.ts, docs/codex-attach.md). */
 export async function harnessAttach(store: Pick<Store, "runs" | "agents">, runId: string, cli: AttachCli): Promise<boolean> {
-  if (cli !== CODEX_CLI) return false;
-  const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown; harness?: unknown } | undefined;
+  const wanted = runAttachHarnessOf(cli);
+  if (wanted === undefined) return false;
+  const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown; harness?: unknown; place?: unknown } | undefined;
   if (!body || typeof body !== "object" || body.pane !== undefined) return false;
-  const run = typeof body.harness === "string" ? undefined : await store.runs.get(runId);
-  const harness = typeof body.harness === "string" ? body.harness : run ? harnessOfBody(((await store.agents.revision(run.revisionId))?.body ?? {}) as { harness?: string }) : undefined;
-  return harness === paneHarnessOf(CODEX_CLI);
+  if (typeof body.harness === "string" && body.harness !== wanted) return false;
+  // Its revision: its harness where its launch names none, and its computer.
+  const run = await store.runs.get(runId);
+  const revision = run ? await store.agents.revision(run.revisionId) : undefined;
+  if (nativeOf(revision?.body)) return false;
+  const harness = typeof body.harness === "string" ? body.harness : run ? harnessOfBody((revision?.body ?? {}) as { harness?: string }) : undefined;
+  return runAttachCliOf(harness, revision?.body, body.place) === cli;
 }
 
 /** How long an attach waits for a woken pane's session. */
@@ -81,26 +90,31 @@ export const WAKE_MS = 120_000;
  *  (store.runs.wake, again at each look while it is parked), its session's hand-over waited for up to `waitMs`, or until
  *  the run ends or `signal` aborts.
  *  Undefined: no session, and none coming. */
-export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | "agents">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal } = {}): Promise<AttachHandover | undefined> {
+export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | "agents">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal; readonly wake?: boolean } = {}): Promise<AttachHandover | undefined> {
   const now = await readAgentAttach(store, sealKey, runId, cli);
-  if (now) return now;
   const run = await store.runs.get(runId);
+  // Paused idle (idle-pause.ts): only an attach that asks to wakes it, and the hand-over left by its last claim is no
+  // session.
+  const paused = run !== undefined && idlePaused(run);
+  if (paused && !opts.wake) return undefined;
+  if (now && !paused) return now;
   if (!run || (run.state !== "parked" && run.state !== "running" && run.state !== "queued")) return undefined;
   // A pane of `cli`, or a Codex-harness run, whose session hands its front over once it opens (a queued run's, too). A
   // harness run parked (on its cap, on a question) has no session to attach to: an attach wakes a pane alone.
   const harnessRun = await harnessAttach(store, runId, cli);
   const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined;
-  if (!harnessRun && body?.pane !== cli) return undefined;
-  if (harnessRun && run.state === "parked") return undefined;
+  // A pane only of a CLI a pane still runs: a retired pane's run (Claude Code's) is never woken.
+  if (!harnessRun && (body?.pane !== cli || !ATTACH_CLIS.includes(cli))) return undefined;
+  if (harnessRun && run.state === "parked" && !paused) return undefined;
   if (run.state === "parked") await store.runs.wake(runId);
   for (const until = Date.now() + (opts.waitMs ?? WAKE_MS); Date.now() < until && !opts.signal?.aborted;) {
     await new Promise((resolve) => setTimeout(resolve, 250));
     const handed = await readAgentAttach(store, sealKey, runId, cli);
-    if (handed) return handed;
-    // A run that ended or was stopped while it was waited for (a pane stopping as the attach came) has none coming.
     const later = await store.runs.get(runId);
+    if (handed && !(later && idlePaused(later))) return handed;
+    // A run that ended or was stopped while it was waited for (a pane stopping as the attach came) has none coming.
     if (!later || (later.state !== "parked" && later.state !== "running" && later.state !== "queued")) return undefined;
-    if (later.state === "parked" && harnessRun) return undefined;
+    if (later.state === "parked" && harnessRun && !idlePaused(later)) return undefined;
     // Still parked: woken again. A pane parks under its claim and lets the claim go after, and that release sets the
     // run's wake as the loop's end says (store.runs.wake), so a wake that came between the two is undone.
     if (later.state === "parked") await store.runs.wake(runId);

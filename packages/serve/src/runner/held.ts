@@ -14,9 +14,9 @@ import type { PlaneBrowsers } from "./plane-browser.js";
 import type { ViewerPublication, ViewerReceipt } from "../browser-live.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
-import type { OpenedAccount } from "../email/account.js";
-import type { EmailMode, HostVerdict } from "../learning-judge.js";
-import type { SavedCalendar } from "../calendar/address.js";
+import type { ServerKind } from "../email/names.js";
+import type { EmailMode, HostVerdict, ModelLoginAnswer } from "../learning-judge.js";
+import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
 import type { GithubAppAccessAt } from "./github-app.js";
@@ -119,6 +119,13 @@ export interface Held {
    *  AgentRun's own folder is refused at the claim (run-child-host.ts staysInRunner, LOGIN_MACHINE_NEEDS_SERVER_USER),
    *  before this is asked. */
   claudeLogin(): Promise<{ token(): Promise<string>; refused(sent: string): Promise<void> } | undefined>;
+  /** A run on a model login its host supplies (model-access.ts): one ask of the host for the login, with the X25519
+   *  public key the process made for the claim (`workerPublicKey`, base64url) and, after a token the provider refused,
+   *  that token's fingerprint alone (`refusedFingerprint`). The runner names the run, its epoch and turn, and its
+   *  connection and generation from its own reads of the claim, and answers the host's envelope as the host sealed it
+   *  (only the process's private key opens it) with the ask's event id, or a typed refusal (learning-judge.ts
+   *  modelLoginOf). Never a token. */
+  modelLogin(ask: { readonly workerPublicKey: string; readonly refusedFingerprint?: string }): Promise<ModelLoginAnswer>;
   /** Whether a browser sign-in handed to the run reads back here (sign-ins-store.ts handedSignInReadsBack). */
   signInReadsBack(): Promise<boolean>;
   /** The run's browser sign-in for vendor `resolution` (sign-ins-store.ts runSignIn). */
@@ -183,14 +190,19 @@ export interface Held {
   /** A browser session's viewer handed over, and taken back (browser-live.ts). */
   liveViewerPut(handover: ViewerPublication): Promise<boolean>;
   liveViewerDrop(receipt: ViewerReceipt): Promise<void>;
-  /** The claim's Codex session's front handed over for the attach route (codex-run-front.ts), and taken back: its token
-   *  alone, on the listener its runner made and handed the process. */
+  /** The claim's session's front handed over for the attach route (codex-run-front.ts), and taken back: its token alone,
+   *  on the listener its runner made and handed the process, under the CLI its runner reads from the claim's harness
+   *  (Codex's, or Claude Code's on a claude-agent run). */
   codexAttachPut(token: string): Promise<boolean>;
   codexAttachDrop(): Promise<void>;
   /** A client's turn on the claim's Codex session: the run's next message, as a console's (codex-run-front.ts attachMessage),
    *  from the person the server named at its attach (`caller`, with the server's proof: the runner checks it), whom its
    *  message check names. */
   codexAttachMessage(text: string, id: string, caller?: AttachCaller): Promise<void>;
+  /** A person's `!command` on the claim's Codex session held to a turn's checks before it runs (codex-run-front.ts
+   *  attachCheck), as the person the server named at its attach (`caller`, with its proof: the runner checks it): the
+   *  text to run and record, cut once. Nothing is written. */
+  codexAttachCheck(text: string, caller?: AttachCaller): Promise<string>;
   /** A change of the claim's computer's hold, committed to the run's journal here: signalled on the runner, whose live
    *  view of the computer tells its open viewer (computer-journal.ts heardComputerHold). */
   computerHold(change: ComputerHoldChange): Promise<void>;
@@ -204,8 +216,10 @@ export interface Held {
    *  its learning end holds to refuse a pointer in what the run learned. */
   signInPeek(resolution: string): Promise<unknown>;
   signInForgotten(resolution: string): Promise<unknown>;
-  /** The server's email account, opened, for a run whose revision grants an email tool; else none. */
-  emailAccount(): Promise<OpenedAccount | undefined>;
+  /** Account operations run on the runner. Filing needs just the layout, and a send's approval check only the reasons. */
+  emailKind(): Promise<ServerKind | undefined>;
+  emailChecks(args: Record<string, unknown>, previous: readonly string[]): Promise<string | undefined>;
+  emailCall(name: string, args: Record<string, unknown>, callId?: string, signal?: AbortSignal): Promise<ToolExecutionResult>;
   /** One email_send call of the claim's own run put to the server's email hook (learning-judge.ts emailSendOf), by the
    *  runner, which names the run and its agent itself: its event id `<run id>:<call_id>`. The run's process holds no
    *  secret to sign it with. Unjudged for a run whose revision grants no email_send. */
@@ -213,8 +227,8 @@ export interface Held {
   /** Where the server sends its runs' mail (learning-judge.ts emailModeOf), by its row as the runner reads it: the run's
    *  process reads no server row itself. */
   emailMode(): Promise<EmailMode>;
-  /** The server's calendar, opened, for a run whose revision grants calendar_events; else none. */
-  calendar(): Promise<SavedCalendar | undefined>;
+  /** The bounded, scrubbed result of one calendar window. */
+  calendarEvents(args: Record<string, unknown>, callId?: string, signal?: AbortSignal): Promise<ToolExecutionResult>;
   /** The harness `name`'s install for the claim (harness-install.ts installForClaim), run by the runner. */
   install(name: string, signal?: AbortSignal): Promise<void>;
   /** The runner's look at the image's install of the claim's own harness, taken for this claim (harness-look.ts

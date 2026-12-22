@@ -5,7 +5,7 @@
 // on Anthropic's Messages API and any other on OpenAI's Responses API (gatewayWire); otherwise pi-ai's providers serve
 // it, each with its keys from the server's secrets (PROVIDER_KEYS): the
 // launcher hands the server every one, and a run's process those of its model's provider, never in an environment.
-import { GATEWAY_PRICE_IDS, gatewayToolsAs, isRouter, withLocalModels } from "./local-models.js";
+import { GATEWAY_OUTPUTS, GATEWAY_PRICE_IDS, gatewayToolsAs, isRouter, withLocalModels } from "./local-models.js";
 import { pathToFileURL } from "node:url";
 import type { ModelCost, Provider, ProviderStreams } from "@earendil-works/pi-ai";
 import type { Wire } from "@parcha/agentrun-kernel";
@@ -16,6 +16,7 @@ import { builtinHarness, factsOf, HARNESS_MODULES_ENV, HARNESS_RECIPES_ENV, HARN
 import type { Revision } from "./agent-rows.js";
 import { gatewayBase, modelGatewayBase, openRouterOnly, priceModelFor } from "./provider.js";
 import { modelFormWhy } from "./model-form.js";
+import { hostPriceOf, hostPricesOrThrow } from "./model-prices.js";
 // Leaves, which the key rows below read as this module loads, in any import order (wires.ts, adapter-facts.ts).
 import { ADAPTER_FACTS } from "./adapter-facts.js";
 import { modelWire, routedId, WIRES, wireOf } from "./wires.js";
@@ -651,27 +652,50 @@ export async function gatewayClaudeModel(env: NodeJS.ProcessEnv): Promise<ModelR
 /** The price set for `id` as a harness's own model (`AGENT_MODEL_CODEX_PRICE` where AGENT_MODEL_CODEX is `id`, `AGENT_MODEL_PI_PRICE` where AGENT_MODEL_PI is), or undefined. */
 const harnessPrice = (env: NodeJS.ProcessEnv, id: string): string | undefined => Object.values(HARNESS_MODEL_ENV).map((name) => (env[name] === id ? env[`${name}_PRICE`] : undefined)).find(Boolean);
 
+/** Whether `configured` (a variable's value: AGENT_MODEL, AGENT_MODEL_FAST) names the gateway model `id`, the route prefix
+ *  (`agent-model/`) off either. The model the variable names, and no other. */
+const namesModel = (configured: string | undefined, id: string): boolean => {
+  const bare = (name: string) => (name.startsWith(`${MODEL_PROVIDER}/`) ? name.slice(MODEL_PROVIDER.length + 1) : name);
+  return configured !== undefined && configured !== "" && bare(configured) === bare(id);
+};
+
 /** The price of each gateway model of `byTier` (its tiers' models, `namedBy` the provider a ref named), in USD per million
- *  input, output, cache-read and cache-write tokens: a harness's own model takes its own price (`AGENT_MODEL_CODEX_PRICE`,
- *  HARNESS_MODEL_ENV), a tier's own price (`AGENT_MODEL_FAST_PRICE`,
- *  `AGENT_MODEL_STRONG_PRICE`) goes with its model, else the default's (`AGENT_MODEL_PRICE`); a model two tiers share
- *  takes the default's. With none set, pi-ai's catalog prices it (catalogPrice), from a metered entry alone: a $0 one (a
- *  plan's, a free tier's) never prices it (#2339). An id with no price
- *  is absent: its answers carry no total (unpricedApi) and a harness books it unknown (adapters.ts priceOf), so the run's
- *  cost reads unknown, never $0, and a cap refuses it (blockersOf refuses a capped run on it before it starts). `listed`:
- *  the catalog (catalogPrices') when the caller has read it already. */
+ *  input, output, cache-read and cache-write tokens. A price the host sets for the model itself wins: a harness's own
+ *  model's (`AGENT_MODEL_CODEX_PRICE`, HARNESS_MODEL_ENV), a tier's (`AGENT_MODEL_FAST_PRICE`, `AGENT_MODEL_STRONG_PRICE`)
+ *  and the default's (`AGENT_MODEL_PRICE`), each for the model its variable names. Then the host's map of model id to
+ *  price (`AGENT_MODEL_PRICES`, model-prices.ts hostPriceOf), the id as the run carries it and no other. Then those same
+ *  single prices for any other model, as they always applied (a tier's own price goes with its model, else the default's;
+ *  a model two tiers share takes the default's). With none set, pi-ai's catalog prices it (catalogPrice), from a metered
+ *  entry alone: a $0 one (a plan's, a free tier's) never prices it (#2339). Without the map this is the order it always
+ *  was. An id with no price is absent: its answers carry no total (unpricedApi) and a harness books it unknown (adapters.ts
+ *  priceOf), so the run's cost reads unknown, never $0, and a cap refuses it (blockersOf refuses a capped run on it before
+ *  it starts). A map that does not read throws, with its issue. `listed`: the catalog (catalogPrices') when the caller has
+ *  read it already. */
 async function gatewayPrices(env: NodeJS.ProcessEnv, byTier: ReadonlyMap<Tier, ModelRef>, namedBy: ReadonlyMap<Tier, string>, listed?: ReadonlyMap<string, readonly Listed[]>): Promise<Map<string, ModelCost>> {
-  const prices = new Map<string, { given: string | undefined; named: string | undefined }>();
+  const hostPrices = hostPricesOrThrow(env);
+  const prices = new Map<string, { given: string | undefined; own: boolean; mapped: ModelCost | undefined; named: string | undefined }>();
   for (const tier of ["default", "fast", "strong"] as const) {
     const id = byTier.get(tier)?.modelId;
-    if (id !== undefined && !prices.has(id)) prices.set(id, { given: harnessPrice(env, id) || (tier !== "default" && env[`${TIER_ENV[tier]}_PRICE`]) || env.AGENT_MODEL_PRICE || undefined, named: namedBy.get(tier) });
+    if (id === undefined || prices.has(id)) continue;
+    const named = namedBy.get(tier);
+    const harness = harnessPrice(env, id);
+    const tierPrice = tier !== "default" ? env[`${TIER_ENV[tier]}_PRICE`] : undefined;
+    // The first of the single prices set, as always; `own` when it is the price of the model its variable names.
+    const chain: [string | undefined, boolean][] = [[harness, true], [tierPrice, namesModel(env[TIER_ENV[tier]], id)], [env.AGENT_MODEL_PRICE, namesModel(env.AGENT_MODEL, id)]];
+    const [given, own] = chain.find(([value]) => Boolean(value)) ?? [undefined, false];
+    prices.set(id, { given: given || undefined, own, mapped: hostPrices && hostPriceOf(hostPrices, id, named), named });
   }
-  const catalog = listed ?? ([...prices.values()].some((price) => price.given === undefined) ? await catalogPrices() : new Map<string, Listed[]>());
+  const needsCatalog = [...prices.values()].some((price) => price.given === undefined && price.mapped === undefined);
+  const catalog = listed ?? (needsCatalog ? await catalogPrices() : new Map<string, Listed[]>());
   const out = new Map<string, ModelCost>();
-  for (const [id, { given, named }] of prices) {
+  for (const [id, { given, own, mapped, named }] of prices) {
+    if (mapped && !(given !== undefined && own)) {
+      out.set(id, mapped);
+      continue;
+    }
     if (given === undefined) {
-      const listed = catalogPrice(catalog, id, named);
-      if (listed) out.set(id, listed);
+      const found = catalogPrice(catalog, id, named);
+      if (found) out.set(id, found);
       continue;
     }
     const [input = 0, output = 0, cacheRead = 0, cacheWrite = input] = given.split(",").map(Number);
@@ -886,9 +910,12 @@ const WRITES_UNCACHED = "gatewayWritesUncached";
  *  `cache_creation_input_token_cost` while the usage it streams back says none were written, so the plain input rate read
  *  about 18% under its bill on a cold request (azure/gpt-6-sol, 66,787 uncached, 61,700 cache-read and 206
  *  output tokens; $0.14797 at the input rate, $0.1813645 on the gateway's bill). A Messages answer reports its writes
- *  itself, an answer that reports writes is priced as reported, and a route off the gateway is billed as its usage says. */
-export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
+ *  itself, an answer that reports writes is priced as reported, and a route off the gateway is billed as its usage says.
+ *  A Gemini model is never moved: the gateway's Gemini deployments price no cache creation, and whether Vertex bills an
+ *  implicit cache's writes (VERTEX_GEMINI_WRITES) is not yet known, so its answer is booked as it reports. */
+export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string; id?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
   if (model.provider !== MODEL_PROVIDER || model.api !== "openai-responses" || (model as { [WRITES_UNCACHED]?: unknown })[WRITES_UNCACHED] !== true) return cost;
+  if (/^gemini-/i.test(model.id?.split("/").at(-1) ?? "")) return cost;
   if ((usage.cacheWrite ?? 0) > 0 || !(usage.input > 0)) return cost;
   const written = <R extends Rates>(rates: R): R => (typeof rates.cacheWrite === "number" && rates.cacheWrite > rates.input ? { ...rates, input: rates.cacheWrite } : rates);
   const own = written(cost);
@@ -1068,8 +1095,7 @@ export function catalogWindow(catalog: ReadonlyMap<string, readonly Listed[]>, i
   return Math.min(entry.contextWindow, ...tiers);
 }
 
-/** The output ceiling of a gateway model the catalog lists no output max for (gatewayOutputCeiling), and the least any
- *  gateway model is registered with: the figure every gateway model had before the catalog's was read. */
+/** The output ceiling of a gateway model nothing lists an output max for (gatewayOutputCeiling). */
 export const GATEWAY_OUTPUT = 32_000;
 
 /** Default upper bound for gateway output (gatewayOutputCeiling). A
@@ -1099,12 +1125,13 @@ export function gatewayOutputCeiling(catalog: ReadonlyMap<string, readonly Liste
     const backup = catalog.get("particle-ai/particle-1")?.find((item) => item.provider === "openrouter");
     return Math.min(entry.maxTokens, entry.contextWindow, backup?.maxTokens ?? GATEWAY_OUTPUT_MOST);
   }
-  const listed = catalogOutput(catalog, id, named);
-  return listed === undefined ? GATEWAY_OUTPUT : Math.max(GATEWAY_OUTPUT, Math.min(listed, GATEWAY_OUTPUT_MOST));
+  const own = id.split("/").at(-1)!;
+  const listed = GATEWAY_OUTPUTS.find((row) => row.id.test(own))?.maxTokens ?? catalogOutput(catalog, id, named);
+  return listed === undefined ? GATEWAY_OUTPUT : Math.min(listed, GATEWAY_OUTPUT_MOST);
 }
 
 /** The base ceiling (the kernel's CapModel.baseCeiling) of a model on `provider` whose cap ceiling is `ceiling`: for a
- *  gateway model (MODEL_PROVIDER) raised past GATEWAY_OUTPUT, GATEWAY_OUTPUT, the ceiling every gateway model had. A
+ *  gateway model (MODEL_PROVIDER) raised past GATEWAY_OUTPUT, GATEWAY_OUTPUT. A
  *  request on it that reports no usage is booked at its input and at most that many output tokens, as before the raise.
  *  Undefined for any other. */
 export function gatewayBaseCeiling(provider: string, ceiling: number | null | undefined): number | undefined {

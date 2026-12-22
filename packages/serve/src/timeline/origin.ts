@@ -15,6 +15,7 @@ export const TRIGGER_LABELS: Readonly<Record<TriggerSource, string>> = { schedul
  *    the server's row. `output_retry`: the one turn a run is asked again when its answer's json misses its agent's output
  *    schema (answer-json.ts outputRetryWords). `continue`: the one turn a run is asked to go on when its model ended a
  *    turn with no answer (runner/loop-contract.ts CONTINUE_WORDS). `output_continue`: finish the preceding cut answer.
+ *    `background_ended`: a background process of the run ended and the model has not read how (runner/loop/background-ended.ts).
  *  - `trigger`: a trigger's firing (its first input, or its message), `trigger_id` the trigger's. `owner` is decided by
  *    the trigger's definition when it fires, never by its payload: true for a schedule (its owner wrote the words when
  *    they set it up), false for a webhook, Slack or GitHub firing, whose words come from outside. */
@@ -22,8 +23,8 @@ export type MessageOrigin =
   | { kind: "server"; reason: ServerReason }
   | { kind: "server"; reason: "approval_declined"; said: string }
   | { kind: "trigger"; trigger_id: string; source: TriggerSource; owner: boolean };
-type ServerReason = "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue";
-const REASONS: ReadonlySet<string> = new Set<ServerReason>(["cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue"]);
+type ServerReason = "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended";
+const REASONS: ReadonlySet<string> = new Set<ServerReason>(["cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended"]);
 const SOURCES: ReadonlySet<string> = new Set(TRIGGER_SOURCES);
 
 /** An entry kind that names the origin of the next user entry in its conversation whose text is exactly `text`: written
@@ -90,6 +91,10 @@ export function originMatcher(): (entry: EntryLike) => MessageOrigin | undefined
  *  model (NOTE_SUFFIX), or a grade's words (FEEDBACK_SUFFIX: a feedback round asks no turn of the job's). A host that
  *  counts a run's messages (their arrival, where a stop stands, the turn an answer belongs to) counts these, never the
  *  kind alone. */
+/** A row of a person's own `!command` in the run's computer (timeline.ts USER_SHELL: `source` user_shell, its call and its
+ *  result): theirs, never a call of the run's model. Every reader of the model's calls, its trace, its graders' calls or
+ *  its last row passes over it. */
+export const isPersonShellRow = (row: { source?: unknown }): boolean => row.source === "user_shell";
 export const isMessageRow = (row: { id?: string; kind: string; origin?: string }): boolean =>
   (row.kind === "user_message" && !isFeedbackRow(row)) || ((row.origin === "server" || row.origin === "trigger") && !row.id?.endsWith(BESIDE_SUFFIX) && !row.id?.endsWith(NOTE_SUFFIX));
 /** The run's answer row of `rows`: the newest final answer no spawning call names (parent_tool_use_id) that `keep` keeps.

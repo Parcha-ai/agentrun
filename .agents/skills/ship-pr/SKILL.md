@@ -113,6 +113,26 @@ equal to the uncut run's, no stop. Cost: $0 (scripted providers).
 The PR body says what changes for a user, the hard blocks (step 6) and the proof from step 3. Keep
 its valid existing content, and do not invent issue links.
 
+Keep the body short. Put a per-file walkthrough, or a proof longer than a screen, in the pull
+request's Artifacts tab, and leave its result and a link in the body:
+
+```bash
+gh api --method PUT "repos/$R/pulls/<n>/artifacts/<name>" -f type=generic -F body=@<file> --jq .number
+```
+
+It prints the number in the artifact's URL, `https://github.com/$R/pull/<n>/artifacts/<number>`.
+Publishing the same name again replaces it.
+
+- **`Proof`:** name the commit it ran on in its first line, and add `-f commit_oid=<that full SHA>`.
+  GitHub then hides it from the default list after a push. When the push did not change what it covers,
+  publish it again with the new head as `commit_oid`, and keep the first line: the proof did not run again.
+- **`Code tour`** (`Code%20tour` in the path): leave `commit_oid` out, or every push hides it. Name the
+  head it was written at in the text.
+
+An artifact here is public, so hard rule 2 covers it. Readers turn the tab on themselves: anything the
+maintainer needs for the decision stays in the body, and so does the whole text when GitHub refuses the
+artifact.
+
 ## Step 5: CI and threads
 
 - Every check run on the head is green. A red non-required job is either fixed, or shown to fail the
@@ -180,8 +200,8 @@ After three failed attempts at one external cause, report the exact blocker and 
 ## Hard rules
 
 1. Nothing here approves: the maintainer does, at the gated SHA.
-2. No secret, credential, machine name, internal host or path in any file, test, fixture, commit or
-   pull request text of this public repository, and nothing from a hosted deployment: no run, agent,
+2. No secret, credential, machine name, internal host or path in any file, test, fixture, commit,
+   artifact or pull request text of this public repository, and nothing from a hosted deployment: no run, agent,
    workspace or account ID, agent or customer name, prompt, tool answer, cost, or internal link
    (AGENTS.md). Read the commit messages and the body for these before the batch line.
 3. Live checks run on a maintainer's machine, never in GitHub Actions.

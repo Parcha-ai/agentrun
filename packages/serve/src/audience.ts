@@ -78,6 +78,8 @@ const OPERATOR = [
   "answerScript", "startScript", "stopScript",
   // An agent's folder copied from another disk onto the workspace's own (workspace/disk-import.ts): the server's token.
   "importWorkspaceDiskFolder",
+  // A host's sealed model login at its reserved place on the workspace's disk (model-login-store.ts): the server's token.
+  "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin",
 ];
 
 /** Each operation's audience, by operationId. */

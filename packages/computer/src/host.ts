@@ -354,6 +354,8 @@ export interface Machine {
 	state: "starting" | "running" | "stopped" | "gone";
 	/** With facts.parks "pause": a stopped machine that is paused (its memory and processes kept), which resume runs again. */
 	parked?: true;
+	/** With parked: the pause is still under way, and the vendor takes no resume, stop or delete until it ends. */
+	parking?: true;
 	/** With facts.lifetime "vendor": when the vendor's timer ends it. */
 	endsAt?: Date;
 	/**

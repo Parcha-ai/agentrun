@@ -30,7 +30,7 @@ import { hostAddressesOnce } from "../docker-host-addresses.js";
 import { closeStoreAfter, renewalDrainFor, stopRenewals } from "../chatgpt-plan.js";
 import { claimInstallsStopped } from "../harness-install.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessModulesEnv, harnessModulesOf, harnessRecipesEnv, harnessRecipesOf, harnessTable } from "../harness-table.js";
-import { DEFAULT_PORT, maxRunsOf } from "../host.js";
+import { DEFAULT_PORT, MAX_RUNS_LIMIT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
 import { errLine, flushLines, LINES_FLUSH_MS, outLine, runnerLine, shipLine } from "../line-out.js";
 import { outputsWritten } from "./output-lines.js";
@@ -75,7 +75,7 @@ import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runn
 import { eventRun } from "./beside.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
-import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
+import { checkLines, checkRunnerEnv, type CheckRow, priceMapStartWarning, STORE_URL_ENV } from "./runner-check.js";
 import { gaugeWriter, keeperLine, metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { heldSnapshot } from "../open-steps.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "../stall-profile.js";
@@ -198,6 +198,7 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
 // module: re-exported here for the runner and its callers.
 import { jevOperatorLimit } from "./jev-allowance.js";
 import { runEnv } from "./run-env.js";
+import { MESSAGE_CHECK_ENV, messageCheckSwitch } from "../message-check.js";
 export { runEnv };
 
 /** The run's computer at its claim, composed once for a runner (workspace/computer-deps.ts computerDepsFrom), the live view
@@ -351,6 +352,10 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   // Postgres store's open says it, naming the migrations this runner does not know (store/postgres/store.ts).
   const opened = await store.schemaState?.().catch((error) => warnSchemaUnread("startup", schemaName, error, warn));
   if (kind !== "postgres" && opened?.version != null && opened.version > schema) warn(`the store is at schema version ${opened.version}, ahead of this runner's ${schema}; its runner floor is ${opened.runnerFloor}, so this runner runs on it until a later migration raises the floor`);
+  // Its price map against the one its server held at its start (runner-check.ts priceMapRow): said in this log, never a
+  // refusal, as the check says it.
+  const priceWords = await priceMapStartWarning(store, env).catch(() => undefined);
+  if (priceWords) warn(priceWords);
   // The default budget, with the claim reserve against what the container holds (memory-pressure.ts claimReserve): each
   // run claimed reserves what it has still to grow of its weight while it starts.
   const memory = options.memory ?? { ...runnerMemory(store, undefined, env, options.processMib ?? 0), ...claimReserve() };
@@ -639,6 +644,7 @@ export function runnerArgs(argv: readonly string[]): { dataDir: string; loops?: 
       const text = value();
       loops = Number(text);
       if (!Number.isSafeInteger(loops) || loops < 1) throw new RunnerRefused(`--loops is a whole number of runs above zero, not ${JSON.stringify(text)}`);
+      if (loops > MAX_RUNS_LIMIT) throw new RunnerRefused(`--loops is at most ${MAX_RUNS_LIMIT} runs, not ${JSON.stringify(text)}`);
     } else if (arg === "--drain-timeout") {
       const text = value();
       drainMs = durationMs(text);
@@ -760,6 +766,14 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   } catch (error) {
     if (!(error instanceof RunnerRefused)) throw error;
     console.error(`agentrun-serve runner: ${error.message}`);
+    return 2;
+  }
+  // The message check's switch, read as the server reads it (message-check.ts messageCheckSwitch): a value the server
+  // would refuse to start on stops this start too, never leaving the runner's check off.
+  try {
+    messageCheckSwitch(given[MESSAGE_CHECK_ENV]);
+  } catch (error) {
+    console.error(`agentrun-serve runner: ${(error as Error).message}`);
     return 2;
   }
   // A test switch is this start's option alone, as on the server (server.ts withoutFaux, fauxEnvOf): one the process

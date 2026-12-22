@@ -7,7 +7,7 @@
 // Decisions book under their own session (DECISION_SESSION), held at their worst case (decisionAsk).
 import { type RateOf, ratedSessions, runBooking, type RunSessions } from "../../run-booking.js";
 import { type AmendCharge, type AwaitingCharge, PendingCharges } from "../../reported-charge.js";
-import { modelMeter, paidMeter, type BeforeRequest, type ModelPortOptions, modelPortFor, RUNNER_RECORDS, sessionSpendOf } from "../../runner.js";
+import { modelMeter, paidMeter, type BeforeRequest, type ModelPortOptions, modelPortFor, RUNNER_RECORDS, type ServedBy, sessionSpendOf } from "../../runner.js";
 import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "../../types.js";
 import type { Refusal } from "../../runner.js";
 import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
@@ -76,7 +76,8 @@ export interface RunCapOptions {
   allowances?(): readonly Allowance[] | undefined;
   /** On a run with allowances, the provider of the deployment a model response's gateway said served it, by that
    *  deployment's host (RunBookingOptions.servedBy): the request is booked to it, though its admission held it against
-   *  the model's own provider, since which deployment serves a request is known only once it answered. */
+   *  the model's own provider, since which deployment serves a request is known only once it answered. A request
+   *  admitted against a provider the host absorbs (`absorbs`) stays booked to it: the host pays for it whatever served it. */
   servedBy?(host: string): string | undefined;
   /** What the run's model key holds, where it is below the cap (BeforeRequestOptions.modelKeyUsd), read before every
    *  check. Undefined: the cap alone. */
@@ -85,8 +86,9 @@ export interface RunCapOptions {
    *  key's spend and holds. Undefined: every charge counts against it. */
   offModelKey?(provider: string): boolean;
   /** Whether a raise by its host grows the run's model key too (BeforeRequestOptions.keyGrows): a request the key cannot
-   *  hold then parks the run for room. Undefined: refused for good. */
-  keyGrows?(): boolean;
+   *  hold then parks the run for room. Undefined: refused for good. With `leastCapUsd`, whether its host raises the cap
+   *  that far: a request the cap or the key would cut then parks the run for that raise. */
+  keyGrows?(leastCapUsd?: number): boolean;
   /** How the run's model requests are priced (BeforeRequestOptions.capPricing): "expected", the input expected read
    *  from the cache at the cache-read rate. Absent: the worst case. */
   readonly capPricing?: "expected";
@@ -307,9 +309,14 @@ export function runCap(options: RunCapOptions): RunCap {
   // On a run with rates, the run's records as its cap reads them: each charge at its provider's rate.
   // Even with one rate card, a lost routed answer can count at a different rate against the key.
   const turnRate = options.rateOf ?? (() => 1);
+  // A request admitted against a provider the host absorbs is the host's whatever deployment served it: booked to that
+  // provider, out of the run's cap, its allowances and its model key, as it was admitted.
+  const absorbs = options.absorbs;
+  const outerServedBy = options.servedBy;
+  const servedBy: ServedBy | undefined = outerServedBy && (absorbs ? (host, admitted) => (admitted !== undefined && absorbs(admitted) ? admitted : outerServedBy(host)) : (host) => outerServedBy(host));
   const separate = options.keyRateOf;
   const keyRate: RateOf | undefined = options.modelKeyUsd && (separate ? by => separate(by) : options.servedBy && turnRate);
-  const sessions = options.rateOf && !keyRate ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
+  const sessions = options.rateOf && !keyRate ? ratedSessions(options.sessions, options.rateOf, servedBy) : options.sessions;
   const reports = new PendingCharges();
   const reportSignal = options.reportSignal ?? options.stopped;
   const before = runBooking(sessions, options.judged ? async (request) => {
@@ -320,14 +327,14 @@ export function runCap(options: RunCapOptions): RunCap {
   } : judge, {
     ...(keyRate && { keyPricing: {
       turn: turnRate,
-      ...(options.servedBy && { servedBy: options.servedBy }),
+      ...(servedBy && { servedBy }),
       key: (by, meter) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by, meter),
     } }),
-    reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
+    reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && servedBy ? { servedBy } : {}), ...(absorbs ? { absorbs } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   // On a run with rates, its decisions' and paid calls' bookings keep the cap's reading of their spend beside their own.
-  const rating = options.rateOf ? { rateOf: options.rateOf, ...(options.turnBudget && options.pendingTickets && { pendingTickets: options.pendingTickets }), ...(options.amendReservation && { amendReservation: options.amendReservation }), ...(options.recoverReservation && { recoverReservation: options.recoverReservation }), ...(options.servedBy ? { servedBy: options.servedBy } : {}) } : undefined;
+  const rating = options.rateOf ? { rateOf: options.rateOf, ...(options.turnBudget && options.pendingTickets && { pendingTickets: options.pendingTickets }), ...(options.amendReservation && { amendReservation: options.amendReservation }), ...(options.recoverReservation && { recoverReservation: options.recoverReservation }), ...(servedBy ? { servedBy } : {}) } : undefined;
   return {
     before,
     asked: (request) => capRequestOf("asked", request, pricing),
@@ -450,7 +457,7 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
 }
 
 /** On a run with rates, how its steps' bookings read their figures for the cap (ModelPortOptions.rateOf, servedBy). */
-type StepRating = { pendingTickets?: RunCapOptions["pendingTickets"]; readonly amendReservation?: ModelPortOptions["amendReservation"]; readonly recoverReservation?: ModelPortOptions["recoverReservation"]; readonly rateOf: RateOf; readonly servedBy?: (host: string) => string | undefined };
+type StepRating = { pendingTickets?: RunCapOptions["pendingTickets"]; readonly amendReservation?: ModelPortOptions["amendReservation"]; readonly recoverReservation?: ModelPortOptions["recoverReservation"]; readonly rateOf: RateOf; readonly servedBy?: ServedBy };
 
 /** Steps that are no model request of the run's own (its decisions, its paid tool calls) booked on `writer` under `before`:
  *  each a runner.request before it is sent (flushed when `flush` is given) and a runner.turn once settled. */

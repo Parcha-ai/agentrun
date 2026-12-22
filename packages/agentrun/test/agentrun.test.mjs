@@ -164,8 +164,11 @@ test("the server is this package's dependency at the exact version of the server
   const serve = JSON.parse(readFileSync(new URL("../../serve/package.json", import.meta.url), "utf8"));
   const lock = npmTree(new URL("../../..", import.meta.url).pathname);
   const pins = launcherPins(serve, lock);
-  // The launcher pins the server's ranged pi-ai peer at the version the repository tests.
-  assert.deepEqual(pins, { "@earendil-works/pi-ai": lock["node_modules/@earendil-works/pi-ai"].version });
+  // pi-ai is the server's peer at "*", and pi-coding-agent and pi-tui draw `agentrun pi`'s TUI: each at the version the
+  // repository tests on, pi-coding-agent's the server's own.
+  assert.deepEqual(Object.keys(pins), ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui"]);
+  for (const name of Object.keys(pins)) assert.equal(pins[name], lock[`node_modules/${name}`].version, name);
+  assert.equal(pins["@earendil-works/pi-coding-agent"], serve.dependencies["@earendil-works/pi-coding-agent"]);
   assert.deepEqual(MANIFEST.dependencies, { "@parcha/agentrun-serve": SERVE_VERSION, ...pins });
   assert.ok(existsSync(new URL("../../serve/launcher/agentrun-serve", import.meta.url)), "the server ships the launcher this runs");
   const installed = () => join("/opt", "app", "node_modules", "@parcha", "agentrun-serve", "package.json");
@@ -1269,7 +1272,7 @@ function ownGroup(child, marker) {
   const pgid = Number(execFileSync("ps", ["-o", "pgid=", "-p", String(child.pid)], { encoding: "utf8" }).trim());
   assert.equal(pgid, child.pid, "the test's process leads a group of its own");
   return () => {
-    const members = execFileSync("ps", ["-ww", "-A", "-o", "pgid=,args="], { encoding: "utf8" }).split("\n").filter((line) => Number(line.trim().split(/\s+/)[0]) === pgid);
+    const members = execFileSync("ps", ["-ww", "-A", "-o", "pgid=,args="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\n").filter((line) => Number(line.trim().split(/\s+/)[0]) === pgid);
     if (members.some((line) => line.includes(marker))) try { process.kill(-pgid, "SIGKILL"); } catch {}
   };
 }

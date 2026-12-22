@@ -1,6 +1,8 @@
 // Real workspace-scoped API and real descriptors. The only machine is a fake behind the claim boundary.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { claimSeam } from "./computers-held-fixture.mjs";
@@ -12,17 +14,20 @@ const cloud = {
   fly: ["sandbox", "desktop"], e2b: ["sandbox", "desktop"],
   morph: ["sandbox"], boxd: ["sandbox", "desktop"], vercel: ["sandbox"], freestyle: ["sandbox"],
   smolcloud: ["sandbox"], sprites: ["sandbox"], instabox: ["sandbox"], maritime: ["sandbox"],
-  northflank: ["sandbox"], cloudflare: ["sandbox", "desktop"], archil: ["sandbox"],
+  northflank: ["sandbox"], cloudflare: ["sandbox", "desktop"], archil: ["sandbox"], "phone-harness": ["phone"],
 };
 const pairs = Object.entries(cloud).flatMap(([provider, kinds]) => kinds.map((kind) => ({ provider, kind })));
-const approved = ["sandbox", "desktop"].map((kind) =>
+const approved = ["sandbox", "desktop", "phone"].map((kind) =>
   kind + ":" + pairs.filter((pair) => pair.kind === kind).map((pair) => pair.provider).join(",")).join(";");
 const standalone = { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1" };
 const env = Object.fromEntries(PROVIDERS.flatMap(({ id, keys }) => keys.map(({ name, required }) =>
   [name, Object.hasOwn(cloud, id) && required ? "fake-operator-value" : undefined])));
 
 async function scoped(t, vars) {
-  withEnv(t, { ...Object.fromEntries(Object.entries(env).filter(([, value]) => value)), AGENTRUN_WORKSPACE_HELD_PROVIDERS: approved, ...vars }, [...Object.keys(env), "AGENTRUN_ARCHIL_REGION"]);
+  // The phone is driven by this machine's adb, so a server with none offers no phone.
+  const bin = await scratch(t);
+  await writeFile(join(bin, "adb"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  withEnv(t, { PATH: [bin, process.env.PATH].join(delimiter), ...Object.fromEntries(Object.entries(env).filter(([, value]) => value)), AGENTRUN_WORKSPACE_HELD_PROVIDERS: approved, ...vars }, [...Object.keys(env), "AGENTRUN_ARCHIL_REGION"]);
   const seam = claimSeam(await scratch(t));
   const token = randomBytes(24).toString("hex");
   const server = await serve(t, { apiOnly: true, faux: undefined, harnesses: false, tokens: [{ id: "scoped", token }], workspaceTokens: ["scoped"], mcpRouteTable: [], computerForClaim: seam.computerForClaim });
@@ -46,13 +51,15 @@ test("no workspace provider is implied by operator credentials or the cloud regi
 test("the workspace provider list is parsed once, by kind, and refuses unknown, local or mismatched entries", async () => {
   const { workspaceHeldProviders } = await import("../dist/workspace-held-providers.js");
   for (const bad of ["sandbox:fly,fly", "sandbox:fly;sandbox:e2b", "sandbox:docker", "bogus:fly", "sandbox:unregistered",
-    "desktop:morph", "sandbox:fly;", "sandbox:fly,", "sandbox:fly:more", "sandbox:fly; desktop:fly", "phone:phone-harness"]) {
+    "desktop:morph", "sandbox:fly;", "sandbox:fly,", "sandbox:fly:more", "sandbox:fly; desktop:fly", "phone:fly", "sandbox:phone-harness", "browser:browserbase"]) {
     assert.throws(() => workspaceHeldProviders(bad), /AGENTRUN_WORKSPACE_HELD_PROVIDERS/, bad);
   }
   const allowed = workspaceHeldProviders("sandbox:fly,e2b;desktop:e2b");
   assert.equal(allowed("sandbox", "fly"), true);
   assert.equal(allowed("desktop", "fly"), false);
   assert.equal(allowed("desktop", "e2b"), true);
+  assert.equal(allowed("phone", "phone-harness"), false);
+  assert.equal(workspaceHeldProviders("sandbox:fly;phone:phone-harness")("phone", "phone-harness"), true);
   assert.equal(workspaceHeldProviders(undefined)("sandbox", "fly"), false);
 });
 
@@ -72,6 +79,16 @@ test("a workspace discovers only operator-configured cloud computers and cannot 
     assert.equal(refused.status, 422, JSON.stringify(refused));
     assert.doesNotMatch(JSON.stringify(refused), /Settings|API_KEY/);
   }
+  assert.deepEqual(seam.opened, {});
+});
+
+test("a phone key alone offers a workspace no phone: the operator's list must name one", async (t) => {
+  const { a, seam } = await scoped(t, { AGENTRUN_WORKSPACE_HELD_PROVIDERS: "sandbox:fly;desktop:fly" });
+  assert.deepEqual((await a("GET", "providers?kind=phone")).body.picks, []);
+  const named = await a("POST", "held", { kind: "phone", provider: "phone-harness", wait: false });
+  assert.equal(named.status, 422, JSON.stringify(named));
+  const auto = await a("POST", "held", { kind: "phone", wait: false });
+  assert.equal(auto.body.code ?? auto.body.error?.code, "computer_unavailable", JSON.stringify(auto));
   assert.deepEqual(seam.opened, {});
 });
 

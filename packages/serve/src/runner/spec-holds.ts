@@ -22,7 +22,7 @@ type Held = {
   /** The runner's fence on the claim (LoopDeps.stillHolds): whether this runner still holds it, read at the tools' end. */
   readonly stillHolds?: () => boolean | Promise<boolean>;
   /** The run's checkout of its pull request (pr-checkout.ts), removed from its folder while the Workspace still answers. */
-  readonly checkout?: { end(): Promise<void> } | undefined;
+  readonly checkout?: { end(): Promise<void>; readonly needsNewComputer?: true } | undefined;
   /** `park`: its release at the run's park, for its cause, true when it kept the computer (computer-for-claim.ts
    *  ClaimComputer.park). `leave`: its release at a claim lost while the runner goes on, true when it left the computer
    *  running for the runner's next claim (ClaimComputer.leave). */
@@ -36,8 +36,12 @@ type Held = {
    *  janitor (ArchilClaim.leave). */
   readonly archil?: { revoke(): Promise<void>; leave?(): Promise<void> } | undefined;
   readonly ws?: { end(): Promise<void> };
-  /** The claim's Archil keys, dropped from memory last, once nothing more reads the disk (the CLI spec's). */
+  /** The claim's Archil keys, dropped from memory last, once nothing more reads the disk (pi's spec: only those a
+   *  runner's close left for the park). */
   readonly keys?: { release(): void } | undefined;
+  /** The run's model login its host supplied (host-model-login.ts), dropped at every release: a later claim asks anew,
+   *  with a key pair of its own. */
+  readonly hostLogin?: { release(): void } | undefined;
   /** The CLI's files on this machine for this claim (its private folder in the run's scratch), swept once the rest is let
    *  go: every claim lays its own again, the harness's state coming back from the run's journal. */
   readonly scratch?: { sweep(): Promise<void> } | undefined;
@@ -62,6 +66,9 @@ export class SpecHolds {
   #releaseReported = false;
   #checkoutEnded: Promise<void> | undefined;
   #toolsEnded: Promise<void> | undefined;
+  /** The claim has a pull request's checkout: the release removes it and only a claim on a new computer can make it
+   *  again (the spec holds the checkout's answer after, unmarked). */
+  #checkoutNeedsNewComputer = false;
 
   /** Where a step that fails is said: the spec's own log. */
   logTo(log: (line: string) => void): void {
@@ -70,13 +77,15 @@ export class SpecHolds {
 
   /** `parts`, held from now until the release. */
   hold(parts: Held): void {
+    if (parts.checkout?.needsNewComputer) this.#checkoutNeedsNewComputer = true;
     this.#held = { ...this.#held, ...parts };
   }
 
   /** Everything held let go, once: the tools' end (background processes ended, scratch swept while the claim holds),
    *  the pull request's checkout removed, the computer, the Archil mount credential (idempotent: the computer's release
    *  revokes it too), the Workspace's end, the CLI's scratch, then the claim's keys where they are held. A second call
-   *  waits for the first and does nothing more. At a park (`parked`, its cause), a computer that keeps (a desktop, a
+   *  waits for the first and does nothing more. At a park (`parked`, its cause: a runner's shutdown is one, the run going
+   *  to another runner's claim, loop/release.ts), a computer that keeps (a desktop, a
    *  phone or a sandbox) is kept for the resume first: the tools' end is left out (the processes they started and their
    *  output live on it) and so is the revoke (its mount writes on); a keep that fails lets it go as above, as does a park
    *  of a computer this claim's gate turned off (computerOff). A claim the runner lost while it goes on claiming (`lost`)
@@ -140,13 +149,17 @@ export class SpecHolds {
   }
 
   async #releaseAll(parked: ParkCause | undefined): Promise<ClaimReleaseOutcome> {
-    const { computer, archil, ws, scratch, keys, github } = this.#held;
+    const { computer, archil, ws, scratch, keys, github, hostLogin } = this.#held;
+    // Its host's login dropped first: nothing more is handed from it, whatever the rest of the release does.
+    hostLogin?.release();
     const log = this.#log;
     // Nothing more asked of the operator, and every token it gave revoked, best effort: started first, beside the rest of
     // the release, and waited on at its end (each revoke is bounded, operator-github.ts REVOKE_MS), so a runner that
     // exits once its claims are let go has sent every revoke first.
     const revoked = github?.release().catch((error: unknown) => log(`the run's GitHub tokens could not be revoked: ${words(error)}`));
-    const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true;
+    // At a shutdown, a run with a pull request's checkout lets its computer go: the release removes the checkout, and
+    // beside a kept one it may not be made again (a kept computer is given no token, and its mount holds the folder).
+    const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true && !(parked === "shutdown" && this.#checkoutNeedsNewComputer);
     const parkedHere = parked !== undefined && keepable && computer?.park
       ? await computer.park(parked).catch((error: unknown) => {
           log(`the run's computer could not be kept: ${words(error)}`);

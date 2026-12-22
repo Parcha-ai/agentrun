@@ -352,7 +352,9 @@ function cellRunning(input: readonly unknown[]): boolean {
 
 /** The code-mode runtime a request may carry: Codex's `exec` (a custom tool) and `wait` (a function), in the `functions`
  *  namespace of an `additional_tools` item. Every other tool the item lists is dropped, and an item of any other shape is
- *  refused. Other input items pass as they are. */
+ *  refused. A namespace left with no tool goes, and an item left with none (undefined): a thread resumed on another Codex
+ *  release announces again a tool of Codex's own that changed, dropped here, and the provider refuses an empty list.
+ *  Other input items pass as they are. */
 const CODE_MODE_TOOLS = new Map([["exec", "custom"], ["wait", "function"]]);
 function codeModeCarrier(item: unknown, offerExec: boolean, collaboration = false): unknown {
   if (!isPlain(item) || item.type !== "additional_tools") return item;
@@ -361,14 +363,15 @@ function codeModeCarrier(item: unknown, offerExec: boolean, collaboration = fals
   for (const namespace of item.tools) {
     if (!isPlain(namespace) || namespace.type !== "namespace" || !Array.isArray(namespace.tools)) throw new ProxyRefusal(400, "an additional_tools item holds something other than a namespace");
     if (collaboration && namespace.name === "collaboration") {
-      kept.push({ ...namespace, tools: namespace.tools.filter((tool) => isPlain(tool) && tool.type === "function" && typeof tool.name === "string" && COLLABORATION_TOOLS.includes(tool.name)) });
+      const agents = namespace.tools.filter((tool) => isPlain(tool) && tool.type === "function" && typeof tool.name === "string" && COLLABORATION_TOOLS.includes(tool.name));
+      if (agents.length) kept.push({ ...namespace, tools: agents });
       continue;
     }
     if (namespace.name !== "functions") continue;
     const own = namespace.tools.filter((tool) => isPlain(tool) && typeof tool.name === "string" && CODE_MODE_TOOLS.get(tool.name) === tool.type && (offerExec || tool.name !== "exec"));
-    kept.push({ ...namespace, tools: own });
+    if (own.length) kept.push({ ...namespace, tools: own });
   }
-  return { ...item, tools: kept };
+  return kept.length ? { ...item, tools: kept } : undefined;
 }
 
 /** Whether a request came from one of a session's sub-agents, as Codex's client says on each (x-openai-subagent, and
@@ -610,11 +613,11 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     if (Array.isArray(out.input) && out.input.some((item) => isPlain(item) && item.type === "additional_tools")) {
       // While a script that yielded still runs, the model is offered `wait` and not `exec`: one script is live at a time.
       const offerExec = !cellRunning(out.input);
-      out.input = out.input.map((item) => codeModeCarrier(item, offerExec, options.collaboration === true && !child));
-      // One `exec` is open at a time (the session's barrier for a code-mode call rests on it): a code-mode request that allows
-      // parallel calls is refused, and one that says nothing is sent with them off. A classic request is as the CLI sent it.
+      out.input = out.input.map((item) => codeModeCarrier(item, offerExec, options.collaboration === true && !child)).filter((item) => item !== undefined);
+      // One `exec` is open at a time (the session's barrier for a code-mode call rests on it): a request with code mode in
+      // its history is always sent with parallel calls off. Codex asks for them when it resumes such a thread on a model its
+      // own catalog lacks (one a later release added), which it runs as a classic one. A classic request is as the CLI sent it.
       if (out.parallel_tool_calls !== undefined && typeof out.parallel_tool_calls !== "boolean") throw new ProxyRefusal(400, "parallel_tool_calls is not a boolean");
-      if (out.parallel_tool_calls === true) throw new ProxyRefusal(400, "parallel tool calls are not allowed in code mode: the model writes one exec at a time");
       out.parallel_tool_calls = false;
     }
     if (plan) {

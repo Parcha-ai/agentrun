@@ -174,6 +174,11 @@ export type FalJobDeps = {
   receiptApp?: string;
   /** Original durable submit step, on a collection. */
   receiptStep?: string;
+  /** With `receiptStep`: the media step's own submit made this job unpriced, and the gateway stated no charge for it
+   *  (submittedUnpriced, journaled with its receipt at submit). Its completed result that states no price evidence is
+   *  then booked at $0, as an unpriced tool job's is (unstatedOnGateway). A receipt without the mark (one a recovered
+   *  submit wrote) stays unknown. */
+  receiptUnpriced?: true;
   now?: () => number;
   /** (tests) fal's OpenAPI readings a job's length rule, an unsized job's default image size and a job's worst case are
    *  read from; FAL_LENGTH_RULES by default. */
@@ -340,6 +345,15 @@ function budgetSpent(status: number, text: string): boolean {
  *  it charges nothing, though a 503 would otherwise be read as a job that may have been made. */
 const GATEWAY_REFUSED_UNSENT: ReadonlySet<string> = new Set(["fal_pricer_unavailable", "fal_unpriceable"]);
 
+/** A media step's submits that were unpriced here and stated no charge by the gateway (falJob): kept beside the answer,
+ *  never on it, so the answer reads as before. */
+const UNPRICED_SUBMITS = new WeakSet<FalAnswer>();
+
+/** Whether `answer` is a media step's own unpriced submit the gateway stated no charge for (UNPRICED_SUBMITS). */
+export function submittedUnpriced(answer: FalAnswer): boolean {
+  return UNPRICED_SUBMITS.has(answer);
+}
+
 /** Whether a gateway's answer `text` is its fal pricer's refusal of the job before sending it (GATEWAY_REFUSED_UNSENT):
  *  its error's type, read from LiteLLM's error shape or a `detail` object. */
 function refusedUnsent(text: string): boolean {
@@ -366,20 +380,32 @@ function gateRefusal(answer: { status: number; text: string; cost?: number }): F
   }
 }
 
-/** The refusals falJob makes of the caller's own call: no model or a malformed one, a session endpoint, a model the agent
- *  does not list, a request_id or input of the wrong shape, input fields the model's schema does not take, or a submit
- *  the gateway or fal turned down as invalid input. Every other refusal (an operator price list that does not read, a
- *  price that could not be worked out, a missing gateway or key, a cap, the gateway's own checks) is this server's or
- *  the gateway's. Kept beside the answer, never on it, so the tool's answer reads as before. */
-const INPUT_REFUSALS = new WeakSet<FalAnswer>();
-function inputRefusal(answer: FalAnswer): FalAnswer {
-  INPUT_REFUSALS.add(answer);
+/** Which of the caller's own calls falJob refused, by a fixed name, never by its words (an input's field names and values
+ *  are the caller's): no model (`model_missing`), a malformed one (`model_id`), a session endpoint (`model_session`), a
+ *  model the agent does not list on a server held to them (`model_not_listed`), a request_id of the wrong shape
+ *  (`request_id`), an input that is no object (`input_shape`), input fields the model's schema does not take or a
+ *  required one left out (`input_fields`), an input nested too deeply to send (`input_too_deep`), or a submit the gateway
+ *  or fal turned down as invalid input (`input_rejected`, with the answer's status). */
+export type FalInputRefusal = "model_missing" | "model_id" | "model_session" | "model_not_listed" | "request_id" | "input_shape" | "input_fields" | "input_too_deep" | "input_rejected";
+
+/** The refusals falJob makes of the caller's own call (FalInputRefusal). Every other refusal (an operator price list that
+ *  does not read, a price that could not be worked out, a missing gateway or key, a cap, the gateway's own checks) is
+ *  this server's or the gateway's. Kept beside the answer, never on it, so the tool's answer reads as before. */
+const INPUT_REFUSALS = new WeakMap<FalAnswer, { kind: FalInputRefusal; status?: number }>();
+function inputRefusal(kind: FalInputRefusal, answer: FalAnswer, status?: number): FalAnswer {
+  INPUT_REFUSALS.set(answer, { kind, ...(status !== undefined ? { status } : {}) });
   return answer;
 }
 
 /** Whether `answer` is falJob's refusal of the caller's own call (INPUT_REFUSALS), not of this server or its gateway. */
 export function refusedForInput(answer: FalAnswer): boolean {
   return INPUT_REFUSALS.has(answer);
+}
+
+/** Which of the caller's own calls `answer` refused (FalInputRefusal), and the gateway's status for `input_rejected`;
+ *  undefined for any other answer. */
+export function inputRefusalOf(answer: FalAnswer): { readonly kind: FalInputRefusal; readonly status?: number } | undefined {
+  return INPUT_REFUSALS.get(answer);
 }
 
 /** The input refusals that are an empty prompt a model requires (inputFieldIssue): a media run names that end by its kind
@@ -411,6 +437,17 @@ function notServed(text: string): boolean {
 /** Whether `answer` is a durable submit's refusal for a model fal does not serve (UNSERVED_REFUSALS). */
 export function refusedAsUnserved(answer: FalAnswer): boolean {
   return UNSERVED_REFUSALS.has(answer);
+}
+
+/** A gateway answer's error type (LiteLLM's `error.type`, or a `detail` object's `type`), when it is a plain name. */
+function errorTypeOf(text: string): string | undefined {
+  try {
+    const body = JSON.parse(text) as { error?: { type?: unknown }; detail?: { type?: unknown } };
+    const kind = body?.error?.type ?? body?.detail?.type;
+    return typeof kind === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(kind) ? kind : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Whether a submit's refusal is of its input: a 400, 413 or 422 that is not the gateway's pricer refusing the job
@@ -852,12 +889,12 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   const given = (args && typeof args === "object" && !Array.isArray(args) ? args : {}) as { model?: unknown; input?: unknown; request_id?: unknown };
   const model = typeof given.model === "string" ? clip(given.model, 300) : "";
   // The schema requires no model, since a search names none: a call that names neither is refused in words.
-  if (given.model === undefined) return inputRefusal({ ok: false, model, refused: "refused: name a model to make a job ({ model, input }), or search fal's catalog to find one ({ search }). Nothing was sent." });
+  if (given.model === undefined) return inputRefusal("model_missing", { ok: false, model, refused: "refused: name a model to make a job ({ model, input }), or search fal's catalog to find one ({ search }). Nothing was sent." });
   const idIssue = falModelIdIssue(given.model);
-  if (idIssue) return inputRefusal({ ok: false, model, refused: `refused: ${JSON.stringify(model)} ${idIssue}. Nothing was sent.` });
+  if (idIssue) return inputRefusal("model_id", { ok: false, model, refused: `refused: ${JSON.stringify(model)} ${idIssue}. Nothing was sent.` });
   // A session endpoint (fal-price.ts HIDDEN) makes no job, listed, priced by the operator or found: refused by name.
   const session = falHidden(model);
-  if (session) return inputRefusal({ ok: false, model, refused: `refused: ${model} is ${session}. Nothing was sent.` });
+  if (session) return inputRefusal("model_session", { ok: false, model, refused: `refused: ${model} is ${session}. Nothing was sent.` });
   const list = listed(deps.models);
   if (!list.includes(model)) {
     // The gateway can also use a model found in the catalog. Direct, only the agent's models make jobs.
@@ -866,7 +903,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     const collecting = given.request_id !== undefined && deps.route !== "direct" && deps.find !== undefined;
     const found = collecting ? ({ found: true } as const) : deps.route !== "direct" && deps.find ? await deps.find(model, deps.signal) : undefined;
     if (found === undefined) {
-      return inputRefusal({ ok: false, model, refused: list.length ? `refused: ${model} is not one of this agent's fal models: ${list.join(", ")}. Nothing was sent.` : `refused: this agent lists no fal models (its tool settings' fal.models), so ${model} is not one. Nothing was sent.` });
+      return inputRefusal("model_not_listed", { ok: false, model, refused: list.length ? `refused: ${model} is not one of this agent's fal models: ${list.join(", ")}. Nothing was sent.` : `refused: this agent lists no fal models (its tool settings' fal.models), so ${model} is not one. Nothing was sent.` });
     }
     if ("why" in found) return { ok: false, model, refused: `refused: ${model} is not one of this agent's fal models, and ${found.why}. Search fal's catalog ({ search }) for a model this server can price. Nothing was sent.` };
   }
@@ -879,11 +916,11 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     return { ok: false, model, refused: "A durable submit needs a gateway and a new step." };
   }
   if (requestId !== undefined) {
-    if (typeof requestId !== "string" || !REQUEST_ID.test(requestId)) return inputRefusal({ ok: false, model, refused: "refused: request_id is the id fal's answer gave a job of this run (letters, digits and dashes). Nothing was sent." });
+    if (typeof requestId !== "string" || !REQUEST_ID.test(requestId)) return inputRefusal("request_id", { ok: false, model, refused: "refused: request_id is the id fal's answer gave a job of this run (letters, digits and dashes). Nothing was sent." });
     return collect(deps, key, model, requestId, undefined);
   }
   const input = given.input;
-  if (input === null || typeof input !== "object" || Array.isArray(input)) return inputRefusal({ ok: false, model, refused: `refused: input is an object, the model's own input as fal documents it (such as {"prompt": "..."}). Nothing was sent.` });
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return inputRefusal("input_shape", { ok: false, model, refused: `refused: input is an object, the model's own input as fal documents it (such as {"prompt": "..."}). Nothing was sent.` });
   // A new job only (collecting one made before submits nothing and charges nothing): on the gateway, the operator's price
   // for the model where its list names one (a list that does not read is no job); else fal's list price for its input
   // (liveQuote, below).
@@ -896,13 +933,13 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   let sent = falSafeInput(input as Record<string, unknown>, model, deps.runId);
   const fieldIssue = await inputFieldIssue(deps, model, sent);
   if (fieldIssue) {
-    const refusal = inputRefusal({ ok: false, model, refused: fieldIssue.words });
+    const refusal = inputRefusal("input_fields", { ok: false, model, refused: fieldIssue.words });
     if (fieldIssue.emptyPrompt) EMPTY_PROMPT_REFUSALS.add(refusal);
     return refusal;
   }
   // Before any hold or charge, too: an input nested too deeply to write as JSON (a body of a few kB can nest thousands of
   // levels, in a field the pricer never reads) can't be sent to fal, so it is refused as the caller's, never thrown.
-  if (sendableJson(sent, 0) === undefined) return inputRefusal({ ok: false, model, refused: FAL_INPUT_TOO_DEEP });
+  if (sendableJson(sent, 0) === undefined) return inputRefusal("input_too_deep", { ok: false, model, refused: FAL_INPUT_TOO_DEEP });
 
   const ledger = carriedLedger();
   if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
@@ -916,7 +953,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // inside the paid step, a few frames deeper, an input just shallow enough to be written here could run out of stack
   // after the hold, and be booked at its hold with nothing sent.
   const body = sendableJson(sent, 0);
-  if (body === undefined) return inputRefusal({ ok: false, model, refused: FAL_INPUT_TOO_DEEP });
+  if (body === undefined) return inputRefusal("input_too_deep", { ok: false, model, refused: FAL_INPUT_TOO_DEEP });
   // A missing charge remains unknown in usage. Only the cap counts the hold. An estimated job on fal's own queue is
   // charged its hold, its estimate, which its receipt lowers once to fal's bill (collect); on the model gateway, at the
   // charge the gateway states ($0 included), else at $0, as the gateway bills the run's key for it and this line is no
@@ -1002,8 +1039,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
   if (step !== undefined && ((submitted.status >= 400 && submitted.status < 500 && submitted.status !== 408) ||
       (submitted.status >= 500 && refusedUnsent(submitted.text)))) {
-    const refused: FalAnswer = { ok: false, model, refused: "The gateway refused the media submission. No job was made." };
-    if (inputRejected(submitted.status, submitted.text)) return inputRefusal(refused);
+    // The gateway's status and its error's type, never its words, so its log line says which refusal it was.
+    const type = errorTypeOf(submitted.text);
+    const refused: FalAnswer = { ok: false, model, refused: `The gateway refused the media submission (${submitted.status}${type ? ` ${type}` : ""}). No job was made.` };
+    if (inputRejected(submitted.status, submitted.text)) return inputRefusal("input_rejected", refused, submitted.status);
     if ((submitted.status === 404 || submitted.status === 410) && notServed(submitted.text)) UNSERVED_REFUSALS.add(refused);
     return refused;
   }
@@ -1016,7 +1055,13 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   const id = requestOf(submitted.text);
   if (id === undefined) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
   if (deps.route === "gateway") falVoicesFor(deps.work)?.submitted(model, id);
-  if (step !== undefined) return { ok: false, pending: true, ...queuedApp(submitted.text, id), model, request_id: id, usd: charge, status: "SUBMITTED", words: "Collect this job by request_id." };
+  if (step !== undefined) {
+    const pending: FalAnswer = { ok: false, pending: true, ...queuedApp(submitted.text, id), model, request_id: id, usd: charge, status: "SUBMITTED", words: "Collect this job by request_id." };
+    // This submit's own job, unpriced here and stated no charge by the gateway (takenAt: unknown): its receipt is the one
+    // a completed result with no price evidence books at $0 (receiptUnpriced). Not an estimated job, whose limits price it.
+    if (unpriced && charge === null && !estimatedLength) UNPRICED_SUBMITS.add(pending);
+    return pending;
+  }
   // Priced by the operator's flat entry with no units from fal's quote before admission (it failed or ran past its
   // bound): the quote is read again for its units alone, and only once its result states the units fal billed (collect).
   // One quoted before admission has its rate on its receipt, and no second read.
@@ -1037,7 +1082,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
  *  (takenAt). A media step's receipt (`receiptStep`) may be one a recovered submit wrote with no figure, priced or not
  *  (runner/media-job.ts recoverMediaTurn): its provenance is unknown, so it stays unknown. */
 function unstatedOnGateway(deps: FalJobDeps, answered: { status: number; billableUnits: number | null; unitsSaid?: true }, result: unknown): number | undefined {
-  if (deps.route === "direct" || deps.receiptStep !== undefined || answered.status !== 200 || answered.billableUnits !== null || answered.unitsSaid) return undefined;
+  if (deps.route === "direct" || (deps.receiptStep !== undefined && deps.receiptUnpriced !== true) || answered.status !== 200 || answered.billableUnits !== null || answered.unitsSaid) return undefined;
   if (result === null || typeof result !== "object" || Array.isArray(result)) return undefined;
   const { usage, status } = result as { usage?: unknown; status?: unknown };
   if (Object.hasOwn(result, "status") && status !== "COMPLETED") return undefined;
@@ -1184,11 +1229,13 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   const billable_units = answered.billableUnits;
   if (answered.status < 200 || answered.status >= 300) {
     const detail = answered.over ? `an answer ${overWords}` : detailOf(answered.text);
-    return {
+    const failed: FalAnswer = {
       ok: false, model, request_id: id, billable_units,
       ...(retryReads && temporaryRead(answered.status) ? { retryable: true } : {}),
       error: scrub(`${RESULT_ANSWERED}${answered.status} for its result: ${detail}.${failedResultCharge(billable_units)}`, key),
     };
+    if (answered.status === 422 && !answered.over && contentPolicyRefusal(answered.text)) CONTENT_POLICY_RESULTS.add(failed);
+    return failed;
   }
   if (answered.over) return { ok: false, model, request_id: id, billable_units, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
   let result: unknown;
@@ -1286,6 +1333,25 @@ export function falResultStatus(answer: FalAnswer): number | undefined {
   if (answer.ok || !("error" in answer) || !answer.error.startsWith(RESULT_ANSWERED)) return undefined;
   const status = /^(\d{3}) for its result: /.exec(answer.error.slice(RESULT_ANSWERED.length))?.[1];
   return status === undefined ? undefined : Number(status);
+}
+
+/** The failed result reads that are the provider's content policy refusing the job's input: a 422 whose detail has an
+ *  entry of type content_policy_violation. Kept beside the answer, never on it, so the answer reads as before. */
+const CONTENT_POLICY_RESULTS = new WeakSet<FalAnswer>();
+
+/** Whether fal's 422 `text` names its content policy: by an entry's type alone, never its words, which can quote the input. */
+function contentPolicyRefusal(text: string): boolean {
+  try {
+    const { detail } = JSON.parse(text) as { detail?: unknown };
+    return Array.isArray(detail) && detail.some((one) => (one as { type?: unknown } | null)?.type === "content_policy_violation");
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `answer` is a job's result refused by the provider's content policy (CONTENT_POLICY_RESULTS). */
+export function refusedByContentPolicy(answer: FalAnswer): boolean {
+  return CONTENT_POLICY_RESULTS.has(answer);
 }
 
 /** One page of the server's fal model listing for a query (falModelOptions on its own config): fal's catalog less every

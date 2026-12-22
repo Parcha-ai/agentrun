@@ -136,7 +136,10 @@ test("a scoped attach requires both a workspace and a pane launch on the run", a
 test("only the matching CLI wakes a parked pane in the workspace", async (t) => {
   const { store, claim, handOver, dial } = await setup(t);
   await store.release(claim, { state: "parked" });
-  for (const cli of ["pi", "claude", "agy"]) assert.equal((await refusal(dial(team, { cli }))).status, 404, cli);
+  // agy has no route. Claude Code's and pi's are a run's own TUI's, and a Codex pane takes neither: answered as a missing
+  // run, as Codex's route answers a run that takes no Codex client. None wakes the pane.
+  assert.equal((await refusal(dial(team, { cli: "agy" }))).status, 404, "agy");
+  for (const cli of ["claude", "pi"]) assert.equal((await refusal(dial(team, { cli }))).status, 403, cli);
   assert.deepEqual(await store.runs.claimable(), []);
   const runner = async () => {
     for (const end = Date.now() + 5_000; Date.now() < end; await delay(25)) {

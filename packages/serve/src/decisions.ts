@@ -18,7 +18,7 @@ import { JEV_MODEL } from "@parcha/agentrun-web";
 import { pageGuardFrom, WEB_JEV_OFF_ENV, webJevOff } from "./env-switch.js";
 import { FAUX_ENV } from "./model.js";
 import { keyNeeded } from "./key-words.js";
-import { gatewayDecision, hostedJev, jevGatewayBase, OPERATOR_JEV_MODELS } from "./jev-operator.js";
+import { gatewayDecision, HOSTED_JEV_MODELS, hostedJev, hostedModelsOnly, jevGatewayBase } from "./jev-operator.js";
 export { JEV_GATEWAY_PATH, jevGatewayBase } from "./jev-operator.js";
 
 export const JEV_KEY_ENV = "TYPESAFE_API_KEY";
@@ -50,7 +50,7 @@ export const FAUX_OPENROUTER_ENV = "AGENTRUN_SERVE_FAUX_OPENROUTER";
  *  suggestions. */
 export type DecisionOffer = { id: "jev" | "parallel" | "openrouter"; available: boolean; reason?: string; note?: string; route?: ParallelRoute; models?: string[]; closed?: boolean };
 /** The models a node may name on Jev by TypeSafe's names: the alias of its latest, the version AgentRun's own web
- *  decisions pin (JEV_MODEL), and the preview alias. The operator account has its own closed list. */
+ *  decisions pin (JEV_MODEL), and the preview alias. A hosted route has its own closed list (HOSTED_JEV_MODELS). */
 export const JEV_MODELS: readonly string[] = ["jev-latest", JEV_MODEL, "jev-preview"];
 /** The models a node may name on Parallel, one a mode, on either route: the only ones it takes. */
 export const PARALLEL_MODELS: readonly string[] = PARALLEL_MODES.map((mode) => `parallel-${mode}`);
@@ -96,6 +96,20 @@ export function jevRoute(env: NodeJS.ProcessEnv) {
   const hosted = hostedJev(env);
   if (hosted) return hosted.route === "unavailable" ? undefined : hosted.route === "run_gateway" ? "gateway" : "operator_gateway";
   return jevKey(env)?.route ?? (jevGatewayBase(env) ? "gateway" : undefined);
+}
+
+/** For a run on a model login its host supplies (model-access.ts): whether its web tools would spend a model on a key of
+ *  the server's (`env`, the server's), read from the sources the run's web would use (web-run.ts jevWebOf and
+ *  hostedGuard). Jev's page checks and ranking on the operator's route, or the page check on its operator key beside the
+ *  run's gateway route, spend the operator's key; on TypeSafe's key the server holds, that key. On the gateway route
+ *  with no operator key Jev spends only a run's own model key, which such a run holds none of; an OpenRouter key never
+ *  runs the web's Jev; an unavailable route sends nothing. None while Jev is off for web tools, on the server or in the
+ *  run's plane (`jevOff`). */
+export function webModelSpends(env: NodeJS.ProcessEnv, jevOff: boolean): boolean {
+  if (jevOff || webJevOff(env)) return false;
+  const hosted = hostedJev(env);
+  if (hosted) return hosted.route !== "unavailable" && (hosted.provider !== undefined || hosted.guard !== undefined);
+  return handedKeyOf(env, JEV_KEY_ENV) !== undefined;
 }
 
 export function pageGuardStatus(env: NodeJS.ProcessEnv) {
@@ -271,7 +285,7 @@ export function decisionsOf(env: NodeJS.ProcessEnv): DecisionOffer[] {
   const route = jevRoute(env);
   // Jev's models by TypeSafe's names, on its routes that send them (TypeSafe's, and the gateway's to TypeSafe); OpenRouter
   // names Jev otherwise (~typesafe/...), so none there.
-  const jevModels = route === "operator_gateway" ? { models: [...OPERATOR_JEV_MODELS], closed: true } : { models: [...JEV_MODELS] };
+  const jevModels = hostedJev(env) ? { models: [...HOSTED_JEV_MODELS], closed: true } : { models: [...JEV_MODELS] };
   const jev: DecisionOffer = hostedJev(env)
     ? route ? { id: "jev", available: true, ...jevModels, note: route === "operator_gateway" ? operatorNote : runNote }
       : { id: "jev", available: false, reason: gatewayMissing }
@@ -382,7 +396,7 @@ async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS
   } else if (allowGatewayJev && jevRoute(env) === "gateway") {
     // No Jev key handed, and a model gateway: Jev through its TypeSafe route, on the run's own model key alone.
     const [{ jevProvider }, faux] = await Promise.all([import("@parcha/agentrun-jev"), fauxFetch(env, FAUX_JEV_ENV)]);
-    const make: JevFactory = hosted ? options => jevProvider({ ...options, model: JEV_MODEL }) : jevProvider;
+    const make: JevFactory = hosted ? options => hostedModelsOnly(jevProvider({ ...options, model: JEV_MODEL })) : jevProvider;
     providers.jev = gatewayJevProvider(make, hosted?.base ?? jevGatewayBase(env)!, jevRunKeyOf(env), faux);
     // The vendor behind the gateway's route, as a gateway model's request is held against its vendor.
     chargedBy.jev = "typesafe";

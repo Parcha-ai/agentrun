@@ -288,6 +288,10 @@ export interface Loop {
    *  computer-held.ts): the runner then goes on handing it rows (the owner's calls and release) until it ends. Absent:
    *  never. */
   keepsComputer?(reason: StopReason): boolean;
+  /** Whether a client is attached to the run's front (a TUI's, codex-run-front.ts). Such a run ends only when its clients
+   *  let it go, so a runner's close never drains it but stops it at once for its shutdown, its computer kept for the next
+   *  claim. Absent: never. */
+  heldForClients?(): boolean;
   /** Where this run's own processes are, the ones its kill ends (run-child-host.ts: the tree under its process, or every
    *  process of its slot's uid while it holds the slot): what its runner sums for the run's memory (memory-pressure.ts
    *  memoryEnder). Undefined while it has none (not started, or exited). Absent from a loop that runs in the runner's own
@@ -355,6 +359,11 @@ export interface LoopDeps {
    *  closing: its next poll may claim the run again, so the run's spec leaves its computer running for that claim
    *  (spec-holds.ts, computer-left.ts). Absent: no, and a lost claim's computer goes as before. */
   claimLost?: () => boolean;
+  /** ArchilClaimOptions.claimGone: aborted when the claim is lost, or the runner's close window is over. */
+  claimGone?: AbortSignal;
+  /** Whether any client is attached to the run's front, told as that changes: what heldForClients answers. In a run's own
+   *  process it is across the channel; absent in the runner's own process. */
+  clientsAttached?: (attached: boolean) => void;
   /** A learning child's (a check's replay run, an audit's shadow run): aborted at its deadline (runner.ts
    *  cancelOverdue), after which its loop sends no model request; the runner's cancel then stops it. Absent for any other
    *  run. */

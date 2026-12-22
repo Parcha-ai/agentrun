@@ -1,6 +1,45 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { usageJournalSample } from "../dist/run-usage.js";
 import { agent, answered, serve, withEnv } from "./support.mjs";
+
+test("live and completed usage distinguish the host login from a key on the same Claude model", async t => {
+  const { api, store } = await serve(t, { runner: false });
+  const model = "claude-haiku-5-5";
+  await store.agents.create({ id: "coder", name: "Example" }, { id: "rev", kind: "agentic", body: { harness: "claude-agent" } });
+  for (const plan of [true, false]) {
+    const id = plan ? "login" : "key";
+    await store.runs.create({ id, agentId: "coder", revisionId: "rev" }, { body: {
+      input: {}, title: "Example", place: { mode: "runner" }, model: { provider: "anthropic", modelId: model },
+      ...(plan && { model_access: { kind: "host_login", provider: "claude", connection_id: "example", generation: 1 } }),
+      host_scope: { source: "example", kind: "session", id, version: "1" }, features: { live_usage_v1: true },
+    } });
+    const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+    const journal = store.journal(claim);
+    const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+    const usd = plan ? 0 : 0.01;
+    await commitWrites(journal, [
+      ...[1, 7].map(id => ({ type: "conversation", value: { id } })),
+      await entry(1, "agentrun.session.key", { key: "harness", conversation: 7 }),
+      await entry(7, "runner.request", { turn: 1, model, ...(plan && { plan: true }) }),
+      await entry(7, "runner.turn", { turn: 1, usage: { input: 3, output: 1 }, bookedUsd: usd, ...(plan ? { billing: "plan", usd: null } : { usd }) }),
+    ], BACKGROUND_CONTEXT);
+    await store.runs.update(claim, { state: "ended", outcome: "completed", costUsd: usd });
+    await store.usageSnapshots.recordSource(await usageJournalSample(store, id));
+    for (const live of [true, false]) {
+      const { body } = await answered(api("GET", `/runs/${id}/usage${live ? "/live" : ""}`), 200);
+      assert.equal(body.lines.length, 1);
+      const [line] = body.lines;
+      assert.equal(line.meter, "tokens");
+      assert.equal(line.billable, !plan);
+      if (plan) assert.equal(line.billing, "plan");
+      else assert.ok(!("billing" in line));
+      assert.equal(live ? line.provider_micros : line.usd, live ? usd * 1e6 : usd);
+    }
+  }
+});
 
 test("the operator alone can read pinned live usage through a switch rollback and DELETE", async t => {
   withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1" }, ["AGENTRUN_LIVE_USAGE_V1"]);

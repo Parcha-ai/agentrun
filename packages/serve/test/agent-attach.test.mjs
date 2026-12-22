@@ -11,7 +11,7 @@ import { once } from "node:events";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
-import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
+import { attachRoute, harnessAttach, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, codexPaneSetup, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { stopSignalled } from "../dist/runner/run-death.js";
@@ -114,9 +114,9 @@ test("a hand-over that is not a session's is refused before it is written", asyn
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 1, token: token(), host: "a b" }), /host/);
 });
 
-test("the attach route accepts only a Codex pane", () => {
-  assert.deepEqual(attachRoute("/v2/runs/r1/attach/codex"), ["/v2/runs/r1/attach/codex", "r1", "codex"]);
-  for (const cli of ["pi", "claude", "agy", "cursor", ""]) {
+test("the attach route takes a Codex pane's CLI and a run's own TUI's (codex, claude, pi) alone", () => {
+  for (const cli of ["codex", "claude", "pi"]) assert.deepEqual(attachRoute(`/v2/runs/r1/attach/${cli}`), [`/v2/runs/r1/attach/${cli}`, "r1", cli]);
+  for (const cli of ["agy", "cursor", ""]) {
     assert.equal(attachRoute(`/v2/runs/r1/attach/${cli}`), undefined, cli);
   }
   for (const path of ["/v2/runs/r1/attach/codex/x", "/v2/runs/a/b/attach/codex", "/runs/r1/attach/codex"]) assert.equal(attachRoute(path), undefined, path);
@@ -790,3 +790,24 @@ test("a person's command is quoted as Codex 0.172's app-server quotes one (each 
   ];
   for (const [command, codex] of seen) assert.equal(quoted(command), codex, command);
 });
+
+for (const [cli, harness, runtime, state, expected] of [
+  ["codex", "codex", "codex", "running", false],
+  ["claude", "claude-agent", "claude-code", "running", false],
+  ["codex", "codex", undefined, "ended", true],
+]) {
+  test(`terminal eligibility: ${state} ${runtime ? "native" : "managed"} ${cli} run`, async () => {
+    const native = runtime && {
+      runtime, project: process.cwd(), selector: { kind: "project" }, machine_id: "test", connected: true,
+      fingerprint: "test", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true },
+    };
+    const store = {
+      runs: {
+        launch: async () => ({ body: cli === "codex" ? { harness } : {} }),
+        get: async () => ({ revisionId: "rev", state }),
+      },
+      agents: { revision: async () => ({ body: { harness, native } }) },
+    };
+    assert.equal(await harnessAttach(store, "run", cli), expected);
+  });
+}

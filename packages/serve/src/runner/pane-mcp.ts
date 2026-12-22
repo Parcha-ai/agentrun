@@ -17,8 +17,8 @@
 //     whole by the server (workspace/desk-write.ts), where the pane is on a workspace disk: everything under /ws is
 //     read-only to the pane's commands, so this is how it writes there;
 //   - read, write, edit (and bash, when asked): the agent's sandbox's files and shell, for a CLI whose own file tools would
-//     run on the runner (Claude Code's, agy's): pi's own tool definitions (their schema, words and limits, as a pi pane's
-//     and a headless pi run's), each operation run in the sandbox through the pane's tool bridge (pane-bridge.ts). A path
+//     run on the runner (Claude Code's, agy's): pi's own tool definitions (their schema, words and limits, as a headless
+//     pi run's), each operation run in the sandbox through the pane's tool bridge (pane-bridge.ts). A path
 //     under the CLI's own working directory on the runner, when that is not /workspace, is read as the same path under
 //     /workspace. Never journaled here: they are the CLI's own tools, in its own conversation files.
 // It listens on this machine's loopback alone (app-server, its one client, is the runner's own child), on a port the

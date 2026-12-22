@@ -42,14 +42,15 @@ const (
 
 	exitRefused = 126
 	exitUsage   = 2
+	exitIPC     = 3
 
 	killTries = 2000
 	killPause = 5 * time.Millisecond
 )
 
 const usageLine = "usage: agentrun-runas run <slot> [--keep-fd N]... -- <program> [args...]" +
-	" | reap <slot> [--sweep DIR]..." +
-	" | own <slot>|runner DIR... | check"
+	" | reap <slot> [--check-ipc] [--sweep DIR]..." +
+	" | own <slot>|runner DIR... | check [--check-ipc]"
 
 // Capabilities are per thread, so every step runs on the main thread.
 func init() { runtime.LockOSThread() }
@@ -330,6 +331,10 @@ func cmdReap(args []string, s sys, stderr io.Writer) int {
 	}
 	var sweep []string
 	rest := args[1:]
+	ipc := len(rest) > 0 && rest[0] == "--check-ipc"
+	if ipc {
+		rest = rest[1:]
+	}
 	for len(rest) > 0 {
 		if len(rest) < 2 || rest[0] != "--sweep" {
 			return usage(stderr)
@@ -358,6 +363,13 @@ func cmdReap(args []string, s sys, stderr io.Writer) int {
 	}
 	if !ok {
 		return 1
+	}
+	// exitIPC tells the runner that process and file cleanup both succeeded.
+	// Only this failure still permits a scratch sweep after folder return.
+	if ipc {
+		if err := checkIPC(s, id); err != nil {
+			return fail(stderr, exitIPC, "%v", err)
+		}
 	}
 	return 0
 }
@@ -441,7 +453,7 @@ func cmdOwn(args []string, s sys, stderr io.Writer) int {
 }
 
 func cmdCheck(args []string, s sys, stdout, stderr io.Writer) int {
-	if len(args) != 0 {
+	if len(args) > 1 || (len(args) == 1 && args[0] != "--check-ipc") {
 		return usage(stderr)
 	}
 	text, err := s.ReadStatus()
@@ -455,6 +467,11 @@ func cmdCheck(args []string, s sys, stdout, stderr io.Writer) int {
 	if len(missing) > 0 {
 		return fail(stderr, 1, "missing %s in the effective set: this platform strips file capabilities, or sets no-new-privileges",
 			strings.Join(missing, ", "))
+	}
+	if len(args) == 1 {
+		if err := checkIPC(s, 0); err != nil {
+			return fail(stderr, exitIPC, "%v", err)
+		}
 	}
 	fmt.Fprintf(stdout, "agentrun-runas: range %d-%d\n", firstID, firstID+slots-1)
 	return 0

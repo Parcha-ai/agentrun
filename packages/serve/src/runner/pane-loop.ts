@@ -1,22 +1,20 @@
 import { servedProviderOfHost } from "../model-charger.js";
 import { drainReportsFor, queuedReport } from "./end-reports.js";
 import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
-// EXPERIMENTAL (a run started with `pane: "codex"` or `pane: "pi"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a
-// person's own Codex or pi session whose agent loop runs here on the runner, for their TUI to attach to from wherever
-// they are (Codex's own; `agentrun pi`'s for pi).
+// EXPERIMENTAL (a run started with `pane: "codex"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a person's own Codex
+// session whose agent loop runs here on the runner, for their TUI to attach to from wherever they are.
 //
-// The claim runs one session (codex-attach.ts, pi-attach.ts: the one thing that differs by CLI) until a person stops the run, or until nothing has used it for
+// The claim runs one session (codex-attach.ts: the one thing that differs by CLI) until a person stops the run, or until nothing has used it for
 // PANE_IDLE_MS: no TUI attached, no model request, no command in the sandbox. Then the run parks, and an attach wakes it
 // (the server's attach route). A closed laptop is a TUI gone: the session and a turn it was in go on.
 //
-// What outlives the claim is the journal's: the session's files (Codex's threads in its home's sessions/, pi's session
-// files in its agent folder's sessions/: both only ever appended to) are mirrored into the run's
+// What outlives the claim is the journal's: the session's files (Codex's threads in its home's sessions/, only ever
+// appended to) are mirrored into the run's
 // journal as they grow (MIRROR_MS) and written back into a fresh home at the next claim, so a runner's restart, a park
 // and a TUI's `resume` find every thread as it was. Each model request is booked on the run (runner.request and
 // runner.turn, as the native loop books them) and refused past its cap. Commands run in a sandbox made when the session
 // first needs one, the agent's workspace mounted (workspace/paths.ts agentWorkspaceKey: one folder for every pane of the
-// agent, never a run's own), and let go when idle (codex-attach.ts sharedBox): no sandbox is held. A pi pane's own tools
-// (read, write, edit, bash) run there too, as programs in that sandbox (pi-box.ts).
+// agent, never a run's own), and let go when idle (codex-attach.ts sharedBox): no sandbox is held.
 //
 // The agent's repository (its launch's `repo`) is cloned into that workspace at a claim when it has no .git
 // (agent-repo.ts), and the session is given the agentrun MCP server (pane-mcp.ts): push_branch and open_pull_request,
@@ -33,7 +31,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
-import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunCapOptions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
@@ -55,7 +53,7 @@ import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } fro
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
-import { claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { type ClaimModelKey, claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
@@ -81,6 +79,8 @@ import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import type { PaneSlot } from "./run-child-host.js";
 import { bindDirectWeb } from "../web-run.js";
 import { directFor } from "../direct-tools.js";
+import { ownMcpChargers, platformAbsorbed } from "../absorbed.js";
+import { capAbsorbs } from "../prices.js";
 import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -94,7 +94,7 @@ import { PANE_SESSION } from "./pane-session.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
 const MARK = "agentrun.pane";
-export { paneModel, PI_SESSION, ROLLOUT, type PaneTimes } from "./pane-drivers.js";
+export { paneModel, ROLLOUT, type PaneTimes } from "./pane-drivers.js";
 
 /** A pane's end on a person's stop or a cancel: over for good either way (outcome 'cancelled'), since a pane takes no
  *  message that could reopen it; its words still say which. */
@@ -116,13 +116,13 @@ export const PANE_TURN_SETTLE_MS = 1_500;
 const LAST_MIRROR_MS = 10_000;
 /** How often the home's thread files are read for what they gained. */
 export const MIRROR_MS = 2_000;
-/** Where Codex keeps its threads in its home, and pi its session files in its agent folder: the default of
- *  restoreThreads and mirrorThreads, whose callers name their driver's. */
+/** Where Codex keeps its threads in its home: the default of restoreThreads and mirrorThreads, whose callers name their
+ *  driver's. */
 const SESSIONS = "sessions";
 
 /** The pane's web tools, the server's own on the claim's `env` (pane-web.ts), loaded at the first search or page. */
 const serverWeb = (env: NodeJS.ProcessEnv, redact: (text: string) => string): NonNullable<PaneMcpOptions["web"]> => ({
-  web_search: async (args, signal) => (await import("./pane-web.js")).paneSearch(env, args, signal),
+  web_search: async (args, signal) => (await import("./pane-web.js")).paneSearch(env, args, signal, redact),
   web_fetch: async (args, signal) => (await import("./pane-web.js")).paneFetch(env, args, signal, redact),
 });
 
@@ -171,6 +171,26 @@ const PRIME_MS = 10_000;
 async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{ workspace?: string }> {
   const workspace = await store.runs.workspace(runId);
   return typeof workspace === "string" ? { workspace } : {};
+}
+
+/** A pane's runner.request for model request `turn`, as its cap answered it: the charger the cap names on it whenever it
+ *  names one, as a headless run's runner.request carries it (the kernel's runner.ts), so the spend of a provider this
+ *  server absorbs, which holds no reservation, is told apart before any sample; and the ledger id of the turn
+ *  reservation it holds. */
+export function paneRequestData(turn: number, answer: { readonly reservation?: { readonly id: string }; readonly chargedBy?: string } | undefined | void, model: string, holdUsd?: number, noUsageUsd?: number) {
+  return {
+    turn, ...(answer?.reservation && { ledgerId: answer.reservation.id }), ...(answer?.chargedBy !== undefined && { charged_by: answer.chargedBy }),
+    model, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}),
+  };
+}
+
+/** A pane run's cap, held as a headless run's is (the kernel's runCap): a provider this server pays itself
+ *  (AGENTRUN_ABSORBED_PROVIDERS, absorbed.ts absorbedProviders) counts against neither its cap nor its turn budget,
+ *  unless the run's own MCP servers book under its name (`own`, absorbed.ts ownMcpChargers): absorbing applies only to
+ *  chargers the platform assigns. Once the claim has held a model key of the run's own (`modelKey`), only the providers
+ *  that never bill that key (prices.ts absorbedOffKey). */
+export function paneCap(options: RunCapOptions, own: ReadonlySet<string>, modelKey?: Pick<ClaimModelKey, "everHeld">) {
+  return runCap({ ...options, absorbs: capAbsorbs(platformAbsorbed(process.env, own), process.env, () => modelKey?.everHeld() ?? false) });
 }
 
 /**
@@ -467,7 +487,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }
           };
           try {
-            // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
+            // The session's home, fresh (Codex's home): its files written back from the journal.
             let home: string;
             if (driver.claimSlot && host.takePaneSlot) {
               paneSlot = await host.takePaneSlot();
@@ -514,7 +534,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             delete modelEnv[TOOL_PLANE_ENV];
             if (launch.plane && Object.keys(launch.plane).length) Object.defineProperty(modelEnv, TOOL_PLANE_ENV, { value: JSON.stringify(launch.plane), enumerable: true, writable: true, configurable: true });
             const body = revision.body as { model?: string; instructions?: unknown };
-            // The CLI's model, as its driver chooses it (Codex's on Codex's wire, pi's the run's route).
+            // The CLI's model, as its driver chooses it (Codex's on Codex's wire).
             const model = await driver.model({ launch, revisionModel: body.model, env: modelEnv, host, redact });
             const modelName = model.name;
             // The session's one model as the cap prices it: every request of the session goes on it (the session's policy).
@@ -626,7 +646,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // Where the region runs no command, the clone runs in a sandbox this claim starts for it, the workspace
             // mounted (a computer only this claim has run anything in), let go once the clone is done.
             // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the pane runs (the tool
-            // bridge's for pi and Claude Code; Codex's exec-server relay and a person's `!command`) is handed the token in
+            // bridge's for Claude Code; Codex's exec-server relay and a person's `!command`) is handed the token in
             // its environment, each carried into the run's redactor first and cut from what the CLI is shown, and each
             // revoked when the claim's holds go. None under a bash policy, as run-tools.ts does. Made before the
             // repository's access: a run in a workspace, withheld the server's App, clones, pushes and opens its pull
@@ -852,7 +872,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            const cap = runCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            // The names the run's own MCP servers book under, never absorbed (absorbed.ts platformAbsorbed): the claim budget
+            // the server reads (store/turn-limits.ts) leaves out the same.
+            const ownChargers = ownMcpChargers((await host.store.mcp.servers()).map((one) => one.name), grants, revision.mcpPin, launch.paneMcpPin);
+            const cap = paneCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal }, ownChargers, runKey);
             const rule = cap.before;
             const reservations = new Map<number, { settle(usd: number | null, provider?: string): Promise<void> }>();
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
@@ -962,7 +985,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, { turn: next, ...(answer?.reservation && { ledgerId: answer.reservation.id, charged_by: answer.chargedBy }), model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
+                    await book(RUNNER_RECORDS.request, paneRequestData(next, answer, request.model ?? modelName, holdUsd, noUsageUsd));
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);
@@ -1173,7 +1196,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             paneLog(`${driver.name} is told ${Buffer.byteLength(common.instructions)} bytes of instructions: ${layersRead === undefined ? "no workspace disk" : `workspace disk layers ${common.instructions.includes(LAYERS_LEAD) ? "in" : "none"}`}`);
             // Its start's failure is before the session: no model was called, so it is the run's setup (PaneUnstarted: its
             // jail's probe, its spawn, its initialize), never the CLI's own error nor its model's.
-            session = await driver.start({ common, home: sessionHome, previous, restored: sizes, model: model.model, prepared: await prepared, ...(mcp ? { mcp } : {}), host, run: paneRun, journal: (kind, data) => append(kind, data) }).catch((error: unknown): never => {
+            session = await driver.start({ common, home: sessionHome, previous, restored: sizes, model: model.model, prepared: await prepared, ...(mcp ? { mcp } : {}), host, run: paneRun }).catch((error: unknown): never => {
               throw new PaneUnstarted(error);
             });
             clock.touched(Date.now());

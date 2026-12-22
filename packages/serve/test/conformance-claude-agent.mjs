@@ -114,8 +114,10 @@ export const claudeAgentSubject = {
   process: { module: import.meta.url, export: "claudeAgentSubject" },
   createLoop: (setup) => createAdapterLoop(claudeAgentSpec(setup), { restartLimit: MAX_RESTARTS }),
   // What its adapter declares (steer, ownToolSearch, recoversCutAnswers 3): the suite derives the cases those
-  // rule out.
+  // rule out. Its run keeps a CLI's record (cliRecord), so a steer's row is taken once the model took it, and
+  // steer-placed-crash runs.
   facts,
+  cliRecord: true,
   unsupported: {
     // The suite's crash child runs outside the test runner (it drops NODE_TEST_CONTEXT), where the package's stand-in CLI
     // is refused by its own guard; the in-process crash cases cover the same points.

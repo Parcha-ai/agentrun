@@ -3,7 +3,7 @@
   {
    "tool": "search",
    "answer": {
-    "text": "{\"provider\":\"exa-keyless\",\"objective\":\"Where Widgets, Inc. is registered\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"http://public.example/\",\"title\":\"Public page\",\"snippet\":\"The answer is forty-two. See the registry for more.\",\"published\":\"<iso>\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for Where Widgets, Inc. is registered\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for Where Widgets, Inc. is registered\",\"snippet\":\"Excerpt 3.\"}]}\nCite the URL of each result you rely on.",
+    "text": "{\"provider\":\"exa-keyless\",\"objective\":\"Where Widgets, Inc. is registered\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"http://public.example/\",\"title\":\"Public page\",\"snippet\":\"The answer is forty-two. See the registry for more.\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for Where Widgets, Inc. is registered\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for Where Widgets, Inc. is registered\",\"snippet\":\"Excerpt 3.\"}]}\nCite the URL of each result you rely on.",
     "isError": false
    },
    "lines": [
@@ -15,7 +15,7 @@
   {
    "tool": "search",
    "answer": {
-    "text": "{\"provider\":\"exa-keyless\",\"objective\":\"Where Widgets, Inc. is registered\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"http://public.example/\",\"title\":\"Public page\",\"snippet\":\"The answer is forty-two. See the registry for more.\",\"published\":\"<iso>\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for Where Widgets, Inc. is registered\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for Where Widgets, Inc. is registered\",\"snippet\":\"Excerpt 3.\"}]}\nCite the URL of each result you rely on.",
+    "text": "{\"provider\":\"exa-keyless\",\"objective\":\"Where Widgets, Inc. is registered\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"http://public.example/\",\"title\":\"Public page\",\"snippet\":\"The answer is forty-two. See the registry for more.\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for Where Widgets, Inc. is registered\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for Where Widgets, Inc. is registered\",\"snippet\":\"Excerpt 3.\"}]}\nCite the URL of each result you rely on.",
     "isError": false
    },
    "lines": [

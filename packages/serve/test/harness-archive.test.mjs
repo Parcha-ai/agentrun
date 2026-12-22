@@ -326,6 +326,26 @@ test("a format this installer does not unpack is refused before anything downloa
   assert.deepEqual(served.asked, []);
 });
 
+test("a release pinned as a bare binary (Muse's) is put at its path as it downloaded, by its one digest, read-only and runnable; a rerun downloads nothing, and another download is refused before it is placed", async (t) => {
+  const body = "#!/bin/sh\necho fake muse\n";
+  const bytes = Buffer.from(body);
+  const served = await origin(t, bytes, "/muse-x86-linux");
+  const harness = (digest) => ({ id: "muse", label: "Muse Code", retry: RETRY, pin: { version: "1.5.1", archives: { [PLATFORM]: { url: `${served.url}/muse-x86-linux`, format: "binary", sha256: digest, cmd: "./muse", binarySha256: digest } } } });
+  const { harnesses, dir } = await place(t);
+  const steps = [];
+  assert.deepEqual(await installArchive(harness(sha256(bytes)), dir, { platform: PLATFORM, onStep: (step) => void steps.push(step) }), { installed: "now", binary: join(dir, "muse") });
+  assert.deepEqual(steps, ["downloaded", "unpacked", "verified"]);
+  assert.deepEqual(readdirSync(dir), ["muse"]);
+  assert.equal(readFileSync(join(dir, "muse"), "utf8"), body);
+  assert.equal(statSync(join(dir, "muse")).mode & 0o777, 0o555, "read-only, and runnable by its user and every other");
+  assert.equal(spawnSync(join(dir, "muse"), { encoding: "utf8" }).stdout, "fake muse\n");
+  assert.deepEqual(await installArchive(harness(sha256(bytes)), dir, { platform: PLATFORM }), { installed: "already", binary: join(dir, "muse") });
+  assert.deepEqual(served.asked, ["/muse-x86-linux"], "downloaded once");
+  const other = join(harnesses, "other");
+  await assert.rejects(installArchive(harness("0".repeat(64)), other, { platform: PLATFORM }), failsWith("HARNESS_ARCHIVE_MISMATCH"));
+  assert.equal(existsSync(other), false);
+});
+
 /** `fn` run with the process's umask `mask` (a regular Ubuntu user's default is 0o002, usergroups), then put back. */
 async function underUmask(mask, fn) {
   const before = process.umask(mask);

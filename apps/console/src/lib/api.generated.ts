@@ -753,6 +753,8 @@ export interface components {
     message_check?: boolean;
     run_onepassword?: boolean;
     github_operator?: boolean;
+    model_login?: boolean;
+    model_login_store?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
     run_mcp_grants?: boolean;
@@ -965,6 +967,7 @@ export interface components {
       max: components["Usd"];
     } | null;
     fal_quote_max_body_bytes?: number;
+    sealed_model_login_max_bytes?: number;
     free_model_requests?: number;
   };
   MessageCreate: {
@@ -1198,6 +1201,12 @@ export interface components {
     egress?: "open";
     cap_pricing?: "expected";
     raises?: "never";
+    idle_paused?: true;
+    waiting?: {
+      for: "runner";
+      ahead: number;
+      message: string;
+    };
     paid_calls_refused?: {
       provider: string;
       allowance: "none" | "short" | null;
@@ -1489,6 +1498,12 @@ export interface components {
     };
     github?: "operator";
     egress?: "open";
+    model_access?: {
+      kind: "host_login";
+      provider: "claude";
+      connection_id: string;
+      generation: number;
+    };
     cap_pricing?: "expected";
     ceiling_usd?: number;
     raises?: "never";
@@ -1587,6 +1602,12 @@ export interface components {
     };
     github?: "operator";
     egress?: "open";
+    model_access?: {
+      kind: "host_login";
+      provider: "claude";
+      connection_id: string;
+      generation: number;
+    };
     cap_pricing?: "expected";
     ceiling_usd?: number;
     raises?: "never";
@@ -1696,6 +1717,30 @@ export interface components {
       };
       behind: boolean;
       held: boolean;
+      idle_paused?: true;
+      spend?: {
+        turn: number;
+        tools: {
+          lines: {
+            turn: number;
+            charged_by: string | null;
+            usd: string;
+          }[];
+          incomplete: boolean;
+        };
+        time: {
+          lines: {
+            turn: number;
+            provider: string;
+            resource: string;
+            gpu_type: string | null;
+            unit: string;
+            quantity: string;
+            unheld_quantity: string;
+          }[];
+          incomplete: boolean;
+        };
+      };
     }[];
   };
   RunResult: {
@@ -1737,6 +1782,7 @@ export interface components {
     created_at: components["Timestamp"];
     ended_at: components["Timestamp"] | null;
     cost: components["Cost"];
+    idle_paused?: true;
     computer?: {
       kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
@@ -2045,6 +2091,7 @@ export interface components {
     paused?: true;
     refused?: true;
     origin?: "server" | "trigger";
+    source?: "user_shell";
     trigger?: {
       id: string;
       source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device";
@@ -3107,6 +3154,10 @@ export interface operations {
     body: never;
     answer: never;
   };
+  deleteSealedModelLogin: {
+    body: never;
+    answer: never;
+  };
   deleteSlack: {
     body: never;
     answer: never;
@@ -4076,6 +4127,7 @@ export interface operations {
         basis: "reported" | "estimate" | "unpriced";
         provider_micros: number | null;
         model?: string | null;
+        billing?: "plan";
         tokens?: {
           input: number;
           output: number;
@@ -4701,6 +4753,7 @@ export interface operations {
         model: string | null;
         provider: string | null;
         charged_by: string | null;
+        billing?: "plan";
         charged_by_fallback?: true;
         quantity: number | null;
         unit: "token" | "call" | "second" | "vcpu_second" | "gib_second" | "gpu_second" | "gb_month";
@@ -8148,6 +8201,10 @@ export interface operations {
     body: never;
     answer: never;
   };
+  readSealedModelLogin: {
+    body: never;
+    answer: never;
+  };
   readWorkspaceDiskFile: {
     body: never;
     answer: never;
@@ -10305,6 +10362,14 @@ export interface operations {
       modified_at: components["Timestamp"];
       content_type?: string | null;
       unreadable?: true;
+    };
+  };
+  writeSealedModelLogin: {
+    body: never;
+    answer: {
+      connection_id: string;
+      version: string;
+      size_bytes: number;
     };
   };
   writeWorkspaceDiskFile: {

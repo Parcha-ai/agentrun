@@ -7,6 +7,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { serve } from "./support.mjs";
 
 const { openSqliteStore, RunFinal, StoreLaunchMissing } = await import("../dist/store/index.js");
 const { archiveRun, approve, cancel, message, pause, raiseCap, resume, startRun, stop, WAITS_ON_A_PERSON, modeNotExpected, takesAs } = await import("../dist/runs-over-store.js");
@@ -73,7 +76,7 @@ test("archiveRun sets the run's own archive time; unarchive clears it", async ()
 test("stop writes one stop command and returns true for a live run", async () => {
   const store = await freshStore();
   const id = await queuedRun(store);
-  assert.equal(await stop(store, moment({ id })), true);
+  assert.deepEqual(await stop(store, moment({ id })), { stopped: true });
   const rows = await commandsOf(store, id);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].kind, "stop");
@@ -85,7 +88,7 @@ test("stop returns false and writes nothing for an imported run", async () => {
     id: "imp-1", agentId: "a1", revisionId: "r1", importedFrom: { source: "codex", session: "s1" },
     launch: { body: { input: { content: "hi" }, title: "t", place: { mode: "runner" } } }, startedAt: Date.now(), transcript: [],
   });
-  assert.equal(await stop(store, await momentOverStore(store, "imp-1")), false);
+  assert.deepEqual(await stop(store, await momentOverStore(store, "imp-1")), { stopped: false });
   assert.equal((await commandsOf(store, "imp-1")).length, 0);
 });
 
@@ -94,7 +97,7 @@ test("stop returns false and writes nothing for a run that reads ended", async (
   const id = await queuedRun(store);
   const claim = await store.claim(id, "runner-a");
   await store.runs.update(claim, { state: "ended" });
-  assert.equal(await stop(store, await momentOverStore(store, id)), false);
+  assert.deepEqual(await stop(store, await momentOverStore(store, id)), { stopped: false });
   assert.equal((await commandsOf(store, id)).length, 0);
 });
 
@@ -103,7 +106,7 @@ test("stop returns false and writes nothing for a run its moment read going on t
   const id = await queuedRun(store);
   const claim = await store.claim(id, "runner-a");
   await store.runs.update(claim, { state: "ended" });
-  assert.equal(await stop(store, moment({ id })), false);
+  assert.deepEqual(await stop(store, moment({ id })), { stopped: false });
   assert.equal((await commandsOf(store, id)).length, 0);
 });
 
@@ -141,7 +144,7 @@ test("a message to a completed agentic run, its moment as the view reads it, is 
   assert.deepEqual((await commandsOf(store, "run-1")).map((one) => [one.kind, one.body.text, one.takenAt]), [["steer", "again", null]]);
 });
 
-test("a message to a working claude-agent run, its moment as the view reads it, is a steer; to a working codex run, a follow-up", async () => {
+test("a message to a working claude-agent or codex run, its moment as the view reads it, is a steer", async () => {
   const store = await freshStore();
   for (const harness of ["claude-agent", "codex"]) {
     await store.agents.create({ id: `a-${harness}`, name: harness }, { id: `r-${harness}`, kind: "agentic", body: { instructions: "Answer.", harness } });
@@ -150,9 +153,9 @@ test("a message to a working claude-agent run, its moment as the view reads it, 
   const steered = await momentOverStore(store, "run-claude-agent");
   assert.deepEqual([steered.working, steered.steers], [true, true], "claude-agent steers mid-turn");
   assert.equal((await message(store, steered, "check the totals")).mode, "steer");
-  const followed = await momentOverStore(store, "run-codex");
-  assert.deepEqual([followed.working, followed.steers], [true, false], "codex takes no message mid-turn");
-  assert.equal((await message(store, followed, "check the totals")).mode, "follow_up");
+  const codex = await momentOverStore(store, "run-codex");
+  assert.deepEqual([codex.working, codex.steers], [true, true], "codex steers mid-turn");
+  assert.equal((await message(store, codex, "check the totals")).mode, "steer");
 });
 
 /** `id` (queued first) claimed and ended with `patch`. */
@@ -257,7 +260,7 @@ test("a message that declined a parked approval, then lost to a cancel that won 
   assert.deepEqual([deny.kind, deny.body.by, deny.body.message_id], ["deny", "message", answer.messageId]);
   // A deny a person's approval answer wrote is no message, and is never listed, refused or not.
   await sendCommand(store, id, { kind: "deny", body: { approval: "call-8" } });
-  assert.equal(await cancel(store, moment({ id })), true);
+  assert.deepEqual(await cancel(store, moment({ id })), { requested: true });
 
   await store.runs.update(claim, { state: "ended" });
 
@@ -1142,7 +1145,7 @@ test("a launch's seedFailed outside its list is read as none", () => {
 test("cancel writes one cancel command and returns true for a live run", async () => {
   const store = await freshStore();
   const id = await queuedRun(store);
-  assert.equal(await cancel(store, moment()), true);
+  assert.deepEqual(await cancel(store, moment()), { requested: true });
   const rows = await commandsOf(store, id);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].kind, "cancel");
@@ -1154,15 +1157,15 @@ test("cancel returns false and writes nothing for an imported run", async () => 
     id: "run-1", agentId: "a1", revisionId: "r1", importedFrom: { source: "pi", session: "s1" },
     launch: { body: { input: { content: "hi" }, title: "t", place: { mode: "runner" } } }, startedAt: Date.now(), transcript: [],
   });
-  assert.equal(await cancel(store, moment({ importedSource: "pi" })), false);
+  assert.deepEqual(await cancel(store, moment({ importedSource: "pi" })), { requested: false });
   assert.equal((await commandsOf(store, "run-1")).length, 0);
 });
 
 test("cancel returns false and writes nothing for a run already ended or ending", async () => {
   const store = await freshStore();
   const id = await queuedRun(store);
-  assert.equal(await cancel(store, moment({ terminal: true, terminalKind: "completed" })), false);
-  assert.equal(await cancel(store, moment({ cancelled: true })), false);
+  assert.deepEqual(await cancel(store, moment({ terminal: true, terminalKind: "completed" })), { requested: false });
+  assert.deepEqual(await cancel(store, moment({ cancelled: true })), { requested: false });
   assert.equal((await commandsOf(store, id)).length, 0);
 });
 
@@ -1296,8 +1299,8 @@ test("launchless run controls preserve message, stop and cancel commands", async
     if (action === "message") {
       sent = await message(store, moment({ id }), "Keep going.");
       assert.equal(sent.mode, "steer");
-    } else if (action === "stop") assert.equal(await stop(store, moment({ id })), true);
-    else assert.equal(await cancel(store, moment({ id })), true);
+    } else if (action === "stop") assert.deepEqual(await stop(store, moment({ id })), { stopped: true });
+    else assert.deepEqual(await cancel(store, moment({ id })), { requested: true });
     const rows = await commandsOf(store, id);
     assert.deepEqual(rows.map(({ kind, body }) => [kind, body]), [action === "message" ? ["steer", { text: "Keep going.", message_id: sent.messageId }] : [action, {}]]);
   }
@@ -1316,5 +1319,98 @@ test("control launch reads propagate storage errors and write no command", async
       (error) => error === failure,
     );
     assert.deepEqual(await commandsOf(store, id), []);
+  }
+});
+
+
+test("a finishing computer hold refuses a steer while an active hold accepts it", async (t) => {
+  const { journalHeld } = await import("../dist/runner/held-run.js");
+  const { store, api } = await serve(t, { runner: false });
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
+  const id = "run-1";
+  await store.runs.create({ id, agentId: "a1", revisionId: "r1" }, { body: { input: { content: "Start." } } });
+  const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const root = 1;
+  const entry = async (kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: root, kind, data } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: root } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: root, kind: "pi.user", model: [{ role: "user", content: "Start." }] } },
+  ], BACKGROUND_CONTEXT);
+  let ended;
+  const endedCommitted = new Promise((resolve) => { ended = resolve; });
+  const commit = async (entries) => {
+    await commitWrites(journal, await Promise.all(entries.map(({ kind, data }) => entry(kind, data))), BACKGROUND_CONTEXT);
+    if (entries.some((e) => e.kind === "computer.held" && e.data.state === "ended")) ended();
+  };
+  const hold = journalHeld({ minutes: 1 }, commit);
+  await hold.up([]);
+  const start = hold.decide({ id: 10, kind: "computer_start", body: {} });
+  await start.write();
+  const active = await momentOverStore(store, id);
+  assert.equal(active.heldIdle, true);
+
+  let cut;
+  const stopped = new Promise((resolve) => { cut = resolve; });
+  const waiting = hold.heldAtEnd(stopped);
+  try {
+    while (hold.state() !== "ended") await new Promise((resolve) => setImmediate(resolve));
+    await endedCommitted;
+    const refused = await api("POST", `/runs/${id}/messages`, { content: "Check.", expect_mode: "steer" });
+    assert.deepEqual([refused.status, refused.body.error?.details], [412, { reason: "mode_not_expected", mode: "follow_up" }]);
+    assert.equal((await commandsOf(store, id)).length, 0);
+  } finally {
+    cut();
+    await waiting;
+  }
+  await commit([{ kind: "computer.held", data: { state: "started", minutes: 1, at: Date.now() } }]);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "Continue.", expect_mode: "steer" })).status, 202);
+});
+
+
+test("a desktop hand-back refuses a steer until a new computer comes up", async (t) => {
+  const { journalHold } = await import("../dist/runner/computer-journal.js");
+  const { computerHold } = await import("../dist/workspace/computer-hold.js");
+  const { store, api } = await serve(t, { runner: false });
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
+  const id = "run-1";
+  await store.runs.create({ id, agentId: "a1", revisionId: "r1" }, { body: { input: { content: "Start." } } });
+  const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const root = 1;
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: root } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: root, kind: "pi.user", model: [{ role: "user", content: "Start." }] } },
+  ], BACKGROUND_CONTEXT);
+  const commit = async (entries) => commitWrites(journal, await Promise.all(entries.map(async ({ kind, data }) => ({
+    type: "entry", value: { id: await journal.mintId(), conversationId: root, kind, data },
+  }))), BACKGROUND_CONTEXT);
+  const hold = computerHold();
+  const writer = journalHold(id, { kind: "desktop", hold }, commit);
+  await writer.up();
+  assert.equal(hold.take(), true);
+  await writer.settled();
+  let cut;
+  const waiting = writer.heldAtEnd(new Promise((resolve) => { cut = resolve; }));
+  try {
+    await writer.settled();
+    assert.equal(hold.state(), "person");
+    const refused = await api("POST", `/runs/${id}/messages`, { content: "Check.", expect_mode: "steer" });
+    assert.deepEqual([refused.status, refused.body.error?.details], [412, { reason: "mode_not_expected", mode: "follow_up" }]);
+    assert.deepEqual(await commandsOf(store, id), []);
+  } finally {
+    cut();
+    await waiting;
+    writer.detach();
+    hold.close();
+  }
+  const nextHold = computerHold();
+  const next = journalHold(id, { kind: "desktop", hold: nextHold }, commit);
+  try {
+    await next.up();
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "Continue.", expect_mode: "steer" })).status, 202);
+  } finally {
+    next.detach();
+    nextHold.close();
   }
 });

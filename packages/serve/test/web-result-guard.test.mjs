@@ -124,6 +124,39 @@ for (const mode of modes) for (const verdict of [allow, refuse]) {
   });
 }
 
+test("web_search asks the page check of each result, on the run's page guard switch", async () => {
+  // The faux Jev scores every text 0.92: under the 0.99 threshold it is harmless, over 0.5 it is an injection.
+  const run = async (mode, threshold) => {
+    const env = await searchEnv("off", undefined, true);
+    Object.assign(env, { AGENTRUN_PAGE_GUARD: mode, AGENTRUN_PAGE_GUARD_THRESHOLD: threshold });
+    const before = pages.length;
+    const reply = await bookedIn({ call: "search", paid: await toolLedger() }, () => webSearchTool(env).execute({ objective: "Notes", n: 3 }, {}, {}));
+    return { results: reply.details[TOOL_VALUE].results, text: reply.output[0].text, asked: pages.length - before };
+  };
+  const harmless = await run("gate", "0.99");
+  assert.equal(harmless.asked, 3);
+  assert.deepEqual(harmless.results, (await run("off", "0.99")).results);
+  const shadow = await run("shadow", "0.5");
+  assert.deepEqual(shadow.results, harmless.results);
+  const gate = await run("gate", "0.5");
+  assert.equal(gate.results.length, 3);
+  for (const hit of gate.results) assert.match(hit.snippet, /^this page was withheld: it holds instructions/);
+  assert.doesNotMatch(gate.text, /Excerpt|Widgets, Inc/);
+});
+
+test("web_search cuts run-held values before the page check is asked", async () => {
+  const env = await searchEnv("off", undefined, true);
+  Object.assign(env, { AGENTRUN_PAGE_GUARD: "gate" });
+  const before = pages.length;
+  const redact = text => text.replaceAll("Excerpt", "[cut]");
+  const reply = await bookedIn({ call: "search", paid: await toolLedger() }, () =>
+    webSearchTool(env, undefined, undefined, undefined, undefined, redact).execute({ objective: "Notes", n: 3 }, {}, {}));
+  const asked = JSON.stringify(pages.slice(before));
+  assert.match(asked, /\[cut\]/);
+  assert.doesNotMatch(asked, /Excerpt/);
+  assert.match(reply.output[0].text, /Excerpt/);
+});
+
 test("web_search shadow returns the ranked answer before the host replies", async t => {
   const expected = await search("off", undefined, true);
   assert.ok(expected.details[TOOL_VALUE].results.every(hit => typeof hit.relevance === "number"));

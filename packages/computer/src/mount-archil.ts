@@ -305,7 +305,7 @@ export interface ArchilMountOptions {
 	/** The computer being made, as list() reports it: among releaseOlder's kept, it is no other computer. */
 	self: ComputerRef;
 	/** The takeover's first step: releaseOlder of this provider for the run at the claim's epoch (janitor.ts). */
-	releaseOlder: () => Promise<Result<{ released: ComputerRef[]; kept: ComputerRef[]; unproven: unknown[] }>>;
+	releaseOlder: () => Promise<Result<{ released: ComputerRef[]; kept: ComputerRef[]; unproven: unknown[]; parking?: ComputerRef[] }>>;
 	/** The bound of each step in the computer. */
 	timeoutMs: number;
 	/** The egress gateway the archil client reaches Archil through; none, and it reaches Archil as the computer's network allows. */
@@ -380,7 +380,9 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		if (!took.ok) return took;
 		return viewAndServe();
 	}
-	const force = twins.length === 0 && (older.value.released.length > 0 || older.value.unproven.length > 0);
+	// An older computer still being paused is left in place, and its hold is forced off like a released one's: it is frozen,
+	// and whatever it writes if it wakes is refused.
+	const force = twins.length === 0 && (older.value.released.length > 0 || older.value.unproven.length > 0 || (older.value.parking?.length ?? 0) > 0);
 	if (force) {
 		const checked = await beforeForce();
 		if (!checked.ok) return checked;

@@ -5,6 +5,7 @@ import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { Harness } from "@earendil-works/pi-durable";
 import { CONTENT_FILTERED } from "@parcha/agentrun-kernel";
+import { watchCommandsAt } from "../dist/store/command-wake.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { LoopStop } from "../dist/runner/loop/loop-stop.js";
@@ -60,7 +61,7 @@ async function drive(t, { pending, restart, pi, content = true, failed, reject, 
   await queued(store);
   const claim = await store.claim(runId, "owner", { leaseMs: 60_000 });
   const writes = [], wakes = [], ticks = [], events = [], requests = [];
-  t.after(store.watchCommands((event) => wakes.push(event)));
+  t.after(watchCommandsAt(store.where, (event) => wakes.push(event)));
   const stages = [];
   function journalOf() {
     const journal = store.journal(claim);

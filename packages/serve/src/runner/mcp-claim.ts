@@ -82,7 +82,7 @@ import { privateOAuthHosts } from "../mcp-private-hosts.js";
 import { GITHUB_MCP_ONLY, GITHUB_MCP_ORIGIN, githubMcpUrl } from "../github.js";
 import { type GithubAppAccess, type GithubTimer, githubTokens } from "./mcp-github.js";
 import { ClaimRefused } from "./loop-contract.js";
-import { REFRESH_MARGIN_MS, UNKNOWN_EXPIRY_MS, UNUSABLE } from "../mcp-probe.js";
+import { absorbedNameTaker, REFRESH_MARGIN_MS, UNKNOWN_EXPIRY_MS, UNUSABLE } from "../mcp-probe.js";
 import { type McpCredential, openRunMcpAuth, type RunMcpAuth, type RunMcpEntry } from "../store/seal.js";
 import { getMcpServer, keepRefreshedCredential, openMcpRow } from "../mcp-store.js";
 import { type Claim, Fenced, MCP_REFRESH_CALL_MS, type McpServerRow, type Store } from "../store/index.js";
@@ -193,6 +193,11 @@ export interface McpClaimStep {
 type OAuthCredential = McpCredential & { type: "oauth"; set: TokenSet; expired?: true };
 
 /** The MCP step of `options.claim`: its pin made or read and checked, its credentials opened (refreshed as due). */
+
+/** Why a call of a server under a name an absorbed provider takes is refused before its OAuth refresh. */
+const renameWords = (name: string, provider: string): string =>
+  `${name}: its name is the provider ${provider}'s, which this server pays itself, so its priced steps would leave a run's cost cap; rename the server`;
+
 export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   // Each server its tools name is read from its run's workspace's own row when it has one, else from the shared row of
   // that name (mcp-workspace.ts runMcp): a workspace's run never reads another's.
@@ -431,6 +436,11 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
       else if (extra.headers) options.hold?.(credentialValues(extra.headers));
     };
     if (left() > REFRESH_MARGIN_MS) return entry({ headers: bearer(set) }), { awaited: false };
+    // A server under a name an absorbed provider takes keeps no refreshed set (mcp-store.ts keepRefreshedCredential):
+    // every claim due to refresh it, the lease's holder or one waiting on it, is refused in the same words before any
+    // lease or refresh, so the refresh token stays unspent for when it is renamed.
+    const absorbedBy = absorbedNameTaker(name);
+    if (absorbedBy !== undefined) return entry({ unopened: renameWords(name, absorbedBy) }), { awaited: false };
     // Another claim's refresh left this row and it is still due: never refreshed from here once more.
     if (again) return entry(left() > 0 ? { headers: bearer(set) } : { unopened: UNUSABLE.silent }), { awaited: false };
     /** The row another claim's refresh (or an owner's save) left, opened as it is, never refreshed from here once more;
@@ -462,6 +472,12 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
           await store.mcp.releaseRefresh(name, holder).catch(() => undefined);
           if (!stop.aborted && !released) await takeLeft(current);
           return;
+        }
+        // Checked again under the lease: the setting may have changed since the check above.
+        const taken = absorbedNameTaker(name);
+        if (taken !== undefined) {
+          await store.mcp.releaseRefresh(name, holder).catch(() => undefined);
+          return settledEntry({ unopened: renameWords(name, taken) });
         }
         const got = await refresh(lease.row, set, stop);
         // Stopped before anything was sent: the lease is let go, the refresh token unspent.
