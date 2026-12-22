@@ -3387,7 +3387,8 @@ them. None of them goes around the run's tool settings:
   deadline and the kill stay in the run's process, and only the model-written script runs in the jailed child; the run's
   process answers each tool call the script makes. One idle child of the last script's language waits for the next. A
   runner whose jail can't start (no binary, or a kernel without Landlock) answers that it can't jail scripts and runs
-  none. Unset or `off` (the default) runs scripts in the run's process, as before.
+  none. Unset or `off` (the default) runs scripts in the run's process, as before, except on a run on its host's model
+  login (`model_access`), which then runs none.
   The same setting jails Codex's own code-mode host (`codex-code-mode-host`), where a Codex code-mode model's scripts
   run. The server's install of Codex puts a wrapper where Codex looks for its host. The wrapper runs the host under
   `agentrun-jail` with no environment, no socket but one AF_UNIX pair, and Landlock to the host alone. With the setting
@@ -6612,6 +6613,13 @@ The server, the store's relay and the runner carry ciphertext alone.
    is present only on the ask after a refusal: `sha256:` and the hex SHA-256 of the refused token's UTF-8 bytes, so the
    host can tell which token was refused without being sent it. A runner apart from the server asks through it, so the
    hook's secret never leaves the server.
+
+   Before it asks the host, and again before it hands the answer on, the server checks the ask against its own records:
+   the claim that asks still holds the run, the run was started on that connection and generation, and the worker key is
+   the first one that claim asked with. An ask from a runner that lost its claim, for a run that ended, or with a second
+   key in one claim is refused (`model_login_unanswered`, the reason in its words); so is one the server can't check. A
+   run whose runner restarted is a new claim: it asks with a new key and gets its login. This is a consistency check. It
+   does not stop a runner that is itself compromised, because runners share the server's store, where those records are.
 3. **The answer.** `200 {"envelope": {...}, "expires_at": "<RFC 3339, UTC>"}` hands the run its token (item 4).
    `200 {"error": "<code>"}` refuses it, with a code of the host's (lower case, digits and `_`, at most 64; for example
    `connection_unknown`, `connection_revoked`, `generation_stale`, `not_allowed`, `renewal_failed`, `unavailable`).
@@ -6660,6 +6668,9 @@ The server, the store's relay and the runner carry ciphertext alone.
    is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The worker
    asks again when the token has under a minute left, and once after each refusal: the runner never renews a token
    itself. The token goes when the claim is let go, with the worker's process.
+7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
+   `AGENTRUN_SCRIPT_JAIL=required`, a script in either language is refused in words the model reads, nothing is run, and
+   the run goes on with its other tools. With the setting required, scripts run jailed, as any run's do.
 
 #### A sealed model login kept on the workspace's disk
 

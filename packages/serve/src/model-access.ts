@@ -36,6 +36,10 @@ export const HOST_LOGIN_HARNESSES: Readonly<Record<string, string>> = Object.fre
 export const CONNECTION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const ACCESS_KEYS = ["kind", "provider", "connection_id", "generation"] as const;
 
+/** The settings row that keeps the worker key a run's claim asked for its login with (model-login-claim.ts). It goes with
+ *  the run's content. */
+export const modelLoginKeyOf = (runId: string): string => `model-login-key.${runId}`;
+
 /** A run's model access as its launch keeps it. */
 export interface ModelAccess {
   readonly kind: typeof HOST_LOGIN;

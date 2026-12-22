@@ -241,6 +241,16 @@ test("on the server: capabilities say model_login, a server token alone may send
   const malformed = await hooked.api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: { ...ACCESS, provider: "openai" } });
   assert.equal(malformed.status, 422);
   assert.deepEqual(malformed.body.error.fields.map((field) => [field.field, field.reason, field.code]), [["model_access", "wrong_type", CODES.shape]]);
+  // Nothing in a run's or an agent's body adds code to the process that holds the login: a CLI's plugins, hooks and
+  // settings, a harness's extensions and an MCP server's command are fields this API does not have.
+  for (const field of ["extensions", "plugins", "hooks", "settings", "mcp_servers"]) {
+    const run = await hooked.api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: ACCESS, [field]: [] });
+    assert.equal(run.status, 422, `${field}: ${JSON.stringify(run.body)}`);
+    assert.deepEqual(run.body.error.fields.filter((one) => one.field === field).map((one) => one.reason), ["not_allowed"], `${field}: ${JSON.stringify(run.body.error.fields)}`);
+    const made = await hooked.api("POST", "/agents", agent(`with-${field.replace("_", "-")}`, { harness: "claude-agent", [field]: [] }));
+    assert.equal(made.status, 422, `${field}: ${JSON.stringify(made.body)}`);
+    assert.deepEqual(made.body.error.fields.filter((one) => one.field === `definition.${field}`).map((one) => one.reason), ["not_allowed"], `${field}: ${JSON.stringify(made.body.error.fields)}`);
+  }
   assert.deepEqual((await hooked.api("GET", "/runs")).body.runs, [], "nothing was written");
 });
 
