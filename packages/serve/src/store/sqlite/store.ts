@@ -2268,7 +2268,7 @@ class SqliteStore implements Store, LeaseStore {
         // read as pi's (the harness a claim goes by, dispatch.ts) is passed over: none, or one not readable, is read.
         const field = (name: string) => d.jsonText(readableJson(d, "l.body"), [name]);
         const piLoop = `${field("place")} IS NOT NULL AND COALESCE(${field("harness")}, 'pi') = 'pi' AND ${field("sdk")} IS NULL AND ${field("cli_learning")} IS NULL AND ${field("native")} IS NULL`;
-        // request_id is kept as its JSON (journal/storage.ts encodeIndexedString).
+        // request_id is kept as its JSON (src/store/journal/storage.ts encodeIndexedString).
         const rows = await db.all<{ run_id: string; record: string | null }>(`SELECT r.id AS run_id, s.record FROM runs r LEFT JOIN run_launch l ON l.run_id = r.id LEFT JOIN pi_submissions s ON s.run_id = r.id AND s.conversation_id = 1 AND s.request_id LIKE ? WHERE r.id IN (${runIds.map(() => "?").join(", ")}) AND (s.run_id IS NOT NULL OR NOT (${piLoop}))`, `"${REFLECT_PREFIX}%`, ...runIds);
         for (const row of rows) out.set(row.run_id, [...(out.get(row.run_id) ?? []), ...(row.record === null ? [] : [JSON.parse(row.record)])]);
         return out;
