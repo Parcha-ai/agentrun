@@ -2409,3 +2409,58 @@ test("a follower whose read of its conversation straddles the opener's start rea
   const row = await firing(reply.firing.key);
   assert.deepEqual([row.status, row.runId, sent.length], ["sent", "run-host", 0], `handed to the host for the run, never sent here: ${JSON.stringify(row)}`);
 });
+
+test("two servers whose timers fire for one time: a polled source is polled once", async (t) => {
+  const MINUTE = 60_000;
+  const grid = { step: MINUTE, latest: (at, now) => at + Math.floor((now - at) / MINUTE) * MINUTE, next: (at) => at + MINUTE };
+  const polls = [];
+  const watch = {
+    id: "watch", label: "watch trigger", delivery: "clock", owner: false, describe: '{kind: "watch"}', fires: "a change", schemas: [],
+    parse: () => ({ kind: "watch" }), wellFormed: () => true, clock: () => grid,
+    poll: async () => (polls.push(1), { check: { ok: true, message: "Read." } }),
+  };
+  const deps = { adapters: [watch], settings: () => ({ get: () => undefined, set: () => {}, remove: () => {} }) };
+  const one = await engine(t, deps);
+  const made = await one.triggers.create({ ...body({}), source: { kind: "watch" } });
+  const two = await engine(t, deps, { on: one });
+  polls.length = 0;
+  await armed(one.clock, "2026-06-01T00:01:00Z");
+  await armed(two.clock, "2026-06-01T00:01:00Z");
+  one.clock.to("2026-06-01T00:01:00Z");
+  two.clock.to("2026-06-01T00:01:00Z");
+  await until(async () => (await one.store.triggers.get(made.id)).nextAt === Date.parse("2026-06-01T00:02:00Z"), "its next time");
+  await armed(one.clock, "2026-06-01T00:02:00Z");
+  await armed(two.clock, "2026-06-01T00:02:00Z");
+  assert.equal(polls.length, 1);
+});
+
+test("a time another server took, or an edit moved, is not taken again: nothing is recorded and the later time stands", async (t) => {
+  const { store } = await engine(t, {});
+  const first = Date.parse("2026-06-01T01:00:00Z");
+  const later = first + 60_000;
+  await store.triggers.create({ id: "trg_a", agentId: "a", name: "hourly", enabled: true, source: { kind: "schedule" }, target: { kind: "start_run", agent_id: "a" }, nextAt: later, catchupWindowS: 60 });
+  const missed = [{ key: "fir_a", by: "schedule", nominalAt: first, status: "missed", count: 1 }];
+  assert.equal(await store.triggers.record("trg_a", missed, { patch: { nextAt: first + 1 }, ifNextAt: first }), undefined);
+  assert.equal(await store.triggers.update("trg_a", { nextAt: first + 1 }, undefined, { ifNextAt: first }), undefined);
+  assert.equal((await store.triggers.get("trg_a")).nextAt, later);
+  assert.deepEqual(await store.triggers.firings("trg_a"), []);
+  assert.deepEqual(await store.triggers.record("trg_a", missed, { patch: { nextAt: later + 1 }, ifNextAt: later }), { created: [true] });
+});
+
+test("an edit that leaves the clock alone keeps the next time a timer moved on while it was checked", async (t) => {
+  const moved = Date.parse("2026-06-01T09:00:00Z");
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  let move = false;
+  const store = through(on.store, { triggers: { update: async (write, id) => {
+    if (move) {
+      move = false;
+      await on.store.triggers.update(id, { nextAt: moved });
+    }
+    return write();
+  } } });
+  const { triggers } = await engine(t, {}, { on: { ...on, store } });
+  const made = await triggers.create(body({ every_s: 3600 }));
+  move = true;
+  const renamed = await triggers.update(made.id, { name: "renamed" });
+  assert.deepEqual([renamed.name, Date.parse(renamed.next_at)], ["renamed", moved]);
+});

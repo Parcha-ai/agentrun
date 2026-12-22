@@ -911,7 +911,8 @@ export class Triggers {
     const adapter = this.adapter(trigger.source);
     const problem = enabled && !source ? this.problem(trigger.source) : undefined;
     if (problem) throw invalid([{ field: "source", reason: "invalid", message: `This ${adapter.label} no longer reads (${problem}): give it a new source.` }]);
-    const next = !enabled ? null : source || !trigger.enabled ? nextAfter(this.adapter(source ?? trigger.source), source ?? trigger.source, now) : trigger.nextAt;
+    const restarts = !enabled || source !== undefined || !trigger.enabled;
+    const next = !enabled ? null : restarts ? nextAfter(this.adapter(source ?? trigger.source), source ?? trigger.source, now) : trigger.nextAt;
     if (enabled && next === null && adapter.delivery === "clock") throw invalid([{ field: "enabled", reason: "invalid", message: `This ${adapter.label} has no time left to fire at: give it a new source.` }]);
     // On again, a trigger starts a new streak: a failure streak that turned it off is behind it.
     const again: TriggerPatch = enabled && !trigger.enabled ? { failuresInARow: 0, disabled: null } : {};
@@ -935,7 +936,9 @@ export class Triggers {
       ...(agentId !== trigger.agentId ? { agentId, templateId: null } : own.templateId !== undefined ? { templateId: own.templateId } : {}),
       ...(typeof body.name === "string" ? { name: body.name.trim() } : {}), ...(source ? { source } : {}), ...(target ? { target } : {}),
       ...(settings.catchup_window_s !== undefined ? { catchupWindowS: settings.catchup_window_s } : {}),
-      ...(settings.max_active_runs !== undefined ? { maxActiveRuns: settings.max_active_runs } : {}), ...again, enabled, nextAt: next,
+      ...(settings.max_active_runs !== undefined ? { maxActiveRuns: settings.max_active_runs } : {}), ...again, enabled,
+      // An edit that leaves the clock alone never writes the time it read: a timer may have moved it on meanwhile.
+      ...(restarts ? { nextAt: next } : {}),
     };
     const conditions = { ...(source ? { ifUpdatedAt: trigger.updatedAt, ifSource: trigger.source } : {}), ...(own.onAgent !== undefined ? { ifAgent: own.onAgent } : {}) };
     const row = await this.store.triggers.update(id, patch, enabled ? this.scopesOf(scopeSource) : [], Object.keys(conditions).length ? conditions : undefined).catch(async (error: unknown) => {
@@ -1146,7 +1149,8 @@ export class Triggers {
   /** Records `trigger`'s firings up to now and moves its next time on from the last nominal one, in one write. Of the
    *  times that have come, the latest fires (on time, or late within catchup_window_s: a catch-up, under its own nominal
    *  key), and every other is one `missed` row with their count. A one-time schedule, or one that never fires again, is
-   *  turned off. */
+   *  turned off. Only while the time it read is still the trigger's next: else another server's timer took it, or an edit
+   *  moved it, and nothing is written. */
   private async advance(trigger: Trigger, now: number): Promise<void> {
     const adapter = this.adapter(trigger.source);
     // A pushed source has no next time, so it is never here.
@@ -1183,18 +1187,19 @@ export class Triggers {
     // A full trigger skips its time, never queues a 21st.
     const full = (await this.store.triggers.pending()).filter((f) => f.triggerId === trigger.id && f.status === "due").length >= DUE_KEPT;
     if (fires) firings.push({ key: firingKey(by, trigger.id, second(last)), by, nominalAt: last, ...(full ? { status: "skipped" as const, reason: `${DUE_KEPT} earlier firings are still waiting to reach the run.` } : { status: "due" as const }), ...(late > LATE_MS ? { catchUp: true } : {}) });
-    await this.store.triggers.record(trigger.id, firings, { patch: { nextAt: next, ...(next === null ? { enabled: false } : {}) } });
-    await this.prune(trigger);
+    const taken = await this.store.triggers.record(trigger.id, firings, { patch: { nextAt: next, ...(next === null ? { enabled: false } : {}) }, ifNextAt: first });
+    if (taken) await this.prune(trigger);
   }
 
   /** A polled source's time come: its next time moved on from the latest that has come (a time it was not there for is no
    *  `missed` row: what came meanwhile is still there to read), then its poll, off the timer, so a slow server never
    *  holds the other triggers. With one still running for it: once that one is done when it is a kick's (pollDone),
-   *  else skipped. */
+   *  else skipped. A time another server took is that server's to poll. */
   private async pollDue(trigger: Trigger, adapter: TriggerAdapter, clock: Clock, now: number): Promise<void> {
     const last = clock.latest(trigger.nextAt!, now);
     const next = clock.next(last);
-    await this.store.triggers.update(trigger.id, { nextAt: next !== null && Number.isFinite(next) && Math.abs(next) <= DATE_MAX_MS ? next : null });
+    const taken = await this.store.triggers.update(trigger.id, { nextAt: next !== null && Number.isFinite(next) && Math.abs(next) <= DATE_MAX_MS ? next : null }, undefined, { ifNextAt: trigger.nextAt! });
+    if (!taken) return;
     const running = this.polling.get(trigger.id);
     if (running !== undefined) return void (running && !this.pollAgain.has(trigger.id) && this.pollAgain.set(trigger.id, false));
     this.polling.set(trigger.id, false);
