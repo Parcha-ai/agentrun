@@ -106,7 +106,8 @@ const HELP = ({ keep = () => true, note } = {}) => {
     "response (1); a 405 or the server's own no route 404 means unsupported (5).",
     "runs wait, runs start --wait and runs message --wait",
     "print the run once it ends or waits on a person (runs message --wait and runs wait --message MESSAGE_ID once the",
-    "message's own turn does): 0 completed, 1 failed, cancelled or --timeout passed (it goes on),",
+    "message's own turn does), or once a turn ends on a run a terminal attached to it keeps open: 0 completed or that",
+    "turn ended, 1 failed, cancelled or --timeout passed (it goes on),",
     "8 it waits on a person (a question, its spend cap, a stopped turn, a paused workflow). runs timeline --follow prints",
     "the timeline's pages as they come, one JSON object per line, until the run ends: 0 completed, 1 failed or cancelled.",
   ].join("\n");
@@ -977,8 +978,9 @@ async function stopAndSettle(client, req, runId) {
  *  the server may have taken it) is sent again the same way, after the backoff. Any other failure is not: before any
  *  answer (no server reached, a failed TLS handshake) it is exit 3 at once; after one, it gives up naming the key. The key is
  *  --idempotency-key's, else one made once for this command; a trigger firing's start (`trigger_firing` in the body)
- *  gets none made, the firing being its key (createRun refuses one with it, 422, and a key given is sent as given). */
-async function startAndWait(client, req, agentId, timeout) {
+ *  gets none made, the firing being its key (createRun refuses one with it, 422, and a key given is sent as given).
+ *  `waiting`: waitRun's options (`turnEnd`). */
+async function startAndWait(client, req, agentId, timeout, waiting) {
   const { io } = client;
   const began = Date.now();
   const bound = timeout ?? START_MS;
@@ -1045,7 +1047,7 @@ async function startAndWait(client, req, agentId, timeout) {
     const run = jsonOf(started.bytes)?.value;
     if (!runIdOk(run?.run_id)) return io.stderr.write("The server's answer to the start names no usable run_id.\n"), 1;
     const named = () => io.stderr.write(`Run ${run.run_id} was started and goes on: wait for it with \`agentrun runs wait ${run.run_id}\`.\n`);
-    return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)), undefined, named);
+    return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)), undefined, named, waiting);
   }
 }
 

@@ -1146,3 +1146,92 @@ test("the run and list show the second question after a reply in the same claim"
     });
   }
 });
+
+/** A Codex run on a runner that has held its first turn for an attached terminal: the person's message, the turn, its
+ *  answer, the turn's end, then the hold entry. Returns the claim and a writer for more root entries. */
+async function heldCodexRun(t, { answer = "The first answer.", hold = true, sealed = null } = {}) {
+  const { store, clock } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "First agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "codex" } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Go." }, title: "Held", place: { mode: "runner" } }, sealed });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  await store.live.put([{ claim, state: {} }]);
+  const turn = (role, text) => ({ kind: "agentrun.message", data: { role, text } });
+  await writeRoot(store, claim, [turn("person", "Go."), { kind: "agentrun.turn.start", data: { at: T0 + 1 } }, turn("model", answer), { kind: "agentrun.turn.end", data: { status: "completed", at: T0 + 2 } }, ...(hold ? [{ kind: "agentrun.turn.held", data: { at: T0 + 3 } }] : [])]);
+  const more = async (entries) => {
+    const journal = store.journal(claim);
+    await commitWrites(journal, await Promise.all(entries.map(async (entry) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, ...entry } }))), context);
+  };
+  return { store, clock, claim, more, turn, now: { ...deps, now: () => clock.now } };
+}
+
+test("a working and idle run held open for an attached terminal serves its turn's answer as its result, and null again once the next turn starts", async (t) => {
+  const { store, more, turn, now } = await heldCodexRun(t);
+  const view = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([view.status, view.state, view.result], ["working", "idle", { output: null, final_answer: "The first answer." }]);
+  await more([turn("person", "Next."), { kind: "agentrun.turn.start", data: { at: T0 + 4 } }]);
+  const next = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([next.status, next.state, next.result], ["working", "working", null]);
+  // The second turn ends and holds: its own answer.
+  await more([turn("model", "The second answer."), { kind: "agentrun.turn.end", data: { status: "completed", at: T0 + 5 } }, { kind: "agentrun.turn.held", data: { at: T0 + 6 } }]);
+  assert.deepEqual((await viewOverStore(store, "run-1", now)).result, { output: null, final_answer: "The second answer." });
+  // A person's next message ends it at once, before the runner takes it.
+  const { sendCommand } = await import("../dist/runner/commands.js");
+  await sendCommand(store, "run-1", { kind: "steer", body: { text: "And then?" } });
+  const sent = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([sent.status, sent.state, sent.result], ["working", "working", null]);
+});
+
+test("a held run whose turn its client stopped serves what that turn said as its result, never the answer before it", async (t) => {
+  const { HELD_FOR_CLIENTS } = await import("../dist/runner/journal-kinds.js");
+  const { store, more, turn, now } = await heldCodexRun(t);
+  // An Esc in the terminal: the phase row before the turn's end keeps the run between turns, then the hold.
+  const stopped = [{ kind: "agentrun.phase", data: { summary: HELD_FOR_CLIENTS, at: T0 + 5 } }, { kind: "agentrun.turn.end", data: { status: "interrupted", at: T0 + 6 } }, { kind: "agentrun.turn.held", data: { at: T0 + 7 } }];
+  await more([turn("person", "Next."), { kind: "agentrun.turn.start", data: { at: T0 + 4 } }, ...stopped]);
+  const view = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([view.status, view.state, view.result], ["working", "idle", { output: null, final_answer: null }]);
+});
+
+test("a run whose turn ended with no hold entry, and one no runner holds, serve no result", async (t) => {
+  const none = await heldCodexRun(t, { hold: false });
+  const read = await viewOverStore(none.store, "run-1", none.now);
+  assert.deepEqual([read.state, read.result], ["idle", null]);
+  const lapsed = await heldCodexRun(t);
+  // The claim's lease ran out: no runner holds the run.
+  lapsed.clock.now = T0 + 120_000;
+  assert.equal((await viewOverStore(lapsed.store, "run-1", lapsed.now)).result, null);
+});
+
+test("a hold is over once a newer turn ended with no hold entry, and once the run ended: a trigger's message that reopens it is never served the old answer", async (t) => {
+  const { store, more, turn, now } = await heldCodexRun(t);
+  // The second turn ends with no client holding.
+  await more([turn("person", "Next."), { kind: "agentrun.turn.start", data: { at: T0 + 4 } }, turn("model", "The second answer."), { kind: "agentrun.turn.end", data: { status: "completed", at: T0 + 5 } }]);
+  const unheld = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([unheld.status, unheld.state, unheld.result], ["working", "idle", null]);
+
+  const again = await heldCodexRun(t);
+  await again.more([{ kind: "agentrun.end", data: { state: "completed", at: T0 + 4 } }]);
+  await again.store.runs.update(again.claim, { state: "ended", outcome: "completed", summary: "The first answer.", endedAt: T0 + 4 });
+  assert.equal((await viewOverStore(again.store, "run-1", again.now)).result.final_answer, "The first answer.");
+  // A trigger's message reopens the run and a runner claims it: working and idle until the message's turn starts.
+  await again.store.runs.reopen("run-1", { kind: "steer", body: { message_id: "m", text: "Go on.", answers: false } }, { endedAt: T0 + 4 });
+  const next = await again.store.claim("run-1", "runner-b", { leaseMs: 60_000 });
+  await again.store.live.put([{ claim: next, state: {} }]);
+  const reopened = await viewOverStore(again.store, "run-1", again.now);
+  assert.deepEqual([reopened.status, reopened.state, reopened.result], ["working", "idle", null]);
+});
+
+test("a held run this server must withhold serves no result", async (t) => {
+  // What its launch was handed is sealed with a key this server does not hold, so its words cannot be cut of it.
+  const { store, now } = await heldCodexRun(t, { sealed: Buffer.from("sealed with another key") });
+  const view = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([view.status, view.state, view.result], ["working", "idle", null]);
+  assert.equal(JSON.stringify(view).includes("The first answer."), false);
+});
+
+test("a held turn's answer that holds a secret is served cut of it, as a completed run's is", async (t) => {
+  const KEY = ["not-a-secret", "held-turn-key", "0123456789abcdef"].join("-");
+  const { store, now } = await heldCodexRun(t, { answer: `The key is ${KEY}.` });
+  const view = await viewOverStore(store, "run-1", { ...now, serverSecrets: () => [KEY] });
+  assert.equal(JSON.stringify(view).includes(KEY), false);
+  assert.deepEqual(view.result, { output: null, final_answer: "The key is [redacted]." });
+});
