@@ -1,8 +1,10 @@
-// adbCli, the phone provider's real adb transport, on a port other than adb's default. A stand-in adb CLI (a script
-// that records its argv) and a stand-in adb server (a loopback socket on a port the system picks, port 0, so no test
-// races another for it) show that every spawned adb names the same server the socket requests go to. No wall-clock
-// wait: each call is awaited to its end.
+// adbCli, the phone provider's real adb transport, on a port it is given and on one of its own. A stand-in adb CLI (a
+// script that records its argv) and a stand-in adb server (a loopback socket on a port the system picks, port 0, so no
+// test races another for it) show that every spawned adb names the same server the socket requests go to, and that the
+// end of one run's server leaves another run's phone working. No wall-clock wait: each call is awaited to its end.
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -11,7 +13,7 @@ import test, { after } from "node:test";
 
 import { fakePhoneHarness, KEY, PHONED_JAR } from "./fake-phone-harness.mjs";
 
-const { adbCli, ADB_SERVER_PORT, create } = await import("../dist/phone-harness.js");
+const { adbCli, create } = await import("../dist/phone-harness.js");
 const { ADB_ENV_NAMES } = await import("../dist/child-env.js");
 const conformance = await import("../dist/conformance/phone-harness.js");
 
@@ -44,7 +46,6 @@ async function adbServer() {
 test("adbCli on another port: every spawned adb names that port with -P, as every socket request reaches it", async () => {
 	const server = await adbServer();
 	try {
-		assert.notEqual(server.port, ADB_SERVER_PORT, "the stand-in server is not on adb's default port");
 		// The stand-in adb CLI: its argv, one JSON line per run.
 		const log = join(dir, "argv.log");
 		const script = join(dir, "adb");
@@ -134,14 +135,206 @@ test("adbCli.open binds a socket to the phone, starts the service, and hands ove
 	}
 });
 
-test("adbCli on adb's default port names it too: the CLI would follow ANDROID_ADB_SERVER_PORT, the socket requests would not", async () => {
-	const log = join(dir, "argv-default.log");
-	const script = join(dir, "adb-default");
-	writeFileSync(script, `#!${process.execPath}\nrequire("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
+/**
+ * A stand-in adb whose start-server leaves a server process behind, as adb's does: a child of its caller's process group,
+ * listening on the -P port. The server answers host: requests OKAY with an empty message, binds a socket to any
+ * transport, and echoes what a service's stream is sent; kill-server ends it. A start on a port that has a server uses
+ * that one, as adb does. servers() is each server started, { pid, port }, in order; calls() each adb's argv.
+ */
+function adbWithServer(name) {
+	const log = join(dir, `${name}.calls`);
+	const up = join(dir, `${name}.servers`);
+	writeFileSync(log, "");
+	writeFileSync(up, "");
+	const serverScript = join(dir, `${name}-server.cjs`);
+	writeFileSync(serverScript, `
+const server = require("node:net").createServer((socket) => {
+	let buffer = Buffer.alloc(0), streaming = false, bound = false;
+	socket.on("error", () => undefined);
+	socket.on("data", (chunk) => {
+		if (streaming) return void socket.write(chunk);
+		buffer = Buffer.concat([buffer, chunk]);
+		while (!streaming && buffer.length >= 4) {
+			const length = Number.parseInt(buffer.subarray(0, 4).toString("latin1"), 16);
+			if (!(buffer.length >= 4 + length)) return;
+			const request = buffer.subarray(4, 4 + length).toString("utf8");
+			buffer = buffer.subarray(4 + length);
+			if (request === "host:kill") return void socket.end("OKAY", () => process.exit(0));
+			if (request.startsWith("host:transport-id:")) { bound = true; socket.write("OKAY"); }
+			else if (bound) { streaming = true; socket.write("OKAY"); }
+			else socket.end("OKAY0000");
+		}
+	});
+});
+server.on("error", () => process.exit(1));
+server.listen(Number(process.argv[2]), "127.0.0.1", () => process.send("up", () => process.disconnect()));
+`);
+	const script = join(dir, name);
+	writeFileSync(script, `#!${process.execPath}
+const { appendFileSync } = require("node:fs");
+const { createConnection } = require("node:net");
+const [, port, command] = process.argv.slice(2);
+appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+const reach = (request) => new Promise((resolve) => {
+	const socket = createConnection({ host: "127.0.0.1", port: Number(port) }, () => { if (request) socket.write(request); else { socket.destroy(); resolve(true); } });
+	socket.on("error", () => resolve(false));
+	socket.on("close", () => resolve(true));
+	socket.resume();
+});
+(async () => {
+	if (command === "kill-server") return void (await reach("0009host:kill"));
+	if (command !== "start-server" || (await reach())) return;
+	const child = require("node:child_process").spawn(process.execPath, [${JSON.stringify(serverScript)}, port], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+	child.once("exit", () => process.exit(1));
+	child.once("message", () => {
+		appendFileSync(${JSON.stringify(up)}, JSON.stringify({ pid: child.pid, port: Number(port) }) + "\\n");
+		process.exit(0);
+	});
+})();
+`);
 	chmodSync(script, 0o755);
-	const ran = await adbCli(script).run(["-t", "1", "shell", "echo ok"], { timeoutMs: 10_000 });
-	assert.equal(ran.ok, true, JSON.stringify(ran));
-	assert.deepEqual(JSON.parse(readFileSync(log, "utf8").trim()), ["-P", String(ADB_SERVER_PORT), "-t", "1", "shell", "echo ok"]);
+	const lines = (file) => readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+	const servers = () => lines(up);
+	after(() => {
+		for (const { pid } of servers()) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				// It ended with its test.
+			}
+		}
+	});
+	return { script, servers, calls: () => lines(log) };
+}
+
+const env = { PATH: process.env.PATH };
+const BOUND = { timeoutMs: 30_000 };
+
+/** Writes a line to a phone's stream and reads the echo back. */
+async function echoes(stream, line) {
+	const answer = once(stream, "data");
+	stream.resume(); // open() hands the stream over paused.
+	stream.write(line);
+	return (await answer)[0].toString("utf8");
+}
+
+test("the end of one run, its adb server with it, leaves another run's phone working", { timeout: 60_000 }, async () => {
+	const adb = adbWithServer("adb-two-runs");
+	// Run 1 is a process group of its own, whose end takes everything it started along, as a host that ends a run by its
+	// user does (the stand-in adb server, unlike adb's, stays in the group).
+	const runOne = `
+import { adbCli } from ${JSON.stringify(new URL("../dist/phone-harness.js", import.meta.url).href)};
+const adb = adbCli(${JSON.stringify(adb.script)}, { env: { PATH: process.env.PATH } });
+const answered = await adb.server("host:devices-l", { timeoutMs: 30_000 });
+console.log(answered.ok ? "up" : JSON.stringify(answered));
+setInterval(() => undefined, 1000);
+`;
+	const one = spawn(process.execPath, ["--input-type=module", "-e", runOne], { detached: true, stdio: ["ignore", "pipe", "inherit"] });
+	const oneClosed = once(one, "close");
+	let stream;
+	const two = adbCli(adb.script, { env });
+	try {
+		assert.equal((await once(one.stdout, "data"))[0].toString("utf8"), "up\n");
+		const opened = await two.open("exec:cat", { ...BOUND, transport: "7" });
+		assert.equal(opened.ok, true, JSON.stringify(opened));
+		stream = opened.value;
+		assert.equal(await echoes(stream, "before"), "before");
+		const [first, second] = adb.servers();
+		assert.notEqual(first.port, second.port, "each run started a server of its own");
+
+		// "close" waits for the last holder of the group's stdout, and the group is killed whole: run 1's server is gone.
+		process.kill(-one.pid, "SIGKILL");
+		await oneClosed;
+		const gone = await adbCli(adb.script, { env, port: first.port }).run(["devices"], BOUND);
+		assert.equal(gone.ok, true, JSON.stringify(gone));
+
+		assert.equal(await echoes(stream, "after"), "after", "the stream run 2 had open still answers");
+		const asked = await two.server("host:devices-l", BOUND);
+		assert.equal(asked.ok, true, `run 2's next request: ${JSON.stringify(asked)}`);
+		const again = await two.open("exec:cat", { ...BOUND, transport: "7" });
+		assert.equal(again.ok, true, `run 2's next stream: ${JSON.stringify(again)}`);
+		again.value.destroy();
+		assert.equal(adb.servers().length, 2, "run 2 kept its server: none was started again");
+	} finally {
+		stream?.destroy();
+		if (one.exitCode === null && one.signalCode === null) process.kill(-one.pid, "SIGKILL");
+		await two.stop(BOUND);
+	}
+});
+
+test("without a port, adbCli starts one server on a port of its own, and stop ends that one alone; the next request starts another", { timeout: 60_000 }, async () => {
+	const adb = adbWithServer("adb-own-port");
+	const mine = adbCli(adb.script, { env });
+	const other = adbCli(adb.script, { env });
+	await mine.stop(BOUND);
+	assert.deepEqual(adb.calls(), [], "nothing was started, so there is nothing to stop");
+	const answers = await Promise.all([mine.server("host:devices-l", BOUND), mine.server("host:devices-l", BOUND)]);
+	assert.deepEqual(answers.map((answer) => answer.ok), [true, true], JSON.stringify(answers));
+	const [first] = adb.servers();
+	const P = ["-P", String(first.port)];
+	assert.deepEqual(adb.calls(), [[...P, "start-server"]], "two requests at once share one start");
+	assert.equal((await other.server("host:devices-l", BOUND)).ok, true);
+
+	await mine.stop(BOUND);
+	assert.deepEqual(adb.calls().at(-1), [...P, "kill-server"], "stop names its own server");
+	assert.equal((await other.server("host:devices-l", BOUND)).ok, true, "the other transport's server is up");
+	assert.equal(adb.servers().length, 2);
+
+	assert.equal((await mine.server("host:devices-l", BOUND)).ok, true, "a request after the stop starts a server again");
+	assert.equal(adb.servers().length, 3);
+	await mine.stop(BOUND);
+	await other.stop(BOUND);
+});
+
+test("a server on a port adbCli was given is never stopped by it", () => {
+	assert.equal(adbCli("adb", { port: 5038 }).stop, undefined);
+});
+
+test("the provider stops its adb's server once no connection to any phone is left, and a connect meanwhile waits for the stop", async () => {
+	const order = [];
+	let finishStop;
+	let stopping;
+	const stopAsked = new Promise((resolve) => (stopping = resolve));
+	const fake = fakePhoneHarness({ onServer: (service, stage) => void (stage === "before" && /^host:(dis)?connect:/.test(service) && order.push(service.split(":")[1])) });
+	const stop = () => {
+		order.push("stop");
+		stopping();
+		return new Promise((resolve) => {
+			finishStop = () => {
+				order.push("stopped");
+				resolve();
+			};
+		});
+	};
+	const provider = await create({ apiKey: KEY, adb: { ...fake.adb, stop }, fetch: fake.fetch, now: fake.clock.now, sleep: fake.clock.sleep, phoned: PHONED_JAR });
+	const phones = [];
+	for (const requestId of ["adb-stop-1", "adb-stop-2"]) {
+		const created = await provider.create({ image: "android", lifetimeMs: 60_000, network: "open" }, { requestId });
+		assert.equal(created.ok, true, JSON.stringify(created));
+		phones.push(created.value);
+	}
+	const [one, two] = [await provider.connect(phones[0]), await provider.connect(phones[1])];
+	assert.deepEqual([one.ok, two.ok], [true, true]);
+	await one.value.close();
+	assert.deepEqual(order, ["connect", "connect", "disconnect"], "the other phone is still connected: no stop");
+
+	const closing = two.value.close();
+	await stopAsked;
+	const reconnecting = provider.connect(phones[0]);
+	// Every turn the connect could take without waiting: a macrotask runs after all of them.
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(order.slice(3), ["disconnect", "stop"], "the connect waits for the stop");
+	finishStop();
+	await closing;
+	const again = await reconnecting;
+	assert.equal(again.ok, true, JSON.stringify(again));
+	assert.deepEqual(order.slice(5), ["stopped", "connect"]);
+
+	const last = again.value.close();
+	while (order.at(-1) !== "stop") await new Promise((resolve) => setImmediate(resolve));
+	finishStop();
+	await last;
+	for (const ref of phones) await provider.release(ref, "delete");
 });
 
 /** A poisoned environment: each of these could send a spawned adb to another server or device than the provider's. */
