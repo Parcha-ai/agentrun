@@ -36,20 +36,38 @@ export async function workingSpend(store: Store, runIds: readonly string[], secr
 type Kept = Pick<RootMarks, "last" | "count" | "marks"> & { readonly asked: number };
 const KEPT_MS = 600_000;
 const keptRuns = new WeakMap<Store, Map<string, Kept>>();
+/** The read under way of each run, which a poll beside it waits for and then reads on from. */
+const readsUnderWay = new WeakMap<Store, Map<string, Promise<void>>>();
 
 async function learningRanges(store: Store, runIds: readonly string[], at: number): Promise<Map<string, ReflectRange[]>> {
   const kept = keptRuns.get(store) ?? new Map<string, Kept>();
   keptRuns.set(store, kept);
+  const underWay = readsUnderWay.get(store) ?? new Map<string, Promise<void>>();
+  readsUnderWay.set(store, underWay);
   for (const [id, one] of kept) if (at - one.asked > KEPT_MS) kept.delete(id);
-  // Taken before the read: a poll beside this one extends the same state, and each sets a whole one.
-  const before = new Map(runIds.map((id) => [id, kept.get(id)]));
-  const [inputs, reads] = await Promise.all([store.runs.reflectInputs(runIds), store.runs.rootMarks(before)]);
-  return new Map(runIds.map((id) => {
-    const { again, last, count, marks } = reads.get(id)!;
-    const all = again ? marks : [...(before.get(id)?.marks ?? []), ...marks];
-    kept.set(id, { last, count, marks: all, asked: at });
-    return [id, reflectRanges(inputs.get(id) ?? [], all)];
-  }));
+  const inputs = await store.runs.reflectInputs(runIds);
+  const ids = [...inputs.keys()];
+  // Ten runs to a read, each kept as it lands: a first read goes through whole transcripts, and one statement over a full
+  // page of long ones would run into the store's statement limit.
+  let chain = Promise.resolve();
+  for (let i = 0; i < ids.length; i += 10) {
+    const some = ids.slice(i, i + 10);
+    const others = some.map((id) => underWay.get(id)?.catch(() => undefined));
+    const read: Promise<void> = Promise.all([chain, ...others]).then(async () => {
+      const before = new Map(some.map((id) => [id, kept.get(id)]));
+      const reads = await store.runs.rootMarks(before);
+      for (const id of some) {
+        const { again, last, count, marks } = reads.get(id)!;
+        kept.set(id, { last, count, marks: again ? marks : [...(before.get(id)?.marks ?? []), ...marks], asked: at });
+      }
+    }).finally(() => {
+      for (const id of some) if (underWay.get(id) === read) underWay.delete(id);
+    });
+    for (const id of some) underWay.set(id, read);
+    chain = read;
+  }
+  await chain;
+  return new Map(ids.map((id) => [id, reflectRanges(inputs.get(id)!, kept.get(id)!.marks)]));
 }
 
 const decimal = (value: number) => value.toFixed(12).replace(/\.?0+$/, "");

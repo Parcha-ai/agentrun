@@ -35,8 +35,8 @@ async function server(t) {
 }
 
 /** A working run with a long enough transcript to tell apart, and `book`: paid steps written under its current claim. */
-async function working(store, id, startedAt = 1) {
-  await store.runs.create({ id, agentId: "mine", revisionId: "rev-mine", startedAt }, { body: { input: { content: "Research widgets." }, title: "Research widgets.", place: { mode: "runner" } } });
+async function working(store, id, startedAt = 1, launch = {}) {
+  await store.runs.create({ id, agentId: "mine", revisionId: "rev-mine", startedAt }, { body: { input: { content: "Research widgets." }, title: "Research widgets.", place: { mode: "runner" }, ...launch } });
   let claim = await store.claim(id, "test-runner", LEASE);
   const journal = store.journal(claim);
   const entry = async (kind, model) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, model: [{ ...model, timestamp: 0 }] } });
@@ -241,6 +241,9 @@ async function rootEntry(journal, kind, data = {}, id) {
 }
 const prompt = (journal, id) => rootEntry(journal, "agentrun.end-of-run.turn", { role: "person", text: "Learn.", requestId: "learn-reflect-one" }, id);
 
+/** A CLI's run: its loop writes the learning turn's prompt entry before the turn's submission. */
+const CLI = { harness: "codex" };
+
 /** How many root entries each rootMarks read gave back. */
 function marksRead(t, store) {
   const counts = [];
@@ -256,7 +259,7 @@ function marksRead(t, store) {
 test("a learning turn's paid calls are left out while it is open and after, as /usage leaves them, and each poll reads only new entries", { timeout: 120_000 }, async (t) => {
   const { api, store, served, listingSettled } = await server(t);
   const counts = marksRead(t, served);
-  const run = await working(store, "one");
+  const run = await working(store, "one", 1, CLI);
   await run.book((paid) => call(paid, "a", 0.01));
   await prompt(run.journal());
   await run.book((paid) => call(paid, "learned", 0.3));
@@ -303,7 +306,7 @@ test("a learning turn found by its input submission is left out of paid calls; i
 
 test("an entry that lands below one already read is still found", { timeout: 120_000 }, async (t) => {
   const { api, store, listingSettled } = await server(t);
-  const run = await working(store, "one");
+  const run = await working(store, "one", 1, CLI);
   await run.book((paid) => call(paid, "a", 0.01));
   const journal = run.journal();
   const early = await journal.mintId();
@@ -318,7 +321,7 @@ test("an entry that lands below one already read is still found", { timeout: 120
 test("learning turns that cannot be read leave a run's paid tools unknown, and the next poll reads on from where it was", { timeout: 120_000 }, async (t) => {
   const { api, store, served, listingSettled } = await server(t);
   const counts = marksRead(t, served);
-  const run = await working(store, "one");
+  const run = await working(store, "one", 1, CLI);
   await run.book((paid) => call(paid, "a", 0.01));
   await prompt(run.journal());
   await store.computerIntervals.opened(computer("one", "c", Date.now() - 1000));
@@ -341,7 +344,7 @@ test("learning turns that cannot be read leave a run's paid tools unknown, and t
 test("a run no poll has asked for in ten minutes is dropped, and read again from the start", { timeout: 120_000 }, async (t) => {
   const { api, store, served, listingSettled } = await server(t);
   const counts = marksRead(t, served);
-  const run = await working(store, "one");
+  const run = await working(store, "one", 1, CLI);
   await run.book((paid) => call(paid, "a", 0.01));
   await prompt(run.journal());
   await listingSettled();
@@ -355,7 +358,7 @@ test("a run no poll has asked for in ten minutes is dropped, and read again from
 
 test("an entry that lands below the cursor between a poll's count and its read is found by the next", { timeout: 120_000 }, async (t) => {
   const { api, store, listingSettled } = await server(t);
-  const run = await working(store, "one");
+  const run = await working(store, "one", 1, CLI);
   await run.book((paid) => call(paid, "a", 0.01));
   const journal = run.journal();
   const early = await journal.mintId();
@@ -383,7 +386,7 @@ test("more runs than one statement reads each have their learning turn left out"
   const { api, store, listingSettled } = await server(t);
   const ids = Array.from({ length: 15 }, (_, i) => `many-${i}`);
   for (const [i, id] of ids.entries()) {
-    const run = await working(store, id, i + 1);
+    const run = await working(store, id, i + 1, CLI);
     await run.book((paid) => call(paid, "a", 0.01));
     await prompt(run.journal());
     await run.book((paid) => call(paid, "learned", 0.3));
@@ -392,4 +395,48 @@ test("more runs than one statement reads each have their learning turn left out"
   const answer = await api("GET", SPEND);
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
   assert.deepEqual(answer.body.working.map((run) => run.spend.tools.lines.map((line) => line.usd).join()), ids.map(() => "0.01"));
+});
+
+test("a pi run with no learning input has no root entries read; a CLI, SDK or native run has", { timeout: 120_000 }, async (t) => {
+  const { api, store, served, listingSettled } = await server(t);
+  const read = [];
+  const real = served.runs.rootMarks;
+  t.mock.method(served.runs, "rootMarks", async (cursors) => {
+    read.push(...cursors.keys());
+    return real.call(served.runs, cursors);
+  });
+  const launches = { pi: {}, named: { harness: "pi" }, cli: CLI, sdk: { sdk: {} }, hooked: { cli_learning: {} }, native: { native: {} } };
+  for (const [id, launch] of Object.entries(launches)) {
+    const run = await working(store, id, 1, launch);
+    await run.book((paid) => call(paid, "a", 0.01));
+  }
+  await listingSettled();
+  await spendOf(api, "pi");
+  assert.deepEqual(read.sort(), ["cli", "hooked", "native", "sdk"]);
+});
+
+test("two first polls at once read each run from the start once, and a read that fails keeps the ten runs read before it", { timeout: 120_000 }, async (t) => {
+  const { store } = await server(t);
+  const ids = Array.from({ length: 15 }, (_, i) => `many-${i}`);
+  for (const [i, id] of ids.entries()) {
+    const run = await working(store, id, i + 1, CLI);
+    await run.book((paid) => call(paid, "a", 0.01));
+    await prompt(run.journal());
+    await run.book((paid) => call(paid, "learned", 0.3));
+  }
+  const fromStart = [];
+  let calls = 0;
+  const real = store.runs.rootMarks;
+  t.mock.method(store.runs, "rootMarks", async (cursors) => {
+    if (++calls === 2) throw new Error("unreadable");
+    fromStart.push(...[...cursors].filter(([, cursor]) => !cursor).map(([id]) => id));
+    return real.call(store.runs, cursors);
+  });
+  const usd = (spends) => ids.map((id) => spends.get(id).tools.lines.map((line) => line.usd).join());
+  assert.deepEqual(usd(await workingSpend(store, ids, [])), ids.map(() => ""));
+  assert.equal(fromStart.length, 10);
+  const [one, other] = await Promise.all([workingSpend(store, ids, []), workingSpend(store, ids, [])]);
+  assert.deepEqual(usd(one), ids.map(() => "0.01"));
+  assert.deepEqual(usd(other), ids.map(() => "0.01"));
+  assert.deepEqual(fromStart.sort(), [...ids].sort());
 });

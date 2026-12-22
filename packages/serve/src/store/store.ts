@@ -1526,7 +1526,8 @@ export interface Runs {
   /** Each of the runs' bookings (RunBookings), read for all of them at once. A session is found by its first entry, by
    *  index: what is read never grows with a run's transcript. Every run asked for is in the map. */
   bookings(runIds: readonly string[]): Promise<Map<string, RunBookings>>;
-  /** The end-of-run turns' input submissions of each of the runs, by index: the runs that have none are not in the map. */
+  /** The runs whose root conversation may hold an end-of-run turn, each with the turn's input submissions, by index: a pi
+   *  run with none is not in the map. */
   reflectInputs(runIds: readonly string[]): Promise<Map<string, { readonly type?: string; readonly requestId?: string; readonly entry?: unknown }[]>>;
   /** Each run's root conversation past its cursor (none: the start), in two reads for all of them. Ids are minted before
    *  their commit, so one may land below one already read: the count at or below the cursor tells, and the run is then

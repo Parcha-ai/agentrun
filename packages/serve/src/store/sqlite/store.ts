@@ -2263,9 +2263,13 @@ class SqliteStore implements Store, LeaseStore {
       reflectInputs: async (runIds) => {
         const out = new Map<string, { type?: string; requestId?: string; entry?: unknown }[]>();
         if (runIds.length === 0) return out;
+        // A pi run writes its learning turn's input submission before the turn's first call (pi-durable admitSubmission),
+        // so one with none has nothing to find. The CLI, SDK and native loops write the prompt entry first.
+        const field = (name: string) => d.jsonText(readableJson(d, "l.body"), [name]);
+        const promptFirst = `COALESCE(${field("harness")}, 'pi') <> 'pi' OR ${field("sdk")} IS NOT NULL OR ${field("cli_learning")} IS NOT NULL OR ${field("native")} IS NOT NULL`;
         // request_id is kept as its JSON (journal/storage.ts encodeIndexedString).
-        const rows = await db.all<{ run_id: string; record: string }>(`SELECT run_id, record FROM pi_submissions WHERE run_id IN (${runIds.map(() => "?").join(", ")}) AND conversation_id = 1 AND request_id LIKE ?`, ...runIds, `"${REFLECT_PREFIX}%`);
-        for (const row of rows) out.set(row.run_id, [...(out.get(row.run_id) ?? []), JSON.parse(row.record)]);
+        const rows = await db.all<{ run_id: string; record: string | null }>(`SELECT l.run_id, s.record FROM run_launch l LEFT JOIN pi_submissions s ON s.run_id = l.run_id AND s.conversation_id = 1 AND s.request_id LIKE ? WHERE l.run_id IN (${runIds.map(() => "?").join(", ")}) AND (s.run_id IS NOT NULL OR ${promptFirst})`, `"${REFLECT_PREFIX}%`, ...runIds);
+        for (const row of rows) out.set(row.run_id, [...(out.get(row.run_id) ?? []), ...(row.record === null ? [] : [JSON.parse(row.record)])]);
         return out;
       },
       rootMarks: async (cursors) => {
@@ -2288,18 +2292,13 @@ class SqliteStore implements Store, LeaseStore {
         }
         if (parts.length === 0) return out;
         const kind = d.jsonText(readableJson(d, "record"), ["kind"]);
-        // Ten runs to a statement: a first read goes through whole transcripts, and one statement over a full page of long
-        // ones would run into the store's statement limit.
-        for (let at = 0; at < parts.length; at += 30) {
-          const some = parts.slice(at, at + 30);
-          const rows = await db.all<{ run_id: string; record: string }>(
-            Array(some.length / 3).fill(`SELECT run_id, record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND id > ? AND id <= ? AND ${kind} IN ('${KINDS.end}', '${KINDS.endOfRunTurn}')`).join(" UNION ALL "),
-            ...some,
-          );
-          for (const row of rows) {
-            const { id, kind: name, data } = JSON.parse(row.record);
-            (out.get(row.run_id)!.marks as RootMarks["marks"][number][]).push({ id, kind: name, data: { role: data?.role, requestId: data?.requestId } });
-          }
+        const rows = await db.all<{ run_id: string; record: string }>(
+          Array(parts.length / 3).fill(`SELECT run_id, record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND id > ? AND id <= ? AND ${kind} IN ('${KINDS.end}', '${KINDS.endOfRunTurn}')`).join(" UNION ALL "),
+          ...parts,
+        );
+        for (const row of rows) {
+          const { id, kind: name, data } = JSON.parse(row.record);
+          (out.get(row.run_id)!.marks as RootMarks["marks"][number][]).push({ id, kind: name, data: { role: data?.role, requestId: data?.requestId } });
         }
         return out;
       },
