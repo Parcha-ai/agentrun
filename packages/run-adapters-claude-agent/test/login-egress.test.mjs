@@ -140,7 +140,7 @@ test('a program in the CLI\'s place reaches the provider through its forwarder, 
   t.after(() => upstream.close());
   const opened = [];
   const held = await probe(t, { jail: JAIL, test: { ca: certificate().ca, lookup: async (host) => (opened.push(host), [PUBLIC]), connect: () => connect(upstream.address().port, '127.0.0.1') } });
-  for (const way of ['direct', 'metadata', 'listen', 'udp', 'dns']) assert.match(held.out[way], /^(EACCES|EPERM|EAFNOSUPPORT|ECONNREFUSED)$/, `${way}: ${held.out[way]}`);
+  for (const way of ['direct', 'elsewhere', 'listen', 'udp', 'dns']) assert.match(held.out[way], /^(EACCES|EPERM|EAFNOSUPPORT|ECONNREFUSED)$/, `${way}: ${held.out[way]}`);
   assert.equal(held.heard, 0, 'no datagram left');
   assert.deepEqual([held.out.keyless, held.out.wrongKey, held.out.allowed, held.out.otherPort, held.out.otherHost], ['407', '407', '200', '403', '403']);
   assert.deepEqual(opened, ['api.anthropic.com'], 'nothing is looked up for a refused host');

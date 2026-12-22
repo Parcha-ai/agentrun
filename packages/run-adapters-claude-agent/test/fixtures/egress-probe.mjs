@@ -17,7 +17,9 @@ const tcp = (host, port, say) => new Promise((resolve) => {
 });
 const out = {};
 out.direct = await tcp('127.0.0.1', direct);
-out.metadata = await tcp('169.254.169.254', 80);
+// An address off this machine: tried in the jail alone, which refuses it before a packet leaves. A documentation address (RFC 5737), so a jail
+// that held nothing would reach no one either.
+if (process.env.HTTPS_PROXY) out.elsewhere = await tcp('203.0.113.7', 80);
 out.listen = await new Promise((resolve) => { const server = createServer().on('error', (error) => resolve(word(error))).listen(0, '127.0.0.1', () => (server.close(), resolve('listening'))); });
 out.udp = await new Promise((resolve) => {
   try { const socket = createSocket('udp4'); socket.on('error', (error) => resolve(word(error))); socket.send('x', udp, '127.0.0.1', (error) => (resolve(error ? word(error) : 'sent'), socket.close())); } catch (error) { resolve(word(error)); }
