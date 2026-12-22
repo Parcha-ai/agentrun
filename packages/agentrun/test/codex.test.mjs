@@ -1783,7 +1783,7 @@ test("a create refused for the computer, not its size, is not sent again with a 
 test("agentrun claude's own agent is made with the background tools too", { timeout: 60_000 }, async (t) => {
   const { seen, base, env, dir } = await cloudWith(t, "claude-tools", {});
   const claude = join(dir, "claude");
-  writeFileSync(claude, '#!/bin/sh\necho "2.1.286 (Claude Code)"\n');
+  writeFileSync(claude, '#!/bin/sh\necho "2.1.355 (Claude Code)"\n');
   chmodSync(claude, 0o755);
   const out = await cli(env, ["claude", "--base-url", base, "--claude", claude], { cwd: join(dir, "plain") });
   assert.deepEqual(seen.agents.map((made) => [made.definition.name, made.definition.harness, made.definition.tools, made.definition.instructions]), [["claude", "claude-agent", OWN_TOOLS, TODAY.replaceAll("Codex", "Claude Code").replace("agentrun codex", "agentrun claude")]], out.err);

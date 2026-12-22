@@ -33,8 +33,6 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   // Anthropic's ids hold no dot; OpenRouter names the same models with dots (anthropic/claude-sonnet-5.5).
   normalizeModel: (model: { provider: string; modelId: string }) => (model.provider === "anthropic" ? { ...model, modelId: model.modelId.replaceAll(".", "-") } : model),
   install: Object.freeze({ npmLine: CLAUDE_AGENT_SDK_INSTALL, spec: `@anthropic-ai/claude-agent-sdk@${CLAUDE_AGENT_SDK_VERSION}`, codes: Object.freeze({ install: "CLAUDE_AGENT_NOT_INSTALLED", pins: "CLAUDE_AGENT_PIN_MISMATCH" }) }),
-  // The CLI drops a tool whose schema fails the kernel's check, or whose root holds anyOf, allOf or oneOf (measured on
-  // the pinned CLI), without a word.
   // The CLI's own tools, each the host's table tool it is.
   nativeTools: Object.freeze({ WebSearch: "web_search", WebFetch: "web_fetch", Bash: "bash", Read: "read", Write: "write", Edit: "edit" }),
   // The SDK's in-process server serves every host tool as `mcp__hands__<host tool>`.
@@ -44,7 +42,8 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   refusedForItsWindow: (error: string) => error.trim().endsWith("Prompt is too long"),
   // Its first request's own input before the agent's prompt, measured on the pinned CLI (versions.ts).
   baseInputTokens: CLAUDE_AGENT_BASE_INPUT_TOKENS,
-  schemaProblems: (tool: string, schema: Record<string, unknown>) => [...toolSchemaProblems(tool, schema), ...["anyOf", "allOf", "oneOf"].filter((key) => key in schema).map((key) => `/${key}: the Claude Agent CLI drops a tool whose root has ${key}`)],
+  // What the kernel's check refuses, and a root anyOf, allOf or oneOf, for which Anthropic's API refuses the whole request.
+  schemaProblems: (tool: string, schema: Record<string, unknown>) => [...toolSchemaProblems(tool, schema), ...["anyOf", "allOf", "oneOf"].filter((key) => key in schema).map((key) => `/${key}: Claude takes no tool whose root has ${key}`)],
   policy: (options) => anthropicPolicy({ model: options.model, tools: options.tools, ...(options.auth ? { auth: options.auth } : {}), ...(options.webSearch === true ? { webSearch: true, ...(options.webSearchAllowance ? { webSearchAllowance: options.webSearchAllowance } : {}) } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}) }),
 });
 

@@ -2,9 +2,9 @@
 // (serve's runner, whose runs under a user of their own get the access token alone: login.ts ClaudeLoginToken).
 // Written for AgentRun.
 //
-// Read from the pinned CLI's bundled code (2.1.286, from Agent SDK 0.3.286: versions.ts), with no run of it. Each value
-// below is cited by the code it is in; test/pins.test.mjs reads the installed CLI and turns red when a repin moves any
-// of them (the token URL, the client id, the request's body or header, the answer's fields, the write back, the lock).
+// First read in the bundled code of CLI 2.1.286, which the quotes below are from; the pinned CLI (versions.ts) ships
+// compiled, so test/login-renewal.test.mjs runs it against a stand-in token endpoint and turns red when a repin moves any
+// of them (the token URL, the client id, the scopes, the request's body, the answer's fields, the write back, the locks).
 //
 // - The request: the CLI's refresh (`grant_type:"refresh_token"`) posts
 //   `{grant_type:"refresh_token",refresh_token:<the login's>,client_id:<the login's clientId>??CLIENT_ID,scope:<scopes>.join(" ")}`

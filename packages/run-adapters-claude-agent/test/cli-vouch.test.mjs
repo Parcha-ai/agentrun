@@ -14,7 +14,7 @@ import * as claude from '@parcha/agentrun-harness-claude';
 
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-vouch-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
-const VERSION = '2.1.286';
+const VERSION = '2.1.355';
 
 /** A CLI at `name` that counts each run in `<name>.runs` and says `say` (or exits 3 when `fails`). */
 function cli(name, { say = `${VERSION} (Claude Code)`, fails = false } = {}) {

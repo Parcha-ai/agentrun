@@ -8,15 +8,15 @@ The graph starts from the runtime dependencies of `@parcha/agentrun-dsl`, `@parc
 
 ## Release review
 
-- **@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-linux-x64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-win32-x64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk@0.3.286:** SEE LICENSE IN README.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-linux-x64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-win32-x64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk@0.3.355:** SEE LICENSE IN README.md — License expression needs release-owner review.
 - **@bufbuild/protobuf@2.17.0:** (Apache-2.0 AND BSD-3-Clause) — License expression needs release-owner review.
 - **@bytecodealliance/preview2-shim@0.19.0:** (Apache-2.0 WITH LLVM-exception) — License expression needs release-owner review.
 - **@zone-eu/mailsplit@5.4.30:** (MIT OR EUPL-1.1+) — License expression needs release-owner review.
@@ -42,15 +42,15 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @ai-sdk/gateway | 4.0.149 | Apache-2.0 | eve | no | 1 |
 | @ai-sdk/provider-utils | 5.0.82 | Apache-2.0 | eve | no | 1 |
 | @ai-sdk/provider | 4.0.39 | Apache-2.0 | eve | no | 1 |
-| @anthropic-ai/claude-agent-sdk-darwin-arm64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-darwin-x64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-linux-arm64-musl | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-linux-arm64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-linux-x64-musl | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-linux-x64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-win32-arm64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-win32-x64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk | 0.3.286 | SEE LICENSE IN README.md | agentrun, run-adapters-claude-agent, serve | no | 1 |
+| @anthropic-ai/claude-agent-sdk-darwin-arm64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-darwin-x64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-linux-arm64-musl | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-linux-arm64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-linux-x64-musl | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-linux-x64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-win32-arm64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-win32-x64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk | 0.3.355 | SEE LICENSE IN README.md | agentrun, run-adapters-claude-agent, serve | no | 1 |
 | @anthropic-ai/sdk | 0.129.0 | MIT | agentrun, decisions, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
 | @archildata/api-types | 0.0.98 | MIT | agentrun, computer, serve | no | 1 |
 | @aws-sdk/client-bedrock-runtime | 3.1127.0 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |

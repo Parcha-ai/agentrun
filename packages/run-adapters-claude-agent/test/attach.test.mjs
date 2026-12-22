@@ -19,8 +19,8 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-attach-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 
 const jsonl = (name) => readFileSync(new URL(`fixtures/${name}`, import.meta.url), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
-const TRANSCRIPT = jsonl('attach-transcript-cli-2.1.286.jsonl');
-const SDK = jsonl('attach-sdk-cli-2.1.286.jsonl');
+const TRANSCRIPT = jsonl('attach-transcript-cli-2.1.355.jsonl');
+const SDK = jsonl('attach-sdk-cli-2.1.355.jsonl');
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 /** A client that keeps what it is sent, and a door that keeps what it is handed. */

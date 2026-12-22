@@ -604,15 +604,17 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
   assert.equal(out.caps.woken.match(/❯ hello after the pause/g).length, 1, "typed in the pause: once");
   assert.doesNotMatch(out.caps.woken, /Couldn't send|unresponsive/);
-  assert.match(out.caps.end, /Couldn't send your message . agentrun: the run refused this turn \(stand-in\)/);
+  assert.match(out.caps.end, /Couldn't send your message.{1,3}agentrun: the run refused this turn \(stand-in\)/);
   // `/clear` refused in words, and the TUI's view kept (answered 200, the TUI would wipe it).
-  assert.match(out.caps.end, /Couldn't send your message . agentrun: a new conversation is a new run/);
+  assert.match(out.caps.end, /Couldn't send your message.{1,3}agentrun: a new conversation is a new run/);
   assert.match(out.caps.end, /❯ please run the tests/);
   const users = out.got.filter((frame) => frame.event?.type === "user").map((frame) => frame.event.message.content);
   assert.deepEqual(users, ["hello from the tui", "hello after the pause", "please refuse this one", "another turn"]);
   assert.ok(out.got.some((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt"), "Esc sent an interrupt");
   assert.deepEqual(out.closed, { left: true }, "two Ctrl-C: the person left");
-  assert.deepEqual(readdirSync(home, { recursive: true }), [], "the TUI wrote to its HOME");
+  // On a Linux desktop the TUI asks `gsettings` whether the person wants less animation, and that program keeps this cache.
+  const desktop = [".cache", ".cache/dconf", ".cache/dconf/user"];
+  assert.deepEqual(readdirSync(home, { recursive: true }).filter((path) => !desktop.includes(path)), [], "the TUI wrote to its HOME");
   assert.deepEqual(readdirSync(tmp), [], "nothing left in its temp folder: the TUI's files were in its launch folder, removed once it had exited");
 });
 

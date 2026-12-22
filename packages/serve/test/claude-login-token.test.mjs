@@ -7,7 +7,7 @@
 // the old words that say to open Claude Code once to renew it, never retried. No token, old or new, is in any log line,
 // error or stack. A signed-out login and one in a form the runner does not read are refused in their own words; every
 // value read is held for redaction and told to the claim's watchers. The pinned CLI's own write
-// (test/fixtures/credentials-cli-2.1.286.json in the Claude adapter) reads. No key, no network: fake values in scratch
+// (test/fixtures/credentials-cli-2.1.355.json in the Claude adapter) reads. No key, no network: fake values in scratch
 // folders, and a fake token endpoint on loopback (the renewal's fetch is a seam; the request is sent there, never out).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -29,7 +29,7 @@ const { hostSecrets } = await import("../dist/secrets.js");
 const { loginRefresh = {} } = await import("@parcha/agentrun-harness-claude/facts").catch(() => ({}));
 
 const HOUR = 3_600_000;
-const FIXTURE = new URL("../../run-adapters-claude-agent/test/fixtures/credentials-cli-2.1.286.json", import.meta.url);
+const FIXTURE = new URL("../../run-adapters-claude-agent/test/fixtures/credentials-cli-2.1.355.json", import.meta.url);
 /** The real fetch, before any test stubs the global one: what the fake endpoint is reached with. */
 const realFetch = globalThis.fetch;
 
@@ -2147,12 +2147,12 @@ test("a run's own process holds each token its runner hands before its CLI has i
   assert.deepEqual(told, [handed], "the refused token told to the runner, which renews it");
 });
 
-test("the pinned CLI's own write of a login (credentials-cli-2.1.286.json) reads: its access token, to its end; within the margin it is renewed with the login's own client id and scopes", async (t) => {
-  // The fixture is the shape Claude Code 2.1.286 writes to .credentials.json in its credentials directory, made by reading
+test("the pinned CLI's own write of a login (credentials-cli-2.1.355.json) reads: its access token, to its end; within the margin it is renewed with the login's own client id and scopes", async (t) => {
+  // The fixture is the shape Claude Code 2.1.355 writes to .credentials.json in its credentials directory, made by reading
   // the pinned CLI's own write path (no run of it, no real login): its plaintext store's update writes
   // `{ ...existing, claudeAiOauth: { accessToken, refreshToken, expiresAt, refreshTokenExpiresAt, scopes,
   // subscriptionType, rateLimitTier, clientId } }` as JSON at mode 0600, `expiresAt` in milliseconds. Every value in it is
-  // fake. The Claude adapter's pins test checks the same field list is still in the pinned CLI.
+  // fake. The Claude adapter's login-renewal test checks the pinned CLI still writes these fields.
   assert.equal(typeof tokens.LoginTokens, "function", "the runner has a reader of the login's access token");
   const written = JSON.parse(readFileSync(FIXTURE, "utf8"));
   const { login } = loginFolder(t);
