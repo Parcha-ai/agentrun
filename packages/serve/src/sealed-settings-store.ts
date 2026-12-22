@@ -4,6 +4,7 @@
 // the clear (the server always has its seal key: seal-key.ts). The server awaits load() once: get()/values() are
 // synchronous off a snapshot the server (the one writer) loads once and keeps in step with every write; set/mint/remove
 // are durable before they resolve.
+import { randomInt } from "node:crypto";
 import { seal, unseal } from "./sealing.js";
 import { invalid } from "./errors.js";
 import { keyBytes, MIN_KEY_BYTES, mintSecret, SECRET_PREFIX } from "./standard-webhooks.js";
@@ -29,13 +30,10 @@ const PEM = /^-----BEGIN ((?:[A-Z]+ )*)PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-
 /** The store slice this layer reads and writes. */
 type SealedSettingsStore = { readonly triggerSettings: Pick<TriggerSettings, "get" | "put" | "removeScope">; flush(): Promise<void> };
 
-/** The scope a retired value of `scope` is kept under, its `n`th: one a scope's removal never matches. */
-const retiredScope = (scope: string, n: number) => `retired:${scope}:${n}`;
-/** The scope and number a retired row's scope names, or undefined for a live row's. */
-const retiredScopeOf = (scope: string): { scope: string; n: number } | undefined => {
-  const match = /^retired:(.+):(\d+)$/.exec(scope);
-  return match ? { scope: match[1]!, n: Number(match[2]) } : undefined;
-};
+/** A scope of its own for a retired value of `scope`: one a scope's removal never matches. Its number is drawn, not counted:
+ *  two servers on the store that each counted would write one row, and the first value would be lost. */
+const retiredScope = (scope: string) => `retired:${scope}:${randomInt(2 ** 48 - 1)}`;
+const isRetired = (scope: string) => /^retired:.+:\d+$/.test(scope);
 
 /** A (scope, field) pair as one key. */
 const pair = (scope: string, field: string) => `${scope}\0${field}`;
@@ -48,10 +46,8 @@ class SealedSettingsOverStore {
   private readonly retired = new Set<string>();
   /** The PEM keys this store held and no longer does (each kept in a retired row too), listed by pemValues. */
   private readonly retiredPem: string[] = [];
-  /** The last retired row's number for each scope, so the next one is new: `retired:<scope>:<n>`. */
-  private readonly retiredCount = new Map<string, number>();
   /** Each scope's writes in flight, one after another (serial): two at once never read the same value as the one they
-   *  replace, nor take the same retired row. */
+   *  replace. */
   private readonly writing = new Map<string, Promise<void>>();
   /** The (scope, field) pairs kept here that did not open under this server's seal key at load: unset until set again. */
   private readonly unopened = new Set<string>();
@@ -69,15 +65,14 @@ class SealedSettingsOverStore {
   async load(): Promise<void> {
     const rows = await this.store.triggerSettings.get(this.adapterId);
     for (const row of rows) {
-      const retiredOf = retiredScopeOf(row.scope);
-      if (retiredOf) this.retiredCount.set(retiredOf.scope, Math.max(this.retiredCount.get(retiredOf.scope) ?? 0, retiredOf.n));
+      const retired = isRetired(row.scope);
       try {
         const value = unseal(this.key, Buffer.from(row.sealed, "base64"), aad(this.adapterId, row.scope, row.field)).toString("utf8");
         // A retired row is read into the redaction list alone, never as a setting.
-        if (retiredOf) this.remember(row.field, value);
+        if (retired) this.remember(row.field, value);
         else (this.opened[row.scope] ??= {})[row.field] = value;
       } catch {
-        if (retiredOf) {
+        if (retired) {
           this.say({ condition: "trigger_setting_retired_unopened", adapter: this.adapterId, scope: row.scope, field: row.field, effect: `a retired value that does not open under ${SEAL_KEY_ENV} is not cut from what runs said`, level: "warn" });
           continue;
         }
@@ -139,6 +134,8 @@ class SealedSettingsOverStore {
   }
 
   private async write(scope: string, field: string, value: string): Promise<void> {
+    // The secret it replaces may be one another server on the store wrote since this one last read the scope.
+    if (!this.spec.fields[field]?.public) await this.readNow(scope);
     const was = this.opened[scope]?.[field];
     // The value it replaces is kept retired first: a write that fails after it leaves the old one cut, never lost.
     if (was !== undefined && was !== value) await this.retire(scope, field, was);
@@ -154,11 +151,8 @@ class SealedSettingsOverStore {
   private async retire(scope: string, field: string, value: string): Promise<void> {
     // A public field is no secret: nothing to keep.
     if (this.spec.fields[field]?.format !== "pem" && this.secretsOf(field, value).length === 0) return;
-    // Its number is taken before the write, so no other retire of the scope can take it while this one waits.
-    const n = (this.retiredCount.get(scope) ?? 0) + 1;
-    this.retiredCount.set(scope, n);
     this.remember(field, value);
-    await this.store.triggerSettings.put(this.row(retiredScope(scope, n), field, value));
+    await this.store.triggerSettings.put(this.row(retiredScope(scope), field, value));
   }
 
   /** `work` on `scope` once every write to it started before has settled, failed or not. */

@@ -253,7 +253,7 @@ export type TriggerDeps = {
   message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string }): Promise<void | { skipped: string }>;
   /** An adapter's sealed settings (over the store): a trigger's minted secret made (at its create or a rotation) and shown
    *  once, durable before it is answered; a trigger's settings removed with it. Undefined for an adapter that keeps none. */
-  settings(adapterId: string): { mint(scope: string, field: string): Promise<string>; set(scope: string, field: string, value: string, as?: "utf8"): Promise<void>; remove(scope: string): Promise<void>; get(scope: string, field: string): string | undefined; refresh(scope: string): Promise<void> } | undefined;
+  settings(adapterId: string): { mint(scope: string, field: string): Promise<string>; set(scope: string, field: string, value: string, as?: "utf8"): Promise<void>; remove(scope: string): Promise<void>; get(scope: string, field: string): string | undefined; refresh(scope: string): Promise<void>; unopenedAt(scope: string, field: string): boolean } | undefined;
   /** A run's status, or null when there is no such run. */
   statusOf(runId: string): Promise<string | null>;
   /** The run the store started under origin `key`, if one: a firing left due by a server that went down mid-start. A run
@@ -1269,6 +1269,12 @@ export class Triggers {
     // Turned on again while it polled (off and on): its cursor was forgotten, and nothing this poll found is its own.
     const generation = this.restarts.get(trigger.id);
     const restarted = () => this.restarts.get(trigger.id) !== generation;
+    // A saved value that does not open is no unset one: read as unset, a cursor would start again at the source's end and
+    // what waits there would be skipped.
+    const setting = (field: string) => {
+      if (settings?.unopenedAt(trigger.id, field)) throw new Error("Where this trigger last read to was saved under another seal key, so its source was not checked. Turn the trigger off and on to start from now.");
+      return settings?.get(trigger.id, field);
+    };
     let result: PollResult;
     try {
       // Its cursor and last check as the store holds them: another server may have made it, or polled it last. One not
@@ -1277,7 +1283,7 @@ export class Triggers {
         this.deps.say({ condition: "trigger_cursor_unread", trigger: trigger.id, error: String((error as Error)?.message ?? error), level: "error" });
         throw new Error("Where this trigger last read to could not be read, so its source was not checked this time.");
       });
-      result = await adapter.poll!(trigger.source, { trigger: trigger.id, setting: (field) => settings?.get(trigger.id, field), credentials: async () => this.deps.credentials?.(adapter.id) });
+      result = await adapter.poll!(trigger.source, { trigger: trigger.id, setting, credentials: async () => this.deps.credentials?.(adapter.id) });
     } catch (error) {
       result = { check: { ok: false, message: String((error as Error)?.message ?? error) } };
     }
