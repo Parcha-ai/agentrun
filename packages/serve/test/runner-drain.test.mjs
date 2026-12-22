@@ -20,7 +20,7 @@ const settled = () => new Promise((resolve) => setImmediate(() => setImmediate(r
 
 /** Loops whose one turn is held until `finishTurn()`: then it answers, its end (ended) in its commit. A stop ends it as a
  *  loop does: a person's stop row stopped (the row taken in that end), a shutdown or a lost claim interrupted. */
-function heldTurns({ clients = false } = {}) {
+function heldTurns({ clients = false, keeps = false } = {}) {
   const loops = [];
   const createLoop = (deps) => {
     let finishTurn;
@@ -36,6 +36,8 @@ function heldTurns({ clients = false } = {}) {
       deps,
       claim: null,
       stopCalls: [],
+      /** How long each stop's release had left, as LoopDeps.releaseBy said when it came. */
+      releaseLeft: [],
       finishTurn: () => finishTurn(),
       async start(claim) {
         loop.claim = claim;
@@ -57,10 +59,13 @@ function heldTurns({ clients = false } = {}) {
       },
       async stop(reason) {
         loop.stopCalls.push(reason);
+        loop.releaseLeft.push(deps.releaseBy?.() === undefined ? undefined : deps.releaseBy() - Date.now());
         stopNow();
       },
       // A run held for clients (a TUI's session, run-child-host.ts): it ends only when they let it go.
       ...(clients ? { heldForClients: () => true } : {}),
+      // A stop of a run that keeps its computer for its owner ends its agent only.
+      ...(keeps ? { keepsComputer: (reason) => reason.kind === "command" && reason.cancel !== true } : {}),
     };
     loops.push(loop);
     return loop;
@@ -69,10 +74,10 @@ function heldTurns({ clients = false } = {}) {
 }
 
 /** A runner over its own store with run-1 queued and claimed, its loop's turn in flight. */
-async function holding(t, drainMs, { clients, wrap = (createLoop) => createLoop, liveView = false, timing = {}, watched = true } = {}) {
+async function holding(t, drainMs, { clients, keeps, wrap = (createLoop) => createLoop, liveView = false, timing = {}, watched = true } = {}) {
   const { server, runners: [store] } = await stores();
   await queue(server, "run-1");
-  const turns = heldTurns({ clients });
+  const turns = heldTurns({ clients, keeps });
   const events = [];
   const runner = startRunner({ store: { ...observed(store, recorder()), ...(liveView ? { live: store.live } : {}), ...(watched ? {} : { watchCommands: () => () => {} }) }, createLoop: wrap(turns.createLoop), name: "runner-a", onEvent: (event) => events.push(event), drainMs, ...TIMING, ...timing });
   t.after(() => {
@@ -171,6 +176,21 @@ test("a held run behind the dispatch and the live ticker is still handed back at
   assert.deepEqual(loop.stopCalls.map((reason) => reason.kind), ["shutdown"]);
   assert.deepEqual(events.filter((event) => event.type === "drained"), [], "nothing was drained");
   assert.deepEqual([(await server.runs.get("run-1")).state, (await server.runs.get("run-1")).runner], ["running", null]);
+});
+
+test("a run handed on ahead of the drain has the close's whole window for its release, not the grace of a stop with no close", async (t) => {
+  const { runner, loop } = await holding(t, 600_000, { clients: true });
+  await within(runner.close(), 20_000, "the close resolved at once");
+  const window = STEADY_LEASE.leaseMs / 2;
+  assert.ok(loop.releaseLeft[0] > window, `its release is told its cut: ${loop.releaseLeft[0]} ms left`);
+});
+
+test("a person's stop that keeps the computer for its owner, found as the runner closes, ends the turn before any shutdown", async (t) => {
+  const { server, runner, loop } = await holding(t, 600_000, { clients: true, keeps: true, timing: { commandPollMs: 600_000 }, watched: false });
+  const row = await sendCommand(server, "run-1", { kind: "stop" });
+  await within(runner.close(), 20_000, "the close resolved once the stopped run ended");
+  assert.deepEqual(loop.stopCalls, [{ kind: "command", commandId: row.id }], "no shutdown cut the stop's end");
+  assert.equal((await server.runs.get("run-1")).state, "stopped");
 });
 
 for (const kind of ["stop", "cancel"]) {

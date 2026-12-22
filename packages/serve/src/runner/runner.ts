@@ -28,7 +28,7 @@ import { drainReportsFor, readToolReports } from "./end-reports.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type BoundTimer, END_PATCH_MS, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
-import { ProcessClose, runnerStopBy } from "./process-close.js";
+import { monotonicAt, ProcessClose, runnerReserveMs, runnerStopBy } from "./process-close.js";
 import { type ClaimEvent, type ClaimState, initialClaim, move, renewalDue } from "./claim-state.js";
 import { ReadsBusy } from "./big-reads.js";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
@@ -538,6 +538,9 @@ interface Held {
   cursor: number;
   /** A hand-back under way (LoopDeps.handBack): its read of the run's untaken stop rows, then its stop. */
   handingBack?: Promise<void>;
+  /** When its release is cut, for a run a close handed on ahead of its own stop's window (heldForClients): a whole window
+   *  from that hand-off, until the close's own begins (ProcessClose.releaseByNow). */
+  handedOnBy?: () => number;
   /** The stop or cancel row a close found for it when its process was gone (closesUnder): its end, if its loop writes
    *  none (finish). */
   closeStop?: Command;
@@ -1972,7 +1975,7 @@ export function startRunner(options: RunnerOptions): Runner {
       releaseBoundMs: releaseBoundMs(cleanupMs, releaseMarginMs),
       releaseMarginMs,
       // The release's cut on the close's monotonic window, read onto the wall clock as it reads now (releaseByNow).
-      releaseBy: () => shutdown.releaseByNow(),
+      releaseBy: () => shutdown.releaseByNow() ?? held.handedOnBy?.(),
       stopLeftMs: () => shutdown.stopLeftMs(),
       // Only in a close, and once (every reader that asks meanwhile waits on the one answer): a stop or cancel a person
       // sent that no delivery has handed on yet is the run's end, read as the close reads it (closingEnds), since a loop
@@ -2685,16 +2688,23 @@ export function startRunner(options: RunnerOptions): Runner {
       const handedOn = shutdown.draining ? going.filter((held) => !held.fence.state.stopping && held.loop.heldForClients?.() === true) : [];
       // A stop or cancel a person sent that no delivery has handed on yet is such a run's end, never a hand-back: read first,
       // beside the drain and inside its bound (a read still out there is left to the one after it).
+      // Its end is waited for as a drained run's is, so a stop that keeps the computer for its owner is not cut by a shutdown
+      // before that end is written.
       const handingOn = closingEnds(handedOn).then((ends) => {
+        const ended: (Promise<void> | undefined)[] = [];
         for (const held of handedOn) {
           if (!shutdown.draining || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost) continue;
           const end = ends.get(held.claim.runId);
           if (end) {
             held.cursor = Math.max(held.cursor, end.id);
             stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+            ended.push(held.done);
+            continue;
           }
-          if (!held.fence.state.stopping) stopLoop(held, { kind: "shutdown" });
+          held.handedOnBy = monotonicAt(runnerStopBy(closedAt, Date.now(), leaseMs, stopMarginMs, cleanupMs, releaseMarginMs) - runnerReserveMs(stopMarginMs, releaseMarginMs));
+          stopLoop(held, { kind: "shutdown" });
         }
+        return Promise.all(ended);
       });
       const drained = going.filter((held) => !handedOn.includes(held));
       const drainFrom = Date.now();
