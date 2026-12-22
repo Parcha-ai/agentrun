@@ -53,9 +53,9 @@ export interface ClaudeAgentLogin {
 }
 
 /** A login handed to the CLI as its access token alone, by a host that holds the login itself. `token()` is asked at
- *  each start of the CLI and when Anthropic refuses the token the CLI holds: it answers the login's access token as
- *  the host reads it now, or throws in words that say what to do. The CLI gets it as CLAUDE_CODE_OAUTH_TOKEN, with no
- *  refresh token and no login directory. */
+ *  each start of the CLI, also the start that follows Anthropic's refusal of the token the last CLI held: it answers the
+ *  login's access token as the host reads it now, or throws in words that say what to do. The CLI gets it as
+ *  CLAUDE_CODE_OAUTH_TOKEN, with no refresh token and no login directory. */
 export interface ClaudeLoginToken {
   /** A loopback fake under node --test only. */
   readonly testBaseUrl?: string;
@@ -63,6 +63,9 @@ export interface ClaudeLoginToken {
   /** Told, before `token()` is asked again, that Anthropic refused `sent` (the CLI's 401): a host that renews the login
    *  renews it at that ask unless it already holds another token. */
   refused?(sent: string): Promise<void>;
+  /** The error a turn ends in when Anthropic refused the token that replaced a refused one, too (LOGIN_TOKEN_REFUSED
+   *  without it). */
+  refusedAgain?(): Error;
 }
 
 /** Whether `login` is handed as a token (ClaudeLoginToken), not as its directories. */

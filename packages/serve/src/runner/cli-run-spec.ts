@@ -92,7 +92,7 @@ import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { hostModelLogin, type HostModelLogin } from "./host-model-login.js";
-import { withHostModelLogin } from "../model-access.js";
+import { endedOnModelLogin, withHostModelLogin } from "../model-access.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
@@ -1092,8 +1092,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       return Object.assign(session, {
         turnEnd: async () => {
           const end = await turnEnd();
-          // A ChatGPT plan's limit reached is said as it is: it is the plan's, not the harness's.
-          return end.error && end.error !== PLAN_LIMIT_WORDS ? { ...end, error: `${name}: ${end.error}` } : end;
+          // A ChatGPT plan's limit reached is said as it is: it is the plan's, not the harness's. So is a host's login refused
+          // mid-turn, its code first.
+          return end.error && end.error !== PLAN_LIMIT_WORDS && !(hostLogin && endedOnModelLogin(end.error)) ? { ...end, error: `${name}: ${end.error}` } : end;
         },
         close: async () => {
           await closeFront?.();

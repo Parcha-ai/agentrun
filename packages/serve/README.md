@@ -6664,13 +6664,19 @@ The server, the store's relay and the runner carry ciphertext alone.
    store (`model_login_unanswered`); the envelope does not open, because it was sealed for another run, claim, turn,
    connection, generation or key, or was changed on its way (`model_login_unopened`); `expires_at` is past or within a
    minute (`model_login_expired`); what opened is not a token in its shape (`model_login_malformed`); or the host
-   answered with the very token that was refused (`model_login_token_refused`). A run never falls back to a key or this
-   machine's own Claude Code login, and never runs on none.
+   answered with the very token that was refused, or with a new one that was refused too (`model_login_token_refused`).
+   A run never falls back to a key or this machine's own Claude Code login, and never runs on none.
 6. **Held.** The worker hands the token to the run's Claude Code CLI in its environment (`CLAUDE_CODE_OAUTH_TOKEN`),
    never in the run's start environment or an argument, and holds it in its own redactors, so the run's native journal
-   is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The worker
-   asks again when the token has under a minute left, and once after each refusal: the runner never renews a token
-   itself. The token goes when the claim is let go, with the worker's process.
+   is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The runner
+   never renews a token itself. The token goes when the claim is let go, with the worker's process.
+   - **Between turns.** Each turn starts a new CLI, and the worker asks for a new token first when the one it holds has
+     under a minute left.
+   - **During a turn.** When Anthropic answers a request with HTTP 401, the worker ends that CLI, asks the host once with
+     the refused token's fingerprint, and goes on with the same turn in a new CLI on the new token. The host must then
+     hand another token. A turn can do this as often as its tokens expire, as long as the model answered on each one.
+     A tool call that ran is not run again, and each answer is counted once. No other status does this: a 402, 403, 429
+     or 529 ends the turn or is tried again on the same token, as before.
 7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
    `AGENTRUN_SCRIPT_JAIL=required`, a script in either language is refused in words the model reads, nothing is run, and
    the run goes on with its other tools. With the setting required, scripts run jailed, as any run's do.
