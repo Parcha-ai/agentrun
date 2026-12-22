@@ -188,7 +188,7 @@ Where you open it:
 
 The server's container gets the server's Docker socket, so a run's computer can be a Docker sandbox: a container beside
 it with no socket, every capability dropped, no network but its egress proxy (`AGENTRUN_BOX_ALLOW`, by default the
-package registries and GitHub), and only its run's folder of the data volume. Whatever reaches that socket is root on
+package registries, GitHub and 1Password), and only its run's folder of the data volume. Whatever reaches that socket is root on
 the server, and the AgentRun server reaches it. Keep the server for AgentRun alone, with no other services, keys or
 data on it.
 
