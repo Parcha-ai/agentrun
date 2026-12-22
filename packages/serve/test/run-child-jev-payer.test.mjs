@@ -56,8 +56,8 @@ process.on("exit", () => writeFileSync(${JSON.stringify(out)}, JSON.stringify({ 
 
 for (const [who, env, absorbed, more] of [
   ["the operator's route: the server", { AGENTRUN_JEV_ROUTE: "operator_gateway", AGENTRUN_JEV_OPERATOR_KEY: "not-a-secret-operator", AGENT_MODEL_BASE_URL: GATEWAY }, SERVER],
-  ["the server's TypeSafe key: not known", { TYPESAFE_API_KEY: "not-a-secret-typesafe" }, []],
-  ["the server's OpenRouter key beside a gateway: not known", { OPENROUTER_API_KEY: "not-a-secret-openrouter", AGENT_MODEL_BASE_URL: GATEWAY }, []],
+  ["the server's TypeSafe key: not known", { TYPESAFE_API_KEY: "fake-test-key" }, []],
+  ["the server's OpenRouter key beside a gateway: not known", { OPENROUTER_API_KEY: "fake-test-key", AGENT_MODEL_BASE_URL: GATEWAY }, []],
   ["the run's own key: the run", { AGENTRUN_JEV_ROUTE: "run_gateway", AGENT_MODEL_BASE_URL: GATEWAY }, []],
   ["no route said: not known", {}, []],
   ["a gateway saved in Settings: the run", {}, [], { saved: GATEWAY }],
