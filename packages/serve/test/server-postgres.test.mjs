@@ -615,16 +615,17 @@ test("a server on Postgres imports its data root's kept answers at its start: on
   assert.deepEqual(sansPage((await b.api("POST", "/agents", agent("newer-store"), { "idempotency-key": "file-newer" })).body), sansPage(newer.body));
   assert.equal((await b.api("POST", "/agents", agent("newer-file"), { "idempotency-key": "file-newer" })).body.error?.code, "idempotency_mismatch");
 
-  // The file a rollback reads: every answer this server keeps is in it, in the shape a file-only build reads.
+  // The file a rollback reads: every answer this server keeps is in it, in the shape a file-only build reads. The answer
+  // does not wait for the file (idempotency.ts keep), but the server's stop does, so the file holds it once p2 is down.
   const made = await p2.api("POST", "/agents", agent("after-import"), { "idempotency-key": "file-2" });
+  const before = await replayRows(schema);
+  p2.child.kill("SIGTERM");
+  await new Promise((resolve) => p2.child.once("exit", resolve));
   const written = JSON.parse(await readFile(join(data, ".idempotency.json"), "utf8"));
   assert.equal(written.version, 1);
   assert.deepEqual(new Map(written.entries).get("/agents\nfile-2")?.answer.body, made.body);
 
   // A restart on the same data root runs the import again and writes nothing twice.
-  const before = await replayRows(schema);
-  p2.child.kill("SIGTERM");
-  await new Promise((resolve) => p2.child.once("exit", resolve));
   await replayServer(t, schema, { data });
   assert.deepEqual(await replayRows(schema), before);
 });

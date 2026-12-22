@@ -142,7 +142,7 @@ async function follow(cli, target, io, runId, deadline) {
   const kept = { stdout: io.stdout, stderr: { isTTY: false, write: (text) => ((said += String(text)), true) } };
   const client = { ...cli.clientOf(target, kept), print: (value) => (run = value) };
   try {
-    const code = await waitRun(client, runId, Math.max(1, deadline - Date.now()));
+    const code = await waitRun(client, runId, Math.max(1, deadline - Date.now()), undefined, undefined, { turnEnd: false });
     return { code, run, said };
   } catch (error) {
     return { lost: wordsOf(error), run, said };

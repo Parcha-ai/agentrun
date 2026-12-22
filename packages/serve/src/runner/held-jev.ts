@@ -5,7 +5,7 @@ import { JEV_MODEL, type Hit, type WebDecider } from "@parcha/agentrun-web";
 import { GUARD_CHARS, judgeRequest, pageGuardRequest, siftRequest } from "@parcha/agentrun-web/server";
 import { absorbedProviders } from "../absorbed.js";
 import { jevHoldUsd } from "../decision-cap.js";
-import { OPERATOR_JEV_MODELS, ranking as currentRanking, type HostedJev } from "../jev-operator.js";
+import { HOSTED_JEV_MODELS, ranking as currentRanking, type HostedJev } from "../jev-operator.js";
 import type { Store } from "../store/store.js";
 import { isMcpName } from "../tool-names.js";
 import { admittingDecision } from "./decision-ticket.js";
@@ -100,7 +100,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       const tool = kind === "sift" ? "web_search" : "web_fetch";
       if (rankTag && used) throw new DecisionProviderError("invalid_request", "This ranking booking is spent.", { unsent: true });
       used = true;
-      if (!raw || !await authorized(rankTag ? tool : "decision") || !OPERATOR_JEV_MODELS.includes(model)) {
+      if (!raw || !await authorized(rankTag ? tool : "decision") || !HOSTED_JEV_MODELS.includes(model)) {
         throw new DecisionProviderError("invalid_request", "This decision is unavailable on the operator route.", { unsent: true });
       }
       const asked = structuredClone({ label, kind, state, questions, ...(images && { images }), model });
@@ -146,8 +146,8 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
   }
   const guard: WebDecider["guard"] | undefined = binding?.guard && (async (url, status, text, ctx) => {
     const signal = combined(ctx.signal);
-    const ask = pageGuardRequest(url, status, text);
-    return send(jevHoldUsd(ask), isMcpName(url) ? "mcp" : "page", signal, () => binding.guard!(url, status, text, { signal, deadlineMs: 30_000 }), r => r.cost.usd);
+    const ask = pageGuardRequest(url, status, text, ctx.source);
+    return send(jevHoldUsd(ask), isMcpName(url) ? "mcp" : "page", signal, () => binding.guard!(url, status, text, { signal, deadlineMs: 30_000, ...(ctx.source && { source: ctx.source }) }), r => r.cost.usd);
   });
   return {
     child: binding && { route: binding.route, base: binding.base, ...(provider && { provider, ranking }) },

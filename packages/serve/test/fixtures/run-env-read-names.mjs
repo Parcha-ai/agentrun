@@ -173,6 +173,8 @@ export const RUN_ENV_DYNAMIC_READS = new Map([
   // These flag and size helpers take the name from their own call sites.
   ["serve/src/env-switch.ts switchFrom env[name]", 2],
   ["serve/src/start-switches.ts startSwitches.size env[name]", 1],
+  // Git's four author and committer names, read from the environment one command is given, not from the process's.
+  ["serve/src/runner/operator-github.ts identityEnv env[name]", 1],
   // Origin detection and telemetry iterate their host tables.
   ["serve/src/env-switch.ts servesOthersWhy env[name]", 1],
   ["serve/src/serves-others.ts servesOthersByEnv env[name]", 1],

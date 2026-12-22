@@ -48,7 +48,7 @@ import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { agentJevOff, DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
-import { pageGuardFrom, webJevOff } from "../env-switch.js";
+import { pageGuardFrom, resultGuardFrom, webJevOff } from "../env-switch.js";
 import { learningEndOfRun, processRoomReads, type RoomReads } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
@@ -101,7 +101,7 @@ import { compareEndOfRun } from "./compare-end.js";
 import type { Compared } from "../learn/promote.js";
 import { fastModelOf, learnedFirst, type LearnedFirst } from "./learned-first.js";
 import { workflowsAt } from "./learning-seed.js";
-import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
+import { claimMetering, heldMcpOf, mcpForClaim, resultGuardForClaim } from "./mcp-run.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { createDispatchLoop } from "./dispatch.js";
 import type { PaneAccount } from "./pane-jail.js";
@@ -1327,9 +1327,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       body.toolSettings?.[tool]?.permission !== "deny" && !launch.toolSettings?.[tool] && !isUnavailable(launch.plane?.[tool]);
     if (kind === "decision") return allowed("web_fetch") || allowed("web_search");
     if (kind !== "page") return allowed(kind);
-    // Search ranks hits but never checks a page. Browser computers also supply reads without a browser grant.
+    // A search's results are checked as pages are. Browser computers also supply reads without a browser grant.
     return pageGuardFrom(deps.env).mode !== "off" && ((revision.kind === "agentic" && body.computer?.kind === "browser") ||
-      allowed("web_fetch") || allowed("browser"));
+      allowed("web_fetch") || allowed("web_search") || allowed("browser"));
   }, reads.signal);
   /** The claim's one learned first choice: its promotion's writes are made once, however often the process asks. */
   let chosen: Promise<LearnedFirst> | undefined;
@@ -1509,7 +1509,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const args = dataOnly(input);
       if (!isObject(args)) throw refusedSpend();
       return cutDeep(await webFor("web_search", args, web =>
-        web.search(searchArgs(args), { ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
+        web.search(searchArgs(args), { redactGuard: cut, ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
     },
     webFetch: async (input, signal, workflow) => {
       const args = dataOnly(input);
@@ -1528,7 +1528,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // cut by the runner's redactor. A held run its model kept from running calls no tool.
       if (modelRefused) throw refusedSpend();
       const pinOf = () => (monidPin ??= store.agents.revision(run.revisionId).then((read) => read?.monidPin ?? undefined));
-      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid))());
+      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid,
+        { mode: resultGuardFrom(deps.env), guard: () => resultGuardForClaim({ claim, store, sealKey, data: deps.data, media: { env: bindJev(copyEnv(deps.env), jev.host) } }), redact: cut }))());
       if (!call) throw new ClaimRefused("this run's revision grants no monid endpoint");
       const ask = isObject(context) ? context : {};
       // Held to the run's tool settings here, as each MCP call is (held-mcp-gate.ts): a deny refuses it unsent, and an

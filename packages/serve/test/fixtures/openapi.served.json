@@ -101,6 +101,9 @@
         "GET /workspace/disk/files/{path}",
         "PUT /workspace/disk/files/{path}",
         "DELETE /workspace/disk/files/{path}",
+        "GET /workspace/disk/model-logins/{connection_id}",
+        "PUT /workspace/disk/model-logins/{connection_id}",
+        "DELETE /workspace/disk/model-logins/{connection_id}",
         "POST /workspace/disk/import",
         "GET /agents/{agent_id}/archil",
         "DELETE /agents/{agent_id}/archil",
@@ -308,6 +311,7 @@
         "RunList.observed_at",
         "RunList.working",
         "Limits.fal_quote_max_body_bytes",
+        "Limits.sealed_model_login_max_bytes",
         "Limits.free_model_requests",
         "MessageCreate.question_asked_at",
         "MessageCreate.follow_up_after",
@@ -552,6 +556,7 @@
         "Features.run_onepassword",
         "Features.github_operator",
         "Features.model_login",
+        "Features.model_login_store",
         "Features.operator_system",
         "Features.egress_open",
         "Features.run_mcp_grants",
@@ -710,6 +715,7 @@
         "DefinitionInput.max_cost_usd",
         "DefinitionInput.input_schema",
         "DefinitionInput.output_schema",
+        "Run.result",
         "RunResult.output",
         "DefinitionInput.instructions",
         "DefinitionInput.workflow",
@@ -18976,6 +18982,278 @@
           }
         },
         "x-agentrun-audience": "customer"
+      }
+    },
+    "/workspace/disk/model-logins/{connection_id}": {
+      "get": {
+        "x-agentrun-serve": "modelloginstore/1",
+        "operationId": "readSealedModelLogin",
+        "tags": [
+          "agents"
+        ],
+        "summary": "EXPERIMENTAL: a connection's sealed model login, raw, with its version",
+        "description": "The bytes the host last wrote for this connection, as they were sent, with their version as the ETag. Only this server's own token, sent for no person (no `AgentRun-Caller`): anything else is `403 forbidden` with `details.reason` `model_login_store_server_token`. The disk's file routes refuse the object's place for every verb. 404 `not_found` with `details.reason` `no_model_login` when the connection has none, or `no_workspace_disk` when the workspace has no disk yet; 424 when the disk can't be read, or holds there what no write here made.",
+        "parameters": [
+          {
+            "name": "connection_id",
+            "in": "path",
+            "required": true,
+            "description": "The host's own id for its connection, as a run's `model_access.connection_id` names it. Not `.` or `..` alone, which HTTP clients take out of a path.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The sealed login.",
+            "headers": {
+              "ETag": {
+                "description": "The object's version: the SHA-256 of its bytes, quoted.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/NoSniff"
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/octet-stream"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "424": {
+            "description": "`upstream_failed`: the disk refused the call or was not reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      },
+      "put": {
+        "x-agentrun-serve": "modelloginstore/1",
+        "operationId": "writeSealedModelLogin",
+        "tags": [
+          "agents"
+        ],
+        "summary": "EXPERIMENTAL: keep a connection's sealed model login, replacing the one there",
+        "description": "The raw body becomes the connection's one object, whole: a reader sees the old one or the new one. The host seals it: the server keeps the bytes as they are and holds no key to them. **Send ciphertext alone**: a pane mounts the workspace's whole disk read-only at `/ws`, so an agent's commands can read the object, and a runner can overwrite it or put an older one back. Name the workspace, the person, the provider, the connection, its generation and its version in the seal's authenticated data, and check them against the host's own record on opening. Only this server's own token, sent for no person (no `AgentRun-Caller`): anything else is `403 forbidden` with `details.reason` `model_login_store_server_token`. The disk's file routes refuse the object's place for every verb. 1 to 65536 bytes (`capabilities.limits.sealed_model_login_max_bytes`): empty is 400, over it 413. 404 with `details.reason` `no_workspace_disk` when the workspace has no disk yet; 424 when the disk did not take it: whether it landed is then unknown, so read before writing again.",
+        "parameters": [
+          {
+            "name": "connection_id",
+            "in": "path",
+            "required": true,
+            "description": "The host's own id for its connection, as a run's `model_access.connection_id` names it. Not `.` or `..` alone, which HTTP clients take out of a path.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "description": "The version this one replaces or removes, as an ETag here answered it (or `*`, any version): another there, or none on a write, is `412 precondition_failed` with `details.reason` `version_mismatch` and `details.version` the one there (null for none). Read and applied in turn within one server process; two processes writing one connection at once can both pass it.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "contentMediaType": "application/octet-stream"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The object as it is kept.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "connection_id",
+                    "version",
+                    "size_bytes"
+                  ],
+                  "properties": {
+                    "connection_id": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "The SHA-256 of the bytes, as the ETag names it."
+                    },
+                    "size_bytes": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65536
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "The object's version: the SHA-256 of its bytes, quoted.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/NoSniff"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "424": {
+            "description": "`upstream_failed`: the disk refused the call or was not reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      },
+      "delete": {
+        "x-agentrun-serve": "modelloginstore/1",
+        "operationId": "deleteSealedModelLogin",
+        "tags": [
+          "agents"
+        ],
+        "summary": "EXPERIMENTAL: remove a connection's sealed model login",
+        "description": "204 once none is there, one that was not there included, with or without If-Match. Only this server's own token, sent for no person (no `AgentRun-Caller`): anything else is `403 forbidden` with `details.reason` `model_login_store_server_token`. The disk's file routes refuse the object's place for every verb. 404 with `details.reason` `no_workspace_disk` when the workspace has no disk; 424 when the disk did not remove it: ask again.",
+        "parameters": [
+          {
+            "name": "connection_id",
+            "in": "path",
+            "required": true,
+            "description": "The host's own id for its connection, as a run's `model_access.connection_id` names it. Not `.` or `..` alone, which HTTP clients take out of a path.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "description": "The version this one replaces or removes, as an ETag here answered it (or `*`, any version): another there, or none on a write, is `412 precondition_failed` with `details.reason` `version_mismatch` and `details.version` the one there (null for none). Read and applied in turn within one server process; two processes writing one connection at once can both pass it.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The connection has no sealed login here."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "424": {
+            "description": "`upstream_failed`: the disk refused the call or was not reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "operator"
       }
     },
     "/workspace/disk/import": {
@@ -62268,7 +62546,7 @@
             "items": {
               "$ref": "#/components/schemas/InputIssue"
             },
-            "x-agentrun-serve-note": "Also on `agent_not_runnable` (409) here: each thing that keeps the run from starting, by the field it is about, its reason, its message and the fix when there is one (such as AGENT_MODEL_PRICE for a capped run on a model with no price), as a 422 names each field."
+            "x-agentrun-serve-note": "Also on `agent_not_runnable` (409) here: each thing that keeps the run from starting, by the field it is about, its reason, its message and the fix when there is one (such as AGENT_MODEL_PRICE or AGENT_MODEL_PRICES for a capped run on a model with no price), as a 422 names each field."
           },
           "checks": {
             "type": "array",
@@ -63569,7 +63847,7 @@
                   "boolean",
                   "null"
                 ],
-                "description": "Whether that model has a price here, which a run's `max_cost_usd` needs: false for a gateway model (`source` `gateway`) with no `AGENT_MODEL_PRICE` that pi-ai's catalog does not list in any form, whose answers' cost is unknown; a run with `max_cost_usd` on it is refused (409 agent_not_runnable, on `definition.model`), and one without runs with its cost unknown, never $0. Null while `ready` is false: no model, nothing to price.",
+                "description": "Whether that model has a price here, which a run's `max_cost_usd` needs: false for a gateway model (`source` `gateway`) with no `AGENT_MODEL_PRICE` or `AGENT_MODEL_PRICES` entry that pi-ai's catalog does not list in any form, whose answers' cost is unknown; a run with `max_cost_usd` on it is refused (409 agent_not_runnable, on `definition.model`), and one without runs with its cost unknown, never $0. Null while `ready` is false: no model, nothing to price.",
                 "x-agentrun-serve": "pricing/1"
               }
             }
@@ -65229,6 +65507,11 @@
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `model_access` from a server token (RunCreate `model_access`): the run's model requests go on a model login its host supplies. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`) whose runs are each a user of their own (`run_isolation` `uid`), while every runner here is of a build that knows the field. False or absent elsewhere, where the field is refused (422, or 503 while an earlier runner is there).",
             "x-agentrun-serve": "modellogin/1"
           },
+          "model_login_store": {
+            "type": "boolean",
+            "description": "Whether a host keeps a sealed model login per connection on the workspace's own disk, with a server token: PUT, GET and DELETE /workspace/disk/model-logins/{connection_id}. True only while this server keeps workspace disks (Archil on); whether this workspace's disk is made is GET /workspace/disk's to say. Apart from `model_login`, which says a run may use a login. Absent on an earlier server, which has no such route (404).",
+            "x-agentrun-serve": "modelloginstore/1"
+          },
           "operator_system": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last 30 seconds runs release 0.1.0-beta.735 or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).",
@@ -65954,6 +66237,12 @@
             "minimum": 1,
             "description": "The largest body `POST /v2/fal/quote` takes, 33554432 bytes (32 MiB), so a job's input can carry its media inline as data URIs. `max_body_bytes` is every other route's. Over it, 413 `payload_too_large` with `details.limit` `fal_quote_max_body_bytes`.",
             "x-agentrun-serve": "falquote/2"
+          },
+          "sealed_model_login_max_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The largest sealed model login `PUT /v2/workspace/disk/model-logins/{connection_id}` takes, 65536 bytes. Over it, 413 `payload_too_large` with `details.limit` `sealed_model_login_max_bytes`.",
+            "x-agentrun-serve": "modelloginstore/1"
           },
           "free_model_requests": {
             "type": "integer",
@@ -69389,7 +69678,7 @@
               "reported",
               "unpriced"
             ],
-            "description": "How `usd` was reached. `charge`: what the account pays (hosted). On this server, by how the run's model requests were priced: `reported` when every request priced had its provider's or gateway's own figure (LiteLLM's `x-litellm-response-cost` header, OpenRouter's usage `cost`); `estimate` when any was priced from a price table (the model catalog, AGENT_MODEL_PRICE, a cut request counted at its hold; a native, SDK or imported run's figure, its harness's own); `unpriced` when no request was priced (none sent, refused at $0, or none with a known figure). A run's paid tool calls and decisions are charged at their own figures and do not change it. A streamed answer through LiteLLM states no cost in its headers, so such a run reads `estimate`.",
+            "description": "How `usd` was reached. `charge`: what the account pays (hosted). On this server, by how the run's model requests were priced: `reported` when every request priced had its provider's or gateway's own figure (LiteLLM's `x-litellm-response-cost` header, OpenRouter's usage `cost`); `estimate` when any was priced from a price table (the model catalog, AGENT_MODEL_PRICE, AGENT_MODEL_PRICES, a cut request counted at its hold; a native, SDK or imported run's figure, its harness's own); `unpriced` when no request was priced (none sent, refused at $0, or none with a known figure). A run's paid tool calls and decisions are charged at their own figures and do not change it. A streamed answer through LiteLLM states no cost in its headers, so such a run reads `estimate`.",
             "x-agentrun-serve": "costbasis/1"
           },
           "charge_state": {
@@ -69874,7 +70163,8 @@
                 "type": "null"
               }
             ],
-            "description": "Set when `completed`."
+            "description": "Set when `completed`.",
+            "x-agentrun-serve-note": "Also set on a run that is `working` and `idle` while a terminal attached to it keeps it open between turns, once a turn has ended: `output` is null and `final_answer` is that turn's answer, as a completed run's is. It is null again once the next turn starts, and when no runner holds the run. `agentrun runs wait` returns on it."
           },
           "error": {
             "oneOf": [

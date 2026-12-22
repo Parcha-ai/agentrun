@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { watchCommandsAt } from "../dist/store/command-wake.js";
 import { PgConnection, SQLITE } from "../dist/store/index.js";
 import { postgresDialect } from "../dist/store/postgres/dialect.js";
 import { storeOver } from "../dist/store/sqlite/store.js";
@@ -86,7 +87,7 @@ async function observe(t, store, file) {
   const db = await raw(file);
   t.after(() => db.close());
   const wakes = [];
-  t.after(store.watchCommands((event) => wakes.push(event)));
+  t.after(watchCommandsAt(store.where, (event) => wakes.push(event)));
   return async () => {
     const rows = {};
     for (const name of ["runs", "run_changes", "run_attempts", "hand_backs", "computer_viewers", "agent_attaches", "commands"]) {

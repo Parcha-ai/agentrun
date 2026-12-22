@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { watchCommandsAt } from "../dist/store/command-wake.js";
 import { Fenced } from "../dist/store/store.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 import { raw } from "./store-target.mjs";
@@ -78,11 +79,12 @@ async function refuse(db, name, event, table, state, write) {
   }
 }
 
-// watchCommands delivers local events in a microtask. Awaiting the readback
-// after the write drains them without racing a timer.
+// This process's own wakes arrive in a microtask. Awaiting the readback after
+// the write drains them without racing a timer. store.watchCommands would add
+// Postgres's notice of the setup's queued run, which can arrive at any time.
 function listen(t, store) {
   const events = [];
-  const stop = store.watchCommands((event) => events.push(event));
+  const stop = watchCommandsAt(store.where, (event) => events.push(event));
   t.after(stop);
   return events;
 }

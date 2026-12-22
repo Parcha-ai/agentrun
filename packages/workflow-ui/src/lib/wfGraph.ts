@@ -377,7 +377,8 @@ function frameBox(ctx: Ctx, node: Node, body: Node): Box {
     place: (x, y) => {
       const g = group(ctx, node, "card");
       const c = x + left;
-      add(g, el("rect", { x, y: y + ch / 2, width: left + right, height: h - ch / 2, class: "frame" }));
+      // From the card's right side round to its left: a card's tint is translucent, so a line behind it would show.
+      add(g, el("path", { d: `M ${c + W / 2} ${y + ch / 2} H ${x + left + right} V ${y + h} H ${x} V ${y + ch / 2} H ${c - W / 2}`, class: "frame" }));
       if (grid) {
         add(g, wire(c, y + ch, c, y + ch + frame));
         add(g, wire(c, y + ch + frame + grid.h, c, y + ch + frame + gh));

@@ -37,6 +37,8 @@ const FREE = price(0, 0, 0, 0);
 /** Each listed model's price, by the vendor's own id. */
 const BY_ID = {
   "claude-sonnet-5-5": SONNET, "claude-opus-5-5": OPUS, "claude-haiku-5-5": HAIKU, "claude-fable-5-2": FABLE,
+  // Claude 5.6, serve's own entries (local-models.ts ADDED_MODELS) at Anthropic's list price: Opus 5.5's, and Sonnet 5.5's.
+  "claude-sonnet-5-6": SONNET, "claude-opus-5-6": OPUS,
   "gpt-6.2-sol": SOL_6_2, "gpt-6.2-astra": ASTRA_6_2, "gpt-6.1-sol": SOL, "gpt-6.1-terra": TERRA, "gpt-6-luna": LUNA,
   "particle-1": PARTICLE,
 };
