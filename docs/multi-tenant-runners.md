@@ -15,7 +15,8 @@ run from another and from the operator's network, what does not, and what to set
 | Another run on the same runner | The same as the first | The same |
 
 The operator, the runner's image and the store are trusted. A runner that is itself compromised reaches every run it
-holds: nothing below defends against that.
+holds and, because the runners of one server share its store, is not limited to those: nothing below defends against
+that. Runs that must be kept from each other even then need servers and stores of their own.
 
 ## Controls
 
