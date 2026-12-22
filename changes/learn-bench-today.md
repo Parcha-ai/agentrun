@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: feature
----
-The learning bench (`node packages/serve/scripts/learn-bench.mjs`, results `learning-bench/4`) measures today's learning loop on pi, claude-agent and codex: a teach or change step's correction goes as the run's grade (a follow-up message on a run its workflow answered alone), the on arm compiles within a series (`compile_after: 4` by default, a job's `learning` over it, checked as an agent definition's is), and each series reports cost per run and its trend, the follow rate, the workflow's compile, check decision, served share and served-against-agent cost, audit rows, staleness after a change, wrong keeps after a plant, learning's own spend (compile turns, check replays, audit shadows, correction rounds) from `GET /agents/{id}/learning/cost`, and on against off per job and harness. The proposal rate, the skill-as-workflow reuse block and the token figures are gone. Two jobs remain (`expense`, now with a change step, and `inbound-lead`); `code-review`, `kyb`, `market-monitor` and `release-notes` are deleted. It runs on demand, never on a pull request.
