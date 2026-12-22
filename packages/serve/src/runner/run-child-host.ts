@@ -1873,7 +1873,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const workspace = await runWorkspace();
       // A computer held with no agent has none: nothing is written in its Workspace. A claim of a run whose computer was
       // kept writes none either: they are placed (kept-folder.ts), and the computer's mount would refuse the write.
-      const copied = agentless || await keptBefore(deps.store.settings, claim) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      const copied = agentless || await keptBefore(deps.store.settings, claim, run.startedAt) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
       return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {

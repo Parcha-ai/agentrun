@@ -11,9 +11,13 @@ const WRITES: ReadonlySet<PropertyKey> = new Set(["write", "writeNew", "append",
 
 /** The row of the computer an earlier claim of the run kept, if it can be read: none at the first claim. A computer is
  *  made only after the claim placed the run's inputs, so a row says they are placed: a claim that finds one writes none,
- *  whatever the run has removed of them since. */
-export const keptBefore = async (settings: Pick<KeptSettings, "get">, claim: { readonly runId: string; readonly epoch: number }): Promise<Kept | undefined> =>
-  claim.epoch === 1 ? undefined : readKept(settings, claim.runId).catch(() => undefined);
+ *  whatever the run has removed of them since. A row is this run's only where it says the run's own start (`startedAt`,
+ *  as computerForClaim reads it): an earlier run of the same id leaves rows too. */
+export const keptBefore = async (settings: Pick<KeptSettings, "get">, claim: { readonly runId: string; readonly epoch: number }, startedAt: number | undefined): Promise<Kept | undefined> => {
+  if (claim.epoch === 1 || startedAt === undefined) return undefined;
+  const kept = await readKept(settings, claim.runId).catch(() => undefined);
+  return kept?.started === startedAt ? kept : undefined;
+};
 
 /** Whether `kept` may make the disk refuse writes: an Archil mount does, a bound or synced folder does not. With no row
  *  read, or one that does not say what it holds, it may. */

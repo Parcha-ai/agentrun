@@ -69,8 +69,8 @@ async function runnerOn(t, { archil = true } = {}) {
     mountControl: { baseUrl: control.baseUrl, fetch: control.fetch },
     computerForClaim: async (_claim, _store, computerDeps) => (given.push(computerDeps.workspace), asked.push(computerDeps), { release: async () => {} }),
   };
-  const claimOf = (epoch, launch = { input: { content: "Hello." } }) => {
-    const reads = { claim: { runId: RUN, epoch }, run: { agentId: AGENT, revisionId: "rev-once", signInHanded: null }, launch, revision: { kind: "agentic", body: {} }, claimed: {} };
+  const claimOf = (epoch, launch = { input: { content: "Hello." } }, startedAt = undefined) => {
+    const reads = { claim: { runId: RUN, epoch }, run: { agentId: AGENT, revisionId: "rev-once", signInHanded: null, startedAt }, launch, revision: { kind: "agentic", body: {} }, claimed: {} };
     return host.heldFor(deps, reads, heldRedactor((text) => text), () => {});
   };
   return { store, disk, control, data, claimOf, given, asked, disks: () => disks };
@@ -188,12 +188,14 @@ test("a fresh run's inputs, on a disk that makes no parent for a put: the folder
   assert.equal(Buffer.from(runner.disk.files.get(message)).toString(), "the first claim's", "and leaves it as it is");
 });
 
-test("a claim of a run whose computer was kept places no inputs: its mount would refuse the write, and they are placed", async (t) => {
-  const runner = await runnerOn(t);
-  const message = `${runKey(AGENT, RUN)}/inputs/message.md`;
-  await runner.store.settings.put(keptKeyOf(RUN), { provider: "e2b", kind: "sandbox", id: "c1", name: "c1", epoch: 1, until: Date.now() + 60_000, folder: "archil" });
-  const next = runner.claimOf(2);
-  t.after(() => next.release());
-  await next.inputs();
-  assert.equal(runner.disk.files.has(message), false, "the message file the run removed is not written again");
-});
+for (const [what, kept, placed] of [["places no inputs: its mount would refuse the write, and they are placed", 1000, false], ["places them where the row is an earlier run's of the same id", 999, true], ["places them where the row says no start", undefined, true]]) {
+  test(`a claim of a run whose computer was kept ${what}`, async (t) => {
+    const runner = await runnerOn(t);
+    const message = `${runKey(AGENT, RUN)}/inputs/message.md`;
+    await runner.store.settings.put(keptKeyOf(RUN), { provider: "e2b", kind: "sandbox", id: "c1", name: "c1", epoch: 1, until: Date.now() + 60_000, folder: "archil", ...(kept === undefined ? {} : { started: kept }) });
+    const next = runner.claimOf(2, undefined, 1000);
+    t.after(() => next.release());
+    await next.inputs();
+    assert.equal(runner.disk.files.has(message), placed);
+  });
+}

@@ -17,7 +17,7 @@
 // On the old order (the lay after computerForClaim) the first test's build fails with the disk's 409, after the
 // Workspace's 60 s queue.
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -25,13 +25,23 @@ const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-sp
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { keptBefore, mayRefuseWrites } = await import("../dist/runner/kept-folder.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
-const { firstToolCall, KEY, mode2Run, putsOf, SKILL, SKILL_KEY } = await import("./fixtures/mode2-mounted-run.mjs");
+const { firstToolCall, KEY, mode2Run, putsOf, RUN, SKILL, SKILL_KEY } = await import("./fixtures/mode2-mounted-run.mjs");
+const { keptKeyOf } = await import("../dist/workspace/computer-kept.js");
 
 test("a kept computer may refuse the disk's writes unless its row says its folder is bound or synced", async () => {
   assert.deepEqual([undefined, {}, { folder: "archil" }, { folder: "sync" }, { folder: "bind" }].map(mayRefuseWrites), [true, true, true, false, false]);
   const unreadable = { get: async () => { throw new Error("the store is away"); } };
-  assert.equal(await keptBefore(unreadable, { runId: "run-1", epoch: 2 }), undefined);
-  assert.equal(await keptBefore(unreadable, { runId: "run-1", epoch: 1 }), undefined, "the first claim reads nothing");
+  assert.equal(await keptBefore(unreadable, { runId: "run-1", epoch: 2 }, 5), undefined);
+  assert.equal(await keptBefore(unreadable, { runId: "run-1", epoch: 1 }, 5), undefined, "the first claim reads nothing");
+});
+
+test("a kept row is the run's only when it says the run's own start", async () => {
+  const row = { provider: "e2b", kind: "sandbox", id: "c1", name: "c1", epoch: 1, until: Date.now() + 60_000 };
+  const of = (kept, startedAt) => keptBefore({ get: async () => kept }, { runId: "run-1", epoch: 2 }, startedAt);
+  assert.equal((await of({ ...row, started: 5 }, 5))?.id, "c1");
+  assert.equal(await of({ ...row, started: 4 }, 5), undefined, "an earlier run of the same id");
+  assert.equal(await of({ ...row, started: 5 }, undefined), undefined, "a start that cannot be read");
+  assert.equal(await of(row, undefined), undefined, "neither says a start");
 });
 
 for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch]]) {
@@ -147,6 +157,56 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
       assert.equal(run.mounts[0].releasedAt, undefined, "never ended");
     });
   }
+
+  // A row an earlier run of the same id left says nothing about this run's inputs.
+  test(`${name} in Mode 2: a kept row of an earlier run of the id does not stop the claim placing its inputs`, async (t) => {
+    const disk = new FakeArchilDisk();
+    const run = await mode2Run(t, { harness, disk });
+    const first = await run.claimNext(build, { leaseMs: 1 });
+    await first.spec.release();
+    const message = `${KEY}/inputs/message.md`;
+    assert.ok(disk.files.delete(message), "the first claim placed the message");
+    const { startedAt } = await run.deps.store.runs.get(RUN);
+    await run.deps.store.settings.put(keptKeyOf(RUN), { provider: "e2b", kind: "sandbox", id: "old", name: "old", epoch: 1, until: Date.now() + 60_000, folder: "archil", started: startedAt - 1 });
+    run.time.skewMs += 6_000;
+    await run.claimNext(build);
+    assert.ok(disk.files.has(message), "placed again");
+  });
+
+  // A template eval's case files, written at each claim where they are missing.
+  const CASE = "case/data.csv";
+  const evalFakes = () => ({ files: { [CASE]: "a,b\n" } });
+  const parkedRun = async (t, { synced = false, removed }) => {
+    const disk = new FakeArchilDisk();
+    const run = await mode2Run(t, { harness, disk, synced, deps: { evalFakes } });
+    const first = await run.claimNext(build, { leaseMs: 5_000, run: { incarnation: "inc-a" } });
+    await firstToolCall(first.spec);
+    assert.ok(disk.files.has(`${KEY}/${CASE}`), "the first claim wrote the case's file");
+    if (removed && synced) rmSync(join(run.scratch, CASE));
+    else if (removed) disk.files.delete(`${KEY}/${CASE}`);
+    await first.spec.release({ parked: "shutdown" });
+    run.time.skewMs += 6_000;
+    const second = await run.claimNext(build, { run: { incarnation: "inc-b" } });
+    await firstToolCall(second.spec);
+    assert.deepEqual(disk.refusedByDelegation, [], "no write was refused by the kept computer's mount");
+    assert.equal(Buffer.from(disk.files.get(`${KEY}/${CASE}`) ?? []).toString("utf8"), "a,b\n", "the case's file is on the disk");
+    return run;
+  };
+  test(`${name} in Mode 2: an eval run whose case files are unchanged takes its kept computer back`, async (t) => {
+    const run = await parkedRun(t, { removed: false });
+    assert.equal(run.mounts.length, 1, "the same computer");
+    assert.equal(run.mounts[0].releasedAt, undefined, "never ended");
+  });
+  test(`${name} in Mode 2: an eval run that removed a case file lets its kept computer go and writes the file`, async (t) => {
+    const run = await parkedRun(t, { removed: true });
+    assert.equal(run.mounts.length, 2, "a new computer");
+    assert.ok(run.mounts[0].releasedAt !== undefined, "the kept one was ended");
+  });
+  test(`${name} in Mode 2: an eval run on a synced folder that removed a case file has it again, in the computer and on the disk`, async (t) => {
+    const run = await parkedRun(t, { synced: true, removed: true });
+    assert.equal(run.mounts.length, 1, "the same computer");
+    assert.equal(readFileSync(join(run.scratch, CASE), "utf8"), "a,b\n");
+  });
 
   test(`${name} in Mode 2: a learning run reads its seed from the store and writes none of it to the disk`, async (t) => {
     const disk = new FakeArchilDisk();
