@@ -18,16 +18,16 @@ import type { GitHubConnectionView } from "./github-connection.js";
 import { HARNESSES } from "./harness.js";
 import { TOOL_KEY_ROWS } from "./key-words.js";
 import { harnessOf } from "./harness-table.js";
-import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_KEYS, MODEL_PROVIDER, providerModels, THINKING_LEVELS, type Tier } from "./model.js";
+import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_KEYS, MODEL_PROVIDER, providerModels, THINKING_LEVELS, type Tier, workflowNodes } from "./model.js";
 import { gatewayLists } from "./model-gateway.js";
 import { harnessModel } from "./runnable.js";
 import { isPinKeys, type PinKeys, type PinScalar, type PinValue } from "./tool-gate.js";
-import { formatToolName, isMcpName, isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpToolName, MONID_NAME_WORDS, parseToolName } from "./tool-names.js";
+import { formatToolName, isMcpName, isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpNameOf, mcpToolName, MONID_NAME_WORDS, parseToolName } from "./tool-names.js";
 import { pinIssues, sortedPin } from "./tool-plane.js";
 import { BASH_POLICIES, type BashPolicy } from "./bash-read-only.js";
 import { FAL_TOOL, falModelsIssues, falModelsOf } from "./fal-gateway-models.js";
 import { type FileSetting, fileIssues } from "./filed-tool.js";
-import { BOUND_TOOLS, toolOf } from "./tools.js";
+import { BOUND_TOOLS, toolOf, workflowTools } from "./tools.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { MOVE_FIELD } from "./trigger-composio.js";
 import { firedInput, sampleFiredInput, triggerBodyIssues } from "./triggers.js";
@@ -62,8 +62,9 @@ export const COMPUTER_ENTRIES = ["shell", "none"] as const;
 export type ComputerEntry = (typeof COMPUTER_ENTRIES)[number];
 const FIELDS = ["name", "display_name", "version", "description", "license", "author", "repository", "category", "tags", "harness", "model", "effort", "tools", "mcp", "tool_policy", "computer", "needs", "checkout", "parameters", "inputs", "secrets", "budget", "learning", "approvals", "triggers", "output", "workflow", "samples"];
 /** The manifest fields only an agentic package has: a workflow package's agent is its workflow, whose nodes carry their
- *  own tiers, tools, input and output (a workflow revision keeps none of these: validate.ts definitionIssues). */
-const AGENTIC_FIELDS = ["harness", "model", "effort", "tools", "mcp", "tool_policy", "computer", "needs", "checkout", "inputs", "output", "learning"] as const;
+ *  own tiers, tools, input and output (a workflow revision keeps none of these: validate.ts definitionIssues). `mcp` is no
+ *  such field: a step names its app's tool by the package's own name for it, and only the apply knows the saved server. */
+const AGENTIC_FIELDS = ["harness", "model", "effort", "tools", "tool_policy", "computer", "needs", "checkout", "inputs", "output", "learning"] as const;
 /** What a package is for, shown on a marketplace page and the console's list: display only, never applied. */
 export const CATEGORIES = ["engineering", "security", "sales", "marketing", "research", "finance", "operations", "compliance", "personal"] as const;
 const TAG = /^[a-z0-9-]{1,32}$/;
@@ -832,11 +833,14 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true, 
     if (isObject(need) && need.toolkit !== undefined && (typeof need.toolkit !== "string" || !MCP_SERVER_NAME.test(need.toolkit))) bad(MANIFEST, `mcp[${i}].toolkit ${JSON.stringify(need.toolkit)} is not a toolkit name: ${MCP_SERVER_NAME.source}, the MCP server name rule, since the package names its tools mcp:<toolkit>/<tool>`);
     else if (!ok) bad(MANIFEST, `mcp[${i}] is {source: ${MCP_SOURCES.join(" | ")}, toolkit: the toolkit its tools come from, the name the package calls them by (mcp:<toolkit>/<tool>, ${MCP_SERVER_NAME.source}), tools: its tool names (${MCP_TOOL_NAME.source}), none twice, required?: true or false, reason?: one line of at most ${MAX_REASON} characters on why the agent needs them, allow?: the tools of its tools it asks the owner to allow, pin?: {<tool>: {<argument>: <value>}}, file?: {<tool>: {folder, show}}}`);
     else if (need.source === "github" && need.toolkit !== "github") bad(MANIFEST, `mcp[${i}]: a github source's toolkit is github (GitHub's MCP server), not ${need.toolkit as string}`);
+    // A step names its tool for good, so a workflow has no step to go on without: each app is needed, and its answer whole.
+    else if (flowPackage && need.required === false) bad(MANIFEST, `mcp[${i}]: a workflow package needs every toolkit it lists, since a step names its tool for good. Leave required out`);
+    else if (flowPackage && file !== undefined) bad(MANIFEST, `mcp[${i}]: a workflow package files no answer: the next step reads it whole. Leave file out`);
     else if (mcp.some((m) => m.toolkit === need.toolkit)) bad(MANIFEST, `mcp[${i}]: the toolkit ${need.toolkit as string} is listed twice: its tools are all mcp:${need.toolkit as string}/<tool>, so they are one entry`);
     else {
       const pinned = pinOf(pin, need.toolkit as string, names as string[], `mcp[${i}].pin`, (message) => bad(MANIFEST, message));
       const filed = file === undefined ? undefined : fileOf(file, names as string[], `mcp[${i}].file`, (message) => bad(MANIFEST, message));
-      mcp.push({ source: need.source as McpSource, toolkit: need.toolkit as string, tools: names as string[], required: need.required === true, ...(typeof reason === "string" ? { reason } : {}), allow: allow as string[], pin: pinned, ...(filed && Object.keys(filed).length ? { file: filed } : {}) });
+      mcp.push({ source: need.source as McpSource, toolkit: need.toolkit as string, tools: names as string[], required: flowPackage || need.required === true, ...(typeof reason === "string" ? { reason } : {}), allow: allow as string[], pin: pinned, ...(filed && Object.keys(filed).length ? { file: filed } : {}) });
     }
   }
   // A policy by tool: bash's (bash-read-only.ts), on a package that grants bash or names no tools (a new agent's tools,
@@ -1255,7 +1259,8 @@ export async function workflowTriggerInputIssues(workflow: Json, made: readonly 
  *  (readPackage) but asynchronously, since the DSL loads on use: its workflow compiled with each parameter's default or a
  *  sample, checked as a save checks a workflow revision (workflow-run.ts workflowIssues: the DSL's checks and the durable
  *  runner's refusal), each at its path in the workflow's file, and again with other samples, so that what only the
- *  samples make is the apply's; then each trigger's input against the workflow's input. None for an agentic package. */
+ *  samples make is the apply's; then the MCP tools its steps name against the ones its `mcp` lists, and each trigger's
+ *  input against the workflow's input. None for an agentic package. */
 export async function workflowPackageProblems(p: Package): Promise<string[]> {
   if (!p.workflow) return [];
   const fields = fieldsOf(p.parameters);
@@ -1273,6 +1278,19 @@ export async function workflowPackageProblems(p: Package): Promise<string[]> {
   const again = unset && issues.length ? new Set((await workflowIssues(workflowOf(compiled(p, otherSamplesOf(fields), { mcp: [], defaultTools: [], grants: [] })))).issues.map(key)) : undefined;
   const own = again ? issues.filter((issue) => again.has(key(issue))) : issues;
   if (own.length) return own.map(({ path, message }) => `${p.workflowFile}${path}: ${message}`);
+  // What the apply asks the owner to allow is what `mcp` lists, so it is the tools the steps name: none missing, which would
+  // name a server no apply maps, and none beside them, which would ask for a tool nothing uses. A toolkit a trigger listens
+  // to is listed for its server, whether a step uses it or not.
+  const { inspectWorkflow, validateWorkflow } = await import("@parcha/agentrun-dsl");
+  const { nodes, calls } = workflowTools(workflowNodes(workflow, inspectWorkflow(workflow as never)));
+  const named = [...new Set([...nodes, ...calls])].filter(isMcpName);
+  const listed = p.mcp.flatMap(({ toolkit, tools }) => tools.map((tool) => mcpToolName(toolkit, tool)));
+  const heard = p.triggers.flatMap(({ source }) => (isObject(source) && source.kind === "composio" ? [source.server] : []));
+  const apart = [
+    ...named.filter((tool) => !listed.includes(tool)).map((tool) => `${p.workflowFile}: a step names ${tool}, which ${MANIFEST}'s mcp does not list: add it to its toolkit's tools`),
+    ...listed.filter((tool) => !named.includes(tool) && !heard.includes(mcpNameOf(tool)?.server)).map((tool) => `${MANIFEST}: mcp lists ${tool}, which no step of ${p.workflowFile} names: take it out`),
+  ];
+  if (apart.length) return apart;
   // A trigger whose input takes a parameter with no default holds a sample here, never the owner's value: what hangs on
   // the value (a length, a pattern, a choice) is the apply's, which checks the input again with the value given. So only
   // a trigger whose input this check knows whole is refused here.
@@ -1280,7 +1298,6 @@ export async function workflowPackageProblems(p: Package): Promise<string[]> {
     const target = p.triggers[i]?.target;
     return strings(isObject(target) ? target.input : undefined).some((text) => [...text.matchAll(PLACEHOLDER)].some((m) => Object.hasOwn(fields, m[1]!) && fields[m[1]!]!.default === undefined));
   };
-  const { validateWorkflow } = await import("@parcha/agentrun-dsl");
   const samples = (p.samples ?? []).flatMap((sample, i) => {
     const checked = validateWorkflow(workflow as never, { executeCode: false, input: sample.input });
     return checked.ok ? [] : [`${MANIFEST}: samples[${i}].input: the workflow does not take it: ${checked.issues.map((issue) => `${issue.message}${issue.path ? ` (at ${issue.path})` : ""}`).join("; ")}`];
@@ -1686,14 +1703,18 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   for (const { server, file } of chosen.mcp) for (const [tool, setting] of Object.entries(file ?? {})) settings[mcpToolName(server, tool)] = { ...settings[mcpToolName(server, tool)], file: { folder: setting.folder, show: [...setting.show] } };
   // A workflow package's agent is its workflow, each placeholder in its text filled as the instructions' are: a workflow
   // revision keeps no instructions, model, skills or tools of its own (its nodes carry theirs, and its run binds the tools
-  // they name: tools.ts grantedTools), so its definition is the workflow, the budget and the approvals alone.
+  // they name: tools.ts grantedTools), so its definition is the workflow, the settings of the MCP tools its steps name, the
+  // budget and the approvals alone. A step's tool is bound whether the owner ticked it or not, so one left unticked is
+  // denied: its run is refused naming it, under approvals `never` too, until the owner allows it.
   if (p.workflow) {
+    for (const name of chosen.mcp.flatMap(({ server, tools }) => tools.map((tool) => mcpToolName(server, tool)))) if (!granted.includes(name)) settings[name] = { ...settings[name], permission: "deny" };
     const definition = {
       name: p.displayName ? filled(p.displayName, parameters) : p.name, description: p.description, workflow: filled(p.workflow, parameters),
+      ...(Object.keys(settings).length ? { tool_settings: settings } : {}),
       ...(p.budget?.per_run_usd ? { max_cost_usd: p.budget.per_run_usd } : {}), ...(p.budget?.max_requests ? { max_requests: p.budget.max_requests } : {}),
       ...(chosen.approvals === "never" ? { approvals: "never" } : {}),
     };
-    return { agent: { definition, skills: {} }, triggers: p.triggers.map((trigger) => triggerFilled(trigger, parameters)), unpinned: [] };
+    return { agent: { definition, skills: {} }, triggers: p.triggers.map((trigger) => triggerFilled(trigger, parameters)), unpinned };
   }
   const definition = {
     name: p.displayName ? filled(p.displayName, parameters) : p.name, description: p.description, instructions: filled(p.instructions, parameters),
@@ -1780,9 +1801,12 @@ export function onServerNames(text: string, servers: Readonly<Record<string, str
 
 /** `p` as the agent an apply makes on `servers` sees it: its instructions and each skill file with the package's tool
  *  names on the saved servers' (onServerNames), and each composio trigger's server, its need's toolkit, the saved server
- *  that need resolved to (onServerTrigger). Nothing else of it names a server: its pins and allow are by tool. */
+ *  that need resolved to (onServerTrigger). A workflow package's workflow is read so too, the tools its steps name and what
+ *  its texts say of them alike. Nothing else of it names a server: its pins and allow are by tool. */
 export function onServers(p: Package, servers: Readonly<Record<string, string>>): Package {
-  return { ...p, instructions: onServerNames(p.instructions, servers), skills: Object.fromEntries(Object.entries(p.skills).map(([path, text]) => [path, onServerNames(text, servers)])), triggers: p.triggers.map((trigger) => onServerTrigger(trigger, servers)) };
+  const onThem = (value: unknown): unknown => (typeof value === "string" ? onServerNames(value, servers) : Array.isArray(value) ? value.map(onThem)
+    : isObject(value) ? Object.fromEntries(Object.entries(value).map(([key, one]) => [key, onThem(one)])) : value);
+  return { ...p, ...(p.workflow ? { workflow: onThem(p.workflow) as Json } : {}), instructions: onServerNames(p.instructions, servers), skills: Object.fromEntries(Object.entries(p.skills).map(([path, text]) => [path, onServerNames(text, servers)])), triggers: p.triggers.map((trigger) => onServerTrigger(trigger, servers)) };
 }
 
 /** Trigger `trigger` on the saved servers of `servers` ({toolkit: saved name}): a composio one's `source.server`, the
