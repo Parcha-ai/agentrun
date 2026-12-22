@@ -481,11 +481,15 @@ export async function refuseSaidWhileEarlierRunner(runners: Pick<Runners, "live"
 }
 
 /** The first release whose runners run each harness added since runners said their build (runners.version), by the id
- *  its entry registers: agy from 0.1.0-beta.105, the first image it is baked into (#4604). A runner of an earlier build
+ *  its entry registers: agy from 0.1.0-beta.105, the first image it is baked into (#4604); Muse from
+ *  0.1.0-beta.1180, a few releases past the latest as it was added, so none without it counts. A runner of an earlier build
  *  refuses its claim of one, and the run fails for good (harness_not_allowed): in a deploy that rolls the server before
  *  its runners, the server offers the harness while they cannot run it. A harness added later is named here, by the
  *  release that carries it, before that release is tagged. A harness not named here runs on every runner. */
-export const HARNESS_FLOORS: ReadonlyMap<string, string> = new Map([["agy", "0.1.0-beta.105"]]);
+export const HARNESS_FLOORS: ReadonlyMap<string, string> = new Map([
+  ["agy", "0.1.0-beta.105"],
+  ["muse", "0.1.0-beta.1180"],
+]);
 
 /** Whether a runner whose row says `version` runs `harness` on a server of build `server` (RUNNER_VERSION): one with no
  *  floor (HARNESS_FLOORS), on any runner; else on a runner of the server's own build, or one that knows the floor by

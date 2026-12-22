@@ -1,20 +1,21 @@
 // serve's one debug switch for the ACP adapter, AGENTRUN_LOG=debug, reaches the adapter every ACP entry of the harness
-// table builds, whichever way the entry builds it: the built-in Goose's (gooseLaunch, gooseAdapter) and agy's (agyLaunch,
-// agyAdapter), the built-in Cursor's and a plan-billed recipe's (acpEntryOf's plan branch), a proxy-billed recipe's (its
+// table builds, whichever way the entry builds it: the built-in Goose's (gooseLaunch, gooseAdapter), agy's (agyLaunch,
+// agyAdapter) and Muse's (museLaunch, museAdapter), the built-in Cursor's and a plan-billed recipe's (acpEntryOf's plan branch), a proxy-billed recipe's (its
 // proxy branch). Unset, it reaches none. The test walks the table: an entry it does not know (a new ACP entry) fails it
 // until it is walked too.
 // What reached each adapter is read from the package itself: a hook hands serve's loader (acp-package.ts) the package
 // with each adapter factory recording its options (fixtures/acp-recording.mjs), before serve loads it.
-// No real release is needed, so it runs anywhere: Goose, Cursor and agy are built on stand-ins installed where their
-// installs go, pinned in that package by their own digests (its GOOSE_PIN, CURSOR_PIN and AGY_PIN). Serve's checks run
-// unchanged on them: Goose's and agy's binary sha256 and Cursor's tree digest against the pin, before their launches
-// reach a factory.
+// No real release is needed, so it runs anywhere: Goose, Cursor, agy and Muse are built on stand-ins installed where
+// their installs go, pinned in that package by their own digests (its GOOSE_PIN, CURSOR_PIN, AGY_PIN and MUSE_PIN).
+// Serve's checks run unchanged on them: Goose's, agy's and Muse's binary sha256 and Cursor's tree digest against the pin,
+// before their launches reach a factory.
 // A stand-in changed after it was pinned is refused by them before any factory is called: the injected pins let no
 // stand-in through by themselves.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -41,10 +42,20 @@ const NATIVE = ["pi", "claude-agent", "codex", "opencode"];
 const MODEL = "claude-sonnet-5-5";
 /** agy's model: a Gemini model of serve's gateway (harness-agy.ts agyModel). */
 const GEMINI = { provider: "agent-model", modelId: "gemini-4-neon" };
+/** Muse's: a Meta model of serve's gateway, on the Responses API (harness-muse.ts museModel). */
+const META = { provider: "agent-model", modelId: "muse-spark-1.3" };
 const AGENT = new URL("./fixtures/model-acp-agent.mjs", import.meta.url).pathname;
 const PLATFORM = archivePlatform();
 const URL_OF = "https://releases.example.invalid/model-agent-1.0.0.tar.bz2";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+/** A gateway on loopback that lists `ids` at GET /v1/models. */
+async function gateway(t, ids) {
+  const server = createServer((req, res) => res.end(JSON.stringify(req.url === "/v1/models" ? { data: ids.map((id) => ({ id })) } : {})));
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}`;
+}
 
 /** The stand-in agent's release (harness-recipe.test.mjs's): `./agent`, a script that runs it, in a .tar.bz2. */
 async function release(t) {
@@ -112,7 +123,7 @@ async function walk(env, value) {
   for (const id of Object.keys(table).filter((one) => !NATIVE.includes(one)).sort()) {
     calls.length = 0;
     const wire = table[id].facts?.wire;
-    const model = wire === "anthropic-messages" ? { provider: "anthropic", modelId: MODEL } : wire === "gemini-generate" ? GEMINI : { provider: id, modelId: "default" };
+    const model = wire === "anthropic-messages" ? { provider: "anthropic", modelId: MODEL } : wire === "gemini-generate" ? GEMINI : wire === "openai-responses" ? META : { provider: id, modelId: "default" };
     try {
       await table[id].adapter(env, { model, models: { getModel: () => undefined } });
     } catch (error) {
@@ -131,6 +142,7 @@ test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness tabl
   await standIn(data, "goose", recording.GOOSE_PIN, "goose");
   await standIn(data, "cursor", recording.CURSOR_PIN, "dist-package/cursor-agent", true);
   await standIn(data, "agy", recording.AGY_PIN, "antigravity");
+  await standIn(data, "muse", recording.MUSE_PIN, "muse");
   const built = await release(t);
   const proxy = await installed(t, data, built, recipeOf(built));
   const plan = await installed(t, data, built, recipeOf(built, {
@@ -149,11 +161,87 @@ test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness tabl
     cursor: [["acpAdapter", debug]],
     goose: [["gooseAdapter", debug]],
     "model-agent": [["acpAdapter", debug]],
+    muse: [["museAdapter", debug]],
     "plan-agent": [["acpAdapter", debug]],
   });
   assert.deepEqual(await walk(env, "debug"), expect(true));
   assert.deepEqual(await walk(env, undefined), expect(false));
   assert.deepEqual(await walk(env, "quiet"), expect(false));
+});
+
+test("Muse on a gateway of other models: its proxy is given the model's own output ceiling here, and a person is offered the models Muse runs", { timeout: 60_000 }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
+  const data = join(await scratch(t), "agents");
+  await standIn(data, "muse", recording.MUSE_PIN, "muse");
+  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key", AGENT_MODEL: "openai/gpt-6.1-sol", AGENT_MODEL_FAST: "openai/gpt-6-luna" };
+  const calls = (globalThis[RECORDS] ??= []);
+  // Muse asks 128,000 of every model: held to what the gateway's model takes here, the most a model of it does included.
+  for (const maxTokens of [16_384, 32_000, 64_000, undefined]) {
+    calls.length = 0;
+    await harnessTable(env).muse.adapter(env, { model: META, models: { getModel: () => ({ maxTokens }) } });
+    assert.deepEqual(calls.map((call) => [call.factory, call.maxOutputTokens]), [["museAdapter", maxTokens]]);
+  }
+  const { harnessOffers } = await import("../dist/harness.js");
+  const runs = ["agent-model/muse-spark-1.3", "agent-model/muse-ember-1.1", "agent-model/muse-ember-1.0"];
+  const offered = async (listed) => {
+    const offer = (await harnessOffers({ ...env, AGENT_MODEL_BASE_URL: await gateway(t, listed) })).find((one) => one.id === "muse");
+    return [offer?.available, offer?.default_model, offer?.models, offer?.ready_models];
+  };
+  assert.deepEqual(await offered(["muse-spark-1.3", "muse-ember-1.1", "muse-ember-1.0", "gpt-6-luna"]), [true, runs[0], runs, runs]);
+  // A gateway that serves one of the three: that one alone is offered, and Spark, its default, is none here.
+  assert.deepEqual(await offered(["muse-ember-1.1", "gpt-6-luna"]), [true, null, [runs[1]], [runs[1]]]);
+  // One whose list can't be read as the offers are made: all three stay offered, and it is asked once, not once for each
+  // model, so one that hangs holds the start for one timeout.
+  let asked = 0;
+  const down = createServer((_req, res) => (asked++, res.writeHead(500).end()));
+  await new Promise((done) => down.listen(0, "127.0.0.1", done));
+  t.after(() => down.close());
+  const unread = (await harnessOffers({ ...env, AGENT_MODEL_BASE_URL: `http://127.0.0.1:${down.address().port}` })).find((one) => one.id === "muse");
+  assert.equal(asked, 1);
+  assert.deepEqual([unread?.default_model, unread?.models, unread?.ready_models], [runs[0], runs, runs]);
+});
+
+test("on serve's gateway, Goose's, agy's and Muse's proxies are given the headers that name the run and its attempt; on a provider's own endpoint, none", { timeout: 60_000 }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
+  const { attemptTag, gatewayHeadersOf, REQUEST_METADATA_ENV, REQUEST_TAGS_HEADER, requestMetadataOf } = await import("../dist/request-metadata.js");
+  const data = join(await scratch(t), "agents");
+  await standIn(data, "goose", recording.GOOSE_PIN, "goose");
+  await standIn(data, "agy", recording.AGY_PIN, "antigravity");
+  await standIn(data, "muse", recording.MUSE_PIN, "muse");
+  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key", ANTHROPIC_API_KEY: "fake-test-key", [REQUEST_METADATA_ENV]: JSON.stringify(requestMetadataOf({ runId: "run_1", turn: 1, attempt: 2 })) };
+  const headers = gatewayHeadersOf(env);
+  assert.equal(headers?.[REQUEST_TAGS_HEADER], attemptTag(2));
+  const calls = (globalThis[RECORDS] ??= []);
+  const given = async (id, model) => {
+    calls.length = 0;
+    await harnessTable(env)[id].adapter(env, { model, models: { getModel: () => undefined } });
+    return calls.map((call) => call.headers);
+  };
+  assert.deepEqual(await given("muse", META), [headers]);
+  assert.deepEqual(await given("agy", GEMINI), [headers]);
+  assert.deepEqual(await given("goose", { provider: "agent-model", modelId: MODEL }), [headers]);
+  assert.deepEqual(await given("goose", { provider: "anthropic", modelId: MODEL }), [undefined]);
+});
+
+test("a held run whose model was refused at its create still gets its adapter, so its claim holds the computer: agy's and Muse's are given a model of their own; a run that is not held is refused the same model", { timeout: 60_000 }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
+  const data = join(await scratch(t), "agents");
+  await standIn(data, "agy", recording.AGY_PIN, "antigravity");
+  await standIn(data, "muse", recording.MUSE_PIN, "muse");
+  // No gateway and no key: what refused the model at the create.
+  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data };
+  const calls = (globalThis[RECORDS] ??= []);
+  const models = { getModel: () => undefined };
+  for (const [id, factory, own] of [["agy", "agyAdapter", recording.AGY_MODELS[0]], ["muse", "museAdapter", recording.MUSE_MODELS[0]]]) {
+    // As its claim names it (heldModelOf): a revision that names no model, and one that names another harness's.
+    for (const model of [{ provider: "none", modelId: "none" }, { provider: "openai", modelId: "gpt-6.1-sol" }]) {
+      calls.length = 0;
+      await harnessTable(env)[id].adapter(env, { model, models, heldRefusal: "No model here." });
+      assert.deepEqual(calls.map((call) => [call.factory, call.model]), [[factory, own]]);
+    }
+    const gated = { ...env, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key" };
+    await assert.rejects(harnessTable(gated)[id].adapter(gated, { model: { provider: "agent-model", modelId: "none" }, models }), /"none" is not one/);
+  }
 });
 
 test("a stand-in whose files no longer match its pin is refused by serve's own check before any adapter is made: Goose's binary changed after its sha256 was pinned, a file of Cursor's tree changed after its digest was pinned", { timeout: 60_000 }, async (t) => {

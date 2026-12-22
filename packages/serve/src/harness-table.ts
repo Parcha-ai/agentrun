@@ -16,8 +16,9 @@ import type { AcpProxy, AcpRecipe } from "@parcha/agentrun-harness-acp";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { AGY_FACTS, CURSOR_FACTS, GOOSE_FACTS } from "./adapter-facts.js";
+import { AGY_FACTS, CURSOR_FACTS, GOOSE_FACTS, MUSE_FACTS } from "./adapter-facts.js";
 import { agyHidden, agyMissing, agyModel, agyOwnedLook } from "./harness-agy.js";
+import { museHidden, museMissing, museModel, museModels, museOwnedLook, museServed } from "./harness-muse.js";
 import { ACP_PACKAGE, acpPackage } from "./acp-package.js";
 import { gooseHidden, gooseMissing } from "./harness-goose.js";
 import type { OwnerMissing } from "./harness-owned.js";
@@ -87,6 +88,9 @@ export interface HarnessEntry {
   /** Its model for `ref` (a revision's; none, this host's default for it). Undefined where its model is its own and it
    *  does not run here (`available` false): the harness says why. */
   model(env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean): Promise<ModelChoice | undefined>;
+  /** The models a person may pick for it (model-form.ts pickerCandidates), as `provider/model-id`, for a harness that runs
+   *  a list of its own (Muse's) whatever models this host names. Absent: those this host's keys and settings give it. */
+  offers?(env: NodeJS.ProcessEnv): readonly string[];
   /** The catalog entry a run of `model` is capped and priced by. */
   priceModel(env: NodeJS.ProcessEnv, model: AdapterNeeds["model"]): AdapterNeeds["model"];
   /** Why it cannot run here, of the model `given` names (with none, a model of its wire's vendor): its package and pins,
@@ -123,13 +127,13 @@ export interface HarnessEntry {
 }
 
 /** What one run of a module's adapter harness is given (HarnessModuleKit.adapterEntry): the model as its provider names it,
- *  where the session's proxy forwards it (origin, credential, auth, and `gateway` where serve's gateway is LiteLLM by its
+ *  where the session's proxy forwards it (origin, credential, auth, `headers` each request on serve's gateway carries, its run and attempt, and `gateway` where serve's gateway is LiteLLM by its
  *  configuration: ModelProxyOptions.gateway), the price of a request's usage, a log, the
  *  confinement its process starts under, and the skills it loads itself. serve chooses each from the run's model and
  *  this server's keys (providerFor), as it does for the built-in harnesses. */
 export interface ModuleLaunch {
   readonly model: string;
-  readonly provider: { readonly origin: string; readonly credential: () => string | Promise<string>; readonly auth?: "bearer" | "x-api-key"; readonly gateway?: "litellm" };
+  readonly provider: { readonly origin: string; readonly credential: () => string | Promise<string>; readonly auth?: "bearer" | "x-api-key"; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm" };
   /** What the session's proxy forwards with, for a model the route translates onto the harness's wire (an Ollama model on
    *  Anthropic's Messages: provider.ts routedProvider): the route's own fetch, answering at `provider.origin`. A module
    *  hands it to its model proxy (startModelProxy's `fetch`); absent, the network. */
@@ -137,9 +141,16 @@ export interface ModuleLaunch {
   /** The most output tokens a request may ask, for a gateway model that takes less than a harness asks (adapters.ts
    *  loweredCeiling): a module hands it to its model proxy, which holds each request to it. */
   readonly maxOutputTokens?: number;
+  /** The most output tokens this server lets a request of a gateway model ask (adapters.ts routedLimits), whatever it
+   *  is: for a harness that asks more than 32,000 of its own, whose model proxy holds each request to it. Absent for a
+   *  model that is not the gateway's. */
+  readonly gatewayCeiling?: number;
   readonly price: (model: string, usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }) => number | null;
   readonly log: (message: string, fields?: Record<string, unknown>) => void;
   readonly confine?: AdapterNeeds["confine"];
+  /** Set for a held run its model kept from running (AdapterNeeds.heldRefusal): its agent never starts, and `model` may
+   *  be one the harness does not run, or none (`none`). A package that refuses such a model is given one of its own. */
+  readonly held?: true;
   /** The run's skills its skillCheck accepted, taken out of the prompt for the harness to load itself; only with a
    *  skillCheck (adapterEntry's), and only when the run has some. */
   readonly skills?: AdapterNeeds["skills"];
@@ -296,7 +307,7 @@ function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs:
  *  throws is a HarnessUnavailable with the fix its code names in the facts (fixOf: install, pins). */
 function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => AgentAdapter | Promise<AgentAdapter>, { missing }: ModuleChecks, host: AcpEntryHost = {}) {
   return async (env: NodeJS.ProcessEnv, needs: AdapterNeeds): Promise<AgentAdapter> => {
-    const { fixOf, harnessLog, loweredCeiling, priceOf, providerOf } = await import("./adapters.js");
+    const { fixOf, harnessLog, loweredCeiling, priceOf, providerOf, routedLimits } = await import("./adapters.js");
     const unavailable = (error: unknown) => (error instanceof HarnessUnavailable ? error : new HarnessUnavailable((error as Error).message, fixOf(facts, error)));
     // What no key fixes is said first (a binary): a refusal for it names no key.
     let lacks: string | undefined;
@@ -310,15 +321,18 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
     // A person's Claude Code login is its CLI's alone (claude-login.ts): no request of this harness goes on it; a key of
     // its wire's vendor's, or OpenRouter's, runs it.
     if (provider.login) throw new HarnessUnavailable(`${facts.label} runs on a model key: Claude Code's login on this machine is its CLI's alone.`, undefined, [wireOf(facts.wire)!.key, "OPENROUTER_API_KEY"]);
+    const ceiling = routedLimits({}, needs).maxOutputTokens;
     try {
       return await build({
         model: provider.modelId,
-        provider: { origin: provider.origin, credential: provider.credential, ...(provider.auth ? { auth: provider.auth } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) },
+        provider: { origin: provider.origin, credential: provider.credential, ...(provider.auth ? { auth: provider.auth } : {}), ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) },
         ...(provider.fetch ? { fetch: provider.fetch } : {}),
         ...loweredCeiling(needs),
+        ...(ceiling ? { gatewayCeiling: ceiling } : {}),
         price: priceOf({ ...needs, model: provider.priceModel }),
         log: host.log ?? harnessLog(facts.id, env, undefined, needs.redact),
         ...(needs.confine ? { confine: needs.confine } : {}),
+        ...(needs.heldRefusal !== undefined ? { held: true as const } : {}),
         ...(needs.skills?.length ? { skills: needs.skills } : {}),
         env,
       });
@@ -513,7 +527,7 @@ const MODULE_KIT: HarnessModuleKit = Object.freeze<HarnessModuleKit>({
   acpEntry: (options) => acpProxyEntryOf(options),
 });
 
-/** Why an owner-installed harness (Goose, agy) cannot run here (harness-owned.ts `missing`: not installed, or not the
+/** Why an owner-installed harness (Goose, agy, Muse) cannot run here (harness-owned.ts `missing`: not installed, or not the
  *  pinned binary) as an error of its code, so moduleAdapter refuses it with the install fix its facts name. */
 const ownerRefused = (missing: OwnerMissing): Error => Object.assign(new Error(missing.message), { code: missing.code });
 
@@ -539,8 +553,9 @@ async function gooseLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
 async function agyLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
   const found = await agyMissing(launch.env);
   if ("missing" in found) throw ownerRefused(found.missing);
-  return acpPackage()!.agyAdapter!({
-    binary: found.binary, sha256: found.sha256, model: launch.model, provider: launch.provider, price: launch.price, log: launch.log,
+  const acp = acpPackage()!;
+  return acp.agyAdapter!({
+    binary: found.binary, sha256: found.sha256, model: launch.held ? acp.AGY_MODELS![0]! : launch.model, provider: launch.provider, price: launch.price, log: launch.log,
     ...(launch.confine ? { confine: launch.confine } : {}),
     ...(launch.fetch ? { fetch: launch.fetch } : {}),
   });
@@ -573,6 +588,48 @@ function agyEntryOf(facts: AdapterFacts): HarnessEntry {
     },
     // The runner's look at the image's install of it, for its claim's own process (runner/harness-look.ts).
     ownedLook: (env: NodeJS.ProcessEnv) => agyOwnedLook(env),
+  });
+}
+
+/** Muse's adapter for one run: as agy's (agyLaunch), its package's museAdapter on the binary its owner installed
+ *  (`agentrun harness install muse`), looked up and verified again. Its model goes to serve's gateway on the Responses
+ *  API (providerFor), through a model proxy of its own, which holds each request to the model's ceiling here: Muse asks
+ *  128,000 tokens of every model. */
+async function museLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
+  const found = await museMissing(launch.env);
+  if ("missing" in found) throw ownerRefused(found.missing);
+  const acp = acpPackage()!;
+  return acp.museAdapter!({
+    binary: found.binary, sha256: found.sha256, model: launch.held ? acp.MUSE_MODELS![0]! : launch.model, provider: launch.provider, price: launch.price, log: launch.log,
+    ...(launch.gatewayCeiling ? { maxOutputTokens: launch.gatewayCeiling } : {}),
+    ...(launch.confine ? { confine: launch.confine } : {}),
+  });
+}
+
+/** Muse's entry: as agy's (agyEntryOf), its model a Meta model of serve's gateway alone, one its package lists, the
+ *  first by default (harness-muse.ts museModel); its start's probe asks of that default. */
+function museEntryOf(facts: AdapterFacts): HarnessEntry {
+  const base = moduleEntryOf(facts, museLaunch, {
+    missing: async (env) => {
+      const found = await museMissing(env);
+      if ("missing" in found) throw ownerRefused(found.missing);
+      return undefined;
+    },
+    promises: ACP_PROMISES,
+    // Read when called, as agy's: harness-muse's import of model.js reaches this table while it is still loading.
+    hidden: (env) => museHidden(env),
+  });
+  return Object.freeze({
+    ...base,
+    // Whether the gateway lists the model is asked where the model is chosen (museServed), never here.
+    runs: (env: NodeJS.ProcessEnv, model: string) => "model" in museModel(env, model),
+    offers: () => museModels().map((id) => `${MODEL_PROVIDER}/${id}`),
+    model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? museServed(env, ref) : undefined),
+    refusal: (env: NodeJS.ProcessEnv, given: AdapterNeeds | undefined, options: { atStart: boolean }) => {
+      const chosen = given ? undefined : museModel(env, undefined);
+      return base.refusal(env, given ?? (chosen && "model" in chosen ? { model: chosen.model, models: { getModel: () => undefined } } : undefined), options);
+    },
+    ownedLook: (env: NodeJS.ProcessEnv) => museOwnedLook(env),
   });
 }
 
@@ -668,6 +725,9 @@ const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
   // harness install agy`, harness-agy.ts); listed only once it is installed and verified, and its model only a Gemini
   // model of serve's gateway.
   ...(AGY_FACTS ? { [AGY_FACTS.id]: agyEntryOf(AGY_FACTS) } : {}),
+  // Muse Code, over ACP, where the same package has it: as agy, installed by its owner (`agentrun harness install
+  // muse`, harness-muse.ts), listed once installed and verified, its model only a Meta model of serve's gateway.
+  ...(MUSE_FACTS ? { [MUSE_FACTS.id]: museEntryOf(MUSE_FACTS) } : {}),
 } as Record<HarnessId, HarnessEntry>);
 
 /** The ids of the harnesses this server has built in (Goose and Cursor where their package is beside it, as a recipe

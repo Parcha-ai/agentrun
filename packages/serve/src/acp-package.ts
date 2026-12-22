@@ -29,6 +29,14 @@ export type AcpPackage = {
   readonly AGY_NOT_INSTALLED?: string;
   readonly AGY_MODELS?: readonly string[];
   agyAdapter?(options: Record<string, unknown>): AgentAdapter;
+  /** Muse Code: its facts, pin, install line, not-installed code, the gateway's Meta models it runs (the first its
+   *  default) and its adapter. Absent from a package older than it. */
+  readonly museFacts?: AdapterFacts;
+  readonly MUSE_PIN?: AcpPin;
+  readonly MUSE_INSTALL?: string;
+  readonly MUSE_NOT_INSTALLED?: string;
+  readonly MUSE_MODELS?: readonly string[];
+  museAdapter?(options: Record<string, unknown>): AgentAdapter;
   readonly CURSOR_INSTALL: string;
   readonly CURSOR_CODES: { readonly headlessDisabled: string; readonly notInstalled: string };
   readonly CURSOR_LIMITS: { readonly maxTurns: number; readonly maxToolCalls: number };
@@ -87,7 +95,7 @@ function withDebug(pkg: AcpPackage): AcpPackage {
 }
 
 /** The package's harness facts alone (its `harness-facts` entry): what the harness table lists at load. */
-export type AcpFacts = Pick<AcpPackage, "gooseFacts" | "cursorFacts" | "agyFacts">;
+export type AcpFacts = Pick<AcpPackage, "gooseFacts" | "cursorFacts" | "agyFacts" | "museFacts">;
 let facts: AcpFacts | null | undefined;
 
 /** The ACP harnesses' facts, or undefined where the package is not installed beside serve: from its `harness-facts`

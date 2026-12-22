@@ -1,0 +1,24 @@
+{
+  "id": "muse",
+  "label": "Muse Code",
+  "args": ["acp", "--disable-shell", "--disable-write", "--trust-workspace"],
+  "env": {
+    "MUSE_NO_AUTO_UPDATE": "1",
+    "MUSE_SHELL_DROP_META_API_KEY": "1",
+    "MUSE_DISABLE_APPROVAL_JUDGE": "1",
+    "TBH_LINUX_SANDBOX_EXE": "/nonexistent/agentrun-no-sandbox",
+    "HTTPS_PROXY": "http://127.0.0.1:9",
+    "HTTP_PROXY": "http://127.0.0.1:9",
+    "https_proxy": "http://127.0.0.1:9",
+    "http_proxy": "http://127.0.0.1:9",
+    "NO_PROXY": "127.0.0.1,localhost",
+    "no_proxy": "127.0.0.1,localhost"
+  },
+  "announces": { "tool": "name", "prefix": "mcp__agentrun__" },
+  "state": [".local/share/muse/sessions"],
+  "declares": { "load": true, "mcp": "http" },
+  "quirks": { "permissionTie": "toolCallId", "tieKinds": { "write": "edit", "edit": "edit", "bash": "execute", "web_fetch": "fetch" }, "workMarker": ".git" },
+  "ownTools": "refused",
+  "work": "fresh",
+  "billing": { "kind": "proxy" }
+}
