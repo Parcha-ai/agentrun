@@ -6,7 +6,8 @@
 // opt-in and none under a bash policy.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -23,7 +24,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 import { hookServer } from "./trigger-support.mjs";
 
-const { GITHUB_CREDENTIAL_HELPER, githubCommandEnv, operatorGithubTokens, RENEW_UNDER_MS, revokeInstallationToken, runOperatorGithub, UNAVAILABLE_MS } = await import("../dist/runner/operator-github.js");
+const { GITHUB_CREDENTIAL_HELPER, githubCommandEnv, installationIdentity, operatorGithubTokens, RENEW_UNDER_MS, revokeInstallationToken, runOperatorGithub, UNAVAILABLE_MS } = await import("../dist/runner/operator-github.js");
 const { askHost, besideLearningJudge, githubTokenOf, LEARNING_ASK_PREFIX, LEARNING_JUDGE_MS, sealToken, startLearningRelay, writeLearningJudge } = await import("../dist/learning-judge.js");
 const { mintSecret, verify } = await import("../dist/standard-webhooks.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -364,4 +365,174 @@ test("a pane's tool bridge: each command it runs gets the token's variables in i
   assert.match(text, /prompt=1\/0 count=2/);
   assert.match(text, /^same$/m, "the command's environment holds the token");
   assert.ok(!text.includes(TOKEN), `the CLI is shown no token: ${text}`);
+});
+
+const APP = { name: "agentrun-faux[bot]", email: "4242+agentrun-faux[bot]@users.noreply.github.com" };
+const VIEWER = { data: { viewer: { login: "agentrun-faux[bot]", databaseId: 4242 } } };
+const identityVars = (env) => Object.fromEntries(Object.entries(env).filter(([name]) => /^GIT_(AUTHOR|COMMITTER)_/.test(name)));
+const ALL_VARS = { GIT_AUTHOR_NAME: APP.name, GIT_AUTHOR_EMAIL: APP.email, GIT_COMMITTER_NAME: APP.name, GIT_COMMITTER_EMAIL: APP.email };
+
+/** A fake GitHub API's POST /graphql, answering with `answer`: the requests it got. */
+async function graphqlServer(t, answer) {
+  const got = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.method !== "POST" || req.url !== "/graphql") return void res.writeHead(404).end();
+    got.push({ headers: req.headers, sent: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+    answer(res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => (server.closeAllConnections(), server.close()));
+  return { url: `http://127.0.0.1:${server.address().port}`, got };
+}
+
+test("installationIdentity: GraphQL's viewer is the App's bot at its noreply address; any other answer, or none in time, is no identity", async (t) => {
+  const good = await graphqlServer(t, answerWith(200, VIEWER));
+  assert.deepEqual(await installationIdentity(TOKEN, good.url), APP);
+  assert.equal(good.got[0].headers.authorization, `token ${TOKEN}`);
+  assert.deepEqual(good.got[0].sent, { query: "{viewer{login databaseId}}" });
+  const viewer = (login, databaseId) => ({ data: { viewer: { login, databaseId } } });
+  for (const [name, answer] of [
+    ["a person's login", answerWith(200, viewer("octocat", 1))],
+    ["no id", answerWith(200, viewer("some-app[bot]", undefined))],
+    ["an id that is no number", answerWith(200, viewer("some-app[bot]", "4242"))],
+    ["a login with a line break", answerWith(200, viewer("a\nb[bot]", 1))],
+    ["errors alone", answerWith(200, { errors: [{ message: "no" }] })],
+    ["null", answerWith(200, "null")],
+    ["not JSON", answerWith(200, "<html>")],
+    ["401", answerWith(401, VIEWER)],
+  ]) {
+    const api = await graphqlServer(t, answer);
+    assert.equal(await installationIdentity(TOKEN, api.url), undefined, name);
+  }
+  const slow = await graphqlServer(t, () => {});
+  assert.equal(await installationIdentity(TOKEN, slow.url, 50), undefined, "no answer in time");
+  assert.equal(await installationIdentity(TOKEN, "http://127.0.0.1:9"), undefined, "unreachable");
+});
+
+test("githubCommandEnv: the App's identity as git's author and committer, each only where the command's environment names none", () => {
+  assert.deepEqual(identityVars(githubCommandEnv({}, TOKEN, APP)), ALL_VARS);
+  assert.deepEqual(identityVars(githubCommandEnv({}, TOKEN)), {});
+  const own = { GIT_AUTHOR_NAME: "Own Author", GIT_AUTHOR_EMAIL: "own@example.invalid" };
+  assert.deepEqual(identityVars(githubCommandEnv(own, TOKEN, APP)), { ...own, GIT_COMMITTER_NAME: APP.name, GIT_COMMITTER_EMAIL: APP.email });
+});
+
+test("the App is asked once for a claim's many commands and renewed tokens, and a failed ask sets no identity and is not repeated", async () => {
+  for (const [name, identify, want] of [["named", async () => APP, ALL_VARS], ["not named", async () => undefined, {}], ["a throw", async () => { throw new Error("no"); }, {}]]) {
+    let asks = 0;
+    const run = tokensOver([{ token: `${TOKEN}-one`, expiresAt: 1_000_000 + 60 * MINUTE }, { token: `${TOKEN}-two`, expiresAt: 1_000_000 + 180 * MINUTE }], { identify: (token) => (asks++, identify(token)) });
+    for (const env of await Promise.all([1, 2, 3].map(() => run.tokens.commandEnv({})))) assert.deepEqual(identityVars(env), want, name);
+    run.move(45 * MINUTE);
+    const renewed = await run.tokens.commandEnv({});
+    assert.equal(renewed.GH_TOKEN, `${TOKEN}-two`);
+    assert.deepEqual(identityVars(renewed), want, `${name}: renewed`);
+    assert.equal(asks, 1, `${name}: asked once`);
+  }
+  // A run's own process asks nothing: its runner's token carries the App.
+  const child = tokensOver([{ token: TOKEN, expiresAt: 1_000_000 + 60 * MINUTE, identity: APP }]);
+  assert.deepEqual(identityVars(await child.tokens.commandEnv({})), ALL_VARS);
+});
+
+/** A repository under `root` whose own config names another author, as a model might set it. */
+function repoIn(root) {
+  const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1" };
+  for (const args of [["init", "-q", "repo"], ["-C", "repo", "config", "user.name", "Codex"], ["-C", "repo", "config", "user.email", "codex@example.invalid"]]) assert.equal(spawnSync("git", args, { cwd: root, env }).status, 0);
+}
+const WHO = "git log --format='%an <%ae>|%cn <%ce>|%(trailers:key=Co-Authored-By,separator=;)' -1";
+const APP_WHO = `${APP.name} <${APP.email}>|${APP.name} <${APP.email}>|`;
+const TRAILER = `Co-Authored-By: ${APP.name} <${APP.email}>`;
+/** A commit with the co-author line, then an amend, each naming another author on git's own command line. */
+const COMMITS = [
+  `cd repo && git -c user.name=codex -c user.email=codex@example.invalid commit -q --allow-empty -m one -m '${TRAILER}' && ${WHO}`,
+  `git -c user.name=codex commit -q --amend --allow-empty --no-edit && ${WHO}`,
+].join(" && ");
+const assertCommits = (text) => assert.equal(text.split("\n").filter((line) => line.startsWith(`${APP_WHO}${TRAILER}`)).length, 2, text);
+
+/** A claim's tokens as a runner makes them: asked of the launch hook, the App of GitHub's API. */
+async function claimTokens(t, graphql = answerWith(200, VIEWER)) {
+  const { dir, server } = await stores(t);
+  const hook = await hookServer(t, answerWith(200, { token: TOKEN, expires_at: new Date(Date.now() + 60 * MINUTE).toISOString() }));
+  const api = await graphqlServer(t, graphql);
+  await writeLearningJudge(server.settings, { judged: false, relay: true });
+  t.after(besideLearningJudge(dir, { url: hook.url, secret: mintSecret() }));
+  const tokens = runOperatorGithub({ store: server, sealKey: Buffer.alloc(32, 1), data: dir, githubApi: api.url }, { runId: "run_1", agentId: "builder", labels: {} }, () => {});
+  return { tokens, api };
+}
+
+test("a regular run's shell (bash and exec, Codex's and Claude's alike) commits and amends as the App, over the repository's and the command line's names", async (t) => {
+  const root = scratch();
+  repoIn(root);
+  const { tokens, api } = await claimTokens(t);
+  const hands = await runHands(localWorkspace(root), undefined, { mode: 2, noExec: undefined, context: ctx, commandEnv: tokens.commandEnv });
+  assertCommits(await bash(hands, COMMITS));
+  const execd = [];
+  const result = await hands.hands.exec(`cd repo && ${WHO}`, { timeoutS: 30, onOutput: ({ data }) => execd.push(data) });
+  assert.equal(result.exitCode, 0);
+  assert.ok(execd.join("").startsWith(APP_WHO), execd.join(""));
+  assert.equal(api.got.length, 1, "one lookup for every command");
+});
+
+test("with the App not named, a command still gets its token and no identity", async (t) => {
+  const { tokens, api } = await claimTokens(t, answerWith(502, {}));
+  const env = await tokens.commandEnv({ PATH: "/bin" });
+  assert.equal(env.GH_TOKEN, TOKEN);
+  assert.deepEqual(identityVars(env), {});
+  await tokens.commandEnv({ PATH: "/bin" });
+  assert.equal(api.got.length, 1);
+});
+
+test("a Claude Code terminal's commands (the tool bridge) commit and amend as the App", async (t) => {
+  const { startPaneBridge } = await import("../dist/runner/pane-bridge.js");
+  const { runInBox } = await import("../dist/runner/pane-sh.js");
+  const { sharedBox } = await import("../dist/runner/codex-attach.js");
+  const { activityClock } = await import("../dist/runner/activity-clock.js");
+  const root = scratch("pane-bridge-id-");
+  repoIn(root);
+  const clock = activityClock();
+  const computer = realProcesses(fakeComputer(root), root);
+  const box = sharedBox(async () => ({ client: computer.client, release: async () => undefined }), 60_000, clock);
+  const { tokens } = await claimTokens(t);
+  const bridge = await startPaneBridge({ box, dir: scratch("pane-bridge-id-private-"), clock, github: { commandEnv: tokens.commandEnv, shown: () => tokens.shown() } });
+  t.after(async () => (await bridge.close(), await box.drop("the test's end")));
+  const out = [];
+  const code = await runInBox(`cd ${root} && ${COMMITS}`, bridge.env, (data) => out.push(data), () => undefined, new AbortController().signal);
+  const text = Buffer.concat(out).toString("utf8");
+  assert.equal(code, 0, text);
+  assertCommits(text);
+});
+
+test("a Codex terminal's commands (the exec-server relay and a person's !command) commit and amend as the App", async (t) => {
+  const { codexRelay, secretRun } = await import("../dist/onepassword/codex-secrets.js");
+  const root = scratch();
+  repoIn(root);
+  const { tokens } = await claimTokens(t);
+  const github = { commandEnv: tokens.commandEnv, shown: () => tokens.shown() };
+  const run = (argv, env) => spawnSync(argv[0], argv.slice(1), { cwd: root, env: { PATH: process.env.PATH, HOME: root, ...env }, encoding: "utf8" });
+  const start = { id: 1, method: "process/start", params: { argv: ["/bin/sh", "-c", COMMITS], env: {} } };
+  const { params } = JSON.parse(await codexRelay(undefined, undefined, github).inbound(JSON.stringify(start)));
+  const relayed = run(params.argv, params.env);
+  assert.equal(relayed.status, 0, relayed.stderr);
+  assertCommits(relayed.stdout);
+  const typed = await secretRun(async (command) => {
+    const ran = run(command.argv, command.env);
+    return { exitCode: ran.status, stdout: ran.stdout, stderr: ran.stderr, timedOut: false };
+  }, undefined, github)({ argv: ["/bin/sh", "-c", COMMITS] });
+  assert.equal(typed.exitCode, 0, typed.stderr);
+  assertCommits(typed.stdout);
+});
+
+test("Claude Code's terminal settings name the App as co-author, and no co-author where the App is unknown", async () => {
+  const { claudeHomeFiles } = await import("../dist/runner/claude-attach.js");
+  const settingsFor = async (identity) => {
+    const home = scratch();
+    await claudeHomeFiles(home, "/workspace", [], undefined, identity);
+    return JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8"));
+  };
+  const named = await settingsFor(APP);
+  assert.deepEqual(named.attribution, { commit: TRAILER, pr: "" });
+  assert.equal(named.includeCoAuthoredBy, undefined);
+  const unnamed = await settingsFor(undefined);
+  assert.equal(unnamed.includeCoAuthoredBy, false);
+  assert.equal(unnamed.attribution, undefined);
 });

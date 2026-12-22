@@ -6452,7 +6452,14 @@ key for it and hands the operator no compute provider key.
    - two git config entries through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, appended after
      any entries the command already has: `credential.https://github.com.helper` set empty (which drops every helper an
      image or a config file set for that host), then the same key set to
-     `!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f`.
+     `!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f`;
+   - `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`, naming the GitHub App the
+     token belongs to: `<slug>[bot]` and `<bot user id>+<slug>[bot]@users.noreply.github.com`. They win over git's config
+     and `git -c`; one the command's environment already sets is kept (one set only in the computer's image is not).
+     `git commit --amend` keeps the amended commit's author, as git does. The App is asked of GitHub once per claim
+     (GraphQL `viewer`, at most 3 s); when GitHub does not say, or names no bot, no identity is set. A Claude Code pane
+     also names the App in its `Co-Authored-By` line, so it asks for the token when it starts. Codex adds no co-author
+     line on a run's model provider.
 
    This holds for the native bash tool and the `exec` of a host tool, a CLI harness's shell, a pane's tool commands
    (pi's and Claude Code's, through the pane bridge; Codex's, through the runner's relay to its exec server, and a

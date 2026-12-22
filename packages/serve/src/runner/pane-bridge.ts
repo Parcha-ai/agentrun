@@ -23,7 +23,7 @@ import { boxExec, boxProbe, boxRead, boxWrite, ProcessStartTimeout } from "./pi-
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { byteMask } from "../onepassword/screen-mask.js";
 import { secretExec } from "../onepassword/secret-command.js";
-import type { CommandEnv } from "./operator-github.js";
+import type { CommandEnv, OperatorIdentity } from "./operator-github.js";
 
 /** Where the bridge listens: the runner's loopback, for the CLI alone (the runner's child). */
 const LOOPBACK = "127.0.0.1";
@@ -68,8 +68,9 @@ export type PaneBridgeOptions = {
   readonly github?: PaneGithub;
 };
 
-/** What the bridge needs of a run's operator tokens: a command's environment, and every token handed so far. */
-export type PaneGithub = { readonly commandEnv: CommandEnv; shown(): readonly string[] };
+/** What a pane needs of a run's operator tokens: a command's environment, every token handed so far, and the App they
+ *  belong to (Claude Code's co-author line names it, claude-attach.ts). */
+export type PaneGithub = { readonly commandEnv: CommandEnv; shown(): readonly string[]; identity?(): Promise<OperatorIdentity | undefined> };
 
 /** The bridge, listening: where it answers, its token's file, the environment a client reads both from, and its close. */
 export type PaneBridge = { readonly url: string; readonly tokenFile: string; readonly env: Readonly<Record<string, string>>; close(): Promise<void> };
