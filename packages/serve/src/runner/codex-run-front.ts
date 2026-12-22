@@ -40,6 +40,8 @@ export interface AttachableSession {
   attach(client: { send(message: RpcMessage): void }, door: AttachDoor): { receive(message: RpcMessage): void; close(): void };
   /** A person's command's record (`<user_shell_command>`) put into the run's thread for the model (CodexAttachHub.record). */
   record?(text: string): Promise<void>;
+  /** A Claude session's background commands alive now (the hub's `background`): each list replaces the last. */
+  background?(tasks: readonly { task_id: string; description: string }[]): void;
 }
 
 /** The run's ways in for a client: its message (the run's next turn, under the client's id, from the person the server

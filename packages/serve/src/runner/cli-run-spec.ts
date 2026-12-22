@@ -956,9 +956,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // closed takes its front and hand-over with it.
   let front: RunFront | undefined;
   const attachCli = runAttachCliOf(name);
-  const attached = attachCli ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used() } : undefined;
+  let frontSession: AttachableSession | undefined;
+  const attached = attachCli ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) } : undefined;
   const openFront = async (session: AttachableSession, interrupt: () => Promise<void>): Promise<() => Promise<void>> => {
     const bounds = codexStandIn(env);
+    frontSession = session;
     const redact = (text: string) => run.redact(cut(text));
     const opened = await openRunFront(session, interrupt, {
       cli: attachCli!,

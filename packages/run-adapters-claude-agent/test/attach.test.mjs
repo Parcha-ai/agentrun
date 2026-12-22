@@ -24,9 +24,12 @@ const SDK = jsonl('attach-sdk-cli-2.1.286.jsonl');
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 /** A client that keeps what it is sent, and a door that keeps what it is handed. */
-function client() {
+/** `tasks`: keeps the background commands' lists too, which every other test leaves out (one is sent after each history). */
+function client(tasks = false) {
   const frames = [];
-  return { frames, send: (frame) => frames.push(structuredClone(frame)) };
+  return { frames, send: (frame) => {
+    if (tasks || frame.message?.subtype !== 'background_tasks_changed') frames.push(structuredClone(frame));
+  } };
 }
 function door({ refuse } = {}) {
   const calls = [];
@@ -655,4 +658,27 @@ test('the runner\'s own messages (a background process\'s end, its nudge, a reco
     notice('Continue.', 'u2'),
     { type: 'user', message: { role: 'user', content: 'a person typed this' }, parent_tool_use_id: null, uuid: 'u3', session_id: 's' },
   ]);
+});
+
+test('the terminal is sent the run\'s background commands after the history at every attach (an empty list too), and each change as a list that replaces the last; stopping one by id is refused in words', async () => {
+  const tasks = (list) => ({ message: { type: 'system', subtype: 'background_tasks_changed', tasks: list.map(([task_id, description]) => ({ task_id, task_type: 'local_bash', description })) } });
+  const hub = hubOn();
+  const none = client(true);
+  hub.join(none, door());
+  await tick();
+  assert.deepEqual(none.frames.map((f) => (f.history ? 'history' : f.message.subtype)), ['history', 'background_tasks_changed']);
+  assert.deepEqual(none.frames[1], tasks([]));
+  hub.background([{ task_id: '1', description: 'bash suite.sh' }]);
+  assert.deepEqual(none.frames[2], tasks([['1', 'bash suite.sh']]));
+  hub.background([]);
+  assert.deepEqual(none.frames[3], tasks([]));
+  hub.background([{ task_id: '2', description: 'make' }]);
+  const later = client(true);
+  const attached = hub.join(later, door());
+  await tick();
+  assert.deepEqual(later.frames.map((f) => (f.history ? 'history' : f.message.subtype)), ['history', 'background_tasks_changed']);
+  assert.deepEqual(later.frames[1], tasks([['2', 'make']]));
+  attached.receive({ ack: 'a1', event: { type: 'control_request', request_id: 'r1', request: { subtype: 'stop_task', task_id: '2' } } });
+  await tick();
+  assert.deepEqual(later.frames.at(-2), { message: { type: 'control_response', response: { subtype: 'error', request_id: 'r1', error: 'agentrun: ask the agent to stop it' } } });
 });

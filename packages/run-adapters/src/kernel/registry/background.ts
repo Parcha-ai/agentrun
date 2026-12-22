@@ -42,8 +42,10 @@ const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 /** What the tools have shown of each computer's processes: `armed` while a start says one may still run (the runner looks
  *  only then), `read` the ids whose end a tool's answer told the model. */
-const watched = new WeakMap<Processes, { armed: boolean; read: Set<string> }>();
-const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, read: new Set() }).get(processes)!;
+const watched = new WeakMap<Processes, { armed: boolean; read: Set<string>; alive: { id: string; command: string }[]; listeners: Set<() => void> }>();
+const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, read: new Set(), alive: [], listeners: new Set() }).get(processes)!;
+/** A start or a signal through the tools: whoever watches the run's processes looks now, not at its next turn of the clock. */
+const changed = (processes: Processes) => watchOf(processes).listeners.forEach((listen) => listen());
 
 type State = { state: "running" } | { state: "exited"; exit_code: number | null; signal?: string };
 
@@ -193,6 +195,7 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
   });
   const log = logOf(id);
   watchOf(processes).armed = true;
+  changed(processes);
   return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}. You are told when it ends, so there is no need to poll. Its output goes to ${log} in work/: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal.`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
 };
 
@@ -282,6 +285,7 @@ const bashSignal = async (processes: Processes, args: unknown): Promise<ToolAnsw
   const after = await settled(processes, info.handle, SIGNAL_WAIT_MS).catch((error: unknown) => Promise.reject(unanswered(error)));
   const state = after ? stateOf(after) : ({ state: "running" } as State);
   if (state.state !== "running") watchOf(processes).read.add(id);
+  changed(processes);
   return { text: `Sent ${signal} to background process ${id}${note ? ` (${note})` : ""}: it ${stateWords(state)}.${state.state === "running" ? " Send KILL to end it at once." : ""}`, details: { id, signal, ...state } };
 };
 
@@ -348,6 +352,20 @@ export function backgroundWatched(hands: Hands): boolean {
   return hands.processes !== undefined && watched.get(hands.processes)?.armed === true;
 }
 
+/** The background processes the last look found running (id and one line of the command): the one answer to "which are
+ *  alive", kept by the look, never listed again for it. */
+export function backgroundAlive(hands: Hands): readonly { readonly id: string; readonly command: string }[] {
+  return (hands.processes && watched.get(hands.processes)?.alive) || [];
+}
+
+/** `listen` is called when a tool starts or signals a background process; returns the unsubscribe. */
+export function onBackgroundChange(hands: Hands, listen: () => void): () => void {
+  if (!hands.processes) return () => undefined;
+  const { listeners } = watchOf(hands.processes);
+  listeners.add(listen);
+  return () => void listeners.delete(listen);
+}
+
 /** The run's record shows a background start, so a look is due once (a runner that took the run over): what a start in this
  *  runner's own tool call does by itself. */
 export function armBackground(hands: Hands): void {
@@ -383,6 +401,7 @@ export async function lookBackground(hands: Hands, told: ReadonlySet<string>, no
   if (!listed) return undefined;
   const ended = listed.filter((info) => !info.running && !told.has(idIn(info)) && !watch.read.has(idIn(info)));
   watch.armed = listed.some((info) => info.running) || ended.length > 0;
+  watch.alive = listed.filter((info) => info.running).map((info) => ({ id: idIn(info), command: commandOf(info).replace(/\s+/g, " ").slice(0, 120) }));
   const ends: BackgroundEnd[] = [];
   for (const info of ended) {
     ends.push({ id: idIn(info), command: commandOf(info).replace(/\s+/g, " ").slice(0, 120), how: stateWords(stateOf(info)), ranMs: Math.max(0, (info.endedAt ?? now) - info.startedAt), tail: await tailOf(processes, info), log: logOf(idIn(info)) });

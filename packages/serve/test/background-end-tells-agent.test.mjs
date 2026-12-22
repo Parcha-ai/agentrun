@@ -53,7 +53,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
   const claim = await store.claim("run-1", on ? "owner-2" : "owner", { leaseMs: 60_000 });
   const journal = store.journal(claim);
   const lost = new AbortController();
-  const state = { sends: [], steers: [], held: true, io: undefined, finish: undefined, ended: undefined, journal, store, claim, clock, lost };
+  const state = { lists: [], sends: [], steers: [], held: true, io: undefined, finish: undefined, ended: undefined, journal, store, claim, clock, lost };
   const adapter = {
     id: "held-cli", check: () => [],
     async open(_spec, io) {
@@ -87,7 +87,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
     session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
     runCap: { capUsd: () => cap, modelOf() {} },
     // `nobody`: no terminal is attached, and only a background command still running (the front's `alive`) holds the run.
-    attached: { held: () => (nobody ? state.held && backgroundWatched(box.hands) : state.held), used: () => {} },
+    attached: { tasks: (list) => state.lists.push(list), held: () => (nobody ? state.held && backgroundWatched(box.hands) : state.held), used: () => {} },
     hands: box.hands, backgroundLookMs: LOOK_MS,
     endPatch: async () => ({ costUsd: 0, metrics: {} }),
   }), { now: () => clock.now })({
@@ -305,4 +305,24 @@ test("a stop while the run is held for a live command ends it stopped", { timeou
   assert.equal(loop.sends.length, 1, "nothing more was sent");
   const row = await loop.store.runs.get("run-1");
   assert.notEqual(row.status, "completed", `${row.state}/${row.status}`);
+});
+
+test("the terminal's list of background commands: sent at the pass's start (empty too), at a start and at an end, redacted", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  const run = await scenario(t, { box, redact: (text) => text.replaceAll("hunter2", "[redacted]") });
+  await until(() => run.sends.length === 1, "the job's turn");
+  await until(() => run.lists.length === 1, "the first list");
+  assert.deepEqual(run.lists[0], [], "none alive: an empty list is sent");
+  box.start("1", "bash suite.sh --token hunter2", "");
+  const tools = createRegistry({ maxExecS: 600, shell: "computer", executors: { read: async () => ({ text: "" }), write: async () => ({ text: "" }), edit: async () => ({ text: "" }), bash: async () => ({ text: "" }) } });
+  armBackground(box.hands);
+  await tools.invoke("bash_list", {}, { hands: box.hands });
+  await until(() => run.lists.length === 2, "the list after a start");
+  assert.deepEqual(run.lists[1], [{ task_id: "1", description: "bash suite.sh --token [redacted]" }]);
+  box.end("1", 0, "done\n");
+  await until(() => run.lists.length === 3, "the list after an end");
+  assert.deepEqual(run.lists[2], []);
+  await quiet();
+  assert.equal(run.lists.length, 3, "sent on a change only");
+  await run.release();
 });

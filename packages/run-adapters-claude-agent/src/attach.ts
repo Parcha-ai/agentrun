@@ -66,6 +66,7 @@ const RECENT_MAX = 1 << 20;
 /** The SDK message types a client is sent. */
 const SHOWN = new Set(['user', 'assistant', 'result']);
 
+export const STOP_TASK_REFUSED = 'agentrun: ask the agent to stop it';
 export const NOT_OFFERED = 'agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc';
 export const TEXT_ONLY = 'agentrun: the run takes text alone from a terminal: no image or file is sent';
 
@@ -178,6 +179,8 @@ export class ClaudeAttachHub implements AttachTap {
   private last: 'none' | 'turn' | 'result' = 'none';
   /** The session id of the last message sent live. */
   private sessionId: unknown;
+  /** The background commands alive now, as the terminal's /bashes list is filled (always sent, an empty list too). */
+  private tasks: Frame = { type: 'system', subtype: 'background_tasks_changed', tasks: [] };
 
   constructor(private readonly source: AttachSource) {}
 
@@ -200,6 +203,12 @@ export class ClaudeAttachHub implements AttachTap {
     }
     for (const kept of this.joining.values()) kept.push({ message: shown });
     for (const client of this.live) this.deliver(client, { message: shown });
+  }
+
+  /** The run's background commands now: each list replaces the last, for every client and for each that joins later. */
+  background(tasks: readonly { task_id: string; description: string }[]): void {
+    this.tasks = { type: 'system', subtype: 'background_tasks_changed', tasks: tasks.map((one) => ({ task_id: one.task_id, task_type: 'local_bash', description: one.description })) };
+    for (const client of this.live) this.deliver(client, { message: this.tasks });
   }
 
   /** The drive started a turn: a joining client reads it as running, before its first message is sent. */
@@ -257,6 +266,8 @@ export class ClaudeAttachHub implements AttachTap {
       this.deliver(client, frame);
       // A message the history already holds (written while it was read) goes once.
       for (const one of kept) if (!(one.message && had.has((one.message as Frame).uuid))) this.deliver(client, one);
+      // After the history, always: the terminal fills its list of background commands from it alone.
+      this.deliver(client, { message: this.tasks });
       this.live.add(client);
     });
     return {
@@ -335,6 +346,7 @@ export class ClaudeAttachHub implements AttachTap {
       if (typeof requestId !== 'string' || !CLIENT_ID.test(requestId)) return false;
       const subtype = (event.request as { subtype?: unknown } | undefined)?.subtype;
       const reply = (error?: string) => this.reply(client, { message: { type: 'control_response', response: error === undefined ? { subtype: 'success', request_id: requestId } : { subtype: 'error', request_id: requestId, error } } });
+      if (subtype === 'stop_task') return (reply(STOP_TASK_REFUSED), done(), false);
       if (subtype !== 'interrupt') return (reply(NOT_OFFERED), done(), false);
       try {
         await door.interrupt();

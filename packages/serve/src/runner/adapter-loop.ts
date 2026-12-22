@@ -26,7 +26,7 @@ import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNow
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
-import { armBackground, type Hands, lookBackground } from "@parcha/agentrun-kernel/kernel";
+import { armBackground, backgroundAlive, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
 import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundIn, backgroundRequest, backgroundWords } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
@@ -360,7 +360,7 @@ export interface AdapterRunSpec {
   readonly neverWaits?: string;
   /** Clients attached to the run's session (a Codex session's front, codex-run-front.ts): while `held`, the run waits
    *  between turns for their next message instead of ending; `used` marks a turn's end, from which a named idle bound counts. */
-  readonly attached?: { held(now?: number): boolean; used(): void };
+  readonly attached?: { held(now?: number): boolean; used(): void; /** The run's background commands alive now, for its terminal's list. */ tasks?(tasks: readonly { task_id: string; description: string }[]): boolean | void };
   /** The run's hands (a CLI's, record "loop"): the runner looks at the run's background processes through them while one
    *  may run, and tells the model when one ends (loop/background-ended.ts). Absent: it looks at none. */
   readonly hands?: Hands;
@@ -3544,11 +3544,21 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const { told, started } = backgroundIn(await entriesOf(gate.journal, root.id, context));
           if (started) armBackground(hands);
           let looking = false;
-          const look = setInterval(() => void (async () => {
+          let shown: string | undefined;
+          // The terminal's list of background commands: each look's alive set, redacted, sent when it changed (the first look of a pass always sends).
+          const showTasks = (): void => {
+            const tasks = backgroundAlive(hands).map((one) => ({ task_id: one.id, description: deps.redact(one.command) }));
+            const text = JSON.stringify(tasks);
+            if (text === shown) return;
+            // Kept as sent only once a front took it: one not open yet is sent the same list at the next look.
+            if (spec.attached?.tasks?.(tasks) !== false) shown = text;
+          };
+          const tick = async (): Promise<void> => {
             if (looking) return;
             looking = true;
             try {
               const ends = await lookBackground(hands, told);
+              showTasks();
               if (!ends?.length || (await wrapUp()) !== undefined) return;
               const ids = ends.map((end) => end.id);
               if (await tellBackground(backgroundWords(ends, deps.redact), ids)) for (const id of ids) told.add(id);
@@ -3557,9 +3567,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             } finally {
               looking = false;
             }
-          })(), spec.backgroundLookMs ?? BACKGROUND_LOOK_MS);
+          };
+          const look = setInterval(() => void tick(), spec.backgroundLookMs ?? BACKGROUND_LOOK_MS);
           look.unref();
-          stopLooking = () => clearInterval(look);
+          // A start or a signal through the tools is looked at now; a run found with a start in its record, at once.
+          const unsubscribe = onBackgroundChange(hands, () => void tick());
+          void tick();
+          stopLooking = () => (clearInterval(look), unsubscribe());
         }
         let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : placed ? session!.turnEnd() : idleTurnOf(harness, root);
         // Set on every way out of the loop below but parkOn's, which returns before it is read.

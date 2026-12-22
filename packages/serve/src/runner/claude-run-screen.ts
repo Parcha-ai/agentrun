@@ -85,6 +85,12 @@ export function claudeFrameOut(frame: Frame, redact: (text: string) => string, w
   }
   if (isObject(frame.message)) {
     const message = frame.message;
+    // The run's background commands: rebuilt from its fields, each description redacted as any message is.
+    if (message.type === "system" && message.subtype === "background_tasks_changed") {
+      const tasks = Array.isArray(message.tasks) ? message.tasks.filter(isObject).map((one) => ({ task_id: String(one.task_id), task_type: "local_bash", description: String(one.description) })) : [];
+      const text = redactedWhole({ message: { type: "system", subtype: "background_tasks_changed", tasks } }, redact);
+      return text ?? JSON.stringify({ message: { type: "system", subtype: "background_tasks_changed", tasks: tasks.map((one) => ({ ...one, description: "[redacted]" })) } });
+    }
     if (!LIVE.has(message.type as string)) return undefined;
     const text = redactedWhole({ message }, redact);
     if (text !== undefined && Buffer.byteLength(text) <= CLAUDE_FRAME_MAX) return text;

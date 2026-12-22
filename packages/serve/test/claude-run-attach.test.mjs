@@ -527,3 +527,11 @@ test("a claude-agent run with a computer and bash granted gives its clients no !
   const rows = (await api("GET", `/runs/${id}/timeline`)).body.rows ?? [];
   assert.deepEqual(rows.filter((row) => row.source === "user_shell"), [], "a person's command on the run's timeline");
 });
+
+test("the list of background commands reaches a client rebuilt from its fields, each description redacted; a stop_task request is refused in words", async () => {
+  const redact = (text) => text.replaceAll("hunter2", "[redacted]");
+  const out = claudeFrameOut({ message: { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "1", task_type: "x", description: "run --token hunter2", extra: 1 }] } }, redact, "withheld");
+  assert.deepEqual(JSON.parse(out), { message: { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "1", task_type: "local_bash", description: "run --token [redacted]" }] } });
+  assert.equal(claudeFrameOut({ message: { type: "system", subtype: "init" } }, redact, "withheld"), undefined, "no other system message");
+  assert.deepEqual(claudeFrameIn(JSON.stringify({ ack: "a", event: { type: "control_request", request_id: "r1", request: { subtype: "stop_task", task_id: "1" } } }), false).event.request, { subtype: "stop_task", task_id: "1" });
+});
