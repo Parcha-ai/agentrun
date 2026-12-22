@@ -21,18 +21,17 @@ export function AppToolAccess({ tools, onAllow, disabled, labels }: { tools: rea
         <h2 id={heading} className="caps text-small font-semibold">{words.appTools}</h2>
         <p className="text-small text-muted-foreground">{words.appToolsHelp}</p>
       </div>
-      <ul className="divide-y">
+      <ul className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,20rem),1fr))] gap-2 p-3">
         {tools.map((tool) => {
           const named = mcpCallTool(tool.name);
           const title = tool.title ?? named?.tool ?? tool.name;
           return (
-            <li key={tool.name} data-app-tool={tool.name} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
+            <li key={tool.name} data-app-tool={tool.name} className="flex items-center gap-3 border px-3 py-2">
               <div className="min-w-0 flex-1">
                 <p className="flex flex-wrap items-center gap-2 text-body"><span className="break-words">{title}</span>{tool.writes && <Chip tone="warning">{words.toolWrites}</Chip>}</p>
-                <p className="text-small text-muted-foreground">{tool.app ?? named?.server}</p>
+                <p className="text-small text-muted-foreground">{tool.app ?? named?.server} · {tool.allowed ? words.toolAllowed : words.toolNotAllowed}</p>
                 {tool.refused && <p className="text-small text-warning-text">{tool.refused}</p>}
               </div>
-              <span className="text-small text-muted-foreground">{tool.allowed ? words.toolAllowed : words.toolNotAllowed}</span>
               <Switch checked={tool.allowed} disabled={disabled || (!!tool.refused && !tool.allowed)} label={format(words.allowTool, { tool: title })} onChange={(on) => onAllow(tool.name, on)} />
             </li>
           );
