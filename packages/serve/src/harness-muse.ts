@@ -27,13 +27,14 @@ export function museModel(env: NodeJS.ProcessEnv, ref: string | undefined): Mode
   return { model: { provider: MODEL_PROVIDER, modelId: id } };
 }
 
-/** museModel's, and one the gateway lists at GET <base>/v1/models (model-gateway.ts gatewayLists, read once and kept, read
- *  again on a miss): what a save, a run and the picker take. */
+/** museModel's, less one the gateway's list lacks (GET <base>/v1/models: model-gateway.ts gatewayLists, read once and kept,
+ *  read again on a miss): what a save, a run and the picker take. A list that can't be read now refuses and hides none:
+ *  the gateway may answer by the run, and a model it does not serve fails there in its words. */
 export async function museServed(env: NodeJS.ProcessEnv, ref: string | undefined): Promise<ModelChoice> {
   const chosen = museModel(env, ref);
   if (!("model" in chosen)) return chosen;
   const id = chosen.model.modelId;
   // Read when called: model-gateway's imports reach the harness table, which imports this module.
   const listed = await (await import("./model-gateway.js")).gatewayLists(env, id);
-  return listed.listed ? chosen : { why: `Muse Code runs on the models AgentRun's model gateway lists, and ${MODEL_PROVIDER}/${id} is not one: ${listed.why}.`, host: false, needs: "model" };
+  return listed.listed || listed.unread ? chosen : { why: `Muse Code runs on the models AgentRun's model gateway lists, and ${MODEL_PROVIDER}/${id} is not one: ${listed.why}.`, host: false, needs: "model" };
 }

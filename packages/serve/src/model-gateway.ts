@@ -419,10 +419,10 @@ const listings = new Map<string, Promise<GatewayTest>>();
  * Whether serve's gateway (AGENT_MODEL_BASE_URL, asked with AGENT_MODEL_API_KEY) lists `id`, as a run sends it there, at
  * GET <base>/v1/models: `{listed: true}`, else why not, in words. The list is read once per gateway and kept; a miss
  * reads it again, so a model the gateway serves since is found, and a read that fails is not kept. Calls at once share
- * one read. A server with no gateway key, whose runs each bring their own, is listed every id its gateway refuses to
+ * one read. `unread`: the list could not be read, so it says nothing of `id`. A server with no gateway key, whose runs each bring their own, is listed every id its gateway refuses to
  * list to it: the server can't ask, and the run's key decides.
  */
-export async function gatewayLists(env: NodeJS.ProcessEnv, id: string, fetcher: typeof fetch = fetch): Promise<{ listed: true } | { listed: false; why: string }> {
+export async function gatewayLists(env: NodeJS.ProcessEnv, id: string, fetcher: typeof fetch = fetch): Promise<{ listed: true } | { listed: false; why: string; unread?: true }> {
   let root: string;
   try {
     root = modelGatewayBase(env[BASE_VAR] ?? "");
@@ -449,7 +449,8 @@ export async function gatewayLists(env: NodeJS.ProcessEnv, id: string, fetcher: 
   // A server that holds no gateway key, where each run brings its own (model_key), has no key to ask the list with: a
   // gateway that refuses it says nothing of what it serves, so the model is kept and the run's own key decides.
   if (!key && !answer.ok && answer.refused) return { listed: true };
-  return { listed: false, why: answer.ok ? `the gateway does not list ${id} at GET ${root}/v1/models` : `the gateway's list of models could not be read: ${answer.why.replace(/\.$/, "")}` };
+  if (answer.ok) return { listed: false, why: `the gateway does not list ${id} at GET ${root}/v1/models` };
+  return { listed: false, why: `the gateway's list of models could not be read: ${answer.why.replace(/\.$/, "")}`, unread: true };
 }
 
 /** Forgets every gateway's list (gatewayLists), as a restart does: for tests. */
