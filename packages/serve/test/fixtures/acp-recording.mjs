@@ -34,4 +34,4 @@ export const gooseAdapter = recorded("gooseAdapter");
 export const cursorAdapter = recorded("cursorAdapter");
 export const agyAdapter = recorded("agyAdapter");
 export const museAdapter = recorded("museAdapter");
-export const grokAdapter = (options) => (records().push({ factory: "grokAdapter", model: options?.model, debug: options?.debug, maxOutputTokens: options?.maxOutputTokens, headers: options?.provider?.headers }), { check: () => [] });
+export const grokAdapter = (options) => (records().push({ factory: "grokAdapter", model: options?.model, debug: options?.debug, maxOutputTokens: options?.maxOutputTokens, contextWindow: options?.contextWindow, headers: options?.provider?.headers }), { check: () => [] });

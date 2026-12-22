@@ -176,7 +176,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
     const script = Boolean(nested || options.outsideTurn?.(callId));
     const claims = known || script ? undefined : turn;
     if (claims) await claims.ready();
-    const max = known ? known.max : Math.min(resultMaxChars(options.budget), charsWithin(whole, options.budget?.maxBytes), claims ? claims.claim(callId, options.budget?.contextWindow) : HOST_RESULT_MAX_CHARS);
+    const max = known ? known.max : Math.min(resultMaxChars(options.budget), script ? Infinity : charsWithin(whole, options.budget?.maxBytes), claims ? claims.claim(callId, options.budget?.contextWindow) : HOST_RESULT_MAX_CHARS);
     const { text, truncated, bound } = boundTo(whole, max, { script, error: Boolean(error) });
     claims?.settle(callId, text.length);
     await claims?.kept();

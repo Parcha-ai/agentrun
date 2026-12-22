@@ -146,6 +146,9 @@ export interface ModuleLaunch {
    *  is: for a harness that asks more than 32,000 of its own, whose model proxy holds each request to it. Absent for a
    *  model that is not the gateway's. */
   readonly gatewayCeiling?: number;
+  /** The context window of a gateway model as this server takes it (model.ts catalogWindow), for a harness that sums up a
+   *  conversation near it. Absent for a model that is not the gateway's. */
+  readonly gatewayWindow?: number;
   readonly price: (model: string, usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }) => number | null;
   readonly log: (message: string, fields?: Record<string, unknown>) => void;
   readonly confine?: AdapterNeeds["confine"];
@@ -325,6 +328,7 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
     // its wire's vendor's, or OpenRouter's, runs it.
     if (provider.login) throw new HarnessUnavailable(`${facts.label} runs on a model key: Claude Code's login on this machine is its CLI's alone.`, undefined, [wireOf(facts.wire)!.key, "OPENROUTER_API_KEY"]);
     const ceiling = routedLimits({}, needs).maxOutputTokens;
+    const window = needs.model.provider === MODEL_PROVIDER ? needs.models.getModel(MODEL_PROVIDER, needs.model.modelId)?.contextWindow : undefined;
     try {
       return await build({
         model: provider.modelId,
@@ -332,6 +336,7 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
         ...(provider.fetch ? { fetch: provider.fetch } : {}),
         ...loweredCeiling(needs),
         ...(ceiling ? { gatewayCeiling: ceiling } : {}),
+        ...(window ? { gatewayWindow: window } : {}),
         price: priceOf({ ...needs, model: provider.priceModel }),
         log: host.log ?? harnessLog(facts.id, env, undefined, needs.redact),
         ...(needs.confine ? { confine: needs.confine } : {}),
@@ -646,6 +651,7 @@ async function grokLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
   return acpPackage()!.grokAdapter!({
     binary: found.binary, runtime: join(dirname(found.binary), "runtime"), model: launch.held ? grokDefault() : launch.model, provider: launch.provider, price: launch.price, log: launch.log,
     ...(launch.gatewayCeiling ? { maxOutputTokens: launch.gatewayCeiling } : {}),
+    ...(launch.gatewayWindow ? { contextWindow: launch.gatewayWindow } : {}),
     ...(launch.confine ? { confine: launch.confine } : {}),
     ...(launch.fetch ? { fetch: launch.fetch } : {}),
   });

@@ -3,14 +3,10 @@
 // No real model, no spend. The install is the folder AGENTRUN_TEST_GROK names (`grok` and `runtime/`, as installGrok
 // lays them), and nothing else; without it every test here skips and says why. Run it with no network, loopback up:
 //   unshare -rn sh -c 'ip link set lo up && AGENTRUN_TEST_GROK=<install> node --test test/grok-binary.test.mjs'
-// What it proves, over one turn with one call of our tool:
-//  - the model is offered GetMcpTools and CallMcpTool alone, and Grok's side calls never reach the origin;
-//  - the call reaches our tool through CallMcpTool, our MCP server and the title tie, once;
-//  - every process Grok starts is one of its helpers: the watch stays quiet, the turn completes;
-//  - the proxy admits Grok's agent host, the process that sends its requests, and each request it forwards is booked;
-//  - once the session closes, no process of Grok's is left, its supervisor's own group included;
-//  - a project's `.grok/` and `AGENTS.md` planted in the work folder load nothing and run nothing, on a new session and a
-//    resumed one: Grok never trusts the folder (folder trust on, GROK_FOLDER_TRUST=1).
+// What it proves: the model is offered GetMcpTools and CallMcpTool alone, a call reaches our tool once through our MCP
+// server, side calls never reach the origin, each request forwarded is booked, every process Grok starts is one of its
+// helpers and none is left after the close, a turn goes on from its model's own summary, and a project's `.grok/` and
+// `AGENTS.md` load nothing, on a new session or a resumed one (GROK_FOLDER_TRUST=1).
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -60,15 +56,13 @@ test('one turn with one call of our tool: offered our two MCP tools alone, calle
   const origin = await fakeAnthropic({ step });
   t.after(() => origin.close());
   const logs = [];
-  const log = (message, fields) => logs.push({ message, ...(fields ?? {}) });
   const calls = [];
   const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async (args) => (calls.push(args), { text: `ECHO:${args.text}` }) };
-  const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir: join(scratch(), 'sessions'), env: { PATH: process.env.PATH, LANG: 'C.UTF-8' }, log });
+  const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir: join(scratch(), 'sessions'), env: { PATH: process.env.PATH, LANG: 'C.UTF-8' }, log: (message, fields) => logs.push({ message, ...(fields ?? {}) }) });
   const writer = await memorySessionStore().open('s1');
   const ends = [];
   const booking = await modelPortFor(writer, { key: 's1', onEvent: (event) => { if (event.type === 'request_end') ends.push(event); } });
-  const events = [];
-  const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [echo], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: (event) => events.push(event), gate: async () => 'allow' });
+  const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [echo], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
   let closed = false;
   t.after(() => (closed ? undefined : session.close()));
   await session.send('CALL_ECHO please');
@@ -87,8 +81,7 @@ test('one turn with one call of our tool: offered our two MCP tools alone, calle
   assert.equal(ends.length, asked.length, 'each forwarded request booked once');
   assert.ok(!logs.some((l) => String(l.code ?? l.message).includes(ACP_CODES.ownToolRan)), 'the watch stayed quiet');
   assert.ok(!logs.some((l) => /peer|would_refuse/.test(l.message)), 'the proxy admitted the agent host');
-  const opened = logs.find((l) => l.message === "acp: the agent's session is open");
-  assert.ok(opened, 'the session opened');
+  assert.ok(logs.some((l) => l.message === "acp: the agent's session is open"), 'the session opened');
   await session.close();
   closed = true;
   await until(() => grokProcesses().length === 0, 'no process of Grok\'s left', 10_000);
@@ -116,25 +109,43 @@ test('a runtime this process can write is refused before Grok starts: nothing ru
   assert.equal(grokProcesses().length, 0);
 });
 
+/** One completed turn of a session whose echo tool answers `result`, on a fake answering by `answers`. */
+async function echoTurn(t, answers, result, { path = process.env.PATH, ...options } = {}) {
+  const origin = await fakeAnthropic(answers);
+  t.after(() => origin.close());
+  const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async () => ({ text: result }) };
+  const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, ...options, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir: join(scratch(), 'sessions'), env: { PATH: path, LANG: 'C.UTF-8' } });
+  const writer = await memorySessionStore().open('e');
+  const booking = await modelPortFor(writer, { key: 'e' });
+  const session = await adapter.open({ key: 'e', label: 'root', system: [], tools: [echo], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
+  t.after(() => session.close());
+  await session.send('CALL_ECHO please');
+  const end = await session.turnEnd();
+  assert.equal(end.status, 'completed', end.error);
+  return { asked: origin.messages().map((r) => r.body), booked: booking.turns() };
+}
+
 test("a host's own PATH, a window, and a result past what Grok hands its model: git there is Grok's helper, and the model gets each result cut, never a file's path", async (t) => {
   const bin = scratch();
   cpSync('/usr/bin/git', join(bin, 'git'), { dereference: true });
   // Cut by the window's share alone (30,000 characters of 40,000 tokens), then by Grok's 40,000 bytes alone.
-  for (const [key, window, result, least, most] of [['w', { contextWindow: 40_000 }, 'x'.repeat(35_000), 29_000, 30_000], ['b', {}, 'é'.repeat(50_000), 19_000, 20_000]]) {
-    const origin = await fakeAnthropic({ step });
-    t.after(() => origin.close());
-    const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async () => ({ text: result }) };
-    const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, ...window, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir: join(scratch(), 'sessions'), env: { PATH: `${bin}:/usr/bin:/bin`, LANG: 'C.UTF-8' } });
-    const writer = await memorySessionStore().open(key);
-    const booking = await modelPortFor(writer, { key });
-    const session = await adapter.open({ key, label: 'root', system: [], tools: [echo], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
-    t.after(() => session.close());
-    await session.send('CALL_ECHO please');
-    const end = await session.turnEnd();
-    assert.equal(end.status, 'completed', end.error);
-    const kept = /[xé]{100,}/.exec(JSON.stringify(origin.messages().at(-1).body.messages))?.[0].length ?? 0;
-    assert.ok(kept > least && kept < most, `${key}: the model was handed ${kept} characters of the result`);
+  for (const [window, result, least, most] of [[{ contextWindow: 40_000 }, 'x'.repeat(35_000), 29_000, 30_000], [{}, 'é'.repeat(50_000), 19_000, 20_000]]) {
+    const { asked } = await echoTurn(t, { step }, result, { path: `${bin}:/usr/bin:/bin`, ...window });
+    const kept = /[xé]{100,}/.exec(JSON.stringify(asked.at(-1).messages))?.[0].length ?? 0;
+    assert.ok(kept > least && kept < most, `the model was handed ${kept} characters of the result, not ${least} to ${most}`);
   }
+});
+
+test("a turn that nears its model's window goes on from its model's own summary, asked through the proxy and booked", async (t) => {
+  let [server, calls] = [undefined, 0];
+  // Each call its own arguments: Grok ends a turn that repeats itself.
+  const call = (body) => ({ tool: 'CallMcpTool', input: { server: (server ??= step(body).input.server), toolName: 'echo', description: 'Echo', arguments: { text: `${calls++}` } } });
+  const answer = (body) => (!body.tools ? { text: 'THE_SUMMARY' } : JSON.stringify(body.messages).includes('THE_SUMMARY') ? { text: 'DONE' } : call(body));
+  const usage = (body) => ({ input_tokens: Math.ceil(JSON.stringify(body).length / 4), output_tokens: 60 });
+  const { asked, booked } = await echoTurn(t, { step: answer, usage }, Array.from({ length: 5_000 }, (_, i) => i).join(' '), { contextWindow: 50_000 });
+  assert.equal(asked.filter((body) => !body.tools).length, 1, 'one summary asked');
+  assert.match(JSON.stringify(asked.at(-1).messages), /THE_SUMMARY/);
+  assert.equal(booked, asked.length);
 });
 
 /** What a project would plant in Grok's work folder: rules, an agent file under our agent's name, an MCP server and a

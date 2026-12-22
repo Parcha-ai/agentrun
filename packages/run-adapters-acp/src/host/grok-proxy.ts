@@ -11,7 +11,9 @@
 //    taken out here, so its model never sees them. Any other tool is refused, never trimmed, so a Grok that starts
 //    offering a new one is seen before it is trusted;
 //  - three side calls of its own (GROK_SIDE_CALLS): a session title, a one-line summary of each answer, and a later
-//    title. Each is answered here with a 400, never forwarded or booked: Grok asks none of them again, and goes on.
+//    title. Each is answered here with a 400, never forwarded or booked: Grok asks none of them again, and goes on;
+//  - its summary of a turn near the model's window (GROK_COMPACTION): one user message, no tools. It goes to the model,
+//    booked as any step: refused, Grok goes on from a cut of its own.
 // No anthropic-beta value was seen, so any is refused. A body may carry only the keys Grok sends and the API's own
 // sampling ones; its model is the session's, it streams, and `max_tokens` is clamped.
 //
@@ -43,6 +45,9 @@ export const GROK_SIDE_CALLS: readonly { readonly name: string; readonly tools: 
   { name: "summary", tools: [], system: "Write an ultra-short dashboard line that captures the AGENT'S REPLY" },
   { name: "later title", tools: [], system: "Generate a session title for the conversation in <conversation></conversation>." },
 ]);
+
+/** How the system prompt of Grok's summary of a conversation near its model's window starts, as recorded. */
+export const GROK_COMPACTION = "You are an intelligent assistant, tasked with summarizing the following conversation.";
 
 /** The name a refused tool call reaches Grok under: no tool of Grok's. */
 export const GROK_REFUSED_TOOL = "agentrun_refused_call";
@@ -132,10 +137,14 @@ export function grokSideCall(body: Record<string, unknown>): string | undefined 
   return GROK_SIDE_CALLS.find((call) => system.startsWith(call.system) && tools.length === call.tools.length && call.tools.every((name, i) => tools[i] === name))?.name;
 }
 
-/** The body the provider gets: a turn's step with Grok's built-ins taken out, its model the session's, `max_tokens`
- *  clamped. A side call is answered with a 400; anything else Grok does not send is refused. */
-export function applyGrok(body: unknown, options: GrokPolicyOptions): Record<string, unknown> {
-  if (!isPlain(body)) return refuse(400, "the body is not an object");
+/** The body the provider gets: a turn's step with Grok's built-ins taken out, or Grok's summary of the conversation, its
+ *  model the session's, `max_tokens` clamped. A side call is answered with a 400; anything else Grok does not send is refused. */
+export function applyGrok(sent: unknown, options: GrokPolicyOptions): Record<string, unknown> {
+  if (!isPlain(sent)) return refuse(400, "the body is not an object");
+  // Grok's summary offers no tools and names a temperature, the API's own default: left out here.
+  const { temperature, ...rest } = sent;
+  const summing = temperature === 1 && sent.tools === undefined && sent.tool_choice === undefined && Array.isArray(sent.messages) && sent.messages.length === 1 && textOf(sent.system).startsWith(GROK_COMPACTION);
+  const body = summing ? rest : sent;
   const side = grokSideCall(body);
   if (side) refuse(400, `Grok's ${side} side call is not sent to the model`);
   for (const key of Object.keys(body)) if (!KEYS.has(key)) refuse(403, "messages: a key Grok does not send is not allowed");
@@ -147,6 +156,10 @@ export function applyGrok(body: unknown, options: GrokPolicyOptions): Record<str
     blocks(message.content, `a${message.role === "user" ? " user" : "n assistant"} message's content`, message.role === "user" ? USER_BLOCKS : ASSISTANT_BLOCKS);
   }
   blocks(body.system, "system", SYSTEM_BLOCKS);
+  const most = options.maxOutputTokens ?? 128_000;
+  const asked = typeof body.max_tokens === "number" && Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : most;
+  const max_tokens = Math.min(asked, most);
+  if (summing) return { ...body, max_tokens };
   if (!Array.isArray(body.tools)) return refuse(403, "a request with no tools is not one the pinned Grok sends");
   const kept: Record<string, unknown>[] = [];
   for (const tool of body.tools as unknown[]) {
@@ -158,9 +171,7 @@ export function applyGrok(body: unknown, options: GrokPolicyOptions): Record<str
   if (names.length !== GROK_MCP_TOOLS.length || !GROK_MCP_TOOLS.every((name) => names.includes(name))) refuse(403, "the tools offered are not Grok's MCP tools alone: a tool this session does not have is offered");
   const choice = body.tool_choice;
   if (choice !== undefined && !(only(choice, CHOICE_KEYS) && choice.type === "auto")) refuse(403, "tool_choice is not the one Grok sends, {\"type\":\"auto\"}");
-  const most = options.maxOutputTokens ?? 128_000;
-  const asked = typeof body.max_tokens === "number" && Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : most;
-  return { ...body, tools: kept, max_tokens: Math.min(asked, most) };
+  return { ...body, tools: kept, max_tokens };
 }
 
 /** What an answer may ask Grok to run: CallMcpTool on `server`, for one of `tools`. */

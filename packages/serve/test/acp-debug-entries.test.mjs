@@ -240,16 +240,16 @@ test("on serve's gateway, Goose's, agy's, Muse's and Grok's proxies are given th
   assert.deepEqual(await given("goose", { provider: "anthropic", modelId: MODEL }), [undefined]);
 });
 
-test("Grok on the gateway: its proxy is given the model's own output ceiling here, and a person is offered its default and the host's models the gateway lists", { timeout: 60_000 }, async (t) => {
+test("Grok on the gateway: its proxy is given the model's own output ceiling here, Grok its window, and a person is offered its default and the host's models the gateway lists", { timeout: 60_000 }, async (t) => {
   withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
   const data = join(await scratch(t), "agents");
   await grokStandIn(data);
   const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, AGENT_MODEL_BASE_URL: await gateway(t, ["grok-4.7", "openai/gpt-6.1-sol"]), AGENT_MODEL_API_KEY: "fake-test-key", AGENT_MODEL: "openai/gpt-6.1-sol", AGENT_MODEL_FAST: "openai/not-listed" };
   const calls = (globalThis[RECORDS] ??= []);
-  for (const maxTokens of [16_384, 32_000, 64_000, undefined]) {
+  for (const [maxTokens, contextWindow] of [[16_384, 128_000], [32_000, 262_144], [64_000, undefined], [undefined, 128_000]]) {
     calls.length = 0;
-    await harnessTable(env).grok.adapter(env, { model: GROK, models: { getModel: () => ({ maxTokens }) } });
-    assert.deepEqual(calls.map((call) => [call.factory, call.maxOutputTokens]), [["grokAdapter", maxTokens]]);
+    await harnessTable(env).grok.adapter(env, { model: GROK, models: { getModel: () => ({ maxTokens, contextWindow }) } });
+    assert.deepEqual(calls.map((call) => [call.factory, call.maxOutputTokens, call.contextWindow]), [["grokAdapter", maxTokens, contextWindow]]);
   }
   const { harnessOffers } = await import("../dist/harness.js");
   const offer = (await harnessOffers(env)).find((one) => one.id === "grok");

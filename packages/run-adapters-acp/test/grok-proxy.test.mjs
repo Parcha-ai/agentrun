@@ -14,7 +14,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { startModelProxy, streamErrorOf } from '@parcha/agentrun-kernel/host';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_BUILTINS, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
+import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_BUILTINS, GROK_COMPACTION, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 import { fakeEvents, fakeRecipe, openSession, scratch, tool, until } from './helpers.mjs';
 
@@ -179,6 +179,17 @@ test("Grok's title, summary and later-title side calls are answered here with a 
   assert.equal(origin.requests.length, 0);
   assert.equal(booking.turns(), 0);
   assert.equal(ends.length, 0);
+});
+
+test("Grok's summary of a conversation near its model's window goes to the model, clamped and booked, with no tools; one that differs from it is refused unsent", async (t) => {
+  const { origin, post, key, booking } = await started(t);
+  const { tools: _, tool_choice: __, ...turn } = recorded('turn');
+  const summary = { ...turn, temperature: 1, max_tokens: 500_000, system: [{ type: 'text', text: `${GROK_COMPACTION} You MUST follow the instructions.` }], messages: [{ role: 'user', content: [{ type: 'text', text: 'the transcript', cache_control: { type: 'ephemeral' } }] }] };
+  const other = [{ temperature: 0.5 }, { system: turn.system }, { messages: [...summary.messages, ...summary.messages] }, { tools: [{ type: 'web_search_20250305', name: 'web_search' }] }, { tool_choice: { type: 'auto' } }, { model: 'claude-opus-5-5' }, { thinking: { type: 'enabled' } }, { messages: [{ role: 'user', content: [{ type: 'document' }] }] }];
+  for (const change of other) assert.equal((await post({ ...summary, ...change }, headersOf('turn', key))).status, 403, JSON.stringify(change));
+  assert.equal((await post(summary, headersOf('turn', key))).status, 200);
+  assert.deepEqual(origin.messages().map((r) => ({ temperature: 1, ...r.body, had: r.body.temperature })), [{ ...summary, max_tokens: 128_000, had: undefined }]);
+  assert.equal(booking.turns(), 1);
 });
 
 test('what Grok may not send is refused before the provider is asked: a beta, another model, a tool beside its MCP pair, one of the pair missing, a hosted tool, an unstreamed or unknown body, a foreign key', async (t) => {
