@@ -27,7 +27,7 @@ import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, 
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { armBackground, backgroundAlive, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
-import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundRequest, backgroundWords, commandLine } from "./loop/background-ended.js";
+import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
@@ -3550,6 +3550,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           await session!.send(spec.input, spec.inputOrigin ? { origin: spec.inputOrigin } : undefined);
         }
         else if (session!.state === "open_turn") await session!.recover();
+        // Read before inputSent: from there to the hold for a first client nothing may wait, or a message placed between the
+        // two is steered into a session with no turn, and the hold ends as if none had come.
+        const background = spec.hands && record ? backgroundIn(await entriesOf(gate.journal, root.id, context)) : undefined;
         // A message handed over while the session was new is placed from here on, after what was just sent.
         inputSent();
         // The turn this claim waits on: the first, then each the person's answer starts while the run waits in its claim on
@@ -3562,11 +3565,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // claim, or in the record of an earlier one), never a model request. What ended and no tool answer or earlier text told
         // is put to the model once (tellBackground), unless the run is at its cap: its turn then waits as any does.
         stopLooking?.();
-        if (spec.hands && record) {
+        if (spec.hands && background) {
           const hands = spec.hands;
-          const { told, started } = backgroundIn(await entriesOf(gate.journal, root.id, context));
-          for (const key of told) toldNow.add(key);
-          if (started) armBackground(hands);
+          for (const key of background.told) toldNow.add(key);
+          if (background.started) armBackground(hands);
           let looking = false;
           let shown: string | undefined;
           // The terminal's list of background commands: each look's alive set, redacted, sent when it changed (the first look of a pass always sends).
@@ -3597,7 +3599,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           look.unref();
           // A start or a signal through the tools is looked at now; a run found with a start in its record, at once.
           // The start's answer says the end is told only while the run would stay open for it.
-          const unsubscribe = onBackgroundChange(hands, () => void tick(), () => spec.attached?.held() === true);
+          const unsubscribe = onBackgroundChange(hands, () => void tick(), () => (spec.attached?.held() === true ? TOLD_AT_END : undefined));
           void tick();
           stopLooking = () => (clearInterval(look), unsubscribe());
         }

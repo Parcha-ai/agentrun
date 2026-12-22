@@ -16,7 +16,7 @@ import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
-import { ATTACH_ASKED_MAX, ATTACH_BACKGROUND_HOLD_MS, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { ATTACH_ASKED_MAX, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { afterHold, holdWhile } from "../dist/runner/adapter-loop.js";
@@ -1437,7 +1437,6 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
 });
 
 test("a background command still running holds the run past the grace, up to its own bound; with none, the grace alone", async (t) => {
-  assert.equal(ATTACH_BACKGROUND_HOLD_MS, 60 * 60_000);
   let alive = true;
   const { front } = await echoFront(t, { graceMs: 100, backgroundMs: 600, alive: () => alive });
   const { ws } = await dialFront(t, front, front.token);

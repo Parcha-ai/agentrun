@@ -381,7 +381,7 @@ test("the terminal's list of background commands: sent at the pass's start (empt
   await until(() => run.lists.length === 1, "the first list");
   assert.deepEqual(run.lists[0], [], "none alive: an empty list is sent");
   const started = await call(box, "bash_background", { command: "bash suite.sh --token hunter2" });
-  assert.match(started.text, /You are told when it ends/, "the run stays open for it");
+  assert.match(started.text, /You are told when it ends, .* With no terminal attached the run waits for it at most 60 minutes, then ends and stops it\./, "the run stays open for it");
   await until(() => run.lists.length === 2, "the list after a start");
   assert.deepEqual(run.lists[1], [{ task_id: "1", description: "bash suite.sh --token [redacted]" }]);
   box.end("1", 0, "done\n");

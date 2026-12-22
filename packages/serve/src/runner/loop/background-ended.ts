@@ -11,6 +11,11 @@ const REQUEST = "agentrun:background-ended:";
 export const backgroundRequest = (keys: readonly string[]): string => `${REQUEST}${keys.join("+")}`;
 /** How often the runner looks at the run's background processes while one may be running. */
 export const BACKGROUND_LOOK_MS = 5_000;
+/** How long the run holds after its last client left while a background command it started still runs (`alive`): the
+ *  command goes on, and a client that attaches again finds it. Past it the run ends as it does with none. */
+export const ATTACH_BACKGROUND_HOLD_MS = 60 * 60_000;
+/** What the answer to a start adds while the run stays open for the command's end. */
+export const TOLD_AT_END = ` You are told when it ends, so there is no need to poll. With no terminal attached the run waits for it at most ${ATTACH_BACKGROUND_HOLD_MS / 60_000} minutes, then ends and stops it.`;
 
 type Row = { readonly kind: string; readonly data?: unknown; readonly model?: unknown };
 

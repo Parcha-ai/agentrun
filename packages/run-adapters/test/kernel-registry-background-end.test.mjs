@@ -105,10 +105,10 @@ test("a start's answer says the end is told only while a runner that will tell i
   const start = async () => (await registry().invoke("bash_background", { command: "true" }, { hands })).text;
   const promise = /You are told when it ends/;
   assert.doesNotMatch(await start(), promise, "nobody watches: another harness's run");
-  let stays = false;
+  let stays;
   const stop = onBackgroundChange(hands, () => {}, () => stays);
   assert.doesNotMatch(await start(), promise, "the run would end with its turn, and the command with it");
-  stays = true;
+  stays = " You are told when it ends.";
   assert.match(await start(), promise);
   stop();
   assert.doesNotMatch(await start(), promise);

@@ -34,6 +34,7 @@ import { type AttachCaller, CALLER_PROOF_HEADER, provenCaller, SESSION_CALLER } 
 import { claudeClient } from "./claude-run-screen.js";
 import { codexCapWords } from "./cap-terminal.js";
 import { type CutAhead, frameQueue } from "./run-front-queue.js";
+import { ATTACH_BACKGROUND_HOLD_MS } from "./loop/background-ended.js";
 
 type RpcMessage = Record<string, unknown>;
 
@@ -87,9 +88,6 @@ export const attachable = (session: unknown): session is AttachableSession => ty
 
 /** How long the run holds between turns after its last client left: a TUI that reconnects finds the same session. */
 export const ATTACH_HOLD_GRACE_MS = 30_000;
-/** How long the run holds after its last client left while a background command it started still runs (`alive`): the
- *  command goes on, and a client that attaches again finds it. Past it the run ends as it does with none. */
-export const ATTACH_BACKGROUND_HOLD_MS = 60 * 60_000;
 /** How long a run started with no input waits for its first client (`agentrun codex`: the run, then its TUI). */
 export const ATTACH_FIRST_MS = 120_000;
 

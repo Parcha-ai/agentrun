@@ -44,7 +44,7 @@ const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
  *  only then), `starts` how many there were (a look that a start came in during keeps it armed), `quiet` since when none
  *  runs and an end only waits to be told, `read` the keys whose end a tool's answer told the model,
  *  `listeners` who looks, each with whether the run now stays open to tell an end. */
-const watched = new WeakMap<Processes, { armed: boolean; starts: number; quiet?: number; read: Set<string>; alive: { id: string; command: string }[]; listeners: Map<() => void, () => boolean> }>();
+const watched = new WeakMap<Processes, { armed: boolean; starts: number; quiet?: number; read: Set<string>; alive: { id: string; command: string }[]; listeners: Map<() => void, () => string | undefined> }>();
 const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, starts: 0, read: new Set(), alive: [], listeners: new Map() }).get(processes)!;
 /** A start or a signal through the tools: whoever watches the run's processes looks now, not at its next turn of the clock. */
 const changed = (processes: Processes) => watchOf(processes).listeners.forEach((_, listen) => listen());
@@ -200,7 +200,7 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
   watch.armed = true;
   watch.starts += 1;
   changed(processes);
-  const told = [...watch.listeners.values()].some((tells) => tells()) ? " You are told when it ends, so there is no need to poll." : "";
+  const told = [...watch.listeners.values()].map((tells) => tells()).find((words) => words) ?? "";
   return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}.${told} Its output goes to ${log} in work/: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal.`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
 };
 
@@ -361,9 +361,9 @@ export function backgroundAlive(hands: Hands): readonly { readonly id: string; r
   return (hands.processes && watched.get(hands.processes)?.alive) || [];
 }
 
-/** `listen` is called when a tool starts or signals a background process; returns the unsubscribe. While `tells` is true, a
- *  start's answer says that the end is told: only for a run that stays open for it, whatever its harness. */
-export function onBackgroundChange(hands: Hands, listen: () => void, tells: () => boolean): () => void {
+/** `listen` is called when a tool starts or signals a background process; returns the unsubscribe. The words
+ *  `tells` gives are in a start's answer, that the end is told: only for a run that stays open for it, whatever its harness. */
+export function onBackgroundChange(hands: Hands, listen: () => void, tells: () => string | undefined): () => void {
   if (!hands.processes) return () => undefined;
   const { listeners } = watchOf(hands.processes);
   listeners.set(listen, tells);
