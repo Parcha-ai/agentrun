@@ -771,6 +771,36 @@ for (const [mode, failing] of [["gate", "learning_judge"], ["shadow", "learning_
   checkLocal();
 });
 
+test("a withheld MCP result whose call held an empty list is never answered with a note to call again", async t => {
+  const checkLocal = localResultChecks(t);
+  const { besideLearningJudge, writeLearningJudge } = await import("../dist/learning-judge.js");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const { mcpForClaim } = await import("../dist/runner/mcp-run.js");
+  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { store, dir } = await storeOn(t);
+  const sealKey = randomBytes(32);
+  const hook = await hookServer(t, res => res.writeHead(200).end(JSON.stringify({ verdict: "refuse", text: "LINE-A" })));
+  await writeLearningJudge(store.settings, { judged: false, relay: true });
+  t.after(besideLearningJudge(dir, { url: hook.url, secret: mintSecret() }));
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  const url = fake.url;
+  const sealed = sealMcpCredential(sealKey, "fake", { type: "headers", headers: { authorization: `Bearer ${TOKEN}` } }, url);
+  await store.mcp.put({ name: "fake", url, auth: "bearer", sealed, tools: [{ name: "add", input_schema: { type: "object" } }] });
+  const inputSchema = { type: "object", properties: { a: { type: "number" }, b: { type: "number" }, tags: { type: "array" } } };
+  await queued(store, "run-1", { mcpPin: { fake: { url, tools: [{ name: "add", inputSchema }] } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const mcp = await mcpForClaim({ data: dir, claim, store, sealKey, media: { env: { AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_WEB_JEV_OFF: "1" } }, loopback: true,
+    grants: ["mcp:fake/add"], harness: { commit: async () => undefined }, work: () => dir, redact: heldRedactor(keepText) });
+  t.after(() => mcp.release());
+  const result = await mcp.tools[0].call({ a: 2, b: 3, tags: [] }, { callId: "call-1", signal: new AbortController().signal });
+  assert.deepEqual(result, { text: "LINE-A", isError: true });
+  assert.equal(calls(fake).length, 1);
+  checkLocal();
+});
+
 test("shadow startup reports the configured MCP judge without warning", async t => {
   const { hookServer } = await import("./trigger-support.mjs");
   const { mintSecret } = await import("../dist/standard-webhooks.js");

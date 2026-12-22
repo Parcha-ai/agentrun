@@ -28,7 +28,7 @@ import { errLine } from "../line-out.js";
 import { JEV_KEY_ENV } from "../decisions.js";
 import { guardBeforeCall, type SetUpGuard } from "./result-guard-setup.js";
 import { getSealedKey } from "../server-keys.js";
-import { mcpGateway, type McpGatewayOptions } from "../mcp-gateway.js";
+import { mcpGateway, withheldResults, type McpGatewayOptions } from "../mcp-gateway.js";
 import { runnerWait } from "../fetch-budget.js";
 import { falBills, meterNamed, publicMedia, publicMediaUpload } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
@@ -435,6 +435,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
   const catalog = new Map<string, string>();
   const declared = new Map<string, ReadonlySet<string>>();
   const schemas = new Map<string, unknown>();
+  const withheld = new WeakSet<object>();
   const tools: HostTool[] = [];
   // A server the run was handed no credential for: the gateway refuses every call of it unsent, in those words, until a
   // message hands one. Its tools are still listed here; mcpWhereHeld leaves them out where that is safe.
@@ -465,9 +466,11 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
           await writeAudit([]);
           resultGuard = await setUpGuard(server, tool.name);
           const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}), ...(releaseApproval ? { releaseApproval } : {}) });
-          return { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
+          const answered = { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
+          if (withheldResults.has(result)) withheld.add(answered);
+          return answered;
         },
-      }));
+      }, { asIs: (result) => withheld.has(result) }));
     }
   }
   return {
